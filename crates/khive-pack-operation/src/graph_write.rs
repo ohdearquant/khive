@@ -632,8 +632,9 @@ fn update(before: &Entity, properties: Map<String, Value>) -> Result<Op, String>
     .map(Op::Update)
 }
 
-/// Work a test runs between the two reads of a plan, standing in for a write that commits
-/// there.
+/// Work run between the definition-node read and the version read of a plan. `plan()` always
+/// passes `None`, so a define never runs anything there; only tests pass work, to stand in for
+/// a write that commits between the two reads.
 pub(crate) type Between<'a> =
     Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>>;
 
@@ -649,6 +650,7 @@ pub(crate) async fn plan(
     plan_between(runtime, registry, token, kind, id, None).await
 }
 
+/// `plan()` with `between` run after the definition-node read and before the version read.
 pub(crate) async fn plan_between(
     runtime: &KhiveRuntime,
     registry: &VerbRegistry,
