@@ -187,7 +187,7 @@ pub(super) fn spawn_email_channel_loops_registered(
             match runtime_outbox {
                 Some(rt) => {
                     crate::components::start_channel_component(
-                        "email-outbound",
+                        crate::components::EMAIL_OUTBOUND_COMPONENT_NAME,
                         server,
                         move |ctx| {
                             Box::pin(channel_outbox_loop_registered(
@@ -828,15 +828,4 @@ pub(super) async fn quarantine_original_may_be_retained(
             )
         })?;
     Ok(live < limit as u64)
-}
-
-#[cfg(all(test, feature = "channel-email"))]
-pub(super) fn spawn_email_channel_loops(
-    server: &KhiveMcpServer,
-    admission: crate::server::ChannelLoopAdmission,
-    prepared: PreparedEmailChannelLoops,
-) {
-    let channels =
-        super::channel_registration::isolated_test_registry(prepared.registered_channel());
-    spawn_email_channel_loops_registered(server, admission, prepared, channels);
 }

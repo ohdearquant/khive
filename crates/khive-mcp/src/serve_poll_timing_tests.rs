@@ -206,10 +206,12 @@ mod email {
         channels.register(channel.clone());
         let token = CancellationToken::new();
         let gate = Gate::new(boundary);
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&channels);
         let mut task = tokio::spawn(ACTIVE.scope(
             gate.clone(),
-            channel_poll_loop(
+            channel_poll_loop_registered(
                 Arc::new(channels),
+                selected_keys,
                 registry.clone(),
                 "local".into(),
                 "actor:test".into(),
@@ -636,10 +638,12 @@ mod telegram {
         );
         let token = CancellationToken::new();
         let gate = Gate::new(boundary);
+        let channels = isolated_test_registry(channel.clone());
         let mut task = tokio::spawn(ACTIVE.scope(
             gate.clone(),
-            telegram_poll_loop(
+            telegram_poll_loop_registered(
                 channel,
+                channels,
                 registry.clone(),
                 "local".into(),
                 "local".into(),

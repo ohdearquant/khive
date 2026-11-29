@@ -6802,8 +6802,10 @@ mod telegram_default_actor_routing_tests {
             shutdown: shutdown.clone(),
         });
 
-        telegram_poll_loop(
+        let channels = isolated_test_registry(channel.clone());
+        telegram_poll_loop_registered(
             channel,
+            channels,
             registry.clone(),
             "local".to_string(),
             default_actor,
@@ -9628,15 +9630,7 @@ mod routed_email_outbox_tests {
     }
 }
 
-// --- spawn_email_channel_loops: shared helper regression (multi-backend gap fix) ---
-//
-// Both `run` and `serve_server` call this same extracted fn (source-verified —
-// see serve.rs's `run` and `serve_server` bodies); a Rust unit test cannot assert
-// "both call sites exist" directly, so this test instead locks in that the
-// extracted helper itself is safe to call in isolation with no `KHIVE_EMAIL_*`
-// env present: it must hit the `Err` arm and return without panicking. No
-// network I/O is exercised (the missing `KHIVE_EMAIL_SMTP_HOST` fails closed
-// before any socket is opened).
+// Email startup through the helpers shared by both serve entrypoints.
 
 #[cfg(feature = "channel-email")]
 mod spawn_email_channel_loops_tests {
@@ -9698,6 +9692,15 @@ mod spawn_email_channel_loops_tests {
         }
     }
 
+    fn configure_test_email() {
+        std::env::set_var("KHIVE_EMAIL_SMTP_HOST", "smtp.example.invalid");
+        std::env::set_var("KHIVE_EMAIL_IMAP_HOST", "imap.example.invalid");
+        std::env::set_var("KHIVE_EMAIL_USERNAME", "mailbox@example.com");
+        std::env::set_var("KHIVE_EMAIL_MAINTAINER_ADDRESS", "maintainer@example.com");
+        std::env::set_var("KHIVE_EMAIL_AUTHSERV_ID", "mx.example.com");
+        std::env::set_var("KHIVE_EMAIL_PASSWORD", "test-password");
+    }
+
     struct OneMessageEmailChannel {
         envelope: Mutex<Option<ChannelEnvelope>>,
     }
@@ -9737,12 +9740,7 @@ mod spawn_email_channel_loops_tests {
     #[serial]
     async fn production_email_spawn_routes_unset_default_actor_to_channel_mailbox() {
         let _env_guard = EmailEnvGuard::clear();
-        std::env::set_var("KHIVE_EMAIL_SMTP_HOST", "smtp.example.invalid");
-        std::env::set_var("KHIVE_EMAIL_IMAP_HOST", "imap.example.invalid");
-        std::env::set_var("KHIVE_EMAIL_USERNAME", "mailbox@example.com");
-        std::env::set_var("KHIVE_EMAIL_MAINTAINER_ADDRESS", "maintainer@example.com");
-        std::env::set_var("KHIVE_EMAIL_AUTHSERV_ID", "mx.example.com");
-        std::env::set_var("KHIVE_EMAIL_PASSWORD", "test-password");
+        configure_test_email();
         assert!(std::env::var_os("KHIVE_EMAIL_DEFAULT_ACTOR").is_none());
         khive_channel_email::EmailChannel::from_env().expect("email config takes the Ok arm");
 
@@ -9789,7 +9787,8 @@ mod spawn_email_channel_loops_tests {
             }));
         });
         if let Some(prepared) = prepare_email_channel_loops(&server, true).unwrap() {
-            spawn_email_channel_loops(&server, admission, prepared);
+            let channels = isolated_test_registry(prepared.registered_channel());
+            spawn_email_channel_loops_registered(&server, admission, prepared, channels);
         }
         EMAIL_POLL_TEST_CHANNEL.with(|slot| {
             assert!(
@@ -9877,18 +9876,16 @@ mod spawn_email_channel_loops_tests {
         // Must not panic: EmailChannel::from_env() fails closed on the missing
         // KHIVE_EMAIL_SMTP_HOST and the fn logs a warning and returns.
         if let Some(prepared) = prepare_email_channel_loops(&server, true).unwrap() {
-            spawn_email_channel_loops(&server, server.channel_loop_admission(), prepared);
+            let channels = isolated_test_registry(prepared.registered_channel());
+            spawn_email_channel_loops_registered(
+                &server,
+                server.channel_loop_admission(),
+                prepared,
+                channels,
+            );
         }
     }
 
-    /// Regression for #602: `spawn_email_channel_loops_if_daemon` is the
-    /// SAME wrapper `run` and `serve_server` call (source-verified — see
-    /// those fns' bodies above) — no reimplementation of the role check
-    /// here. Actual tokio task spawning cannot be observed from a unit
-    /// test, so this pair instead exercises `is_daemon_role` (the pure
-    /// predicate) directly against real `Args` values, and drives the
-    /// production wrapper through both roles to prove neither branch
-    /// panics — the same "no-panic" scope the sibling test above uses.
     #[test]
     fn is_daemon_role_true_for_daemon_args() {
         use clap::Parser;
@@ -10033,51 +10030,66 @@ mod spawn_email_channel_loops_tests {
         assert!(!comm_read_only.inbound_poll && !comm_read_only.outbound_delivery);
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn daemon_role_gate_spawns_without_panic() {
-        use clap::Parser;
-        let _env_guard = EmailEnvGuard::clear();
-        let args = Args::parse_from(["mcp", "--daemon"]);
+    fn assert_prepared_email_poll_start(args: &Args, should_start: bool) {
+        // The tracked task names are process-wide. Isolate this role so a poll
+        // from a concurrently running test cannot satisfy either assertion.
+        if crate::test_isolation::rerun_with_private_home_configured(|command| {
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().starts_with("KHIVE_EMAIL_") {
+                    command.env_remove(name);
+                }
+            }
+        }) {
+            return;
+        }
+        configure_test_email();
+        let runtime = KhiveRuntime::memory().expect("in-memory runtime");
+        let server = KhiveMcpServer::with_packs(runtime, &["kg".to_owned(), "comm".to_owned()])
+            .expect("writable email server");
+        let mut admission = server.channel_loop_admission();
+        assert!(
+            admission.inbound_poll,
+            "the backing runtime must admit polling"
+        );
+        admission.outbound_delivery = false;
+        let server = server.with_channel_loop_admission(admission);
+        let prepared = prepare_email_channel_loops(&server, true)
+            .expect("valid email configuration")
+            .expect("both roles receive a prepared email channel");
+        let channels = isolated_test_registry(prepared.registered_channel());
 
-        let config = RuntimeConfig {
-            db_path: None,
-            default_namespace: Namespace::parse("test").unwrap(),
-            embedding_model: None,
-            additional_embedding_models: vec![],
-            packs: vec!["kg".to_string(), "comm".to_string()],
-            ..RuntimeConfig::default()
+        // A cancelled token keeps the poll offline. Tracking registers the name
+        // synchronously, before the current-thread runtime can poll the new task.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        EMAIL_POLL_TEST_SHUTDOWN.with(|slot| assert!(slot.replace(Some(shutdown)).is_none()));
+        let poll_started = || {
+            khive_runtime::background_task_names()
+                .iter()
+                .any(|name| name == "email_channel_poll")
         };
-        let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
-        let server = KhiveMcpServer::new(runtime).expect("server builds with kg + comm");
-
-        // Daemon role: the wrapper must take the spawn branch (still fails
-        // closed on missing KHIVE_EMAIL_* — no network I/O — but must not
-        // panic reaching it).
-        spawn_email_channel_loops_if_daemon(&server, &args, None);
+        assert!(
+            !poll_started(),
+            "fresh process already tracks an email poll"
+        );
+        spawn_email_channel_loops_if_daemon_registered(&server, args, Some(prepared), channels);
+        assert_eq!(
+            poll_started(),
+            should_start,
+            "email poll launch for this host role"
+        );
     }
 
-    #[tokio::test]
-    #[serial]
+    #[tokio::test(flavor = "current_thread")]
+    async fn daemon_role_gate_spawns_without_panic() {
+        use clap::Parser;
+        assert_prepared_email_poll_start(&Args::parse_from(["mcp", "--daemon"]), true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn client_role_gate_skips_without_panic() {
         use clap::Parser;
-        let _env_guard = EmailEnvGuard::clear();
-        let args = Args::parse_from(["mcp"]);
-
-        let config = RuntimeConfig {
-            db_path: None,
-            default_namespace: Namespace::parse("test").unwrap(),
-            embedding_model: None,
-            additional_embedding_models: vec![],
-            packs: vec!["kg".to_string()],
-            ..RuntimeConfig::default()
-        };
-        let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
-        let server = KhiveMcpServer::new(runtime).expect("server builds with kg");
-
-        // Client role: the wrapper must take the skip branch and never
-        // attempt to construct an EmailChannel at all.
-        spawn_email_channel_loops_if_daemon(&server, &args, None);
+        assert_prepared_email_poll_start(&Args::parse_from(["mcp"]), false);
     }
 }
 
@@ -10360,8 +10372,10 @@ mod channel_lifecycle_sequencing_tests {
         builder.with_event_store(store.clone());
         let registry = builder.build().expect("registry builds");
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry,
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -10417,8 +10431,10 @@ mod channel_lifecycle_sequencing_tests {
             "no event store was configured for this registry"
         );
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry,
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -10586,8 +10602,10 @@ mod cursor_commit_gating_tests {
         .expect("register kg+comm through the factory path");
         let registry = builder.build().expect("registry builds");
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "local".to_string(),
             "actor:test".to_string(),
@@ -10785,8 +10803,10 @@ mod cursor_commit_gating_tests {
         let observed = channel.observed_checkpoints.clone();
         let mut ch_registry = ChannelRegistry::new();
         ch_registry.register(Arc::new(channel));
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -11207,8 +11227,10 @@ mod cursor_commit_gating_tests {
         .expect("register kg+comm through the factory path");
         let registry = builder.build().expect("registry builds");
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -11376,8 +11398,10 @@ mod cursor_commit_gating_tests {
         .expect("register kg+comm through the factory path");
         let registry = builder.build().expect("registry builds");
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "local".to_string(),
             "actor:test".to_string(),
@@ -11506,8 +11530,10 @@ mod cursor_commit_gating_tests {
         builder.register(khive_pack_blob::BlobPack::new(runtime.clone()));
         let registry = builder.build().expect("registry");
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -11681,8 +11707,10 @@ mod cursor_commit_gating_tests {
         builder.register(khive_pack_blob::BlobPack::new(runtime.clone()));
         let registry = builder.build().expect("registry");
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -11934,8 +11962,10 @@ mod cursor_commit_gating_tests {
             "the replay test is invalid unless comm.ingest refuses the original content"
         );
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -12144,8 +12174,10 @@ mod cursor_commit_gating_tests {
         channels.register(Arc::new(EmailOnceChannel {
             envelope: Mutex::new(Some(envelope)),
         }));
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&channels);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(channels),
+            selected_keys,
             registry.clone(),
             "local".to_string(),
             "channel:email".to_string(),
@@ -13159,8 +13191,10 @@ mod bootstrap_since_floor_tests {
             since_calls: broken_calls.clone(),
         }));
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -13251,8 +13285,10 @@ mod bootstrap_since_floor_tests {
             since_calls: failing_calls.clone(),
         }));
 
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -13332,8 +13368,10 @@ mod bootstrap_since_floor_tests {
         }));
 
         let startup = Utc::now();
-        let task = tokio::spawn(channel_poll_loop(
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&ch_registry);
+        let task = tokio::spawn(channel_poll_loop_registered(
             Arc::new(ch_registry),
+            selected_keys,
             registry.clone(),
             "test-ns".to_string(),
             "actor:test".to_string(),
@@ -13531,8 +13569,9 @@ async fn channel_poll_loop_leaves_on_its_own_token_not_a_process_global() {
     .expect("register kg+comm through the factory path");
     let registry = builder.build().expect("registry builds");
     let token = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(channel_poll_loop(
+    let task = tokio::spawn(channel_poll_loop_registered(
         std::sync::Arc::new(khive_channel::ChannelRegistry::new()),
+        Vec::new(),
         registry,
         "test-ns".to_string(),
         "actor:test".to_string(),
@@ -13987,10 +14026,13 @@ mod telegram_heartbeat_tests {
         let fixture = TelegramScriptedFixture::new("held", steps);
         let shutdown = CancellationToken::new();
         let completed = Arc::new(AtomicUsize::new(0));
+        let adapter = fixture.channel();
+        let channels = isolated_test_registry(adapter.clone());
         let mut task = Box::pin(heartbeat_test_seam::COMPLETED.scope(
             completed.clone(),
-            telegram_poll_loop(
-                fixture.channel(),
+            telegram_poll_loop_registered(
+                adapter,
+                channels,
                 registry.clone(),
                 "messages".into(),
                 "actor:receiver".into(),
@@ -14101,10 +14143,13 @@ mod telegram_heartbeat_tests {
         );
         let shutdown = CancellationToken::new();
         let completed = Arc::new(AtomicUsize::new(0));
+        let adapter = fixture.channel();
+        let channels = isolated_test_registry(adapter.clone());
         let mut task = Box::pin(heartbeat_test_seam::COMPLETED.scope(
             completed.clone(),
-            telegram_poll_loop(
-                fixture.channel(),
+            telegram_poll_loop_registered(
+                adapter,
+                channels,
                 registry.clone(),
                 "messages".into(),
                 "actor:receiver".into(),
@@ -14180,10 +14225,13 @@ mod telegram_heartbeat_tests {
         );
         let cancel = CancellationToken::new();
         let done = Arc::new(AtomicUsize::new(0));
+        let adapter = never.channel();
+        let channels = isolated_test_registry(adapter.clone());
         let mut task = Box::pin(heartbeat_test_seam::COMPLETED.scope(
             done.clone(),
-            telegram_poll_loop(
-                never.channel(),
+            telegram_poll_loop_registered(
+                adapter,
+                channels,
                 registry.clone(),
                 "messages".into(),
                 "actor:receiver".into(),
@@ -14214,10 +14262,13 @@ mod telegram_heartbeat_tests {
         );
         let cancel = CancellationToken::new();
         let done = Arc::new(AtomicUsize::new(0));
+        let adapter = fixture.channel();
+        let channels = isolated_test_registry(adapter.clone());
         let mut task = Box::pin(heartbeat_test_seam::COMPLETED.scope(
             done.clone(),
-            telegram_poll_loop(
-                fixture.channel(),
+            telegram_poll_loop_registered(
+                adapter,
+                channels,
                 registry.clone(),
                 "messages".into(),
                 "actor:receiver".into(),
@@ -14266,10 +14317,13 @@ mod telegram_heartbeat_tests {
             ],
         );
         let done = Arc::new(AtomicUsize::new(0));
+        let adapter = selected.channel();
+        let channels = isolated_test_registry(adapter.clone());
         let mut task = Box::pin(heartbeat_test_seam::COMPLETED.scope(
             done.clone(),
-            telegram_poll_loop(
-                selected.channel(),
+            telegram_poll_loop_registered(
+                adapter,
+                channels,
                 registry.clone(),
                 "messages".into(),
                 "actor:receiver".into(),
@@ -14339,10 +14393,13 @@ mod telegram_heartbeat_tests {
             );
             let cancel = CancellationToken::new();
             let done = Arc::new(AtomicUsize::new(0));
+            let adapter = fixture.channel();
+            let channels = isolated_test_registry(adapter.clone());
             let mut task = Box::pin(heartbeat_test_seam::COMPLETED.scope(
                 done.clone(),
-                telegram_poll_loop(
-                    fixture.channel(),
+                telegram_poll_loop_registered(
+                    adapter,
+                    channels,
                     registry.clone(),
                     "message-tenant".into(),
                     "actor:receiver".into(),
@@ -14447,10 +14504,23 @@ mod telegram_heartbeat_tests {
             KhiveMcpServer::with_packs(writable.clone(), &["kg".into(), "comm".into()]).unwrap();
         let client = Args::parse_from(["mcp"]);
         let daemon = Args::parse_from(["mcp", "--daemon"]);
+        let prepare_and_start = |server: &KhiveMcpServer, args: &Args| {
+            let prepared = prepare_telegram_channel(server, args, is_persistent_daemon(args));
+            assert!(
+                prepared.is_none(),
+                "the constructor probe installs no adapter"
+            );
+            spawn_telegram_channel_loops_if_daemon_registered(
+                server,
+                args,
+                prepared,
+                Arc::default(),
+            );
+        };
         let observed = Arc::new(AtomicUsize::new(0));
         let before = notes(&writable, OPERATIONAL).await;
         heartbeat_test_seam::with_constructor_probe(observed.clone(), || {
-            spawn_telegram_channel_loops_if_daemon(&writable_server, &client);
+            prepare_and_start(&writable_server, &client);
         });
         assert_eq!(
             count(&observed),
@@ -14459,7 +14529,7 @@ mod telegram_heartbeat_tests {
         );
         assert_eq!(notes(&writable, OPERATIONAL).await, before);
         heartbeat_test_seam::with_constructor_probe(observed.clone(), || {
-            spawn_telegram_channel_loops_if_daemon(&writable_server, &daemon);
+            prepare_and_start(&writable_server, &daemon);
         });
         assert_eq!(
             count(&observed),
@@ -14484,7 +14554,7 @@ mod telegram_heartbeat_tests {
         let before = notes(&runtime, OPERATIONAL).await;
         let observed = Arc::new(AtomicUsize::new(0));
         heartbeat_test_seam::with_constructor_probe(observed.clone(), || {
-            spawn_telegram_channel_loops_if_daemon(&server, &daemon);
+            prepare_and_start(&server, &daemon);
         });
         assert_eq!(count(&observed), 0, "read-only comm refuses both loops");
         assert_eq!(notes(&runtime, OPERATIONAL).await, before);
@@ -14562,10 +14632,13 @@ mod telegram_heartbeat_tests {
         );
         let cancel = CancellationToken::new();
         let done = Arc::new(AtomicUsize::new(0));
+        let adapter = fixture.channel();
+        let channels = isolated_test_registry(adapter.clone());
         let mut task = Box::pin(heartbeat_test_seam::COMPLETED.scope(
             done.clone(),
-            telegram_poll_loop(
-                fixture.channel(),
+            telegram_poll_loop_registered(
+                adapter,
+                channels,
                 registry.clone(),
                 "messages".into(),
                 "actor:receiver".into(),
@@ -14741,10 +14814,13 @@ mod telegram_heartbeat_tests {
             );
             let cancel = CancellationToken::new();
             let done = Arc::new(AtomicUsize::new(0));
+            let adapter = fixture.channel();
+            let channels = isolated_test_registry(adapter.clone());
             let mut task = Box::pin(heartbeat_test_seam::COMPLETED.scope(
                 done.clone(),
-                telegram_poll_loop(
-                    fixture.channel(),
+                telegram_poll_loop_registered(
+                    adapter,
+                    channels,
                     registry.clone(),
                     "messages".into(),
                     "actor:receiver".into(),
