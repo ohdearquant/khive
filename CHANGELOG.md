@@ -46,6 +46,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
   renewal (#6563).
+- A profiled entity `search` times each of its stages, per entity kind, under the coordinator's
+  one search profile call, including the backend searches it spawns (#6323).
+- `AGENTS.md` carries the loaded taxonomy generated from `schema()` with the default pack
+  selection, and CI fails when the file and the binary disagree (#6530).
+
+### Fixed
+
+- `knowledge.search`, `knowledge.suggest` and `knowledge.compose` drop an ANN candidate that has no
+  live row in the caller's namespace and keep refilling, instead of counting it under
+  `degraded.hydration_failures`. Auto-compose ranks one cohort of up to 20 candidate domains before
+  it applies `auto_limit` (#6246).
+- The `khive` CLI no longer looks for an npm-installed kernel: it finds `kkernel` through
+  `KKERNEL_BINARY` or the `crates/target` build output, and its not-found message no longer
+  suggests `npm install` (#6260).
+- Brain binding status checks every declared consumer kind, read from the same declaration as the
+  wire names, so a new consumer cannot be left out of it (#6587).
+- The audit event of a `get` records the resolved record UUID as `target_id` and the returned kind
+  as `payload.record_kind`, also when the read named a key, a short id or a name (#6521).
+- A nested dispatch's usage counters (brain profile reads inside recall and compose) are added to
+  the caller's counters, and the nested audit no longer freezes the caller's counts early (#6532).
+- The outbox loop logs each confirmed delivery at the daemon's default level with its channel and
+  attempt count, and its delivery and failure lines no longer carry recipient addresses (#6503).
+- Direct stores and readiness repair create the two indexes comm reads force
+  (`idx_comm_message_thread`, `idx_comm_message_to_actor`), and the serving barrier checks them
+  (#6507).
+- A daemon prepares the schema of every store it serves and checks the forced indexes before its
+  listener binds; a failure names the backend and its schema version (#6952).
+- `knowledge.delete_atoms` removes the deleted atoms' vector rows and records their ANN deletes
+  (#6275).
+- In strict mode, a request refused because the daemon still serves an older configuration keeps
+  `reason=config_mismatch`, names the daemon's reported PID when it has one, and tells the
+  operator to restart that daemon and retry (#6566).
+- `link`, `apply_changeset` and edge restore refuse a `supersedes` edge whose superseded row is a
+  memory in another namespace, unless that is the shared `local` namespace or one the caller owns,
+  the rule `memory.apply_batch` applies (#6962).
 
 ### Breaking (Rust crates)
 
