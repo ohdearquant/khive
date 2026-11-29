@@ -36,7 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is removed, and every define derives again the graph of each id it names, so a failed write is
   healed by the next define. The reply's `graph` names, per id, `written`, `unchanged` or `failed`
   with the reason; the publish stands whatever the graph write does. `known_as` gives an operation
-  type, a step type, a slot or a step names in other vocabularies.
+  type, a step type, a slot or a step names in other vocabularies. Each step listed on a `pins`
+  edge carries the version and digest it pins. The operation pack now requires the `kg` pack and
+  does not load without it.
 
 ### Changed
 
