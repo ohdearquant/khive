@@ -13,6 +13,43 @@ fn target_id_from_args(verb: &str, args: &serde_json::Value) -> Option<uuid::Uui
         .and_then(|s| s.parse::<uuid::Uuid>().ok())
 }
 
+#[derive(serde::Serialize)]
+struct BrainFeedbackBatchAudit {
+    member_count: usize,
+    target_ids: Vec<Option<uuid::Uuid>>,
+}
+
+pub(super) fn enrich_brain_feedback_batch_success(
+    event: &mut Event,
+    request: &GateRequest,
+    response: &Value,
+) {
+    if request.verb != "brain.auto_feedback" {
+        return;
+    }
+    let (Some(items), Some(results)) = (
+        request.args.get("items").and_then(Value::as_array),
+        response.get("results").and_then(Value::as_array),
+    ) else {
+        return;
+    };
+    if items.len() != results.len() {
+        return;
+    }
+    let target_ids = results
+        .iter()
+        .map(|row| {
+            row.get("target_id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse().ok())
+        })
+        .collect();
+    event.payload["feedback_batch"] = serde_json::json!(BrainFeedbackBatchAudit {
+        member_count: results.len(),
+        target_ids,
+    });
+}
+
 /// Build the [`AuditEvent`] for one gate check, masking `deny_reason` before
 /// it can reach either downstream sink.
 ///

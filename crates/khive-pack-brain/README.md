@@ -50,6 +50,15 @@ request(ops="brain.feedback(id=\"<uuid>\", signal=\"useful\")")
 request(ops="brain.auto_feedback(query=\"why\", results=[{\"id\": \"<uuid>\"}], target_id=\"<uuid>\", signal=\"implicit_positive\")")
 ```
 
+For up to 100 judgments, use `brain.auto_feedback(items=[...])`. Each item
+uses the single-result arguments. An optional top-level `namespace` applies
+to every item. The `results` array follows input order and carries the same
+receipt per item. The batch commits feedback atomically. A refusal names the
+item index and leaves the batch's feedback and learning state untouched.
+`items=[]` returns `{"results":[]}` without a feedback write. The top level
+accepts only `items` and an optional `namespace`. Put the single-result fields
+inside each item. `items=null` is refused because `items` must be an array.
+
 To record a serve without a judgment, name the selected result explicitly:
 
 ```text

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `brain.auto_feedback` accepts up to 100 judgments in `items` and commits them in one transaction.
+  Receipts follow input order. A refusal identifies the item and rolls back the batch (#6800).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores
