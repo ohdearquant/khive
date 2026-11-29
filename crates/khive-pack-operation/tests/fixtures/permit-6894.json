@@ -1020,7 +1020,8 @@
             }
           },
           "expect": {
-            "refused": "runtime_error"
+            "refused": "runtime_error",
+            "message": "invalid input: field \"permit number\" is known in vocabulary \"permit desk\" as \"parcel ID\", which already names field \"parcel number\""
           }
         }
       ]

@@ -65,10 +65,15 @@ struct Setup {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(untagged, deny_unknown_fields)]
 enum Expect {
-    Ok(Value),
-    Refused(String),
+    Ok {
+        ok: Value,
+    },
+    Refused {
+        refused: String,
+        message: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -256,23 +261,37 @@ async fn setup_case(store: &Store, fixture: &Fixture, case: &Case) {
         let reply = store.dispatch(&step.verb, args, publish).await;
         let row = &case.row;
         match (&step.expect, reply) {
-            (Expect::Ok(fields), Ok(value)) => {
+            (Expect::Ok { ok: fields }, Ok(value)) => {
                 let mut expected = fields.clone();
                 bind_setup_values(&mut expected, &previous, &fixture.document, row);
                 assert_fields(row, &step.verb, &value, &expected);
                 previous = value;
             }
-            (Expect::Refused(code), Err(error)) => {
+            (
+                Expect::Refused {
+                    refused: code,
+                    message,
+                },
+                Err(error),
+            ) => {
                 let projected = runtime_error_value(error, DomainDisposition::NotCommitted);
                 assert!(
                     projected["kind"] == code.as_str() || projected["code"] == code.as_str(),
                     "{row}: {} expected {code}, got {projected}",
                     step.verb
                 );
+                if let Some(message) = message {
+                    assert_eq!(
+                        projected["message"].as_str(),
+                        Some(message.as_str()),
+                        "{row}: {} refusal message",
+                        step.verb
+                    );
+                }
                 previous = Value::Null;
             }
-            (Expect::Ok(_), Err(error)) => panic!("{row}: {}: {error}", step.verb),
-            (Expect::Refused(code), Ok(_)) => {
+            (Expect::Ok { .. }, Err(error)) => panic!("{row}: {}: {error}", step.verb),
+            (Expect::Refused { refused: code, .. }, Ok(_)) => {
                 panic!("{row}: {} succeeded, expected {code}", step.verb)
             }
         }
@@ -283,9 +302,11 @@ async fn exercise(store: &Store, fixture: &Fixture, case: &Case) {
     let row = &case.row;
     let Some(expected) = &case.expected else {
         let has_assertion = match case.setup.last().map(|step| &step.expect) {
-            Some(Expect::Refused(_)) => true,
-            Some(Expect::Ok(Value::Object(fields))) => !fields.is_empty(),
-            Some(Expect::Ok(_)) => true,
+            Some(Expect::Refused { .. }) => true,
+            Some(Expect::Ok {
+                ok: Value::Object(fields),
+            }) => !fields.is_empty(),
+            Some(Expect::Ok { .. }) => true,
             None => false,
         };
         assert!(has_assertion, "{row}: no observable assertion");
@@ -420,4 +441,19 @@ async fn permit_rows() {
         &["6894-1", "6894-2", "6894-3", "6894-9"],
     )
     .await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6894-9: forms.load refusal message")]
+async fn permit_alias_clash_rejects_a_different_forms_refusal() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/permit-6894.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6894-9")
+        .unwrap();
+    let step = fixture.cases[index].setup.last_mut().unwrap();
+    step.args["document"]["fields"][0]["known_as"][0]["vocabulary"] = json!("vocabulary");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
 }
