@@ -865,6 +865,12 @@ class CiMatrixWorkflowTests(unittest.TestCase):
                     self.UBUNTU,
                 )
 
+    def test_own_app_branch_pull_requests_run_the_linux_shards_only(self):
+        self.assertEqual(
+            self.matrix_for("pull_request", "app/fix-frontier-order", "ohdearquant/khive"),
+            self.UBUNTU,
+        )
+
     def test_other_pull_requests_keep_the_macos_lane(self):
         expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
         for head_ref, head_repo in [
@@ -872,6 +878,10 @@ class CiMatrixWorkflowTests(unittest.TestCase):
             ("feature/codex/x", "ohdearquant/khive"),
             ("feature/split/x", "ohdearquant/khive"),
             ("splitter/x", "ohdearquant/khive"),
+            ("application/x", "ohdearquant/khive"),
+            ("feature/app/x", "ohdearquant/khive"),
+            ("app/some-change", "contributor/khive"),
+            ("app/some-change", None),
             ("documents/x", "ohdearquant/khive"),
             ("codex/some-change", "contributor/khive"),
             ("codex/some-change", None),
