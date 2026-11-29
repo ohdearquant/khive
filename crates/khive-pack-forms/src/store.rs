@@ -786,7 +786,7 @@ impl Writes {
                 failed_op_index,
                 failure,
             }) => Err(invalid(format!(
-                "the forms write rolled back at operation {failed_op_index} and wrote nothing: {failure:?}"
+                "the forms write rolled back at operation {failed_op_index} and wrote nothing: {failure}"
             ))),
             Ok(AtomicRunOutcome::Committed { post_commit }) => {
                 let index_warning =
