@@ -72,7 +72,7 @@ const EXPECTED: &[(&str, &str, &str, &str, usize)] = &[
     ),
     (
         "khive-runtime/src/atomic_prepare/index_purge.rs",
-        "vector_purge_statements",
+        "build_vector_purge_statements",
         "DELETE",
         "{quoted}",
         1,
