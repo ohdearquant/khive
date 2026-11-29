@@ -577,6 +577,86 @@ async fn memory_list_filters_before_offset_and_all_cursor_boundaries() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+async fn memory_list_skips_adjacency_for_pages_rejected_by_residual_filters() {
+    let (runtime, registry) = fixture();
+    let mut notes: Vec<_> = (0..208)
+        .map(|index| {
+            note(
+                index,
+                "local",
+                Some(format!("residual/{:03}", 208 - index)),
+                true,
+            )
+        })
+        .collect();
+    for candidate in &mut notes[205..] {
+        candidate.properties.as_mut().unwrap()["read"] = json!(true);
+    }
+    let source = note(500_000, "local", None, false);
+    let supersedes = edge(
+        0,
+        "local",
+        source.id,
+        notes[205].id,
+        EdgeRelation::Supersedes,
+    );
+    let expected = [notes[206].id, notes[207].id];
+    notes.push(source);
+    seed(&runtime, "local", notes, vec![supersedes]).await;
+
+    for keyed in [false, true] {
+        for cursor in [false, true] {
+            let mut args = filtered();
+            args["namespace"] = json!("local");
+            args["read"] = json!(true);
+            args["limit"] = json!(1);
+            if keyed {
+                args["key_prefix"] = json!("residual/");
+            }
+            if cursor {
+                args["after"] = json!("");
+            } else {
+                args["offset"] = json!(0);
+            }
+            let observation = runtime
+                .backend()
+                .pool()
+                .observe_test_statement_starts(64)
+                .unwrap();
+            let page = registry.dispatch("list", args.clone()).await.unwrap();
+            let graph_reads = observation
+                .started_statements()
+                .unwrap()
+                .into_iter()
+                .filter(|statement| {
+                    statement.readonly
+                        && statement
+                            .sql
+                            .contains("FROM requested CROSS JOIN graph_edges AS edges")
+                })
+                .count();
+            drop(observation);
+            assert_eq!(graph_reads, 1, "keyed={keyed}, cursor={cursor}");
+            assert_eq!(ids(rows(&page)), expected[..1]);
+            assert_eq!(page["has_more"], true);
+            assert!(page.get("scan_incomplete").is_none());
+
+            if cursor {
+                assert!(page["next_after"].is_string());
+                args["after"] = page["next_after"].clone();
+            } else {
+                assert!(page.get("next_after").is_none());
+                args["offset"] = json!(1);
+            }
+            let last = registry.dispatch("list", args).await.unwrap();
+            assert_eq!(ids(rows(&last)), expected[1..]);
+            assert_eq!(last["has_more"], false);
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn memory_list_scan_cap_discloses_and_resumes_past_excluded_rows() {
     let (runtime, registry) = fixture();
     let notes = seeded_walk(&runtime, 10_001, 2).await;
@@ -619,6 +699,94 @@ async fn memory_list_scan_cap_discloses_and_resumes_past_excluded_rows() {
         }
     }
     assert_eq!(snapshot(&runtime).await, before);
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn memory_list_offset_seek_matches_raw_offset_at_scan_ceiling() {
+    let runtime = runtime("main", &["empty"]);
+    let registry = registry(&runtime, &["empty"]);
+    // An extra, empty visible namespace selects legacy OFFSET against the
+    // same notes and edges. An explicit local scope selects the SQL seek.
+    let kept = [0, 199, 200, 9_997, 9_998, 10_000, 10_001, 10_002, 10_003];
+    let id = |index: usize| Uuid::from_u128(index as u128 + 1);
+    let source = note(500_000, "local", None, false);
+    let edges = (0..10_004)
+        .filter(|index| !kept.contains(index))
+        .map(|index| {
+            edge(
+                index,
+                "local",
+                source.id,
+                id(index),
+                EdgeRelation::Supersedes,
+            )
+        })
+        .collect();
+    let mut notes: Vec<_> = (0..10_004)
+        .map(|index| {
+            let mut candidate = note(index, "local", None, true);
+            // The first raw page ends in a tie. Later pages also cross into
+            // older creation times, exercising both halves of the seek.
+            candidate.created_at -= (index / 333) as i64;
+            candidate.updated_at = candidate.created_at;
+            candidate
+        })
+        .collect();
+    notes.push(source);
+    seed(&runtime, "local", notes, edges).await;
+    registry
+        .dispatch("delete", json!({"id": id(9_997)}))
+        .await
+        .unwrap();
+
+    for (offset, limit, expected, incomplete) in [
+        (0, 2, &[0, 199][..], Value::Null),
+        (2, 2, &[200, 9_998][..], Value::Null),
+        (2, 4, &[200, 9_998, 10_000][..], json!(true)),
+    ] {
+        let mut args = filtered();
+        args["offset"] = json!(offset);
+        args["limit"] = json!(limit);
+        let mut local_args = args.clone();
+        local_args["namespace"] = json!("local");
+        let observation = runtime
+            .backend()
+            .pool()
+            .observe_test_statement_starts(1_024)
+            .unwrap();
+        let fast = registry.dispatch("list", local_args).await.unwrap();
+        let started = observation.started_statements().unwrap();
+        drop(observation);
+        assert!(started
+            .iter()
+            .any(|statement| statement.sql.contains(" AND id > ")));
+        let observation = runtime
+            .backend()
+            .pool()
+            .observe_test_statement_starts(1_024)
+            .unwrap();
+        let old = registry.dispatch("list", args).await.unwrap();
+        let started = observation.started_statements().unwrap();
+        drop(observation);
+        assert!(started.iter().any(|statement| statement
+            .sql
+            .contains(" ORDER BY created_at DESC, id ASC LIMIT ")
+            && statement.sql.contains(" OFFSET ")));
+        assert!(!started
+            .iter()
+            .any(|statement| statement.sql.contains(" AND id > ")));
+
+        let expected: Vec<_> = expected.iter().copied().map(id).collect();
+        assert_eq!(ids(rows(&old)), expected, "legacy page {offset}/{limit}");
+        assert_eq!(ids(rows(&fast)), expected, "seek page {offset}/{limit}");
+        assert_eq!(fast["scan_incomplete"], incomplete);
+        assert_eq!(fast["has_more"], true);
+        assert_eq!(fast, old);
+        for refused in [198, 9_997, 9_999, 10_001] {
+            assert!(!ids(rows(&fast)).contains(&id(refused)));
+        }
+    }
 }
 
 #[tokio::test]

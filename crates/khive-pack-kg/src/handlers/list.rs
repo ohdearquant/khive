@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use khive_runtime::{KhiveRuntime, MailboxView, NamespaceToken, RuntimeError, VerbRegistry};
-use khive_storage::note::Note;
+use khive_storage::note::{Note, NoteSeekAfter};
 use khive_storage::types::{Edge, PageRequest, SqlStatement, SqlValue};
 use khive_storage::EntityFilter;
 
@@ -769,20 +769,24 @@ impl KgPack {
                                     scan_limit,
                                 )
                                 .await?;
-                            let superseded =
-                                super::note_list::superseded_note_ids(runtime, token, &p, &page)
-                                    .await?;
-                            if page.is_empty() {
+                            let empty = page.is_empty();
+                            let rows = super::note_list::note_page_matches(
+                                runtime,
+                                token,
+                                p.exclude_superseded,
+                                page,
+                                |note| note_matches_list_filters(note, &p, token, &mailbox_view),
+                            )
+                            .await?;
+                            if empty {
                                 break false;
                             }
-                            for note in page {
+                            for (note, matched) in rows {
                                 scanned = scanned.saturating_add(1);
                                 if mailbox_view.permits_message_note(token, &note) {
                                     last_scanned = Some(note.id);
                                 }
-                                if !superseded.contains(&note.id)
-                                    && note_matches_list_filters(&note, &p, token, &mailbox_view)
-                                {
+                                if matched {
                                     collected.push(note);
                                     if collected.len() >= target {
                                         break;
@@ -862,31 +866,45 @@ impl KgPack {
                 let mut scan_incomplete = false;
                 let notes: Vec<_> = if has_note_filter {
                     let mut collected: Vec<_> = Vec::new();
-                    let mut db_offset: u32 = 0;
+                    let mut scanned: u32 = 0;
+                    let mut filter = filter;
+                    // Only the single-namespace supersession scan seeks by the
+                    // default created_at DESC, id ASC order from note_filter.
+                    // Message filters and multi-namespace merges retain offset paging.
+                    let seek = p.exclude_superseded && token.visible_namespaces().len() == 1;
                     // One past the page, so a full page is distinguishable
                     // from a complete one. The extra match is dropped below.
                     let target_after_skip = offset as usize + limit as usize + 1;
                     loop {
-                        let remaining_scan =
-                            MAX_SCAN_TOTAL.saturating_sub(db_offset).min(PAGE_SIZE);
+                        let remaining_scan = MAX_SCAN_TOTAL.saturating_sub(scanned).min(PAGE_SIZE);
                         if remaining_scan == 0 {
                             scan_incomplete = true;
                             break;
                         }
+                        let db_offset = if seek { 0 } else { scanned };
                         let page = runtime
                             .list_notes_filtered(token, filter.clone(), remaining_scan, db_offset)
                             .await?;
-                        let superseded =
-                            super::note_list::superseded_note_ids(runtime, token, &p, &page)
-                                .await?;
                         let fetched = page.len() as u32;
-                        for note in page {
-                            if note.deleted_at.is_some() {
-                                continue;
-                            }
-                            if !superseded.contains(&note.id)
-                                && note_matches_list_filters(&note, &p, token, &mailbox_view)
-                            {
+                        if seek {
+                            filter.after = page.last().map(|note| NoteSeekAfter {
+                                created_at: note.created_at,
+                                id: note.id,
+                            });
+                        }
+                        let rows = super::note_list::note_page_matches(
+                            runtime,
+                            token,
+                            p.exclude_superseded,
+                            page,
+                            |note| {
+                                note.deleted_at.is_none()
+                                    && note_matches_list_filters(note, &p, token, &mailbox_view)
+                            },
+                        )
+                        .await?;
+                        for (note, matched) in rows {
+                            if matched {
                                 collected.push(note);
                                 if collected.len() >= target_after_skip {
                                     break;
@@ -896,7 +914,7 @@ impl KgPack {
                         if collected.len() >= target_after_skip || fetched < PAGE_SIZE {
                             break;
                         }
-                        db_offset += fetched;
+                        scanned += fetched;
                     }
                     collected
                 } else {
