@@ -1080,6 +1080,13 @@ impl OperationPack {
             .iter()
             .map(|(name, step_type)| (name.clone(), step_type.by.clone()))
             .collect();
+        let required: BTreeSet<String> = loaded
+            .definition
+            .slots
+            .iter()
+            .filter(|slot| slot.required)
+            .map(|slot| slot.name.clone())
+            .collect();
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
         let unit_id = loaded.operation_id.clone();
@@ -1154,27 +1161,37 @@ impl OperationPack {
                             }
                             held.push(reference);
                         }
-                        Payload::Act {
-                            step,
-                            identity: Some(identity),
-                        } => {
+                        Payload::Act { step, identity } => {
                             let by = act_slots.get(step).cloned().unwrap_or_default();
-                            let reference = identity.reference();
                             let held = bound.get(&by).map_or(&[][..], Vec::as_slice);
-                            // A repeating slot is asked of each identity bound there; a slot of
-                            // one identity is asked of the identity bound there, once one is.
-                            let repeats = slots.get(&by).copied().unwrap_or(false);
-                            if (repeats || !held.is_empty()) && !held.contains(&reference) {
+                            // A step asked of a required slot waits for that slot to be bound,
+                            // so its act waits too. A binding earlier in this call counts.
+                            if held.is_empty() && required.contains(&by) {
                                 return Err(refuse(
                                     &unit_verb,
                                     Refusal::new(
-                                        "act_identity_unbound",
-                                        format!("{reference} is not bound to slot {by}, which step {step} is asked of"),
+                                        "act_slot_unbound",
+                                        format!("{}: step {step} is asked of slot {by}, which nobody is bound to yet", item.key),
                                     ),
                                 ));
                             }
+                            if let Some(identity) = identity {
+                                let reference = identity.reference();
+                                // A repeating slot is asked of each identity bound there; a slot of
+                                // one identity is asked of the identity bound there, once one is.
+                                let repeats = slots.get(&by).copied().unwrap_or(false);
+                                if (repeats || !held.is_empty()) && !held.contains(&reference) {
+                                    return Err(refuse(
+                                        &unit_verb,
+                                        Refusal::new(
+                                            "act_identity_unbound",
+                                            format!("{reference} is not bound to slot {by}, which step {step} is asked of"),
+                                        ),
+                                    ));
+                                }
+                            }
                         }
-                        Payload::Act { .. } | Payload::Fact { .. } => {}
+                        Payload::Fact { .. } => {}
                     }
                     insert_record(&mut *writer, &unit_id, &namespace, next, item, now).await?;
                     recorded.push(json!({"key": item.key, "sequence": next, "replayed": false}));

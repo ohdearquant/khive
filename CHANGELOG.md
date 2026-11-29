@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `operation.record` refuses an act on a step whose required slot nobody has bound as
+  `act_slot_unbound`, where it used to record the act and read the step done. A binding earlier
+  in the same call counts (#6899).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a

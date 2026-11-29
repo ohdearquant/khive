@@ -14,6 +14,8 @@ removed, and a caller key makes a retry land once.
 `operation.frontier` reads, as of a time, every act owed now and who supplies it, every act
 blocked and what it waits on, and every required slot nobody has bound yet, grouped by
 supplier. A step every rule skips is bypassed, and the steps after it wait on what it waited on.
+An act on a step whose required slot nobody has bound is refused as `act_slot_unbound`; a
+binding earlier in the same call counts.
 
 A slot may name the kind and role of what fills it, with an optional qualifier, or be defined by
 a relation to another slot (`defined_by: {relation, slot}`), such as the party that owns what is
