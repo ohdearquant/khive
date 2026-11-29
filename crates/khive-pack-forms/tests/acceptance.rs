@@ -715,6 +715,56 @@ async fn case_8_export_then_replay_into_an_empty_namespace_is_identical() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn replay_refuses_mismatched_node_keys_before_writing() {
+    let source = Scenario::loaded().await;
+    let original = source.store.call("forms.export", json!({})).await;
+    let target = Store::new();
+    let before = target.call("forms.export", json!({})).await;
+
+    for (node_type, mislabeled_key) in [
+        ("field", "field:unrelated"),
+        ("field_value", "field:unrelated/value:unrelated"),
+    ] {
+        let mut changed = original.clone();
+        let node = changed["nodes"]
+            .as_array_mut()
+            .expect("export nodes")
+            .iter_mut()
+            .find(|node| node["type"] == node_type)
+            .expect("export includes the node type");
+        let canonical = node["key"].as_str().expect("content key").to_owned();
+        let name = node["name"].as_str().expect("node name").to_owned();
+        node["key"] = json!(mislabeled_key);
+        for edge in changed["edges"].as_array_mut().expect("export edges") {
+            for endpoint in ["source", "target"] {
+                if edge[endpoint].as_str() == Some(canonical.as_str()) {
+                    edge[endpoint] = json!(mislabeled_key);
+                }
+            }
+        }
+
+        let refused = target
+            .refused("forms.replay", json!({"document": changed}))
+            .await;
+        for part in [
+            "replay_key_mismatch".to_owned(),
+            format!("{name:?}"),
+            format!("{mislabeled_key:?}"),
+            format!("{canonical:?}"),
+        ] {
+            assert!(refused.contains(part.as_str()), "{refused}");
+        }
+        assert_eq!(target.call("forms.export", json!({})).await, before);
+    }
+
+    let replayed = target
+        .call("forms.replay", json!({"document": original.clone()}))
+        .await;
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    assert_eq!(target.call("forms.export", json!({})).await, original);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn case_9_depends_on_from_an_item_to_a_form_is_refused_with_the_allowed_pairs() {
     let scenario = Scenario::loaded().await;
     let store = &scenario.store;

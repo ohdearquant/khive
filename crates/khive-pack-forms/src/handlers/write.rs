@@ -18,9 +18,9 @@ use super::views::{field_reply, nearest};
 use super::Ctx;
 use crate::store::{
     aliases, document_type_key, field_name_key, form_key, invalid, is_general, is_system,
-    known_as_of, known_as_pairs, known_as_value, label, pending_premise, pending_premises, prop,
-    prop_text, props, quoted_names, scalar, strings, type_of, wordings, Graph, Writes,
-    GRAPH_RELATIONS,
+    known_as_of, known_as_pairs, known_as_value, label, node_content_key, pending_premise,
+    pending_premises, prop, prop_text, props, quoted_names, scalar, strings, type_of, wordings,
+    Graph, Writes, GRAPH_RELATIONS,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -2103,6 +2103,22 @@ pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     }))
 }
 
+fn check_replay_key(
+    name: &str,
+    supplied: &str,
+    computed: Option<String>,
+) -> Result<(), RuntimeError> {
+    match computed {
+        Some(key) if key == supplied => Ok(()),
+        Some(key) => Err(invalid(format!(
+            "replay_key_mismatch: node {name:?} has supplied key {supplied:?}, recomputed key {key:?}"
+        ))),
+        None => Err(invalid(format!(
+            "replay_key_mismatch: node {name:?} has supplied key {supplied:?}, but its content key cannot be computed"
+        ))),
+    }
+}
+
 /// forms.replay: rebuild an exported graph in one transaction.
 pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
@@ -2131,19 +2147,6 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
             return Err(invalid(format!("the document lists node {key} twice")));
         }
     }
-    if !clashes.is_empty() {
-        clashes.sort();
-        return Err(invalid(format!(
-            "{} node(s) of the document are already present, nothing was written: {}",
-            clashes.len(),
-            clashes
-                .iter()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
     let id_of = |key: &str| -> Result<Uuid, RuntimeError> {
         ids.get(key).copied().ok_or_else(|| {
             invalid(format!(
@@ -2153,15 +2156,22 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
     };
 
     let mut writes = Writes::new(ctx.token);
+    let mut fields = HashMap::new();
+    let mut field_values = Vec::new();
     for node in nodes {
         let node = params::entry(node, "node")?;
-        let key = params::text(node, "key")?;
+        let key = node
+            .get("key")
+            .and_then(scalar)
+            .ok_or_else(|| invalid("key is required"))?;
         let entity_type = params::text(node, "type")?;
         if !vocab::ALL_TYPES.contains(&entity_type.as_str()) {
             return Err(invalid(format!(
                 "node {key} has type \"{entity_type}\", not a forms type"
             )));
         }
+        let id = id_of(key.trim())?;
+        let name = params::text(node, "name")?;
         let mut properties = params::object(node, "properties")?
             .cloned()
             .unwrap_or_default();
@@ -2175,24 +2185,72 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
         // A field's names in vocabularies are keys as well as a property.
         if entity_type == FIELD {
             for (vocabulary, name) in known_as_pairs(properties.get("known_as")) {
-                writes.add_key(id_of(&key)?, field_name_key(&vocabulary, &name));
+                writes.add_key(id, field_name_key(&vocabulary, &name));
             }
         }
+        if entity_type != FIELD_VALUE {
+            check_replay_key(
+                &name,
+                &key,
+                node_content_key(&entity_type, &name, |key| properties.get(key), || None),
+            )?;
+        }
         writes.create_entity_with_id(
-            id_of(&key)?,
+            id,
             &entity_type,
-            &params::text(node, "name")?,
+            &name,
             params::opt_text(node, "description")?.as_deref(),
             properties,
         )?;
+        match entity_type.as_str() {
+            FIELD => {
+                fields.insert(id, name);
+            }
+            FIELD_VALUE => field_values.push((id, name, key)),
+            _ => {}
+        }
     }
+    // Export chooses the first containing field by name (UUID only breaks ties).
+    let mut parent_fields = HashMap::<Uuid, &str>::new();
     for edge in edges {
         let edge = params::entry(edge, "edge")?;
-        writes.link(
-            id_of(&params::text(edge, "source")?)?,
-            relation_named(&params::text(edge, "relation")?)?,
-            id_of(&params::text(edge, "target")?)?,
-        );
+        let source = id_of(&params::text(edge, "source")?)?;
+        let relation = relation_named(&params::text(edge, "relation")?)?;
+        let target = id_of(&params::text(edge, "target")?)?;
+        if relation == EdgeRelation::Contains {
+            if let Some(name) = fields.get(&source).map(String::as_str) {
+                parent_fields
+                    .entry(target)
+                    .and_modify(|held| *held = (*held).min(name))
+                    .or_insert(name);
+            }
+        }
+        writes.link(source, relation, target);
+    }
+    for (id, name, key) in field_values {
+        check_replay_key(
+            &name,
+            &key,
+            node_content_key(
+                FIELD_VALUE,
+                &name,
+                |_| None,
+                || parent_fields.get(&id).copied(),
+            ),
+        )?;
+    }
+    if !clashes.is_empty() {
+        clashes.sort();
+        return Err(invalid(format!(
+            "{} node(s) of the document are already present, nothing was written: {}",
+            clashes.len(),
+            clashes
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
     }
     for entry in log {
         let entry = params::entry(entry, "log entry")?;
