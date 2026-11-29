@@ -161,7 +161,7 @@ fn injected_failure_statement(label: &str) -> PlanStatement {
 }
 
 #[cfg(any(test, feature = "fault-injection"))]
-fn maybe_inject_fts_failure(namespace: &str, label: &str) -> Option<PlanStatement> {
+pub(crate) fn maybe_inject_fts_failure(namespace: &str, label: &str) -> Option<PlanStatement> {
     crate::operations::consume_fts_fail_fault(namespace).then(|| injected_failure_statement(label))
 }
 #[cfg(not(any(test, feature = "fault-injection")))]

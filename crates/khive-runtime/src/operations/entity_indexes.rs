@@ -1,9 +1,9 @@
-//! Required synchronous index effects for admitted entity candidates.
+//! Required synchronous index effects for entity write plans.
 
 use super::*;
 
 impl KhiveRuntime {
-    /// Prepare required index effects before an admitted entity takes its writer.
+    /// Prepare required index effects before an entity write takes its writer.
     /// Bulk and direct structural ingest deliberately defer dense vectors.
     pub(crate) async fn prepare_admitted_entity_indexes(
         &self,
@@ -49,18 +49,20 @@ impl KhiveRuntime {
         let model_metadata = models
             .iter()
             .map(|name| {
-                self.vector_model_metadata(name)
-                    .map(|(name, dimensions)| (crate::config::sanitize_key(&name), dimensions))
+                self.vector_model_metadata(name).map(|(name, dimensions)| {
+                    let table_key = crate::config::sanitize_key(&name);
+                    (table_key, name, dimensions)
+                })
             })
             .collect::<RuntimeResult<Vec<_>>>()?;
         let model_specs: Vec<_> = model_metadata
             .iter()
-            .map(|(key, dimensions)| (key.as_str(), *dimensions))
+            .map(|(key, _, dimensions)| (key.as_str(), *dimensions))
             .collect();
         if !model_specs.is_empty() {
             self.backend().ensure_vector_tables(&model_specs)?;
         }
-        for (model, (table_key, dimensions)) in models.iter().zip(model_metadata.iter()) {
+        for (model, (table_key, stored_model, dimensions)) in models.iter().zip(&model_metadata) {
             let outcome = self
                 .embed_document_with_model_outcome_for_token(token, model, &document.body)
                 .await?;
@@ -82,7 +84,7 @@ impl KhiveRuntime {
                     entity.id,
                     SubstrateKind::Entity,
                     "entity.body",
-                    model,
+                    stored_model,
                     &outcome.vector,
                     "entity-finalizer-vector",
                     Some(AffectedRowGuard::exactly(1)),

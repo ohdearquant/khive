@@ -122,8 +122,9 @@ pub(super) static FTS_SEARCH_FAIL_NS: std::sync::Mutex<Option<String>> =
 /// are already committed in one unit.
 ///
 /// The next `create_note` or `create_entity` call whose namespace equals `ns` returns
-/// an injected error at the FTS upsert step (after the row is committed), then disarms
-/// — only that namespace's entry is consumed. The arm is process-wide and thread
+/// an injected error at the FTS step, then disarms. A keyed entity create fails
+/// that step inside its write transaction. Only the matched namespace's entry is
+/// consumed. The arm is process-wide and thread
 /// independent: it may be set from one OS thread and consumed by a `create_note`/
 /// `create_entity` call running on another (e.g. inside `tokio::spawn`). Concurrent
 /// arms of distinct namespaces do not interfere with each other.

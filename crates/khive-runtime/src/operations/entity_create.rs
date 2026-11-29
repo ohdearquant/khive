@@ -897,13 +897,39 @@ impl KhiveRuntime {
                 });
             }
             statements.extend(super::entity_aliases::unguarded(alias_statements));
+            // A keyed replay can observe the holder as soon as the claim commits.
+            // Publish the required indexes in that same transaction so a failed
+            // index write cannot leave a replay pointing at a compensated row.
+            let embedding_report = if key.is_some() {
+                let (indexes, report) = self
+                    .prepare_admitted_entity_indexes(token, &entity, &[], true)
+                    .await?;
+                #[cfg(any(test, feature = "fault-injection"))]
+                statements.extend(crate::atomic_message::maybe_inject_fts_failure(
+                    ns,
+                    "injected FTS failure",
+                ));
+                statements.extend(indexes);
+                Some(report)
+            } else {
+                None
+            };
             let plan = AddEntityPlan {
                 entity_id: entity.id,
                 statements,
                 post_commit: PostCommitEffect::None,
             };
             match run_atomic_unit(self.sql().as_ref(), vec![AtomicOpPlan::AddEntity(plan)]).await {
-                Ok(AtomicRunOutcome::Committed { .. }) => {}
+                Ok(AtomicRunOutcome::Committed { .. }) => {
+                    if let Some(report) = embedding_report {
+                        let degradations = self.record_created_entity_event(token, &entity).await;
+                        return Ok(EntityCreateWrite::Written(
+                            Box::new(entity),
+                            report,
+                            degradations,
+                        ));
+                    }
+                }
                 Ok(AtomicRunOutcome::RolledBack {
                     failure:
                         AtomicOpFailure::GuardFailed {
