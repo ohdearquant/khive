@@ -900,3 +900,237 @@ async fn canonical_restore_requires_the_caller_restore_grant() {
             .is_none());
     }
 }
+
+#[tokio::test]
+async fn approved_supersede_onto_owned_foreign_memory_applies_without_declared_ownership() {
+    let runtime = KhiveRuntime::new(khive_runtime::RuntimeConfig {
+        db_path: None,
+        packs: vec!["kg".into()],
+        brain_profile: None,
+        actor_id: Some("ownership-proposer".into()),
+        events_split: None,
+        ..khive_runtime::RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_actor_id(Some("ownership-proposer".into()));
+    builder.register(crate::KgPack::new(runtime.clone()));
+    let registry = builder.build().unwrap();
+    runtime.install_edge_rules(registry.all_edge_rules());
+    // Both callers declare ownership of `other`, so a direct write may name
+    // a memory there; an approved proposal applies with that list cleared.
+    let identity = |actor: &str| RequestIdentity {
+        namespace: "local".into(),
+        actor_id: Some(actor.into()),
+        visible_namespaces: vec!["other".into()],
+        owned_namespaces: vec!["other".into()],
+        ..Default::default()
+    };
+    let local = runtime
+        .authorize(khive_runtime::Namespace::local())
+        .unwrap();
+    let other = runtime
+        .authorize(khive_runtime::Namespace::parse("other").unwrap())
+        .unwrap();
+    let memory = |content: &str| {
+        khive_storage::Note::new("local", "memory", content)
+            .with_properties(json!({"label": "carrier"}))
+    };
+    let (link_carrier, legacy_carrier, update_carrier) = (
+        memory("link carrier"),
+        memory("legacy carrier"),
+        memory("update carrier"),
+    );
+    let foreign = khive_storage::Note::new("other", "memory", "memory in other");
+    let (link_id, legacy_id, update_id, foreign_id) = (
+        link_carrier.id,
+        legacy_carrier.id,
+        update_carrier.id,
+        foreign.id,
+    );
+    for note in [link_carrier, legacy_carrier, update_carrier] {
+        runtime
+            .notes(&local)
+            .unwrap()
+            .upsert_note(note)
+            .await
+            .unwrap();
+    }
+    runtime
+        .notes(&other)
+        .unwrap()
+        .upsert_note(foreign)
+        .await
+        .unwrap();
+
+    let link_op = json!({"op":"link","id":Uuid::new_v4(),"namespace":"local",
+        "source":link_id,"target":foreign_id,"relation":"supersedes","weight":1.0,
+        "properties":{}});
+    let update_op = json!({"op":"update","target_id":update_id,
+        "patch":{"target":"note","properties":{"label":"carrier","supersedes":foreign_id}},
+        "preimage":{"target":"note","properties":{"label":"carrier"}}});
+    let canonical = |op: &Value| {
+        json!({"kind":"canonical","schema_version":khive_changeset::CURRENT_SCHEMA_VERSION,
+            "delta":delta(std::slice::from_ref(op))})
+    };
+    let edges = |source: Uuid| {
+        let (runtime, local) = (&runtime, &local);
+        async move {
+            runtime
+                .list_edges(
+                    local,
+                    khive_runtime::EdgeListFilter {
+                        source_id: Some(source),
+                        target_id: Some(foreign_id),
+                        ..Default::default()
+                    },
+                    10,
+                    0,
+                )
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+    let supersedes = |id: Uuid| {
+        let (runtime, local) = (&runtime, &local);
+        async move {
+            runtime
+                .notes(local)
+                .unwrap()
+                .get_note(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .properties
+                .and_then(|properties| properties.get("supersedes").cloned())
+        }
+    };
+
+    let mut admitted = Vec::new();
+    for (label, changeset) in [
+        ("canonical link op", canonical(&link_op)),
+        ("canonical properties update", canonical(&update_op)),
+        (
+            "legacy add_edge",
+            json!({"kind":"add_edge","source":legacy_id,"target":foreign_id,
+                "relation":"supersedes","weight":1.0}),
+        ),
+    ] {
+        let proposed = registry
+            .dispatch_with_identity(
+                "propose",
+                json!({"title":"Owned supersede",
+                    "description":"Supersede a memory in an owned namespace",
+                    "changeset":changeset}),
+                Some(identity("ownership-proposer")),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label} proposes: {error:?}"));
+        let proposal_id = Uuid::parse_str(proposed["id"].as_str().unwrap()).unwrap();
+        let reviewed = registry
+            .dispatch_with_identity(
+                "review",
+                json!({"id": proposal_id, "decision": "approve"}),
+                Some(identity("ownership-reviewer")),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label} review: {error:?}"));
+        assert_eq!(reviewed["decision"], "approve", "{label}");
+        let row = crate::projection_worker::ProposalsProjectionWorker::new(runtime.clone())
+            .get_proposal_row(&local, proposal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if row.status != "approved" {
+            admitted.push((label, row.status.clone()));
+            continue;
+        }
+        let failures: Vec<String> = runtime
+            .events(&local)
+            .unwrap()
+            .query_events(
+                khive_storage::EventFilter {
+                    kinds: vec![khive_types::EventKind::ProposalApplied],
+                    payload_proposal_id: Some(proposal_id),
+                    ..Default::default()
+                },
+                khive_storage::PageRequest {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|event| {
+                let applied: khive_types::ProposalAppliedPayload =
+                    serde_json::from_value(event.payload).unwrap();
+                match applied.result {
+                    khive_types::ApplyResult::Failed { error, .. } => error,
+                    other => panic!("{label} recorded {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "{label}: {failures:?}");
+        // A refused canonical link records only the refused operation; the
+        // direct controls below show each operation passes with ownership kept.
+        match label {
+            "canonical link op" => {
+                assert_eq!(failures[0], "canonical operation 0 refused", "{label}")
+            }
+            "canonical properties update" => assert_eq!(
+                failures[0],
+                "conflict: The memory row properties.supersedes names is in namespace other. \
+                 A supersede may name only a memory row in the carrier's namespace, in the \
+                 shared namespace local, or in a namespace the caller owns, as \
+                 memory.apply_batch requires.",
+                "{label}"
+            ),
+            _ => assert!(
+                failures[0].contains("the memory row a supersedes edge names"),
+                "{label}: {failures:?}"
+            ),
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "approved_supersede_applied_with_declared_ownership: {admitted:?}"
+    );
+    for source in [link_id, legacy_id] {
+        assert_eq!(edges(source).await, 0);
+    }
+    assert_eq!(supersedes(update_id).await, None);
+
+    // Control: the same writes made directly by the owning caller are admitted.
+    let reviewer = || Some(identity("ownership-reviewer"));
+    registry
+        .dispatch_with_identity(
+            "apply_changeset",
+            json!({"delta": delta(std::slice::from_ref(&link_op))}),
+            reviewer(),
+        )
+        .await
+        .expect("control: a direct canonical link op by the owner");
+    registry
+        .dispatch_with_identity(
+            "apply_changeset",
+            json!({"delta": delta(std::slice::from_ref(&update_op))}),
+            reviewer(),
+        )
+        .await
+        .expect("control: a direct canonical properties update by the owner");
+    registry
+        .dispatch_with_identity(
+            "link",
+            json!({"source_id": legacy_id, "target_id": foreign_id, "relation": "supersedes"}),
+            reviewer(),
+        )
+        .await
+        .expect("control: a direct link by the owner");
+    for source in [link_id, legacy_id] {
+        assert_eq!(edges(source).await, 1);
+    }
+    assert_eq!(supersedes(update_id).await, Some(json!(foreign_id)));
+}
