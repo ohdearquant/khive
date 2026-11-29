@@ -26,6 +26,33 @@ fn a_form_reference_reaches_the_threshold_only_with_its_separators() {
     assert!(shannon_entropy(whole.as_bytes()) >= ENTROPY_THRESHOLD);
     let joined: String = whole.split([':', '@']).collect();
     assert!(shannon_entropy(joined.as_bytes()) < ENTROPY_THRESHOLD);
+    for reference in FORM_REFERENCES {
+        assert!(is_low_entropy_form_reference(reference));
+    }
+}
+
+#[test]
+fn form_reference_parts_preserve_caller_supplied_fields() {
+    for (key, expected) in [
+        (
+            "form:permit@current/section:cover page",
+            ["permit", "current", "", "cover page"],
+        ),
+        (
+            "form:permit@current/item:1:applicant",
+            ["permit", "current", "1", "applicant"],
+        ),
+        (
+            "form:permit@current/rule:2:attach a copy",
+            ["permit", "current", "2", "attach a copy"],
+        ),
+        (
+            "form:permit@current/subject:filing party",
+            ["permit", "current", "", "filing party"],
+        ),
+    ] {
+        assert_eq!(form_reference_parts(key), Some(expected));
+    }
 }
 
 #[test]

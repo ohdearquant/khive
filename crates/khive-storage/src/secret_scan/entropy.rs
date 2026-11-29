@@ -267,6 +267,42 @@ fn is_high_entropy_part(part: &str) -> bool {
     part.len() >= MIN_ENTROPY_LEN && shannon_entropy(part.as_bytes()) >= ENTROPY_THRESHOLD
 }
 
+fn form_reference_parts(value: &str) -> Option<[&str; 4]> {
+    let value = value.strip_prefix("form:")?;
+    let (form, child) = value
+        .split_once('/')
+        .map_or((value, None), |(form, child)| (form, Some(child)));
+    let (id, revision) = form.split_once('@')?;
+    if id.is_empty() || revision.is_empty() || revision.contains('@') {
+        return None;
+    }
+    let (position, name) = match child {
+        None => ("", ""),
+        Some(child) => {
+            let (kind, value) = child.split_once(':')?;
+            match kind {
+                "section" | "subject" if !value.is_empty() => ("", value),
+                "item" | "rule" => {
+                    let (position, name) = value.split_once(':')?;
+                    if position.is_empty() || name.is_empty() {
+                        return None;
+                    }
+                    (position, name)
+                }
+                _ => return None,
+            }
+        }
+    };
+    Some([id, revision, position, name])
+}
+
+fn is_low_entropy_form_reference(value: &str) -> bool {
+    form_reference_parts(value).is_some_and(|parts| {
+        let payload: Vec<u8> = parts.into_iter().flat_map(str::bytes).collect();
+        shannon_entropy(&payload) < ENTROPY_THRESHOLD
+    })
+}
+
 /// Match the existing per-run credential checks without changing their order.
 fn credential_run_match(token: &str, hex_exempt: bool) -> Option<(&str, &'static str)> {
     for run in token.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -903,15 +939,21 @@ fn check_entropy_candidate<'a>(
         return None;
     }
 
-    // Step 10: `:` and `@` join the parts of a structured reference such as
-    // `form:<id>@<revision>`, and each one adds a symbol to the token's alphabet. A reference
-    // made of ordinary words can cross ENTROPY_THRESHOLD on those two symbols alone, so a
-    // token holding either is scored part by part instead. A part long and dense enough to
-    // refuse on its own still refuses, which keeps `<id>:<secret>` and `<secret>@<host>`
-    // fail-closed. Only this whole-token score is split: the known-pattern, hex, per-run and
-    // bridge detectors above have already seen the token whole.
+    // Step 10: exclude fixed form-key syntax from the aggregate score. Validated JSON
+    // scalar bounds keep the property name and enclosing syntax out of that score.
     if token.contains([':', '@']) && !token.split([':', '@']).any(is_high_entropy_part) {
-        return None;
+        let value = candidate
+            .scalar
+            .and_then(|scalar| {
+                text.get(
+                    token_offset.max(scalar.value_start)
+                        ..(token_offset + token.len()).min(scalar.end),
+                )
+            })
+            .unwrap_or_else(|| strip_delimiters(token.strip_prefix("form_key=").unwrap_or(token)));
+        if is_low_entropy_form_reference(value) {
+            return None;
+        }
     }
 
     // High-entropy token in trigger context — flag it.

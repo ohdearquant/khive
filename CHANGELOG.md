@@ -66,10 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   null and `form_revisions` is empty (#6948).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
-- The secret gate's entropy check scores a value holding `:` or `@` part by part, so a reference
-  such as `form:<id>@<revision>` beside the word key is no longer refused for the two separators
-  alone. A part long and dense enough to refuse on its own still refuses, and the known-pattern,
-  hex, per-run and URL checks are unchanged (#6863).
+- The secret gate scores recognized form references using all of their caller-supplied fields.
+  This admits ordinary form keys beside a key label while preserving whole-value and URL
+  credential checks (#6863).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
