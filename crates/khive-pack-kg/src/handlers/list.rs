@@ -868,9 +868,9 @@ impl KgPack {
                     let mut collected: Vec<_> = Vec::new();
                     let mut scanned: u32 = 0;
                     let mut filter = filter;
-                    // Only the single-namespace supersession scan seeks by the
-                    // default created_at DESC, id ASC order from note_filter.
-                    // Message filters and multi-namespace merges retain offset paging.
+                    // Supersession in one namespace continues from the last row in
+                    // created_at DESC, id ASC order, including when message filters apply.
+                    // A message filter alone or a multi-namespace scan uses offsets.
                     let seek = p.exclude_superseded && token.visible_namespaces().len() == 1;
                     // One past the page, so a full page is distinguishable
                     // from a complete one. The extra match is dropped below.
