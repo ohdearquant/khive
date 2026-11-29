@@ -315,6 +315,12 @@ impl NamespaceToken {
         self
     }
 
+    /// Keep the request identity and scope while discarding its ownership declarations.
+    /// Approved proposal preparation needs this attenuation under ADR-021 Delta 4.
+    pub fn without_declared_ownership(&self) -> Self {
+        self.clone().with_owned_namespaces(Vec::new())
+    }
+
     /// Return a new token with the same actor but a different namespace.
     /// The Gate namespace metadata is reset to the new primary namespace.
     ///
@@ -333,6 +339,42 @@ impl NamespaceToken {
             .with_process_ref(self.process_ref.clone())
             .with_owned_namespaces(self.owned.clone())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn proposal_attenuation_preserves_request_scope_without_declared_ownership() {
+    let namespace = |name| Namespace::parse(name).unwrap();
+    let token = NamespaceToken::mint_with_visibility(
+        namespace("fixture-write"),
+        vec![namespace("fixture-visible")],
+        ActorRef {
+            kind: "actor".into(),
+            id: "fixture-approver".into(),
+        },
+    )
+    .with_actor_verified(true)
+    .with_gate_namespace(namespace("fixture-gate"))
+    .with_gate_explicit_namespace(Some("fixture-gate".into()))
+    .with_request_id(Some(7))
+    .with_process_ref(Some("fixture-process".into()))
+    .with_owned_namespaces(vec![namespace("fixture-owned")]);
+
+    let approval = token.without_declared_ownership();
+    assert!(token.owns("fixture-owned"));
+    assert!(approval.owned_namespaces().is_empty());
+    assert_eq!(approval.namespace(), token.namespace());
+    assert_eq!(approval.visible_namespaces(), token.visible_namespaces());
+    assert_eq!(approval.actor().kind, token.actor().kind);
+    assert_eq!(approval.actor().id, token.actor().id);
+    assert_eq!(approval.verified_actor(), token.verified_actor());
+    assert_eq!(approval.gate_namespace(), token.gate_namespace());
+    assert_eq!(
+        approval.gate_explicit_namespace(),
+        token.gate_explicit_namespace()
+    );
+    assert_eq!(approval.request_id(), token.request_id());
+    assert_eq!(approval.process_ref(), token.process_ref());
 }
 
 /// Read the optional request-origin process reference without normalization.
