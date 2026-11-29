@@ -301,19 +301,14 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
     let root = find_node(&graph, &spec)?;
 
     let mut reached = vec![root.id];
+    let mut within = HashSet::from([root.id]);
     let mut frontier = vec![root.id];
     for _ in 0..depth {
         let mut next = Vec::new();
         for id in &frontier {
-            for (source, _, target) in graph.edges() {
-                let other = if source == id {
-                    *target
-                } else if target == id {
-                    *source
-                } else {
-                    continue;
-                };
-                if !reached.contains(&other) {
+            for (source, _, target) in graph.incident_edges(*id) {
+                let other = if source == id { *target } else { *source };
+                if within.insert(other) {
                     reached.push(other);
                     next.push(other);
                 }
@@ -321,7 +316,6 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
         }
         frontier = next;
     }
-    let within: HashSet<Uuid> = reached.iter().copied().collect();
     let mut others: Vec<&Entity> = reached[1..]
         .iter()
         .filter_map(|id| graph.get(*id))

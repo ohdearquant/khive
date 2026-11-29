@@ -15,6 +15,9 @@ use khive_types::{EdgeRelation, EntityKind, Id128, Namespace, PropertyValue, Tim
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod graph_tests;
+
 use crate::text::normalize;
 use crate::vocab::{
     self, DOCUMENT_TYPE, FIELD, FIELD_VALUE, FORM, FORM_ISSUER, FORM_ITEM, FORM_RULE, FORM_SECTION,
@@ -219,9 +222,25 @@ pub(crate) fn quoted_names(entities: &[&Entity]) -> String {
 pub(crate) struct Graph {
     nodes: HashMap<Uuid, Entity>,
     edges: Vec<(Uuid, EdgeRelation, Uuid)>,
+    edge_positions: HashMap<Uuid, Vec<usize>>,
 }
 
 impl Graph {
+    fn from_parts(nodes: HashMap<Uuid, Entity>, edges: Vec<(Uuid, EdgeRelation, Uuid)>) -> Self {
+        let mut edge_positions: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        for (position, &(source, _, target)) in edges.iter().enumerate() {
+            edge_positions.entry(source).or_default().push(position);
+            if source != target {
+                edge_positions.entry(target).or_default().push(position);
+            }
+        }
+        Self {
+            nodes,
+            edges,
+            edge_positions,
+        }
+    }
+
     pub(crate) async fn load(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
@@ -276,7 +295,7 @@ impl Graph {
             }
             offset += read;
         }
-        Ok(Self { nodes, edges })
+        Ok(Self::from_parts(nodes, edges))
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Option<&Entity> {
@@ -293,6 +312,18 @@ impl Graph {
 
     pub(crate) fn edges(&self) -> &[(Uuid, EdgeRelation, Uuid)] {
         &self.edges
+    }
+
+    /// Incident rows in the original snapshot order, including parallel edges.
+    pub(crate) fn incident_edges(
+        &self,
+        id: Uuid,
+    ) -> impl Iterator<Item = &(Uuid, EdgeRelation, Uuid)> {
+        self.edge_positions
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(move |&index| &self.edges[index])
     }
 
     fn sorted(&self, ids: impl Iterator<Item = Uuid>) -> Vec<Uuid> {
@@ -315,8 +346,7 @@ impl Graph {
 
     pub(crate) fn out(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
         self.sorted(
-            self.edges
-                .iter()
+            self.incident_edges(id)
                 .filter(|(s, r, _)| *s == id && *r == relation)
                 .map(|(_, _, t)| *t),
         )
@@ -324,8 +354,7 @@ impl Graph {
 
     pub(crate) fn incoming(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
         self.sorted(
-            self.edges
-                .iter()
+            self.incident_edges(id)
                 .filter(|(_, r, t)| *t == id && *r == relation)
                 .map(|(s, _, _)| *s),
         )
@@ -334,9 +363,10 @@ impl Graph {
     /// Both directions, for the symmetric relations.
     pub(crate) fn either(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
         self.sorted(
-            self.out(id, relation)
-                .into_iter()
-                .chain(self.incoming(id, relation)),
+            self.incident_edges(id)
+                .filter_map(|&(source, kind, target)| {
+                    (kind == relation).then_some(if source == id { target } else { source })
+                }),
         )
     }
 
