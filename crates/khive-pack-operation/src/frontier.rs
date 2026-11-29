@@ -285,21 +285,27 @@ fn sought_field<'a>(step: &'a StepRef, need: &'a Requirement) -> (&'a str, Optio
     )
 }
 
-/// Every (field, slot) a step of the type may be found missing, in name order.
-pub(crate) fn sought_inputs(
-    definition: &OperationType,
-    step_types: &HashMap<String, StepType>,
-) -> BTreeSet<(String, Option<String>)> {
-    let mut sought = BTreeSet::new();
-    for step in &definition.steps {
-        let Some(step_type) = step_types.get(&step.name) else {
-            continue;
-        };
-        for need in &step_type.requires {
-            let (field, _) = sought_field(step, need);
-            sought.insert((field.to_owned(), need.slot.clone()));
+/// Every (field, slot) an evaluated frontier finds missing, read from its `input_missing`
+/// items, in name order. Places fill those items and change nothing else in the view, so a view
+/// evaluated without places names exactly the inputs whose places are worth reading.
+pub(crate) fn missing_sought(view: &Value) -> BTreeSet<(String, Option<String>)> {
+    fn walk(value: &Value, sought: &mut BTreeSet<(String, Option<String>)>) {
+        match value {
+            Value::Object(map) => {
+                if map.get("kind").and_then(Value::as_str) == Some("input_missing") {
+                    if let Some(field) = map.get("field").and_then(Value::as_str) {
+                        let slot = map.get("slot").and_then(Value::as_str);
+                        sought.insert((field.to_owned(), slot.map(str::to_owned)));
+                    }
+                }
+                map.values().for_each(|child| walk(child, sought));
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, sought)),
+            _ => {}
         }
     }
+    let mut sought = BTreeSet::new();
+    walk(view, &mut sought);
     sought
 }
 

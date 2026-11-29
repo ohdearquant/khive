@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `operation.frontier` reads the source order and the forms pack only for the inputs the
+  records leave missing. When none is missing it reads neither, and the reply's `source_order` is
+  null and `form_revisions` is empty (#6948).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a
