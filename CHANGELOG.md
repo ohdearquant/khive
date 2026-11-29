@@ -36,7 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is removed, and every define derives again the graph of each id it names, so a failed write is
   healed by the next define. The reply's `graph` names, per id, `written`, `unchanged` or `failed`
   with the reason; the publish stands whatever the graph write does. `known_as` gives an operation
-  type, a step type, a slot or a step names in other vocabularies.
+  type, a step type, a slot or a step names in other vocabularies. Each step listed on a `pins`
+  edge carries the version and digest it pins. The operation pack now requires the `kg` pack and
+  does not load without it.
 - A `[git_write]` actor row takes `identity_proof`. With `installation`, the pull request verbs
   prove the credential's account by the GraphQL `viewer` login, which a GitHub App installation
   credential can read, in place of `GET /user`, which refuses that credential. The login must
@@ -46,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `operation.bind` and `operation.record` read only existing binding payloads when checking
+  identities and use the operation's sequence index to find the next record number (#6899).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a

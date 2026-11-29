@@ -465,6 +465,23 @@ async fn one_caller_key_records_one_row() {
     assert!(refused.contains("caller_key_conflict"), "{refused}");
     let unchanged = store.frontier(&operation, json!({})).await;
     assert_eq!(unchanged["records_applied"], 5);
+
+    let mixed = store
+        .record(
+            &operation,
+            json!([
+                act("request-1", "request", None),
+                {"kind": "fact", "key": "channel", "field": "channel", "value": "paper"}
+            ]),
+        )
+        .await;
+    assert_eq!(
+        mixed["recorded"],
+        json!([
+            {"key": "request-1", "sequence": 5, "replayed": true},
+            {"key": "channel", "sequence": 6, "replayed": false}
+        ])
+    );
 }
 
 #[tokio::test]

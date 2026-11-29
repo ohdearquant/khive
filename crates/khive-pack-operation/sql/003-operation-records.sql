@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS operation_records (
         REFERENCES operation_records (operation_id, sequence)
 );
 
+CREATE INDEX IF NOT EXISTS operation_binding_sequence
+    ON operation_records(operation_id, sequence) WHERE kind = 'binding';
+
 CREATE TRIGGER IF NOT EXISTS operation_records_no_replace
 BEFORE INSERT ON operation_records
 WHEN EXISTS (SELECT 1 FROM operation_records

@@ -632,6 +632,20 @@ jobs:
       - name: macOS PR platform tests
         if: env.CI_SUITE == 'macos-pr' && matrix.shard == 1
         run: ../scripts/ci.sh macos-pr-tests
+      # The workspace MSRV (rust-version) equals the toolchain installed above, so the
+      # locked workspace check in the next step is also the MSRV check. When the CI
+      # toolchain moves past rust-version this step fails: restore a separate job that
+      # checks the workspace on the rust-version toolchain.
+      - name: MSRV equals the CI toolchain
+        if: env.CI_SUITE == 'full' && matrix.shard == 1
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          active=$(rustc --version | cut -d ' ' -f 2)
+          echo "rust-version=${msrv:-unset} rustc=${active:-unset}"
+          if [ -z "$msrv" ] || [ "$msrv" != "$active" ]; then
+            echo "rust-version (${msrv:-unset}) is not the CI toolchain (${active:-unset}): restore a separate MSRV job" >&2
+            exit 1
+          fi
       - name: Lockfile freshness
         if: env.CI_SUITE == 'full' && matrix.shard == 1
         run: ../scripts/ci.sh lockfile
@@ -1881,29 +1895,6 @@ jobs:
             kill "$(cat "$RUNNER_TEMP/minio.pid")" || true
           fi
 
-  msrv-check:
-    name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}MSRV compile check
-    needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: crates
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: msrv-1.95
-      - name: Check workspace on the declared minimum Rust version
-        run: cargo +1.95.0 check --workspace --locked
-
   # Required by ci-gate after the successful main observation week.
   # Sequential feature checks reuse one Linux runner without hiding later failures.
   core-only:
@@ -2436,7 +2427,6 @@ jobs:
       - wasm-parity
       - vamana-portability
       - minio-blob-compat
-      - msrv-check
       - core-only
       - release-checks
       - channel-tests
@@ -2474,7 +2464,7 @@ jobs:
                then ["ci", "khive-py", "kg-editor", "supply-chain", "doc-build",
                      "dependency-review", "coverage-measurement", "coverage-ratchet",
                      "wasm-parity", "vamana-portability", "minio-blob-compat",
-                     "msrv-check", "core-only", "release-checks", "channel-tests",
+                     "core-only", "release-checks", "channel-tests",
                      "s3-blob-tests", "clippy-checks"]
                else [] end) as $docs_lane_skips
             | (.["changed-paths"].outputs.test_scope // "") as $scope
