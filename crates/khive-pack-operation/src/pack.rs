@@ -957,7 +957,7 @@ impl OperationPack {
     async fn record(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
         let operation_id = params.str("operation")?;
         let items = match params.opt_value("items") {
-            Some(Value::Array(items)) if !items.is_empty() => items.clone(),
+            Some(Value::Array(items)) if !items.is_empty() => items,
             Some(Value::Array(_)) => return Err(params.invalid("items must not be empty")),
             Some(_) => return Err(params.invalid("items must be an array")),
             None => return Err(params.invalid("items is required")),
@@ -1088,23 +1088,28 @@ impl OperationPack {
             Box::pin(async move {
                 let rows = writer
                     .query_all(stmt(
-                        include_str!("../sql/records-for-operation.sql"),
+                        include_str!("../sql/bindings-for-append.sql"),
                         vec![text(&unit_id)],
                     ))
                     .await?;
                 let mut bound: HashMap<String, Vec<String>> = HashMap::new();
-                for row in &rows {
-                    if col_text(row, "kind")? != "binding" {
-                        continue;
-                    }
+                for row in rows {
                     let payload: Payload =
-                        serde_json::from_slice(&col_bytes(row, "payload_bytes")?)
+                        serde_json::from_slice(&col_bytes(&row, "payload_bytes")?)
                             .map_err(|e| corrupt(format!("record payload: {e}")))?;
                     if let Payload::Binding { slot, identity } = payload {
                         bound.entry(slot).or_default().push(identity.reference());
                     }
                 }
-                let mut next = rows.len() as i64 + 1;
+                let Some(SqlValue::Integer(mut next)) = writer
+                    .query_scalar(stmt(
+                        include_str!("../sql/next-record-sequence.sql"),
+                        vec![text(&unit_id)],
+                    ))
+                    .await?
+                else {
+                    return Err(corrupt("expected an integer record sequence"));
+                };
                 let mut recorded = Vec::with_capacity(items.len());
                 for item in &items {
                     let held = writer
