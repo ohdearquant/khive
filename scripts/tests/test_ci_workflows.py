@@ -541,15 +541,14 @@ class AggregateGateWorkflowTests(unittest.TestCase):
                        " && !startsWith(github.ref, 'refs/heads/integration/')")
     EVENT_SKIP_JOBS = SCOPED_SKIP_JOBS
     DOCS_LANE_JOBS = {
-        "ci", "khive-py", "kg-editor", "supply-chain", "doc-build",
+        "ci", "check-windows", "khive-py", "kg-editor", "supply-chain", "doc-build",
         "dependency-review", "coverage-measurement", "coverage-ratchet",
         "wasm-parity", "vamana-portability", "minio-blob-compat",
         "msrv-check", "core-only", "release-checks", "channel-tests", "s3-blob-tests",
         "clippy-checks",
     }
-    # The Windows compile check is not a gate dependency, so nothing forgives its skip; the lane skips it to
-    # save the runner, like the gated lane jobs.
-    UNGATED_DOCS_LANE_JOBS = {"check-windows"}
+    # Every job that skips on the documentation lane is a gate dependency, so none is ungated.
+    UNGATED_DOCS_LANE_JOBS = set()
 
     def setUp(self):
         self.workflow = workflow_text("ci.yml")
