@@ -19,8 +19,8 @@ use super::Ctx;
 use crate::store::{
     aliases, document_type_key, field_name_key, form_key, invalid, is_general, is_system,
     known_as_of, known_as_pairs, known_as_value, label, node_content_key, pending_premise,
-    pending_premises, prop, prop_text, props, quoted_names, scalar, strings, type_of, wordings,
-    Graph, Writes, GRAPH_RELATIONS,
+    pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
+    staged_property_text, strings, type_of, wordings, Graph, Writes, GRAPH_RELATIONS,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -2188,11 +2188,17 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
                 writes.add_key(id, field_name_key(&vocabulary, &name));
             }
         }
+        let properties = property_map(properties)?;
         if entity_type != FIELD_VALUE {
             check_replay_key(
                 &name,
                 &key,
-                node_content_key(&entity_type, &name, |key| properties.get(key), || None),
+                node_content_key(
+                    &entity_type,
+                    &name,
+                    |key| properties.get(key).and_then(staged_property_text),
+                    || None,
+                ),
             )?;
         }
         writes.create_entity_with_id(
@@ -2201,7 +2207,7 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
             &name,
             params::opt_text(node, "description")?.as_deref(),
             properties,
-        )?;
+        );
         match entity_type.as_str() {
             FIELD => {
                 fields.insert(id, name);

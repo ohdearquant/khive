@@ -714,6 +714,16 @@ async fn case_8_export_then_replay_into_an_empty_namespace_is_identical() {
     assert!(refused.contains("already present"), "{refused}");
 }
 
+fn replace_replay_edge_endpoints(document: &mut Value, original: &str, replacement: &str) {
+    for edge in document["edges"].as_array_mut().expect("export edges") {
+        for endpoint in ["source", "target"] {
+            if edge[endpoint].as_str() == Some(original) {
+                edge[endpoint] = json!(replacement);
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_refuses_mismatched_node_keys_before_writing() {
     let source = Scenario::loaded().await;
@@ -735,13 +745,7 @@ async fn replay_refuses_mismatched_node_keys_before_writing() {
         let canonical = node["key"].as_str().expect("content key").to_owned();
         let name = node["name"].as_str().expect("node name").to_owned();
         node["key"] = json!(mislabeled_key);
-        for edge in changed["edges"].as_array_mut().expect("export edges") {
-            for endpoint in ["source", "target"] {
-                if edge[endpoint].as_str() == Some(canonical.as_str()) {
-                    edge[endpoint] = json!(mislabeled_key);
-                }
-            }
-        }
+        replace_replay_edge_endpoints(&mut changed, &canonical, mislabeled_key);
 
         let refused = target
             .refused("forms.replay", json!({"document": changed}))
@@ -762,6 +766,41 @@ async fn replay_refuses_mismatched_node_keys_before_writing() {
         .await;
     assert_eq!(replayed["replayed"], true, "{replayed}");
     assert_eq!(target.call("forms.export", json!({})).await, original);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_accepts_the_content_key_of_the_staged_item_order() {
+    let source = Scenario::loaded().await;
+    let mut document = source.store.call("forms.export", json!({})).await;
+    let item = document["nodes"]
+        .as_array_mut()
+        .expect("export nodes")
+        .iter_mut()
+        .find(|node| node["type"] == "form_item")
+        .expect("export includes an item");
+    let original = item["key"].as_str().expect("item key").to_owned();
+    let (form, order_label) = original.split_once("/item:").expect("item key kind");
+    let (_, label) = order_label.split_once(':').expect("item key label");
+    let order = u64::MAX;
+    let staged_order = json!(order as f64);
+    let canonical = format!("{form}/item:{staged_order}:{label}");
+    item["key"] = json!(canonical);
+    item["properties"]["order"] = json!(order);
+    replace_replay_edge_endpoints(&mut document, &original, &canonical);
+
+    let target = Store::new();
+    let replayed = target
+        .call("forms.replay", json!({"document": document}))
+        .await;
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    let exported = target.call("forms.export", json!({})).await;
+    let replayed_item = exported["nodes"]
+        .as_array()
+        .expect("export nodes")
+        .iter()
+        .find(|node| node["key"].as_str() == Some(canonical.as_str()))
+        .expect("replay preserves the staged key");
+    assert_eq!(replayed_item["properties"]["order"], staged_order);
 }
 
 #[tokio::test(flavor = "multi_thread")]

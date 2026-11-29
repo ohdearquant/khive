@@ -221,10 +221,9 @@ pub(crate) fn quoted_names(entities: &[&Entity]) -> String {
 pub(crate) fn node_content_key<'a>(
     entity_type: &str,
     name: &str,
-    property: impl Fn(&str) -> Option<&'a Value>,
+    text: impl Fn(&str) -> Option<String>,
     parent_field_name: impl FnOnce() -> Option<&'a str>,
 ) -> Option<String> {
-    let text = |key| property(key).and_then(nonblank_scalar);
     let label = || text("label").unwrap_or_else(|| name.to_owned());
     Some(match entity_type {
         FORM_ISSUER => format!("issuer:{}", normalize(name)),
@@ -391,7 +390,7 @@ impl Graph {
         node_content_key(
             type_of(node),
             &node.name,
-            |key| prop(node, key),
+            |key| prop_text(node, key),
             || Some(self.get(self.parent_field(id)?)?.name.as_str()),
         )
     }
@@ -604,9 +603,21 @@ fn id128(id: Uuid) -> Id128 {
     Id128::from_bytes(*id.as_bytes())
 }
 
-fn property_map(map: Map<String, Value>) -> Result<BTreeMap<String, PropertyValue>, RuntimeError> {
+pub(crate) fn property_map(
+    map: Map<String, Value>,
+) -> Result<BTreeMap<String, PropertyValue>, RuntimeError> {
     serde_json::from_value(Value::Object(map))
         .map_err(|e| invalid(format!("a property value cannot be stored: {e}")))
+}
+
+/// Project a staged scalar with the same JSON encoding the canonical writer uses.
+pub(crate) fn staged_property_text(value: &PropertyValue) -> Option<String> {
+    match value {
+        PropertyValue::String(_) | PropertyValue::Integer(_) | PropertyValue::Float(_) => {
+            nonblank_scalar(&serde_json::to_value(value).ok()?)
+        }
+        _ => None,
+    }
 }
 
 /// What a committed write reports beside success.
@@ -646,7 +657,13 @@ impl Writes {
         properties: Map<String, Value>,
     ) -> Result<Uuid, RuntimeError> {
         let id = Uuid::new_v4();
-        self.create_entity_with_id(id, entity_type, name, description, properties)?;
+        self.create_entity_with_id(
+            id,
+            entity_type,
+            name,
+            description,
+            property_map(properties)?,
+        );
         Ok(id)
     }
 
@@ -656,8 +673,8 @@ impl Writes {
         entity_type: &str,
         name: &str,
         description: Option<&str>,
-        properties: Map<String, Value>,
-    ) -> Result<(), RuntimeError> {
+        properties: BTreeMap<String, PropertyValue>,
+    ) {
         self.ops.push(Op::Create(CreateOp {
             id: id128(id),
             namespace: self.namespace.clone(),
@@ -666,13 +683,12 @@ impl Writes {
                 entity_type: Some(entity_type.to_owned()),
                 name: name.to_owned(),
                 description: description.map(str::to_owned),
-                properties: property_map(properties)?,
+                properties,
                 tags: Vec::new(),
                 key: None,
                 aliases: vec![],
             }),
         }));
-        Ok(())
     }
 
     pub(crate) fn create_note(
