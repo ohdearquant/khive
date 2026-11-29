@@ -285,28 +285,26 @@ fn sought_field<'a>(step: &'a StepRef, need: &'a Requirement) -> (&'a str, Optio
     )
 }
 
-/// Every (field, slot) an evaluated frontier finds missing, read from its `input_missing`
-/// items, in name order. Places fill those items and change nothing else in the view, so a view
-/// evaluated without places names exactly the inputs whose places are worth reading.
+/// The item kind `missing_item` writes and `missing_sought` reads.
+const INPUT_MISSING: &str = "input_missing";
+
+/// Every (field, slot) an evaluated frontier finds missing, read from the `input_missing`
+/// entries of its top-level `items`, in name order. Places are read only by `missing_item`,
+/// which writes them into those entries' `places` and `stated_in_part`, so a view evaluated
+/// without places names exactly the inputs whose places are worth reading. Objects nested in an
+/// item (an identity, a supplier) and the `groups` copies are not read.
 pub(crate) fn missing_sought(view: &Value) -> BTreeSet<(String, Option<String>)> {
-    fn walk(value: &Value, sought: &mut BTreeSet<(String, Option<String>)>) {
-        match value {
-            Value::Object(map) => {
-                if map.get("kind").and_then(Value::as_str) == Some("input_missing") {
-                    if let Some(field) = map.get("field").and_then(Value::as_str) {
-                        let slot = map.get("slot").and_then(Value::as_str);
-                        sought.insert((field.to_owned(), slot.map(str::to_owned)));
-                    }
-                }
-                map.values().for_each(|child| walk(child, sought));
-            }
-            Value::Array(items) => items.iter().for_each(|item| walk(item, sought)),
-            _ => {}
-        }
-    }
-    let mut sought = BTreeSet::new();
-    walk(view, &mut sought);
-    sought
+    view["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["kind"] == INPUT_MISSING)
+        .filter_map(|item| {
+            let field = item["field"].as_str()?;
+            let slot = item["slot"].as_str().map(str::to_owned);
+            Some((field.to_owned(), slot))
+        })
+        .collect()
 }
 
 /// One `input_missing` item for each value `step` requires of `unit` that no record holds:
@@ -376,7 +374,7 @@ fn missing_item(
         .cloned()
         .unwrap_or_default();
     let mut item = json!({
-        "kind": "input_missing",
+        "kind": INPUT_MISSING,
         "step": step.name,
         "act": step_type.act,
         "by": step_type.by,
@@ -745,4 +743,33 @@ pub(crate) fn evaluate(
         "not_asked": {"count": not_asked.len(), "steps": not_asked},
         "steps": steps_view,
     }))
+}
+
+#[cfg(test)]
+mod missing_sought_tests {
+    use super::*;
+
+    #[test]
+    fn reads_only_the_top_level_input_missing_items() {
+        let nested = json!({"kind": INPUT_MISSING, "field": "nested", "slot": "x"});
+        let view = json!({
+            "items": [
+                {"kind": INPUT_MISSING, "field": "income", "slot": "applicant", "identity": nested},
+                {"kind": INPUT_MISSING, "field": "channel"},
+                {"kind": "act_owed", "field": "not-an-input"},
+            ],
+            "groups": [{"supplier": {"slot": "office"}, "items": [
+                {"kind": INPUT_MISSING, "field": "group-copy"}
+            ]}],
+            "not_asked": {"count": 1, "steps": [nested]},
+        });
+        let sought: Vec<_> = missing_sought(&view).into_iter().collect();
+        assert_eq!(
+            sought,
+            vec![
+                ("channel".to_owned(), None),
+                ("income".to_owned(), Some("applicant".to_owned())),
+            ]
+        );
+    }
 }
