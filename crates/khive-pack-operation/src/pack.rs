@@ -459,20 +459,32 @@ const ITEM_FIELDS_FACT: &[&str] = &["kind", "key", "observed_at", "field", "valu
 const ITEM_FIELDS_ACT: &[&str] = &["kind", "key", "observed_at", "step", "identity"];
 const LATER_KINDS: &[&str] = &["document", "observation", "variant", "typing"];
 
-fn prepare(payload: Payload, key: String, observed_at_us: Option<i64>) -> Prepared {
-    let payload_value = serde_json::to_value(&payload).unwrap_or(Value::Null);
-    let bytes = canonical_json(&payload_value);
-    let digest = digest(&canonical_json(&json!({
-        "payload": payload_value,
-        "observed_at_us": observed_at_us,
-    })));
-    Prepared {
+fn prepare(
+    params: &Params,
+    payload: Payload,
+    key: String,
+    observed_at_us: Option<i64>,
+) -> Result<Prepared, RuntimeError> {
+    let encode_error = |error| params.invalid(format!("could not encode record: {error}"));
+    let payload_value = serde_json::to_value(&payload).map_err(encode_error)?;
+    let bytes = canonical_json(&payload_value)
+        .map_err(encode_error)?
+        .into_bytes();
+    let envelope = Value::Object(Map::from_iter([
+        ("payload".to_owned(), payload_value),
+        (
+            "observed_at_us".to_owned(),
+            observed_at_us.map_or(Value::Null, Value::from),
+        ),
+    ]));
+    let digest = digest(canonical_json(&envelope).map_err(encode_error)?.as_bytes());
+    Ok(Prepared {
         key,
         payload,
         digest,
         bytes,
         observed_at_us,
-    }
+    })
 }
 
 fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, RuntimeError> {
@@ -546,7 +558,7 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
             identity,
         },
     };
-    Ok(prepare(payload, key, observed_at_us))
+    prepare(params, payload, key, observed_at_us)
 }
 
 /// Checks an item against the pinned type before the unit opens.
@@ -837,6 +849,7 @@ impl OperationPack {
             .enumerate()
             .map(|(index, (slot, identity))| {
                 prepare(
+                    &params,
                     Payload::Binding {
                         slot: slot.clone(),
                         identity: identity.clone(),
@@ -845,7 +858,7 @@ impl OperationPack {
                     None,
                 )
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let verb = params.verb.clone();
         let (unit_id, unit_ns, unit_def_ns, unit_type_id) = (
             operation_id.clone(),
@@ -937,7 +950,7 @@ impl OperationPack {
         let identity = parse_identity(&params, "identity", &identity_value)?;
         let observed_at_us = params.time("observed_at")?;
         let payload = Payload::Binding { slot, identity };
-        let mut item = prepare(payload, String::new(), observed_at_us);
+        let mut item = prepare(&params, payload, String::new(), observed_at_us)?;
         item.key = match params.opt_str("key")? {
             Some(key) => key,
             None => format!("bind:{}", item.digest),
