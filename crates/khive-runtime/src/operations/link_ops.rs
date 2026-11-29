@@ -438,32 +438,47 @@ impl KhiveRuntime {
         if superseded.kind != "memory" {
             return Ok(());
         }
-        let namespace = superseded.namespace.as_str();
-        if namespace == write_namespace
-            || namespace == crate::Namespace::LOCAL
-            || read_scope.owns(namespace)
-        {
+        let Some(found) = Self::supersede_target_namespace_refusal(
+            read_scope,
+            write_namespace,
+            &superseded.namespace,
+        ) else {
             return Ok(());
-        }
+        };
         let write_label = match operation {
             "restore" => "stored edge namespace",
             "apply_changeset" => "link operation namespace",
             _ => "write namespace",
-        };
-        let readable = read_scope
-            .visible_namespaces()
-            .iter()
-            .any(|visible| visible.as_str() == namespace);
-        let found = if readable {
-            format!("is in namespace {namespace}")
-        } else {
-            "is in a namespace the caller cannot read".to_string()
         };
         Err(RuntimeError::InvalidInput(format!(
             "{operation}: the memory row a supersedes edge names {found}; a supersede may name \
              only a memory row in the {write_label} {write_namespace}, in the shared namespace \
              local, or in a namespace the caller owns, as memory.apply_batch requires"
         )))
+    }
+
+    /// ADR-021 Delta 4's target comparison and visibility-safe refusal detail.
+    /// Edge and property writers supply the namespace that carries the supersede.
+    pub(crate) fn supersede_target_namespace_refusal(
+        read_scope: &NamespaceToken,
+        write_namespace: &str,
+        target_namespace: &str,
+    ) -> Option<String> {
+        if target_namespace == write_namespace
+            || target_namespace == crate::Namespace::LOCAL
+            || read_scope.owns(target_namespace)
+        {
+            return None;
+        }
+        let readable = read_scope
+            .visible_namespaces()
+            .iter()
+            .any(|visible| visible.as_str() == target_namespace);
+        Some(if readable {
+            format!("is in namespace {target_namespace}")
+        } else {
+            "is in a namespace the caller cannot read".to_string()
+        })
     }
 
     /// Public delegator for cross-backend link validation.

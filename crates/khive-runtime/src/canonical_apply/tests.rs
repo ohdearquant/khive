@@ -1002,6 +1002,66 @@ async fn note_map_replacement_preserves_same_writer_tag_drift_and_tag_order() {
 }
 
 #[tokio::test]
+async fn canonical_memory_supersede_can_name_a_memory_staged_earlier_in_the_unit() {
+    let f = fixture();
+    let rt = &f.runtime;
+    let token = rt.authorize(Namespace::local()).unwrap();
+    let store = rt.notes(&token).unwrap();
+    let carrier = Note::new("local", "memory", "current memory");
+    let carrier_id = carrier.id;
+    let preimage = projection::note(&carrier).unwrap().properties;
+    store.upsert_note(carrier).await.unwrap();
+    let target_id = Uuid::new_v4();
+    let target = Op::Create(khive_changeset::CreateOp {
+        id: id128(target_id),
+        namespace: Namespace::local(),
+        target: CreateTarget::Note(khive_changeset::NoteCreateFields {
+            note_kind: "memory".into(),
+            content: "earlier memory".into(),
+            properties: Default::default(),
+            tags: Vec::new(),
+            salience: None,
+            decay_factor: None,
+        }),
+    });
+    let update = Op::Update(
+        UpdateOp::new(
+            id128(carrier_id),
+            UpdatePatch::Note(khive_changeset::NotePatch {
+                content: None,
+                salience: None,
+                decay_factor: None,
+                properties: Some(serde_json::from_value(json!({"supersedes": target_id})).unwrap()),
+                tags: None,
+            }),
+            UpdatePreimage::Note(khive_changeset::NotePreimage {
+                content: None,
+                salience: None,
+                decay_factor: None,
+                properties: Some(preimage),
+                tags: None,
+            }),
+        )
+        .unwrap(),
+    );
+    let plans =
+        prepare_canonical_changeset(rt, &registry(), &token, &changeset(vec![target, update]))
+            .await
+            .unwrap();
+    assert!(matches!(
+        crate::run_atomic_unit(rt.sql().as_ref(), plans)
+            .await
+            .unwrap(),
+        crate::AtomicRunOutcome::Committed { .. }
+    ));
+    let stored = store.get_note(carrier_id).await.unwrap().unwrap();
+    assert_eq!(stored.properties.unwrap()["supersedes"], json!(target_id));
+    let target = store.get_note(target_id).await.unwrap().unwrap();
+    assert_eq!(target.kind, "memory");
+    assert_eq!(target.namespace, "local");
+}
+
+#[tokio::test]
 async fn canonical_writer_materialization_resolves_on_first_poll_and_suspend_misuse_refuses() {
     let f = fixture();
     let rt = &f.runtime;

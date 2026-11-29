@@ -18,6 +18,71 @@ use crate::{KhiveRuntime, NamespaceToken, RuntimeError, RuntimeResult};
 
 const MODEL: &str = "note-version-test";
 
+#[tokio::test]
+async fn note_update_sets_replays_and_clears_a_same_namespace_supersede() {
+    let runtime = KhiveRuntime::memory().unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let store = runtime.notes(&token).unwrap();
+    let target = Note::new("local", "memory", "earlier memory");
+    let carrier = Note::new("local", "memory", "current memory");
+    let id = carrier.id;
+    let target_id = target.id;
+    store.upsert_note(target).await.unwrap();
+    store.upsert_note(carrier).await.unwrap();
+
+    let set = NotePatch::new(
+        None,
+        None,
+        None,
+        None,
+        Some(json!({"supersedes": target_id})),
+    );
+    let written = runtime.update_note(&token, id, set.clone()).await.unwrap();
+    let retried = runtime.update_note(&token, id, set).await.unwrap();
+    assert_eq!(
+        written.properties.as_ref().unwrap()["supersedes"],
+        json!(target_id)
+    );
+    assert_eq!(retried.version, written.version);
+    assert_eq!(retried.updated_at, written.updated_at);
+
+    let clear = NotePatch::new(None, None, None, None, Some(json!({"supersedes": null})));
+    let cleared = runtime.update_note(&token, id, clear).await.unwrap();
+    assert_eq!(cleared.version, written.version + 1);
+    let stored = store.get_note(id).await.unwrap().unwrap();
+    assert!(stored
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.get("supersedes"))
+        .is_none_or(serde_json::Value::is_null));
+    assert!(store.get_note(target_id).await.unwrap().is_some());
+}
+
+#[test]
+fn supersede_target_namespace_rule_uses_carrier_and_redacts_unreadable_names() {
+    let namespace = |name| Namespace::parse(name).unwrap();
+    let token = NamespaceToken::mint_with_visibility(
+        namespace("fixture-request"),
+        vec![namespace("fixture-visible")],
+        crate::ActorRef::anonymous(),
+    )
+    .with_owned_namespaces(vec![namespace("fixture-owned")]);
+    let decide = |target| {
+        KhiveRuntime::supersede_target_namespace_refusal(&token, "fixture-carrier", target)
+    };
+    assert_eq!(decide("fixture-carrier"), None);
+    assert_eq!(decide("local"), None);
+    assert_eq!(decide("fixture-owned"), None);
+    assert_eq!(
+        decide("fixture-visible").as_deref(),
+        Some("is in namespace fixture-visible")
+    );
+    assert_eq!(
+        decide("fixture-unreadable").as_deref(),
+        Some("is in a namespace the caller cannot read")
+    );
+}
+
 #[test]
 fn note_fence_explicit_absence_and_alias_serialize_canonically() {
     use crate::note_write::NoteFences;

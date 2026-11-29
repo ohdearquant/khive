@@ -273,6 +273,85 @@ pub(crate) struct NoteWriteGuard {
     pub expected_version: Option<i64>,
     pub fence: Option<NoteFences>,
     pub create_key: Option<CreateKeyClaim>,
+    pub supersede_target: Option<Box<NoteSupersedeTarget>>,
+}
+
+/// Authorization for a new memory supersedes reference (ADR-021 Delta 4).
+/// The applying writer resolves the live target before any update statements run.
+#[derive(Clone, Debug)]
+pub(crate) struct NoteSupersedeTarget {
+    id: Uuid,
+    carrier_namespace: String,
+    scope: NamespaceToken,
+}
+
+impl NoteSupersedeTarget {
+    pub(crate) const REFUSAL_LABEL: &'static str = "note-supersede-target";
+    pub(crate) const READ_LABEL: &'static str = "note-supersede-target-read";
+    const INVALID_TARGET: &'static str = "properties.supersedes must be a complete UUID naming a live memory row. Use memory.apply_batch or link(relation=\"supersedes\").";
+
+    fn prepare(
+        token: &NamespaceToken,
+        snapshot: &khive_storage::Note,
+        updated: &khive_storage::Note,
+    ) -> RuntimeResult<Option<Box<Self>>> {
+        if snapshot.kind != "memory" {
+            return Ok(None);
+        }
+        let stored = snapshot
+            .properties
+            .as_ref()
+            .and_then(|properties| properties.get("supersedes"));
+        let proposed = updated
+            .properties
+            .as_ref()
+            .and_then(|properties| properties.get("supersedes"));
+        let Some(proposed) = proposed.filter(|value| !value.is_null() && Some(*value) != stored)
+        else {
+            return Ok(None);
+        };
+        let id = proposed
+            .as_str()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| RuntimeError::InvalidInput(Self::INVALID_TARGET.into()))?;
+        Ok(Some(Box::new(Self {
+            id,
+            carrier_namespace: snapshot.namespace.clone(),
+            scope: token.clone(),
+        })))
+    }
+
+    pub(crate) async fn refusal(
+        &self,
+        writer: &mut dyn SqlWriter,
+    ) -> Result<Option<String>, StorageError> {
+        let namespace = match writer
+            .query_scalar(
+                SqlStatement::new(
+                    crate::sql!("note-supersede-target-namespace"),
+                    vec![SqlValue::Text(self.id.to_string())],
+                )
+                .labelled(Self::READ_LABEL),
+            )
+            .await?
+        {
+            Some(SqlValue::Text(namespace)) => namespace,
+            None => return Ok(Some(Self::INVALID_TARGET.into())),
+            Some(_) => return Err(StorageError::Internal("invalid memory namespace".into())),
+        };
+        Ok(KhiveRuntime::supersede_target_namespace_refusal(
+            &self.scope,
+            &self.carrier_namespace,
+            &namespace,
+        )
+        .map(|found| {
+            format!(
+                "The memory row properties.supersedes names {found}. A supersede may name only a \
+                 memory row in the carrier's namespace, in the shared namespace local, or in a \
+                 namespace the caller owns, as memory.apply_batch requires."
+            )
+        }))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -565,6 +644,12 @@ impl NoteWriteConflict {
 }
 
 impl NoteWriteGuard {
+    pub(crate) fn use_supersede_read_scope(&mut self, scope: &NamespaceToken) {
+        if let Some(target) = &mut self.supersede_target {
+            target.scope = scope.clone();
+        }
+    }
+
     pub(crate) async fn check_fence(
         &self,
         writer: &mut dyn SqlWriter,
@@ -983,12 +1068,14 @@ impl KhiveRuntime {
                     expected_version: options.expected_version,
                     fence: options.fence,
                     create_key: None,
+                    supersede_target: None,
                 }),
                 note_vector_purge: None,
                 note_embedding_inheritance: None,
             };
             return Ok((note, plan));
         }
+        let supersede_target = NoteSupersedeTarget::prepare(token, &snapshot, &note)?;
         if !changed {
             // A fenced write of an identical patch rewrites the row as it is,
             // and the replace statement admits only a strictly newer
@@ -1103,6 +1190,7 @@ impl KhiveRuntime {
                 expected_version: options.expected_version,
                 fence: options.fence,
                 create_key: None,
+                supersede_target,
             }),
             note_vector_purge: (options.embed == Some(false))
                 .then(|| NoteVectors::new(note.namespace.clone(), note.id)),
@@ -1278,6 +1366,7 @@ impl KhiveRuntime {
                 target_id: candidate.id,
                 expected_version: None,
                 fence: options.fence.clone(),
+                supersede_target: None,
                 create_key: Some(CreateKeyClaim {
                     kind: kind.to_owned(),
                     key: key.to_owned(),
@@ -1368,6 +1457,7 @@ impl KhiveRuntime {
                         target_id: candidate.id,
                         expected_version: None,
                         fence: options.fence.clone(),
+                        supersede_target: None,
                         create_key: Some(CreateKeyClaim {
                             kind: kind.to_owned(),
                             key: key.to_owned(),
