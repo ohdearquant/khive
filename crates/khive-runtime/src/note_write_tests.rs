@@ -58,7 +58,7 @@ async fn note_update_sets_replays_and_clears_a_same_namespace_supersede() {
     assert!(store.get_note(target_id).await.unwrap().is_some());
 }
 
-const FOREIGN_NOTE_SUPERSEDE_REFUSAL: &str = "The memory row properties.supersedes names is in namespace other. A supersede may name only a memory row in the carrier's namespace, in the shared namespace local, or in a namespace the caller owns, as memory.apply_batch requires.";
+const FOREIGN_NOTE_SUPERSEDE_REFUSAL: &str = "The memory row that properties.supersedes names is in namespace other. A supersede may name only a memory row in the carrier's namespace, in the shared namespace local, or in a namespace the caller owns, as memory.apply_batch requires.";
 const INVALID_NOTE_SUPERSEDE_TARGET: &str = "properties.supersedes must be a complete UUID naming a live memory row. Use memory.apply_batch or link(relation=\"supersedes\").";
 
 #[tokio::test]

@@ -136,10 +136,15 @@ pub(super) async fn apply_note_restore(
                                 .into(),
                         )
                     })?;
+                    let shared_namespace = if namespace == crate::Namespace::LOCAL {
+                        ""
+                    } else {
+                        ", in the shared namespace local,"
+                    };
                     let error = RuntimeError::InvalidInput(format!(
                         "restore: the memory row {description} {found}; a supersede may name \
-                         only a memory row in the stored note namespace {namespace}, in the shared \
-                         namespace local, or in a namespace the caller owns, as memory.apply_batch requires"
+                         only a memory row in the stored note namespace {namespace}{shared_namespace} \
+                         or in a namespace the caller owns, as memory.apply_batch requires"
                     ));
                     return Err(PreparedAtomicError::Refused {
                         failure: NoteRestoreRefusal::Supersede(error),
@@ -313,8 +318,8 @@ mod tests {
         let refusal = |reference: &str| {
             format!(
                 "restore: the memory row {reference} is in namespace other; a supersede may name \
-                 only a memory row in the stored note namespace local, in the shared namespace \
-                 local, or in a namespace the caller owns, as memory.apply_batch requires"
+                 only a memory row in the stored note namespace local or in a namespace \
+                 the caller owns, as memory.apply_batch requires"
             )
         };
         for (target, prefix) in [

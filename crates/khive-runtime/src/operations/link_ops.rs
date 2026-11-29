@@ -450,10 +450,15 @@ impl KhiveRuntime {
             "apply_changeset" => "link operation namespace",
             _ => "write namespace",
         };
+        let shared_namespace_clause = if write_namespace == crate::Namespace::LOCAL {
+            ""
+        } else {
+            ", in the shared namespace local,"
+        };
         Err(RuntimeError::InvalidInput(format!(
-            "{operation}: the memory row a supersedes edge names {found}; a supersede may name \
-             only a memory row in the {write_label} {write_namespace}, in the shared namespace \
-             local, or in a namespace the caller owns, as memory.apply_batch requires"
+            "{operation}: the memory row that a supersedes edge names {found}; a supersede may name \
+             only a memory row in the {write_label} {write_namespace}{shared_namespace_clause} or in a \
+             namespace the caller owns, as memory.apply_batch requires"
         )))
     }
 

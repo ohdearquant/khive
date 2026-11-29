@@ -1074,22 +1074,29 @@ async fn approved_supersede_onto_owned_foreign_memory_applies_without_declared_o
             })
             .collect();
         assert_eq!(failures.len(), 1, "{label}: {failures:?}");
-        // A refused canonical link records only the refused operation; the
-        // direct controls below show each operation passes with ownership kept.
+        // A refused canonical link records the refused operation and the namespace check's
+        // cause; the direct controls below show each operation passes with ownership kept.
         match label {
-            "canonical link op" => {
-                assert_eq!(failures[0], "canonical operation 0 refused", "{label}")
-            }
+            "canonical link op" => assert!(
+                failures[0].starts_with(
+                    "canonical operation 0 refused: invalid input: apply_changeset: the memory \
+                     row that a supersedes edge names "
+                ) && failures[0].ends_with(
+                    "; a supersede may name only a memory row in the link operation namespace \
+                     local or in a namespace the caller owns, as memory.apply_batch requires"
+                ),
+                "{label}: {failures:?}"
+            ),
             "canonical properties update" => assert_eq!(
                 failures[0],
-                "conflict: The memory row properties.supersedes names is in namespace other. \
+                "conflict: The memory row that properties.supersedes names is in namespace other. \
                  A supersede may name only a memory row in the carrier's namespace, in the \
                  shared namespace local, or in a namespace the caller owns, as \
                  memory.apply_batch requires.",
                 "{label}"
             ),
             _ => assert!(
-                failures[0].contains("the memory row a supersedes edge names"),
+                failures[0].contains("the memory row that a supersedes edge names"),
                 "{label}: {failures:?}"
             ),
         }

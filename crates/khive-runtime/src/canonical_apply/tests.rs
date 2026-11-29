@@ -4,6 +4,32 @@ use khive_storage::entity::{EntityAlias, EntityAliasOrigin};
 use khive_storage::{SqlStatement, SqlValue};
 use khive_types::{Namespace, Timestamp};
 
+#[test]
+fn proposal_failure_only_adds_the_cause_selected_during_preparation() {
+    let admission = |message: &str| RuntimeError::CanonicalAdmission {
+        op_index: 2,
+        source: Box::new(RuntimeError::InvalidInput(message.into())),
+    };
+    let ordinary = CanonicalApplyError::from(admission("example edge property"));
+    assert_eq!(
+        ordinary.proposal_failure_message(),
+        "canonical operation 2 refused"
+    );
+
+    let checked = CanonicalApplyError {
+        error: admission("namespace mismatch"),
+        proposal_cause: Some("invalid input: namespace mismatch".into()),
+    };
+    assert_eq!(
+        checked.proposal_failure_message(),
+        "canonical operation 2 refused: invalid input: namespace mismatch"
+    );
+    assert_eq!(
+        RuntimeError::from(checked).to_string(),
+        "canonical operation 2 refused"
+    );
+}
+
 struct Fixture {
     runtime: KhiveRuntime,
     _dir: tempfile::TempDir,
@@ -2349,13 +2375,13 @@ async fn canonical_supersedes_onto_foreign_memory_target_refuses_at_preparation(
     };
     assert!(
         message.contains(
-            "apply_changeset: the memory row a supersedes edge names is in namespace bob"
+            "apply_changeset: the memory row that a supersedes edge names is in namespace bob"
         ) && message.contains("link operation namespace alice"),
         "{message}"
     );
 }
 
-const FOREIGN_NOTE_SUPERSEDE_REFUSAL: &str = "The memory row properties.supersedes names is in namespace other. A supersede may name only a memory row in the carrier's namespace, in the shared namespace local, or in a namespace the caller owns, as memory.apply_batch requires.";
+const FOREIGN_NOTE_SUPERSEDE_REFUSAL: &str = "The memory row that properties.supersedes names is in namespace other. A supersede may name only a memory row in the carrier's namespace, in the shared namespace local, or in a namespace the caller owns, as memory.apply_batch requires.";
 const INVALID_NOTE_SUPERSEDE_TARGET: &str = "properties.supersedes must be a complete UUID naming a live memory row. Use memory.apply_batch or link(relation=\"supersedes\").";
 
 #[tokio::test]

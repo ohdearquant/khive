@@ -1687,10 +1687,9 @@ pub(super) mod memory_edge_namespace_restore_tests {
         match runtime.restore_edge(&local_token, foreign_edge).await {
             Err(RuntimeError::InvalidInput(message)) => assert_eq!(
                 message,
-                "restore: the memory row a supersedes edge names is in namespace other; a \
-                 supersede may name only a memory row in the stored edge namespace local, in the \
-                 shared namespace local, or in a namespace the caller owns, as memory.apply_batch \
-                 requires"
+                "restore: the memory row that a supersedes edge names is in namespace other; a \
+                 supersede may name only a memory row in the stored edge namespace local or in a \
+                 namespace the caller owns, as memory.apply_batch requires"
             ),
             Ok(Some((_, true))) => panic!("restore_supersedes_foreign_target_admitted"),
             _ => panic!("fixture did not reach the supersede target refusal"),
