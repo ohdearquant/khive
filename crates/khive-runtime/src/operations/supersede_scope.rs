@@ -258,4 +258,118 @@ mod tests {
             .unwrap()
             .is_none());
     }
+
+    /// Store `properties.supersedes` on a tombstoned memory, as a row written
+    /// before the stored reference was checked.
+    async fn store_supersedes_reference(
+        runtime: &KhiveRuntime,
+        note_id: Uuid,
+        reference: &str,
+    ) -> u64 {
+        let statement = SqlStatement::new(
+            "UPDATE notes SET properties=json_set(COALESCE(properties, '{}'), '$.supersedes', ?1) \
+             WHERE id=?2 AND kind='memory' AND deleted_at IS NOT NULL",
+            vec![
+                SqlValue::Text(reference.to_owned()),
+                SqlValue::Text(note_id.to_string()),
+            ],
+        )
+        .labelled("test-store-supersedes-reference");
+        let result = runtime
+            .sql()
+            .atomic_unit(Box::new(move |writer| {
+                Box::pin(async move {
+                    let affected = writer.execute(statement).await?;
+                    Ok(Box::new(affected) as Box<dyn std::any::Any + Send>)
+                })
+            }))
+            .await
+            .unwrap();
+        *result.downcast::<u64>().unwrap()
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_stored_supersedes_reference_onto_foreign_memory() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let other = Namespace::parse("other").unwrap();
+        let other_token = runtime.authorize(other.clone()).unwrap();
+        let token = runtime
+            .authorize_with_visibility(Namespace::local(), vec![other])
+            .unwrap();
+        let mut targets = Vec::new();
+        for text in ["Foreign entry.", "Deleted foreign entry."] {
+            let target = runtime
+                .create_note(&other_token, "memory", None, text, None, None, vec![])
+                .await
+                .unwrap();
+            targets.push(target.id);
+        }
+        let (live_target, deleted_target) = (targets[0], targets[1]);
+        assert!(runtime
+            .delete_note(&other_token, deleted_target, false)
+            .await
+            .unwrap());
+
+        let refusal = |reference: &str| {
+            format!(
+                "restore: the memory row {reference} is in namespace other; a supersede may name \
+                 only a memory row in the stored note namespace local, in the shared namespace \
+                 local, or in a namespace the caller owns, as memory.apply_batch requires"
+            )
+        };
+        for (target, prefix) in [
+            (live_target, false),
+            (live_target, true),
+            (deleted_target, false),
+            (deleted_target, true),
+        ] {
+            let full = target.to_string();
+            let (reference, expected) = if prefix {
+                (
+                    full[..8].to_owned(),
+                    refusal("the stored supersedes prefix can name"),
+                )
+            } else {
+                (full, refusal("the stored supersedes UUID names"))
+            };
+            let carrier = runtime
+                .create_note(&token, "memory", None, "Later entry.", None, None, vec![])
+                .await
+                .unwrap();
+            assert!(runtime
+                .delete_note(&token, carrier.id, false)
+                .await
+                .unwrap());
+            assert_eq!(
+                store_supersedes_reference(&runtime, carrier.id, &reference).await,
+                1
+            );
+            let before = runtime
+                .get_note_including_deleted(&token, carrier.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                before
+                    .properties
+                    .as_ref()
+                    .and_then(|properties| properties.get("supersedes")),
+                Some(&json!(reference))
+            );
+
+            match runtime.restore_note(&token, carrier.id).await {
+                Err(RuntimeError::InvalidInput(message)) => assert_eq!(message, expected),
+                Ok(Some((_, true))) => panic!("restore_note_supersedes_foreign_target_admitted"),
+                other => panic!("fixture did not reach the supersede target refusal: {other:?}"),
+            }
+            let after = runtime
+                .get_note_including_deleted(&token, carrier.id)
+                .await
+                .unwrap()
+                .expect("refused restore must preserve the tombstone row");
+            assert!(after.deleted_at.is_some());
+            assert_eq!(after.properties, before.properties);
+            assert_eq!(after.version, before.version);
+        }
+    }
 }
