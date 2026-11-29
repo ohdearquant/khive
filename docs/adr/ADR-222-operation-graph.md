@@ -1425,8 +1425,7 @@ A type without `facts` behaves as before: `record` takes a fact about any field.
 
 ### A4.2 What `record` checks
 
-For a type that gives `facts`, each fact item is checked before the unit opens, in the order of
-the items:
+For a type that gives `facts`, each fact item is checked before anything of the call is written:
 
 - The field and subject must match an entry. A fact with no `identity` matches an entry without a
   slot. A fact with an `identity` matches an entry whose slot holds that identity in the history the
@@ -1434,7 +1433,8 @@ the items:
   refused (`unknown_fact_field`), naming the field and the subjects the type declares for it.
 - The value's JSON type must be the entry's `json_type` (`fact_json_type_mismatch`), naming the
   field, the declared type and the type given. A `null` value has no declared type and is refused
-  the same way.
+  the same way. When the identity is bound to more than one slot that declares the field, the
+  value must match each of their `json_type`s.
 
 A refused item refuses the call, and nothing of it is written.
 
@@ -1452,17 +1452,17 @@ the list is the whole set:
 - each `requires` and `produces` entry of its steps (A2.2), including those of the step types it
   pins, with the slot the entry is about.
 
-An undeclared one is refused (`unknown_fact_field`), naming where it is read. A declared entry
-that nothing reads stays valid, because a caller may record facts for its own reads. An item that
-later adds a term reading a fact adds it to this check.
+An undeclared one is refused (`unknown_fact_field`), naming where it is read. A field name matches
+exactly as declared, and a rule term spelled otherwise is refused `unknown_fact_field`. A
+declared entry that nothing reads stays valid, because a caller may record facts for its own
+reads. An item that later adds a term reading a fact adds it to this check.
 
 ### A4.4 The binding a term reads on another slot
 
 A fact term names a slot or none (section 4). When the slot is the one the step or requirement is
 asked per, the term reads the identity being asked, as A3.1 says. For any other slot, the term
-reads the slot's first binding, in the order the frontier applies the records (section 9). On a
-slot that repeats, that is the first identity bound and no other. A term meant to hold for each
-identity bound to a repeating slot belongs on a step or requirement asked per that slot.
+reads the identity bound there. A term on a repeating slot other than the one asked is refused at
+`define` (`fact_term_outside_expansion`), so a term never chooses among several identities.
 
 This states what the pack does today and changes no reply. Observation and check terms find their
 subject the same way (A3.1), so the sentence holds for them as written.
@@ -1487,5 +1487,6 @@ It lands as one pull request, after 4a. Arms:
 - `define` refuses a rule term, a requirement term and a pinned step type's `requires` entry on an
   undeclared field, an empty list, a duplicate entry, an unknown slot and an unloaded field.
 - An operation type published before this item, defined again, gives the same bytes and digest.
-- A4.4: two applicants bound, a step by `office` with a rule term on a fact about `applicant`. It
-  holds when the first applicant has the fact and not when only the second has it.
+- A4.4: a rule on a step by `clerk` with a term on a fact about the one-identity slot `office`
+  holds when the identity bound to `office` has the fact, and not when only an applicant has it.
+  A term on a repeating slot other than the one asked stays refused at `define`.
