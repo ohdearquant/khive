@@ -152,6 +152,54 @@ fn structure_and_class_projections_require_all_seven_conditions() {
 }
 
 #[test]
+fn projection_compares_normalized_raw_tokens_before_alias_resolution() {
+    let mut rows = projection("P", "H", "{α : Type} → [self : P α] → H α");
+    rows[0].kind = " Inductive ".into();
+    rows[1].kind = " INDUCTIVE ".into();
+    rows[2].kind = " DeF ".into();
+    let references = [
+        edge("P.toH", "P", EdgeRelation::DependsOn),
+        edge("P.toH", "H", EdgeRelation::DependsOn),
+    ];
+    let mut with_parent = references.to_vec();
+    with_parent.push(edge("P", "H", EdgeRelation::Extends));
+    assert_eq!(extract(&rows).edges, with_parent);
+
+    for (index, alias) in [(0, "class"), (1, "struct"), (2, "definition")] {
+        let mut aliased = rows.clone();
+        aliased[index].kind = alias.into();
+        let plan = extract(&aliased);
+        assert_eq!(
+            plan.entities[index].entity_type,
+            if index == 2 {
+                "definition"
+            } else {
+                "structure"
+            }
+        );
+        assert_eq!(
+            plan.edges, references,
+            "raw alias {alias} cannot qualify a projection"
+        );
+    }
+}
+
+#[test]
+fn self_projection_retains_references_and_emits_no_parent_edge() {
+    let mut rows = projection("Ns.P", "Ns.H", "(self : P) → H");
+    rows.push(declaration("Ns.P.toP", "def", "(self : P) → P", &["Ns.P"]));
+    assert_eq!(
+        extract(&rows).edges,
+        vec![
+            edge("Ns.P.toH", "Ns.P", EdgeRelation::DependsOn),
+            edge("Ns.P.toH", "Ns.H", EdgeRelation::DependsOn),
+            edge("Ns.P", "Ns.H", EdgeRelation::Extends),
+            edge("Ns.P.toP", "Ns.P", EdgeRelation::DependsOn),
+        ]
+    );
+}
+
+#[test]
 fn codomain_and_immediate_self_parser_accepts_literal_supported_forms() {
     for ty in [
         "(self : P) -> H",
