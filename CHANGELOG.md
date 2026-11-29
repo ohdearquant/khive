@@ -72,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   provenance primary key, then delete same-namespace provenance using indexed model and
   subject keys (#6781, #6801).
 
+### Fixed
+
+- An indexing failure during keyed entity creation could briefly expose the entity or key
+  claim. The entity, key claim, and required indexes now commit together (#6879).
+
 ### Breaking (Rust crates)
 
 - `RuntimeConfig` adds the public `quiet_operator` field. Code that constructs it with a
