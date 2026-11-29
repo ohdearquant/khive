@@ -1233,11 +1233,13 @@ async fn a_section_sorts_at_the_first_page_of_what_it_contains() {
                 "source": {"url": "https://forms.example/mix-1.pdf", "sha256": "9".repeat(64)},
                 "fields": [
                     {"name": "contact name", "definition": "Name of the person to contact.", "value_type": "text"},
-                    {"name": "reference", "definition": "Reference printed on the letter.", "value_type": "identifier"}
+                    {"name": "reference", "definition": "Reference printed on the letter.", "value_type": "identifier"},
+                    {"name": "postal address", "definition": "Where to send the letter.", "value_type": "text"}
                 ],
-                "sections": [{"label": "Contact", "order": 1}],
+                "sections": [{"label": "Contact", "order": 1, "sections": [{"label": "Address", "order": 2}]}],
                 "items": [
                     sectioned("Contact name", 1, 1, "Contact", "contact name"),
+                    sectioned("Postal address", 2, 1, "Address", "postal address"),
                     item("Reference", 1, 2, "text", "reference")
                 ]
             }}),
@@ -1249,6 +1251,14 @@ async fn a_section_sorts_at_the_first_page_of_what_it_contains() {
     let outline = around["outline"].as_array().expect("outline");
     assert_eq!(outline.len(), 2, "{around}");
     assert_eq!(outline[0]["section"], "Contact", "{around}");
+    let contact = outline[0]["contents"].as_array().expect("contact contents");
+    assert_eq!(contact.len(), 2, "{around}");
+    assert_eq!(contact[0]["label"], "Contact name", "{around}");
+    assert_eq!(contact[1]["section"], "Address", "{around}");
+    assert_eq!(
+        contact[1]["contents"][0]["label"], "Postal address",
+        "{around}"
+    );
     assert_eq!(outline[1]["label"], "Reference", "{around}");
 }
 
