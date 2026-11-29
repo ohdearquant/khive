@@ -165,43 +165,46 @@ pub(super) async fn channel_poll_loop_registered(
                     tracing::info!(target: "khive_mcp::serve", "email channel polling loop: cancelled in-flight poll");
                     return;
                 }
-                result = channel.poll_page(since, checkpoint.as_ref()) => result,
+                result = channel.poll_page_with_interruption(since, checkpoint.as_ref()) => result,
             };
-            match polled {
-                Ok(page) => {
-                    let prior_attempt =
-                        backoffs.get(&backoff_key).map(|b| b.attempt()).unwrap_or(0);
-                    if let Some(backoff) = backoffs.get_mut(&backoff_key) {
-                        backoff.record_success();
-                    }
-                    last_error_class.remove(&backoff_key);
+            let poll_error = match polled {
+                Ok(attempt) => {
+                    let khive_channel::ChannelPollAttempt { page, interruption } = attempt;
+                    if interruption.is_none() {
+                        let prior_attempt =
+                            backoffs.get(&backoff_key).map(|b| b.attempt()).unwrap_or(0);
+                        if let Some(backoff) = backoffs.get_mut(&backoff_key) {
+                            backoff.record_success();
+                        }
+                        last_error_class.remove(&backoff_key);
 
-                    // Only a recovery from a prior failure/backoff episode is
-                    // an interesting lifecycle transition — an unbroken
-                    // string of healthy polls never had ChannelPollFailed
-                    // fire, so there is nothing to report recovering from.
-                    if prior_attempt > 0 {
-                        append_channel_lifecycle_event(
-                            event_store.as_ref(),
-                            khive_types::EventKind::ChannelPollSucceeded,
-                            khive_storage::ChannelPollSucceededPayload {
-                                channel_kind: kind.to_string(),
-                                channel_slug: slug.to_string(),
-                                envelope_count: page.envelopes.len(),
-                                previous_backoff_attempt: prior_attempt,
-                            },
-                        )
-                        .await;
-                        append_channel_lifecycle_event(
-                            event_store.as_ref(),
-                            khive_types::EventKind::ChannelBackoffReset,
-                            khive_storage::ChannelBackoffResetPayload {
-                                channel_kind: kind.to_string(),
-                                channel_slug: slug.to_string(),
-                                previous_backoff_attempt: prior_attempt,
-                            },
-                        )
-                        .await;
+                        // Only a recovery from a prior failure/backoff episode is
+                        // an interesting lifecycle transition — an unbroken
+                        // string of healthy polls never had ChannelPollFailed
+                        // fire, so there is nothing to report recovering from.
+                        if prior_attempt > 0 {
+                            append_channel_lifecycle_event(
+                                event_store.as_ref(),
+                                khive_types::EventKind::ChannelPollSucceeded,
+                                khive_storage::ChannelPollSucceededPayload {
+                                    channel_kind: kind.to_string(),
+                                    channel_slug: slug.to_string(),
+                                    envelope_count: page.envelopes.len(),
+                                    previous_backoff_attempt: prior_attempt,
+                                },
+                            )
+                            .await;
+                            append_channel_lifecycle_event(
+                                event_store.as_ref(),
+                                khive_types::EventKind::ChannelBackoffReset,
+                                khive_storage::ChannelBackoffResetPayload {
+                                    channel_kind: kind.to_string(),
+                                    channel_slug: slug.to_string(),
+                                    previous_backoff_attempt: prior_attempt,
+                                },
+                            )
+                            .await;
+                        }
                     }
 
                     // Every envelope in the page must durably ingest before
@@ -420,20 +423,22 @@ pub(super) async fn channel_poll_loop_registered(
                         }
                     }
 
-                    record_channel_heartbeat(
-                        &registry,
-                        kind,
-                        slug,
-                        HeartbeatOutcome::Success {
-                            held_messages,
-                            quarantined_after_hold,
-                        },
-                        event_store.as_ref(),
-                    )
-                    .await;
+                    if interruption.is_none() {
+                        record_channel_heartbeat(
+                            &registry,
+                            kind,
+                            slug,
+                            HeartbeatOutcome::Success {
+                                held_messages,
+                                quarantined_after_hold,
+                            },
+                            event_store.as_ref(),
+                        )
+                        .await;
+                    }
 
                     if page_fully_ingested {
-                        match page.next_checkpoint {
+                        let prefix_durable = match page.next_checkpoint {
                             Some(next_checkpoint) => {
                                 #[cfg(test)]
                                 poll_timing_tests::at(
@@ -443,21 +448,23 @@ pub(super) async fn channel_poll_loop_registered(
                                 match commit_channel_cursor(&registry, kind, slug, &next_checkpoint)
                                     .await
                                 {
-                                    Ok(()) => bootstrap_floor_advances = true,
+                                    Ok(()) => true,
                                     Err(e) => {
                                         tracing::warn!(target: "khive_mcp::serve",
                                             channel = kind,
                                             "comm.cursor_commit failed; progress not durably \
                                              advanced, next poll will retry: {e}"
                                         );
+                                        false
                                     }
                                 }
                             }
-                            // Nothing new to commit this tick is not a
-                            // failure -- safe to advance the bootstrap floor.
-                            None => bootstrap_floor_advances = true,
-                        }
-                        if bootstrap_floor_advances {
+                            // An uninterrupted empty poll can advance the bootstrap floor.
+                            None => interruption.is_none(),
+                        };
+                        if prefix_durable {
+                            // Only a complete poll advances the date bootstrap floor.
+                            bootstrap_floor_advances = interruption.is_none();
                             for key in page_attempt_keys {
                                 failed_polls.remove(&key);
                             }
@@ -469,66 +476,69 @@ pub(super) async fn channel_poll_loop_registered(
                              failed comm.ingest; the whole page will be retried next poll"
                         );
                     }
+                    interruption
                 }
-                Err(e) => {
-                    let class = channel_error_class(&e);
-                    record_channel_heartbeat(
-                        &registry,
-                        kind,
-                        slug,
-                        HeartbeatOutcome::Failure {
-                            class,
-                            message: e.to_string(),
-                        },
+                Err(error) => Some(error),
+            };
+
+            if let Some(e) = poll_error {
+                let class = channel_error_class(&e);
+                record_channel_heartbeat(
+                    &registry,
+                    kind,
+                    slug,
+                    HeartbeatOutcome::Failure {
+                        class,
+                        message: e.to_string(),
+                    },
+                    event_store.as_ref(),
+                )
+                .await;
+
+                // First failure since success or since the error class
+                // changed — a run of identical retries at the same class
+                // does not re-fire this event.
+                if last_error_class.get(&backoff_key) != Some(&class) {
+                    last_error_class.insert(backoff_key.clone(), class);
+                    append_channel_lifecycle_event(
                         event_store.as_ref(),
+                        khive_types::EventKind::ChannelPollFailed,
+                        khive_storage::ChannelPollFailedPayload {
+                            channel_kind: kind.to_string(),
+                            channel_slug: slug.to_string(),
+                            error_class: class.to_string(),
+                            error_message: e.to_string(),
+                        },
                     )
                     .await;
+                }
 
-                    // First failure since success or since the error class
-                    // changed — a run of identical retries at the same class
-                    // does not re-fire this event.
-                    if last_error_class.get(&backoff_key) != Some(&class) {
-                        last_error_class.insert(backoff_key.clone(), class);
+                if is_backoff_eligible(&e) {
+                    let backoff = backoffs.entry(backoff_key).or_default();
+                    let tick = backoff.record_failure();
+                    log_eligible_poll_failure(kind, &e, &tick);
+                    next_interval = next_interval.max(tick.delay);
+
+                    if tick.should_warn {
                         append_channel_lifecycle_event(
                             event_store.as_ref(),
-                            khive_types::EventKind::ChannelPollFailed,
-                            khive_storage::ChannelPollFailedPayload {
+                            khive_types::EventKind::ChannelBackoffArmed,
+                            khive_storage::ChannelBackoffArmedPayload {
                                 channel_kind: kind.to_string(),
                                 channel_slug: slug.to_string(),
-                                error_class: class.to_string(),
-                                error_message: e.to_string(),
+                                attempt: tick.attempt,
+                                step_ms: tick.step.as_millis() as u64,
+                                delay_ms: tick.delay.as_millis() as u64,
                             },
                         )
                         .await;
                     }
-
-                    if is_backoff_eligible(&e) {
-                        let backoff = backoffs.entry(backoff_key).or_default();
-                        let tick = backoff.record_failure();
-                        log_eligible_poll_failure(kind, &e, &tick);
-                        next_interval = next_interval.max(tick.delay);
-
-                        if tick.should_warn {
-                            append_channel_lifecycle_event(
-                                event_store.as_ref(),
-                                khive_types::EventKind::ChannelBackoffArmed,
-                                khive_storage::ChannelBackoffArmedPayload {
-                                    channel_kind: kind.to_string(),
-                                    channel_slug: slug.to_string(),
-                                    attempt: tick.attempt,
-                                    step_ms: tick.step.as_millis() as u64,
-                                    delay_ms: tick.delay.as_millis() as u64,
-                                },
-                            )
-                            .await;
-                        }
-                    } else {
-                        // Non-eligible failures (config/gate errors, never
-                        // produced by poll/connect in practice) are not
-                        // connectivity pressure, so they keep the pre-#605
-                        // warn-every-retry behavior at the normal cadence.
-                        tracing::warn!(target: "khive_mcp::serve", channel = kind, "channel poll failed: {e}");
-                    }
+                } else {
+                    // Non-eligible failures (config/gate errors, never
+                    // produced by poll/connect in practice) are not
+                    // connectivity pressure, so they keep the pre-#605
+                    // warn-every-retry behavior at the normal cadence.
+                    tracing::warn!(target: "khive_mcp::serve", channel = kind, "channel poll failed: {e}");
                 }
             }
 
