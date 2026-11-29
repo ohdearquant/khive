@@ -1144,6 +1144,20 @@ async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_sta
         "{view}"
     );
     assert_eq!(view["source_order"]["version"], 2, "{view}");
+
+    // Once the holder's number is recorded no input is missing, so neither the source order
+    // nor any form is read.
+    store
+        .record(
+            &operation,
+            json!([{"kind": "fact", "key": "permit-h1", "field": PERMIT, "value": "P-1", "identity": person("h1")}]),
+        )
+        .await;
+    let held = store.frontier(&operation, json!({})).await;
+    assert!(items_of(&held, "input_missing").is_empty(), "{held}");
+    assert_eq!(items_of(&held, "act_owed").len(), 1, "{held}");
+    assert_eq!(held["source_order"], Value::Null, "{held}");
+    assert_eq!(held["form_revisions"], json!([]), "{held}");
 }
 
 #[tokio::test]

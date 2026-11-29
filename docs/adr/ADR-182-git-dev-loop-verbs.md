@@ -1663,3 +1663,49 @@ cases red; 127 a scoped link entry keeps mode `120000` and its literal target (A
 scoped checkout's stored manifest bytes carry a schema other than `khive-tree/v1`, and a manifest with
 any schema the store does not know is refused at load, the branch an older binary takes on a scoped
 manifest.
+
+## Amendment 25 (2026-11-29): an app installation credential's account
+
+**Status**: Accepted 2026-11-29 (#6977). The ADR's Accepted status and every amendment above stand unchanged.
+
+The remote pull request verbs read the account behind the dispatching actor's credential with
+`GET /user` and refuse `platform_identity_mismatch` unless its `login` equals the actor row's
+`platform_identity`. A GitHub App installation credential has no user, and the platform answers
+that read with 403 (`Resource not accessible by integration`), so every pull request verb refuses
+with `remote_refused` before any read of the repository. The same credential pushes and fetches,
+because those verbs read no account. This amendment gives the actor row a second way to prove the
+account.
+
+1. **`identity_proof` on the actor row.** `[git_write.actors.<actor>]` takes `identity_proof`,
+   `user` or `installation`; absent means `user`. Any other value, including a different letter
+   case, refuses the configuration at load. The receipt's `credential` is unchanged.
+2. **`installation` reads the GraphQL viewer.** For an `installation` row the account read is the
+   GraphQL query `query { viewer { login } }`, sent as a read. A response carrying a non-empty
+   `errors`, or no `data.viewer` object, is `remote_response`, whatever partial data sits beside the
+   errors. The returned `login` must equal `platform_identity` under the same comparison as today, or
+   the call refuses `platform_identity_mismatch`. `GET /user` is never sent for such a row.
+3. **`user` is today's read.** A `user` row sends `GET /user` as before, so an existing
+   configuration behaves exactly as it did, and an installation credential mapped under a `user` row
+   still refuses `remote_refused` at that read.
+4. **Every later comparison is unchanged.** The opener, last-pusher and reviewer checks (Amendment 2
+   item 5, Amendment 6, Amendment 7, Amendment 17) compare platform logins as before. An app's
+   login is `<name>[bot]`, which is also the `user.login` the platform shows on the pull requests and
+   reviews it creates.
+
+What this does not cover: minting or refreshing the installation credential (the resolver reads
+whatever value its reference holds at each call, unchanged), and approvals between actors that share
+one app installation. Such actors share one platform login, so Amendment 2 item 5 refuses an
+approval by one of them on a pull request another opened, and Amendment 7's opener and last-pusher
+refusals treat them as one account. A reviewing actor needs a credential with its own login.
+
+Acceptance arms added: 129 an `installation` actor's `git.pr_open` reads the viewer once with its own
+credential, sends no `GET /user`, and opens the pull request with a committed receipt; 130 the same
+credential under a `user` row refuses `remote_refused` at `GET /user` with no viewer read and no pull
+request opened; 131 an `installation` row whose viewer login is another account refuses
+`platform_identity_mismatch` with no write; 132 a failed viewer read refuses `remote_unavailable` with
+no write; 133 the transport's viewer read posts exactly the viewer query to `graphql`, returns the
+viewer object, and refuses a response with errors beside data, a null viewer and a 503, with the
+credential absent from the request, the argv and the error; 134 `identity_proof` absent parses as
+`user`, `user` and `installation` parse, and `Installation`, `app`, an empty string and a boolean are
+refused. Mutation controls stated before they ran: removing the field's default turned 134 and the
+existing actor-row parse test red; accepting `app` as an alias turned 134 red.
