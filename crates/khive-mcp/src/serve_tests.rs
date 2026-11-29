@@ -9630,15 +9630,7 @@ mod routed_email_outbox_tests {
     }
 }
 
-// --- spawn_email_channel_loops: shared helper regression (multi-backend gap fix) ---
-//
-// Both `run` and `serve_server` call this same extracted fn (source-verified —
-// see serve.rs's `run` and `serve_server` bodies); a Rust unit test cannot assert
-// "both call sites exist" directly, so this test instead locks in that the
-// extracted helper itself is safe to call in isolation with no `KHIVE_EMAIL_*`
-// env present: it must hit the `Err` arm and return without panicking. No
-// network I/O is exercised (the missing `KHIVE_EMAIL_SMTP_HOST` fails closed
-// before any socket is opened).
+// Email startup through the helpers shared by both serve entrypoints.
 
 #[cfg(feature = "channel-email")]
 mod spawn_email_channel_loops_tests {
@@ -9700,6 +9692,15 @@ mod spawn_email_channel_loops_tests {
         }
     }
 
+    fn configure_test_email() {
+        std::env::set_var("KHIVE_EMAIL_SMTP_HOST", "smtp.example.invalid");
+        std::env::set_var("KHIVE_EMAIL_IMAP_HOST", "imap.example.invalid");
+        std::env::set_var("KHIVE_EMAIL_USERNAME", "mailbox@example.com");
+        std::env::set_var("KHIVE_EMAIL_MAINTAINER_ADDRESS", "maintainer@example.com");
+        std::env::set_var("KHIVE_EMAIL_AUTHSERV_ID", "mx.example.com");
+        std::env::set_var("KHIVE_EMAIL_PASSWORD", "test-password");
+    }
+
     struct OneMessageEmailChannel {
         envelope: Mutex<Option<ChannelEnvelope>>,
     }
@@ -9739,12 +9740,7 @@ mod spawn_email_channel_loops_tests {
     #[serial]
     async fn production_email_spawn_routes_unset_default_actor_to_channel_mailbox() {
         let _env_guard = EmailEnvGuard::clear();
-        std::env::set_var("KHIVE_EMAIL_SMTP_HOST", "smtp.example.invalid");
-        std::env::set_var("KHIVE_EMAIL_IMAP_HOST", "imap.example.invalid");
-        std::env::set_var("KHIVE_EMAIL_USERNAME", "mailbox@example.com");
-        std::env::set_var("KHIVE_EMAIL_MAINTAINER_ADDRESS", "maintainer@example.com");
-        std::env::set_var("KHIVE_EMAIL_AUTHSERV_ID", "mx.example.com");
-        std::env::set_var("KHIVE_EMAIL_PASSWORD", "test-password");
+        configure_test_email();
         assert!(std::env::var_os("KHIVE_EMAIL_DEFAULT_ACTOR").is_none());
         khive_channel_email::EmailChannel::from_env().expect("email config takes the Ok arm");
 
@@ -9890,14 +9886,6 @@ mod spawn_email_channel_loops_tests {
         }
     }
 
-    /// Regression for #602: `spawn_email_channel_loops_if_daemon_registered` is the
-    /// SAME wrapper `run` and `serve_server` call (source-verified — see
-    /// those fns' bodies above) — no reimplementation of the role check
-    /// here. Actual tokio task spawning cannot be observed from a unit
-    /// test, so this pair instead exercises `is_daemon_role` (the pure
-    /// predicate) directly against real `Args` values, and drives the
-    /// production wrapper through both roles to prove neither branch
-    /// panics — the same "no-panic" scope the sibling test above uses.
     #[test]
     fn is_daemon_role_true_for_daemon_args() {
         use clap::Parser;
@@ -10042,51 +10030,66 @@ mod spawn_email_channel_loops_tests {
         assert!(!comm_read_only.inbound_poll && !comm_read_only.outbound_delivery);
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn daemon_role_gate_spawns_without_panic() {
-        use clap::Parser;
-        let _env_guard = EmailEnvGuard::clear();
-        let args = Args::parse_from(["mcp", "--daemon"]);
+    fn assert_prepared_email_poll_start(args: &Args, should_start: bool) {
+        // The tracked task names are process-wide. Isolate this role so a poll
+        // from a concurrently running test cannot satisfy either assertion.
+        if crate::test_isolation::rerun_with_private_home_configured(|command| {
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().starts_with("KHIVE_EMAIL_") {
+                    command.env_remove(name);
+                }
+            }
+        }) {
+            return;
+        }
+        configure_test_email();
+        let runtime = KhiveRuntime::memory().expect("in-memory runtime");
+        let server = KhiveMcpServer::with_packs(runtime, &["kg".to_owned(), "comm".to_owned()])
+            .expect("writable email server");
+        let mut admission = server.channel_loop_admission();
+        assert!(
+            admission.inbound_poll,
+            "the backing runtime must admit polling"
+        );
+        admission.outbound_delivery = false;
+        let server = server.with_channel_loop_admission(admission);
+        let prepared = prepare_email_channel_loops(&server, true)
+            .expect("valid email configuration")
+            .expect("both roles receive a prepared email channel");
+        let channels = isolated_test_registry(prepared.registered_channel());
 
-        let config = RuntimeConfig {
-            db_path: None,
-            default_namespace: Namespace::parse("test").unwrap(),
-            embedding_model: None,
-            additional_embedding_models: vec![],
-            packs: vec!["kg".to_string(), "comm".to_string()],
-            ..RuntimeConfig::default()
+        // A cancelled token keeps the poll offline. Tracking registers the name
+        // synchronously, before the current-thread runtime can poll the new task.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        EMAIL_POLL_TEST_SHUTDOWN.with(|slot| assert!(slot.replace(Some(shutdown)).is_none()));
+        let poll_started = || {
+            khive_runtime::background_task_names()
+                .iter()
+                .any(|name| name == "email_channel_poll")
         };
-        let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
-        let server = KhiveMcpServer::new(runtime).expect("server builds with kg + comm");
-
-        // Daemon role: the wrapper must take the spawn branch (still fails
-        // closed on missing KHIVE_EMAIL_* — no network I/O — but must not
-        // panic reaching it).
-        spawn_email_channel_loops_if_daemon_registered(&server, &args, None, Arc::default());
+        assert!(
+            !poll_started(),
+            "fresh process already tracks an email poll"
+        );
+        spawn_email_channel_loops_if_daemon_registered(&server, args, Some(prepared), channels);
+        assert_eq!(
+            poll_started(),
+            should_start,
+            "email poll launch for this host role"
+        );
     }
 
-    #[tokio::test]
-    #[serial]
+    #[tokio::test(flavor = "current_thread")]
+    async fn daemon_role_gate_spawns_without_panic() {
+        use clap::Parser;
+        assert_prepared_email_poll_start(&Args::parse_from(["mcp", "--daemon"]), true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn client_role_gate_skips_without_panic() {
         use clap::Parser;
-        let _env_guard = EmailEnvGuard::clear();
-        let args = Args::parse_from(["mcp"]);
-
-        let config = RuntimeConfig {
-            db_path: None,
-            default_namespace: Namespace::parse("test").unwrap(),
-            embedding_model: None,
-            additional_embedding_models: vec![],
-            packs: vec!["kg".to_string()],
-            ..RuntimeConfig::default()
-        };
-        let runtime = KhiveRuntime::new(config).expect("in-memory runtime");
-        let server = KhiveMcpServer::new(runtime).expect("server builds with kg");
-
-        // Client role: the wrapper must take the skip branch and never
-        // attempt to construct an EmailChannel at all.
-        spawn_email_channel_loops_if_daemon_registered(&server, &args, None, Arc::default());
+        assert_prepared_email_poll_start(&Args::parse_from(["mcp"]), false);
     }
 }
 
