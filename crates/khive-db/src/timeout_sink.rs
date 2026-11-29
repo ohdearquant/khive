@@ -69,6 +69,12 @@
 //! symlink, or device — an operator or test construct) is left untouched
 //! and opened as-is, never rotated.
 //!
+//! Each successful target open grants 64 MiB for `writer_attempt` rows.
+//! An attempt that would exceed the allowance and subsequent attempts count
+//! as drops until the next open. Failure rows, heartbeats and loss summaries
+//! can still be written. Graceful close drains the queue, then attempts to
+//! write a summary of any drops since the last summary.
+//!
 //! EVENT LOSS AT PROCESS EXIT IS EXPECTED AND SCOPED: an event that has been
 //! enqueued but not yet drained and written by the background writer thread
 //! is lost if the process exits before the next drain — there is no
@@ -113,6 +119,8 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Bounded capacity of the caller → writer-thread event channel. A caller
 /// never blocks on this: a full channel just drops the event (counted).
 const QUEUE_CAPACITY: usize = 1024;
+
+const WRITER_ATTEMPT_BYTES_PER_OPEN: usize = 64 * 1024 * 1024;
 
 /// Upper bound, in bytes, on a serialized event's `error` field — an
 /// unbounded rusqlite/driver error message must not let one event blow out
@@ -677,6 +685,7 @@ fn enqueue(sender: &SyncSender<QueuedEvent>, dropped: &AtomicU64, event: QueuedE
 struct AppendSink<W> {
     target: Option<W>,
     poisoned: bool,
+    attempt_bytes_remaining: usize,
     /// Test-only: sleep this long before every write attempt. `Duration::ZERO`
     /// (the default) means no delay — the ordinary production path.
     write_delay: Duration,
@@ -687,6 +696,7 @@ impl<W: Write> AppendSink<W> {
         Self {
             target: None,
             poisoned: false,
+            attempt_bytes_remaining: WRITER_ATTEMPT_BYTES_PER_OPEN,
             write_delay: Duration::ZERO,
         }
     }
@@ -714,6 +724,7 @@ impl<W: Write> AppendSink<W> {
     fn set_target(&mut self, target: W) {
         if !self.poisoned {
             self.target = Some(target);
+            self.attempt_bytes_remaining = WRITER_ATTEMPT_BYTES_PER_OPEN;
         }
     }
 
@@ -858,6 +869,14 @@ fn write_event(sink: &mut AppendSink<File>, dropped: &AtomicU64, event: QueuedEv
     }
     let is_writer_attempt = event.kind == WRITER_ATTEMPT_KIND;
     let line = event.into_line();
+    if is_writer_attempt {
+        if line.len() > sink.attempt_bytes_remaining {
+            sink.attempt_bytes_remaining = 0;
+            dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        sink.attempt_bytes_remaining -= line.len();
+    }
     if sink.write_line(&line) {
         // A per-attempt row is one of many per second under load and is
         // measurement, not an alarm: it is appended without the fsync the
@@ -900,6 +919,14 @@ fn maybe_emit_heartbeat(
     let hb = EventRecord::for_process("heartbeat", db_identity).into_line();
     sink.write_line(&hb);
 
+    write_drop_summary(sink, dropped, last_summary_dropped);
+}
+
+fn write_drop_summary(
+    sink: &mut AppendSink<File>,
+    dropped: &AtomicU64,
+    last_summary_dropped: &mut u64,
+) {
     let current_dropped = dropped.load(Ordering::Relaxed);
     if current_dropped > *last_summary_dropped {
         let message = format!(
@@ -938,24 +965,42 @@ fn writer_thread_loop(
 
     let mut sink = AppendSink::<File>::new();
     sink.set_write_delay(write_delay_from_env());
+    drain_writer_events(
+        sink,
+        receiver,
+        &dir,
+        &db_identity,
+        &dropped,
+        heartbeat_interval,
+    );
+}
+
+fn drain_writer_events(
+    mut sink: AppendSink<File>,
+    receiver: Receiver<QueuedEvent>,
+    dir: &Path,
+    db_identity: &str,
+    dropped: &AtomicU64,
+    heartbeat_interval: Duration,
+) {
     let mut last_heartbeat = Instant::now();
     let mut last_summary_dropped = 0u64;
 
-    sink.ensure_open(&dir);
+    sink.ensure_open(dir);
     if sink.is_open() {
-        sink.write_line(&startup_line(&db_identity));
+        sink.write_line(&startup_line(db_identity));
     }
 
     loop {
         match receiver.recv_timeout(DRAIN_INTERVAL) {
             Ok(first) => {
-                retry_open_if_healthy(&mut sink, &dir);
-                write_event(&mut sink, &dropped, first);
+                retry_open_if_healthy(&mut sink, dir);
+                write_event(&mut sink, dropped, first);
                 maybe_emit_heartbeat(
                     &mut sink,
-                    &dir,
-                    &db_identity,
-                    &dropped,
+                    dir,
+                    db_identity,
+                    dropped,
                     &mut last_heartbeat,
                     &mut last_summary_dropped,
                     heartbeat_interval,
@@ -975,13 +1020,13 @@ fn writer_thread_loop(
                 while drained_this_wakeup < DRAIN_BATCH_CAP {
                     match receiver.try_recv() {
                         Ok(event) => {
-                            write_event(&mut sink, &dropped, event);
+                            write_event(&mut sink, dropped, event);
                             drained_this_wakeup += 1;
                             maybe_emit_heartbeat(
                                 &mut sink,
-                                &dir,
-                                &db_identity,
-                                &dropped,
+                                dir,
+                                db_identity,
+                                dropped,
                                 &mut last_heartbeat,
                                 &mut last_summary_dropped,
                                 heartbeat_interval,
@@ -992,21 +1037,22 @@ fn writer_thread_loop(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                retry_open_if_healthy(&mut sink, &dir);
+                retry_open_if_healthy(&mut sink, dir);
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
         maybe_emit_heartbeat(
             &mut sink,
-            &dir,
-            &db_identity,
-            &dropped,
+            dir,
+            db_identity,
+            dropped,
             &mut last_heartbeat,
             &mut last_summary_dropped,
             heartbeat_interval,
         );
     }
+    write_drop_summary(&mut sink, dropped, &mut last_summary_dropped);
 }
 
 /// Resolve the daemon logs directory the same way `khive-mcp`'s
