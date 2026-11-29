@@ -361,6 +361,9 @@ impl ProposalApplyWorker {
         registry: &VerbRegistry,
         budget: &mut WriteBudget,
     ) -> Result<ApplyChangesetOutcome, RuntimeError> {
+        // ADR-021 Delta 4 clears declared ownership before preparing any
+        // approved proposal, including a legacy changeset.
+        let applying_token = token.without_declared_ownership();
         if let ProposalChangeset::Canonical {
             schema_version,
             delta,
@@ -379,7 +382,7 @@ impl ProposalApplyWorker {
             return match crate::canonical_apply::apply_delta(
                 &self.runtime,
                 registry,
-                token,
+                &applying_token,
                 delta,
                 Some(*schema_version),
             )
@@ -407,7 +410,7 @@ impl ProposalApplyWorker {
             };
         }
         match self
-            .prepare_changeset(token, changeset, registry, budget)
+            .prepare_changeset(&applying_token, changeset, registry, budget)
             .await?
         {
             PreparedApply::Atomic {
