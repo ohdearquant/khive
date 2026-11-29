@@ -498,6 +498,66 @@ async fn case_3_different_splits_the_field_under_a_general_one() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn split_uses_the_matched_alias_even_when_the_field_is_named_by_id() {
+    let store = Store::new();
+    store
+        .call("forms.load", json!({"document": {
+            "form_id": "ADDRESS", "revision": "1", "title": "Delivery details",
+            "source": {"url": "https://forms.example/address.pdf", "sha256": "9".repeat(64)},
+            "fields": [{"name": "postal address", "aliases": ["contact address", "mailing address"],
+                "definition": "Where to deliver a letter.", "value_type": "text"}],
+            "items": [item("Delivery address", 1, 1, "text", "postal address")]
+        }}))
+        .await;
+    let added = store
+        .call("forms.add_item", json!({
+            "form": "ADDRESS",
+            "item": {"label": "Address for replies", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer"},
+            "field": {"name": "contact address", "definition": "Where to send an email reply.", "value_type": "text"}
+        }))
+        .await;
+    assert_eq!(added["status"], "match", "{added}");
+    let existing = &added["candidates"][0]["id"];
+    let item_id = &added["item"]["id"];
+    assert!(existing.is_string() && item_id.is_string(), "{added}");
+    let split = store
+        .call(
+            "forms.split",
+            json!({
+                "field": existing, "item": item_id,
+                "existing_name": "letter delivery address", "new_name": "reply email",
+                "new_definition": "Where to send an email reply."
+            }),
+        )
+        .await;
+    assert_eq!(split["general"]["name"], "contact address", "{split}");
+    assert_eq!(&split["existing"]["id"], existing, "{split}");
+    assert_eq!(&split["item"]["id"], item_id, "{split}");
+    let general = store
+        .call("forms.neighbourhood", json!({"node": "contact address"}))
+        .await;
+    assert_eq!(general["node"]["id"], split["general"]["id"], "{general}");
+    assert_eq!(
+        general["narrower"],
+        json!(["letter delivery address", "reply email"]),
+        "{general}"
+    );
+    let kept = store
+        .call("forms.neighbourhood", json!({"node": "mailing address"}))
+        .await;
+    assert_eq!(&kept["node"]["id"], existing, "{kept}");
+    let form = store
+        .call("forms.neighbourhood", json!({"node": "ADDRESS"}))
+        .await;
+    assert_eq!(
+        form["outline"][0]["field"], "letter delivery address",
+        "{form}"
+    );
+    assert_eq!(&form["outline"][1]["id"], item_id, "{form}");
+    assert_eq!(form["outline"][1]["field"], "reply email", "{form}");
+}
+
 /// A field that already holds the split's existing name as an entity alias is
 /// still split: the rename carries the field's alias set without that name, so
 /// the alias never equals the name and the other aliases stay.
@@ -1058,6 +1118,42 @@ async fn a_rule_on_an_undecided_field_is_not_checked_until_the_field_is_decided(
     );
     let item = node_of(&export, "form_item", "Number of shares");
     assert!(item["properties"].get("field_pending").is_none(), "{item}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_keeps_a_loaded_items_alias_separate_from_its_pending_rule_wording() {
+    let store = Store::new();
+    let mut wire = form_a();
+    let mut certificate = form_e();
+    for document in [&mut wire, &mut certificate] {
+        let amount = document["fields"]
+            .as_array_mut()
+            .expect("fields")
+            .iter_mut()
+            .find(|f| f["name"] == "amount")
+            .expect("amount field");
+        amount["aliases"] = json!(["total"]);
+    }
+    certificate["items"][0]["field"] = json!("total");
+    store.call("forms.load", json!({"document": wire})).await;
+    let loaded = store
+        .call("forms.load", json!({"document": certificate}))
+        .await;
+    let item = &loaded["items"][0];
+    assert_eq!(item["label"], "Number of shares", "{loaded}");
+    assert_eq!(item["field"], Value::Null, "{item}");
+    let split = store
+        .call(
+            "forms.split",
+            json!({
+                "field": "amount", "item": item["id"], "existing_name": "transfer amount",
+                "new_name": "share count", "new_definition": "Number of shares on the certificate."
+            }),
+        )
+        .await;
+    assert_eq!(split["general"]["name"], "total", "{split}");
+    assert_eq!(split["rules_settled"], json!([CERT_RULE]), "{split}");
+    assert_eq!(split["item"]["id"], item["id"], "{split}");
 }
 
 fn branch_document(values: usize, exclusive: bool) -> Value {

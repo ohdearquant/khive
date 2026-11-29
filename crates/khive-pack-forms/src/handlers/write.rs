@@ -1325,6 +1325,9 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
                 .get(&normalize(name))
                 .cloned()
                 .unwrap_or_else(|| name.clone());
+            if normalize(name) != normalize(&waiting) {
+                item_properties.insert("matched_field_wording".to_owned(), json!(name));
+            }
             item_properties.insert("field_pending".to_owned(), json!(waiting));
         }
         // A constraint holds lines someone fills in; a stating line is not one.
@@ -1700,12 +1703,16 @@ fn settle_pending(
     values: &HashMap<String, Uuid>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, RuntimeError> {
-    let Some(wording) = prop_text(item, "field_pending") else {
+    let waiting = prop_text(item, "field_pending");
+    if waiting.is_some() || prop(item, "matched_field_wording").is_some() {
+        let mut properties = props(item);
+        properties.remove("matched_field_wording");
+        properties.remove("field_pending");
+        writes.update_entity(item, None, None, Some(properties))?;
+    }
+    let Some(wording) = waiting else {
         return Ok(Vec::new());
     };
-    let mut item_properties = props(item);
-    item_properties.remove("field_pending");
-    writes.update_entity(item, None, None, Some(item_properties))?;
 
     let form = prop_text(item, "form_key");
     let folded = normalize(&wording);
@@ -1817,6 +1824,18 @@ pub(crate) async fn add_item(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runt
         &declared_on(&graph.subjects_of(&key)),
     )?);
 
+    let proposed_field = if let Some(field) = field {
+        let proposed = field_spec(field)?;
+        refuse_known_as(&proposed)?;
+        refuse_narrows(&proposed)?;
+        let owners = graph.owners(&proposed.name, None);
+        if !owners.is_empty() {
+            properties.insert("matched_field_wording".to_owned(), json!(proposed.name));
+        }
+        Some((proposed, owners))
+    } else {
+        None
+    };
     let mut writes = Writes::new(ctx.token);
     let mut warnings = Vec::new();
     let item = writes.create_entity(FORM_ITEM, &spec.label, None, properties)?;
@@ -1843,11 +1862,7 @@ pub(crate) async fn add_item(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runt
         reply["status"] = json!("same");
         reply["field"] = json!({"id": field.id.to_string(), "name": field.name});
         reply["alias_added"] = json!(added);
-    } else if let Some(field) = field {
-        let mut proposed = field_spec(field)?;
-        refuse_known_as(&proposed)?;
-        refuse_narrows(&proposed)?;
-        let owners = graph.owners(&proposed.name, None);
+    } else if let Some((mut proposed, owners)) = proposed_field {
         if !owners.is_empty() {
             reply["status"] = json!("match");
             reply["proposed"] = json!(proposed.name);
@@ -1977,7 +1992,26 @@ pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     let item = item_of(&graph, &item_spec_text)?;
     refuse_bound(&graph, item)?;
 
-    let shared = field.name.clone();
+    // A field selector can be a UUID or the canonical name even when the
+    // item's proposal matched an alias. Older unbound items may only carry
+    // the pending wording or their printed label.
+    let held_wordings = alias_list(&field.name, &aliases(field));
+    let shared = [
+        prop_text(item, "matched_field_wording"),
+        prop_text(item, "field_pending"),
+        Some(label(item)),
+        Some(field_spec_text),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|wording| {
+        let folded = normalize(&wording);
+        held_wordings
+            .iter()
+            .find(|held| normalize(held) == folded)
+            .cloned()
+    })
+    .unwrap_or_else(|| field.name.clone());
     let shared_folded = normalize(&shared);
     let existing_folded = normalize(&existing_name);
     let new_folded = normalize(&new_name);
@@ -2024,6 +2058,10 @@ pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     }
     properties.insert("aliases".to_owned(), json!(kept));
     let mut former = strings(properties.get("former_names"));
+    let old_name = normalize(&field.name);
+    if old_name != shared_folded && old_name != existing_folded {
+        former.push(field.name.clone());
+    }
     former.push(shared.clone());
     properties.insert("former_names".to_owned(), json!(former));
     if let Some(definition) = &existing_definition {
