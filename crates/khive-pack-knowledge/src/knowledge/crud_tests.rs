@@ -607,24 +607,29 @@ async fn delete_purge_fixture() -> (KhiveRuntime, khive_runtime::NamespaceToken,
 }
 
 #[tokio::test]
-async fn atom_vector_purge_reads_each_vec0_row_by_its_key() {
+async fn atom_vector_purge_seeks_vec0_and_binary_provenance_keys() {
     let (runtime, _token, id) = delete_purge_fixture().await;
+    seed_case_variant_model(&runtime, &id, "knowledge.atom").await;
     let ids = [id, "00000000-0000-4000-8000-000000000001".to_string()];
-    let statements = khive_runtime::atomic_prepare::vector_purge_statements(
-        &["vec_fixture_a".into()],
-        "local",
-        &ids,
-        Some("knowledge.atom"),
-        "plan",
-    )
-    .expect("purge statements");
     // The purge holds writes, which a pooled reader refuses even under EXPLAIN.
     let mut writer = runtime.sql().writer().await.expect("plan writer");
-    let mut checked = 0;
-    for statement in statements
-        .into_iter()
-        .filter(|s| !s.sql.contains("vector_provenance"))
-    {
+    let purge = khive_runtime::atomic_prepare::FieldVectorPurge::prepare(
+        writer.as_mut(),
+        &runtime,
+        "local",
+    )
+    .await
+    .expect("resolve model keys");
+    let statements = purge
+        .statements(&ids, "knowledge.atom", "plan")
+        .expect("purge statements");
+    let mut checked_vec0 = 0;
+    let mut checked_provenance = 0;
+    for statement in statements.into_iter().filter(|stmt| {
+        stmt.label
+            .as_deref()
+            .is_some_and(|label| label.ends_with("-vec_Qwen3"))
+    }) {
         let plan = writer
             .explain(khive_storage::SqlStatement::new(
                 statement.sql.clone(),
@@ -632,24 +637,46 @@ async fn atom_vector_purge_reads_each_vec0_row_by_its_key() {
             ))
             .await
             .expect("explain purge statement");
-        let details: Vec<String> = plan
+        let details: Vec<_> = plan
             .iter()
-            .filter_map(|row| row.text("detail").ok().map(str::to_owned))
+            .filter_map(|row| row.text("detail").ok())
             .collect();
-        // sqlite-vec names its primary-key point plan idxStr '2!...'; '1' is a full scan.
-        assert!(
-            details
-                .iter()
-                .any(|detail| detail.contains("VIRTUAL TABLE INDEX ")
-                    && detail
-                        .rsplit_once(':')
-                        .is_some_and(|(_, index)| index.starts_with("2!"))),
-            "{}: {details:?}",
-            statement.sql
-        );
-        checked += 1;
+        if statement
+            .sql
+            .starts_with("DELETE FROM main.vector_provenance")
+        {
+            assert!(
+                details.iter().any(|detail| {
+                    detail.strip_prefix("SEARCH ").is_some_and(|target| {
+                        target
+                            .strip_prefix("main.")
+                            .unwrap_or(target)
+                            .starts_with("vector_provenance ")
+                            && target.contains("model_key=?")
+                            && target.contains("subject_id=?")
+                    })
+                }),
+                "{}: {details:?}",
+                statement.sql
+            );
+            checked_provenance += 1;
+        } else {
+            // sqlite-vec names its primary-key point plan idxStr '2!...'; '1' is a full scan.
+            assert!(
+                details
+                    .iter()
+                    .any(|detail| detail.contains("VIRTUAL TABLE INDEX ")
+                        && detail
+                            .rsplit_once(':')
+                            .is_some_and(|(_, index)| index.starts_with("2!"))),
+                "{}: {details:?}",
+                statement.sql
+            );
+            checked_vec0 += 1;
+        }
     }
-    assert_eq!(checked, 4, "a log and a delete per id");
+    assert_eq!(checked_vec0, 4, "a log and a vector delete per id");
+    assert_eq!(checked_provenance, 1, "one delete for both exact spellings");
 }
 
 async fn purge_count(runtime: &KhiveRuntime, query: &str, id: &str) -> i64 {
@@ -875,6 +902,7 @@ async fn delete_atoms_with_no_vector_tables_does_not_create_any() {
 async fn generic_atom_delete_purges_vector_and_preserves_other_field() {
     use khive_runtime::pack::PackByIdResolver;
     let (runtime, _token, id) = delete_purge_fixture().await;
+    seed_case_variant_model(&runtime, &id, "knowledge.atom").await;
     let pack = crate::KnowledgePack::new(runtime.clone());
     let parsed = uuid::Uuid::parse_str(&id).expect("fixture UUID");
     assert_eq!(
@@ -909,7 +937,17 @@ async fn generic_atom_delete_purges_vector_and_preserves_other_field() {
         .await,
         1
     );
-    assert_eq!(purge_count(&runtime, "SELECT count(*) FROM ann_write_log WHERE subject_id=?1 AND field='knowledge.atom' AND op='delete'", &id).await, 1);
+    assert_eq!(
+        purge_count(
+            &runtime,
+            "SELECT count(*) FROM main.vector_provenance \
+             WHERE model_key IN ('Qwen3', 'qwen3') AND subject_id=?1",
+            &id,
+        )
+        .await,
+        0
+    );
+    assert_eq!(purge_count(&runtime, "SELECT count(*) FROM ann_write_log WHERE subject_id=?1 AND field='knowledge.atom' AND op='delete'", &id).await, 2);
     pack.delete_by_id(parsed, false)
         .await
         .expect("repeat soft delete");
@@ -920,7 +958,7 @@ async fn generic_atom_delete_purges_vector_and_preserves_other_field() {
             &id
         )
         .await,
-        1
+        2
     );
     pack.delete_by_id(parsed, true)
         .await
@@ -1010,6 +1048,77 @@ async fn delete_atoms_logs_every_vector_in_a_multi_id_chunk() {
         );
         assert_eq!(purge_count(&runtime, "SELECT count(*) FROM ann_write_log WHERE subject_id=?1 AND field='knowledge.atom' AND op='delete'", id).await, 1);
     }
+}
+
+#[tokio::test]
+async fn delete_atoms_resolves_provenance_keys_once_per_model_across_chunks() {
+    let (runtime, token, first) = delete_purge_fixture().await;
+    let mut ids = vec![first.clone()];
+    let atoms: Vec<_> = (0..128)
+        .map(|i| {
+            let slug = format!("purge-chunk-{i}");
+            ids.push(slug.clone());
+            serde_json::json!({"slug": slug, "name": slug, "content": ATOMIC_CONTENT})
+        })
+        .collect();
+    super::KnowledgeHandlers::upsert_atoms_with_sql(
+        &runtime,
+        &token,
+        serde_json::json!({"atoms": atoms}),
+        false,
+        runtime.sql(),
+    )
+    .await
+    .expect("seed two delete chunks");
+
+    let observation = runtime
+        .backend()
+        .pool()
+        .observe_test_statement_starts(8192)
+        .expect("observe actual SQLite starts");
+    let result =
+        super::KnowledgeHandlers::delete_atoms(&runtime, &token, serde_json::json!({"ids": ids}))
+            .await
+            .expect("delete two chunks");
+    let starts = observation
+        .started_statements()
+        .expect("complete observation");
+    drop(observation);
+    assert_eq!(result["deleted"], 129);
+    let key_reads: Vec<_> = starts
+        .iter()
+        .enumerate()
+        .filter(|(_, start)| {
+            start
+                .sql
+                .starts_with("SELECT DISTINCT model_key FROM main.vector_provenance")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let provenance_deletes: Vec<_> = starts
+        .iter()
+        .enumerate()
+        .filter(|(_, start)| start.sql.starts_with("DELETE FROM main.vector_provenance"))
+        .collect();
+    assert_eq!(key_reads.len(), 2, "one discovery read for each vec0 model");
+    assert_eq!(
+        provenance_deletes.len(),
+        4,
+        "two models across two subject chunks"
+    );
+    assert!(key_reads[1] < provenance_deletes[0].0);
+    assert!(provenance_deletes
+        .iter()
+        .all(|(_, start)| start.sql.contains("model_key IN (")));
+    assert_eq!(
+        purge_count(
+            &runtime,
+            "SELECT count(*) FROM main.vector_provenance WHERE subject_id=?1 AND model_key='fixture_a'",
+            &first
+        )
+        .await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -1654,6 +1763,17 @@ async fn seed_case_variant_model(runtime: &KhiveRuntime, id: &str, field: &str) 
 async fn delete_atoms_purges_all_case_variants_of_model_provenance() {
     let (runtime, token, id) = delete_purge_fixture().await;
     seed_case_variant_model(&runtime, &id, "knowledge.atom").await;
+    {
+        let mut writer = runtime.sql().writer().await.expect("scope fixture writer");
+        writer
+            .execute(khive_storage::SqlStatement::new(
+                "INSERT INTO main.vector_provenance (model_key,subject_id,namespace,embedding_digest) \
+                 VALUES ('QWEN3',?1,'foreign',?2), ('ordinary_fixture',?1,'local',?2)",
+                vec![SqlValue::Text(id.clone()), SqlValue::Text("a".repeat(64))],
+            ))
+            .await
+            .expect("seed foreign and undiscovered provenance");
+    }
     assert_eq!(
         purge_count(
             &runtime,
@@ -1663,7 +1783,7 @@ async fn delete_atoms_purges_all_case_variants_of_model_provenance() {
         .await,
         1
     );
-    assert_eq!(purge_count(&runtime, "SELECT count(*) FROM main.vector_provenance WHERE model_key='Qwen3' COLLATE NOCASE AND subject_id=?1", &id).await, 2);
+    assert_eq!(purge_count(&runtime, "SELECT count(*) FROM main.vector_provenance WHERE model_key='Qwen3' COLLATE NOCASE AND namespace='local' AND subject_id=?1", &id).await, 2);
     let result = super::KnowledgeHandlers::delete_atoms(
         &runtime,
         &token,
@@ -1681,7 +1801,18 @@ async fn delete_atoms_purges_all_case_variants_of_model_provenance() {
         .await,
         0
     );
-    assert_eq!(purge_count(&runtime, "SELECT count(*) FROM main.vector_provenance WHERE model_key='Qwen3' COLLATE NOCASE AND subject_id=?1", &id).await, 0);
+    assert_eq!(purge_count(&runtime, "SELECT count(*) FROM main.vector_provenance WHERE model_key='Qwen3' COLLATE NOCASE AND namespace='local' AND subject_id=?1", &id).await, 0);
+    assert_eq!(
+        purge_count(
+            &runtime,
+            "SELECT count(*) FROM main.vector_provenance WHERE subject_id=?1 \
+             AND ((model_key='QWEN3' AND namespace='foreign') \
+                  OR (model_key='ordinary_fixture' AND namespace='local'))",
+            &id,
+        )
+        .await,
+        2
+    );
     assert_eq!(purge_count(&runtime, "SELECT count(*) FROM main.ann_write_log WHERE embedding_model='Qwen3' AND subject_id=?1 AND op='delete'", &id).await, 1);
 }
 

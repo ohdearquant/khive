@@ -444,14 +444,108 @@ pub async fn discover_vector_tables_in_writer(
     Ok(tables)
 }
 
+/// Field-limited purge plan for the discovered models in one namespace.
+pub struct FieldVectorPurge {
+    namespace: String,
+    models: Vec<(String, Vec<String>)>,
+}
+
+impl FieldVectorPurge {
+    /// Resolve the stored spellings once per model, before applying any chunks.
+    /// Use and discard this plan in the same writer transaction.
+    pub async fn prepare(
+        writer: &mut dyn khive_storage::SqlWriter,
+        runtime: &KhiveRuntime,
+        namespace: &str,
+    ) -> Result<Self, khive_storage::StorageError> {
+        let tables = discover_vector_tables_in_writer(writer, runtime).await?;
+        let mut models = Vec::with_capacity(tables.len());
+        for table in tables {
+            let rows = writer
+                .query_all(
+                    SqlStatement::new(
+                        "SELECT DISTINCT model_key FROM main.vector_provenance \
+                         WHERE model_key = ?1 COLLATE NOCASE AND namespace = ?2",
+                        vec![
+                            SqlValue::Text(table[4..].to_owned()),
+                            SqlValue::Text(namespace.to_owned()),
+                        ],
+                    )
+                    .labelled("vector-purge-model-keys"),
+                )
+                .await?;
+            let mut keys = Vec::with_capacity(rows.len());
+            for row in rows {
+                match row.get("model_key") {
+                    Some(SqlValue::Text(key)) => keys.push(key.clone()),
+                    _ => {
+                        return Err(khive_storage::StorageError::Internal(
+                            "invalid provenance model key".into(),
+                        ));
+                    }
+                }
+            }
+            models.push((table, keys));
+        }
+        Ok(Self {
+            namespace: namespace.to_owned(),
+            models,
+        })
+    }
+
+    /// Build indexed provenance deletes from the exact keys in this plan.
+    pub fn statements(
+        &self,
+        subject_ids: &[String],
+        field: &str,
+        label_prefix: &str,
+    ) -> Result<Vec<SqlStatement>, khive_storage::StorageError> {
+        let mut statements = Vec::new();
+        for ids in subject_ids.chunks(PROVENANCE_BIND_CHUNK) {
+            statements.extend(build_vector_purge_statements(
+                self.models
+                    .iter()
+                    .map(|(table, keys)| (table.as_str(), Some(keys.as_slice()))),
+                &self.namespace,
+                ids,
+                Some(field),
+                label_prefix,
+            )?);
+        }
+        Ok(statements)
+    }
+}
+
+// The namespace bind plus one chunk each of model keys and subject ids stays
+// below SQLite's portable variable limit, even with many historical spellings.
+const PROVENANCE_BIND_CHUNK: usize = 128;
+
 /// Construct vector-only cleanup in log-before-delete order. `field = None`
 /// removes every field, matching ordinary index cleanup; a field limits both
 /// the log and vector deletion to that field. For field-limited cleanup,
 /// provenance remains if this model still has a row for the subject.
 /// Table names must have the `vec_` prefix and should come from writer-side
 /// discovery. Identifiers are quoted independently of bound values.
+/// Callers that can prepare on the applying writer can use [`FieldVectorPurge`]
+/// for indexed field-limited cleanup.
 pub fn vector_purge_statements(
     tables: &[String],
+    namespace: &str,
+    subject_ids: &[String],
+    field: Option<&str>,
+    label_prefix: &str,
+) -> Result<Vec<SqlStatement>, khive_storage::StorageError> {
+    build_vector_purge_statements(
+        tables.iter().map(|table| (table.as_str(), None)),
+        namespace,
+        subject_ids,
+        field,
+        label_prefix,
+    )
+}
+
+fn build_vector_purge_statements<'a>(
+    tables: impl ExactSizeIterator<Item = (&'a str, Option<&'a [String]>)>,
     namespace: &str,
     subject_ids: &[String],
     field: Option<&str>,
@@ -461,7 +555,7 @@ pub fn vector_purge_statements(
     if subject_ids.is_empty() {
         return Ok(statements);
     }
-    for table in tables {
+    for (table, model_keys) in tables {
         if !table
             .get(..4)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vec_"))
@@ -504,12 +598,7 @@ pub fn vector_purge_statements(
             }
             continue;
         };
-        let model_key = &table[4..];
         let quoted = format!("main.\"{}\"", table.replace('"', "\"\""));
-        let ids = (3..subject_ids.len() + 3)
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(",");
         // vec0 plans a point lookup only for `subject_id = ?`; IN is a full scan.
         for subject_id in subject_ids {
             let params = vec![
@@ -532,19 +621,34 @@ pub fn vector_purge_statements(
                 label: Some(format!("{label_prefix}-purge-vec-{table}")),
             });
         }
-        let mut provenance_params = vec![
-            SqlValue::Text(model_key.to_owned()),
-            SqlValue::Text(namespace.to_owned()),
-        ];
-        provenance_params.extend(subject_ids.iter().map(|id| SqlValue::Text(id.to_string())));
-        statements.push(SqlStatement {
-            sql: format!("DELETE FROM main.vector_provenance WHERE model_key = ?1 COLLATE NOCASE AND namespace = ?2 \
-                 AND subject_id IN ({ids}) AND NOT EXISTS (SELECT 1 FROM {quoted} AS remaining \
-                 WHERE remaining.subject_id = vector_provenance.subject_id \
-                 AND remaining.namespace = vector_provenance.namespace)"),
-            params: provenance_params,
-            label: Some(format!("{label_prefix}-purge-vec-provenance-{table}")),
-        });
+        let legacy_key;
+        let keys = match model_keys {
+            Some(keys) => keys,
+            None => {
+                legacy_key = [table[4..].to_owned()];
+                &legacy_key
+            }
+        };
+        let ids = vec!["?"; subject_ids.len()].join(",");
+        for keys in keys.chunks(PROVENANCE_BIND_CHUNK) {
+            let model_predicate = match model_keys {
+                Some(_) => format!("model_key IN ({})", vec!["?"; keys.len()].join(",")),
+                None => "model_key = ? COLLATE NOCASE".to_owned(),
+            };
+            let mut params: Vec<_> = keys.iter().cloned().map(SqlValue::Text).collect();
+            params.push(SqlValue::Text(namespace.to_owned()));
+            params.extend(subject_ids.iter().cloned().map(SqlValue::Text));
+            statements.push(SqlStatement {
+                sql: format!(
+                    "DELETE FROM main.vector_provenance WHERE {model_predicate} AND namespace = ? \
+                     AND subject_id IN ({ids}) AND NOT EXISTS (SELECT 1 FROM {quoted} AS remaining \
+                     WHERE remaining.subject_id = vector_provenance.subject_id \
+                     AND remaining.namespace = vector_provenance.namespace)"
+                ),
+                params,
+                label: Some(format!("{label_prefix}-purge-vec-provenance-{table}")),
+            });
+        }
     }
     Ok(statements)
 }
