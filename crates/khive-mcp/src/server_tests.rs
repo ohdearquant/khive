@@ -1287,6 +1287,7 @@ fn config_id_separates_git_actor_resolver_and_fault_configuration() {
             email: "example@example.invalid".to_string(),
             credential_ref: "example-reference".to_string(),
             platform_identity: "example-login".to_string(),
+            identity_proof: Default::default(),
         },
     );
     let fingerprint =

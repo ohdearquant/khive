@@ -137,6 +137,7 @@ impl Fixture {
                         email: "fixture@example.invalid".into(),
                         credential_ref: "must-not-resolve".into(),
                         platform_identity: "fixture".into(),
+                        identity_proof: Default::default(),
                     },
                 )]),
                 repositories: BTreeMap::from([

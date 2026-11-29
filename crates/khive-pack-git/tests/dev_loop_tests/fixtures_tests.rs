@@ -242,6 +242,7 @@ impl Fixture {
                     email: "mapped@example.invalid".into(),
                     credential_ref: "fixture-reference".into(),
                     platform_identity: "fixture-login".into(),
+                    identity_proof: Default::default(),
                 },
             )])
         } else {
