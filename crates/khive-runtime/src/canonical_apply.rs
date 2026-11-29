@@ -432,10 +432,12 @@ pub async fn prepare_canonical_changeset(
                                         .ok_or_else(|| {
                                             RuntimeError::NotFound("edge target".into())
                                         })?;
-                                links::endpoints(
+                                links::validate_updated_relation(
+                                    request_scope.as_ref(),
+                                    &row,
+                                    relation,
                                     &source,
                                     &target,
-                                    relation,
                                     &runtime.pack_edge_rules(),
                                 )?;
                                 row.relation = relation;
@@ -836,8 +838,15 @@ pub(crate) async fn materialize(
                         let target = read_writer(writer, row.target_id)
                             .await?
                             .ok_or_else(|| failure("edge target is missing"))?;
-                        links::endpoints(&source, &target, relation, rules)
-                            .map_err(|e| failure(e.to_string()))?;
+                        links::validate_updated_relation(
+                            plan.request_scope.as_ref(),
+                            &row,
+                            relation,
+                            &source,
+                            &target,
+                            rules,
+                        )
+                        .map_err(|e| failure(e.to_string()))?;
                         row.relation = relation;
                         changed.push("relation");
                     }
