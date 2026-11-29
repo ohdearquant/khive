@@ -451,41 +451,40 @@ pub struct FieldVectorPurge {
 }
 
 impl FieldVectorPurge {
-    /// Resolve the stored spellings once per model, before applying any chunks.
+    /// Seek each stored model spelling once, before applying any subject chunks.
     /// Use and discard this plan in the same writer transaction.
     pub async fn prepare(
         writer: &mut dyn khive_storage::SqlWriter,
         runtime: &KhiveRuntime,
         namespace: &str,
     ) -> Result<Self, khive_storage::StorageError> {
-        let tables = discover_vector_tables_in_writer(writer, runtime).await?;
-        let mut models = Vec::with_capacity(tables.len());
-        for table in tables {
+        let mut models: Vec<_> = discover_vector_tables_in_writer(writer, runtime)
+            .await?
+            .into_iter()
+            .map(|table| (table, Vec::new()))
+            .collect();
+        if !models.is_empty() {
+            // Discovery validates ASCII model names and rejects folded duplicates.
+            // The delete still checks the namespace for every subject and exact key.
+            let by_model: std::collections::HashMap<_, _> = models
+                .iter()
+                .enumerate()
+                .map(|(index, (table, _))| (table[4..].to_ascii_lowercase(), index))
+                .collect();
             let rows = writer
                 .query_all(
-                    SqlStatement::new(
-                        "SELECT DISTINCT model_key FROM main.vector_provenance \
-                         WHERE model_key = ?1 COLLATE NOCASE AND namespace = ?2",
-                        vec![
-                            SqlValue::Text(table[4..].to_owned()),
-                            SqlValue::Text(namespace.to_owned()),
-                        ],
-                    )
-                    .labelled("vector-purge-model-keys"),
+                    SqlStatement::new(crate::sql!("vector_purge_model_keys"), vec![])
+                        .labelled("vector-purge-model-keys"),
                 )
                 .await?;
-            let mut keys = Vec::with_capacity(rows.len());
             for row in rows {
-                match row.get("model_key") {
-                    Some(SqlValue::Text(key)) => keys.push(key.clone()),
-                    _ => {
-                        return Err(khive_storage::StorageError::Internal(
-                            "invalid provenance model key".into(),
-                        ));
-                    }
+                let key = row
+                    .text("model_key")
+                    .map_err(|e| khive_storage::StorageError::Internal(e.to_string()))?;
+                if let Some(&index) = by_model.get(&key.to_ascii_lowercase()) {
+                    models[index].1.push(key.to_owned());
                 }
             }
-            models.push((table, keys));
         }
         Ok(Self {
             namespace: namespace.to_owned(),

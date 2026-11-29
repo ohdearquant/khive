@@ -36,9 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
   renewal (#6563).
-- Field-limited Knowledge vector purges resolve model-key spellings with SQLite's `NOCASE`
-  comparison once per model under the applying writer, then delete same-namespace provenance
-  using indexed exact keys (#6781, #6801).
+- Field-limited Knowledge vector purges seek each distinct model-key spelling once on the
+  provenance primary key, then delete same-namespace provenance using indexed model and
+  subject keys (#6781, #6801).
 
 ### Breaking (Rust crates)
 

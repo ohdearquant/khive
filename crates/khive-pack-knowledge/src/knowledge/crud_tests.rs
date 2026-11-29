@@ -628,7 +628,7 @@ async fn atom_vector_purge_seeks_vec0_and_binary_provenance_keys() {
     for statement in statements.into_iter().filter(|stmt| {
         stmt.label
             .as_deref()
-            .is_some_and(|label| label.ends_with("-vec_Qwen3"))
+            .is_some_and(|label| label.ends_with("-vec_Qwen3") || label.ends_with("-vec_fixture_a"))
     }) {
         let plan = writer
             .explain(khive_storage::SqlStatement::new(
@@ -675,8 +675,14 @@ async fn atom_vector_purge_seeks_vec0_and_binary_provenance_keys() {
             checked_vec0 += 1;
         }
     }
-    assert_eq!(checked_vec0, 4, "a log and a vector delete per id");
-    assert_eq!(checked_provenance, 1, "one delete for both exact spellings");
+    assert_eq!(
+        checked_vec0, 8,
+        "one log and one vector delete per id and model"
+    );
+    assert_eq!(
+        checked_provenance, 2,
+        "one delete for each model, including both Qwen3 spellings"
+    );
 }
 
 async fn purge_count(runtime: &KhiveRuntime, query: &str, id: &str) -> i64 {
@@ -901,6 +907,32 @@ async fn delete_atoms_with_no_vector_tables_does_not_create_any() {
 #[tokio::test]
 async fn generic_atom_delete_purges_vector_and_preserves_other_field() {
     use khive_runtime::pack::PackByIdResolver;
+    async fn assert_delete_logs(runtime: &KhiveRuntime, id: &str) {
+        let mut reader = runtime.sql().reader().await.expect("log reader");
+        let rows = reader.query_all(khive_storage::SqlStatement::new(
+            "SELECT embedding_model, namespace, field, count(*) AS n FROM main.ann_write_log \
+             WHERE subject_id=?1 AND op='delete' GROUP BY embedding_model, namespace, field ORDER BY embedding_model",
+            vec![SqlValue::Text(id.into())],
+        )).await.expect("read per-model delete logs");
+        let counts: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.text("embedding_model").unwrap(),
+                    row.text("namespace").unwrap(),
+                    row.text("field").unwrap(),
+                    row.i64("n").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("Qwen3", "local", "knowledge.atom", 1),
+                ("fixture_a", "local", "knowledge.atom", 1),
+            ]
+        );
+    }
     let (runtime, _token, id) = delete_purge_fixture().await;
     seed_case_variant_model(&runtime, &id, "knowledge.atom").await;
     let pack = crate::KnowledgePack::new(runtime.clone());
@@ -947,19 +979,11 @@ async fn generic_atom_delete_purges_vector_and_preserves_other_field() {
         .await,
         0
     );
-    assert_eq!(purge_count(&runtime, "SELECT count(*) FROM ann_write_log WHERE subject_id=?1 AND field='knowledge.atom' AND op='delete'", &id).await, 2);
+    assert_delete_logs(&runtime, &id).await;
     pack.delete_by_id(parsed, false)
         .await
         .expect("repeat soft delete");
-    assert_eq!(
-        purge_count(
-            &runtime,
-            "SELECT count(*) FROM ann_write_log WHERE subject_id=?1 AND op='delete'",
-            &id
-        )
-        .await,
-        2
-    );
+    assert_delete_logs(&runtime, &id).await;
     pack.delete_by_id(parsed, true)
         .await
         .expect("hard delete tombstone");
@@ -1051,7 +1075,7 @@ async fn delete_atoms_logs_every_vector_in_a_multi_id_chunk() {
 }
 
 #[tokio::test]
-async fn delete_atoms_resolves_provenance_keys_once_per_model_across_chunks() {
+async fn delete_atoms_seeks_provenance_keys_once_across_models_and_chunks() {
     let (runtime, token, first) = delete_purge_fixture().await;
     let mut ids = vec![first.clone()];
     let atoms: Vec<_> = (0..128)
@@ -1071,6 +1095,30 @@ async fn delete_atoms_resolves_provenance_keys_once_per_model_across_chunks() {
     .await
     .expect("seed two delete chunks");
 
+    // Resolution uses a HashSet, so seed every candidate irrespective of chunk order.
+    {
+        let mut writer = runtime.sql().writer().await.expect("seed chunk vectors");
+        writer.execute(khive_storage::SqlStatement::new(
+            "INSERT INTO main.vec_fixture_a (subject_id,namespace,kind,field,embedding_model,embedding) \
+             SELECT id,namespace,'entity','knowledge.atom','fixture_a',vec_f32('[0.1,0.2,0.3,0.4]') FROM knowledge_atoms \
+             WHERE namespace='local' AND slug GLOB 'purge-chunk-*'", vec![],
+        )).await.expect("seed all 128 additional vectors");
+        writer.execute(khive_storage::SqlStatement::new(
+            "INSERT INTO main.vector_provenance (model_key,subject_id,namespace,embedding_digest) \
+             SELECT 'fixture_a',id,namespace,?1 FROM knowledge_atoms WHERE namespace='local' AND slug GLOB 'purge-chunk-*'",
+            vec![SqlValue::Text("a".repeat(64))],
+        )).await.expect("seed all 128 additional provenance rows");
+    }
+    let target_vectors =
+        "SELECT count(*) FROM main.vec_fixture_a WHERE namespace='local' AND field=?1";
+    let target_keys =
+        "SELECT count(*) FROM main.vector_provenance WHERE namespace='local' AND model_key=?1";
+    assert_eq!(
+        purge_count(&runtime, target_vectors, "knowledge.atom").await,
+        129
+    );
+    assert_eq!(purge_count(&runtime, target_keys, "fixture_a").await, 129);
+
     let observation = runtime
         .backend()
         .pool()
@@ -1088,11 +1136,7 @@ async fn delete_atoms_resolves_provenance_keys_once_per_model_across_chunks() {
     let key_reads: Vec<_> = starts
         .iter()
         .enumerate()
-        .filter(|(_, start)| {
-            start
-                .sql
-                .starts_with("SELECT DISTINCT model_key FROM main.vector_provenance")
-        })
+        .filter(|(_, start)| start.sql.starts_with("WITH RECURSIVE spellings(model_key)"))
         .map(|(i, _)| i)
         .collect();
     let provenance_deletes: Vec<_> = starts
@@ -1100,25 +1144,59 @@ async fn delete_atoms_resolves_provenance_keys_once_per_model_across_chunks() {
         .enumerate()
         .filter(|(_, start)| start.sql.starts_with("DELETE FROM main.vector_provenance"))
         .collect();
-    assert_eq!(key_reads.len(), 2, "one discovery read for each vec0 model");
+    assert_eq!(key_reads.len(), 1, "one discovery read for all vec0 models");
     assert_eq!(
         provenance_deletes.len(),
         4,
         "two models across two subject chunks"
     );
-    assert!(key_reads[1] < provenance_deletes[0].0);
+    assert!(key_reads[0] < provenance_deletes[0].0);
     assert!(provenance_deletes
         .iter()
         .all(|(_, start)| start.sql.contains("model_key IN (")));
+    let mut writer = runtime.sql().writer().await.expect("plan writer");
+    let plan = writer
+        .explain(khive_storage::SqlStatement::new(
+            starts[key_reads[0]].sql.clone(),
+            vec![],
+        ))
+        .await
+        .expect("explain actual discovery");
+    drop(writer);
+    let details: Vec<_> = plan.iter().map(|row| row.text("detail").unwrap()).collect();
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("SEARCH ") && d.contains("vector_provenance USING COVERING INDEX")),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("SEARCH p USING COVERING INDEX") && d.contains("model_key>?")),
+        "{details:?}"
+    );
+    assert!(
+        !details.iter().any(|d| d.starts_with("SCAN p ")
+            || d.starts_with("SCAN main.vector_provenance")
+            || d.starts_with("SCAN vector_provenance")),
+        "{details:?}"
+    );
+    assert_eq!(
+        purge_count(&runtime, target_vectors, "knowledge.atom").await,
+        0
+    );
+    assert_eq!(purge_count(&runtime, target_keys, "fixture_a").await, 0);
     assert_eq!(
         purge_count(
             &runtime,
-            "SELECT count(*) FROM main.vector_provenance WHERE subject_id=?1 AND model_key='fixture_a'",
+            "SELECT count(*) FROM main.vec_fixture_b WHERE subject_id=?1 AND field='other.field'",
             &first
         )
         .await,
-        0
+        1
     );
+    assert_eq!(purge_count(&runtime, "SELECT count(*) FROM main.vector_provenance WHERE model_key='fixture_b' AND subject_id=?1", &first).await, 1);
 }
 
 #[tokio::test]
