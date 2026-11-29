@@ -459,20 +459,32 @@ const ITEM_FIELDS_FACT: &[&str] = &["kind", "key", "observed_at", "field", "valu
 const ITEM_FIELDS_ACT: &[&str] = &["kind", "key", "observed_at", "step", "identity"];
 const LATER_KINDS: &[&str] = &["document", "observation", "variant", "typing"];
 
-fn prepare(payload: Payload, key: String, observed_at_us: Option<i64>) -> Prepared {
-    let payload_value = serde_json::to_value(&payload).unwrap_or(Value::Null);
-    let bytes = canonical_json(&payload_value);
-    let digest = digest(&canonical_json(&json!({
-        "payload": payload_value,
-        "observed_at_us": observed_at_us,
-    })));
-    Prepared {
+fn prepare(
+    params: &Params,
+    payload: Payload,
+    key: String,
+    observed_at_us: Option<i64>,
+) -> Result<Prepared, RuntimeError> {
+    let encode_error = |error| params.invalid(format!("could not encode record: {error}"));
+    let payload_value = serde_json::to_value(&payload).map_err(encode_error)?;
+    let bytes = canonical_json(&payload_value)
+        .map_err(encode_error)?
+        .into_bytes();
+    let envelope = Value::Object(Map::from_iter([
+        ("payload".to_owned(), payload_value),
+        (
+            "observed_at_us".to_owned(),
+            observed_at_us.map_or(Value::Null, Value::from),
+        ),
+    ]));
+    let digest = digest(canonical_json(&envelope).map_err(encode_error)?.as_bytes());
+    Ok(Prepared {
         key,
         payload,
         digest,
         bytes,
         observed_at_us,
-    }
+    })
 }
 
 fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, RuntimeError> {
@@ -546,7 +558,7 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
             identity,
         },
     };
-    Ok(prepare(payload, key, observed_at_us))
+    prepare(params, payload, key, observed_at_us)
 }
 
 /// Checks an item against the pinned type before the unit opens.
@@ -837,6 +849,7 @@ impl OperationPack {
             .enumerate()
             .map(|(index, (slot, identity))| {
                 prepare(
+                    &params,
                     Payload::Binding {
                         slot: slot.clone(),
                         identity: identity.clone(),
@@ -845,7 +858,7 @@ impl OperationPack {
                     None,
                 )
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let verb = params.verb.clone();
         let (unit_id, unit_ns, unit_def_ns, unit_type_id) = (
             operation_id.clone(),
@@ -937,7 +950,7 @@ impl OperationPack {
         let identity = parse_identity(&params, "identity", &identity_value)?;
         let observed_at_us = params.time("observed_at")?;
         let payload = Payload::Binding { slot, identity };
-        let mut item = prepare(payload, String::new(), observed_at_us);
+        let mut item = prepare(&params, payload, String::new(), observed_at_us)?;
         item.key = match params.opt_str("key")? {
             Some(key) => key,
             None => format!("bind:{}", item.digest),
@@ -957,7 +970,7 @@ impl OperationPack {
     async fn record(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
         let operation_id = params.str("operation")?;
         let items = match params.opt_value("items") {
-            Some(Value::Array(items)) if !items.is_empty() => items.clone(),
+            Some(Value::Array(items)) if !items.is_empty() => items,
             Some(Value::Array(_)) => return Err(params.invalid("items must not be empty")),
             Some(_) => return Err(params.invalid("items must be an array")),
             None => return Err(params.invalid("items is required")),
@@ -1088,23 +1101,28 @@ impl OperationPack {
             Box::pin(async move {
                 let rows = writer
                     .query_all(stmt(
-                        include_str!("../sql/records-for-operation.sql"),
+                        include_str!("../sql/bindings-for-append.sql"),
                         vec![text(&unit_id)],
                     ))
                     .await?;
                 let mut bound: HashMap<String, Vec<String>> = HashMap::new();
-                for row in &rows {
-                    if col_text(row, "kind")? != "binding" {
-                        continue;
-                    }
+                for row in rows {
                     let payload: Payload =
-                        serde_json::from_slice(&col_bytes(row, "payload_bytes")?)
+                        serde_json::from_slice(&col_bytes(&row, "payload_bytes")?)
                             .map_err(|e| corrupt(format!("record payload: {e}")))?;
                     if let Payload::Binding { slot, identity } = payload {
                         bound.entry(slot).or_default().push(identity.reference());
                     }
                 }
-                let mut next = rows.len() as i64 + 1;
+                let Some(SqlValue::Integer(mut next)) = writer
+                    .query_scalar(stmt(
+                        include_str!("../sql/next-record-sequence.sql"),
+                        vec![text(&unit_id)],
+                    ))
+                    .await?
+                else {
+                    return Err(corrupt("expected an integer record sequence"));
+                };
                 let mut recorded = Vec::with_capacity(items.len());
                 for item in &items {
                     let held = writer

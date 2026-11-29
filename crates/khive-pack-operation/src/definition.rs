@@ -35,7 +35,7 @@ impl std::fmt::Display for Refusal {
 }
 
 /// Object keys sorted at every depth, so equal values have equal bytes.
-pub(crate) fn canonical_json(value: &Value) -> Vec<u8> {
+pub(crate) fn canonical_json(value: &Value) -> serde_json::Result<String> {
     fn sorted(value: &Value) -> Value {
         match value {
             Value::Object(map) => {
@@ -51,8 +51,7 @@ pub(crate) fn canonical_json(value: &Value) -> Vec<u8> {
             other => other.clone(),
         }
     }
-    // A `Value` has string keys only, so writing it to bytes cannot fail.
-    serde_json::to_vec(&sorted(value)).unwrap_or_default()
+    serde_json::to_string(&sorted(value))
 }
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
@@ -626,7 +625,7 @@ fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal
         order.version,
         &value,
         source,
-    );
+    )?;
     Ok((stored, order))
 }
 
@@ -671,7 +670,7 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         step_type.version,
         &value,
         source,
-    );
+    )?;
     Ok((stored, step_type))
 }
 
@@ -1070,16 +1069,25 @@ pub(crate) fn find_cycle(
     None
 }
 
-fn store(kind: &'static str, id: &str, version: i64, value: &Value, source: &Value) -> Stored {
-    let bytes = canonical_json(value);
-    Stored {
+fn store(
+    kind: &'static str,
+    id: &str,
+    version: i64,
+    value: &Value,
+    source: &Value,
+) -> Result<Stored, Refusal> {
+    let encode = |value| {
+        canonical_json(value).map_err(|error| Refusal::new("invalid_document", error.to_string()))
+    };
+    let bytes = encode(value)?.into_bytes();
+    Ok(Stored {
         kind,
         id: id.to_owned(),
         version,
         digest: digest(&bytes),
         bytes,
-        source: String::from_utf8(canonical_json(source)).unwrap_or_default(),
-    }
+        source: encode(source)?,
+    })
 }
 
 /// Steps one operation type may declare. The cycle check walks the dependency chain one
@@ -1582,7 +1590,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 };
                 let value = serde_json::to_value(&step_type)
                     .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
-                let stored = store("step_type", &step_type.id, input.version, &value, &value);
+                let stored = store("step_type", &step_type.id, input.version, &value, &value)?;
                 let pinned = DefinitionRef {
                     id: stored.id.clone(),
                     version: stored.version,
@@ -1627,7 +1635,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
     let value = serde_json::to_value(&definition)
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
     Ok(Compiled {
-        operation_type: store("operation_type", &input.id, input.version, &value, source),
+        operation_type: store("operation_type", &input.id, input.version, &value, source)?,
         step_types,
         definition,
     })

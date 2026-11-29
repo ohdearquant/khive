@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use khive_pack_forms as _;
 use khive_pack_kg as _;
 
-use super::{commit, live, plan, write_graph};
+use super::{commit, live, plan, plan_between, write_graph, Between};
 use crate::graph::{
     definition_key, name_key, requirement_key, slot_key, EdgeKey, Target, GRAPH_REVISION,
     OPERATION_TYPE, SLOT, STEP_TYPE,
@@ -176,12 +176,15 @@ impl Store {
             .await
             .expect("published versions")
             .known;
+        let owner_key = definition_key(kind, id);
+        let owner = self.node(&owner_key).await;
         let live = live(
             &self.runtime,
             &self.token(),
             kind,
             id,
-            &definition_key(kind, id),
+            &owner_key,
+            owner,
             &known,
         )
         .await
@@ -975,6 +978,152 @@ async fn a_slot_named_again_after_a_version_dropped_it_is_written_again() {
 
     let fresh = Store::new().await;
     fresh.define(filing(3, &["clerk", "witness"])).await;
+    assert_eq!(
+        store.graph(OPERATION_TYPE, "filing").await,
+        fresh.graph(OPERATION_TYPE, "filing").await
+    );
+}
+
+/// A write that read the versions while only version 2 was published, and reads the store
+/// after version 3 was published and its graph written, never writes version 2's graph over
+/// version 3's: the node shows the highest published version.
+#[tokio::test]
+async fn a_write_that_read_version_two_before_three_was_published_never_shows_two() {
+    let type_key = definition_key(OPERATION_TYPE, "filing");
+    let store = Store::new().await;
+    let token = store.token();
+    let two = store.define(filing(2, &["clerk", "witness"])).await;
+    assert_eq!(status_of(&two, "filing"), written(2), "{two}");
+    let three: Between = Some(Box::pin(async {
+        let three = store.define(filing(3, &["clerk", "reviewer"])).await;
+        assert_eq!(status_of(&three, "filing"), written(3), "{three}");
+    }));
+    let late = plan_between(
+        &store.runtime,
+        &store.registry,
+        &token,
+        OPERATION_TYPE,
+        "filing",
+        three,
+    )
+    .await
+    .expect("plan");
+    let shown = late.shown;
+    let committed =
+        !late.plans.is_empty() && commit(&store.runtime, &token, late.plans).await.is_ok();
+    let node = store.node(&type_key).await.expect("the type's node");
+    assert_eq!(
+        props(&node)["version"],
+        3,
+        "planned at version {shown}, committed: {committed}"
+    );
+    assert!(store.node(&slot_key("filing", "reviewer")).await.is_some());
+    assert!(store.node(&slot_key("filing", "witness")).await.is_none());
+    let again = write_graph(
+        &store.runtime,
+        &store.registry,
+        &token,
+        OPERATION_TYPE,
+        "filing",
+    )
+    .await;
+    assert_eq!(again["status"], "unchanged", "{again}");
+}
+
+/// An operation type `filing` whose slots carry at most one name each in vocabulary `court`.
+fn named_slots(version: i64, slots: &[(&str, Option<&str>)]) -> Value {
+    let slots: Vec<Value> = slots
+        .iter()
+        .map(|(slot, name)| {
+            let mut slot = json!({ "name": slot });
+            if let Some(name) = name {
+                slot["known_as"] = json!([{"vocabulary": "court", "name": name}]);
+            }
+            slot
+        })
+        .collect();
+    json!({"operation_types": [{
+        "id": "filing", "version": version, "slots": slots,
+        "steps": [{"name": "assign", "by": "clerk", "outcome": true}]
+    }]})
+}
+
+/// A name released with its node may be given to another node: version 1 names the witness
+/// slot Officer, version 2 drops the witness, version 3 names the clerk Officer.
+#[tokio::test]
+async fn a_name_released_with_its_node_is_taken_by_another_node() {
+    let store = Store::new().await;
+    let officer = name_key("court", SLOT, Some("filing"), "Officer");
+    let one = store
+        .define(named_slots(
+            1,
+            &[("clerk", None), ("witness", Some("Officer"))],
+        ))
+        .await;
+    assert_eq!(status_of(&one, "filing"), written(1), "{one}");
+    let witness = store
+        .node(&slot_key("filing", "witness"))
+        .await
+        .expect("the witness slot");
+    assert_eq!(store.node(&officer).await.map(|n| n.id), Some(witness.id));
+    let two = store.define(named_slots(2, &[("clerk", None)])).await;
+    assert_eq!(status_of(&two, "filing"), written(2), "{two}");
+    assert!(store.node(&officer).await.is_none(), "the name is released");
+    let three = store
+        .define(named_slots(3, &[("clerk", Some("Officer"))]))
+        .await;
+    assert_eq!(status_of(&three, "filing"), written(3), "{three}");
+    let clerk = store
+        .node(&slot_key("filing", "clerk"))
+        .await
+        .expect("the clerk slot");
+    assert_eq!(store.node(&officer).await.map(|n| n.id), Some(clerk.id));
+}
+
+/// A slot that returns after a later version gave its old name to another node does not take
+/// the name back: the name stays where the latest version that gives it put it.
+#[tokio::test]
+async fn a_returning_node_does_not_take_back_a_name_a_later_version_gave_away() {
+    let store = Store::new().await;
+    let officer = name_key("court", SLOT, Some("filing"), "Officer");
+    for (version, slots) in [
+        (1, vec![("clerk", None), ("witness", Some("Officer"))]),
+        (2, vec![("clerk", None)]),
+        (3, vec![("clerk", Some("Officer"))]),
+        (4, vec![("clerk", Some("Officer")), ("witness", None)]),
+    ] {
+        let reply = store.define(named_slots(version, &slots)).await;
+        assert_eq!(
+            status_of(&reply, "filing"),
+            written(version),
+            "v{version}: {reply}"
+        );
+    }
+    let clerk = store
+        .node(&slot_key("filing", "clerk"))
+        .await
+        .expect("the clerk slot");
+    let witness = store
+        .node(&slot_key("filing", "witness"))
+        .await
+        .expect("the witness slot");
+    assert_eq!(store.node(&officer).await.map(|n| n.id), Some(clerk.id));
+    assert!(
+        props(&witness).get("known_as").is_none(),
+        "{:?}",
+        props(&witness)
+    );
+
+    let fresh = Store::new().await;
+    fresh
+        .define(named_slots(3, &[("clerk", Some("Officer"))]))
+        .await;
+    fresh
+        .define(named_slots(
+            4,
+            &[("clerk", Some("Officer")), ("witness", None)],
+        ))
+        .await;
     assert_eq!(
         store.graph(OPERATION_TYPE, "filing").await,
         fresh.graph(OPERATION_TYPE, "filing").await
