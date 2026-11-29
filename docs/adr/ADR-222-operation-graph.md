@@ -1181,9 +1181,10 @@ Each unit of a requirement is read at the as-of time, term by term. A term is in
 states, judged separately:
 
 - missing: a fact term whose fact is absent, or a check term whose check has no result about the
-  subject. Step terms and observation terms are never missing. So a requirement that must be able
-  to say "go and look" reads a check or a fact, never an observation term, and #6893 row 3's
-  validity is a check asked per item.
+  subject. Step terms and observation terms are never missing, and neither is a fact term that
+  tests `present`, which judges presence itself; an `equals` or `one_of` term is missing when its
+  fact is absent. So a requirement that must be able to say "go and look" reads a check or a
+  fact, never an observation term, and #6893 row 3's validity is a check asked per item.
 - failing: the value present does not satisfy the term.
 - too old: the term's fact is older than its `max_age` at the as-of time. A stale fact stays
   readable, and its value is still judged.
@@ -1340,8 +1341,10 @@ operation type). This amends A2.10 with two keys and five edges:
   result.
 - requirement `links_to` a forms field it reads as a fact, `role: requires`, as A2.10's step-input
   requirements do.
-- requirement `links_to` status word, `role: reads`, with `check` naming the check when the term
-  is a check term.
+- requirement `links_to` status word, `role: reads`. The store holds one edge per source, target
+  and relation, so the edge's `checks` lists, sorted, every check whose term reads the word, and
+  `observation` says whether an observation term reads it; `checks` is empty when only
+  observation terms do.
 - status word `links_to` step type, `role: reopens`.
 
 Checks get no node: section 2 has no such type, so a check lives in its result words' properties
