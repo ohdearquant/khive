@@ -445,9 +445,14 @@ impl KhiveRuntime {
                 failure: AtomicOpFailure::GuardFailed { .. },
                 ..
             }) => Err(stale_note_snapshot_error(id)),
-            Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(RuntimeError::Internal(
-                format!("note update rolled back: {failure:?}"),
-            )),
+            Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
+                match failure.note_supersede_refusal() {
+                    Some(message) => Err(RuntimeError::InvalidInput(message.into())),
+                    None => Err(RuntimeError::Internal(format!(
+                        "note update rolled back: {failure:?}"
+                    ))),
+                }
+            }
             Err(error) => Err(RuntimeError::Storage(error.0)),
         }
     }

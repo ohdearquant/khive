@@ -238,18 +238,18 @@ pub(crate) async fn apply_delta(
             failure,
         } => {
             let mut details = vec![("op_index", failed_op_index.to_string())];
-            let message = match failure {
+            let message = match &failure {
                 AtomicOpFailure::PreimageMismatch {
                     target_id,
                     field_path,
                 } => {
                     details.push(("id", target_id.to_string()));
-                    details.push(("field", field_path));
+                    details.push(("field", field_path.clone()));
                     "captured preimage no longer matches"
                 }
                 AtomicOpFailure::OwnerSnapshotConflict { target_id, kind } => {
                     details.push(("id", target_id.to_string()));
-                    details.push(("kind", kind));
+                    details.push(("kind", kind.clone()));
                     details.push(("reason", "owner_snapshot_conflict".into()));
                     "owning kind validation snapshot changed"
                 }
@@ -264,7 +264,9 @@ pub(crate) async fn apply_delta(
                         },
                     });
                 }
-                _ => "canonical operation refused inside the writer transaction",
+                _ => failure
+                    .note_supersede_refusal()
+                    .unwrap_or("canonical operation refused inside the writer transaction"),
             };
             Ok(CanonicalApplyOutcome::RolledBack {
                 error: KhiveError::conflict(message)

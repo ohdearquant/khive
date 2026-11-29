@@ -1002,6 +1002,66 @@ async fn note_map_replacement_preserves_same_writer_tag_drift_and_tag_order() {
 }
 
 #[tokio::test]
+async fn canonical_memory_supersede_can_name_a_memory_staged_earlier_in_the_unit() {
+    let f = fixture();
+    let rt = &f.runtime;
+    let token = rt.authorize(Namespace::local()).unwrap();
+    let store = rt.notes(&token).unwrap();
+    let carrier = Note::new("local", "memory", "current memory");
+    let carrier_id = carrier.id;
+    let preimage = projection::note(&carrier).unwrap().properties;
+    store.upsert_note(carrier).await.unwrap();
+    let target_id = Uuid::new_v4();
+    let target = Op::Create(khive_changeset::CreateOp {
+        id: id128(target_id),
+        namespace: Namespace::local(),
+        target: CreateTarget::Note(khive_changeset::NoteCreateFields {
+            note_kind: "memory".into(),
+            content: "earlier memory".into(),
+            properties: Default::default(),
+            tags: Vec::new(),
+            salience: None,
+            decay_factor: None,
+        }),
+    });
+    let update = Op::Update(
+        UpdateOp::new(
+            id128(carrier_id),
+            UpdatePatch::Note(khive_changeset::NotePatch {
+                content: None,
+                salience: None,
+                decay_factor: None,
+                properties: Some(serde_json::from_value(json!({"supersedes": target_id})).unwrap()),
+                tags: None,
+            }),
+            UpdatePreimage::Note(khive_changeset::NotePreimage {
+                content: None,
+                salience: None,
+                decay_factor: None,
+                properties: Some(preimage),
+                tags: None,
+            }),
+        )
+        .unwrap(),
+    );
+    let plans =
+        prepare_canonical_changeset(rt, &registry(), &token, &changeset(vec![target, update]))
+            .await
+            .unwrap();
+    assert!(matches!(
+        crate::run_atomic_unit(rt.sql().as_ref(), plans)
+            .await
+            .unwrap(),
+        crate::AtomicRunOutcome::Committed { .. }
+    ));
+    let stored = store.get_note(carrier_id).await.unwrap().unwrap();
+    assert_eq!(stored.properties.unwrap()["supersedes"], json!(target_id));
+    let target = store.get_note(target_id).await.unwrap().unwrap();
+    assert_eq!(target.kind, "memory");
+    assert_eq!(target.namespace, "local");
+}
+
+#[tokio::test]
 async fn canonical_writer_materialization_resolves_on_first_poll_and_suspend_misuse_refuses() {
     let f = fixture();
     let rt = &f.runtime;
@@ -2389,6 +2449,107 @@ async fn canonical_supersedes_onto_foreign_memory_target_refuses_at_preparation(
         ) && message.contains("link operation namespace alice"),
         "{message}"
     );
+}
+
+const FOREIGN_NOTE_SUPERSEDE_REFUSAL: &str = "The memory row properties.supersedes names is in namespace other. A supersede may name only a memory row in the carrier's namespace, in the shared namespace local, or in a namespace the caller owns, as memory.apply_batch requires.";
+const INVALID_NOTE_SUPERSEDE_TARGET: &str = "properties.supersedes must be a complete UUID naming a live memory row. Use memory.apply_batch or link(relation=\"supersedes\").";
+
+#[tokio::test]
+async fn canonical_note_update_refuses_a_supersede_naming_a_foreign_memory() {
+    let f = fixture();
+    let rt = &f.runtime;
+    let other = Namespace::parse("other").unwrap();
+    let token = rt
+        .authorize_with_visibility(Namespace::local(), vec![other.clone()])
+        .unwrap();
+    let other_token = rt.authorize(other).unwrap();
+    let store = rt.notes(&token).unwrap();
+    let own = Note::new("local", "memory", "earlier local memory");
+    let foreign = Note::new("other", "memory", "memory in other");
+    let carrier = Note::new("local", "memory", "current memory");
+    let (own_id, foreign_id, carrier_id) = (own.id, foreign.id, carrier.id);
+    let preimage = projection::note(&carrier).unwrap().properties;
+    store.upsert_note(own).await.unwrap();
+    store.upsert_note(carrier).await.unwrap();
+    rt.notes(&other_token)
+        .unwrap()
+        .upsert_note(foreign)
+        .await
+        .unwrap();
+    let update = |value: serde_json::Value| {
+        changeset(vec![Op::Update(
+            UpdateOp::new(
+                id128(carrier_id),
+                UpdatePatch::Note(khive_changeset::NotePatch {
+                    content: None,
+                    salience: None,
+                    decay_factor: None,
+                    properties: Some(serde_json::from_value(json!({"supersedes": value})).unwrap()),
+                    tags: None,
+                }),
+                UpdatePreimage::Note(khive_changeset::NotePreimage {
+                    content: None,
+                    salience: None,
+                    decay_factor: None,
+                    properties: Some(preimage.clone()),
+                    tags: None,
+                }),
+            )
+            .unwrap(),
+        )])
+    };
+    let before = store.get_note(carrier_id).await.unwrap().unwrap();
+    let unchanged = || async {
+        let stored = store.get_note(carrier_id).await.unwrap().unwrap();
+        assert_eq!(stored.version, before.version);
+        assert_eq!(stored.properties, before.properties);
+    };
+
+    // The writer resolves a complete UUID and refuses a foreign or missing row.
+    for (value, expected) in [
+        (json!(foreign_id), FOREIGN_NOTE_SUPERSEDE_REFUSAL),
+        (json!(Uuid::new_v4()), INVALID_NOTE_SUPERSEDE_TARGET),
+    ] {
+        let plans = prepare_canonical_changeset(rt, &registry(), &token, &update(value.clone()))
+            .await
+            .unwrap();
+        let outcome = crate::run_atomic_unit(rt.sql().as_ref(), plans)
+            .await
+            .unwrap();
+        let crate::AtomicRunOutcome::RolledBack { failure, .. } = outcome else {
+            panic!("canonical_note_supersede_refusal_admitted: {value}");
+        };
+        assert_eq!(failure.note_supersede_refusal(), Some(expected), "{value}");
+        unchanged().await;
+    }
+
+    // A prefix is not a complete UUID and refuses before the writer.
+    let prefix = foreign_id.to_string()[..8].to_owned();
+    let error = prepare_canonical_changeset(rt, &registry(), &token, &update(json!(prefix)))
+        .await
+        .expect_err("canonical_note_supersede_prefix_prepared");
+    let RuntimeError::CanonicalAdmission { op_index, source } = error else {
+        panic!("a prefix supersede must refuse as CanonicalAdmission");
+    };
+    assert_eq!(op_index, 0);
+    let RuntimeError::InvalidInput(message) = *source else {
+        panic!("a prefix supersede must refuse as InvalidInput");
+    };
+    assert_eq!(message, INVALID_NOTE_SUPERSEDE_TARGET);
+    unchanged().await;
+
+    // Control: the same update naming a same-namespace memory commits.
+    let plans = prepare_canonical_changeset(rt, &registry(), &token, &update(json!(own_id)))
+        .await
+        .unwrap();
+    assert!(matches!(
+        crate::run_atomic_unit(rt.sql().as_ref(), plans)
+            .await
+            .unwrap(),
+        crate::AtomicRunOutcome::Committed { .. }
+    ));
+    let stored = store.get_note(carrier_id).await.unwrap().unwrap();
+    assert_eq!(stored.properties.unwrap()["supersedes"], json!(own_id));
 }
 
 const FOREIGN_SUPERSEDE_UPDATE_REFUSAL: &str =

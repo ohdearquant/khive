@@ -184,6 +184,19 @@ pub enum AtomicOpFailure {
     },
 }
 
+impl AtomicOpFailure {
+    /// Return the visibility-checked refusal from a note supersede guard.
+    pub fn note_supersede_refusal(&self) -> Option<&str> {
+        match self {
+            Self::SqlError {
+                statement_label: Some(label),
+                message,
+            } if label == crate::note_write::NoteSupersedeTarget::REFUSAL_LABEL => Some(message),
+            _ => None,
+        }
+    }
+}
+
 /// Keys held by other entities when a canonical restore reached the writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityRestoreKeyConflict {
@@ -409,6 +422,27 @@ pub(crate) async fn apply_plan_preserving_storage(
                 })?
         {
             return Err(AtomicOpFailure::NoteConflict(conflict).into());
+        }
+        if let Some(target) = &guard.supersede_target {
+            if let Some(message) =
+                target
+                    .refusal(writer)
+                    .await
+                    .map_err(|error| PlanExecutionFailure::Storage {
+                        statement_label: Some(
+                            crate::note_write::NoteSupersedeTarget::READ_LABEL.into(),
+                        ),
+                        source: error,
+                    })?
+            {
+                return Err(AtomicOpFailure::SqlError {
+                    statement_label: Some(
+                        crate::note_write::NoteSupersedeTarget::REFUSAL_LABEL.into(),
+                    ),
+                    message,
+                }
+                .into());
+            }
         }
     }
     let mut post_commit = plan.post_commit_effect();

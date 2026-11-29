@@ -163,43 +163,49 @@ impl PreparedCanonicalNote {
 
 pub(super) fn materialize(
     token: &NamespaceToken,
+    read_scope: &NamespaceToken,
     live: Note,
     prepared: &PreparedCanonicalNote,
     now: i64,
 ) -> Result<AtomicOpPlan, AtomicOpFailure> {
-    if prepared.prepared_with_owner {
+    let mut plan = if prepared.prepared_with_owner {
         // The caller has checked the live owner lookup and full revision
         // guard. Preserve the complete owner-derived companion plan.
-        return Ok(AtomicOpPlan::Update(Box::new(prepared.plan.clone())));
-    }
-    let mut patch = prepared.patch.clone();
-    if prepared.replace_properties && !prepared.replace_tags {
-        if let Some(properties) = patch.properties.as_mut() {
-            restore_tags(properties, &live).map_err(failure)?;
+        prepared.plan.clone()
+    } else {
+        let mut patch = prepared.patch.clone();
+        if prepared.replace_properties && !prepared.replace_tags {
+            if let Some(properties) = patch.properties.as_mut() {
+                restore_tags(properties, &live).map_err(failure)?;
+            }
         }
+        super::projection::note(&live).map_err(|error| failure(error.into()))?;
+        let snapshot = live.clone();
+        let (updated, text_changed, changed) = KhiveRuntime::apply_note_update_fields(
+            live,
+            patch.clone(),
+            prepared.pack_owned,
+            prepared.replace_properties,
+            true,
+            now,
+        )
+        .map_err(failure)?;
+        KhiveRuntime::materialize_versioned_note_update(
+            token,
+            snapshot,
+            updated,
+            text_changed,
+            changed,
+            patch.write_options,
+            prepared.metadata_only,
+            now,
+        )
+        .map_err(failure)?
+        .1
+    };
+    if let Some(guard) = &mut plan.note_guard {
+        guard.use_supersede_read_scope(read_scope);
     }
-    super::projection::note(&live).map_err(|error| failure(error.into()))?;
-    let snapshot = live.clone();
-    let (updated, text_changed, changed) = KhiveRuntime::apply_note_update_fields(
-        live,
-        patch.clone(),
-        prepared.pack_owned,
-        prepared.replace_properties,
-        true,
-        now,
-    )
-    .map_err(failure)?;
-    let (_, plan) = KhiveRuntime::materialize_versioned_note_update(
-        token,
-        snapshot,
-        updated,
-        text_changed,
-        changed,
-        patch.write_options,
-        prepared.metadata_only,
-        now,
-    )
-    .map_err(failure)?;
     Ok(AtomicOpPlan::Update(Box::new(plan)))
 }
 

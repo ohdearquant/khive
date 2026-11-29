@@ -891,6 +891,7 @@ pub(crate) async fn prepare_atomic_note_requests(
                 target_id: note.id,
                 expected_version: None,
                 fence: requests[note_idx].options.fence.cloned(),
+                supersede_target: None,
                 create_key: note
                     .key
                     .as_ref()
