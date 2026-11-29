@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DuplicateChannelRegistration` error, and combine registries with `with_registrations`.
   The runtime exposes `ChannelSendRoutes::with_registrations`, `ChannelConfigValidators::with_registrations`,
   `channel_send::NODE_ADDRESS_PREFIX` and `channel_send::builtin_address_prefix` (#6753).
+- `brain.auto_feedback` accepts up to 100 judgments in `items` and commits them in one transaction.
+  Receipts follow input order. Batch policies authorize the envelope and each item. Member storage
+  failures report their position before a write or after confirmed rollback (#6800).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores

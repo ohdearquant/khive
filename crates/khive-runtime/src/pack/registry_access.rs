@@ -198,6 +198,66 @@ impl VerbRegistry {
             .await
     }
 
+    /// Authorize one feedback item using the bulk request's resolved Gate identity.
+    /// The successful wrapper audit accounts for allowed items together.
+    pub async fn authorize_brain_auto_feedback_member(
+        &self,
+        token: &NamespaceToken,
+        mut args: Value,
+        index: usize,
+    ) -> Result<(), RuntimeError> {
+        let verb = "brain.auto_feedback";
+        let object = args.as_object_mut().ok_or_else(|| {
+            RuntimeError::InvalidInput(format!("items[{index}] must be an object"))
+        })?;
+        if let Some(namespace) = token.gate_explicit_namespace() {
+            object.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+        }
+        let request = GateRequest::new(
+            token.actor().clone(),
+            token.gate_namespace().clone(),
+            verb,
+            args,
+        );
+        match khive_gate::check_with_mailbox_policy(self.gate.as_ref(), &request) {
+            Ok(GateDecision::Allow { .. }) => Ok(()),
+            Ok(decision @ GateDecision::Deny { .. }) => {
+                let audit = masked_audit_event(&request, &decision, self.gate.impl_name());
+                tracing::info!(audit_event = %serde_json::to_string(&audit).unwrap_or_default(), member_index = index, "gate.check");
+                let receipt = if let Some(store) = &self.event_store {
+                    let mut event = build_audit_storage_event(
+                        &request,
+                        &audit,
+                        EventOutcome::Denied,
+                        Some(crate::cost_unit::base_resource_payload(token.request_id())),
+                    );
+                    event.payload["member_index"] = serde_json::json!(index);
+                    self.append_gate_denied_row(store, event, verb).await
+                } else {
+                    crate::error::DenialReceipt::no_store()
+                };
+                let reason = audit.deny_reason.as_deref().unwrap_or("denied");
+                Err(RuntimeError::PermissionDenied {
+                    verb: verb.to_owned(),
+                    reason: format!("items[{index}]: {reason}"),
+                    receipt: Box::new(receipt),
+                })
+            }
+            Err(error) => match self
+                .gate_unavailable_error(&request, &error, token.request_id(), None)
+                .await
+            {
+                RuntimeError::GateUnavailable { verb, reason } => {
+                    Err(RuntimeError::GateUnavailable {
+                        verb,
+                        reason: format!("items[{index}]: {reason}"),
+                    })
+                }
+                other => Err(other),
+            },
+        }
+    }
+
     /// Check the canonical wrapper for a proposal worker using its applying caller.
     pub async fn authorize_canonical_changeset(
         &self,

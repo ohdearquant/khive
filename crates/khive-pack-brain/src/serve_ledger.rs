@@ -12,7 +12,7 @@ use crate::sql::{sql, sql_err};
 
 use khive_runtime::RuntimeError;
 use khive_storage::types::{SqlStatement, SqlValue};
-use khive_storage::{SqlAccess, SqlWriter};
+use khive_storage::{SqlAccess, SqlReader, SqlWriter};
 
 pub use khive_brain_core::compute_query_class;
 use khive_brain_core::ServeAttribution;
@@ -202,6 +202,13 @@ pub async fn get_serve_row(
     id: &str,
 ) -> Result<Option<ServeLedgerRow>, RuntimeError> {
     let mut reader = sql.reader().await?;
+    get_serve_row_on_reader(reader.as_mut(), id).await
+}
+
+async fn get_serve_row_on_reader(
+    reader: &mut dyn SqlReader,
+    id: &str,
+) -> Result<Option<ServeLedgerRow>, RuntimeError> {
     let row = reader
         .query_row(SqlStatement {
             sql: sql!("brain_serve_ledger_row").into(),
@@ -310,7 +317,27 @@ pub async fn resolve(
     target_id: &str,
     requested_profile_id: Option<&str>,
 ) -> Result<ServeLedgerResolution, RuntimeError> {
-    let Some(row) = get_serve_row(sql, serve_ledger_id).await? else {
+    let mut reader = sql.reader().await?;
+    resolve_on_reader(
+        reader.as_mut(),
+        serve_ledger_id,
+        scorer_run_id,
+        namespace,
+        target_id,
+        requested_profile_id,
+    )
+    .await
+}
+
+pub(crate) async fn resolve_on_reader(
+    reader: &mut dyn SqlReader,
+    serve_ledger_id: &str,
+    scorer_run_id: &str,
+    namespace: &str,
+    target_id: &str,
+    requested_profile_id: Option<&str>,
+) -> Result<ServeLedgerResolution, RuntimeError> {
+    let Some(row) = get_serve_row_on_reader(reader, serve_ledger_id).await? else {
         return Ok(ServeLedgerResolution::NotFound);
     };
     // Validate before the AlreadyGraded shortcut: a replay with a different
