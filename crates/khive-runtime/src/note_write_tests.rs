@@ -58,6 +58,86 @@ async fn note_update_sets_replays_and_clears_a_same_namespace_supersede() {
     assert!(store.get_note(target_id).await.unwrap().is_some());
 }
 
+const FOREIGN_NOTE_SUPERSEDE_REFUSAL: &str = "The memory row properties.supersedes names is in namespace other. A supersede may name only a memory row in the carrier's namespace, in the shared namespace local, or in a namespace the caller owns, as memory.apply_batch requires.";
+const INVALID_NOTE_SUPERSEDE_TARGET: &str = "properties.supersedes must be a complete UUID naming a live memory row. Use memory.apply_batch or link(relation=\"supersedes\").";
+
+#[tokio::test]
+async fn note_update_refuses_a_supersede_naming_a_foreign_memory() {
+    let runtime = KhiveRuntime::memory().unwrap();
+    let other = Namespace::parse("other").unwrap();
+    let token = runtime
+        .authorize_with_visibility(Namespace::local(), vec![other.clone()])
+        .unwrap();
+    let other_token = runtime.authorize(other).unwrap();
+    let store = runtime.notes(&token).unwrap();
+    let own = Note::new("local", "memory", "earlier local memory");
+    let foreign = Note::new("other", "memory", "memory in other");
+    let carrier = Note::new("local", "memory", "current memory");
+    let (own_id, foreign_id, id) = (own.id, foreign.id, carrier.id);
+    let legacy = Note::new("local", "memory", "stored foreign reference")
+        .with_properties(json!({"supersedes": foreign_id}));
+    let legacy_id = legacy.id;
+    store.upsert_note(own).await.unwrap();
+    store.upsert_note(carrier).await.unwrap();
+    store.upsert_note(legacy).await.unwrap();
+    runtime
+        .notes(&other_token)
+        .unwrap()
+        .upsert_note(foreign)
+        .await
+        .unwrap();
+    let properties = |value: serde_json::Value| NotePatch::new(None, None, None, None, Some(value));
+
+    let before = store.get_note(id).await.unwrap().unwrap();
+    let prefix = foreign_id.to_string()[..8].to_owned();
+    for (value, expected) in [
+        (json!(foreign_id), FOREIGN_NOTE_SUPERSEDE_REFUSAL),
+        (json!(prefix), INVALID_NOTE_SUPERSEDE_TARGET),
+        (json!(uuid::Uuid::new_v4()), INVALID_NOTE_SUPERSEDE_TARGET),
+    ] {
+        let error = runtime
+            .update_note(&token, id, properties(json!({"supersedes": value.clone()})))
+            .await
+            .expect_err("note_update_supersede_refusal_admitted");
+        let message = match error {
+            RuntimeError::InvalidInput(message) => message,
+            other => panic!("{value} must refuse as InvalidInput, got {other:?}"),
+        };
+        assert_eq!(message, expected, "{value}");
+        let stored = store.get_note(id).await.unwrap().unwrap();
+        assert_eq!(stored.version, before.version, "{value}");
+        assert_eq!(stored.properties, before.properties, "{value}");
+    }
+
+    // Controls: a same-namespace target, an unchanged stored value beside
+    // another property change, and a clear are each admitted.
+    let written = runtime
+        .update_note(&token, id, properties(json!({"supersedes": own_id})))
+        .await
+        .unwrap();
+    assert_eq!(written.properties.unwrap()["supersedes"], json!(own_id));
+    let legacy_before = store.get_note(legacy_id).await.unwrap().unwrap();
+    let kept = runtime
+        .update_note(
+            &token,
+            legacy_id,
+            properties(json!({"supersedes": foreign_id, "label": "edited"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept.version, legacy_before.version + 1);
+    assert_eq!(kept.properties.unwrap()["supersedes"], json!(foreign_id));
+    let cleared = runtime
+        .update_note(&token, legacy_id, properties(json!({"supersedes": null})))
+        .await
+        .unwrap();
+    assert!(cleared
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.get("supersedes"))
+        .is_none_or(serde_json::Value::is_null));
+}
+
 #[test]
 fn supersede_target_namespace_rule_uses_carrier_and_redacts_unreadable_names() {
     let namespace = |name| Namespace::parse(name).unwrap();
