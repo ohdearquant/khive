@@ -101,6 +101,93 @@ async fn graphql_review_read_binds_variables_and_rejects_partial_errors() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn graphql_viewer_read_returns_the_account_and_rejects_partial_errors() {
+    if crate::test_process::run_in_child() {
+        return;
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = crate::cache::ENV_MUTEX.lock().await;
+    struct RestorePath(Option<std::ffi::OsString>);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            if let Some(path) = &self.0 {
+                std::env::set_var("PATH", path);
+            } else {
+                std::env::remove_var("PATH");
+            }
+        }
+    }
+    let _restore = RestorePath(std::env::var_os("PATH"));
+    let dir = tempfile::tempdir().unwrap();
+    let quoted = |name: &str| {
+        format!(
+            "'{}'",
+            dir.path()
+                .join(name)
+                .display()
+                .to_string()
+                .replace('\'', "'\\''")
+        )
+    };
+    std::fs::write(dir.path().join("gh"), format!(
+            "#!/bin/sh\n[ \"$GH_TOKEN\" = 'fixture-secret' ] || exit 91\n/bin/cat > {}\nprintf '%s\\n' \"$@\" > {}\n/bin/cat {}\n",
+            quoted("request"), quoted("argv"), quoted("response"),
+        )).unwrap();
+    std::fs::set_permissions(
+        dir.path().join("gh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let shimmed = match std::env::var_os("PATH") {
+        Some(prior) => {
+            let mut paths = vec![dir.path().to_path_buf()];
+            paths.extend(std::env::split_paths(&prior));
+            std::env::join_paths(paths).unwrap()
+        }
+        None => dir.path().as_os_str().to_os_string(),
+    };
+    std::env::set_var("PATH", shimmed);
+    let viewer = json!({"login":"example-app[bot]"});
+    for (response, expected) in [
+        (
+            format!("HTTP/2.0 200 OK\n\n{}", json!({"data":{"viewer":viewer}})),
+            Ok(viewer.clone()),
+        ),
+        (
+            format!(
+                "HTTP/2.0 200 OK\n\n{}",
+                json!({"data":{"viewer":viewer},"errors":[{"message":"denied fixture-secret"}]})
+            ),
+            Err(RemoteError::InvalidResponse),
+        ),
+        (
+            "HTTP/2.0 200 OK\n\n{\"data\":{\"viewer\":null}}".into(),
+            Err(RemoteError::InvalidResponse),
+        ),
+        (
+            "HTTP/2.0 503 Unavailable\n\n{}".into(),
+            Err(RemoteError::Unavailable),
+        ),
+    ] {
+        std::fs::write(dir.path().join("response"), response).unwrap();
+        let actual = GhTransport::new("git".into())
+            .viewer("fixture-secret")
+            .await;
+        assert_eq!(actual, expected);
+        assert!(!format!("{actual:?}").contains("fixture-secret"));
+        let request: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("request")).unwrap()).unwrap();
+        assert_eq!(request, json!({"query":"query { viewer { login } }"}));
+        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+        assert!(argv.contains("--method\nPOST\n"));
+        assert!(argv.ends_with("--input\n-\ngraphql\n"));
+        assert!(!argv.contains("fixture-secret"));
+    }
+}
+
 #[test]
 fn api_redacts_json_escaped_credentials_in_keys_and_values() {
     let response = b"HTTP/2.0 200 OK\r\n\r\n{\"s\\u0065cret\": [\"prefix secret suffix\", {\"nested\": \"s\\u0065cret\"}]}";

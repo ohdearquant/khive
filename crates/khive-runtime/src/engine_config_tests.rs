@@ -2523,6 +2523,7 @@ fn git_actor_mapping_rejects_invalid_identity_and_unknown_fields() {
         email: "example@example.invalid".to_string(),
         credential_ref: "example-reference".to_string(),
         platform_identity: "example-login".to_string(),
+        identity_proof: GitIdentityProof::User,
     };
     for field in ["name", "email", "credential_ref", "platform_identity"] {
         let mut invalid = actor.clone();
@@ -2547,6 +2548,57 @@ platform_identity = "login"
 credential = "not-an-accepted-field""#
     )
     .is_err());
+}
+
+#[test]
+fn git_actor_identity_proof_defaults_to_user_and_accepts_only_named_modes() {
+    let parse = |extra: &str| {
+        toml::from_str::<GitWriteActorConfig>(&format!(
+            "name = \"Example\"\nemail = \"example@example.invalid\"\ncredential_ref = \"reference\"\nplatform_identity = \"login\"\n{extra}"
+        ))
+    };
+    assert_eq!(parse("").unwrap().identity_proof, GitIdentityProof::User);
+    assert_eq!(
+        parse("identity_proof = \"user\"").unwrap().identity_proof,
+        GitIdentityProof::User
+    );
+    assert_eq!(
+        parse("identity_proof = \"installation\"")
+            .unwrap()
+            .identity_proof,
+        GitIdentityProof::Installation
+    );
+    for refused in [
+        "identity_proof = \"Installation\"",
+        "identity_proof = \"app\"",
+        "identity_proof = \"\"",
+        "identity_proof = true",
+    ] {
+        assert!(parse(refused).is_err(), "{refused}");
+    }
+    let cfg: KhiveConfig = toml::from_str(
+        r#"
+[git_write.actors."lambda:app"]
+name = "Example"
+email = "example@example.invalid"
+credential_ref = "app-reference"
+platform_identity = "example-app[bot]"
+identity_proof = "installation"
+"#,
+    )
+    .unwrap();
+    if cfg!(unix) {
+        cfg.validate().unwrap();
+    }
+    assert_eq!(
+        cfg.git_write.actors["lambda:app"].identity_proof,
+        GitIdentityProof::Installation
+    );
+    let written = toml::to_string(&cfg.git_write.actors["lambda:app"]).unwrap();
+    assert!(
+        written.contains("identity_proof = \"installation\""),
+        "{written}"
+    );
 }
 
 #[test]
