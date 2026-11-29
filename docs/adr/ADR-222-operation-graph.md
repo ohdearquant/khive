@@ -1084,6 +1084,11 @@ commits beside it. A write that changes nothing does not raise it, so a repeated
 answers `unchanged` and leaves the node as it was. The rebuild and other-order equality arms
 compare the graph without `graph_revision`.
 
+The write reads the definition node before it reads the versions. A graph write that commits
+after that read moves the node, so the assertion refuses this write; one that committed before it
+followed its own publish, so the versions this write reads next already hold that version. A write
+that read an older version therefore never shows it over a newer version's graph.
+
 The write finds a definition's nodes by their keys, every key a graph of any of its published
 versions holds, as well as by the edges that leave the definition node. A node no edge leads to
 any more is updated, linked again or removed, and never created a second time under its key.
@@ -1096,4 +1101,11 @@ refused (`version_conflict`), and a new version is published to name it otherwis
 on the node that holds it while that node is shown, so a name never moves to another node. A
 define that gives a held name to another node is refused before anything is published
 (`key_conflict`, with the holder's `existing_id`), as is a document that gives one name to two
-nodes. A name is released when its node is removed.
+nodes. A name is released when its node is removed, and a later version may give it to another
+node. Where the sources of two versions give one name to different nodes, the node the highest
+such version names holds it, so a node a later version shows again does not take back a name
+another node took after it was released.
+
+Each entry of a `pins` edge's `steps` also carries the `version` and `digest` its step pins, so
+two steps of one operation type that pin one step type at different versions each say which they
+pin. The edge's own `version` and `digest` are the highest version its steps pin.
