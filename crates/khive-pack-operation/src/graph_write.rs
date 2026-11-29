@@ -389,10 +389,16 @@ async fn desired(
         let older = version_graph(runtime, namespace, kind, id, older).await?;
         known.extend(older.nodes.into_keys());
     }
-    let names: Vec<NameSpec> = versions
-        .iter()
-        .flat_map(|version| names_in_source(kind, &version.source))
-        .collect();
+    // A name goes to the node the highest version that gives it names (A2.10), so a node that
+    // returns does not take back a name a later version gave another node. Versions are read
+    // highest first, and the first node seen for a key keeps it.
+    let mut by_key: BTreeMap<String, NameSpec> = BTreeMap::new();
+    for version in &versions {
+        for name in names_in_source(kind, &version.source) {
+            by_key.entry(name.key.clone()).or_insert(name);
+        }
+    }
+    let names: Vec<NameSpec> = by_key.into_values().collect();
     let names = graph.name_nodes(&names);
     Ok(Desired {
         shown: shown.version,
@@ -480,20 +486,19 @@ async fn out_edges(
     }
 }
 
+/// The store's nodes and edges for one definition, walked from `owner`, its definition node
+/// as the caller read it.
 async fn live(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
     kind: &str,
     id: &str,
     owner_key: &str,
+    owner: Option<Entity>,
     known: &BTreeSet<String>,
 ) -> Result<Live, String> {
     let mut live = Live::default();
-    let Some(owner) = runtime
-        .get_entity_by_key(token, "concept", owner_key)
-        .await
-        .map_err(reason)?
-    else {
+    let Some(owner) = owner else {
         return Ok(live);
     };
     live.nodes.insert(owner_key.to_owned(), owner.clone());
@@ -627,6 +632,12 @@ fn update(before: &Entity, properties: Map<String, Value>) -> Result<Op, String>
     .map(Op::Update)
 }
 
+/// Work run between the definition-node read and the version read of a plan. `plan()` always
+/// passes `None`, so a define never runs anything there; only tests pass work, to stand in for
+/// a write that commits between the two reads.
+pub(crate) type Between<'a> =
+    Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>>;
+
 /// Read the shown version and the store, and plan the write that makes the store hold the
 /// shown version's graph. The plan is empty when it already does.
 pub(crate) async fn plan(
@@ -636,18 +647,40 @@ pub(crate) async fn plan(
     kind: &str,
     id: &str,
 ) -> Result<Planned, String> {
+    plan_between(runtime, registry, token, kind, id, None).await
+}
+
+/// `plan()` with `between` run after the definition-node read and before the version read.
+pub(crate) async fn plan_between(
+    runtime: &KhiveRuntime,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    kind: &str,
+    id: &str,
+    between: Between<'_>,
+) -> Result<Planned, String> {
     let namespace = token.namespace().clone();
+    let owner_key = definition_key(kind, id);
+    // The definition node is read before the versions (A2.10). A graph write that commits after
+    // this read moves the node, so the assertion below refuses this write; one that committed
+    // before it followed its own publish, so the versions read next already holds that version.
+    let owner = runtime
+        .get_entity_by_key(token, "concept", &owner_key)
+        .await
+        .map_err(reason)?;
+    if let Some(between) = between {
+        between.await;
+    }
     let Desired {
         shown,
         graph: desired,
         names,
         known,
     } = desired(runtime, namespace.as_str(), kind, id).await?;
-    let owner_key = definition_key(kind, id);
     let Some(owner_spec) = desired.nodes.get(&owner_key) else {
         return Err(format!("{id} v{shown} gives no node for {owner_key}"));
     };
-    let live = live(runtime, token, kind, id, &owner_key, &known).await?;
+    let live = live(runtime, token, kind, id, &owner_key, owner, &known).await?;
     let mut ids: BTreeMap<String, Uuid> = live
         .nodes
         .iter()

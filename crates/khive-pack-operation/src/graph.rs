@@ -453,8 +453,9 @@ impl TypeGraph {
     }
 
     /// An operation type node, its slot nodes, and one `pins` edge per step type it pins,
-    /// carrying the version and digest pinned and, for each step that pins it, the order the
-    /// published bytes hold.
+    /// carrying, for each step that pins it, the version and digest that step pins and the
+    /// order the published bytes hold. The edge's own version and digest are the highest
+    /// version its steps pin (A2.10).
     pub fn of_operation_type(type_: &OperationType, digest: &str) -> Self {
         let mut graph = Self::default();
         let key = definition_key(OPERATION_TYPE, &type_.id);
@@ -488,13 +489,20 @@ impl TypeGraph {
         }
         let mut pins: BTreeMap<&str, (i64, &str, Vec<Value>)> = BTreeMap::new();
         for step in &type_.steps {
-            let entry = pins.entry(step.step_type.id.as_str()).or_insert((
-                step.step_type.version,
-                step.step_type.digest.as_str(),
+            let pin = &step.step_type;
+            let entry = pins.entry(pin.id.as_str()).or_insert((
+                pin.version,
+                pin.digest.as_str(),
                 Vec::new(),
             ));
+            if pin.version > entry.0 {
+                entry.0 = pin.version;
+                entry.1 = pin.digest.as_str();
+            }
             entry.2.push(json!({
                 "name": step.name,
+                "version": pin.version,
+                "digest": pin.digest,
                 "after": step.after,
                 "derived_after": step.derived_after,
                 "supplies": step.supplies,

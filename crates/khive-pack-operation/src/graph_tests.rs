@@ -193,6 +193,42 @@ fn two_steps_pinning_one_step_type_are_one_pins_edge_listing_both() {
 }
 
 #[test]
+fn steps_pinning_one_step_type_at_two_versions_each_carry_their_own_pin() {
+    let type_ = operation_type(json!({
+        "kind": "operation_type", "id": "onboard", "version": 1,
+        "slots": [{"name": "holder", "repeats": false, "required": true}],
+        "steps": [
+            {"name": "first", "step_type": {"id": "verify", "version": 1, "digest": "blake3:v1"},
+             "after": [], "outcome": false},
+            {"name": "second", "step_type": {"id": "verify", "version": 2, "digest": "blake3:v2"},
+             "after": ["first"], "outcome": true}
+        ],
+        "rules": []
+    }));
+    let graph = TypeGraph::of_operation_type(&type_, "blake3:t1");
+    let pins = &graph.edges[&EdgeKey {
+        source: "operation/operation_type/onboard".to_owned(),
+        relation: "contains",
+        target: Target::Node("operation/step_type/verify".to_owned()),
+    }];
+    let steps = pins["steps"].as_array().expect("steps");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(
+        (&steps[0]["version"], &steps[0]["digest"]),
+        (&json!(1), &json!("blake3:v1"))
+    );
+    assert_eq!(
+        (&steps[1]["version"], &steps[1]["digest"]),
+        (&json!(2), &json!("blake3:v2"))
+    );
+    // The edge's own pin is the highest version pinned, never the first step's.
+    assert_eq!(
+        (&pins["version"], &pins["digest"]),
+        (&json!(2), &json!("blake3:v2"))
+    );
+}
+
+#[test]
 fn the_declared_edge_rules_cover_every_edge_the_graph_builds() {
     let step = step_type(json!({
         "kind": "step_type", "id": "verify", "version": 1, "name": "verify",

@@ -118,6 +118,13 @@ pub trait RemoteTransport: Send + Sync {
         let _ = (token, path, limit);
         Err(RemoteError::Unavailable)
     }
+    /// Read the GraphQL `viewer`, the account the credential acts as. An app installation
+    /// credential answers here where `GET /user` refuses it. A transport without this read
+    /// refuses it as unavailable.
+    async fn viewer(&self, token: &str) -> Result<Value, RemoteError> {
+        let _ = token;
+        Err(RemoteError::Unavailable)
+    }
 }
 
 pub struct GhTransport {
@@ -513,6 +520,31 @@ impl RemoteTransport for GhTransport {
         response
             .pointer("/data/repository/pullRequest")
             .filter(|pr| pr.is_object())
+            .cloned()
+            .ok_or(RemoteError::InvalidResponse)
+    }
+
+    async fn viewer(&self, token: &str) -> Result<Value, RemoteError> {
+        let response = self
+            .call_api(
+                token,
+                ApiRequest {
+                    method: "POST",
+                    path: "graphql".into(),
+                    body: Some(json!({"query": "query { viewer { login } }"})),
+                },
+                false,
+            )
+            .await?;
+        // A response carrying errors names no account, whatever partial data sits beside them.
+        if response.get("errors").is_some_and(|errors| {
+            !errors.is_null() && errors.as_array().is_none_or(|errors| !errors.is_empty())
+        }) {
+            return Err(RemoteError::InvalidResponse);
+        }
+        response
+            .pointer("/data/viewer")
+            .filter(|viewer| viewer.is_object())
             .cloned()
             .ok_or(RemoteError::InvalidResponse)
     }

@@ -36,10 +36,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is removed, and every define derives again the graph of each id it names, so a failed write is
   healed by the next define. The reply's `graph` names, per id, `written`, `unchanged` or `failed`
   with the reason; the publish stands whatever the graph write does. `known_as` gives an operation
-  type, a step type, a slot or a step names in other vocabularies.
+  type, a step type, a slot or a step names in other vocabularies. Each step listed on a `pins`
+  edge carries the version and digest it pins. The operation pack now requires the `kg` pack and
+  does not load without it.
+- A `[git_write]` actor row takes `identity_proof`. With `installation`, the pull request verbs
+  prove the credential's account by the GraphQL `viewer` login, which a GitHub App installation
+  credential can read, in place of `GET /user`, which refuses that credential. The login must
+  still equal `platform_identity`. Absent or `user` keeps the `GET /user` read. Push and fetch
+  read no account and work with either credential. `RemoteTransport::viewer` is the read; a
+  transport that does not implement it refuses it as unavailable.
 
 ### Changed
 
+- `operation.bind` and `operation.record` read only existing binding payloads when checking
+  identities and use the operation's sequence index to find the next record number (#6899).
+- `operation.frontier` reads the source order and the forms pack only for the inputs the
+  records leave missing. When none is missing it reads neither, and the reply's `source_order` is
+  null and `form_revisions` is empty (#6948).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a
@@ -51,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `RuntimeConfig` adds the public `quiet_operator` field. Code that constructs it with a
   complete struct literal must supply the field (#6563).
+- `GitWriteActorConfig` adds the public `identity_proof` field. Code that constructs it with a
+  complete struct literal must supply the field; `Default::default()` keeps the `GET /user` read.
 
 ## [0.24.0] - 2026-11-28
 
