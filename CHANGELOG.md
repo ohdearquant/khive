@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   type, a step type, a slot or a step names in other vocabularies. Each step listed on a `pins`
   edge carries the version and digest it pins. The operation pack now requires the `kg` pack and
   does not load without it.
+- `operation.record` takes `observation` items: a status word the operation type declares, who
+  made the statement, and optionally an identity, a check and a text. A check result is an
+  observation that names a check the type declares and one of that check's results. An operation
+  type declares `status_words`, `checks`, `requirements` and `reopens`, and `operation.define`
+  refuses requirements that do not hold together. `operation.frontier` reports each requirement
+  unmet, with the records it cites, or unknown, with what it looks for, and each fact older than
+  its requirement's `max_age` as `fact_stale`. A status word named in `reopens` voids the acts it
+  lists, and the step is owed again. Requirements and status words are nodes of the working type
+  graph, and a type without requirements keeps the digest it had (ADR-222 Amendment 3).
 
 ### Changed
 

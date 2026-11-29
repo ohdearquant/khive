@@ -22,7 +22,9 @@ use crate::definition::{
     write_canonical_field_names, Available, Compiled, Document, OperationType, Refusal,
     SourceOrder, StepType, Stored,
 };
-use crate::frontier::{evaluate, sought_inputs, Found, GroupBy, Identity, Payload, Places};
+use crate::frontier::{
+    evaluate, sought_inputs, Applied, Found, GroupBy, Identity, Payload, Places,
+};
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
 const fn param(
@@ -94,7 +96,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts and acts to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed.",
+        description: "Append bindings, facts, acts and observations to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -103,13 +105,13 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
                 "items",
                 "array",
                 true,
-                "Items, each {kind, key, observed_at?} with: binding {slot, identity}; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one.",
+                "Items, each {kind, key, observed_at?} with: binding {slot, identity}; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results.",
             ),
         ],
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, grouped by supplier, and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), and each fact older than its requirement's max_age (fact_stale, with the steps that read it again), grouped by supplier; each step's status with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -321,7 +323,7 @@ fn parse_time(raw: &str) -> Result<i64, String> {
     Ok(micros)
 }
 
-fn format_time(micros: i64) -> Value {
+pub(crate) fn format_time(micros: i64) -> Value {
     chrono::DateTime::<chrono::Utc>::from_timestamp_micros(micros)
         .map(|time| json!(time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
         .unwrap_or(Value::Null)
@@ -457,7 +459,17 @@ struct Prepared {
 const ITEM_FIELDS_BINDING: &[&str] = &["kind", "key", "observed_at", "slot", "identity"];
 const ITEM_FIELDS_FACT: &[&str] = &["kind", "key", "observed_at", "field", "value", "identity"];
 const ITEM_FIELDS_ACT: &[&str] = &["kind", "key", "observed_at", "step", "identity"];
-const LATER_KINDS: &[&str] = &["document", "observation", "variant", "typing"];
+const ITEM_FIELDS_OBSERVATION: &[&str] = &[
+    "kind",
+    "key",
+    "observed_at",
+    "word",
+    "producer",
+    "identity",
+    "check",
+    "text",
+];
+const LATER_KINDS: &[&str] = &["document", "variant", "typing"];
 
 fn prepare(
     params: &Params,
@@ -499,6 +511,7 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
         "binding" => ITEM_FIELDS_BINDING,
         "fact" => ITEM_FIELDS_FACT,
         "act" => ITEM_FIELDS_ACT,
+        "observation" => ITEM_FIELDS_OBSERVATION,
         later if LATER_KINDS.contains(&later) => {
             return Err(params.refused(Refusal::new(
                 "kind_not_available",
@@ -507,7 +520,7 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
         }
         other => {
             return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact or act, got {other:?}"
+                "items[{index}].kind must be binding, fact, act or observation, got {other:?}"
             )))
         }
     };
@@ -553,6 +566,31 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
                 .ok_or_else(|| params.invalid(format!("items[{index}]: a fact needs a value")))?,
             identity,
         },
+        "observation" => {
+            if observed_at_us.is_none() {
+                return Err(
+                    params.invalid(format!("items[{index}]: an observation needs observed_at"))
+                );
+            }
+            let check = match object.get("check") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(name("check")?),
+            };
+            let text = match object.get("text") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return Err(params.invalid(format!("items[{index}].text must be a string")))
+                }
+            };
+            Payload::Observation {
+                word: name("word")?,
+                producer: name("producer")?,
+                identity,
+                check,
+                text,
+            }
+        }
         _ => Payload::Act {
             step: name("step")?,
             identity,
@@ -576,6 +614,39 @@ fn check_item(params: &Params, loaded: &Loaded, item: &Prepared) -> Result<(), R
             }
         }
         Payload::Fact { .. } => {}
+        Payload::Observation { word, check, .. } => {
+            let definition = &loaded.definition;
+            if !definition.status_words.iter().any(|held| held == word) {
+                return Err(params.refused(Refusal::new(
+                    "unknown_status_word",
+                    format!(
+                        "{}: {} declares no status word {word:?}",
+                        item.key, definition.id
+                    ),
+                )));
+            }
+            if let Some(check) = check {
+                let Some(declared) = definition.check(check) else {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_check",
+                        format!(
+                            "{}: {} declares no check {check:?}",
+                            item.key, definition.id
+                        ),
+                    )));
+                };
+                if !declared.results.iter().any(|result| result == word) {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_check_result",
+                        format!(
+                            "{}: {word:?} is not a result of check {check:?}, whose results are {}",
+                            item.key,
+                            declared.results.join(", ")
+                        ),
+                    )));
+                }
+            }
+        }
         Payload::Act { step, identity } => {
             let Some(step_type) = loaded.step_types.get(step) else {
                 return Err(params.refused(Refusal::new(
@@ -1192,7 +1263,9 @@ impl OperationPack {
                                 ));
                             }
                         }
-                        Payload::Act { .. } | Payload::Fact { .. } => {}
+                        Payload::Act { .. }
+                        | Payload::Fact { .. }
+                        | Payload::Observation { .. } => {}
                     }
                     insert_record(&mut *writer, &unit_id, &namespace, next, item, now).await?;
                     recorded.push(json!({"key": item.key, "sequence": next, "replayed": false}));
@@ -1245,7 +1318,7 @@ impl OperationPack {
             ))
             .await?;
         drop(reader);
-        let mut records: Vec<(i64, i64, Payload)> = Vec::with_capacity(rows.len());
+        let mut records: Vec<(i64, Applied)> = Vec::with_capacity(rows.len());
         for row in &rows {
             let observed = col_i64(row, "observed_at_us")?;
             let recorded = col_i64(row, "recorded_at_us")?;
@@ -1257,16 +1330,23 @@ impl OperationPack {
                 .map_err(|e| {
                     RuntimeError::Internal(format!("operation {operation_id}: record payload: {e}"))
                 })?;
-            records.push((time, col_i64(row, "sequence")?, payload));
+            records.push((
+                time,
+                Applied {
+                    sequence: col_i64(row, "sequence")?,
+                    observed_us: observed,
+                    payload,
+                },
+            ));
         }
-        records.sort_by_key(|(time, sequence, _)| {
+        records.sort_by_key(|(time, record)| {
             if by_recorded {
-                (*sequence, 0)
+                (record.sequence, 0)
             } else {
-                (*time, *sequence)
+                (*time, record.sequence)
             }
         });
-        let applied: Vec<Payload> = records.into_iter().map(|(_, _, payload)| payload).collect();
+        let applied: Vec<Applied> = records.into_iter().map(|(_, record)| record).collect();
         let (places, source_order, form_revisions) =
             self.read_places(&loaded, registry, token).await?;
         let mut view = evaluate(
@@ -1276,6 +1356,7 @@ impl OperationPack {
             &applied,
             &loaded.opened_by,
             group_by,
+            as_of.unwrap_or_else(now_us),
         )
         .map_err(|message| {
             RuntimeError::Internal(format!("operation {operation_id}: {message}"))
