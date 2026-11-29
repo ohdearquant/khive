@@ -754,6 +754,14 @@ For each token, in order:
 9. **Structured-identifier exemption** off-trigger only — must come after the UUID/content-hash
    and hex-credential-token checks (neither of which it weakens) and before the entropy
    computation, since an identifier can exceed `ENTROPY_THRESHOLD` on Shannon entropy alone.
+10. **Separated parts** — a token holding `:` or `@` that reaches `ENTROPY_THRESHOLD` as a whole
+   is scored again part by part, split at those two characters, and refuses only if one part
+   is at least `MIN_ENTROPY_LEN` long and reaches the threshold alone. Each separator adds a
+   symbol to the alphabet, so a reference of ordinary words such as `form:<id>@<revision>` can
+   cross the threshold on the separators alone. The split applies to this whole-token score
+   only: the known-pattern, hex, per-run and bridge checks have already seen the token whole,
+   so `scheme://user:pass@host`, `<id>:<secret>` with a dense secret, and every known provider
+   format keep refusing.
 
 ## Bridge fragment reconstruction
 

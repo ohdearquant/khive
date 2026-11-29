@@ -197,6 +197,78 @@ impl AtomicOpFailure {
     }
 }
 
+/// A failure as a caller may read it: the variant, the record and the statement label.
+/// It never carries SQL text, a storage error's message or the id of a record that
+/// holds a key the write wanted; `Debug` keeps those for logs.
+impl std::fmt::Display for AtomicOpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn statement(label: &Option<String>) -> &str {
+            label.as_deref().unwrap_or("an unlabelled statement")
+        }
+        match self {
+            Self::PreimageMismatch {
+                target_id,
+                field_path,
+            } => write!(
+                f,
+                "{target_id} changed at {field_path} after the write was planned"
+            ),
+            Self::OwnerSnapshotConflict { target_id, kind } => write!(
+                f,
+                "the {kind} record {target_id} changed after the write was checked"
+            ),
+            Self::RestoreKeyConflict(conflict) => write!(
+                f,
+                "{} key(s) of {} are held by other records",
+                conflict.taken_keys.len(),
+                conflict.target_id
+            ),
+            Self::NoteConflict(conflict) => match conflict {
+                crate::note_write::NoteWriteConflict::Version { expected, current } => write!(
+                    f,
+                    "a note is at version {current}, not the expected {expected}"
+                ),
+                crate::note_write::NoteWriteConflict::Fence { key, .. } => {
+                    write!(f, "the fence on note key {key} no longer holds")
+                }
+                crate::note_write::NoteWriteConflict::Key { key, .. } => {
+                    write!(f, "note key {key} is held by another note")
+                }
+                crate::note_write::NoteWriteConflict::FenceDeadline(_) => {
+                    write!(f, "a note fence passed its deadline")
+                }
+                crate::note_write::NoteWriteConflict::FenceIdentity(_) => {
+                    write!(f, "a note fence is held by another note")
+                }
+            },
+            Self::EntityConflict(conflict) => write!(
+                f,
+                "an entity is at version {}, not the expected {}",
+                conflict.current, conflict.expected
+            ),
+            Self::GuardFailed {
+                statement_label,
+                expected,
+                observed,
+            } => {
+                let wanted = match expected.expected_max {
+                    Some(max) if max == expected.expected_min => max.to_string(),
+                    Some(max) => format!("{} to {max}", expected.expected_min),
+                    None => format!("at least {}", expected.expected_min),
+                };
+                write!(
+                    f,
+                    "{} affected {observed} row(s) where {wanted} were expected",
+                    statement(statement_label)
+                )
+            }
+            Self::SqlError {
+                statement_label, ..
+            } => write!(f, "{} failed in storage", statement(statement_label)),
+        }
+    }
+}
+
 /// Keys held by other entities when a canonical restore reached the writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityRestoreKeyConflict {
@@ -788,3 +860,7 @@ pub(crate) fn atomic_unit_error_allows_recorded_refusal(error: &StorageError) ->
 #[cfg(test)]
 #[path = "atomic_runner_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "atomic_failure_display_tests.rs"]
+mod failure_display_tests;

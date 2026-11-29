@@ -890,7 +890,7 @@ pub(crate) async fn commit(
             failed_op_index,
             failure,
         }) => Err(format!(
-            "the graph write rolled back at operation {failed_op_index}: {failure:?}"
+            "the graph write rolled back at operation {failed_op_index}: {failure}"
         )),
         Ok(AtomicRunOutcome::Committed { post_commit }) => Ok(
             khive_runtime::atomic_prepare::apply_post_commit_effects_with_report(
