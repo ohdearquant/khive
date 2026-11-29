@@ -111,7 +111,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertGreater(len(data["scenario"]), 0)
 
-    def test_mcp_operation_allowlist_matches_shipped_kg_handlers(self):
+    def assert_mcp_operations_match_kg_handlers(self, allowed):
         definitions = re.split(r"\bHandlerDef\s*\{", KG_HANDLER_DEFS_PATH.read_text())[1:]
         public_names = set()
         private_names = set()
@@ -126,9 +126,20 @@ class ManifestTests(unittest.TestCase):
                 private_names.add(name[1])
 
         self.assertSetEqual(coverage_validator.KG_MCP_OPERATIONS, public_names)
-        allowed = coverage_validator.AVAILABLE_OPERATIONS_BY_SURFACE["mcp_daemon"]
         self.assertTrue(public_names <= allowed)
+        self.assertSetEqual(
+            {name for name in allowed if "." not in name},
+            {name for name in public_names if "." not in name},
+        )
         self.assertFalse(private_names & allowed, "operator subhandlers cannot be dispatched over MCP")
+
+    def test_mcp_operation_allowlist_matches_shipped_kg_handlers(self):
+        self.assert_mcp_operations_match_kg_handlers(coverage_validator.AVAILABLE_OPERATIONS_BY_SURFACE["mcp_daemon"])
+
+    def test_mcp_operation_allowlist_rejects_unknown_bare_name(self):
+        allowed = coverage_validator.AVAILABLE_OPERATIONS_BY_SURFACE["mcp_daemon"] | {"imaginary"}
+        with self.assertRaisesRegex(AssertionError, "imaginary"):
+            self.assert_mcp_operations_match_kg_handlers(allowed)
 
     def test_every_feature_has_at_least_one_scenario(self):
         data, _ = coverage_validator.load_manifest(MANIFEST_PATH)
