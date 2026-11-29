@@ -592,3 +592,83 @@ async fn a_term_on_a_one_identity_slot_reads_the_identity_bound_there() {
     let after = store.frontier(&operation, D2).await;
     assert_eq!(step_status(&after, "notify"), "owed", "{after}");
 }
+
+/// An identity bound to two slots that declare one field with different JSON types takes no
+/// value for it, because the value must match each declared type (ADR-222 A4.2).
+#[tokio::test]
+async fn an_identity_bound_to_two_slots_must_match_each_declared_json_type() {
+    let store = Store::new().await;
+    let operation = store
+        .permit(Some(json!([
+            {"field": LIEN, "json_type": "string"},
+            {"field": NAME, "slot": "office", "json_type": "string"},
+            {"field": NAME, "slot": "applicant", "json_type": "object"}
+        ])))
+        .await;
+    // Each slot alone takes its own type.
+    let office_only = store
+        .record(
+            &operation,
+            json!([fact("name-office", NAME, json!("Registry"), Some(OFFICE))]),
+        )
+        .await;
+    assert_eq!(replayed(&office_only), vec![false], "{office_only}");
+    let applicant_only = store
+        .record(
+            &operation,
+            json!([fact("name-a1", NAME, json!({"given": "Ada"}), Some("a1"))]),
+        )
+        .await;
+    assert_eq!(replayed(&applicant_only), vec![false], "{applicant_only}");
+
+    // The office is also bound as an applicant, so both entries apply to it.
+    let bound = store
+        .record(
+            &operation,
+            json!([binding("bind-office-applicant", "applicant", OFFICE)]),
+        )
+        .await;
+    assert_eq!(replayed(&bound), vec![false], "{bound}");
+    let as_string = store
+        .record_refused(
+            &operation,
+            json!([
+                fact("lien-both", LIEN, json!("clear"), None),
+                fact("name-both-string", NAME, json!("Registry"), Some(OFFICE))
+            ]),
+        )
+        .await;
+    assert!(as_string.contains("fact_json_type_mismatch"), "{as_string}");
+    assert!(
+        as_string.contains(
+            "legal name about slot applicant is declared as object, but the value given is string"
+        ),
+        "{as_string}"
+    );
+    let as_object = store
+        .record_refused(
+            &operation,
+            json!([fact(
+                "name-both-object",
+                NAME,
+                json!({"given": "Registry"}),
+                Some(OFFICE)
+            )]),
+        )
+        .await;
+    assert!(as_object.contains("fact_json_type_mismatch"), "{as_object}");
+    assert!(
+        as_object.contains(
+            "legal name about slot office is declared as string, but the value given is object"
+        ),
+        "{as_object}"
+    );
+    // The refused call's earlier item was not written: recording it now is a first write.
+    let reply = store
+        .record(
+            &operation,
+            json!([fact("lien-both", LIEN, json!("clear"), None)]),
+        )
+        .await;
+    assert_eq!(replayed(&reply), vec![false], "{reply}");
+}
