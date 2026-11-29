@@ -2188,7 +2188,7 @@ Record caller-attributed feedback for one recall result, or submit up to 100 ite
 | ---------------------- | ------ | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `query`                | string | per result  | The recall query that produced the results.                                                                                                                                      |
 | `results`              | array  | per result  | Recall result objects retained as candidate context: objects with an `id` field (result UUID or compact id) and optionally `served_by_profile_id`; bare id strings are rejected. |
-| `target_id`            | string | with signal | Full UUID or compact id; must exactly equal one `results[].id`.                                                                                                                  |
+| `target_id`            | string | with signal | Full UUID or compact id; must match the `id` or `full_id` of exactly one result.                                                                                                 |
 | `signal`               | string | no          | `unjudged` records `feedback_unjudged` telemetry without training; `useful`, `not_useful`, `wrong` record judgments. Omission abstains: no feedback event or posterior update.   |
 | `served_by_profile_id` | string | no          | Profile that served the recall.                                                                                                                                                  |
 | `serve_attribution`    | string | no          | Serve-time tri-state; otherwise copied from the selected result.                                                                                                                 |
@@ -2199,10 +2199,16 @@ Record caller-attributed feedback for one recall result, or submit up to 100 ite
 
 A batch accepts only `items` and optional `namespace` at the top level. Put `query`,
 `results` and other single-result fields inside each item. If an item specifies a
-namespace, it must repeat the explicit batch namespace. `items=null` is invalid.
+namespace, it must repeat the explicit batch namespace as a string. Both an
+explicit null namespace and `items=null` are invalid. A policy that admits
+batches must authorize the outer `items` request and each single-result request
+it contains. The outer check also applies to an empty batch. A policy that
+only admits single-result requests continues to admit those requests individually.
 The response carries one receipt per item in input order under `results`. An empty
-array returns `{"results":[]}`. A member refusal identifies its index and rolls back
-the batch's feedback and learning changes.
+array returns `{"results":[]}`. Member refusals identify their position.
+A storage failure associated with a member carries a zero-based `member_index`
+when detected before writing or after a confirmed rollback. Batch-wide and
+uncertain transaction failures retain their storage outcome.
 
 Within each single-result object, the serve-attribution fields are one pair and take precedence over the selected
 result's pair. If neither field is supplied, both fields are copied from the

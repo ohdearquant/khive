@@ -26,6 +26,18 @@ async fn bulk_shape_and_size_fail_before_the_pack_lock() {
             "items[1]",
         ),
         (json!({"items": null}), "items must be an array"),
+        (
+            json!({"items": [], "namespace": null}),
+            "batch namespace must be a string",
+        ),
+        (
+            json!({"items": [{"namespace": null}]}),
+            "items[0]: namespace must be a string",
+        ),
+        (
+            json!({"items": [{"namespace": 7}]}),
+            "items[0]: namespace must be a string",
+        ),
         (json!({"items": "discard me"}), "items must be an array"),
         (
             json!({"items": [], "query": "discard me", "results": []}),
@@ -346,18 +358,64 @@ async fn bulk_missing_ledger_preserves_not_found_and_rolled_back_disposition() {
     assert!(feedback_events(&rt, &token).await.is_empty());
 }
 
-#[derive(Debug)]
-struct NoWrongJudgments;
+#[tokio::test]
+async fn bulk_storage_failure_retains_its_member_position_and_rollback() {
+    let (pack, rt) = make_pack();
+    let token = rt.authorize(Namespace::local()).unwrap();
+    let target = create_test_entity(&rt, &token).await;
+    warm(&pack, &token).await;
+    rt.sql()
+        .writer()
+        .await
+        .unwrap()
+        .execute_script(
+            "CREATE TRIGGER refuse_feedback_append BEFORE INSERT ON events
+         WHEN NEW.kind = 'feedback_unjudged'
+         BEGIN SELECT RAISE(ABORT, 'fixture append failure'); END"
+                .into(),
+        )
+        .await
+        .unwrap();
+    let error = pack
+        .dispatch(
+            VERB,
+            json!({"items": [
+                auto_request(&target, "useful"), auto_request(&target, "unjudged")
+            ]}),
+            &empty_registry(),
+            &token,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error.refusal_source(), RuntimeError::Storage(_)));
+    let disposition = error.batch_write_disposition().unwrap();
+    assert_eq!(disposition, khive_runtime::DomainDisposition::NotCommitted);
+    let wire = khive_runtime::runtime_error_value(error, disposition);
+    assert_eq!(wire["member_index"], 1);
+    assert_eq!(wire["domain_disposition"], "not_committed");
+    assert!(feedback_events(&rt, &token).await.is_empty());
+}
 
-impl khive_runtime::Gate for NoWrongJudgments {
+#[derive(Debug)]
+struct FeedbackBatchPolicy;
+
+impl khive_runtime::Gate for FeedbackBatchPolicy {
     fn check(
         &self,
         request: &khive_runtime::GateRequest,
     ) -> Result<khive_runtime::GateDecision, khive_runtime::GateError> {
-        if request.verb == VERB && request.args["signal"] == "wrong" {
-            return Ok(khive_runtime::GateDecision::deny("wrong judgments denied"));
-        }
-        Ok(khive_runtime::GateDecision::allow())
+        let args = &request.args;
+        let admitted = request.verb != VERB
+            || args["items"].is_array()
+            || matches!(args["signal"].as_str(), Some("useful" | "unjudged"))
+            || (args.get("signal").is_none()
+                && args["query"].is_string()
+                && args["results"].is_array());
+        Ok(if admitted {
+            khive_runtime::GateDecision::allow()
+        } else {
+            khive_runtime::GateDecision::deny("unsupported feedback request")
+        })
     }
 }
 
@@ -389,7 +447,7 @@ async fn bulk_gate_checks_members_and_audits_the_wrapper_once_on_success() {
     let mut builder = VerbRegistryBuilder::new();
     builder.with_actor_id(Some("brain-test".into()));
     builder.with_event_store(rt.events(&token).unwrap());
-    builder.with_gate(Arc::new(NoWrongJudgments));
+    builder.with_gate(Arc::new(FeedbackBatchPolicy));
     builder.register(khive_pack_kg::KgPack::new(rt.clone()));
     builder.register(BrainPack::new(rt.clone()));
     let registry = builder.build().unwrap();

@@ -2,6 +2,7 @@ use khive_brain_core::BrainState;
 use khive_storage::{
     AtomicUnitOp, SqlWriter, StorageCapability, StorageError, WriterTaskRequestState,
 };
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use super::{
@@ -42,7 +43,10 @@ fn member_message(index: usize, message: &str) -> String {
 fn member_error(index: usize, error: RuntimeError) -> RuntimeError {
     match error {
         RuntimeError::NotFound(message) => RuntimeError::NotFound(member_message(index, &message)),
-        RuntimeError::Storage(_) => error,
+        RuntimeError::Storage(_) => RuntimeError::BatchMember {
+            index,
+            source: Box::new(error),
+        },
         _ => RuntimeError::InvalidInput(member_message(index, &error.to_string())),
     }
 }
@@ -100,6 +104,11 @@ impl BrainPack {
                 "{VERB}: items must be an array"
             )));
         }
+        if params.get("namespace") == Some(&Value::Null) {
+            return Err(RuntimeError::InvalidInput(
+                "batch namespace must be a string".into(),
+            ));
+        }
         let BatchParams { items, namespace }: BatchParams = serde_json::from_value(params)
             .map_err(|error| {
                 RuntimeError::InvalidInput(
@@ -127,7 +136,12 @@ impl BrainPack {
         // snapshot below, under one dispatch gate for the entire batch.
         let mut checked = Vec::with_capacity(items.len());
         for (index, item) in items.into_iter().enumerate() {
-            if let Some(member_namespace) = item.get("namespace").and_then(Value::as_str) {
+            if let Some(value) = item.get("namespace") {
+                let member_namespace = value.as_str().ok_or_else(|| {
+                    RuntimeError::InvalidInput(format!(
+                        "items[{index}]: namespace must be a string"
+                    ))
+                })?;
                 if namespace.as_deref() != Some(member_namespace) {
                     return Err(RuntimeError::InvalidInput(format!(
                         "items[{index}]: use the same namespace as the batch"
@@ -178,6 +192,10 @@ impl BrainPack {
         let (version, snapshot) = feedback_snapshot(&self.persistence, &self.state, &namespace);
         let transaction_token = token.clone();
         let attribution = EventAttribution::from_token(token);
+        // Only an error returned by a member establishes its position. Opening,
+        // rebasing and committing the batch can fail independently.
+        let failed_member = Arc::new(OnceLock::new());
+        let member_position = Arc::clone(&failed_member);
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
                 let namespace = transaction_token.namespace().as_str();
@@ -201,7 +219,10 @@ impl BrainPack {
                         item,
                     )
                     .await
-                    .map_err(|error| member_storage_error(index, error))?;
+                    .map_err(|error| {
+                        let _ = member_position.set(index);
+                        member_storage_error(index, error)
+                    })?;
                     results.push(result);
                 }
                 let snapshot = match version {
@@ -225,7 +246,26 @@ impl BrainPack {
                             admission: None,
                         }),
                     },
-                    None => error.into(),
+                    None => {
+                        // A cleanup failure can supersede the original member
+                        // error. Only report its position after a proven rollback.
+                        let index = failed_member.get().copied().filter(|_| {
+                            matches!(
+                                error.without_sqlite_write_stage(),
+                                StorageError::WriterTaskRequestFailed {
+                                    request_state: WriterTaskRequestState::TransactionRolledBack,
+                                    ..
+                                }
+                            )
+                        });
+                        match index {
+                            Some(index) => RuntimeError::BatchMember {
+                                index,
+                                source: Box::new(RuntimeError::atomic_write_failure(error)),
+                            },
+                            None => error.into(),
+                        }
+                    }
                 },
             )?;
         let CommittedFeedbackBatch { results, snapshot } =

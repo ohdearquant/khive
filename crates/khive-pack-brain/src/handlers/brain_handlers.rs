@@ -57,13 +57,8 @@ struct FeedbackParams {
     // is rejected rather than silently coerced.
     scorer_run_id: Option<String>,
     serve_ledger_id: Option<String>,
-    // #1509 cheap-half: `brain.auto_feedback` receives the serving `query`
-    // and the full `results` list. Persisting what
-    // already arrives (emission-side only, no new join) unblocks
-    // "what else was on the candidate list this feedback was chosen
-    // from" without requiring the full RecallExecuted-linkage gap
-    // (#807's harder half) to close first. Both optional so a direct
-    // `brain.feedback` caller (no serving context) is unaffected.
+    // Auto-feedback retains the serving query and candidate list. A direct
+    // feedback call can omit both when it has no recall context.
     query: Option<String>,
     candidate_ids: Option<Vec<String>>,
 }
