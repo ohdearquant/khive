@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use khive_pack_kg::KgPack;
 use khive_pack_tool::ToolPack;
 use khive_runtime::engine_config::{
-    GitWriteActorConfig, GitWriteEntryConfig, GitWriteRepositoryConfig, GitWriteSectionConfig,
+    GitIdentityProof, GitWriteActorConfig, GitWriteEntryConfig, GitWriteRepositoryConfig,
+    GitWriteSectionConfig,
 };
 use khive_runtime::{
     KhiveRuntime, RequestIdentity, RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
@@ -27,6 +28,18 @@ use std::sync::{Arc, Mutex};
 const SLUG: &str = "fixture/project";
 const REMOTE: &str = "https://github.com/fixture/project.git";
 const SECRET: &str = "synthetic-author-secret";
+const INSTALLATION_SECRET: &str = "synthetic-installation-secret";
+/// Actors that present the app installation credential: the actor suffix, the configured
+/// platform identity and the identity proof.
+const APP_ACTORS: [(&str, &str, GitIdentityProof); 3] = [
+    ("app", "fleet-app[bot]", GitIdentityProof::Installation),
+    ("app-as-user", "fleet-app[bot]", GitIdentityProof::User),
+    (
+        "app-other",
+        "another-app[bot]",
+        GitIdentityProof::Installation,
+    ),
+];
 fn git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .env_clear()
@@ -131,7 +144,9 @@ fn listing_page(reply: Option<Value>, query: &str) -> Value {
 
 impl Recording {
     fn login(token: &str) -> &str {
-        if token.contains("third") {
+        if token.contains("installation") {
+            "fleet-app[bot]"
+        } else if token.contains("third") {
             "third"
         } else if token.contains("reviewer") {
             "reviewer"
@@ -167,6 +182,15 @@ impl RemoteTransport for Recording {
             .as_ref()
             .map_or_else(|| s.prs[&number]["head"]["sha"].clone(), |head| json!(head));
         Ok(json!({"reviewDecision":s.review_decision,"headRefOid":head}))
+    }
+    async fn viewer(&self, token: &str) -> Result<Value, RemoteError> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push(json!({"op":"viewer",
+            "token_hash":blake3::hash(token.as_bytes()).to_hex().to_string()}));
+        if s.api_failure {
+            return Err(RemoteError::Unavailable);
+        }
+        Ok(json!({"login":Self::login(token)}))
     }
     async fn remote_ref(
         &self,
@@ -227,6 +251,10 @@ impl RemoteTransport for Recording {
         }
         let path = request.path.as_str();
         if path == "user" {
+            // The platform refuses an app installation credential here.
+            if token.contains("installation") {
+                return Err(RemoteError::Refused);
+            }
             return Ok(json!({"login":Self::login(token)}));
         }
         if path == format!("repos/{SLUG}") {
@@ -558,6 +586,7 @@ impl Fixture {
             ("reviewer-ref", "synthetic-reviewer-secret"),
             ("alias-ref", "synthetic-alias-secret"),
             ("third-ref", "synthetic-third-secret"),
+            ("app-ref", INSTALLATION_SECRET),
         ] {
             std::fs::write(dir.path().join(reference), value).unwrap();
         }
@@ -565,13 +594,26 @@ impl Fixture {
         let reviewer = format!("{actor}:reviewer");
         let alias = format!("{actor}:alias");
         let third = format!("{actor}:third");
+        let app_actors = APP_ACTORS.map(|(suffix, ..)| format!("{actor}:{suffix}"));
         let mut actors = BTreeMap::new();
-        for (actor, reference, login) in [
-            (&actor, "author-ref", "author"),
-            (&reviewer, "reviewer-ref", "reviewer"),
-            (&alias, "alias-ref", "author"),
-            (&third, "third-ref", "third"),
-        ] {
+        for (actor, reference, login, identity_proof) in [
+            (&actor, "author-ref", "author", GitIdentityProof::User),
+            (
+                &reviewer,
+                "reviewer-ref",
+                "reviewer",
+                GitIdentityProof::User,
+            ),
+            (&alias, "alias-ref", "author", GitIdentityProof::User),
+            (&third, "third-ref", "third", GitIdentityProof::User),
+        ]
+        .into_iter()
+        .chain(
+            app_actors
+                .iter()
+                .zip(APP_ACTORS)
+                .map(|(actor, (_, login, proof))| (actor, "app-ref", login, proof)),
+        ) {
             actors.insert(
                 actor.clone(),
                 GitWriteActorConfig {
@@ -579,6 +621,7 @@ impl Fixture {
                     email: "fixture@example.invalid".into(),
                     credential_ref: reference.into(),
                     platform_identity: login.into(),
+                    identity_proof,
                 },
             );
         }
@@ -671,7 +714,11 @@ impl Fixture {
             remote,
         };
         FIXTURE_ALIVE.with(|alive| alive.set(true));
-        for actor in [&f.actor, &f.reviewer, &f.alias, &f.third] {
+        let app_actors = APP_ACTORS.map(|(suffix, ..)| f.app_actor(suffix));
+        for actor in [&f.actor, &f.reviewer, &f.alias, &f.third]
+            .into_iter()
+            .chain(&app_actors)
+        {
             for verb in [
                 "git.push",
                 "git.pr_open",
@@ -724,6 +771,10 @@ impl Fixture {
             .as_str()
             .unwrap()
             .into()
+    }
+    /// The fixture actor holding the app installation credential under one of `APP_ACTORS`.
+    fn app_actor(&self, suffix: &str) -> String {
+        format!("{}:{suffix}", self.actor)
     }
     fn push(&self) -> Value {
         json!({"branch":"work","expected_local":self.head,"expected_remote":self.base})
@@ -812,5 +863,7 @@ include!("remote_tests/pull_request_change_tests.rs");
 include!("remote_tests/fetch_credential_tests.rs");
 
 include!("remote_tests/check_log_tests.rs");
+
+include!("remote_tests/identity_proof_tests.rs");
 
 include!("remote_tests/branch_delete_tests.rs");
