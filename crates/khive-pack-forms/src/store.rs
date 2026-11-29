@@ -21,6 +21,10 @@ use crate::vocab::{
     FORM_SUBJECT, FORM_TERM,
 };
 
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;
+
 const ENTITY_PAGE: u32 = 500;
 const EDGE_PAGE: u32 = 1000;
 
@@ -228,18 +232,18 @@ impl Graph {
     ) -> Result<Self, RuntimeError> {
         let mut nodes = HashMap::new();
         for entity_type in vocab::ALL_TYPES {
-            let mut offset = 0;
+            let mut after = None;
             loop {
-                let page = runtime
-                    .list_entities(
+                let (page, next) = runtime
+                    .list_entities_after(
                         token,
                         Some("concept"),
                         Some(entity_type),
+                        &[],
+                        after,
                         ENTITY_PAGE,
-                        offset,
                     )
                     .await?;
-                let read = page.len() as u32;
                 for entity in page {
                     if entity.deleted_at.is_none()
                         && entity.merged_into.is_none()
@@ -248,34 +252,41 @@ impl Graph {
                         nodes.insert(entity.id, entity);
                     }
                 }
-                if read < ENTITY_PAGE {
+                if next.is_none() {
                     break;
                 }
-                offset += read;
+                after = next;
             }
         }
         let mut edges = Vec::new();
-        let mut offset = 0;
+        let mut after = None;
         loop {
             let filter = EdgeListFilter {
                 relations: GRAPH_RELATIONS.to_vec(),
                 ..Default::default()
             };
-            let page = runtime.list_edges(token, filter, EDGE_PAGE, offset).await?;
-            let read = page.len() as u32;
+            let (page, next) = runtime
+                .list_edges_after(token, filter, after, EDGE_PAGE)
+                .await?;
             for edge in page {
                 if edge.deleted_at.is_none()
                     && nodes.contains_key(&edge.source_id)
                     && nodes.contains_key(&edge.target_id)
                 {
-                    edges.push((edge.source_id, edge.relation, edge.target_id));
+                    edges.push((
+                        (edge.created_at, Uuid::from(edge.id)),
+                        (edge.source_id, edge.relation, edge.target_id),
+                    ));
                 }
             }
-            if read < EDGE_PAGE {
+            if next.is_none() {
                 break;
             }
-            offset += read;
+            after = next;
         }
+        // The cursor follows insertion sequence. Keep the snapshot's (creation time, ID) order.
+        edges.sort_unstable_by_key(|(order, _)| *order);
+        let edges = edges.into_iter().map(|(_, edge)| edge).collect();
         Ok(Self { nodes, edges })
     }
 
