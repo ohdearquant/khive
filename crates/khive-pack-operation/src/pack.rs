@@ -18,9 +18,9 @@ use khive_types::{
 };
 
 use crate::definition::{
-    canonical_json, compile_document, digest, fold, named_fields, step_type_refs,
-    write_canonical_field_names, Available, Compiled, Document, OperationType, Refusal,
-    SourceOrder, StepType, Stored,
+    canonical_json, compile_document, declared_subjects, digest, fold, named_fields,
+    step_type_refs, write_canonical_field_names, Available, Compiled, Document, FactField,
+    OperationType, Refusal, SourceOrder, StepType, Stored,
 };
 use crate::frontier::{
     evaluate, sought_inputs, Applied, Found, GroupBy, Identity, Payload, Places,
@@ -58,14 +58,14 @@ const OBSERVED_AT: ParamDef = param(
 pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
             "document",
             "object",
             true,
-            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
+            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
         )],
     },
     HandlerDef {
@@ -96,7 +96,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts and observations to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed.",
+        description: "Append bindings, facts, acts and observations to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -601,7 +601,41 @@ fn check_item(params: &Params, loaded: &Loaded, item: &Prepared) -> Result<(), R
                 )));
             }
         }
-        Payload::Fact { .. } => {}
+        Payload::Fact {
+            field,
+            value,
+            identity,
+        } => {
+            // A type that declares its facts takes a fact only about a declared field and
+            // subject, with a value of the declared JSON type (ADR-222 A4.2). A fact about an
+            // identity is matched to its slot inside the unit, against the bindings read there.
+            if let Some(facts) = &loaded.definition.facts {
+                let id = &loaded.definition.id;
+                if !facts.iter().any(|fact| fact.field == *field) {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_fact_field",
+                        format!("{}: {id} declares no fact {field}", item.key),
+                    )));
+                }
+                if identity.is_none() {
+                    let Some(fact) = facts
+                        .iter()
+                        .find(|fact| fact.field == *field && fact.slot.is_none())
+                    else {
+                        return Err(params.refused(Refusal::new(
+                            "unknown_fact_field",
+                            format!(
+                                "{}: {id} declares {field} only about {}, so the fact names the identity it is about",
+                                item.key,
+                                declared_subjects(facts, field)
+                            ),
+                        )));
+                    };
+                    fact.check_value(&item.key, value)
+                        .map_err(|refusal| params.refused(refusal))?;
+                }
+            }
+        }
         Payload::Observation { word, check, .. } => {
             let definition = &loaded.definition;
             if !definition.status_words.iter().any(|held| held == word) {
@@ -1151,6 +1185,8 @@ impl OperationPack {
             .iter()
             .map(|(name, step_type)| (name.clone(), step_type.by.clone()))
             .collect();
+        let facts = loaded.definition.facts.clone();
+        let type_id = loaded.definition.id.clone();
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
         let unit_id = loaded.operation_id.clone();
@@ -1243,6 +1279,43 @@ impl OperationPack {
                                         format!("{reference} is not bound to slot {by}, which step {step} is asked of"),
                                     ),
                                 ));
+                            }
+                        }
+                        Payload::Fact {
+                            field,
+                            value,
+                            identity: Some(identity),
+                        } => {
+                            if let Some(facts) = &facts {
+                                let reference = identity.reference();
+                                let matched: Vec<&FactField> = facts
+                                    .iter()
+                                    .filter(|fact| {
+                                        fact.field == *field
+                                            && fact.slot.as_ref().is_some_and(|slot| {
+                                                bound
+                                                    .get(slot)
+                                                    .is_some_and(|held| held.contains(&reference))
+                                            })
+                                    })
+                                    .collect();
+                                if matched.is_empty() {
+                                    return Err(refuse(
+                                        &unit_verb,
+                                        Refusal::new(
+                                            "unknown_fact_field",
+                                            format!(
+                                                "{}: {reference} is not bound to a slot {type_id} declares {field} about; it declares it about {}",
+                                                item.key,
+                                                declared_subjects(facts, field)
+                                            ),
+                                        ),
+                                    ));
+                                }
+                                for fact in matched {
+                                    fact.check_value(&item.key, value)
+                                        .map_err(|refusal| refuse(&unit_verb, refusal))?;
+                                }
                             }
                         }
                         Payload::Act { .. }
