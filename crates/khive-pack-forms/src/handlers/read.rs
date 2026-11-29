@@ -369,6 +369,9 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             reply["subjects"] = Value::Array(subjects.into_iter().map(subject_view).collect());
             reply["purposes"] = json!(strings(prop(root, "purposes")));
             reply["constraints"] = prop(root, "constraints").cloned().unwrap_or(json!([]));
+            reply["relations_pending"] = prop(root, "relations_pending")
+                .cloned()
+                .unwrap_or(json!([]));
             reply["rules"] = json!(rules_of(&graph, &key));
             reply["related"] = json!({
                 "competes_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::CompetesWith)),

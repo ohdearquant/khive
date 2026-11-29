@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state a parent of the field. The frontier names the source order and the form revisions it read.
   `operation.define` publishes a `source_order` (`version`, `places`) and refuses a place that is
   not a loaded document type or system (ADR-222 Amendments 1 and 2).
+- `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
+  loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
+  `relations_completed`. A pending relation without a revision is written by the first revision
+  loaded. A symmetric relation both documents state is written once. A relation to the form itself
+  or to a form id with several loaded revisions and none named is not kept, with a warning (#6863).
 - `forms.load` takes `narrows` on a field: the one ordinary field of the same value type, loaded
   before or listed earlier in the document, whose values include every value of this one. The load
   holds it as a contains edge from the broader field. A narrows naming the field itself, a field

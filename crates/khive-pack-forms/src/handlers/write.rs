@@ -687,6 +687,28 @@ fn relation_named(name: &str) -> Result<EdgeRelation, RuntimeError> {
         .ok_or_else(|| invalid(format!("\"{name}\" is not a forms relation")))
 }
 
+/// Whether `spec`, written `form_id` or `form_id@revision` as a relation names its target,
+/// names the form revision `form_id`@`revision`. The same reading as `Graph::find_form`.
+fn names_form(spec: &str, form_id: &str, revision: &str) -> bool {
+    match spec.rsplit_once('@') {
+        Some((id, rev)) => id == form_id && rev == revision,
+        None => spec == form_id,
+    }
+}
+
+/// Whether a relation's target can wait for a later load: it is written as a form id, names no
+/// loaded form and is not the form this load writes.
+fn waits_for_load(graph: &Graph, target: &str, form_id: &str, revision: &str) -> bool {
+    Uuid::parse_str(target).is_err()
+        && !names_form(target, form_id, revision)
+        && !graph.of_type(FORM).into_iter().any(|form| {
+            match (prop_text(form, "form_id"), prop_text(form, "revision")) {
+                (Some(id), Some(rev)) => names_form(target, &id, &rev),
+                _ => false,
+            }
+        })
+}
+
 #[derive(Default)]
 struct Counts {
     forms: usize,
@@ -700,6 +722,8 @@ struct Counts {
     values: usize,
     rules: usize,
     relations: usize,
+    relations_pending: usize,
+    relations_completed: usize,
     subjects: usize,
     terms: usize,
 }
@@ -718,6 +742,8 @@ impl Counts {
             "values": self.values,
             "rules": self.rules,
             "relations": self.relations,
+            "relations_pending": self.relations_pending,
+            "relations_completed": self.relations_completed,
             "subjects": self.subjects,
             "terms": self.terms,
         })
@@ -835,6 +861,40 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
     }
     if !constraints.is_empty() {
         form_properties.insert("constraints".to_owned(), constraints_prop(&constraints));
+    }
+    // A relation to a form that is not loaded yet waits on this form, under
+    // `relations_pending`, and is written when that form loads. Each
+    // relation keeps its place in the warnings.
+    let mut relations = Vec::new();
+    let mut pending_relations = Vec::new();
+    for relation in params::list(doc, "relations")? {
+        let obj = params::entry(relation, "relation")?;
+        let name = params::one_of(
+            params::text(obj, "relation")?,
+            "relation",
+            &["competes_with", "composed_with", "precedes", "depends_on"],
+        )?;
+        let target = match params::opt_text(obj, "revision")? {
+            Some(revision) => format!("{}@{revision}", params::text(obj, "form")?),
+            None => params::text(obj, "form")?,
+        };
+        let relation_kind = relation_named(&name)?;
+        let planned = match graph.find_form(&target) {
+            Ok(other) => Ok(other.id),
+            Err(_) if waits_for_load(&graph, &target, &form_id, &revision) => {
+                pending_relations.push(json!({"relation": name, "form": target}));
+                Err(format!(
+                    "the {name} relation to {target} waits until {target} is loaded, and is written then"
+                ))
+            }
+            Err(error) => Err(format!(
+                "the {name} relation to {target} was not recorded: {error}"
+            )),
+        };
+        relations.push((relation_kind, planned));
+    }
+    if !pending_relations.is_empty() {
+        form_properties.insert("relations_pending".to_owned(), json!(pending_relations));
     }
     let form = writes.create_entity(FORM, &title, None, form_properties)?;
     counts.forms = 1;
@@ -1525,27 +1585,62 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
         }
     }
 
-    for relation in params::list(doc, "relations")? {
-        let obj = params::entry(relation, "relation")?;
-        let name = params::one_of(
-            params::text(obj, "relation")?,
-            "relation",
-            &["competes_with", "composed_with", "precedes", "depends_on"],
-        )?;
-        let target = match params::opt_text(obj, "revision")? {
-            Some(revision) => format!("{}@{revision}", params::text(obj, "form")?),
-            None => params::text(obj, "form")?,
-        };
-        match graph.find_form(&target) {
+    let mut linked = Vec::new();
+    for (relation, planned) in relations {
+        match planned {
             Ok(other) => {
-                writes.link(form, relation_named(&name)?, other.id);
+                writes.link(form, relation, other);
+                linked.push((relation, other));
                 counts.relations += 1;
             }
-            Err(error) => warnings.push(format!(
-                "the {name} relation to {target} was not recorded: {error}"
-            )),
+            Err(warning) => warnings.push(warning),
         }
     }
+    counts.relations_pending = pending_relations.len();
+
+    // The relations other forms wait on for this one are written now. A
+    // symmetric relation this document already states between the two is not
+    // written twice.
+    let mut relations_completed = Vec::new();
+    for holder in graph.of_type(FORM) {
+        let waiting = prop(holder, "relations_pending")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if waiting.is_empty() {
+            continue;
+        }
+        let mut left = Vec::new();
+        for entry in &waiting {
+            let (Some(name), Some(spec)) = (entry["relation"].as_str(), entry["form"].as_str())
+            else {
+                left.push(entry.clone());
+                continue;
+            };
+            if !names_form(spec, &form_id, &revision) {
+                left.push(entry.clone());
+                continue;
+            }
+            let relation = relation_named(name)?;
+            if !(relation.is_symmetric() && linked.contains(&(relation, holder.id))) {
+                writes.link(holder.id, relation, form);
+            }
+            relations_completed.push(json!({
+                "form": graph.key(holder.id),
+                "relation": name,
+            }));
+        }
+        if left.len() < waiting.len() {
+            let mut properties = props(holder);
+            if left.is_empty() {
+                properties.remove("relations_pending");
+            } else {
+                properties.insert("relations_pending".to_owned(), json!(left));
+            }
+            writes.update_entity(holder, None, None, Some(properties))?;
+        }
+    }
+    counts.relations_completed = relations_completed.len();
 
     let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
     warnings.extend(committed.index_warning);
@@ -1559,6 +1654,7 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
         },
         "counts": counts.to_json(),
         "items": item_replies,
+        "relations_completed": relations_completed,
         "warnings": warnings,
     }))
 }
