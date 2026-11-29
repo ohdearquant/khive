@@ -261,6 +261,12 @@ pub(super) fn json_scalar_contexts(text: &str) -> Vec<JsonScalarContext> {
     scalars
 }
 
+/// Whether one `:`- or `@`-separated part of a token would refuse as a whole token:
+/// at least [`MIN_ENTROPY_LEN`] long and at or over [`ENTROPY_THRESHOLD`].
+fn is_high_entropy_part(part: &str) -> bool {
+    part.len() >= MIN_ENTROPY_LEN && shannon_entropy(part.as_bytes()) >= ENTROPY_THRESHOLD
+}
+
 /// Match the existing per-run credential checks without changing their order.
 fn credential_run_match(token: &str, hex_exempt: bool) -> Option<(&str, &'static str)> {
     for run in token.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -897,6 +903,17 @@ fn check_entropy_candidate<'a>(
         return None;
     }
 
+    // Step 10: `:` and `@` join the parts of a structured reference such as
+    // `form:<id>@<revision>`, and each one adds a symbol to the token's alphabet. A reference
+    // made of ordinary words can cross ENTROPY_THRESHOLD on those two symbols alone, so a
+    // token holding either is scored part by part instead. A part long and dense enough to
+    // refuse on its own still refuses, which keeps `<id>:<secret>` and `<secret>@<host>`
+    // fail-closed. Only this whole-token score is split: the known-pattern, hex, per-run and
+    // bridge detectors above have already seen the token whole.
+    if token.contains([':', '@']) && !token.split([':', '@']).any(is_high_entropy_part) {
+        return None;
+    }
+
     // High-entropy token in trigger context — flag it.
     if near_trigger {
         return Some((token, "high-entropy-token", trigger));
@@ -906,3 +923,5 @@ fn check_entropy_candidate<'a>(
 
 #[cfg(test)]
 mod issue_6100_tests;
+#[cfg(test)]
+mod separated_reference_tests;

@@ -41,12 +41,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is removed, and every define derives again the graph of each id it names, so a failed write is
   healed by the next define. The reply's `graph` names, per id, `written`, `unchanged` or `failed`
   with the reason; the publish stands whatever the graph write does. `known_as` gives an operation
-  type, a step type, a slot or a step names in other vocabularies.
+  type, a step type, a slot or a step names in other vocabularies. Each step listed on a `pins`
+  edge carries the version and digest it pins. The operation pack now requires the `kg` pack and
+  does not load without it.
+- A `[git_write]` actor row takes `identity_proof`. With `installation`, the pull request verbs
+  prove the credential's account by the GraphQL `viewer` login, which a GitHub App installation
+  credential can read, in place of `GET /user`, which refuses that credential. The login must
+  still equal `platform_identity`. Absent or `user` keeps the `GET /user` read. Push and fetch
+  read no account and work with either credential. `RemoteTransport::viewer` is the read; a
+  transport that does not implement it refuses it as unavailable.
+- The workspace mirror accepts an optional per-file byte limit,
+  `KHIVE_MIRROR_WORKSPACE_MAX_FILE_BYTES`. Unset keeps today's behaviour (no
+  limit). A file over the limit is not committed: the pass reports it in
+  `MirrorPassSummary::oversized_files` with its masked path and the bytes
+  observed (a lower bound), and its cursor is unchanged. An invalid value is
+  refused as `WorkspaceMirrorConfigError::InvalidMaxFileBytes`.
 
 ### Changed
 
+- `operation.bind` and `operation.record` read only existing binding payloads when checking
+  identities and use the operation's sequence index to find the next record number (#6899).
+- `operation.frontier` reads the source order and the forms pack only for the inputs the
+  records leave missing. When none is missing it reads neither, and the reply's `source_order` is
+  null and `form_revisions` is empty (#6948).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
+- The secret gate's entropy check scores a value holding `:` or `@` part by part, so a reference
+  such as `form:<id>@<revision>` beside the word key is no longer refused for the two separators
+  alone. A part long and dense enough to refuse on its own still refuses, and the known-pattern,
+  hex, per-run and URL checks are unchanged (#6863).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
@@ -56,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `RuntimeConfig` adds the public `quiet_operator` field. Code that constructs it with a
   complete struct literal must supply the field (#6563).
+- `GitWriteActorConfig` adds the public `identity_proof` field. Code that constructs it with a
+  complete struct literal must supply the field; `Default::default()` keeps the `GET /user` read.
 
 ## [0.24.0] - 2026-11-28
 

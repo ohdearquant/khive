@@ -24,6 +24,7 @@ async fn invalid_programmatic_configuration_refuses_before_spawn() {
             email: "example@example.invalid".to_string(),
             credential_ref: "example-reference".to_string(),
             platform_identity: "example-login".to_string(),
+            identity_proof: Default::default(),
         },
     );
     assert!(resolve_actor(&config, "configured").await.is_err());
@@ -162,6 +163,7 @@ async fn resolver_without_descendants_preserves_a_mapped_actor() {
             email: "example@example.invalid".to_string(),
             credential_ref: reference.display().to_string(),
             platform_identity: "example-login".to_string(),
+            identity_proof: Default::default(),
         },
     );
     let (_, secret) = resolve_remote(&config, "mapped").await.unwrap();

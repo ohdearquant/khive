@@ -465,6 +465,23 @@ async fn one_caller_key_records_one_row() {
     assert!(refused.contains("caller_key_conflict"), "{refused}");
     let unchanged = store.frontier(&operation, json!({})).await;
     assert_eq!(unchanged["records_applied"], 5);
+
+    let mixed = store
+        .record(
+            &operation,
+            json!([
+                act("request-1", "request", None),
+                {"kind": "fact", "key": "channel", "field": "channel", "value": "paper"}
+            ]),
+        )
+        .await;
+    assert_eq!(
+        mixed["recorded"],
+        json!([
+            {"key": "request-1", "sequence": 5, "replayed": true},
+            {"key": "channel", "sequence": 6, "replayed": false}
+        ])
+    );
 }
 
 #[tokio::test]
@@ -1127,6 +1144,20 @@ async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_sta
         "{view}"
     );
     assert_eq!(view["source_order"]["version"], 2, "{view}");
+
+    // Once the holder's number is recorded no input is missing, so neither the source order
+    // nor any form is read.
+    store
+        .record(
+            &operation,
+            json!([{"kind": "fact", "key": "permit-h1", "field": PERMIT, "value": "P-1", "identity": person("h1")}]),
+        )
+        .await;
+    let held = store.frontier(&operation, json!({})).await;
+    assert!(items_of(&held, "input_missing").is_empty(), "{held}");
+    assert_eq!(items_of(&held, "act_owed").len(), 1, "{held}");
+    assert_eq!(held["source_order"], Value::Null, "{held}");
+    assert_eq!(held["form_revisions"], json!([]), "{held}");
 }
 
 #[tokio::test]

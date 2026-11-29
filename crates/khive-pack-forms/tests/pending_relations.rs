@@ -214,3 +214,73 @@ async fn a_relation_to_the_form_itself_or_to_an_unclear_revision_is_not_kept() {
     );
     assert_eq!(store.form(&reply).await["relations_pending"], json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_relations_survive_replay_and_partial_settlement() {
+    fn pending(export: &Value) -> Option<&Value> {
+        let holder = export["nodes"]
+            .as_array()
+            .expect("export nodes")
+            .iter()
+            .find(|node| node["key"] == "form:A-1@2026-01")
+            .expect("export includes the relation holder");
+        holder["properties"].get("relations_pending")
+    }
+
+    let original = Store::new();
+    let first = original
+        .load(document(
+            "A-1",
+            "2026-01",
+            1,
+            json!([
+                {"relation": "depends_on", "form": "B-1", "revision": "2026-02"},
+                {"relation": "depends_on", "form": "C-1", "revision": "2026-03"}
+            ]),
+        ))
+        .await;
+    assert_eq!(first["counts"]["relations_pending"], 2, "{first}");
+    let snapshot = original.call("forms.export", json!({})).await;
+
+    let restored = Store::new();
+    let replayed = restored
+        .call("forms.replay", json!({"document": snapshot}))
+        .await;
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    let first_target = restored
+        .load(document("B-1", "2026-02", 2, json!([])))
+        .await;
+    let completed = json!([{"form": "form:A-1@2026-01", "relation": "depends_on"}]);
+    assert_eq!(
+        first_target["relations_completed"], completed,
+        "{first_target}"
+    );
+    assert_eq!(
+        restored.edges("depends_on").await,
+        vec![("form:A-1@2026-01".to_owned(), "form:B-1@2026-02".to_owned())]
+    );
+    let partial = restored.call("forms.export", json!({})).await;
+    assert_eq!(
+        pending(&partial),
+        Some(&json!([{"relation": "depends_on", "form": "C-1@2026-03"}]))
+    );
+
+    let settled = Store::new();
+    let replayed = settled
+        .call("forms.replay", json!({"document": partial}))
+        .await;
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    let last_target = settled.load(document("C-1", "2026-03", 3, json!([]))).await;
+    assert_eq!(
+        last_target["relations_completed"], completed,
+        "{last_target}"
+    );
+    assert_eq!(
+        settled.edges("depends_on").await,
+        vec![
+            ("form:A-1@2026-01".to_owned(), "form:B-1@2026-02".to_owned()),
+            ("form:A-1@2026-01".to_owned(), "form:C-1@2026-03".to_owned())
+        ]
+    );
+    assert!(pending(&settled.call("forms.export", json!({})).await).is_none());
+}

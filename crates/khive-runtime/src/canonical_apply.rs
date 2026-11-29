@@ -810,7 +810,7 @@ pub(crate) async fn materialize(
                             kind: row.kind,
                         });
                     }
-                    notes::materialize(&plan.token, row, prepared, plan.now)
+                    notes::materialize(&plan.token, &plan.request_scope, row, prepared, plan.now)
                 }
                 Mutation::Edge { op, rules } => {
                     live.check_update(op)?;

@@ -26,14 +26,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# Main pushes share one group and run the newest commit only: a newer push cancels
-# the run in progress and replaces any run still waiting, so a burst of merges
-# leaves one main run, at its newest head, and frees the runners the cancelled runs
-# held for pull request runs. A cancelled run's commit is contained in the later
-# run's tree. While merges keep landing faster than a run completes, main has no
-# completed result; it gets one once merges pause, so a merge batch waits for main
-# to go green before the next batch starts. Commits without a result of their own
-# are attributed by running CI on the commits in between (#3071).
+# Main pushes share one group. A main run in progress is never cancelled: it
+# completes and leaves its result, and a newer push replaces any main run still
+# waiting, so a burst of merges runs the newest head next and main keeps a
+# completed result while merges keep landing. A replaced run's commit is contained
+# in the later run's tree. Commits without a result of their own are attributed by
+# running CI on the commits in between (#3071).
 # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
 #
 # PR synchronize events keep the same refs/pull/<number>/merge group and cancel
@@ -42,7 +40,7 @@ env:
 # running. Inspect concurrency-group membership and jobs when diagnosing a queue.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Replay uses the current workflow against historical source, without a temporary ref:
@@ -632,6 +630,20 @@ jobs:
       - name: macOS PR platform tests
         if: env.CI_SUITE == 'macos-pr' && matrix.shard == 1
         run: ../scripts/ci.sh macos-pr-tests
+      # The workspace MSRV (rust-version) equals the toolchain installed above, so the
+      # locked workspace check in the next step is also the MSRV check. When the CI
+      # toolchain moves past rust-version this step fails: restore a separate job that
+      # checks the workspace on the rust-version toolchain.
+      - name: MSRV equals the CI toolchain
+        if: env.CI_SUITE == 'full' && matrix.shard == 1
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          active=$(rustc --version | cut -d ' ' -f 2)
+          echo "rust-version=${msrv:-unset} rustc=${active:-unset}"
+          if [ -z "$msrv" ] || [ "$msrv" != "$active" ]; then
+            echo "rust-version (${msrv:-unset}) is not the CI toolchain (${active:-unset}): restore a separate MSRV job" >&2
+            exit 1
+          fi
       - name: Lockfile freshness
         if: env.CI_SUITE == 'full' && matrix.shard == 1
         run: ../scripts/ci.sh lockfile
@@ -1881,29 +1893,6 @@ jobs:
             kill "$(cat "$RUNNER_TEMP/minio.pid")" || true
           fi
 
-  msrv-check:
-    name: ${{ github.event_name == 'workflow_dispatch' && inputs.main_sha != '' && 'Replay ' || '' }}MSRV compile check
-    needs: [resolve-revision, changed-paths]
-    if: needs.changed-paths.outputs.docs_only != 'true' && github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: crates
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: msrv-1.95
-      - name: Check workspace on the declared minimum Rust version
-        run: cargo +1.95.0 check --workspace --locked
-
   # Required by ci-gate after the successful main observation week.
   # Sequential feature checks reuse one Linux runner without hiding later failures.
   core-only:
@@ -2104,9 +2093,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # 0.5.0 release blocker: khive-runtime/khive-mcp's daemon subsystem must
       # compile on x86_64-pc-windows-msvc.
-      # Not (yet) a required check in branch protection — plain `cargo check`
-      # (no --all-targets) keeps this fast while the Windows lane is new;
-      # widen once it has proven stable.
+      # Required through ci-gate. Plain `cargo check` (no --all-targets) keeps
+      # the compile step fast; the named test steps below build and run the
+      # Windows-specific paths.
       - name: cargo check --workspace (Windows)
         run: cargo check --workspace
       # #1335: the walpin sidecar's real Windows FFI paths (open/ACL/rename/
@@ -2436,12 +2425,12 @@ jobs:
       - wasm-parity
       - vamana-portability
       - minio-blob-compat
-      - msrv-check
       - core-only
       - release-checks
       - channel-tests
       - s3-blob-tests
       - clippy-checks
+      - check-windows
     if: always()
     steps:
       # DRAFT. A draft pull request runs the lint and classify jobs only; the heavy jobs skip until it is
@@ -2471,10 +2460,10 @@ jobs:
             ["automerge-push-guard"] as $allowed_skips
             | (if .["changed-paths"].result == "success"
                   and .["changed-paths"].outputs.docs_only == "true"
-               then ["ci", "khive-py", "kg-editor", "supply-chain", "doc-build",
+               then ["ci", "check-windows", "khive-py", "kg-editor", "supply-chain", "doc-build",
                      "dependency-review", "coverage-measurement", "coverage-ratchet",
                      "wasm-parity", "vamana-portability", "minio-blob-compat",
-                     "msrv-check", "core-only", "release-checks", "channel-tests",
+                     "core-only", "release-checks", "channel-tests",
                      "s3-blob-tests", "clippy-checks"]
                else [] end) as $docs_lane_skips
             | (.["changed-paths"].outputs.test_scope // "") as $scope
