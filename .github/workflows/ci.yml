@@ -2093,9 +2093,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # 0.5.0 release blocker: khive-runtime/khive-mcp's daemon subsystem must
       # compile on x86_64-pc-windows-msvc.
-      # Not (yet) a required check in branch protection — plain `cargo check`
-      # (no --all-targets) keeps this fast while the Windows lane is new;
-      # widen once it has proven stable.
+      # Required through ci-gate. Plain `cargo check` (no --all-targets) keeps
+      # the compile step fast; the named test steps below build and run the
+      # Windows-specific paths.
       - name: cargo check --workspace (Windows)
         run: cargo check --workspace
       # #1335: the walpin sidecar's real Windows FFI paths (open/ACL/rename/
@@ -2430,6 +2430,7 @@ jobs:
       - channel-tests
       - s3-blob-tests
       - clippy-checks
+      - check-windows
     if: always()
     steps:
       # DRAFT. A draft pull request runs the lint and classify jobs only; the heavy jobs skip until it is
@@ -2459,7 +2460,7 @@ jobs:
             ["automerge-push-guard"] as $allowed_skips
             | (if .["changed-paths"].result == "success"
                   and .["changed-paths"].outputs.docs_only == "true"
-               then ["ci", "khive-py", "kg-editor", "supply-chain", "doc-build",
+               then ["ci", "check-windows", "khive-py", "kg-editor", "supply-chain", "doc-build",
                      "dependency-review", "coverage-measurement", "coverage-ratchet",
                      "wasm-parity", "vamana-portability", "minio-blob-compat",
                      "core-only", "release-checks", "channel-tests",
