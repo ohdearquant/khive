@@ -1395,3 +1395,97 @@ It lands as two pull requests, after item 3.
 - A retry of a placed act after a rule change returns the first reply.
 - An act item with both `by` and `role`, and one with neither, are refused with nothing written.
 - One arm per new refusal code.
+
+## Amendment 4 (2026-11-29): declared fact fields, and the binding a term reads
+
+Serves #6899 item 4. Until now `record` takes a fact about any field, so a misspelt field is stored
+and no term ever reads it. This amendment lets an operation type declare the facts it takes
+(A4.1 to A4.3), and states which binding a term reads on a slot other than the one it is asked
+per, which sections 4 and A3.1 leave implicit (A4.4). It adds to A3.7's rule on stored fields
+(A4.5) and changes no other sentence.
+
+### A4.1 `facts`
+
+An operation type may give `facts`, a list of entries `{field, slot?, json_type}`.
+
+- `field` is a forms-pack field by its canonical name. `define` refuses a field the forms pack has
+  not loaded (`unknown_field`), as A2.2 does.
+- `slot`, when given, is a slot the type declares (`unknown_slot`), and the fact is about the
+  identity bound there. Without `slot` the fact is about the operation.
+- `json_type` is the JSON type of the recorded value: `string`, `number`, `boolean`, `object` or
+  `array`. `number` covers integers and fractions alike. There is no schema language, and nothing
+  checks it against the forms value type.
+
+One field may be declared once per subject: once about the operation and once per slot. A second
+entry for the same field and subject is refused (`duplicate_fact`). An empty list is refused
+(`invalid_document`), so that an absent list, which A4.5 leaves out of the bytes, is never confused
+with a list that takes no fact.
+
+A type without `facts` behaves as before: `record` takes a fact about any field.
+
+### A4.2 What `record` checks
+
+For a type that gives `facts`, each fact item is checked before the unit opens, in the order of
+the items:
+
+- The field and subject must match an entry. A fact with no `identity` matches an entry without a
+  slot. A fact with an `identity` matches an entry whose slot holds that identity in the history the
+  call sees, with the bindings of earlier items of the same call counted. With no match the call is
+  refused (`unknown_fact_field`), naming the field and the subjects the type declares for it.
+- The value's JSON type must be the entry's `json_type` (`fact_json_type_mismatch`), naming the
+  field, the declared type and the type given. A `null` value has no declared type and is refused
+  the same way.
+
+A refused item refuses the call, and nothing of it is written.
+
+The digest and external reference that section 9 allows in place of a value is not built yet.
+When an item builds it, it is its own item field and never a shape of `value`, and it is taken
+under any declared `json_type` with no type check, because the pack does not hold the value.
+
+### A4.3 What `define` checks
+
+For a type that gives `facts`, every fact the type itself reads or writes must be declared, so
+the list is the whole set:
+
+- each fact term of a rule, a named condition, a variant selector or a requirement (A3.2), both
+  fields of a term that compares two facts included, with the slot the term names or none;
+- each `requires` and `produces` entry of its steps (A2.2), including those of the step types it
+  pins, with the slot the entry is about.
+
+An undeclared one is refused (`unknown_fact_field`), naming where it is read. A declared entry
+that nothing reads stays valid, because a caller may record facts for its own reads. An item that
+later adds a term reading a fact adds it to this check.
+
+### A4.4 The binding a term reads on another slot
+
+A fact term names a slot or none (section 4). When the slot is the one the step or requirement is
+asked per, the term reads the identity being asked, as A3.1 says. For any other slot, the term
+reads the slot's first binding, in the order the frontier applies the records (section 9). On a
+slot that repeats, that is the first identity bound and no other. A term meant to hold for each
+identity bound to a repeating slot belongs on a step or requirement asked per that slot.
+
+This states what the pack does today and changes no reply. Observation and check terms find their
+subject the same way (A3.1), so the sentence holds for them as written.
+
+### A4.5 Digests, admission and landing
+
+`facts` is left out of the bytes when absent, as A3.7 says of the other stored fields, so a type
+published before this item keeps its digest. No verb is added. `define` gains `duplicate_fact`,
+and `define` and `record` gain `unknown_fact_field`; `record` gains `fact_json_type_mismatch`.
+The working graph gains no node or edge in this item.
+
+It lands as one pull request, after 4a. Arms:
+
+- A type without `facts`: `record` takes a fact about an undeclared field, as before.
+- A type with `facts`: a fact about an undeclared field is refused `unknown_fact_field` with
+  nothing written, including the call's earlier items.
+- A slot entry: a fact about an identity bound to that slot is taken; one bound earlier in the same
+  call is taken; one bound only to another slot is refused; a fact with no identity is refused
+  where the field is declared only about a slot.
+- Each of the five JSON types is taken with a matching value and refused with another; an integer
+  and a fraction are both taken as `number`; `null` is refused.
+- `define` refuses a rule term, a requirement term and a pinned step type's `requires` entry on an
+  undeclared field, an empty list, a duplicate entry, an unknown slot and an unloaded field.
+- An operation type published before this item, defined again, gives the same bytes and digest.
+- A4.4: two applicants bound, a step by `office` with a rule term on a fact about `applicant`. It
+  holds when the first applicant has the fact and not when only the second has it.
