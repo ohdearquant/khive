@@ -7,12 +7,12 @@
 //! slot, requirement and edge, belong to the definition that holds them and follow its shown
 //! version. Every derived read works from published bytes, never from this graph.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use khive_types::{EdgeEndpointRule, EdgeRelation, EndpointKind, EntityKind, EntityTypeDef};
 use serde_json::{json, Map, Value};
 
-use crate::definition::{OperationType, Refusal, StepType};
+use crate::definition::{OperationType, Refusal, StepType, Term};
 
 /// An operation type, by its id.
 pub(crate) const OPERATION_TYPE: &str = "operation_type";
@@ -20,8 +20,10 @@ pub(crate) const OPERATION_TYPE: &str = "operation_type";
 pub(crate) const SLOT: &str = "slot";
 /// A step type, published alone or given inside an operation type.
 pub(crate) const STEP_TYPE: &str = "step_type";
-/// A value a step type requires.
+/// A value a step type requires, or a requirement of an operation type (ADR-222 A3.7).
 pub(crate) const REQUIREMENT: &str = "requirement";
+/// A status word an operation type declares.
+pub(crate) const STATUS_WORD: &str = "status_word";
 /// The forms pack's field, which requirements and products name.
 pub(crate) const FIELD: &str = "field";
 
@@ -37,11 +39,12 @@ const fn concept(type_name: &'static str) -> EntityTypeDef {
 }
 
 /// The node types this pack writes.
-pub(crate) static OPERATION_ENTITY_TYPES: [EntityTypeDef; 4] = [
+pub(crate) static OPERATION_ENTITY_TYPES: [EntityTypeDef; 5] = [
     concept(OPERATION_TYPE),
     concept(SLOT),
     concept(STEP_TYPE),
     concept(REQUIREMENT),
+    concept(STATUS_WORD),
 ];
 
 const fn typed(entity_type: &'static str) -> EndpointKind {
@@ -64,12 +67,16 @@ const fn rule(
 }
 
 /// The typed edges of the working graph (A2.10).
-pub(crate) static OPERATION_EDGE_RULES: [EdgeEndpointRule; 5] = [
+pub(crate) static OPERATION_EDGE_RULES: [EdgeEndpointRule; 9] = [
     rule(EdgeRelation::Contains, OPERATION_TYPE, SLOT),
     rule(EdgeRelation::Contains, OPERATION_TYPE, STEP_TYPE),
     rule(EdgeRelation::Contains, STEP_TYPE, REQUIREMENT),
     rule(EdgeRelation::LinksTo, REQUIREMENT, FIELD),
     rule(EdgeRelation::LinksTo, STEP_TYPE, FIELD),
+    rule(EdgeRelation::Contains, OPERATION_TYPE, REQUIREMENT),
+    rule(EdgeRelation::Contains, OPERATION_TYPE, STATUS_WORD),
+    rule(EdgeRelation::LinksTo, REQUIREMENT, STATUS_WORD),
+    rule(EdgeRelation::LinksTo, STATUS_WORD, STEP_TYPE),
 ];
 
 /// A field name or a name in a vocabulary, written so it adds no segment to a key.
@@ -95,6 +102,17 @@ pub(crate) fn requirement_key(step_type: &str, slot: Option<&str>, field: &str) 
         slot.unwrap_or(""),
         escape(field)
     )
+}
+
+/// An operation type's requirement (A3.7): four segments, where a step type's requirement
+/// key has five or six.
+pub(crate) fn type_requirement_key(operation_type: &str, requirement: &str) -> String {
+    format!("operation/{REQUIREMENT}/{operation_type}/{requirement}")
+}
+
+/// A status word of an operation type, the word escaped.
+pub(crate) fn status_word_key(operation_type: &str, word: &str) -> String {
+    format!("operation/{STATUS_WORD}/{operation_type}/{}", escape(word))
 }
 
 /// The key a name in a vocabulary is held under (section 7, A2.10). A slot and a shorthand
@@ -452,6 +470,102 @@ impl TypeGraph {
         graph
     }
 
+    /// An operation type's requirement and status word nodes (A3.7): each requirement links to
+    /// the fields it reads as facts and to the words its observation and check terms read, and
+    /// each word links to the step types of the steps it reopens.
+    fn add_requirements_and_words(&mut self, type_: &OperationType, key: &str) {
+        for requirement in &type_.requirements {
+            let requirement_key = type_requirement_key(&type_.id, &requirement.name);
+            self.node(
+                requirement_key.clone(),
+                REQUIREMENT,
+                &requirement.name,
+                json!({
+                    "operation_type_id": type_.id,
+                    "requirement": requirement.name,
+                    "level": requirement.level.as_str(),
+                    "resolved_by": requirement.resolved_by,
+                    "per": requirement.per,
+                    "max_age": (!requirement.max_age.is_empty()).then(|| json!(requirement.max_age)),
+                }),
+            );
+            self.edge(
+                key,
+                "contains",
+                Target::Node(requirement_key.clone()),
+                json!({}),
+            );
+            let mut fields: BTreeSet<&str> = BTreeSet::new();
+            let mut words: BTreeMap<&str, (BTreeSet<&str>, bool)> = BTreeMap::new();
+            for term in &requirement.holds {
+                match term {
+                    Term::Fact(fact) => {
+                        fields.insert(fact.field.as_str());
+                    }
+                    Term::Observation(observation) => {
+                        words.entry(observation.word.as_str()).or_default().1 = true;
+                    }
+                    Term::Check(check) => {
+                        for word in check.accepts() {
+                            words.entry(word).or_default().0.insert(check.name.as_str());
+                        }
+                    }
+                    Term::Step(_) => {}
+                }
+            }
+            for field in fields {
+                self.edge(
+                    &requirement_key,
+                    "links_to",
+                    Target::Field(field.to_owned()),
+                    json!({"role": "requires"}),
+                );
+            }
+            for (word, (checks, observation)) in words {
+                self.edge(
+                    &requirement_key,
+                    "links_to",
+                    Target::Node(status_word_key(&type_.id, word)),
+                    json!({"role": "reads", "checks": checks, "observation": observation}),
+                );
+            }
+        }
+        for word in &type_.status_words {
+            let word_key = status_word_key(&type_.id, word);
+            let mut checks: Vec<&str> = type_
+                .checks
+                .iter()
+                .filter(|check| check.results.contains(word))
+                .map(|check| check.name.as_str())
+                .collect();
+            checks.sort_unstable();
+            self.node(
+                word_key.clone(),
+                STATUS_WORD,
+                word,
+                json!({"operation_type_id": type_.id, "word": word, "checks": checks}),
+            );
+            self.edge(key, "contains", Target::Node(word_key.clone()), json!({}));
+            let mut reopened: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for name in type_.reopens.get(word).into_iter().flatten() {
+                if let Some(step) = type_.steps.iter().find(|step| step.name == *name) {
+                    reopened
+                        .entry(step.step_type.id.as_str())
+                        .or_default()
+                        .push(name.as_str());
+                }
+            }
+            for (step_type, steps) in reopened {
+                self.edge(
+                    &word_key,
+                    "links_to",
+                    Target::Node(definition_key(STEP_TYPE, step_type)),
+                    json!({"role": "reopens", "steps": steps}),
+                );
+            }
+        }
+    }
+
     /// An operation type node, its slot nodes, and one `pins` edge per step type it pins,
     /// carrying, for each step that pins it, the version and digest that step pins and the
     /// order the published bytes hold. The edge's own version and digest are the highest
@@ -487,6 +601,7 @@ impl TypeGraph {
             );
             graph.edge(&key, "contains", Target::Node(slot_key), json!({}));
         }
+        graph.add_requirements_and_words(type_, &key);
         let mut pins: BTreeMap<&str, (i64, &str, Vec<Value>)> = BTreeMap::new();
         for step in &type_.steps {
             let pin = &step.step_type;

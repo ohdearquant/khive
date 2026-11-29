@@ -91,12 +91,153 @@ pub(crate) enum RuleStatus {
     Retired,
 }
 
-/// One condition of a rule: a fact test or a step's completion.
+/// One condition of a rule or a requirement: a fact test, a step's completion, an observation
+/// of a status word, or the latest result of a check (ADR-222 A3.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Term {
     Fact(FactTerm),
     Step(StepTerm),
+    Observation(ObservationTerm),
+    Check(CheckTerm),
+}
+
+/// Holds when an observation with `word`, about the subject, applies at the as-of time. The
+/// subject is found as for a fact term.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObservationTerm {
+    pub word: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+}
+
+/// Holds when the latest result of check `name` about the subject is `result`, or one of
+/// `one_of`. Exactly one of the two is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckTerm {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_of: Option<Vec<String>>,
+}
+
+impl CheckTerm {
+    /// The result words this term accepts.
+    pub fn accepts(&self) -> Vec<&str> {
+        match (&self.result, &self.one_of) {
+            (Some(result), _) => vec![result.as_str()],
+            (None, Some(words)) => words.iter().map(String::as_str).collect(),
+            (None, None) => Vec::new(),
+        }
+    }
+}
+
+/// A check an operation type declares: its name and the status words it may give as a result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Check {
+    pub name: String,
+    pub results: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Level {
+    Hard,
+    Soft,
+    Advisory,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hard => "hard",
+            Self::Soft => "soft",
+            Self::Advisory => "advisory",
+        }
+    }
+}
+
+/// A requirement of an operation type (ADR-222 A3.2): one conjunction of terms, asked once or
+/// once per identity of the repeating slot `per`, resolved by the slot `resolved_by` when it
+/// fails. `max_age` maps a fact field the requirement reads to how old it may be.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TypeRequirement {
+    pub name: String,
+    pub level: Level,
+    pub resolved_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per: Option<String>,
+    pub holds: Vec<Term>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_age: BTreeMap<String, String>,
+}
+
+/// A `max_age` duration in microseconds: ISO 8601 with days, hours, minutes and seconds only
+/// (`P30D`, `PT12H`, `P1DT6H`), each a whole number, at least one given.
+pub(crate) fn parse_max_age(raw: &str) -> Result<i64, String> {
+    let bad =
+        || format!("{raw:?} is not a duration in days, hours, minutes and seconds such as P30D");
+    let rest = raw.strip_prefix('P').ok_or_else(bad)?;
+    let (date, time) = match rest.split_once('T') {
+        Some((date, time)) => {
+            if time.is_empty() {
+                return Err(bad());
+            }
+            (date, Some(time))
+        }
+        None => (rest, None),
+    };
+    let mut total: i64 = 0;
+    let mut parts = 0;
+    let mut take = |text: &str, units: &[(char, i64)]| -> Result<(), String> {
+        let mut number = String::new();
+        let mut next_unit = 0;
+        for c in text.chars() {
+            if c.is_ascii_digit() {
+                number.push(c);
+                continue;
+            }
+            let Some(position) = units[next_unit..].iter().position(|(unit, _)| *unit == c) else {
+                return Err(bad());
+            };
+            if number.is_empty() {
+                return Err(bad());
+            }
+            let (_, micros) = units[next_unit + position];
+            let count: i64 = number.parse().map_err(|_| bad())?;
+            total = count
+                .checked_mul(micros)
+                .and_then(|add| total.checked_add(add))
+                .ok_or_else(bad)?;
+            parts += 1;
+            number.clear();
+            next_unit += position + 1;
+        }
+        if number.is_empty() {
+            Ok(())
+        } else {
+            Err(bad())
+        }
+    };
+    const SECOND: i64 = 1_000_000;
+    take(date, &[('D', 86_400 * SECOND)])?;
+    if let Some(time) = time {
+        take(
+            time,
+            &[('H', 3_600 * SECOND), ('M', 60 * SECOND), ('S', SECOND)],
+        )?;
+    }
+    if parts == 0 {
+        return Err(bad());
+    }
+    Ok(total)
 }
 
 /// A test on the latest value of a fact. Without `slot` the fact is about the operation; with
@@ -264,6 +405,27 @@ struct TypeInput {
     steps: Vec<StepInput>,
     #[serde(default)]
     rules: Vec<RuleInput>,
+    #[serde(default)]
+    status_words: Vec<String>,
+    #[serde(default)]
+    checks: Vec<Check>,
+    #[serde(default)]
+    requirements: Vec<RequirementInput>,
+    #[serde(default)]
+    reopens: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequirementInput {
+    name: String,
+    level: Level,
+    resolved_by: String,
+    #[serde(default)]
+    per: Option<String>,
+    holds: Value,
+    #[serde(default)]
+    max_age: BTreeMap<String, String>,
 }
 
 fn yes() -> bool {
@@ -356,11 +518,27 @@ pub(crate) struct OperationType {
     pub slots: Vec<Slot>,
     pub steps: Vec<StepRef>,
     pub rules: Vec<Rule>,
+    /// The words an observation may carry, the checks whose results are such words, the
+    /// type's requirements, and the steps an observation of a word reopens (ADR-222 A3.1 to
+    /// A3.3). Absent from the stored bytes when empty, so a type published before them keeps
+    /// its digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub status_words: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Check>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<TypeRequirement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reopens: BTreeMap<String, Vec<String>>,
 }
 
 impl OperationType {
     pub fn slot(&self, name: &str) -> Option<&Slot> {
         self.slots.iter().find(|slot| slot.name == name)
+    }
+
+    pub fn check(&self, name: &str) -> Option<&Check> {
+        self.checks.iter().find(|check| check.name == name)
     }
 }
 
@@ -918,11 +1096,129 @@ struct Scope<'a> {
     type_id: &'a str,
     slots: BTreeMap<&'a str, &'a SlotInput>,
     steps: BTreeMap<&'a str, &'a StepSpec>,
+    words: BTreeSet<&'a str>,
+    checks: BTreeMap<&'a str, &'a Check>,
+}
+
+/// What a term is tested for: a rule on a step, asked of the step's `by`, or a requirement,
+/// asked once or per identity of `per`.
+#[derive(Clone, Copy)]
+enum Governing<'a> {
+    Step { name: &'a str, by: &'a str },
+    Requirement { name: &'a str, per: Option<&'a str> },
+}
+
+impl Governing<'_> {
+    fn asked_of(self) -> Option<String> {
+        match self {
+            Self::Step { by, .. } => Some(by.to_owned()),
+            Self::Requirement { per, .. } => per.map(str::to_owned),
+        }
+    }
 }
 
 impl Scope<'_> {
-    fn check_term(&self, governing: &StepSpec, term: &Term) -> Result<(), Refusal> {
+    /// A term naming a repeating slot names one identity only when that slot is the one the
+    /// step or requirement is asked per.
+    fn check_term_slot(
+        &self,
+        governing: Governing<'_>,
+        what: &str,
+        slot: &Option<String>,
+    ) -> Result<(), Refusal> {
+        let Some(slot) = slot else {
+            return Ok(());
+        };
+        let Some(declared) = self.slots.get(slot.as_str()) else {
+            return Err(Refusal::new(
+                "unknown_slot",
+                format!(
+                    "{}: {what} term names slot {slot}, which the type does not declare",
+                    self.type_id
+                ),
+            ));
+        };
+        if !declared.repeats || governing.asked_of().as_deref() == Some(slot.as_str()) {
+            return Ok(());
+        }
+        let message = match governing {
+            Governing::Step { name, by } => format!(
+                "{}: a rule on step {name} tests {} of repeating slot {slot}, but the step is asked of {by}; only the step's own repeating slot names one identity",
+                self.type_id,
+                match what {
+                    "fact" => "a fact",
+                    "observation" => "an observation",
+                    _ => "a check result",
+                }
+            ),
+            Governing::Requirement { name, per } => format!(
+                "{}: requirement {name} tests a {what} of repeating slot {slot}, but it is asked {}; only the slot it is asked per names one identity",
+                self.type_id,
+                per.map_or("once".to_owned(), |per| format!("per identity of {per}"))
+            ),
+        };
+        Err(Refusal::new("fact_term_outside_expansion", message))
+    }
+
+    fn check_term(&self, governing: Governing<'_>, term: &Term) -> Result<(), Refusal> {
         match term {
+            Term::Observation(observation) => {
+                if !self.words.contains(observation.word.as_str()) {
+                    return Err(Refusal::new(
+                        "unknown_status_word",
+                        format!(
+                            "{}: an observation term names the word {:?}, which the type does not declare in status_words",
+                            self.type_id, observation.word
+                        ),
+                    ));
+                }
+                self.check_term_slot(governing, "observation", &observation.slot)
+            }
+            Term::Check(check) => {
+                let tests =
+                    usize::from(check.result.is_some()) + usize::from(check.one_of.is_some());
+                if tests != 1 {
+                    return Err(Refusal::new(
+                        "invalid_term",
+                        format!(
+                            "{}: check term on {} must give exactly one of result and one_of",
+                            self.type_id, check.name
+                        ),
+                    ));
+                }
+                if check.one_of.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(Refusal::new(
+                        "invalid_term",
+                        format!(
+                            "{}: check term on {} has an empty one_of",
+                            self.type_id, check.name
+                        ),
+                    ));
+                }
+                let Some(declared) = self.checks.get(check.name.as_str()) else {
+                    return Err(Refusal::new(
+                        "unknown_check",
+                        format!(
+                            "{}: a check term names {:?}, which the type does not declare in checks",
+                            self.type_id, check.name
+                        ),
+                    ));
+                };
+                if let Some(word) = check
+                    .accepts()
+                    .into_iter()
+                    .find(|word| !declared.results.iter().any(|result| result == word))
+                {
+                    return Err(Refusal::new(
+                        "unknown_check_result",
+                        format!(
+                            "{}: a check term on {} accepts {word:?}, which is not one of that check's results",
+                            self.type_id, check.name
+                        ),
+                    ));
+                }
+                self.check_term_slot(governing, "check", &check.slot)
+            }
             Term::Fact(fact) => {
                 if fact.field.trim().is_empty() {
                     return Err(Refusal::new(
@@ -951,27 +1247,7 @@ impl Scope<'_> {
                         ),
                     ));
                 }
-                if let Some(slot) = &fact.slot {
-                    let Some(declared) = self.slots.get(slot.as_str()) else {
-                        return Err(Refusal::new(
-                            "unknown_slot",
-                            format!(
-                                "{}: fact term names slot {slot}, which the type does not declare",
-                                self.type_id
-                            ),
-                        ));
-                    };
-                    if declared.repeats && *slot != governing.by {
-                        return Err(Refusal::new(
-                            "fact_term_outside_expansion",
-                            format!(
-                                "{}: a rule on step {} tests a fact of repeating slot {slot}, but the step is asked of {}; only the step's own repeating slot names one identity",
-                                self.type_id, governing.name, governing.by
-                            ),
-                        ));
-                    }
-                }
-                Ok(())
+                self.check_term_slot(governing, "fact", &fact.slot)
             }
             Term::Step(step) => {
                 if self.steps.contains_key(step.name.as_str()) {
@@ -1006,7 +1282,13 @@ impl Scope<'_> {
                 ));
             }
             for term in terms {
-                self.check_term(governing, term)?;
+                self.check_term(
+                    Governing::Step {
+                        name: &governing.name,
+                        by: &governing.by,
+                    },
+                    term,
+                )?;
             }
         }
         Ok(())
@@ -1016,7 +1298,7 @@ impl Scope<'_> {
 fn step_terms(alternatives: &[Vec<Term>]) -> impl Iterator<Item = &str> {
     alternatives.iter().flatten().filter_map(|term| match term {
         Term::Step(step) => Some(step.name.as_str()),
-        Term::Fact(_) => None,
+        Term::Fact(_) | Term::Observation(_) | Term::Check(_) => None,
     })
 }
 
@@ -1198,6 +1480,28 @@ fn each_field_name(document: &mut Value, visit: &mut dyn FnMut(&mut Value, bool)
             visit_step(step);
         }
     }
+    // A requirement links to each field it reads as a fact (ADR-222 A3.7), so those fields
+    // are named as a step's requirements are.
+    let types = document
+        .get_mut("operation_types")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten();
+    for type_ in types {
+        let terms = type_
+            .get_mut("requirements")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(|requirement| requirement.get_mut("holds"))
+            .filter_map(Value::as_array_mut)
+            .flatten();
+        for term in terms {
+            if let Some(name) = term.get_mut("fact").and_then(|fact| fact.get_mut("field")) {
+                visit(name, false);
+            }
+        }
+    }
 }
 
 /// The field names a document's requirements and products give, as written.
@@ -1252,6 +1556,105 @@ fn slot_relation_cycle(slots: &BTreeMap<&str, &SlotInput>) -> Option<String> {
     None
 }
 
+/// A requirement as published (ADR-222 A3.2), checked against the type's slots, steps, status
+/// words and checks.
+fn compile_requirement(
+    scope: &Scope<'_>,
+    input: &RequirementInput,
+) -> Result<TypeRequirement, Refusal> {
+    let type_id = scope.type_id;
+    check_name("requirement", &input.name)?;
+    let name = input.name.as_str();
+    if !scope.slots.contains_key(input.resolved_by.as_str()) {
+        return Err(Refusal::new(
+            "unknown_slot",
+            format!(
+                "{type_id}: requirement {name} is resolved by {}, which the type does not declare",
+                input.resolved_by
+            ),
+        ));
+    }
+    if let Some(per) = &input.per {
+        let Some(slot) = scope.slots.get(per.as_str()) else {
+            return Err(Refusal::new(
+                "unknown_slot",
+                format!("{type_id}: requirement {name} is asked per {per}, which the type does not declare"),
+            ));
+        };
+        if !slot.repeats {
+            return Err(Refusal::new(
+                "per_not_repeating",
+                format!(
+                    "{type_id}: requirement {name} is asked per {per}, which holds one identity"
+                ),
+            ));
+        }
+    }
+    let alternatives = || {
+        Refusal::new(
+            "invalid_term",
+            format!("{type_id}: requirement {name} holds one conjunction of terms; alternatives belong to rules"),
+        )
+    };
+    let Value::Array(entries) = &input.holds else {
+        return Err(alternatives());
+    };
+    if entries.is_empty() {
+        return Err(Refusal::new(
+            "empty_premise",
+            format!("{type_id}: requirement {name} holds no term"),
+        ));
+    }
+    let mut holds = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.is_array() || entry.get("any_of").is_some() {
+            return Err(alternatives());
+        }
+        let term: Term = serde_json::from_value(entry.clone()).map_err(|e| {
+            Refusal::new(
+                "invalid_term",
+                format!("{type_id}: requirement {name} holds a term that does not parse: {e}"),
+            )
+        })?;
+        scope.check_term(
+            Governing::Requirement {
+                name,
+                per: input.per.as_deref(),
+            },
+            &term,
+        )?;
+        holds.push(term);
+    }
+    let mut max_age = BTreeMap::new();
+    for (field, duration) in &input.max_age {
+        let read = holds.iter().find_map(|term| match term {
+            Term::Fact(fact) if fold(&fact.field) == fold(field) => Some(fact.field.clone()),
+            _ => None,
+        });
+        let Some(read) = read else {
+            return Err(Refusal::new(
+                "bad_max_age",
+                format!("{type_id}: requirement {name} gives a max_age for {field}, which it does not read as a fact"),
+            ));
+        };
+        parse_max_age(duration).map_err(|why| {
+            Refusal::new(
+                "bad_max_age",
+                format!("{type_id}: requirement {name}: max_age for {field}: {why}"),
+            )
+        })?;
+        max_age.insert(read, duration.clone());
+    }
+    Ok(TypeRequirement {
+        name: input.name.clone(),
+        level: input.level,
+        resolved_by: input.resolved_by.clone(),
+        per: input.per.clone(),
+        holds,
+        max_age,
+    })
+}
+
 fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refusal> {
     let mut input: TypeInput = serde_json::from_value(source.clone())
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
@@ -1290,7 +1693,70 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         type_id: &input.id,
         slots: BTreeMap::new(),
         steps: BTreeMap::new(),
+        words: BTreeSet::new(),
+        checks: BTreeMap::new(),
     };
+    for word in &input.status_words {
+        if word.trim().is_empty() || word.trim() != word {
+            return Err(Refusal::new(
+                "invalid_name",
+                format!(
+                    "{}: status word {word:?} must be non-empty with no surrounding space",
+                    input.id
+                ),
+            ));
+        }
+        if !scope.words.insert(word.as_str()) {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!("{}: status word {word:?} is declared twice", input.id),
+            ));
+        }
+    }
+    for check in &input.checks {
+        if check.name.trim().is_empty() || check.name.trim() != check.name {
+            return Err(Refusal::new(
+                "invalid_name",
+                format!(
+                    "{}: check {:?} must be non-empty with no surrounding space",
+                    input.id, check.name
+                ),
+            ));
+        }
+        if scope.checks.insert(check.name.as_str(), check).is_some() {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!("{}: check {:?} is declared twice", input.id, check.name),
+            ));
+        }
+        if check.results.is_empty() {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!("{}: check {:?} gives no result", input.id, check.name),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for result in &check.results {
+            if !scope.words.contains(result.as_str()) {
+                return Err(Refusal::new(
+                    "unknown_status_word",
+                    format!(
+                        "{}: check {:?} gives the result {result:?}, which the type does not declare in status_words",
+                        input.id, check.name
+                    ),
+                ));
+            }
+            if !seen.insert(result.as_str()) {
+                return Err(Refusal::new(
+                    "invalid_document",
+                    format!(
+                        "{}: check {:?} gives the result {result:?} twice",
+                        input.id, check.name
+                    ),
+                ));
+            }
+        }
+    }
     for slot in &input.slots {
         check_name("slot", &slot.name)?;
         check_known_as(&format!("{}: slot {}", input.id, slot.name), &slot.known_as)?;
@@ -1482,6 +1948,46 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             citation: rule.citation.clone(),
         });
     }
+    let requirements = input
+        .requirements
+        .iter()
+        .map(|requirement| compile_requirement(&scope, requirement))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut requirement_names = BTreeSet::new();
+    for requirement in &requirements {
+        if !requirement_names.insert(requirement.name.as_str()) {
+            return Err(Refusal::new(
+                "duplicate_requirement",
+                format!(
+                    "{}: requirement {} is declared twice",
+                    input.id, requirement.name
+                ),
+            ));
+        }
+    }
+    for (word, steps) in &input.reopens {
+        if !scope.words.contains(word.as_str()) {
+            return Err(Refusal::new(
+                "unknown_status_word",
+                format!(
+                    "{}: reopens names the word {word:?}, which the type does not declare in status_words",
+                    input.id
+                ),
+            ));
+        }
+        if let Some(step) = steps
+            .iter()
+            .find(|step| !scope.steps.contains_key(step.as_str()))
+        {
+            return Err(Refusal::new(
+                "unknown_step",
+                format!(
+                    "{}: the word {word:?} reopens step {step}, which the type does not declare",
+                    input.id
+                ),
+            ));
+        }
+    }
 
     let order: Vec<&str> = specs.iter().map(|step| step.name.as_str()).collect();
     let mut after_edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -1623,6 +2129,10 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             .collect(),
         steps: step_refs,
         rules,
+        status_words: input.status_words.clone(),
+        checks: input.checks.clone(),
+        requirements,
+        reopens: input.reopens.clone(),
     };
     let value = serde_json::to_value(&definition)
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
