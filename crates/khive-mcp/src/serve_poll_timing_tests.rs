@@ -399,10 +399,12 @@ mod email {
         channels.register(channel.clone());
         let token = CancellationToken::new();
         let gate = Gate::new(Boundary::EmailBeforePoll);
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&channels);
         let mut task = tokio::spawn(ACTIVE.scope(
             gate.clone(),
-            channel_poll_loop(
+            channel_poll_loop_registered(
                 Arc::new(channels),
+                selected_keys,
                 registry.clone(),
                 "local".into(),
                 "actor:test".into(),
@@ -538,12 +540,14 @@ mod email {
         });
         let mut channels = khive_channel::ChannelRegistry::new();
         channels.register(channel.clone());
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&channels);
         let channels = Arc::new(channels);
         let start = |gate, token: &CancellationToken| {
             tokio::spawn(ACTIVE.scope(
                 gate,
-                channel_poll_loop(
+                channel_poll_loop_registered(
                     channels.clone(),
+                    selected_keys.clone(),
                     registry.clone(),
                     "local".into(),
                     "actor:test".into(),
