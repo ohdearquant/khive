@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rust hosts can clone a `ChannelRegistry`, use `try_register` to receive a
+  `DuplicateChannelRegistration` error, and combine registries with `with_registrations`.
+  The runtime exposes `ChannelSendRoutes::with_registrations`, `ChannelConfigValidators::with_registrations`,
+  `channel_send::NODE_ADDRESS_PREFIX` and `channel_send::builtin_address_prefix` (#6753).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores

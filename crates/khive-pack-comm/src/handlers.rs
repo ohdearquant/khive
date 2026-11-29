@@ -140,7 +140,19 @@ pub(crate) async fn handle_send_with_route(
     params: Value,
     route: Option<&dyn crate::node_route::NodeSendRoute>,
 ) -> Result<Value, RuntimeError> {
-    let p: SendParams = deser(params.clone())?;
+    // Keep the exact JSON only for a custom route. Report its lookup result
+    // after the same common validation that precedes dispatch.
+    let custom_send = params
+        .get("to")
+        .and_then(Value::as_str)
+        .map_or(Ok(None), |to| {
+            runtime
+                .config()
+                .channel_send_routes
+                .resolve(to)
+                .map(|route| route.map(|route| (route, params.clone())))
+        });
+    let p: SendParams = deser(params)?;
     // Classify the recipient exactly as written, before anything can read or write. A node
     // address with no route installed is refused as disabled here and never falls through to the
     // local actor-label path; a padded node address is refused rather than trimmed.
@@ -199,7 +211,7 @@ pub(crate) async fn handle_send_with_route(
         );
     }
 
-    if let Some(channel_route) = runtime.config().channel_send_routes.resolve(&p.to)? {
+    if let Some((channel_route, params)) = custom_send? {
         if let Some(key) = p.idempotency_key.as_deref() {
             khive_runtime::keyed_memory::validate_memory_key(key)?;
         }

@@ -65,8 +65,13 @@ fn registry_replaces_existing_same_composite_identity() {
     // pre-#606 single-credential-per-kind semantics.
     let mut reg = ChannelRegistry::new();
     reg.register(Arc::new(MockChannel::new(vec![])));
-    reg.register(Arc::new(MockChannel::new(vec![])));
+    let replacement: Arc<dyn Channel> = Arc::new(MockChannel::new(vec![]));
+    reg.register(replacement.clone());
     assert_eq!(reg.len(), 1, "same (kind, slug) replaces");
+    assert!(Arc::ptr_eq(
+        &reg.get_by_slug("mock", "mock").unwrap(),
+        &replacement,
+    ));
 }
 
 #[test]

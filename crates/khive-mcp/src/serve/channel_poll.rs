@@ -916,7 +916,7 @@ pub(super) async fn record_outbound_claim_failure(
 ///
 /// Only compiled when the `channel-email` feature is enabled.
 #[cfg(feature = "channel-email")]
-pub(super) async fn channel_outbox_loop_registered(
+pub(crate) async fn channel_outbox_loop_registered(
     email_channel: Arc<dyn khive_channel::Channel>,
     channels: Arc<khive_channel::ChannelRegistry>,
     runtime: khive_runtime::KhiveRuntime,
@@ -1001,32 +1001,4 @@ pub(super) async fn channel_outbox_once(
         &mut pause_until,
     )
     .await
-}
-
-// Existing isolated fixtures exercise the same loop through this test-only adapter.
-#[cfg(all(test, feature = "channel-email"))]
-pub(super) async fn channel_poll_loop(
-    channels: Arc<khive_channel::ChannelRegistry>,
-    registry: khive_runtime::VerbRegistry,
-    namespace: String,
-    actor: String,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    let keys = channels
-        .iter()
-        .map(|(kind, slug, _)| (kind.to_owned(), slug.to_owned()))
-        .collect();
-    channel_poll_loop_registered(channels, keys, registry, namespace, actor, shutdown).await;
-}
-
-#[cfg(all(test, feature = "channel-email"))]
-pub(crate) async fn channel_outbox_loop(
-    channel: Arc<dyn khive_channel::Channel>,
-    runtime: khive_runtime::KhiveRuntime,
-    namespace: String,
-    mailbox: String,
-    ctx: crate::components::HostContext,
-) -> Result<(), crate::components::ComponentError> {
-    let channels = super::channel_registration::isolated_test_registry(channel.clone());
-    channel_outbox_loop_registered(channel, channels, runtime, namespace, mailbox, ctx).await
 }
