@@ -23,10 +23,11 @@ relation the publishing namespace has not loaded.
 
 A rule's fact term reads a fact about the operation when it omits `slot`. A term naming the step's
 own slot reads the identity for that step instance. For any other named slot, it reads the first
-distinct identity bound to the slot in the history used for this frontier. The default history
-order is observation time, then record sequence. With `basis="recorded"`, history uses record
-sequence. An unbound slot has no fact, so an absence test can succeed. Fact field names match the
-written record's `field` exactly.
+distinct identity bound to the slot in the history used for this frontier. `operation.define`
+refuses a fact term on a different repeating slot (`fact_term_outside_expansion`). The default
+history order is observation time, then record sequence. With `basis="recorded"`, history uses
+record sequence. An unbound slot has no fact, so an absence test can succeed. Fact field names
+match the written record's `field` exactly.
 
 `operation.resolve` says which slot of a type each subject of a loaded form fills, and how it was
 found. In order: a recorded decision; the subject's kind and role, where a subject with no
