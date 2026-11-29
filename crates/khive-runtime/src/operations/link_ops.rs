@@ -457,6 +457,22 @@ impl KhiveRuntime {
         )))
     }
 
+    /// Namespace membership for the ADR-021 Delta 4 target rule. The
+    /// restore writer uses the same set for its stored-target query.
+    pub(super) fn supersede_allowed_target_namespaces<'a>(
+        read_scope: &'a NamespaceToken,
+        write_namespace: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        std::iter::once(write_namespace)
+            .chain(std::iter::once(crate::Namespace::LOCAL))
+            .chain(
+                read_scope
+                    .owned_namespaces()
+                    .iter()
+                    .map(|namespace| namespace.as_str()),
+            )
+    }
+
     /// ADR-021 Delta 4's target comparison and visibility-safe refusal detail.
     /// Edge and property writers supply the namespace that carries the supersede.
     pub(crate) fn supersede_target_namespace_refusal(
@@ -464,9 +480,8 @@ impl KhiveRuntime {
         write_namespace: &str,
         target_namespace: &str,
     ) -> Option<String> {
-        if target_namespace == write_namespace
-            || target_namespace == crate::Namespace::LOCAL
-            || read_scope.owns(target_namespace)
+        if Self::supersede_allowed_target_namespaces(read_scope, write_namespace)
+            .any(|namespace| namespace == target_namespace)
         {
             return None;
         }
