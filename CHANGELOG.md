@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its requirement's `max_age` as `fact_stale`. A status word named in `reopens` voids the acts it
   lists, and the step is owed again. Requirements and status words are nodes of the working type
   graph, and a type without requirements keeps the digest it had (ADR-222 Amendment 3).
+- An operation type may declare the facts it takes as `facts: [{field, slot?, json_type}]`.
+  `operation.record` then refuses a fact about an undeclared field or subject as
+  `unknown_fact_field` and a value of another JSON type as `fact_json_type_mismatch`, with nothing
+  of the call written. `operation.define` refuses such a type when a rule, requirement or step
+  reads or writes a fact it does not declare, and a field declared twice about one subject as
+  `duplicate_fact`. A type without `facts` keeps the digest it had (ADR-222 Amendment 4).
 
 ### Changed
 
