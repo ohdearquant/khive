@@ -27,8 +27,9 @@ use uuid::Uuid;
 use crate::definition::{Document, OperationType, Refusal, StepType};
 use crate::graph::{
     check_key_length, check_products, definition_key, names_in_source, relation_of,
-    requirement_key, slot_key, EdgeKey, NameSpec, NodeSpec, Target, TypeGraph, FIELD,
-    GRAPH_REVISION, OPERATION_TYPE, REQUIREMENT, SLOT, STEP_TYPE,
+    requirement_key, slot_key, status_word_key, type_requirement_key, EdgeKey, NameSpec, NodeSpec,
+    Target, TypeGraph, FIELD, GRAPH_REVISION, OPERATION_TYPE, REQUIREMENT, SLOT, STATUS_WORD,
+    STEP_TYPE,
 };
 use crate::pack::{checked_definition, col_i64, col_opt_text, col_text, forms_read, stmt, text};
 
@@ -428,7 +429,12 @@ fn target_of(entity: &Entity) -> Option<Target> {
         OPERATION_TYPE => definition_key(OPERATION_TYPE, &s("operation_type_id")?),
         SLOT => slot_key(&s("operation_type_id")?, &s("slot")?),
         STEP_TYPE => definition_key(STEP_TYPE, &s("step_type_id")?),
-        REQUIREMENT => requirement_key(&s("step_type_id")?, s("slot").as_deref(), &s("field")?),
+        // A step type's requirement names its step type; an operation type's names its type.
+        REQUIREMENT => match s("step_type_id") {
+            Some(step_type) => requirement_key(&step_type, s("slot").as_deref(), &s("field")?),
+            None => type_requirement_key(&s("operation_type_id")?, &s("requirement")?),
+        },
+        STATUS_WORD => status_word_key(&s("operation_type_id")?, &s("word")?),
         _ => return None,
     };
     Some(Target::Node(key))
@@ -443,11 +449,12 @@ fn relation_name(relation: &EdgeRelation) -> Option<&'static str> {
 }
 
 /// Whether `node`, reached from a node this definition holds, belongs to the definition: an
-/// operation type holds its slots and the step types given inside it, and a step type holds
-/// its requirements. A published step type an operation type pins is not held by it.
+/// operation type holds its slots, its requirements, its status words and the step types given
+/// inside it, and a step type holds its requirements. A published step type an operation type
+/// pins, or a status word reopens, is not held by it.
 fn belongs(kind: &str, id: &str, node: &Entity) -> bool {
     match node.entity_type.as_deref() {
-        Some(SLOT) => {
+        Some(SLOT) | Some(STATUS_WORD) => {
             kind == OPERATION_TYPE && prop_str(node, "operation_type_id").as_deref() == Some(id)
         }
         Some(STEP_TYPE) => {

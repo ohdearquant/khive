@@ -29,6 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `forms.neighbourhood` on a field gives the field it narrows as `broader` and the fields that
   narrow it as `narrower`, and `general` lists only general wordings. `operation.frontier` follows
   the chain of broader fields, nearest first, for `stated_in_part` (ADR-223 Amendment 1).
+- `operation.record` takes `observation` items: a status word the operation type declares, who
+  made the statement, and optionally an identity, a check and a text. A check result is an
+  observation that names a check the type declares and one of that check's results. An operation
+  type declares `status_words`, `checks`, `requirements` and `reopens`, and `operation.define`
+  refuses requirements that do not hold together. `operation.frontier` reports each requirement
+  unmet, with the records it cites, or unknown, with what it looks for, and each fact older than
+  its requirement's `max_age` as `fact_stale`. A status word named in `reopens` voids the acts it
+  lists, and the step is owed again. Requirements and status words are nodes of the working type
+  graph, and a type without requirements keeps the digest it had (ADR-222 Amendment 3).
 - `operation.define` writes the working type graph after each publish: a kg node for each
   operation type, slot, step type and requirement, keyed as ADR-222 Amendment 2 A2.10 gives, with
   `contains` edges between them and `links_to` edges to the forms pack's fields. A node shows the

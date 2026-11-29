@@ -1129,3 +1129,155 @@ async fn a_returning_node_does_not_take_back_a_name_a_later_version_gave_away() 
         fresh.graph(OPERATION_TYPE, "filing").await
     );
 }
+
+fn reviewed(version: i64, with_requirement: bool) -> Value {
+    let requirements = if with_requirement {
+        json!([{
+            "name": "clear",
+            "level": "hard",
+            "resolved_by": "clerk",
+            "holds": [
+                {"fact": {"field": "case number", "present": true}},
+                {"check": {"name": "identity", "result": "valid"}},
+                {"check": {"name": "address", "one_of": ["valid"]}},
+                {"observation": {"word": "rejected"}}
+            ],
+            "max_age": {"case number": "P30D"}
+        }])
+    } else {
+        json!([])
+    };
+    json!({"operation_types": [{
+        "id": "filing",
+        "version": version,
+        "slots": [{"name": "clerk"}],
+        "status_words": ["valid", "invalid", "rejected"],
+        "checks": [
+            {"name": "identity", "results": ["valid", "invalid"]},
+            {"name": "address", "results": ["valid", "invalid"]}
+        ],
+        "requirements": requirements,
+        "reopens": {"rejected": ["assign"]},
+        "steps": [{"name": "assign", "by": "clerk", "outcome": true}]
+    }]})
+}
+
+/// A requirement and the status words are nodes of their type (ADR-222 A3.7): the requirement
+/// links to the field it reads and to each word its terms read, one edge per word naming every
+/// check that reads it, and a word links to the step type of each step it reopens. A version
+/// that drops the requirement removes its node.
+#[tokio::test]
+async fn requirements_and_status_words_are_nodes_with_their_edges() {
+    use crate::graph::{status_word_key, type_requirement_key, STATUS_WORD};
+    let store = Store::new().await;
+    let first = store.define(reviewed(1, true)).await;
+    assert_eq!(status_of(&first, "filing"), written(1), "{first}");
+    let (nodes, edges) = store.graph(OPERATION_TYPE, "filing").await;
+    let type_key = definition_key(OPERATION_TYPE, "filing");
+    let requirement = type_requirement_key("filing", "clear");
+    assert_eq!(requirement, "operation/requirement/filing/clear");
+    assert_eq!(
+        nodes.get(&requirement),
+        Some(&Map::from_iter([
+            ("operation_type_id".to_owned(), json!("filing")),
+            ("requirement".to_owned(), json!("clear")),
+            ("level".to_owned(), json!("hard")),
+            ("resolved_by".to_owned(), json!("clerk")),
+            ("max_age".to_owned(), json!({"case number": "P30D"})),
+        ])),
+        "{nodes:?}"
+    );
+    let valid = status_word_key("filing", "valid");
+    let rejected = status_word_key("filing", "rejected");
+    assert_eq!(
+        nodes[&valid]["checks"],
+        json!(["address", "identity"]),
+        "a word lists the checks that take it as a result"
+    );
+    assert_eq!(nodes[&rejected]["checks"], json!([]));
+    let node = store.node(&valid).await.expect("the word's node");
+    assert_eq!(node.entity_type.as_deref(), Some(STATUS_WORD));
+    let edge = |source: &str, relation: &'static str, target: Target| {
+        edges
+            .get(&EdgeKey {
+                source: source.to_owned(),
+                relation,
+                target,
+            })
+            .cloned()
+    };
+    for word in ["valid", "invalid", "rejected"] {
+        assert_eq!(
+            edge(
+                &type_key,
+                "contains",
+                Target::Node(status_word_key("filing", word))
+            ),
+            Some(Map::new()),
+            "{word}"
+        );
+    }
+    assert_eq!(
+        edge(&type_key, "contains", Target::Node(requirement.clone())),
+        Some(Map::new())
+    );
+    assert_eq!(
+        edge(
+            &requirement,
+            "links_to",
+            Target::Field("case number".to_owned())
+        ),
+        Some(Map::from_iter([("role".to_owned(), json!("requires"))]))
+    );
+    // One edge per word: the two checks that read `valid` are both named on it.
+    assert_eq!(
+        edge(&requirement, "links_to", Target::Node(valid.clone())),
+        Some(Map::from_iter([
+            ("role".to_owned(), json!("reads")),
+            ("checks".to_owned(), json!(["address", "identity"])),
+            ("observation".to_owned(), json!(false)),
+        ]))
+    );
+    assert_eq!(
+        edge(&requirement, "links_to", Target::Node(rejected.clone())),
+        Some(Map::from_iter([
+            ("role".to_owned(), json!("reads")),
+            ("checks".to_owned(), json!([])),
+            ("observation".to_owned(), json!(true)),
+        ]))
+    );
+    assert_eq!(
+        edge(
+            &requirement,
+            "links_to",
+            Target::Node(status_word_key("filing", "invalid"))
+        ),
+        None,
+        "no term reads invalid"
+    );
+    assert_eq!(
+        edge(
+            &rejected,
+            "links_to",
+            Target::Node(definition_key(STEP_TYPE, "filing/assign"))
+        ),
+        Some(Map::from_iter([
+            ("role".to_owned(), json!("reopens")),
+            ("steps".to_owned(), json!(["assign"])),
+        ]))
+    );
+
+    let second = store.define(reviewed(2, false)).await;
+    assert_eq!(status_of(&second, "filing"), written(2), "{second}");
+    assert!(
+        store.node(&requirement).await.is_none(),
+        "version 2 dropped the requirement"
+    );
+    assert!(store.node(&valid).await.is_some());
+    let fresh = Store::new().await;
+    fresh.define(reviewed(2, false)).await;
+    assert_eq!(
+        store.graph(OPERATION_TYPE, "filing").await,
+        fresh.graph(OPERATION_TYPE, "filing").await
+    );
+}
