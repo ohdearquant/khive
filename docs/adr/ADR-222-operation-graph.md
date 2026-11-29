@@ -1109,3 +1109,289 @@ another node took after it was released.
 Each entry of a `pins` edge's `steps` also carries the `version` and `digest` its step pins, so
 two steps of one operation type that pin one step type at different versions each say which they
 pin. The edge's own `version` and `digest` are the highest version its steps pin.
+
+## Amendment 3 (2026-11-29): item 4, observations, requirements, `via` and inferred acts
+
+Serves #6893 rows 3 to 6, #6894 row 4, #6892 section 4.9 row 7 and A1.5. It amends section 3
+(A3.4), section 6 (A3.3) and A2.10 (A3.7), each where stated. It changes no other sentence of
+sections 3 to 9 or of A1.5.
+
+### A3.1 Observations and check results
+
+`record` takes an `observation` item. Its fields are `key`, `observed_at`, `word` and `producer`,
+with `identity`, `check` and `text` optional. `word` must be a status word that the operation type
+declares in `status_words` (`unknown_status_word`). `producer` is an opaque reference to whoever
+made the statement, and every observation must carry one. An observation with an `identity` is
+about that identity; one without is about the operation. `text` is stored, and no derived read
+reads it.
+
+A check result is an observation that names `check`. The check must be one the operation type
+declares in `checks`, each entry being `{name, results}`, where every result is a word declared in
+`status_words`. The observation's word must be one of that check's results (`unknown_check`,
+`unknown_check_result`). The pack runs no check (section 4).
+
+Two terms read observations:
+
+- `{observation: {word, slot?}}` holds when an observation with that word, about the subject,
+  applies at the as-of time and no applied record supersedes it.
+- `{check: {name, slot?, result | one_of}}` holds when the latest result of that check about the
+  subject is the word given, or one of the words given. The latest result is the last applied one
+  in section 9's order: observed time, then sequence, or sequence alone under `basis="recorded"`.
+  A result that a later applied record supersedes (`supersedes_sequence`) does not count. In this
+  item `record` sets `supersedes_sequence` on no observation, so a result is replaced only by a
+  later result of the same check about the same subject.
+
+The check term departs from #6893 section 1.2's wording, "a named external check has a recorded
+result". A recorded result is somebody's dated statement, and a later run of the same check
+replaces it, so the term reads the latest result, not any result.
+
+Observations are never void. A3.3 voids acts only.
+
+The subject is found as for a fact term. With no slot it is the operation. When the slot is the
+one a step or requirement is asked per, it is the identity being asked. For any other slot, it is
+the identity bound there. `define` refuses a term that names an undeclared word, check or result,
+with the codes `record` uses for each: `unknown_status_word`, `unknown_check`,
+`unknown_check_result`.
+
+Section 9's state changes (`completed`, `cancelled`, `superseded`) are recorded in this item as
+observations like any other, as section 9 says, but nothing reads their meaning yet. Item 11 gives
+it to them, with outcomes: #6893 section 1.5's close by the opening party is an observation whose
+producer is that party. Until then, a declared word with one of those names is an ordinary word.
+
+### A3.2 Requirements
+
+An operation type declares `requirements`. Each is `{name, level, resolved_by, per?, holds,
+max_age?}`:
+
+- `level` is `hard`, `soft` or `advisory`.
+- `resolved_by` is the slot that resolves the requirement when it fails.
+- `per`, if given, is a repeating slot. The requirement is then asked once for each identity bound
+  there, and a term naming that slot reads that identity. Without `per` it is asked once.
+- `holds` is one conjunction of terms (section 4). Top-level alternatives (a list of conjunctions,
+  or `any_of`) belong to rules alone, and `define` refuses them here with `invalid_term`.
+- `max_age` is optional and maps each fact field the requirement reads to an ISO 8601 duration in
+  days, hours, minutes and seconds (`P30D`). Months and years are refused, because their length
+  varies.
+
+When the resolving slot does not repeat, the supplier is that slot and its bound identity. When it
+repeats, the supplier is the slot, and the item lists every identity bound in it under
+`candidates`. `group_by="supplier"` puts the item under the slot.
+
+Each unit of a requirement is read at the as-of time, term by term. A term is in up to three
+states, judged separately:
+
+- missing: a fact term whose fact is absent, or a check term whose check has no result about the
+  subject. Step terms and observation terms are never missing, and neither is a fact term that
+  tests `present`, which judges presence itself; an `equals` or `one_of` term is missing when its
+  fact is absent. So a requirement that must be able to say "go and look" reads a check or a
+  fact, never an observation term, and #6893 row 3's validity is a check asked per item.
+- failing: the value present does not satisfy the term.
+- too old: the term's fact is older than its `max_age` at the as-of time. A stale fact stays
+  readable, and its value is still judged.
+
+`max_age` covers facts only. A check result carries no limit in this item: #6893 section 1.2
+makes it somebody's dated statement, and it stands until a later result.
+
+A unit gives every item that applies, each citing its own records:
+
+- `requirement_unmet` if any term is failing, citing the sequence of every record those terms read;
+- `requirement_unknown` if any term is missing, naming each field or check to look for and its
+  subject;
+- `fact_stale` for each too-old fact, naming the field, the fact's observed time and the limit,
+  and under `refreshed_by` each step of the type whose step type produces that field about that
+  subject with class `read`, each with its `by`.
+
+A unit whose terms all hold, reading no stale fact, gives nothing. So a stale fact whose value
+holds gives `fact_stale` alone, which is the distinction #6894 row 4 asks for. A stale fact whose
+value fails gives `requirement_unmet` and `fact_stale`. A stale fact beside an absent second fact
+gives `requirement_unknown` and `fact_stale`.
+
+In this item a requirement holds no step back. What a requirement blocks is a rule with action
+`require` (section 4), which item 5 builds. Its items carry the level, so a caller can sort them.
+They are given whether or not the outcome is done: an unmet hard requirement on a closed
+operation is something its caller must see.
+
+`define` refuses:
+
+- two requirements with one name (`duplicate_requirement`);
+- a `resolved_by` or `per` that names no slot (`unknown_slot`);
+- a `per` slot that does not repeat (`per_not_repeating`);
+- a `max_age` key the requirement does not read as a fact, or a duration outside the form above
+  (`bad_max_age`);
+- a requirement name holding `/` (`invalid_name`).
+
+### A3.3 Reopens (amends section 6)
+
+`reopens: {<word>: [<step>, ...]}` sits on the operation type. Each key must be a declared word
+(`unknown_status_word`) and each step a step of the type (`unknown_step`). An observation carrying
+such a word voids every act of those steps that applies before it. This amends section 6's
+"observed before it" in three ways:
+
+- "Before" is section 9's order under the read's basis. Under `basis="observed"` that is observed
+  time, then sequence. Under `basis="recorded"` it is sequence alone. So an act and a reopening
+  observation with the same observed time are ordered by sequence: the act is void when it was
+  recorded first, and stands when it was recorded after.
+- If the observation names an identity, it voids only that identity's acts and the acts that name
+  no identity. An identity-less act exists only on a step whose `by` does not repeat, because
+  `record` refuses one on a repeating step (`act_identity_required`). So an observation naming one
+  person never voids another person's unit, and never makes it owed.
+- An act is voided once, by the first reopening observation after it in that order, and that
+  observation is the one cited. A second reopening observation voids only the acts between the
+  two.
+
+A void act stays in the history. The frontier's step list names each void act and the observation
+that voided it, and the unit is owed again until a later act. A void act never infers anything
+(A3.5). An inferred act is void when the act it was inferred from is void. A unit of a step that
+an observation reopened is inferred only from acts that apply after that observation, so a later
+step done before the rejection does not make the rejected step done again (#6892 section 4.9 row
+7).
+
+### A3.4 `via` (amends section 3)
+
+A step type may name `via`: a slot of the operation type whose system carries the act (section 3).
+`via` is declared on the step type (A2.1). It is never recorded per act, and an act item has no
+`via` field. #6893 row 6's fixture declares `via: office` on its `sign` step type. A pinned step
+gives no `via` of its own (`pinned_step_shape`). `define` refuses a `via` naming an undeclared
+slot (`unknown_slot`).
+
+It also refuses a repeating `via` slot (`via_repeats`), which section 3 does not limit. The
+reason: a unit's act is carried by one system, and a repeating slot holds several identities with
+nothing in the type to say which one carries a given unit. A type that needs a carrier per unit
+declares it with a slot of one identity per operation.
+
+Every item of such a step (`act_owed`, `act_blocked`, `input_missing`) carries `via: {slot,
+identity}`, the identity being present when the slot is bound. So does every unit of it in the
+frontier's step list, recorded, inferred or void alike, since `via` comes from the step type and
+not from the act. `frontier(group_by="via")` groups an item under its `via`, and an item with no
+`via` under its supplier. `group_by="supplier"` is unchanged. An item therefore appears under its
+supplier in one grouping and under its `via` in the other (#6893 row 6).
+
+### A3.5 Inferred acts
+
+Inference is by unit. A unit is a step asked once, or asked of one identity of its `by` slot when
+that slot repeats (frontier, item 1). Before units are evaluated, the pack walks the effective step
+graph of the operation's type under the read's time basis (and, from item 5, of its resolved
+variant). It infers done each unit that has no act of its own and that a later unit has an
+applying, non-void act for. A later unit is a unit of a step reached through `after` or
+`derived_after`, followed through every step between, including a step a rule skips or does not
+activate. Which earlier units an act infers depends on the unit it is an act of:
+
+- An act of a unit asked once infers every earlier unit, for every identity bound at the as-of
+  time. #6893 section 1.5 takes the steps it comes after as done.
+- An act of identity X's unit of a repeating slot infers X's earlier units in that slot and the
+  earlier units asked once. It infers no unit of another repeating slot, because nothing in the
+  type says which of that slot's identities the act followed.
+
+A unit that a rule skips or does not activate is passed through but stays not asked, and is never
+inferred. With steps A, B and C in that order, B skipped and C recorded, A is inferred and B stays
+not asked.
+
+The frontier's step list gives each done unit a `basis`. It is `recorded` when the unit's own acts
+make it done. It is `inferred` otherwise, and then `inferred_from` names the step, the identity if
+any, and the sequence of the earliest applying, non-void act that infers it. The frontier counts
+`acts: {recorded, inferred}`, the number of done units on each basis.
+
+### A3.6 Recording an act by act type
+
+In place of `step`, an `act` item may give `act_type` together with exactly one of `by` (a slot)
+and `role` (a role from the forms list, A1.1). Giving both, or neither, or `step` beside
+`act_type`, is refused as an invalid item, as every malformed item is, with nothing written. The
+steps considered are those of the operation's type and resolved variant (A1.5), or, while the
+variant is undecided, the steps common to every variant (section 6). A step fits when its step
+type's act is `act_type` and its `by` is that slot, or is a slot carrying that role.
+
+- Where several fit, the act is placed on every fitting step with no activating condition (no
+  activate rule), and the reply says which (#6904 section 4, A1.5).
+- Where every fitting step has an activating condition, `record` refuses with `act_ambiguous` and
+  names the candidates.
+- Where none fits, it refuses with `act_unplaced`.
+
+One caller key writes one row (section 9): the act is one row, whose payload names every step it
+was placed on and keeps the item as submitted under `placed: {act_type, by | role}`. The frontier
+reads that row as an act of each step it names. The identity the item names is the identity of
+the act on each of those steps. Each placed step must accept it as an act naming that step would
+be accepted: on a step whose `by` repeats, the act must name an identity
+(`act_identity_required`) bound in that slot (`act_identity_unbound`), and it lands on that
+identity's unit. If any placed step refuses, the item is refused whole and nothing is written.
+
+A retry is matched on the item as submitted. The same caller key with the same submitted item
+returns the first reply, `replayed`, naming the steps placed the first time. Selection does not
+run again, so a change to the step set since then (a rule, a variant, a binding, a new version)
+does not move the act. The same key with a different submitted item is `caller_key_conflict`, as
+for every other item.
+
+### A3.7 Admission, digests, graph nodes and landing
+
+No verb is added. `record` items gain `observation` and the act form of A3.6, and `frontier`'s
+`group_by` gains `via`, so the lists of ADR-103 Amendment 3 do not change. The new stored fields
+(`status_words`, `checks`, `requirements`, `reopens`, and a step type's `via`) are left out of the
+bytes when empty, so a type published before this item keeps its digest.
+
+The working graph (A2.10) gains section 2's `requirement` and `status_word` nodes in 4a, written
+by `define` as A2.10 writes the others (#6893 section 1.1 asks for requirements as nodes of the
+operation type). This amends A2.10 with two keys and five edges:
+
+- an operation type's requirement: `operation/requirement/<operation type>/<requirement>`, four
+  segments. A2.10's step-input requirement keys have five (published step type) or six
+  (shorthand), so the forms do not collide.
+- a status word: `operation/status_word/<operation type>/<word>`, the word escaped.
+- operation type `contains` requirement. The node's properties hold `level`, `resolved_by`, `per`
+  and `max_age`.
+- operation type `contains` status word. The node's properties list the checks that take it as a
+  result.
+- requirement `links_to` a forms field it reads as a fact, `role: requires`, as A2.10's step-input
+  requirements do.
+- requirement `links_to` status word, `role: reads`. The store holds one edge per source, target
+  and relation, so the edge's `checks` lists, sorted, every check whose term reads the word, and
+  `observation` says whether an observation term reads it; `checks` is empty when only
+  observation terms do.
+- status word `links_to` step type, `role: reopens`.
+
+Checks get no node: section 2 has no such type, so a check lives in its result words' properties
+and in the `reads` edges. The removal rule of A2.10 covers these nodes and edges as it covers the
+others.
+
+It lands as two pull requests, after item 3.
+
+4a: A3.1 to A3.3 and the graph nodes of A3.7. Arms:
+
+- #6893 row 3. R1 asked per item, holding a check term on a declared `validity` check, resolved
+  by `applicant`. With two applicants bound, an item with no result gives `requirement_unknown`
+  with supplier `applicant` and both applicants under `candidates`.
+- #6893 row 4. A result `invalid` gives `requirement_unmet` citing that observation's sequence.
+- Latest result. `valid` observed on day 1 and `invalid` on day 2: as of day 3 the term fails, and
+  as of day 1 it holds.
+- #6894 row 4. The lien fact a read step produces, with `max_age` 30 days. Before any read it
+  gives `requirement_unknown`. At 31 days after the read it gives `fact_stale` alone, naming the
+  read step. As of the day after the read it is satisfied.
+- A stale fact whose value holds gives `fact_stale` alone. A stale fact whose value fails gives
+  `requirement_unmet` and `fact_stale`. A stale fact beside an absent second fact gives
+  `requirement_unknown` and `fact_stale`.
+- #6892 section 4.9 row 7.
+- A reopening observation and an act at the same observed time, in both sequence orders. Two
+  reopening observations after one act, with the first cited.
+- The graph nodes and edges above, after a define and after a second version that drops a
+  requirement.
+- Digests. An operation type, a standalone step type and a shorthand step type published before
+  item 4 and defined again after give the same bytes and the same digest.
+- One arm per new refusal code, and one each for `invalid_term` on alternatives and for the three
+  unknown codes in a term.
+
+4b: A3.4 to A3.6. Arms:
+
+- #6893 row 5. Its fixture records a `valid` result for every bound item, so its frontier is empty
+  with nothing unmet.
+- #6893 row 6.
+- Arm A1.5: two fitting unconditional steps both get the act, in one row.
+- Two applicants bound, `sign` recorded for the first only, `issue` recorded, `submit` never
+  recorded, channel not online, and R1 asked per item with one item bound and no result. The
+  second applicant's `sign` and `submit` are inferred from `issue`, the first applicant's `sign` is
+  recorded, and the frontier holds R1's `requirement_unknown` for that item and nothing else.
+- An act of one applicant's unit infers only that applicant's earlier units and the units asked
+  once.
+- A, B and C with B skipped and C recorded: A inferred, B not asked.
+- A void act's inferred predecessors are void too. After a rejection, a later step done before it
+  does not re-infer the rejected step.
+- A retry of a placed act after a rule change returns the first reply.
+- An act item with both `by` and `role`, and one with neither, are refused with nothing written.
+- One arm per new refusal code.
