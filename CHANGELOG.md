@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-11-29
+
 ### Added
 
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
