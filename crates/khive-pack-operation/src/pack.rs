@@ -22,7 +22,7 @@ use crate::definition::{
     write_canonical_field_names, Available, Compiled, Document, OperationType, Refusal,
     SourceOrder, StepType, Stored,
 };
-use crate::frontier::{evaluate, sought_inputs, Found, GroupBy, Identity, Payload, Places};
+use crate::frontier::{evaluate, missing_sought, Found, GroupBy, Identity, Payload, Places};
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
 const fn param(
@@ -1267,19 +1267,30 @@ impl OperationPack {
             }
         });
         let applied: Vec<Payload> = records.into_iter().map(|(_, _, payload)| payload).collect();
+        let evaluate_with = |places: &Places| {
+            evaluate(
+                &loaded.definition,
+                &loaded.step_types,
+                places,
+                &applied,
+                &loaded.opened_by,
+                group_by,
+            )
+            .map_err(|message| {
+                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+            })
+        };
+        // The forms pack is read only for the inputs the records leave missing. With none
+        // missing nothing is read, and the view evaluated without places is the answer.
+        let unplaced = evaluate_with(&Places::new())?;
+        let missing = missing_sought(&unplaced);
         let (places, source_order, form_revisions) =
-            self.read_places(&loaded, registry, token).await?;
-        let mut view = evaluate(
-            &loaded.definition,
-            &loaded.step_types,
-            &places,
-            &applied,
-            &loaded.opened_by,
-            group_by,
-        )
-        .map_err(|message| {
-            RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-        })?;
+            self.read_places(&loaded, missing, registry, token).await?;
+        let mut view = if places.is_empty() {
+            unplaced
+        } else {
+            evaluate_with(&places)?
+        };
         if let Value::Object(map) = &mut view {
             map.insert("operation_id".to_owned(), json!(loaded.operation_id));
             map.insert("namespace".to_owned(), json!(loaded.namespace));
@@ -1327,18 +1338,18 @@ impl OperationPack {
         Ok(decisions)
     }
 
-    /// Where each input the type may find missing can be found (ADR-222 A1.4), all read in the
+    /// Where each input the frontier finds missing can be found (ADR-222 A1.4), all read in the
     /// namespace that publishes the type: its newest source order, the lines that state each
     /// sought field and its parent fields in the forms pack, and the slot each subject of those
-    /// lines fills by A1.3. Returns
+    /// lines fills by A1.3. Nothing is read when nothing is sought. Returns
     /// the places by (field, slot), the source order read and the form revisions read.
     async fn read_places(
         &self,
         loaded: &Loaded,
+        sought: BTreeSet<(String, Option<String>)>,
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<(Places, Value, Vec<Value>), RuntimeError> {
-        let sought = sought_inputs(&loaded.definition, &loaded.step_types);
         if sought.is_empty() {
             return Ok((Places::new(), Value::Null, Vec::new()));
         }
