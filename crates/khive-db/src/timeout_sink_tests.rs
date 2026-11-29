@@ -2,6 +2,52 @@ use super::*;
 use std::thread;
 
 #[test]
+fn attempt_log_capped_file_reports_drops_and_keeps_failure_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("first.ndjson");
+    let mut sink = AppendSink::new();
+    sink.set_target(File::create(&path).unwrap());
+    let dropped = AtomicU64::new(0);
+    let mut last_summary = 0;
+    let attempt = |db: &str| {
+        let mut event = QueuedEvent::new(WRITER_ATTEMPT_KIND, db);
+        event.ts_utc = "2026-01-01T00:00:00.000Z".into();
+        event
+    };
+    let small_attempt = attempt("db").into_line().len();
+    sink.attempt_bytes_remaining = 2 * small_attempt;
+
+    write_event(&mut sink, &dropped, attempt("db"));
+    write_event(&mut sink, &dropped, attempt("longer-identity"));
+    write_event(&mut sink, &dropped, attempt("db"));
+    write_event(&mut sink, &dropped, QueuedEvent::new("slow_write", "db"));
+    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(last_summary, 2);
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    let rows: Vec<serde_json::Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["kind"], WRITER_ATTEMPT_KIND);
+    assert_eq!(rows[1]["kind"], "slow_write");
+    assert_eq!(rows[2]["kind"], "sink_error_summary");
+    assert_eq!(rows[2]["error"], "sink drops since last summary: 2");
+
+    let next_path = dir.path().join("next.ndjson");
+    sink.set_target(File::create(&next_path).unwrap());
+    write_event(&mut sink, &dropped, attempt("db"));
+    assert_eq!(
+        std::fs::read_to_string(next_path).unwrap(),
+        attempt("db").into_line()
+    );
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn store_direct_route_sites_have_stable_names() {
     assert_eq!(Site::DirectRouteEntity.as_str(), "direct_route:entity");
     assert_eq!(Site::DirectRouteNote.as_str(), "direct_route:note");

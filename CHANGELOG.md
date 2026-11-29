@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
   renewal (#6563).
+- Writer attempt logging allows up to 64 MiB of `writer_attempt` rows in each
+  freshly created regular sink file. Loss summaries include omitted attempts, and
+  graceful close attempts to write any pending summary (#6770).
 
 ### Breaking (Rust crates)
 

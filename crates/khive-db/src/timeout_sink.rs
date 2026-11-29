@@ -69,6 +69,12 @@
 //! symlink, or device — an operator or test construct) is left untouched
 //! and opened as-is, never rotated.
 //!
+//! Attempt logging can append at most 64 MiB of `writer_attempt` rows to
+//! each file. Once a row would exceed that allowance, subsequent attempt
+//! rows are counted as drops until a new file opens. Failure rows,
+//! heartbeats and loss summaries can still be written. A graceful close
+//! writes any pending loss summary after the queue drains.
+//!
 //! EVENT LOSS AT PROCESS EXIT IS EXPECTED AND SCOPED: an event that has been
 //! enqueued but not yet drained and written by the background writer thread
 //! is lost if the process exits before the next drain — there is no
@@ -113,6 +119,8 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Bounded capacity of the caller → writer-thread event channel. A caller
 /// never blocks on this: a full channel just drops the event (counted).
 const QUEUE_CAPACITY: usize = 1024;
+
+const WRITER_ATTEMPT_BYTES_PER_FILE: usize = 64 * 1024 * 1024;
 
 /// Upper bound, in bytes, on a serialized event's `error` field — an
 /// unbounded rusqlite/driver error message must not let one event blow out
@@ -677,6 +685,7 @@ fn enqueue(sender: &SyncSender<QueuedEvent>, dropped: &AtomicU64, event: QueuedE
 struct AppendSink<W> {
     target: Option<W>,
     poisoned: bool,
+    attempt_bytes_remaining: usize,
     /// Test-only: sleep this long before every write attempt. `Duration::ZERO`
     /// (the default) means no delay — the ordinary production path.
     write_delay: Duration,
@@ -687,6 +696,7 @@ impl<W: Write> AppendSink<W> {
         Self {
             target: None,
             poisoned: false,
+            attempt_bytes_remaining: WRITER_ATTEMPT_BYTES_PER_FILE,
             write_delay: Duration::ZERO,
         }
     }
@@ -714,6 +724,7 @@ impl<W: Write> AppendSink<W> {
     fn set_target(&mut self, target: W) {
         if !self.poisoned {
             self.target = Some(target);
+            self.attempt_bytes_remaining = WRITER_ATTEMPT_BYTES_PER_FILE;
         }
     }
 
@@ -858,6 +869,14 @@ fn write_event(sink: &mut AppendSink<File>, dropped: &AtomicU64, event: QueuedEv
     }
     let is_writer_attempt = event.kind == WRITER_ATTEMPT_KIND;
     let line = event.into_line();
+    if is_writer_attempt {
+        if line.len() > sink.attempt_bytes_remaining {
+            sink.attempt_bytes_remaining = 0;
+            dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        sink.attempt_bytes_remaining -= line.len();
+    }
     if sink.write_line(&line) {
         // A per-attempt row is one of many per second under load and is
         // measurement, not an alarm: it is appended without the fsync the
@@ -900,6 +919,14 @@ fn maybe_emit_heartbeat(
     let hb = EventRecord::for_process("heartbeat", db_identity).into_line();
     sink.write_line(&hb);
 
+    write_drop_summary(sink, dropped, last_summary_dropped);
+}
+
+fn write_drop_summary(
+    sink: &mut AppendSink<File>,
+    dropped: &AtomicU64,
+    last_summary_dropped: &mut u64,
+) {
     let current_dropped = dropped.load(Ordering::Relaxed);
     if current_dropped > *last_summary_dropped {
         let message = format!(
@@ -1007,6 +1034,7 @@ fn writer_thread_loop(
             heartbeat_interval,
         );
     }
+    write_drop_summary(&mut sink, &dropped, &mut last_summary_dropped);
 }
 
 /// Resolve the daemon logs directory the same way `khive-mcp`'s
