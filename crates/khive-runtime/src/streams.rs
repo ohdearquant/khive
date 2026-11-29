@@ -512,6 +512,7 @@ async fn run_prepared_stream_batch(
                 expected_version: None,
                 fence: fence.map(Into::into),
                 create_key: None,
+                supersede_target: None,
             };
             let predicate_error = if let Some(conflict) = guard.check_fence(writer).await? {
                 Some(conflict.into_error())
@@ -540,6 +541,7 @@ async fn run_prepared_stream_batch(
                         expected_version: None,
                         fence: fence.clone(),
                         create_key: None,
+                        supersede_target: None,
                     };
                     if let Some(conflict) = guard.check_fence(writer).await? {
                         return Err(PreparedAtomicError::Refused {
