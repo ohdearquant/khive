@@ -70,12 +70,15 @@ carries one more top-level payload field when the request reached the daemon wit
   cut at a character boundary to 512 bytes. `cut` is `true` when that cut removed anything.
 - Only anonymous rows carry it. A row for an attributed actor never does, whatever the client
   sent: its actor already says who called.
-- It reaches no gate decision, token, record or verb result.
+- The gate ignores this field when deciding access. The token and the audited operation’s own
+  result omit it. Event-page reads can return it in the audit payload.
 - It is absent when the client did not send the field (an older client, or a frame built
   without it) and on rows written by a process dispatching in place, without the daemon.
 
 The value is a path on the machine where the client ran, which can name a person or a project.
-All unattributed clients resolve to the shared `anonymous:local` actor. Within the visible
-namespace, their default actor-scoped event reads can return directories reported by other
-unattributed clients. The field is also readable by a caller listed in the serving runtime's
-`brain.fleet_readers` with `all_actors=true`, and by anyone who can read the store file directly.
+All unattributed clients share the `anonymous:local` actor. Their default event-page reads can
+return directories reported by other unattributed clients in a visible namespace. Callers who can
+see that actor may also select it explicitly with `actor="anonymous:local"`. A caller listed in
+`brain.fleet_readers` may use `all_actors=true` to remove the actor filter. Each of these reads
+still requires access to the event’s namespace. Anyone who can read the store file directly can
+also read the value.
