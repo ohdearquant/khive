@@ -970,6 +970,21 @@ pub struct GitWriteActorConfig {
     pub email: String,
     pub credential_ref: String,
     pub platform_identity: String,
+    /// How a remote pull request verb proves the credential belongs to `platform_identity`.
+    /// Absent means `user`.
+    #[serde(default)]
+    pub identity_proof: GitIdentityProof,
+}
+
+/// The forge read that names the account behind an actor's credential.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitIdentityProof {
+    /// `GET /user`: a personal account credential.
+    #[default]
+    User,
+    /// The GraphQL `viewer` login: an app installation credential, which `GET /user` refuses.
+    Installation,
 }
 
 fn default_git_credential_resolver() -> Vec<String> {
