@@ -68,8 +68,9 @@ pub fn row_exceeds_budget_error(event_id: Uuid, resume_after: String) -> Runtime
 }
 
 impl KhiveRuntime {
-    /// Read a live ordered window. Actor aliases are authorized by the caller;
-    /// this boundary rechecks namespace visibility and cursor scope on every page.
+    /// Read a live ordered window through the stable typed event-page substrate.
+    /// Callers authorize actor aliases before calling this method. The runtime
+    /// rechecks namespace visibility and cursor scope on every page.
     pub async fn page_events(
         &self,
         token: &NamespaceToken,
