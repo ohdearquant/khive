@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use khive_runtime::engine_config::{GitWriteAuthorConfig, GitWriteRepositoryConfig};
+use khive_runtime::engine_config::{
+    GitIdentityProof, GitWriteAuthorConfig, GitWriteRepositoryConfig,
+};
 use khive_runtime::{NamespaceToken, RuntimeError, VerbRegistry};
 use khive_storage::types::{SqlStatement, SqlValue};
 use serde_json::{json, Value};
@@ -548,8 +550,15 @@ impl GitPack {
         if target.remote.trim_end_matches(".git") != format!("https://github.com/{}", target.slug) {
             return Err(Failure::refused("repository_identity"));
         }
-        let user = self.api(secret, "GET", "user".into(), None).await?;
-        let login = observed_string(&user, "/login")?;
+        let account = match identity.identity_proof {
+            GitIdentityProof::User => self.api(secret, "GET", "user".into(), None).await?,
+            GitIdentityProof::Installation => self
+                .remote_transport()
+                .viewer(secret)
+                .await
+                .map_err(Failure::from)?,
+        };
+        let login = observed_string(&account, "/login")?;
         if !login.eq_ignore_ascii_case(&identity.platform_identity) {
             return Err(Failure::refused("platform_identity_mismatch"));
         }
