@@ -65,25 +65,33 @@ pub(crate) const CLIENT_CWD_MAX_BYTES: usize = 512;
 /// The `client_cwd` value of an anonymous audit row: the reported directory with every control,
 /// format, line-separator and paragraph-separator character removed, then cut at a character
 /// boundary to [`CLIENT_CWD_MAX_BYTES`]; `cut` says whether the cut removed anything.
+///
+/// The value is a self-reported, unauthenticated diagnostic hint from the client.
 pub(crate) fn bounded_client_cwd(raw: &str) -> Value {
+    client_cwd_prefix(raw.chars())
+}
+
+fn client_cwd_prefix(chars: impl Iterator<Item = char>) -> Value {
     use unicode_general_category::{get_general_category, GeneralCategory};
-    let clean: String = raw
-        .chars()
-        .filter(|c| {
-            !matches!(
-                get_general_category(*c),
-                GeneralCategory::Control
-                    | GeneralCategory::Format
-                    | GeneralCategory::LineSeparator
-                    | GeneralCategory::ParagraphSeparator
-            )
-        })
-        .collect();
-    let mut end = clean.len().min(CLIENT_CWD_MAX_BYTES);
-    while !clean.is_char_boundary(end) {
-        end -= 1;
+
+    let capacity = chars.size_hint().1.unwrap_or(CLIENT_CWD_MAX_BYTES);
+    let mut path = String::with_capacity(capacity.min(CLIENT_CWD_MAX_BYTES));
+    for ch in chars {
+        if matches!(
+            get_general_category(ch),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        ) {
+            continue;
+        }
+        if ch.len_utf8() > CLIENT_CWD_MAX_BYTES - path.len() {
+            return serde_json::json!({ "path": path, "cut": true });
+        }
+        path.push(ch);
     }
-    serde_json::json!({ "path": &clean[..end], "cut": end < clean.len() })
+    serde_json::json!({ "path": path, "cut": false })
 }
 
 /// Add `client_cwd` to an anonymous caller's audit row when the request's client reported one.
