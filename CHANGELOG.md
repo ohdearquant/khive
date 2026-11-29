@@ -89,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After an IMAP body fetch times out, the daemon delivers and durably checkpoints the
   settled prefix, then retries from the timed-out UID. The existing error messages in
   `comm.health` and poll failure events include the UID and UIDVALIDITY (#6779).
+- `operation.record` refuses a call of more than 1000 items as `too_many_items`, and a fact whose
+  value is more than 8192 bytes as JSON as `fact_value_too_large`. A refused call records nothing
+  (#6899).
 
 ### Breaking (Rust crates)
 

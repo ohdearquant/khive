@@ -9,7 +9,9 @@ operation type pins each one by digest.
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
 each with the time it was observed and the time it was recorded. Records are never changed or
-removed, and a caller key makes a retry land once.
+removed, and a caller key makes a retry land once. One `operation.record` call takes at most
+1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused
+(`too_many_items`, `fact_value_too_large`) and records nothing.
 
 `operation.frontier` reads, as of a time, every act owed now and who supplies it, every act
 blocked and what it waits on, and every required slot nobody has bound yet, grouped by
