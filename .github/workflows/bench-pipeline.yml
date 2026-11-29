@@ -144,6 +144,7 @@ jobs:
           python3 -m unittest discover -s scripts/perf -p 'test_bench_load_harness.py' -v
           python3 -m unittest discover -s scripts/perf -p 'test_writer_attempt_report.py' -v
           python3 -m unittest discover -s scripts/perf -p 'test_f7_sweep.py' -v
+          python3 -m unittest discover -s scripts/perf -p 'test_flagship_coverage.py' -v
 
       - name: Run pipeline regression gate
         working-directory: .

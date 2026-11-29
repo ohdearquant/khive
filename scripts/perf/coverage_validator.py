@@ -117,35 +117,47 @@ FRESHNESS_DAYS_HOSTED = 7
 FRESHNESS_DAYS_SELF_HOSTED = 14
 HOSTED_RUNNER_CLASSES = {"hosted_hash"}
 
+# Keep all public KG handlers, including the stream subnamespace. Other packs
+# contribute only the operations used by flagship scenarios.
+KG_MCP_OPERATIONS = frozenset(
+    {
+        "apply_changeset",
+        "attach",
+        "context",
+        "count",
+        "create",
+        "db_diagnostics",
+        "delete",
+        "get",
+        "link",
+        "list",
+        "merge",
+        "neighbors",
+        "propose",
+        "query",
+        "resolve",
+        "restore",
+        "review",
+        "scan",
+        "schema",
+        "search",
+        "stats",
+        "stream.append",
+        "stream.batch",
+        "stream.read",
+        "stream.stat",
+        "stream.truncate",
+        "traverse",
+        "update",
+        "verbs",
+        "whoami",
+        "withdraw",
+    }
+)
+
 AVAILABLE_OPERATIONS_BY_SURFACE = {
-    # kg pack's 20 bare verbs plus the dotted pack.verb operations exercised
-    # by the flagship manifest today (gtd/memory/brain/comm/schedule/
-    # knowledge/session/git/code/workspace/blob all load by default in this
-    # distribution — this is not an exhaustive verb catalog, just the set of
-    # operations this manifest's scenarios actually name; extend it here as
-    # new scenarios adopt new operations, per the same allowlist discipline).
-    "mcp_daemon": frozenset(
+    "mcp_daemon": KG_MCP_OPERATIONS.union(
         {
-            "context",
-            "create",
-            "db_diagnostics",
-            "delete",
-            "get",
-            "link",
-            "list",
-            "merge",
-            "neighbors",
-            "propose",
-            "query",
-            "resolve",
-            "review",
-            "search",
-            "stats",
-            "traverse",
-            "update",
-            "verbs",
-            "whoami",
-            "withdraw",
             "brain.auto_feedback",
             "brain.feedback",
             "comm.send",
