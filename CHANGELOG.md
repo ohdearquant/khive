@@ -45,6 +45,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still equal `platform_identity`. Absent or `user` keeps the `GET /user` read. Push and fetch
   read no account and work with either credential. `RemoteTransport::viewer` is the read; a
   transport that does not implement it refuses it as unavailable.
+- The workspace mirror accepts an optional per-file byte limit,
+  `KHIVE_MIRROR_WORKSPACE_MAX_FILE_BYTES`. Unset keeps today's behaviour (no
+  limit). A file over the limit is not committed: the pass reports it in
+  `MirrorPassSummary::oversized_files` with its masked path and the bytes
+  observed (a lower bound), and its cursor is unchanged. An invalid value is
+  refused as `WorkspaceMirrorConfigError::InvalidMaxFileBytes`.
 
 ### Changed
 
