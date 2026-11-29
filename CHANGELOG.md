@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
   renewal (#6563).
+- `operation.record` refuses a call of more than 1000 items as `too_many_items`, and a fact whose
+  value is more than 8192 bytes as JSON as `fact_value_too_large`. A refused call records nothing
+  (#6899).
 
 ### Breaking (Rust crates)
 
