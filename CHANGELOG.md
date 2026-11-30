@@ -135,6 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `anonymous:local` actor, so a default event-page read by one can return working
   directories reported by another in a visible namespace. Which rows a caller reads is
   unchanged (#7026).
+- Writer timeout logs share a 256 MiB directory cap. The background writer evicts the oldest
+  rotated logs first and preserves live files (#7035).
 - An indexing failure during keyed entity creation could briefly expose the entity or key
   claim. The entity, key claim, and required indexes now commit together (#6879).
 - After an IMAP body fetch times out, the daemon delivers and durably checkpoints the
