@@ -92,9 +92,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
   renewal (#6563).
-- Writer attempt logging allows up to 64 MiB of `writer_attempt` rows in each
-  freshly created regular sink file. Loss summaries include omitted attempts, and
-  graceful close attempts to write any pending summary (#6770).
+- Writer attempt logging allows up to 64 MiB of `writer_attempt` rows each time the
+  sink opens its target. A regular file already at the sink path is rotated away before
+  the open, so each such open starts a new file; a FIFO, symlink or device at the path is
+  opened as it is. Loss summaries include omitted attempts, and graceful close attempts
+  to write any pending summary (#6770).
 - Field-limited Knowledge vector purges seek each distinct model-key spelling once on the
   provenance primary key, then delete same-namespace provenance using indexed model and
   subject keys (#6781, #6801).
@@ -103,6 +105,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `forms.neighbourhood` lists only asking lines in a field’s `asked_by` and `asked_of` and in the
   fields asked of a subject or role. Stating lines remain available under `stated_by` (#6892).
+- The audit events reference now states that every unattributed client shares the
+  `anonymous:local` actor, so a default event-page read by one can return working
+  directories reported by another in a visible namespace. Which rows a caller reads is
+  unchanged (#7026).
 - An indexing failure during keyed entity creation could briefly expose the entity or key
   claim. The entity, key claim, and required indexes now commit together (#6879).
 - After an IMAP body fetch times out, the daemon delivers and durably checkpoints the
