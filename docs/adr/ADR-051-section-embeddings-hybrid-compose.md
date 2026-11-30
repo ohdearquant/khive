@@ -509,8 +509,10 @@ score sections after it loads member atoms. They cannot admit a parent to the se
 2. **Fit the actual model input.** Render each passage with the atom name and, where the source
    boundary is reliable, its section heading. Account for the document role, breadcrumb,
    separators and special tokens with the default model's tokenizer, and respect the runtime byte
-   bound. Trim the breadcrumb deterministically if it would prevent forward progress. A passage
-   is complete only if its full source range reaches the embedder. If fit cannot be established or
+   bound. The window is the default model's token input limit. Each passage's source budget is
+   that limit less its own rendered overhead, and the limit's value is part of the Decision 5
+   fingerprint. Trim the breadcrumb deterministically if it would prevent forward progress.
+   A passage is complete only if its full source range reaches the embedder. If fit cannot be established or
    the embedder reports truncation, split and retry the affected range within bounded work or
    leave the generation unpublished. A provider without a verifiable fit keeps the ordinary
    vector path and carries no passage coverage claim.
@@ -525,8 +527,10 @@ score sections after it loads member atoms. They cannot admit a parent to the se
    the active default model's embedding space.
 4. **Admit parents through the vector arm.** Probe passage vectors before the parent shortlist
    and use the best retrieved eligible passage similarity as that parent's vector-arm score.
-   The probe reads only passages in the request's authorized namespace, so probe depth, refill
-   and survivor counts never depend on another namespace's passages.
+   The probe searches only passages in the request's authorized namespace, through a
+   per-namespace index or a predicate applied within the search, never by filtering a bounded
+   result afterwards, so probe depth, refill and survivor counts never depend on another
+   namespace's passages.
    Compare with ordinary vectors in the same embedding space under the existing vector metric.
    Equal passages choose the earlier source range. Hydrate the parent in the request's authorized
    namespace and apply the existing live, type and status checks and the active-generation check
@@ -544,8 +548,9 @@ score sections after it loads member atoms. They cannot admit a parent to the se
    revision and a fingerprint of the effective engine identity, including any configured output
    width, and the tokenizer, window and rendering recipe. An atom edit
    or rename fences old coverage at the canonical write. Section edits that affect selected
-   headings or boundaries also fence coverage. Deletes leave no eligible parent. Publish a
-   generation only after verifying full range coverage and making all its vectors queryable.
+   headings or boundaries also fence coverage. Deletes leave no eligible parent, and deleting
+   an atom removes its passage rows and vectors in the same path that purges its ordinary
+   vector. Publish a generation only after verifying full range coverage and making all its vectors queryable.
    Atomically replace the active generation after confirming that the source, model and
    recipe still match a live parent. Staged, superseded and deleted generations
    are filtered even if the vector index still returns them. The last complete generation serves
