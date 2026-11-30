@@ -351,6 +351,150 @@ async fn changeset_adapter_builds_atomic_plans_for_supported_proposal_writes() {
     }
 }
 
+#[tokio::test]
+async fn legacy_add_edge_matches_regular_link_plan_for_same_namespace_memories() {
+    use super::worker::{PendingCreatedRecord, PreparedApply};
+    use khive_runtime::{atomic_prepare::prepare_op, AtomicOpPlan};
+    use khive_storage::Note;
+    use khive_types::EdgeRelation;
+
+    let (rt, _) = setup();
+    let namespace = Namespace::parse("proposal-link-fixture").unwrap();
+    let tok = rt.authorize(namespace).unwrap();
+    let registry = build_registry(&rt);
+    let source = Note::new(tok.namespace().as_str(), "memory", "Current note");
+    let target = Note::new(tok.namespace().as_str(), "memory", "Previous note");
+    let endpoints = (source.id, target.id);
+    let notes = rt.notes(&tok).unwrap();
+    notes.upsert_note(source).await.unwrap();
+    notes.upsert_note(target).await.unwrap();
+
+    let relation = EdgeRelation::Supersedes;
+    let changeset = ProposalChangeset::AddEdge {
+        source: Id128::from_u128(endpoints.0.as_u128()),
+        target: Id128::from_u128(endpoints.1.as_u128()),
+        relation,
+        weight: Some(0.5),
+        metadata: None,
+    };
+    let PreparedApply::Atomic {
+        plans,
+        created_records,
+    } = ProposalApplyWorker::new(rt.clone())
+        .prepare_changeset(&tok, &changeset, &registry, &mut WriteBudget::new(None))
+        .await
+        .expect("prepare legacy proposal link")
+    else {
+        panic!("expected atomic link preparation from legacy AddEdge");
+    };
+    let [AtomicOpPlan::Link(legacy)] = plans.as_slice() else {
+        panic!("expected one link plan from legacy AddEdge");
+    };
+    let regular = prepare_op(
+        &rt,
+        &tok,
+        "link",
+        &serde_json::json!({
+            "source_id": endpoints.0,
+            "target_id": endpoints.1,
+            "relation": relation.as_str(),
+            "weight": 0.5,
+            "metadata": null,
+        }),
+    )
+    .await
+    .expect("prepare regular link");
+    let AtomicOpPlan::Link(regular) = regular else {
+        panic!("expected a regular link plan");
+    };
+
+    assert_eq!((legacy.source_id(), legacy.target_id()), endpoints);
+    assert_eq!((regular.source_id(), regular.target_id()), endpoints);
+    assert_eq!(legacy.disposition(), regular.disposition());
+    let [PendingCreatedRecord::Edge {
+        source_id,
+        target_id,
+        relation: planned_relation,
+    }] = created_records.as_slice()
+    else {
+        panic!("expected one created-edge receipt binding");
+    };
+    assert_eq!(
+        (*source_id, *target_id, *planned_relation),
+        (endpoints.0, endpoints.1, relation)
+    );
+}
+
+#[tokio::test]
+async fn legacy_add_edge_supersedes_onto_foreign_memory_refuses_as_link_does() {
+    use khive_runtime::atomic_prepare::prepare_op;
+    use khive_storage::Note;
+    use khive_types::EdgeRelation;
+
+    let (rt, _) = setup();
+    let namespace = Namespace::parse("proposal-link-fixture").unwrap();
+    let foreign = Namespace::parse("proposal-foreign-fixture").unwrap();
+    let foreign_tok = rt.authorize(foreign.clone()).unwrap();
+    let tok = rt
+        .authorize_with_visibility(namespace, vec![foreign])
+        .unwrap();
+    let registry = build_registry(&rt);
+    let source = Note::new(tok.namespace().as_str(), "memory", "Current note");
+    let target = Note::new(foreign_tok.namespace().as_str(), "memory", "Foreign note");
+    let endpoints = (source.id, target.id);
+    rt.notes(&tok).unwrap().upsert_note(source).await.unwrap();
+    rt.notes(&foreign_tok)
+        .unwrap()
+        .upsert_note(target)
+        .await
+        .unwrap();
+
+    let relation = EdgeRelation::Supersedes;
+    let changeset = ProposalChangeset::AddEdge {
+        source: Id128::from_u128(endpoints.0.as_u128()),
+        target: Id128::from_u128(endpoints.1.as_u128()),
+        relation,
+        weight: Some(0.5),
+        metadata: None,
+    };
+    let legacy = match ProposalApplyWorker::new(rt.clone())
+        .prepare_changeset(&tok, &changeset, &registry, &mut WriteBudget::new(None))
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("legacy_add_edge_supersedes_foreign_target_prepared"),
+    };
+    let regular = match prepare_op(
+        &rt,
+        &tok,
+        "link",
+        &serde_json::json!({
+            "source_id": endpoints.0,
+            "target_id": endpoints.1,
+            "relation": relation.as_str(),
+            "weight": 0.5,
+            "metadata": null,
+        }),
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("link_supersedes_foreign_target_prepared"),
+    };
+
+    let khive_runtime::RuntimeError::InvalidInput(message) = &legacy else {
+        panic!("legacy AddEdge must refuse as InvalidInput: {legacy:?}");
+    };
+    assert_eq!(
+        message,
+        "link: the memory row a supersedes edge names is in namespace proposal-foreign-fixture; \
+         a supersede may name only a memory row in the write namespace proposal-link-fixture, \
+         in the shared namespace local, or in a namespace the caller owns, as \
+         memory.apply_batch requires"
+    );
+    assert_eq!(legacy.to_string(), regular.to_string());
+}
+
 /// #3293: proposal apply must not bypass the generic KG registry-row boundary.
 /// Each case was accepted for preparation before the proposal-specific guard.
 #[tokio::test]
