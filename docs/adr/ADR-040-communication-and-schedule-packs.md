@@ -2063,7 +2063,9 @@ at.
   beyond `limit` is not acknowledged, so it is returned by the next sweep.
 - Marking a post's inbound copy read (`comm.read`, `comm.mark_read`) sets it to that post's number if
   that is higher, in the same transaction as the mark. A lower post left unread stays unread in the
-  inbox, while the sweep no longer returns it.
+  inbox, while the sweep no longer returns it. The mark moves the reader's current membership row
+  only: a copy delivered in an earlier span moves the current row like any other copy, and an actor
+  with no current row moves nothing.
 
 A participant therefore receives each post by another participant in every sweep until it
 acknowledges that post, or marks that post or a later one read, whether or not it posts itself.
@@ -2161,6 +2163,9 @@ next post to that participant is.
   do not change says.
 - Removing a post that carries a secret. No verb removes a post in this version, and a participant
   that left keeps the copies delivered to it. A redaction path is left to a later amendment.
+- Keeping a removed actor out. Removal is not a revocation: any participant may add a removed actor
+  again, and it then reads the full history. A rule that keeps a removed actor out is left to a
+  later amendment.
 - Hiding whether a slug is in use. Slugs are unique within a namespace, so `topic_slug_taken` tells
   a caller in that namespace that the slug is used. It discloses nothing else about the topic, and a
   non-participant still reads nothing through it.
@@ -2208,7 +2213,7 @@ Acceptance requires these arms, each selecting at least one test and passing:
     `last_number` on ack must fail this arm.
 14. Marking the inbound copy of post k read raises `seen_number` to k and never lowers it, and a sweep
     then returns only posts above k. A control that leaves `seen_number` unchanged on mark must fail
-    this arm.
+    this arm. A mark by an actor that has left changes no membership row.
 15. `comm.topics` with `ack=true` and a `tag` is refused with `topic_ack_with_tag` and moves no
     `seen_number`.
 16. Adding a current participant, the caller included, writes no member row and lists the actor under
