@@ -205,6 +205,19 @@ impl KhiveMcpServer {
         plan.to_string()
     }
 
+    /// Attach a read-only refusal to a plan. A plan that is not a JSON object cannot carry the
+    /// annotation, so the request is refused with the same reason instead of answering a plan.
+    fn annotate_read_only_refusal(&self, plan: &str, reason: String) -> Result<String, McpError> {
+        match serde_json::from_str::<Value>(plan) {
+            Ok(Value::Object(mut fields)) => {
+                fields.insert("admitted".into(), Value::Bool(false));
+                fields.insert("refusal_reason".into(), Value::String(reason));
+                Ok(Value::Object(fields).to_string())
+            }
+            _ => Err(invalid_request_error(reason)),
+        }
+    }
+
     fn bridge_diagnostics_response(
         &self,
         p: &RequestParams,
@@ -478,10 +491,7 @@ impl KhiveMcpServer {
         if self.bridge_read_only {
             if let Some(parsed) = parsed {
                 if let Some(reason) = self.read_only_refusal(p, &parsed) {
-                    let mut plan: Value = serde_json::from_str(&plan).expect("plan output is JSON");
-                    plan["admitted"] = Value::Bool(false);
-                    plan["refusal_reason"] = Value::String(reason);
-                    return Ok(Some(plan.to_string()));
+                    return Ok(Some(self.annotate_read_only_refusal(&plan, reason)?));
                 }
             }
         }
