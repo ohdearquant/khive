@@ -21,14 +21,18 @@
             "name": "licensed-designer"
           },
           {
-            "name": "municipality"
+            "name": "municipality",
+            "issuer_classes": [
+              "municipality"
+            ]
           }
         ],
         "steps": [
           {
             "name": "fill-application",
             "by": "applicant",
-            "act": "fill"
+            "act": "fill",
+            "document_type": "building-permit-application"
           },
           {
             "name": "issue-drawings",
@@ -58,7 +62,17 @@
           {
             "name": "issue-zoning-certificate",
             "by": "municipality",
-            "act": "issue"
+            "act": "issue",
+            "document_type": "zoning-certificate"
+          },
+          {
+            "name": "submit-application",
+            "by": "applicant",
+            "act": "submit",
+            "after": [
+              "issue-zoning-certificate"
+            ],
+            "document_type": "building-permit-application"
           },
           {
             "name": "issue-permit",
@@ -70,17 +84,226 @@
       }
     ]
   },
-  "cases": [],
+  "cases": [
+    {
+      "row": "6892-4.9-9",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "ZC-1",
+              "revision": "2030-01",
+              "title": "Zoning certificate",
+              "source": {
+                "url": "https://forms.example/ZC-1.pdf",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "document_type": {
+                "id": "zoning-certificate",
+                "name": "Zoning certificate",
+                "origin": "third_party",
+                "issuer_class": "municipality"
+              },
+              "subjects": [
+                {
+                  "id": "holder",
+                  "kind": "party",
+                  "role": "holder"
+                }
+              ],
+              "terms": {
+                "kinds": [
+                  "party"
+                ],
+                "roles": [
+                  "holder",
+                  "applicant"
+                ]
+              },
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The number a parcel is registered under.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Parcel",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "holder",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "BP-1",
+              "revision": "2030-01",
+              "title": "Building permit application",
+              "source": {
+                "url": "https://forms.example/BP-1.pdf",
+                "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "document_type": {
+                "id": "building-permit-application",
+                "name": "Building permit application",
+                "origin": "applicant"
+              },
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "party",
+                  "role": "applicant"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The number a parcel is registered under.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "filled_by": "applicant",
+                  "about": "applicant",
+                  "field": "parcel number"
+                },
+                {
+                  "label": "Zoning certificate for the parcel",
+                  "page": 1,
+                  "order": 2,
+                  "item_kind": "attachment",
+                  "relation": "requires",
+                  "filled_by": "applicant",
+                  "document_type": "zoning-certificate"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        }
+      ],
+      "given": {
+        "bindings": {
+          "applicant": {
+            "kind": "person",
+            "key": "applicant-1"
+          },
+          "property-owner": {
+            "kind": "person",
+            "key": "applicant-1"
+          },
+          "parcel": {
+            "kind": "parcel",
+            "key": "parcel-1"
+          },
+          "structure": {
+            "kind": "structure",
+            "key": "structure-1"
+          },
+          "licensed-designer": {
+            "kind": "person",
+            "key": "designer-1"
+          },
+          "municipality": {
+            "kind": "office",
+            "key": "city"
+          }
+        },
+        "records": [
+          {
+            "kind": "fact",
+            "key": "applicant-owns-parcel",
+            "field": "applicant-is-property-owner",
+            "value": true
+          },
+          {
+            "kind": "act",
+            "key": "fill-1",
+            "step": "fill-application"
+          },
+          {
+            "kind": "act",
+            "key": "drawings-1",
+            "step": "issue-drawings"
+          },
+          {
+            "kind": "act",
+            "key": "drawings-signed-1",
+            "step": "sign-drawings"
+          }
+        ]
+      },
+      "expected": {
+        "complete": false,
+        "items": [
+          {
+            "kind": "act_blocked",
+            "step": "submit-application"
+          },
+          {
+            "kind": "act_owed",
+            "step": "issue-permit"
+          },
+          {
+            "kind": "document_missing",
+            "document_type": "zoning-certificate",
+            "line": {
+              "form": "BP-1",
+              "revision": "2030-01",
+              "item": "Zoning certificate for the parcel",
+              "necessity": "required"
+            },
+            "steps": [
+              "submit-application"
+            ],
+            "supplier": {
+              "slot": "municipality",
+              "identity": {
+                "kind": "office",
+                "key": "city"
+              }
+            },
+            "issued_by_step": {
+              "step": "issue-zoning-certificate",
+              "identity": {
+                "kind": "office",
+                "key": "city"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
   "waiting": [
     {
       "row": "6892-4.9-8",
       "item": 11,
       "reason": "The permit example supplies no published form subject for the owner's letter, so checking that it is neither requested nor in the frontier requires document support."
-    },
-    {
-      "row": "6892-4.9-9",
-      "item": 11,
-      "reason": "A missing zoning certificate must yield a document item for the municipality as well as a blocked submission, and the current frontier cannot name a missing document."
     }
   ]
 }

@@ -477,6 +477,8 @@ struct StepTypeInput {
     requires: Vec<Requirement>,
     #[serde(default)]
     produces: Vec<Product>,
+    #[serde(default)]
+    document_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -539,6 +541,8 @@ struct SlotInput {
     qualifier: Option<String>,
     #[serde(default)]
     defined_by: Option<SlotRelation>,
+    #[serde(default)]
+    issuer_classes: Option<Vec<String>>,
 }
 
 /// A slot given by a relation to another slot: what stands in `relation` to the identity
@@ -578,6 +582,8 @@ struct StepInput {
     produces: Vec<Product>,
     #[serde(default)]
     supplies: Vec<Supply>,
+    #[serde(default)]
+    document_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -653,6 +659,11 @@ pub(crate) struct Slot {
     pub qualifier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_by: Option<SlotRelation>,
+    /// The issuer classes of the document types whose documents the identity bound here
+    /// issues (ADR-222 A8.1). Absent from the stored bytes when not given, so a type published
+    /// before it keeps its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_classes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -695,6 +706,11 @@ pub(crate) struct StepType {
     pub requires: Vec<Requirement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<Product>,
+    /// The document type the step's act is done on, a forms pack document type id (ADR-222
+    /// A8.1a). Absent from the stored bytes when not given, so a step type published before it
+    /// keeps its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_type: Option<String>,
 }
 
 /// A rule asks (`activate`) or skips a step when one of its `when` alternatives holds in full
@@ -936,6 +952,9 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
     check_name("act", &act)?;
     check_known_as(&format!("step type {}", input.id), &input.known_as)?;
     check_values(&input.id, &name, &input.requires, &input.produces)?;
+    if let Some(document_type) = &input.document_type {
+        check_document_type_name(&format!("step type {}", input.id), document_type)?;
+    }
     let step_type = StepType {
         kind: "step_type".to_owned(),
         id: input.id,
@@ -946,6 +965,7 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         quantifier: input.quantifier,
         requires: input.requires,
         produces: input.produces,
+        document_type: input.document_type,
     };
     let value = serde_json::to_value(&step_type)
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
@@ -957,6 +977,18 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         source,
     )?;
     Ok((stored, step_type))
+}
+
+/// A step's document type is a forms pack document type id, matched exactly; that it is
+/// loaded is checked against the forms pack before anything is written (ADR-222 A8.1a).
+fn check_document_type_name(owner: &str, document_type: &str) -> Result<(), Refusal> {
+    if document_type.trim().is_empty() || document_type.trim() != document_type {
+        return Err(Refusal::new(
+            "invalid_name",
+            format!("{owner}: document_type {document_type:?} must be non-empty with no surrounding space"),
+        ));
+    }
+    Ok(())
 }
 
 /// The values a step requires and produces: each names a field, a requirement names its value
@@ -1022,6 +1054,7 @@ struct StepSpec {
     requires: Vec<Requirement>,
     produces: Vec<Product>,
     supplies: Vec<Supply>,
+    document_type: Option<String>,
     pinned: Option<DefinitionRef>,
 }
 
@@ -1051,8 +1084,12 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
         requires: step.requires,
         produces: step.produces,
         supplies: step.supplies,
+        document_type: step.document_type,
         pinned: None,
     };
+    if let Some(document_type) = &spec.document_type {
+        check_document_type_name(&format!("{type_id}: step {}", spec.name), document_type)?;
+    }
     match (step.step_type, step.by) {
         (Some(pin), by) => {
             if by.is_some()
@@ -1060,11 +1097,12 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                 || spec.quantifier.is_some()
                 || !spec.requires.is_empty()
                 || !spec.produces.is_empty()
+                || spec.document_type.is_some()
             {
                 return Err(Refusal::new(
                     "pinned_step_shape",
                     format!(
-                        "{type_id}: step {} pins step type {} v{}, which says who acts and what it requires and produces; drop by, act, quantifier, requires and produces",
+                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, act, quantifier, requires, produces and document_type",
                         spec.name, pin.id, pin.version
                     ),
                 ));
@@ -1084,6 +1122,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
             spec.quantifier = step_type.quantifier;
             spec.requires = step_type.requires.clone();
             spec.produces = step_type.produces.clone();
+            spec.document_type = step_type.document_type.clone();
             spec.pinned = Some(DefinitionRef {
                 id: pin.id,
                 version: pin.version,
@@ -2055,6 +2094,49 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             ));
         }
     }
+    // An issuer class says whose documents a slot's identity issues, so it names one slot of
+    // the type (ADR-222 A8.1). A class no loaded document type carries is taken, since a type
+    // may be loaded later.
+    let mut issuers: BTreeMap<&str, &str> = BTreeMap::new();
+    for slot in &input.slots {
+        let Some(classes) = &slot.issuer_classes else {
+            continue;
+        };
+        if classes.is_empty() {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!(
+                    "{}: slot {} gives an empty issuer_classes; drop it or name a class",
+                    input.id, slot.name
+                ),
+            ));
+        }
+        for class in classes {
+            if class.trim().is_empty() || class.trim() != class {
+                return Err(Refusal::new(
+                    "invalid_name",
+                    format!(
+                        "{}: slot {} gives the issuer class {class:?}, which must be non-empty with no surrounding space",
+                        input.id, slot.name
+                    ),
+                ));
+            }
+            if let Some(first) = issuers.insert(class.as_str(), slot.name.as_str()) {
+                let where_ = if first == slot.name {
+                    format!("slot {first} names it twice")
+                } else {
+                    format!("slots {first} and {} both name it", slot.name)
+                };
+                return Err(Refusal::new(
+                    "duplicate_issuer_class",
+                    format!(
+                        "{}: issuer class {class:?} is bound through one slot, and {where_}",
+                        input.id
+                    ),
+                ));
+            }
+        }
+    }
     let mut by_role: BTreeMap<(&str, &str, String), &str> = BTreeMap::new();
     for slot in &input.slots {
         check_slot_shape(&input.id, slot, &scope.slots)?;
@@ -2376,6 +2458,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                     quantifier: slot_repeats.then(|| step.quantifier.unwrap_or(Quantifier::AllOf)),
                     requires: step.requires.clone(),
                     produces: step.produces.clone(),
+                    document_type: step.document_type.clone(),
                 };
                 let value = serde_json::to_value(&step_type)
                     .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
@@ -2416,6 +2499,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 role: slot.role.clone(),
                 qualifier: slot.qualifier.clone(),
                 defined_by: slot.defined_by.clone(),
+                issuer_classes: slot.issuer_classes.clone(),
             })
             .collect(),
         steps: step_refs,
@@ -2436,542 +2520,5 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn one(document: Value) -> Result<Compiled, Refusal> {
-        compile_document(&json!({"operation_types": [document]}), &Available::new())
-            .map(|mut all| all.operation_types.remove(0))
-    }
-
-    fn base() -> Value {
-        json!({
-            "id": "filing",
-            "version": 1,
-            "slots": [{"name": "applicant", "repeats": true}, {"name": "office"}],
-            "steps": [
-                {"name": "sign", "by": "applicant"},
-                {"name": "issue", "by": "office", "after": ["sign"], "outcome": true}
-            ]
-        })
-    }
-
-    #[test]
-    fn a_type_compiles_to_pinned_step_types() {
-        let compiled = one(base()).expect("compiles");
-        assert_eq!(compiled.step_types.len(), 2);
-        assert_eq!(compiled.step_types[0].id, "filing/sign");
-        assert_eq!(
-            compiled.definition.steps[0].step_type.digest,
-            compiled.step_types[0].digest
-        );
-        assert!(compiled.operation_type.digest.starts_with("blake3:"));
-        let again = one(base()).expect("compiles");
-        assert_eq!(again.operation_type.digest, compiled.operation_type.digest);
-    }
-
-    #[test]
-    fn the_checks_refuse_by_code() {
-        let cases: Vec<(&str, Value)> = vec![
-            (
-                "unknown_slot",
-                json!({"id": "t", "version": 1, "steps": [{"name": "a", "by": "x", "outcome": true}]}),
-            ),
-            (
-                "no_steps",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}]}),
-            ),
-            (
-                "invalid_name",
-                json!({"id": "t/u", "version": 1, "slots": [{"name": "x"}], "steps": [{"name": "a", "by": "x", "outcome": true}]}),
-            ),
-            (
-                "after_cycle",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}], "steps": [
-                {"name": "a", "by": "x", "after": ["b"]}, {"name": "b", "by": "x", "after": ["a"], "outcome": true}]}),
-            ),
-            (
-                "rule_cycle",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}], "steps": [
-                {"name": "a", "by": "x", "unless": [[{"step": {"name": "b", "done": true}}]]},
-                {"name": "b", "by": "x", "after": ["a"], "outcome": true}]}),
-            ),
-            (
-                "fact_term_outside_expansion",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x", "repeats": true}, {"name": "y"}], "steps": [
-                {"name": "a", "by": "y", "unless": [[{"fact": {"field": "f", "slot": "x", "present": true}}]], "outcome": true}]}),
-            ),
-            (
-                "quantifier_without_repeat",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}], "steps": [
-                {"name": "a", "by": "x", "quantifier": "all_of", "outcome": true}]}),
-            ),
-            (
-                "multiple_outcomes",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}], "steps": [
-                {"name": "a", "by": "x", "outcome": true}, {"name": "b", "by": "x", "outcome": true}]}),
-            ),
-            (
-                "no_outcome",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}], "steps": [{"name": "a", "by": "x"}]}),
-            ),
-            (
-                "empty_premise",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}], "steps": [{"name": "a", "by": "x", "outcome": true}],
-                "rules": [{"step": "a", "action": "skip", "when": []}]}),
-            ),
-            (
-                "invalid_term",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}], "steps": [
-                {"name": "a", "by": "x", "unless": [[{"fact": {"field": "f", "present": true, "equals": 1}}]], "outcome": true}]}),
-            ),
-            (
-                "duplicate_step",
-                json!({"id": "t", "version": 1, "slots": [{"name": "x"}], "steps": [
-                {"name": "a", "by": "x"}, {"name": "a", "by": "x", "outcome": true}]}),
-            ),
-            (
-                "invalid_document",
-                json!({"id": "t", "version": 1, "colour": "red", "slots": [{"name": "x"}], "steps": [{"name": "a", "by": "x", "outcome": true}]}),
-            ),
-        ];
-        for (code, document) in cases {
-            let refusal = one(document).expect_err(code);
-            assert_eq!(refusal.code, code, "{refusal}");
-        }
-    }
-
-    #[test]
-    fn a_step_term_on_an_earlier_step_is_not_a_cycle() {
-        let mut document = base();
-        document["steps"][1]["unless"] = json!([[{"step": {"name": "sign", "done": false}}]]);
-        one(document).expect("a later step may test an earlier one");
-    }
-
-    fn sign_v1() -> Value {
-        json!({"id": "sign", "version": 1, "by": "applicant", "quantifier": "all_of"})
-    }
-
-    /// A type over the base slots whose first step pins `pin` and whose second is the outcome.
-    fn pinning(id: &str, pin: Value) -> Value {
-        json!({
-            "id": id,
-            "version": 1,
-            "slots": [{"name": "applicant", "repeats": true}, {"name": "office"}],
-            "steps": [
-                {"name": "sign", "step_type": pin},
-                {"name": "issue", "by": "office", "after": ["sign"], "outcome": true}
-            ]
-        })
-    }
-
-    fn document(step_types: Value, operation_types: Value) -> Result<Document, Refusal> {
-        compile_document(
-            &json!({"step_types": step_types, "operation_types": operation_types}),
-            &Available::new(),
-        )
-    }
-
-    #[test]
-    fn definition_versions_require_integer_number_forms() {
-        let mut operation = base();
-        operation["version"] = json!(1.0);
-        let mut step = sign_v1();
-        step["version"] = json!(1.0);
-        let pinned = pinning("filing", json!({"id": "sign", "version": 1.0}));
-        for (field, document) in [
-            (
-                "operation_types[].version",
-                json!({"operation_types": [operation]}),
-            ),
-            ("step_types[].version", json!({"step_types": [step]})),
-            (
-                "operation_types[].steps[].step_type.version",
-                json!({"operation_types": [pinned]}),
-            ),
-            (
-                "source_order.version",
-                json!({"source_order": {"version": 1.0, "places": ["office"]}}),
-            ),
-        ] {
-            let refusal = compile_document(&document, &Available::new()).expect_err(field);
-            assert_eq!(refusal.code, "invalid_document");
-            assert_eq!(
-                refusal.message,
-                format!("{field} must be written as a JSON integer")
-            );
-        }
-
-        let document = json!({
-            "step_types": [sign_v1()],
-            "operation_types": [pinning("filing", json!({"id": "sign", "version": 1}))],
-            "source_order": {"version": 1, "places": ["office"]},
-        });
-        compile_document(&document, &Available::new()).expect("integer versions compile");
-    }
-
-    #[test]
-    fn rule_condition_numbers_keep_their_form_in_the_definition_digest() {
-        let build = |value| {
-            let mut operation = base();
-            operation["steps"][1]["unless"] =
-                json!([[{"fact": {"field": "copies", "equals": value}}]]);
-            one(operation).expect("condition compiles").operation_type
-        };
-        let integer = build(json!(1));
-        let decimal = build(json!(1.0));
-        let bytes: Value = serde_json::from_slice(&decimal.bytes).expect("published definition");
-        let value = &bytes["rules"][0]["when"][0][0]["fact"]["equals"];
-        assert_eq!(value.to_string(), "1.0");
-        assert_eq!(decimal.digest, digest(&decimal.bytes));
-        assert_ne!(decimal.digest, integer.digest);
-    }
-
-    #[test]
-    fn a_step_type_given_alone_is_pinned_by_two_types_and_stored_once() {
-        let pin = json!({"id": "sign", "version": 1});
-        let compiled = document(
-            json!([sign_v1()]),
-            json!([pinning("filing", pin.clone()), pinning("renewal", pin)]),
-        )
-        .expect("compiles");
-        assert_eq!(compiled.step_types.len(), 1);
-        let shared = &compiled.step_types[0];
-        assert_eq!((shared.id.as_str(), shared.version), ("sign", 1));
-        for type_ in &compiled.operation_types {
-            let sign = &type_.definition.steps[0];
-            assert_eq!(sign.step_type.id, "sign");
-            assert_eq!(sign.step_type.digest, shared.digest);
-            // Only the inline outcome step is compiled into the type's own step types.
-            let own: Vec<&str> = type_.step_types.iter().map(|s| s.id.as_str()).collect();
-            assert_eq!(own, vec![format!("{}/issue", type_.definition.id)]);
-        }
-        let alone = document(json!([sign_v1()]), json!([])).expect("a step type alone");
-        assert_eq!(alone.step_types[0].digest, shared.digest);
-        assert!(alone.operation_types.is_empty());
-    }
-
-    #[test]
-    fn a_published_step_type_is_pinned_without_being_given_again() {
-        let (stored, step_type) = compile_step_type(&sign_v1()).expect("step type");
-        let mut published = Available::new();
-        published.insert(("sign".to_owned(), 1), (step_type, stored.digest.clone()));
-        let pin = json!({"id": "sign", "version": 1});
-        let compiled = compile_document(
-            &json!({"operation_types": [pinning("filing", pin)]}),
-            &published,
-        )
-        .expect("compiles against the published step type");
-        assert!(compiled.step_types.is_empty());
-        assert_eq!(
-            compiled.operation_types[0].definition.steps[0]
-                .step_type
-                .digest,
-            stored.digest
-        );
-        // The same definition given again is accepted; it is the store that writes nothing.
-        compile_document(&json!({"step_types": [sign_v1()]}), &published)
-            .expect("the same definition under the same version");
-        let mut other = sign_v1();
-        other["quantifier"] = json!("at_least_one");
-        let refusal = compile_document(&json!({"step_types": [other]}), &published)
-            .expect_err("a different definition under a held version");
-        assert_eq!(refusal.code, "version_conflict", "{refusal}");
-    }
-
-    #[test]
-    fn the_step_type_checks_refuse_by_code() {
-        let pin = json!({"id": "sign", "version": 1});
-        let mut with_by = pinning("t", pin.clone());
-        with_by["steps"][0]["by"] = json!("applicant");
-        let mut with_requires = pinning("t", pin.clone());
-        with_requires["steps"][0]["requires"] = json!([{"field": "f", "value_type": "text"}]);
-        let witness = json!({"id": "witness", "version": 1, "by": "witness"});
-        let about_nobody = json!({"id": "sign", "version": 1, "by": "applicant", "quantifier": "all_of",
-            "requires": [{"field": "f", "slot": "nobody", "value_type": "text"}]});
-        let cases: Vec<(&str, Value, Value)> = vec![
-            (
-                "unknown_step_type",
-                json!([]),
-                json!([pinning("t", json!({"id": "sign", "version": 2}))]),
-            ),
-            ("pinned_step_shape", json!([sign_v1()]), json!([with_by])),
-            (
-                "pinned_step_shape",
-                json!([sign_v1()]),
-                json!([with_requires]),
-            ),
-            (
-                "quantifier_missing",
-                json!([{"id": "sign", "version": 1, "by": "applicant"}]),
-                json!([pinning("t", pin.clone())]),
-            ),
-            ("duplicate_type", json!([sign_v1(), sign_v1()]), json!([])),
-            (
-                "unknown_slot",
-                json!([witness]),
-                json!([pinning("t", json!({"id": "witness", "version": 1}))]),
-            ),
-            (
-                "unknown_slot",
-                json!([about_nobody]),
-                json!([pinning("t", pin)]),
-            ),
-            (
-                "invalid_version",
-                json!([{"id": "sign", "version": 0, "by": "applicant"}]),
-                json!([]),
-            ),
-            (
-                "invalid_document",
-                json!([{"id": "sign", "version": 1, "by": "applicant", "after": []}]),
-                json!([]),
-            ),
-        ];
-        for (code, step_types, operation_types) in cases {
-            let refusal = document(step_types, operation_types).expect_err(code);
-            assert_eq!(refusal.code, code, "{refusal}");
-        }
-        let refusal = compile_document(&json!({}), &Available::new()).expect_err("empty");
-        assert_eq!(refusal.code, "invalid_document", "{refusal}");
-    }
-
-    /// Steps a and b over one slot, b the outcome, with the given fields merged into each.
-    fn flowing(a: Value, b: Value) -> Value {
-        let mut steps =
-            json!([{"name": "a", "by": "x"}, {"name": "b", "by": "x", "outcome": true}]);
-        for (step, extra) in [(0, a), (1, b)] {
-            if let Value::Object(extra) = extra {
-                steps[step].as_object_mut().expect("step").extend(extra);
-            }
-        }
-        json!({"id": "t", "version": 1, "slots": [{"name": "x", "repeats": true}, {"name": "y"}], "steps": steps})
-    }
-
-    #[test]
-    fn the_derived_order_checks_refuse_by_code() {
-        let needs = |field: &str| json!([{"field": field, "value_type": "text"}]);
-        let makes = |field: &str| json!([{"field": field, "class": "stated"}]);
-        let cases: Vec<(&str, Value, &[&str])> = vec![
-            (
-                "derived_cycle",
-                flowing(
-                    json!({"requires": needs("p"), "produces": makes("q")}),
-                    json!({"requires": needs("q"), "produces": makes("p")}),
-                ),
-                &["a -> b", "b -> a"],
-            ),
-            (
-                "derived_cycle",
-                flowing(
-                    json!({"requires": needs("p"), "supplies": [{"from": "a", "field": "p", "as": "p"}], "produces": makes("p")}),
-                    json!({}),
-                ),
-                &["a -> a"],
-            ),
-            (
-                "unknown_step",
-                flowing(
-                    json!({}),
-                    json!({"requires": needs("p"), "supplies": [{"from": "ghost", "field": "p", "as": "p"}]}),
-                ),
-                &["ghost"],
-            ),
-            (
-                "unknown_supply",
-                flowing(
-                    json!({"produces": makes("p")}),
-                    json!({"requires": needs("p"), "supplies": [{"from": "a", "field": "p", "as": "other"}]}),
-                ),
-                &["does not require"],
-            ),
-            (
-                "unknown_supply",
-                flowing(
-                    json!({"produces": makes("p")}),
-                    json!({"requires": needs("r"), "supplies": [{"from": "a", "field": "q", "as": "r"}]}),
-                ),
-                &["does not produce"],
-            ),
-            (
-                "supply_slot_mismatch",
-                flowing(
-                    json!({"produces": [{"field": "p", "slot": "y", "class": "read"}]}),
-                    json!({"requires": [{"field": "r", "slot": "x", "value_type": "text"}],
-                        "supplies": [{"from": "a", "field": "p", "as": "r"}]}),
-                ),
-                &["about x"],
-            ),
-            (
-                "after_cycle",
-                flowing(
-                    json!({"after": ["b"], "requires": needs("p"), "produces": makes("q")}),
-                    json!({"after": ["a"], "requires": needs("q"), "produces": makes("p")}),
-                ),
-                &[],
-            ),
-            (
-                "rule_cycle",
-                flowing(
-                    json!({"unless": [[{"step": {"name": "b", "done": true}}]], "requires": needs("p")}),
-                    json!({"after": ["a"], "produces": makes("p")}),
-                ),
-                &[],
-            ),
-        ];
-        for (code, document, named) in cases {
-            let refusal = one(document).expect_err(code);
-            assert_eq!(refusal.code, code, "{refusal}");
-            for part in named {
-                assert!(refusal.message.contains(part), "{part} in {refusal}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_step_comes_after_what_it_needs_and_the_order_is_in_the_bytes() {
-        let produces = json!([{"field": "p", "class": "computed"}]);
-        let requires = json!([{"field": "p", "value_type": "text"}]);
-        let derived = one(flowing(
-            json!({"produces": produces.clone()}),
-            json!({"requires": requires.clone()}),
-        ))
-        .expect("compiles");
-        assert_eq!(derived.definition.steps[1].derived_after, vec!["a"]);
-        assert!(derived.definition.steps[0].derived_after.is_empty());
-        let stored: Value =
-            serde_json::from_slice(&derived.operation_type.bytes).expect("stored bytes");
-        assert_eq!(stored["steps"][1]["derived_after"], json!(["a"]));
-
-        let supplied = one(flowing(
-            json!({"produces": produces.clone()}),
-            json!({"requires": json!([{"field": "r", "value_type": "text"}]),
-                "supplies": [{"from": "a", "field": "p", "as": "r"}]}),
-        ))
-        .expect("compiles");
-        assert_eq!(supplied.definition.steps[1].derived_after, vec!["a"]);
-
-        // An `after` already naming the producer leaves nothing to derive.
-        let ordered = one(flowing(
-            json!({"produces": produces}),
-            json!({"after": ["a"], "requires": requires}),
-        ))
-        .expect("compiles");
-        assert!(ordered.definition.steps[1].derived_after.is_empty());
-        let stored: Value =
-            serde_json::from_slice(&ordered.operation_type.bytes).expect("stored bytes");
-        assert!(stored["steps"][1].get("derived_after").is_none());
-
-        // A step that requires one field about two slots is supplied the requirement whose
-        // slot the producer makes the field about.
-        let two_slots = json!([{"field": "r", "slot": "x", "value_type": "text"},
-            {"field": "r", "slot": "y", "value_type": "text"}]);
-        let supplied = one(flowing(
-            json!({"produces": [{"field": "p", "slot": "y", "class": "read"}]}),
-            json!({"requires": two_slots.clone(), "supplies": [{"from": "a", "field": "p", "as": "r"}]}),
-        ))
-        .expect("compiles");
-        assert_eq!(supplied.definition.steps[1].derived_after, vec!["a"]);
-        let refusal = one(flowing(
-            json!({"produces": [{"field": "p", "class": "read"}]}),
-            json!({"requires": two_slots, "supplies": [{"from": "a", "field": "p", "as": "r"}]}),
-        ))
-        .expect_err("no requirement about the operation");
-        assert_eq!(refusal.code, "supply_slot_mismatch", "{refusal}");
-        assert!(refusal.message.contains("about x or y"), "{refusal}");
-    }
-
-    #[test]
-    fn field_names_are_written_canonically_before_the_type_is_stored() {
-        let mut document = json!({"operation_types": [flowing(
-            json!({"produces": [{"field": "Case  Number", "class": "stated"}]}),
-            json!({"requires": [{"field": "CASE number", "value_type": "text"}]}),
-        )]});
-        assert_eq!(
-            named_fields(&document),
-            BTreeSet::from(["CASE number".to_owned(), "Case  Number".to_owned()])
-        );
-        let compiled = |document: &Value| {
-            compile_document(document, &Available::new())
-                .expect("compiles")
-                .operation_types
-                .into_iter()
-                .next()
-                .expect("one type")
-        };
-        // As written, the two names compare unequal and nothing is derived.
-        assert!(compiled(&document).definition.steps[1]
-            .derived_after
-            .is_empty());
-
-        let canonical = BTreeMap::from([("case number".to_owned(), "case number".to_owned())]);
-        write_canonical_field_names(&mut document, &canonical);
-        let type_ = compiled(&document);
-        assert_eq!(type_.definition.steps[1].derived_after, vec!["a"]);
-        let stored: Value = serde_json::from_slice(&type_.operation_type.bytes).expect("bytes");
-        assert_eq!(stored["steps"][1]["derived_after"], json!(["a"]));
-        let steps: Vec<Value> = type_
-            .step_types
-            .iter()
-            .map(|step| serde_json::from_slice(&step.bytes).expect("step bytes"))
-            .collect();
-        assert_eq!(steps[0]["produces"][0]["field"], "case number");
-        assert_eq!(steps[1]["requires"][0]["field"], "case number");
-        assert!(
-            !type_.operation_type.source.contains("CASE"),
-            "{}",
-            type_.operation_type.source
-        );
-    }
-
-    fn ordering(order: Value) -> Result<Document, Refusal> {
-        compile_document(&json!({"source_order": order}), &Available::new())
-    }
-
-    #[test]
-    fn a_source_order_given_alone_is_stored_in_its_order() {
-        let compiled =
-            ordering(json!({"version": 2, "places": ["W-2", "1099-INT"]})).expect("compiles");
-        assert!(compiled.step_types.is_empty() && compiled.operation_types.is_empty());
-        let (stored, order) = compiled.source_order.expect("a source order");
-        assert_eq!((stored.kind, stored.version), ("source_order", 2));
-        assert_eq!(order.places, vec!["W-2", "1099-INT"]);
-        let bytes: Value = serde_json::from_slice(&stored.bytes).expect("stored bytes");
-        assert_eq!(bytes, json!({"version": 2, "places": ["W-2", "1099-INT"]}));
-        // The order is the deployment's: the same places in another order are another digest.
-        let (swapped, _) = ordering(json!({"version": 2, "places": ["1099-INT", "W-2"]}))
-            .expect("compiles")
-            .source_order
-            .expect("a source order");
-        assert_ne!(swapped.digest, stored.digest);
-    }
-
-    #[test]
-    fn the_source_order_checks_refuse_by_code() {
-        let cases = [
-            ("invalid_version", json!({"version": 0, "places": ["W-2"]})),
-            ("invalid_document", json!({"version": 1, "places": []})),
-            ("invalid_document", json!({"version": 1})),
-            (
-                "invalid_document",
-                json!({"version": 1, "places": ["W-2"], "id": "x"}),
-            ),
-            ("invalid_name", json!({"version": 1, "places": [" W-2"]})),
-            (
-                "duplicate_place",
-                json!({"version": 1, "places": ["W-2", "1099", "W-2"]}),
-            ),
-            (
-                "duplicate_place",
-                json!({"version": 1, "places": ["W-2", "w-2"]}),
-            ),
-        ];
-        for (code, order) in cases {
-            let refusal = ordering(order.clone()).expect_err(code);
-            assert_eq!(refusal.code, code, "{order}: {refusal}");
-        }
-        let refusal = compile_document(&json!({}), &Available::new()).expect_err("empty");
-        assert_eq!(refusal.code, "invalid_document");
-    }
-}
+#[path = "definition_tests.rs"]
+mod tests;

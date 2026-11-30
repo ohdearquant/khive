@@ -40,6 +40,23 @@ compared. `operation.define` refuses a step in `after` that the type does not de
 (`unknown_step`), and an empty list or a step named twice (`invalid_document`). The frontier
 reports no finding.
 
+A step or step type may name the document type it acts on (`document_type`), and a slot may name
+the issuer classes whose documents the identity bound to it issues (`issuer_classes`).
+`operation.define` refuses a document type the forms pack has not loaded in the publishing
+namespace (`unknown_document_type`), because document types load before the operation types that
+name them. It also refuses an empty `issuer_classes` (`invalid_document`) and a class given twice,
+by two slots or by one (`duplicate_issuer_class`). `operation.record` takes a `document` record
+(`document_type`, `reference`, `digest`, `issued_by?`, `issued_on?`) and refuses a document type
+that is not loaded where the operation's type is published. When a step that acts on a document
+type is owed, blocked or held and has no act, the frontier reads the requiring lines of that
+type's forms, each from the form revision loaded last. It reports `document_missing` for each
+line that no document record of the required type meets as of the time asked. The item names the
+line, the steps that lead to it, and the supplier: the slot whose `issuer_classes` hold the
+required type's issuer class, with its first bound identity, or else the class alone. An owed act
+of a step that issues the missing type, owed by the same supplier, is carried in the item as
+`issued_by_step` and is not listed again. Once the outcome step is done, no document item is
+reported.
+
 A slot may name the kind and role of what fills it, with an optional qualifier, or be defined by
 a relation to another slot (`defined_by: {relation, slot}`), such as the party that owns what is
 in slot `parcel`. Kinds, roles and relations are the forms pack's terms: the operation pack is
@@ -76,7 +93,7 @@ the decision is named as lapsed; when its subject is gone, the decision is liste
 | `operation.define` | operation types and their step types |
 | `operation.open` | an operation and the bindings known when it opens |
 | `operation.bind` | one binding |
-| `operation.record` | bindings, facts and acts |
+| `operation.record` | bindings, facts, acts and documents |
 | `operation.frontier` | nothing |
 | `operation.check` | nothing |
 | `operation.resolve` | nothing |

@@ -946,3 +946,51 @@ async fn a_field_lists_the_lines_that_state_it_and_a_document_type_is_a_node() {
         "{message}"
     );
 }
+
+/// A document type lists the requiring lines of its forms, each from the revision of that form
+/// loaded last; a type whose forms require nothing lists none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_type_lists_the_requiring_lines_of_its_last_loaded_revision() {
+    let store = Store::with_both().await;
+    let application = store
+        .call(
+            "forms.neighbourhood",
+            json!({"node": "document_type:application"}),
+        )
+        .await;
+    assert_eq!(
+        application["node"]["requires"],
+        json!([{
+            "form": APPLICATION, "revision": "2026-01", "item": "Copy of your identity document",
+            "document_type": IDENTITY_TYPE, "necessity": "required"
+        }]),
+        "{application}"
+    );
+    let identity = store
+        .call(
+            "forms.neighbourhood",
+            json!({"node": format!("document_type:{IDENTITY_TYPE}")}),
+        )
+        .await;
+    assert_eq!(identity["node"]["requires"], json!([]), "{identity}");
+
+    let mut revised = application_form();
+    revised["revision"] = json!("2026-02");
+    revised["source"] = source(4);
+    revised["items"][1] = requiring("Copy of a current identity document", IDENTITY_TYPE);
+    store.load(revised).await;
+    let application = store
+        .call(
+            "forms.neighbourhood",
+            json!({"node": "document_type:application"}),
+        )
+        .await;
+    assert_eq!(
+        application["node"]["requires"],
+        json!([{
+            "form": APPLICATION, "revision": "2026-02", "item": "Copy of a current identity document",
+            "document_type": IDENTITY_TYPE, "necessity": "required"
+        }]),
+        "{application}"
+    );
+}
