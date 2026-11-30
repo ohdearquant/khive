@@ -1709,3 +1709,39 @@ credential absent from the request, the argv and the error; 134 `identity_proof`
 `user`, `user` and `installation` parse, and `Installation`, `app`, an empty string and a boolean are
 refused. Mutation controls stated before they ran: removing the field's default turned 134 and the
 existing actor-row parse test red; accepting `app` as an alias turned 134 red.
+
+## Amendment 26 (2026-11-28): reporting a refused push
+
+**Status**: Proposed (2026-11-28, #6834). The ADR's Accepted status and every amendment above stand unchanged.
+
+After the exact preflight in Amendment 6 item 1 passes, `git.push` reads the porcelain status for
+the requested destination ref. Two flags establish that this call did not move the ref. Both return
+the existing error `remote_refused` with `domain_disposition: "not_committed"`. The response and
+the receipt's result carry `refusal_case`, with one of these two values:
+
+1. **`remote_rejected`**. The destination row starts with `!`, regardless of the push's exit status.
+   The response's `remote_status_line` carries that single porcelain line, including the reason,
+   after credential stripping. The stripper removes userinfo from any URL in the line and every
+   occurrence of the credential this call used. Other output and stderr are excluded.
+2. **`already_at_target`**. The destination row starts with `=` and the push exits zero. The preflight saw a different
+   remote tip, so the remote reached the candidate between the check and the push. The call
+   returns a refusal and omits `remote_status_line`. A preflight that already sees the candidate
+   keeps its own existing `already_at_target` error.
+
+Neither refusal writes a marker. Only the case joins the existing refusal data in the receipt.
+The status line is response-only, including after stripping, and stays out of receipts and logs.
+An unrecognized destination flag, a missing destination row or an unconfirmed outcome remains
+`remote_unknown` with disposition `unknown` and without either diagnostic field. A successful
+update or creation keeps the readback and marker rules of Amendment 6. The public, exhaustive,
+`Copy` Rust type `RemoteError` and its variants stay as published.
+
+Acceptance arms use a stand-in remote for all three cases:
+
+137. A destination rejection returns `remote_refused`, `remote_rejected` and the stripped
+     destination line with its reason. The receipt records the case and the disposition.
+138. A destination already at the candidate after preflight returns `remote_refused` and
+     `already_at_target`, without a status line. Both refusals settle as `not_committed`
+     and leave the marker absent.
+139. A rejection containing URL userinfo and the call's own credential as a bare string preserves
+     the reason while removing both credentials from the response. The persisted receipt and logs contain neither
+     credential nor the status line.
