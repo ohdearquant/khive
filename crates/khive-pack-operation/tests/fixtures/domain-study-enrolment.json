@@ -1,0 +1,103 @@
+{
+  "document": {
+    "operation_types": [
+      {
+        "id": "study-enrolment",
+        "version": 1,
+        "slots": [
+          {
+            "name": "participant"
+          },
+          {
+            "name": "legal-representative",
+            "required": false
+          },
+          {
+            "name": "investigator"
+          },
+          {
+            "name": "site"
+          },
+          {
+            "name": "study"
+          },
+          {
+            "name": "witness",
+            "required": false
+          }
+        ],
+        "steps": [
+          {
+            "name": "participant-signs-consent",
+            "by": "participant",
+            "act": "sign",
+            "unless": [
+              [
+                {
+                  "fact": {
+                    "field": "representative-required-by-age",
+                    "equals": true
+                  }
+                }
+              ]
+            ]
+          },
+          {
+            "name": "representative-signs-consent",
+            "by": "legal-representative",
+            "act": "sign",
+            "activated_by": [
+              [
+                {
+                  "fact": {
+                    "field": "representative-required-by-age",
+                    "equals": true
+                  }
+                }
+              ]
+            ]
+          },
+          {
+            "name": "witness-signs-consent",
+            "by": "witness",
+            "act": "sign",
+            "activated_by": [
+              [
+                {
+                  "fact": {
+                    "field": "participant-cannot-read",
+                    "equals": true
+                  }
+                }
+              ]
+            ]
+          },
+          {
+            "name": "sign-eligibility",
+            "by": "investigator",
+            "act": "sign"
+          },
+          {
+            "name": "issue-enrolment-number",
+            "by": "site",
+            "act": "issue",
+            "outcome": true
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [],
+  "waiting": [
+    {
+      "row": "6892-4.9-10",
+      "item": 11,
+      "reason": "A dated eligibility fact that predates consent needs a temporal finding from operation.check while the frontier stays unchanged."
+    },
+    {
+      "row": "6892-4.9-11",
+      "item": 11,
+      "reason": "The study example supplies no published signing-form subjects for this check, and comparing referenced values requires conflict detection and value-free export."
+    }
+  ]
+}

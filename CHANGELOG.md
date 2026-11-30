@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state a parent of the field. The frontier names the source order and the form revisions it read.
   `operation.define` publishes a `source_order` (`version`, `places`) and refuses a place that is
   not a loaded document type or system (ADR-222 Amendments 1 and 2).
+- `operation.frontier` reports which rule and alternative activated a step, with the record
+  sequences that support it. The evidence appears on the step row and its owed acts (#6894).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision
@@ -56,9 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An operation type may declare the facts it takes as `facts: [{field, slot?, json_type}]`.
   `operation.record` then refuses a fact about an undeclared field or subject as
   `unknown_fact_field` and a value of another JSON type as `fact_json_type_mismatch`, with nothing
-  of the call written. `operation.define` refuses such a type when a rule, requirement or step
-  reads or writes a fact it does not declare, and a field declared twice about one subject as
-  `duplicate_fact`. A type without `facts` keeps the digest it had (ADR-222 Amendment 4).
+  of the call written. A fact whose field differs from a declared one only in case or spacing is
+  refused naming the declared spelling. `operation.define` refuses such a type when a rule,
+  requirement or step reads or writes a fact it does not declare, and a field declared twice about
+  one subject as `duplicate_fact`. A type without `facts` keeps the digest it had (ADR-222
+  Amendment 4).
 - `operation.define` writes the working type graph after each publish: a kg node for each
   operation type, slot, step type and requirement, keyed as ADR-222 Amendment 2 A2.10 gives, with
   `contains` edges between them and `links_to` edges to the forms pack's fields. A node shows the
@@ -91,6 +95,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   null and `form_revisions` is empty (#6948).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
+- The Lean extractor recognizes parent projections across differences in declaration-kind case
+  and surrounding whitespace. A projection back to its own parent retains its reference edge
+  and omits the self-referential parent edge (#6749).
 - The secret gate scores recognized form references using all of their caller-supplied fields.
   This admits ordinary form keys beside a key label while preserving whole-value and URL
   credential checks (#6863).

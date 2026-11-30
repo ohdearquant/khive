@@ -1,0 +1,1082 @@
+{
+  "document": {
+    "step_types": [
+      {
+        "id": "read-parcel-record",
+        "version": 1,
+        "act": "read the parcel record",
+        "by": "officer",
+        "produces": [
+          {
+            "field": "parcel number",
+            "slot": "parcel",
+            "class": "read"
+          }
+        ]
+      }
+    ],
+    "source_order": {
+      "version": 1,
+      "places": [
+        "registry-extract",
+        "parcel-index"
+      ]
+    },
+    "operation_types": [
+      {
+        "id": "new-permit",
+        "version": 1,
+        "slots": [
+          {
+            "name": "officer"
+          },
+          {
+            "name": "parcel",
+            "kind": "parcel",
+            "role": "subject parcel"
+          }
+        ],
+        "steps": [
+          {
+            "name": "read the parcel record",
+            "step_type": {
+              "id": "read-parcel-record",
+              "version": 1
+            }
+          },
+          {
+            "name": "check zoning",
+            "by": "officer",
+            "outcome": true,
+            "requires": [
+              {
+                "field": "parcel number",
+                "slot": "parcel",
+                "value_type": "identifier"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "permit-amendment",
+        "version": 1,
+        "slots": [
+          {
+            "name": "officer"
+          },
+          {
+            "name": "parcel",
+            "kind": "parcel",
+            "role": "subject parcel"
+          }
+        ],
+        "steps": [
+          {
+            "name": "read the parcel record",
+            "step_type": {
+              "id": "read-parcel-record",
+              "version": 1
+            }
+          },
+          {
+            "name": "check zoning",
+            "by": "officer",
+            "outcome": true,
+            "requires": [
+              {
+                "field": "parcel number",
+                "slot": "parcel",
+                "value_type": "identifier"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "row": "6894-1",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "PARCEL-INDEX",
+              "revision": "1",
+              "title": "Parcel index",
+              "source": {
+                "url": "https://forms.example/PARCEL-INDEX.pdf",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "document_type": {
+                "id": "parcel-index",
+                "name": "Parcel index",
+                "system": true
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The identifier assigned to the parcel in the register.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "REGISTRY-EXTRACT",
+              "revision": "1",
+              "title": "Registry extract",
+              "source": {
+                "url": "https://forms.example/REGISTRY-EXTRACT.pdf",
+                "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "document_type": {
+                "id": "registry-extract",
+                "name": "Registry extract",
+                "origin": "third_party"
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The identifier assigned to the parcel in the register.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": "$document"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "step_types": [
+                {
+                  "id": "read-parcel-record",
+                  "version": 2,
+                  "act": "read the revised parcel record",
+                  "by": "officer",
+                  "produces": [
+                    {
+                      "field": "parcel number",
+                      "slot": "parcel",
+                      "class": "read"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "new-permit",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "officer-1"
+              },
+              "parcel": {
+                "kind": "parcel",
+                "key": "parcel-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "act": "read the parcel record"
+                },
+                {}
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-amendment",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "officer-1"
+              },
+              "parcel": {
+                "kind": "parcel",
+                "key": "parcel-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "act": "read the parcel record"
+                },
+                {}
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "new-permit",
+                  "version": 2,
+                  "slots": [
+                    {
+                      "name": "officer"
+                    },
+                    {
+                      "name": "parcel",
+                      "kind": "parcel",
+                      "role": "subject parcel"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "read the parcel record",
+                      "step_type": {
+                        "id": "read-parcel-record",
+                        "version": 2
+                      }
+                    },
+                    {
+                      "name": "check zoning",
+                      "by": "officer",
+                      "outcome": true,
+                      "requires": [
+                        {
+                          "field": "parcel number",
+                          "slot": "parcel",
+                          "value_type": "identifier"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "id": "permit-amendment",
+                  "version": 2,
+                  "slots": [
+                    {
+                      "name": "officer"
+                    },
+                    {
+                      "name": "parcel",
+                      "kind": "parcel",
+                      "role": "subject parcel"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "read the parcel record",
+                      "step_type": {
+                        "id": "read-parcel-record",
+                        "version": 2
+                      }
+                    },
+                    {
+                      "name": "check zoning",
+                      "by": "officer",
+                      "outcome": true,
+                      "requires": [
+                        {
+                          "field": "parcel number",
+                          "slot": "parcel",
+                          "value_type": "identifier"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "new-permit",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "officer-1"
+              },
+              "parcel": {
+                "kind": "parcel",
+                "key": "parcel-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "act": "read the revised parcel record"
+                },
+                {}
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-amendment",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "officer-1"
+              },
+              "parcel": {
+                "kind": "parcel",
+                "key": "parcel-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "act": "read the revised parcel record"
+                },
+                {}
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "row": "6894-2",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "PARCEL-INDEX",
+              "revision": "1",
+              "title": "Parcel index",
+              "source": {
+                "url": "https://forms.example/PARCEL-INDEX.pdf",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "document_type": {
+                "id": "parcel-index",
+                "name": "Parcel index",
+                "system": true
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The identifier assigned to the parcel in the register.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "REGISTRY-EXTRACT",
+              "revision": "1",
+              "title": "Registry extract",
+              "source": {
+                "url": "https://forms.example/REGISTRY-EXTRACT.pdf",
+                "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "document_type": {
+                "id": "registry-extract",
+                "name": "Registry extract",
+                "origin": "third_party"
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The identifier assigned to the parcel in the register.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": "$document"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "new-permit",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "officer-1"
+              },
+              "parcel": {
+                "kind": "parcel",
+                "key": "parcel-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "kind": "act_owed",
+                  "step": "read the parcel record"
+                },
+                {
+                  "kind": "act_blocked",
+                  "step": "check zoning"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "act",
+                "key": "parcel-read",
+                "step": "read the parcel record"
+              },
+              {
+                "kind": "fact",
+                "key": "parcel-number",
+                "field": "parcel number",
+                "value": "P-42",
+                "identity": {
+                  "kind": "parcel",
+                  "key": "parcel-1"
+                }
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "kind": "act_owed",
+                  "step": "check zoning"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "row": "6894-3",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "PARCEL-INDEX",
+              "revision": "1",
+              "title": "Parcel index",
+              "source": {
+                "url": "https://forms.example/PARCEL-INDEX.pdf",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "document_type": {
+                "id": "parcel-index",
+                "name": "Parcel index",
+                "system": true
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The identifier assigned to the parcel in the register.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "REGISTRY-EXTRACT",
+              "revision": "1",
+              "title": "Registry extract",
+              "source": {
+                "url": "https://forms.example/REGISTRY-EXTRACT.pdf",
+                "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "document_type": {
+                "id": "registry-extract",
+                "name": "Registry extract",
+                "origin": "third_party"
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The identifier assigned to the parcel in the register.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        }
+      ],
+      "given": {
+        "bindings": {
+          "officer": {
+            "kind": "person",
+            "key": "officer-1"
+          },
+          "parcel": {
+            "kind": "parcel",
+            "key": "parcel-1"
+          }
+        },
+        "records": [
+          {
+            "kind": "act",
+            "key": "parcel-read",
+            "step": "read the parcel record"
+          }
+        ]
+      },
+      "expected": {
+        "items": [
+          {
+            "kind": "input_missing",
+            "places": [
+              {
+                "document_type": "registry-extract"
+              },
+              {
+                "document_type": "parcel-index"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "row": "6894-9",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "CADASTRAL-ID",
+              "revision": "1",
+              "title": "Existing identifier",
+              "source": {
+                "url": "https://forms.example/CADASTRAL-ID.pdf",
+                "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+              },
+              "document_type": {
+                "id": "existing-identifier",
+                "name": "Existing identifier",
+                "origin": "third_party"
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The identifier assigned to the parcel in the register.",
+                  "value_type": "identifier",
+                  "known_as": [
+                    {
+                      "vocabulary": "permit desk",
+                      "name": "parcel ID"
+                    }
+                  ]
+                }
+              ],
+              "items": [
+                {
+                  "label": "parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "ALTERNATE-PERMIT-ID",
+              "revision": "1",
+              "title": "New identifier",
+              "source": {
+                "url": "https://forms.example/ALTERNATE-PERMIT-ID.pdf",
+                "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+              },
+              "document_type": {
+                "id": "new-identifier",
+                "name": "New identifier",
+                "origin": "third_party"
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "permit number",
+                  "definition": "The identifier assigned to the permit.",
+                  "value_type": "identifier",
+                  "known_as": [
+                    {
+                      "vocabulary": "registry",
+                      "name": "parcel ID"
+                    }
+                  ]
+                }
+              ],
+              "items": [
+                {
+                  "label": "permit number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "permit number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "PERMIT-ID",
+              "revision": "1",
+              "title": "New identifier",
+              "source": {
+                "url": "https://forms.example/PERMIT-ID.pdf",
+                "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "document_type": {
+                "id": "new-identifier",
+                "name": "New identifier",
+                "origin": "third_party"
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "permit number",
+                  "definition": "The identifier assigned to the permit.",
+                  "value_type": "identifier",
+                  "known_as": [
+                    {
+                      "vocabulary": "permit desk",
+                      "name": "parcel ID"
+                    }
+                  ]
+                }
+              ],
+              "items": [
+                {
+                  "label": "permit number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "permit number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "refused": "runtime_error",
+            "message": "invalid input: field \"permit number\" is known in vocabulary \"permit desk\" as \"parcel ID\", which already names field \"parcel number\""
+          }
+        }
+      ]
+    }
+  ],
+  "waiting": [
+    {
+      "row": "6894-4",
+      "item": 4,
+      "reason": "Distinguish an old observed fact from an unknown requirement at the two requested as-of times."
+    },
+    {
+      "row": "6894-5",
+      "item": 5,
+      "reason": "Attach the declared gap code to a matching item and count the unmatched item."
+    },
+    {
+      "row": "6894-6",
+      "item": 5,
+      "reason": "Return variant_undecided and only the common steps while the municipality is unbound."
+    },
+    {
+      "row": "6894-7",
+      "item": 5,
+      "reason": "Fire the rule for either alternative premise and report which one held."
+    },
+    {
+      "row": "6894-8",
+      "item": 5,
+      "reason": "Change one named condition and apply the change to all three rules that reference it."
+    },
+    {
+      "row": "6894-10",
+      "item": 6,
+      "reason": "Report the declared and observed sources together when they disagree."
+    },
+    {
+      "row": "6894-11",
+      "item": 6,
+      "reason": "Keep the original observed source readable after a replay over a larger base supersedes it."
+    },
+    {
+      "row": "6894-12",
+      "item": null,
+      "reason": "withdrawn: ADR-222 Amendment 1 §A1.7 withdraws replay against expected views."
+    },
+    {
+      "row": "6894-13",
+      "item": 12,
+      "reason": "Export the defined bundle and compare its bytes with the input."
+    },
+    {
+      "row": "6894-14",
+      "item": 12,
+      "reason": "Run the full shipped fixture set across all implemented acceptance rows."
+    }
+  ]
+}

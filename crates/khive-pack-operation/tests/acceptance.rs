@@ -328,6 +328,133 @@ async fn the_online_channel_skips_the_submission_and_the_office_owes_the_issue()
 }
 
 #[tokio::test]
+async fn activation_reports_the_first_holding_alternative_and_its_fact_record() {
+    let store = Store::new();
+    let citation = "Filing handbook §4";
+    let document = json!({"operation_types": [{
+        "id": "filing-review", "version": 1, "slots": [{"name": "clerk"}],
+        "steps": [
+            {"name": "review", "by": "clerk", "outcome": true},
+            {"name": "file", "by": "clerk"}
+        ],
+        "rules": [{"step": "review", "action": "activate", "citation": citation, "when": [
+            [{"fact": {"field": "letter", "present": true}}],
+            [{"fact": {"field": "notice", "present": true}}]
+        ]}]
+    }]});
+    let published = store
+        .call(author(), "operation.define", json!({"document": document}))
+        .await;
+    let digest = published["published"][0]["digest"]
+        .as_str()
+        .expect("type digest");
+
+    for (fields, alternative, witness) in [
+        (&["letter"][..], 0, 0),
+        (&["notice"][..], 1, 0),
+        // The first declared alternative wins even when its record arrives last.
+        (&["notice", "letter"][..], 0, 1),
+    ] {
+        let opened = store
+            .call(
+                office(),
+                "operation.open",
+                json!({"type": "filing-review", "bindings": {"clerk": person(PREPARER)}}),
+            )
+            .await;
+        let operation = opened["operation_id"].as_str().expect("operation id");
+        let facts: Vec<Value> = fields
+            .iter()
+            .map(|field| json!({"kind": "fact", "key": field, "field": field, "value": true}))
+            .collect();
+        let recorded = store.record(operation, json!(facts)).await;
+        let sequence = recorded["recorded"][witness]["sequence"]
+            .as_i64()
+            .expect("fact sequence");
+        let expected = json!({"rule": citation, "alternative": alternative, "records": [sequence]});
+        let frontier = store.frontier(operation, json!({})).await;
+        assert_eq!(frontier["type"]["digest"], digest);
+        let steps = frontier["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .collect();
+        for rows in [steps, items_of(&frontier, "act_owed")] {
+            let review = rows
+                .iter()
+                .find(|row| row["step"] == "review")
+                .expect("review");
+            assert_eq!(review["activated"], expected, "{fields:?}: {frontier}");
+            let file = rows.iter().find(|row| row["step"] == "file").expect("file");
+            assert!(file.get("activated").is_none(), "{fields:?}: {frontier}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn inline_activation_cites_only_the_live_records_that_support_its_terms() {
+    let store = Store::new();
+    let document = json!({"operation_types": [{
+        "id": "filing-check", "version": 1, "slots": [{"name": "clerk"}],
+        "status_words": ["invalid", "valid"],
+        "checks": [{"name": "validation", "results": ["invalid", "valid"]}],
+        "reopens": {"invalid": ["inspect"]},
+        "steps": [
+            {"name": "inspect", "by": "clerk"},
+            {"name": "issue", "by": "clerk", "outcome": true, "activated_by": [[
+                {"step": {"name": "inspect", "done": true}},
+                {"check": {"name": "validation", "result": "valid"}},
+                {"observation": {"word": "valid"}},
+                {"fact": {"field": "objection", "present": false}}
+            ]]}
+        ]
+    }]});
+    store
+        .call(author(), "operation.define", json!({"document": document}))
+        .await;
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            json!({"type": "filing-check", "bindings": {"clerk": person(PREPARER)}}),
+        )
+        .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let result = |word: &str, at: &str| {
+        json!({
+            "kind": "observation", "key": word, "word": word, "producer": "registry",
+            "check": "validation", "observed_at": at
+        })
+    };
+    let receipt = store
+        .record(
+            operation,
+            json!([
+                act("first-inspection", "inspect", None),
+                result("invalid", "2026-01-01T00:00:00Z"),
+                result("valid", "2026-01-02T00:00:00Z"),
+                act("second-inspection", "inspect", None)
+            ]),
+        )
+        .await;
+    let frontier = store
+        .frontier(operation, json!({"basis": "recorded"}))
+        .await;
+    let owed = items_of(&frontier, "act_owed");
+    assert_eq!(owed.len(), 1, "{frontier}");
+    assert_eq!(owed[0]["step"], "issue");
+    // The current result is also the matching observation. It precedes the live act
+    // in the stream even though the step term comes first in the rule.
+    assert_eq!(
+        owed[0]["activated"],
+        json!({
+            "rule": null, "alternative": 0,
+            "records": [receipt["recorded"][2]["sequence"], receipt["recorded"][3]["sequence"]]
+        })
+    );
+}
+
+#[tokio::test]
 async fn without_the_online_channel_the_issue_waits_on_the_submission() {
     let store = Store::new();
     let operation = store.opened().await;

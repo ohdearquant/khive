@@ -672,3 +672,39 @@ async fn an_identity_bound_to_two_slots_must_match_each_declared_json_type() {
         .await;
     assert_eq!(replayed(&reply), vec![false], "{reply}");
 }
+
+#[tokio::test]
+async fn a_field_declared_in_another_spelling_is_taken_in_its_canonical_spelling() {
+    let store = Store::new().await;
+    // The declaration and the requirement's term name one field in two spellings, and the type
+    // is defined: define writes the canonical name in both.
+    let operation = store
+        .permit(Some(json!([
+            {"field": "Lien  Status", "json_type": "string"},
+            {"field": NAME, "slot": "office", "json_type": "string"}
+        ])))
+        .await;
+    let refused = store
+        .record_refused(
+            &operation,
+            json!([fact(
+                "lien-as-written",
+                "Lien  Status",
+                json!("clear"),
+                None
+            )]),
+        )
+        .await;
+    assert!(refused.contains("unknown_fact_field"), "{refused}");
+    assert!(
+        refused.contains("permit declares no fact Lien  Status; the declared field is lien status"),
+        "{refused}"
+    );
+    let reply = store
+        .record(
+            &operation,
+            json!([fact("lien-canonical", LIEN, json!("clear"), None)]),
+        )
+        .await;
+    assert_eq!(replayed(&reply), vec![false], "{reply}");
+}
