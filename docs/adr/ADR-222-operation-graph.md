@@ -1937,3 +1937,122 @@ It lands as one pull request in item 11, after this amendment. Arms:
 - A step that a rule does not activate gives no finding.
 - `define` refuses `unknown_step`, an empty `after` and a step named twice; a call giving `type`
   is refused `invalid_params`; a type published before this item keeps its digest.
+
+## Amendment 8 (2026-11-30): item 11, document records and `document_missing`
+
+Serves #6892 section 4.9 row 9:
+
+> | 9 | B, zoning certificate absent | submission is `act_blocked`; the certificate is
+> `document_missing` under the municipality |
+
+with the issue's fixture B (section 4.8): "municipality issues a zoning certificate (precondition
+for submission)" and "`document_missing` whose supplier is a third party; `act_blocked` on
+submission until the certificate exists"; its section 4.5 rows, "`document_missing` | A `requires`
+line has no document instance of the type | the type's issuer class, bound through a slot" and
+"`act_blocked` | A step whose precondition does not hold | names the precondition and *its*
+supplier"; and its section 4.3: "Document instance: a document type, a reference to where the
+bytes live (the store never needs the bytes), a digest, who issued it, its date."
+
+The requiring line is ADR-223's (section 3), and its document type and issuer class are
+ADR-223's (section 1). This amendment adds the slot that an issuer class is bound through (A8.1),
+the `document` record (A8.2), the item (A8.3), the one place where the item stands for an owed
+act (A8.4), and the fixture (A8.5). It changes no sentence of the sections above. ADR-223 section
+3's `forms.check`, which reports nothing for a requiring line, is unchanged.
+
+### A8.1 An issuer class bound through a slot
+
+A slot of an operation type may give `issuer_classes`, a list of issuer classes (ADR-223 section
+1). It states that a document of a type with that issuer class is issued by the identity bound to
+the slot. `define` refuses one class on two slots of the type (`duplicate_issuer_class`) and an
+empty list (`invalid_document`). A class that no loaded document type carries is taken, since a
+type may be loaded later.
+
+### A8.2 The `document` record
+
+`record` takes an item of kind `document`: `{kind, key, observed_at?, document_type, reference,
+digest, issued_by?, issued_on?}`. `reference` says where the bytes live and `digest` is theirs; the
+pack never holds the bytes. `issued_by` is an identity and `issued_on` a date as the caller states
+it. `record` refuses a document type the forms pack has not loaded (`unknown_document_type`). A
+document record applies from its observed time, as every record does (section 9).
+
+### A8.3 `document_missing`
+
+The frontier reads the requiring lines of the document types its steps name. For each asked unit
+without a done act whose step type names a document type, it reads that type's requiring lines,
+from the revision of each of its forms loaded last, and lists the revisions it read in
+`form_revisions`. A requiring line is met when a `document` record of the line's document type
+applies. Each line not met gives one item for the operation, however many steps name the type:
+
+`{kind: "document_missing", document_type, line: {form, revision, item, necessity}, steps,
+supplier}`
+
+- `steps` names every step whose unit led the frontier to the line.
+- `supplier` is `{slot, identity}` for the slot whose `issuer_classes` holds the document type's
+  issuer class, without `identity` while the slot is unbound. When no slot holds it, or the type
+  has no issuer class, `supplier` is `{issuer_class}`, which may be null.
+- `necessity` is the line's own, returned for the caller to sort. Every requiring line gives the
+  item, as `input_missing` is given for every required input.
+- `group_by="supplier"` groups the item under its supplier.
+
+A document record does not make any step done, and an act does not meet a line.
+
+### A8.4 A missing document that a step of the operation issues
+
+The issue gives both an issue step by the municipality and a requiring line for its certificate,
+and row 9 lists two items, `act_blocked` and `document_missing`, with no `act_owed`. The issue is
+silent on whether the issue step's `act_owed` is listed beside `document_missing`, and this
+amendment chooses not to list it.
+
+When the missing document's type is the document type of a step of the operation whose unit gives
+`act_owed`, and that unit's identity is the supplier's, the frontier lists `document_missing` alone
+and gives it `issued_by_step: {step, identity}`. The `act_owed` item is folded into it and not
+listed a second time. Nothing else changes: the step's row in `steps` still reads `owed`, the unit
+still counts wherever an owed unit counts, and the item is grouped under the same supplier the
+`act_owed` would have been. A unit that gives `act_blocked` or `input_missing` is never folded.
+Once a document record of the type applies, the line is met and the unit's `act_owed` is listed
+again until its act.
+
+Submission is blocked by section 4's precondition `after`, unchanged: the submit step comes after
+the issue step and gives `act_blocked` with `waits_on` naming the issue step and its supplier, the
+municipality. The issue's "until the certificate exists" is read as that step being done. A
+`document` record alone does not release it.
+
+### A8.5 The fixture
+
+Fixture B gains the step `submit-application`, by `applicant`, after `issue-zoning-certificate`.
+`fill-application` and `submit-application` name the document type `building-permit-application`,
+whose form carries one requiring line for `zoning-certificate`. `issue-zoning-certificate` names
+`zoning-certificate`, whose issuer class is `municipality`. The `municipality` slot gives
+`issuer_classes: ["municipality"]`.
+
+### A8.6 Digests, admission and landing
+
+`issuer_classes` is left out of the bytes when absent, so a type published before this item keeps
+its digest. No verb is added. `record` gains the `document` item. `define` gains
+`duplicate_issuer_class`, and `record` gains `unknown_document_type`. The new frontier item is
+`document_missing`, with `issued_by_step`. The forms pack gains one output: `forms.neighbourhood`
+on a `document_type:<id>` node lists `requires`, one row per requiring line of the revision loaded
+last of each form the type contains, `{form, revision, item, document_type, necessity}`. That
+changes a published read, so it carries a CHANGELOG line and an update to the verb's description.
+The working graph gains no node or edge.
+
+It lands as one pull request in item 11, after this amendment. Arms:
+
+- #6892 section 4.9 row 9 on fixture B, with the application filled and the drawings and the letter
+  done: the items include `act_blocked` on `submit-application` waiting on
+  `issue-zoning-certificate` with the municipality as supplier, and `document_missing` for
+  `zoning-certificate` with the municipality as supplier and `issued_by_step` naming
+  `issue-zoning-certificate`; no `act_owed` names `issue-zoning-certificate`, whose row in `steps`
+  reads `owed`.
+- A `document` record of `zoning-certificate`: `document_missing` goes, and `act_owed` for the
+  issue step is listed. The issue act then recorded: `submit-application` is owed.
+- The issue act recorded with no document: the step is done, `document_missing` stays without
+  `issued_by_step`, and `submit-application` is owed.
+- A document of another type meets nothing; an `as_of` before the document's observed time gives
+  `document_missing` again.
+- The `municipality` slot unbound: the supplier names the slot without an identity, and the issue
+  unit gives `slot_unbound` and is not folded. No slot holding the class: `supplier:
+  {issuer_class: "municipality"}`.
+- Two steps naming the application type give one item whose `steps` names both.
+- `record` refuses `unknown_document_type` with nothing written; `define` refuses
+  `duplicate_issuer_class` and an empty list; a type published before this item keeps its digest.
