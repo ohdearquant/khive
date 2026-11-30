@@ -5,10 +5,12 @@ use serde_json::{json, Value};
 
 use crate::{micros_to_iso, KhiveRuntime, NamespaceToken, RuntimeError};
 
+use super::counts::event_counts_storage_error;
 use super::parsing::parse_handler_params;
 
 impl KhiveRuntime {
-    /// Read the brain debug event projection through the authorized token.
+    /// Implements the JSON wire contract for the Brain pack's `brain.events` subhandler.
+    /// Its public `Value` signature serves the cross-crate handler as an untyped wire interface.
     pub async fn read_brain_events(
         &self,
         token: &NamespaceToken,
@@ -22,7 +24,6 @@ impl KhiveRuntime {
         let p: EventsParams = parse_handler_params(params).map_err(RuntimeError::InvalidInput)?;
 
         let limit = p.limit.unwrap_or(20).min(100);
-        let ns = token.namespace().as_str().to_string();
 
         let store = self.events(token)?;
         let filter = EventFilter {
@@ -36,11 +37,10 @@ impl KhiveRuntime {
             ],
             ..EventFilter::default()
         };
-        let _ = ns;
         let page = store
             .query_events(filter, PageRequest { offset: 0, limit })
             .await
-            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+            .map_err(event_counts_storage_error)?;
 
         let events: Vec<Value> = page
             .items
@@ -68,9 +68,10 @@ impl KhiveRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Namespace;
-    use khive_storage::Event;
+    use crate::{Namespace, RuntimeConfig};
+    use khive_storage::{Event, StorageError};
     use khive_types::{EventKind, EventOutcome, SubstrateKind};
+    use std::time::Duration;
     use uuid::Uuid;
 
     fn event(id: u128, verb: &str, kind: EventKind) -> Event {
@@ -300,5 +301,84 @@ mod tests {
                 "recent EventsParams refusal for {params}: {result:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn recent_events_keep_storage_timeout() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        let _store = runtime.events(&token).unwrap();
+        let error = khive_storage::scope_request_read_deadline(
+            Duration::ZERO,
+            runtime.read_brain_events(&token, json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RuntimeError::Storage(StorageError::Timeout { operation })
+                    if operation.as_ref() == "query_events"
+            ),
+            "the recent store read must preserve its timeout: {error:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recent_events_keep_storage_admission_timeout() {
+        let dir = crate::test_process::private_tempdir_builder()
+            .tempdir()
+            .unwrap();
+        let runtime = KhiveRuntime::new_for_test(RuntimeConfig {
+            db_path: Some(dir.path().join("recent-events.db")),
+            events_split: None,
+            ..RuntimeConfig::no_embeddings()
+        })
+        .unwrap();
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        let _store = runtime.events(&token).unwrap();
+        let pool = runtime.backend().pool();
+        let _readers: Vec<_> = (0..pool.config().max_readers)
+            .map(|_| pool.reader().unwrap())
+            .collect();
+        let error = runtime
+            .read_brain_events(&token, json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                RuntimeError::Storage(StorageError::AdmissionTimeout {
+                    operation,
+                    timeout_ms,
+                    pool_identity: Some(_),
+                }) if operation.as_ref() == "query_events"
+                    && u128::from(*timeout_ms) == pool.config().checkout_timeout.as_millis()
+            ),
+            "the recent store read must preserve its admission timeout: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_events_keep_other_storage_failure_as_invalid_input() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        let _store = runtime.events(&token).unwrap();
+        runtime
+            .backend()
+            .pool()
+            .writer()
+            .unwrap()
+            .autocommit(|conn| conn.execute_batch("DROP TABLE events").map_err(Into::into))
+            .unwrap();
+        let error = runtime
+            .read_brain_events(&token, json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, RuntimeError::InvalidInput(message)
+                if message.contains("query_events") && message.contains("no such table: events")),
+            "the recent store read must keep its existing driver error mapping: {error:?}"
+        );
     }
 }

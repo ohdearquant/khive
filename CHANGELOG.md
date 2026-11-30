@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rust channel adapters can implement `Channel::poll_page_with_interruption` to return a
+  settled page and its interruption together in a `ChannelPollAttempt`. The default
+  implementation delegates to `poll_page` (#6779).
+- Rust hosts can clone a `ChannelRegistry`, use `try_register` to receive a
+  `DuplicateChannelRegistration` error, and combine registries with `with_registrations`.
+  The runtime exposes `ChannelSendRoutes::with_registrations`, `ChannelConfigValidators::with_registrations`,
+  `channel_send::NODE_ADDRESS_PREFIX` and `channel_send::builtin_address_prefix` (#6753).
+- `brain.auto_feedback` accepts up to 100 judgments in `items` and commits them in one transaction.
+  Receipts follow input order. Batch policies authorize the envelope and each item. Member storage
+  failures report their position before a write or after confirmed rollback (#6800).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores
@@ -89,6 +99,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
   renewal (#6563).
+- Writer attempt logging allows up to 64 MiB of `writer_attempt` rows in each
+  freshly created regular sink file. Loss summaries include omitted attempts, and
+  graceful close attempts to write any pending summary (#6770).
+- Field-limited Knowledge vector purges seek each distinct model-key spelling once on the
+  provenance primary key, then delete same-namespace provenance using indexed model and
+  subject keys (#6781, #6801).
+
+### Fixed
+
+- An indexing failure during keyed entity creation could briefly expose the entity or key
+  claim. The entity, key claim, and required indexes now commit together (#6879).
+- After an IMAP body fetch times out, the daemon delivers and durably checkpoints the
+  settled prefix, then retries from the timed-out UID. The existing error messages in
+  `comm.health` and poll failure events include the UID and UIDVALIDITY (#6779).
+- `operation.record` refuses a call of more than 1000 items as `too_many_items`, and a fact whose
+  value is more than 8192 bytes as JSON as `fact_value_too_large`. A refused call records nothing
+  (#6899).
 
 ### Breaking (Rust crates)
 

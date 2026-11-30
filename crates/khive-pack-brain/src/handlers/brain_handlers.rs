@@ -43,6 +43,149 @@ fn parse_local_factor(raw: Option<&Value>) -> Result<Option<f64>, RuntimeError> 
     Ok(Some(number))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedbackParams {
+    #[serde(rename = "id", alias = "target_id")]
+    target_id: String,
+    signal: String,
+    served_by_profile_id: Option<String>,
+    serve_attribution: Option<ServeAttribution>,
+    section_signals: Option<serde_json::Value>,
+    // ADR-081 §6: scorer provenance, additive and optional. Must be
+    // supplied together (validated just below) — one without the other
+    // is rejected rather than silently coerced.
+    scorer_run_id: Option<String>,
+    serve_ledger_id: Option<String>,
+    // Auto-feedback retains the serving query and candidate list. A direct
+    // feedback call can omit both when it has no recall context.
+    query: Option<String>,
+    candidate_ids: Option<Vec<String>>,
+}
+
+pub(super) struct CheckedFeedback {
+    params: FeedbackParams,
+    started: Instant,
+    target: uuid::Uuid,
+    signal: &'static str,
+    is_gated_implicit: bool,
+    target_substrate: khive_types::SubstrateKind,
+    serve_attribution: ServeAttribution,
+}
+
+pub(super) enum FeedbackPlan {
+    Ready(Value),
+    Write(Box<FeedbackWritePlan>),
+}
+
+pub(super) struct FeedbackWritePlan {
+    pub(super) write: crate::persist::FeedbackEventWrite,
+    pub(super) receipt: FeedbackReceipt,
+}
+
+pub(super) struct FeedbackReceipt {
+    pub(super) effective_profile: Option<String>,
+    signal: &'static str,
+    target: uuid::Uuid,
+    scorer_run_id: Option<String>,
+    serve_ledger_id: Option<String>,
+    serve_attribution: ServeAttribution,
+}
+
+impl FeedbackReceipt {
+    pub(super) fn result(self, event: Option<Event>) -> Value {
+        let Self {
+            effective_profile,
+            signal,
+            target,
+            scorer_run_id,
+            serve_ledger_id,
+            serve_attribution,
+        } = self;
+        match event {
+            Some(event) => json!({
+                "emitted": true,
+                "event_id": event.id.to_string(),
+                "verb": "brain.feedback",
+                "signal": signal,
+                "target_id": target.to_string(),
+                "served_by_profile_id": effective_profile,
+                "serve_attribution": serve_attribution,
+            }),
+            None => json!({
+                "emitted": false,
+                "deduped": true,
+                "verb": "brain.feedback",
+                "signal": signal,
+                "target_id": target.to_string(),
+                "serve_ledger_id": serve_ledger_id,
+                "scorer_run_id": scorer_run_id,
+                "served_by_profile_id": effective_profile.as_deref(),
+                "serve_attribution": serve_attribution,
+            }),
+        }
+    }
+}
+
+pub(super) enum FeedbackPlanningSource<'a> {
+    Live(&'a BrainPack),
+    Transaction {
+        state: &'a khive_brain_core::BrainState,
+        writer: &'a mut dyn khive_storage::SqlWriter,
+        started: Instant,
+    },
+}
+
+impl FeedbackPlanningSource<'_> {
+    pub(super) fn member_started(&self, checked_at: Instant) -> Instant {
+        match self {
+            Self::Live(_) => checked_at,
+            Self::Transaction { started, .. } => *started,
+        }
+    }
+
+    fn with_state<T>(&self, f: impl FnOnce(&khive_brain_core::BrainState) -> T) -> T {
+        match self {
+            Self::Live(pack) => f(&pack.state.lock().unwrap()),
+            Self::Transaction { state, .. } => f(state),
+        }
+    }
+
+    pub(super) async fn resolve_ledger(
+        &mut self,
+        serve_ledger_id: &str,
+        scorer_run_id: &str,
+        namespace: &str,
+        target_id: &str,
+        requested_profile_id: Option<&str>,
+    ) -> Result<crate::serve_ledger::ServeLedgerResolution, RuntimeError> {
+        match self {
+            Self::Live(pack) => {
+                crate::serve_ledger::resolve(
+                    pack.runtime.sql().as_ref(),
+                    serve_ledger_id,
+                    scorer_run_id,
+                    namespace,
+                    target_id,
+                    requested_profile_id,
+                )
+                .await
+            }
+            Self::Transaction { writer, .. } => {
+                crate::serve_ledger::resolve_on_reader(
+                    &mut **writer,
+                    serve_ledger_id,
+                    scorer_run_id,
+                    namespace,
+                    target_id,
+                    requested_profile_id,
+                )
+                .await
+            }
+        }
+    }
+}
+
 // ── BrainPack handler impl ────────────────────────────────────────────────────
 
 impl BrainPack {
@@ -641,11 +784,10 @@ impl BrainPack {
     /// `binding` | `default`) so event payloads can record call-site
     /// discipline separately from attribution (#1016).
     pub(super) fn resolve_effective_feedback_profile(
-        &self,
+        state: &khive_brain_core::BrainState,
         token: &NamespaceToken,
         explicit: Option<&str>,
     ) -> Result<(String, &'static str), RuntimeError> {
-        let state = self.state.lock().unwrap();
         if let Some(profile_id) = explicit {
             if state.profiles.contains_key(profile_id) {
                 return Ok((profile_id.to_string(), "explicit"));
@@ -666,10 +808,9 @@ impl BrainPack {
     }
 
     pub(super) fn validate_feedback_serving_profile(
-        &self,
+        state: &khive_brain_core::BrainState,
         profile_id: &str,
     ) -> Result<(), RuntimeError> {
-        let state = self.state.lock().unwrap();
         match state.profiles.get(profile_id) {
             None => Err(RuntimeError::NotFound(format!(
                 "serving profile {:?} not found in profile registry",
@@ -704,32 +845,23 @@ impl BrainPack {
         originating_verb: &'static str,
         registry: &VerbRegistry,
     ) -> Result<Value, RuntimeError> {
-        let feedback_start = Instant::now();
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct FeedbackParams {
-            #[serde(rename = "id", alias = "target_id")]
-            target_id: String,
-            signal: String,
-            served_by_profile_id: Option<String>,
-            serve_attribution: Option<ServeAttribution>,
-            section_signals: Option<serde_json::Value>,
-            // ADR-081 §6: scorer provenance, additive and optional. Must be
-            // supplied together (validated just below) — one without the other
-            // is rejected rather than silently coerced.
-            scorer_run_id: Option<String>,
-            serve_ledger_id: Option<String>,
-            // #1509 cheap-half: `brain.auto_feedback` receives the serving `query`
-            // and the full `results` list. Persisting what
-            // already arrives (emission-side only, no new join) unblocks
-            // "what else was on the candidate list this feedback was chosen
-            // from" without requiring the full RecallExecuted-linkage gap
-            // (#807's harder half) to close first. Both optional so a direct
-            // `brain.feedback` caller (no serving context) is unaffected.
-            query: Option<String>,
-            candidate_ids: Option<Vec<String>>,
+        let checked = self
+            .check_feedback(token, params, originating_verb, registry)
+            .await?;
+        match self.plan_feedback(token, checked, originating_verb).await? {
+            FeedbackPlan::Ready(result) => Ok(result),
+            FeedbackPlan::Write(plan) => self.commit_feedback(token, *plan).await,
         }
+    }
+
+    pub(super) async fn check_feedback(
+        &self,
+        token: &NamespaceToken,
+        params: Value,
+        originating_verb: &'static str,
+        registry: &VerbRegistry,
+    ) -> Result<CheckedFeedback, RuntimeError> {
+        let started = Instant::now();
         let p: FeedbackParams = parse_handler_params(params).map_err(RuntimeError::InvalidInput)?;
 
         // ADR-081 §6: together-or-rejected. Absent-both is the unchanged,
@@ -821,7 +953,7 @@ impl BrainPack {
         // explicit negative knowledge. Only the former may use the historical
         // binding/default resolver. Legacy callers that send only a profile id
         // remain attributed without needing the new marker.
-        let mut serve_attribution = p.serve_attribution.unwrap_or_else(|| {
+        let serve_attribution = p.serve_attribution.unwrap_or_else(|| {
             if p.served_by_profile_id.is_some() {
                 ServeAttribution::Profile
             } else {
@@ -843,6 +975,48 @@ impl BrainPack {
             _ => {}
         }
 
+        Ok(CheckedFeedback {
+            params: p,
+            started,
+            target,
+            signal,
+            is_gated_implicit,
+            target_substrate,
+            serve_attribution,
+        })
+    }
+
+    pub(super) async fn plan_feedback(
+        &self,
+        token: &NamespaceToken,
+        checked: CheckedFeedback,
+        originating_verb: &'static str,
+    ) -> Result<FeedbackPlan, RuntimeError> {
+        Self::plan_feedback_from(
+            token,
+            checked,
+            originating_verb,
+            FeedbackPlanningSource::Live(self),
+        )
+        .await
+    }
+
+    pub(super) async fn plan_feedback_from(
+        token: &NamespaceToken,
+        checked: CheckedFeedback,
+        originating_verb: &'static str,
+        mut context: FeedbackPlanningSource<'_>,
+    ) -> Result<FeedbackPlan, RuntimeError> {
+        let CheckedFeedback {
+            params: p,
+            started,
+            target,
+            signal,
+            is_gated_implicit,
+            target_substrate,
+            mut serve_attribution,
+        } = checked;
+        let started = context.member_started(started);
         // Compute the effective serving profile (known explicit, else a matching
         // actor+namespace binding; only an omitted ID may use the system default
         // — #697, #1851), unless the
@@ -855,8 +1029,13 @@ impl BrainPack {
             if serve_attribution == ServeAttribution::Unattributed {
                 (None, "serve_unattributed")
             } else {
-                let (profile_id, resolution) = self
-                    .resolve_effective_feedback_profile(token, p.served_by_profile_id.as_deref())?;
+                let (profile_id, resolution) = context.with_state(|state| {
+                    Self::resolve_effective_feedback_profile(
+                        state,
+                        token,
+                        p.served_by_profile_id.as_deref(),
+                    )
+                })?;
                 (Some(profile_id), resolution)
             };
 
@@ -869,10 +1048,10 @@ impl BrainPack {
         // A null ledger accounting key may suppress a fold, but it cannot
         // make an invalid caller-resolved profile a valid request.
         if let Some(profile_id) = effective_profile.as_deref() {
-            self.validate_feedback_serving_profile(profile_id)?;
+            context
+                .with_state(|state| Self::validate_feedback_serving_profile(state, profile_id))?;
         }
 
-        let sql = self.runtime.sql();
         let now_us = Utc::now().timestamp_micros();
 
         // ADR-081 §6: when both scorer_run_id and serve_ledger_id are supplied,
@@ -882,9 +1061,8 @@ impl BrainPack {
         if let (Some(scorer_run_id), Some(serve_ledger_id)) =
             (p.scorer_run_id.as_deref(), p.serve_ledger_id.as_deref())
         {
-            let (already_graded, accounting_profile_id, ledger_attribution) =
-                match crate::serve_ledger::resolve(
-                    sql.as_ref(),
+            let (already_graded, accounting_profile_id, ledger_attribution) = match context
+                .resolve_ledger(
                     serve_ledger_id,
                     scorer_run_id,
                     token.namespace().as_str(),
@@ -892,19 +1070,19 @@ impl BrainPack {
                     p.served_by_profile_id.as_deref(),
                 )
                 .await?
-                {
-                    crate::serve_ledger::ServeLedgerResolution::NotFound => {
-                        return Err(RuntimeError::NotFound(format!(
-                            "serve_ledger_id {:?} not found",
-                            serve_ledger_id
-                        )));
-                    }
-                    crate::serve_ledger::ServeLedgerResolution::Found {
-                        already_graded,
-                        accounting_profile_id,
-                        serve_attribution: ledger_attribution,
-                    } => (already_graded, accounting_profile_id, ledger_attribution),
-                };
+            {
+                crate::serve_ledger::ServeLedgerResolution::NotFound => {
+                    return Err(RuntimeError::NotFound(format!(
+                        "serve_ledger_id {:?} not found",
+                        serve_ledger_id
+                    )));
+                }
+                crate::serve_ledger::ServeLedgerResolution::Found {
+                    already_graded,
+                    accounting_profile_id,
+                    serve_attribution: ledger_attribution,
+                } => (already_graded, accounting_profile_id, ledger_attribution),
+            };
 
             if let Some(accounting_profile_id) = accounting_profile_id {
                 if serve_attribution == ServeAttribution::Unattributed {
@@ -931,7 +1109,7 @@ impl BrainPack {
             }
 
             if already_graded {
-                return Ok(json!({
+                return Ok(FeedbackPlan::Ready(json!({
                     "emitted": false,
                     "deduped": true,
                     "verb": "brain.feedback",
@@ -941,14 +1119,15 @@ impl BrainPack {
                     "scorer_run_id": scorer_run_id,
                     "served_by_profile_id": effective_profile.as_deref(),
                     "serve_attribution": serve_attribution,
-                }));
+                })));
             }
         }
 
         // Validate the profile that will actually receive the fold, after the
         // ledger has supplied its authoritative accounting_profile_id.
         if let Some(profile_id) = effective_profile.as_deref() {
-            self.validate_feedback_serving_profile(profile_id)?;
+            context
+                .with_state(|state| Self::validate_feedback_serving_profile(state, profile_id))?;
         }
 
         if effective_profile.is_none() && !is_gated_implicit {
@@ -1010,7 +1189,7 @@ impl BrainPack {
         // ADR-081 §2: the bounded-mass fold gate applies only to implicit
         // signals. Explicit/correction signals are never gated (they are the
         // clamp's own comparator, ADR-081 §1).
-        let duration_us = feedback_start.elapsed().as_micros().max(1) as i64;
+        let duration_us = started.elapsed().as_micros().max(1) as i64;
         let event = Event::new(
             token.namespace().as_str().to_string(),
             "brain.feedback",
@@ -1050,7 +1229,29 @@ impl BrainPack {
             crate::persist::FeedbackEventWrite::Direct(event)
         };
 
-        let event: Event = if let Some(serving_profile_owned) = effective_profile.clone() {
+        Ok(FeedbackPlan::Write(Box::new(FeedbackWritePlan {
+            write: event_write,
+            receipt: FeedbackReceipt {
+                effective_profile,
+                signal,
+                target,
+                scorer_run_id: p.scorer_run_id,
+                serve_ledger_id: p.serve_ledger_id,
+                serve_attribution,
+            },
+        })))
+    }
+
+    pub(super) async fn commit_feedback(
+        &self,
+        token: &NamespaceToken,
+        plan: FeedbackWritePlan,
+    ) -> Result<Value, RuntimeError> {
+        let FeedbackWritePlan {
+            write: event_write,
+            receipt,
+        } = plan;
+        let event: Event = if let Some(serving_profile_owned) = receipt.effective_profile.clone() {
             // #1592: profile existence/lifecycle was already fast-path-checked
             // above under the warm-state lock; `persist_feedback_state_mutation`
             // repeats that check against the authoritative rebased snapshot
@@ -1081,17 +1282,7 @@ impl BrainPack {
             )
             .await?;
             let Some(event) = event else {
-                return Ok(json!({
-                    "emitted": false,
-                    "deduped": true,
-                    "verb": "brain.feedback",
-                    "signal": signal,
-                    "target_id": target.to_string(),
-                    "serve_ledger_id": p.serve_ledger_id,
-                    "scorer_run_id": p.scorer_run_id,
-                    "served_by_profile_id": effective_profile.as_deref(),
-                    "serve_attribution": serve_attribution,
-                }));
+                return Ok(receipt.result(None));
             };
 
             // lattice-router: build the context vector from the now-published live
@@ -1166,7 +1357,7 @@ impl BrainPack {
             // this sentinel is an atomic-unit routing key only and can never be
             // mistaken for a registered serving profile.
             let outcome = crate::fold_gate::apply_fold_gate_and_append_event(
-                sql.as_ref(),
+                self.runtime.sql().as_ref(),
                 &namespace,
                 attribution,
                 "__unattributed__",
@@ -1200,31 +1391,13 @@ impl BrainPack {
                 // a partially-failed prior attempt, since a failed attempt
                 // rolls back its claim too.
                 crate::fold_gate::GateAndAppendOutcome::Deduped => {
-                    return Ok(json!({
-                        "emitted": false,
-                        "deduped": true,
-                        "verb": "brain.feedback",
-                        "signal": signal,
-                        "target_id": target.to_string(),
-                        "serve_ledger_id": p.serve_ledger_id,
-                        "scorer_run_id": p.scorer_run_id,
-                        "served_by_profile_id": effective_profile.as_deref(),
-                        "serve_attribution": serve_attribution,
-                    }));
+                    return Ok(receipt.result(None));
                 }
                 crate::fold_gate::GateAndAppendOutcome::Applied(result) => result.event,
             }
         };
 
-        Ok(json!({
-            "emitted": true,
-            "event_id": event.id.to_string(),
-            "verb": "brain.feedback",
-            "signal": signal,
-            "target_id": target.to_string(),
-            "served_by_profile_id": effective_profile,
-            "serve_attribution": serve_attribution,
-        }))
+        Ok(receipt.result(Some(event)))
     }
 
     // ── brain.record_serve ────────────────────────────────────────────────

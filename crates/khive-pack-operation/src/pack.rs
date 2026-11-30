@@ -96,7 +96,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts and observations to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed.",
+        description: "Append bindings, facts, acts and observations to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -499,6 +499,14 @@ fn prepare(
     })
 }
 
+/// Items one `operation.record` call takes. Every item is parsed and checked against the pinned
+/// type before the write unit opens, so this bounds the work and the unit of one call.
+pub(crate) const MAX_RECORD_ITEMS: usize = 1000;
+
+/// Bytes a fact's value may hold, measured as its compact JSON. A fact is stored whole and read
+/// back by every frontier of its operation.
+pub(crate) const MAX_FACT_VALUE_BYTES: usize = 8192;
+
 fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, RuntimeError> {
     let Some(object) = value.as_object() else {
         return Err(params.invalid(format!("items[{index}] must be an object")));
@@ -558,14 +566,29 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
                 params.invalid(format!("items[{index}]: a binding needs an identity"))
             })?,
         },
-        "fact" => Payload::Fact {
-            field: name("field")?,
-            value: object
+        "fact" => {
+            let field = name("field")?;
+            let value = object
                 .get("value")
                 .cloned()
-                .ok_or_else(|| params.invalid(format!("items[{index}]: a fact needs a value")))?,
-            identity,
-        },
+                .ok_or_else(|| params.invalid(format!("items[{index}]: a fact needs a value")))?;
+            let bytes = serde_json::to_vec(&value)
+                .map_err(|e| params.invalid(format!("items[{index}].value: {e}")))?
+                .len();
+            if bytes > MAX_FACT_VALUE_BYTES {
+                return Err(params.refused(Refusal::new(
+                    "fact_value_too_large",
+                    format!(
+                        "items[{index}].value is {bytes} bytes as JSON; a fact value holds at most {MAX_FACT_VALUE_BYTES}"
+                    ),
+                )));
+            }
+            Payload::Fact {
+                field,
+                value,
+                identity,
+            }
+        }
         "observation" => {
             if observed_at_us.is_none() {
                 return Err(
@@ -1046,6 +1069,15 @@ impl OperationPack {
             Some(_) => return Err(params.invalid("items must be an array")),
             None => return Err(params.invalid("items is required")),
         };
+        if items.len() > MAX_RECORD_ITEMS {
+            return Err(params.refused(Refusal::new(
+                "too_many_items",
+                format!(
+                    "operation.record was given {} items; one call takes at most {MAX_RECORD_ITEMS}",
+                    items.len()
+                ),
+            )));
+        }
         let prepared = items
             .iter()
             .enumerate()

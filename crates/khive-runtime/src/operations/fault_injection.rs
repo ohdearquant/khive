@@ -5,16 +5,83 @@ std::thread_local! {
 }
 
 #[cfg(any(test, feature = "fault-injection"))]
+type VectorFaultCounter = std::sync::Arc<std::sync::Mutex<Option<usize>>>;
+
+#[cfg(any(test, feature = "fault-injection"))]
 std::thread_local! {
-    pub(super) static VECTOR_FAIL_AFTER: std::cell::Cell<Option<usize>> =
-        const { std::cell::Cell::new(None) };
+    static VECTOR_FAIL_AFTER: VectorFaultCounter = Default::default();
 }
 
-/// Arm the count-targetable vector-INSERT fault: let `n` inserts succeed, then fail
-/// the next one. See docs/operations.md#fault-injection-static-state.
+/// Arm the count-targetable vector-INSERT fault: let `n` inserts pass, then fail
+/// the next one. Atomic creates carry this caller's counter to their writer.
 #[cfg(any(test, feature = "fault-injection"))]
 pub fn arm_vector_fail_after(n: usize) {
-    VECTOR_FAIL_AFTER.with(|cell| cell.set(Some(n)));
+    VECTOR_FAIL_AFTER.with(|counter| *counter.lock().unwrap() = Some(n));
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn take_vector_step(counter: &VectorFaultCounter) -> bool {
+    let mut remaining = counter.lock().unwrap();
+    match *remaining {
+        Some(0) => {
+            *remaining = None;
+            true
+        }
+        Some(n) => {
+            *remaining = Some(n - 1);
+            false
+        }
+        None => false,
+    }
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+pub(super) fn consume_counted_vector_fault() -> bool {
+    VECTOR_FAIL_AFTER.with(take_vector_step)
+}
+
+/// Only keyed legacy entity plans carry these test hooks. Check them on the
+/// writer after the claim guard succeeds, immediately before the matching DML.
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Debug, Clone)]
+pub(crate) struct KeyedIndexFaults {
+    namespace: String,
+    vector_count: usize,
+    counter: VectorFaultCounter,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl KeyedIndexFaults {
+    const VECTOR_INSERT: &str = "entity-finalizer-vector-insert";
+
+    pub(super) fn new(namespace: &str, statements: &[crate::atomic_plan::PlanStatement]) -> Self {
+        let vector_count = statements
+            .iter()
+            .filter(|s| s.statement.label.as_deref() == Some(Self::VECTOR_INSERT))
+            .count();
+        Self {
+            namespace: namespace.to_owned(),
+            vector_count,
+            counter: VECTOR_FAIL_AFTER.with(Clone::clone),
+        }
+    }
+
+    pub(crate) fn failure_before(&self, label: Option<&str>) -> Option<&'static str> {
+        match label? {
+            "fts-insert-fts_entities" if consume_fts_fail_fault(&self.namespace) => {
+                Some("injected FTS failure")
+            }
+            Self::VECTOR_INSERT
+                if self.vector_count == 1 && consume_vector_fail_fault(&self.namespace) =>
+            {
+                Some("injected vector failure")
+            }
+            Self::VECTOR_INSERT if self.vector_count > 1 && take_vector_step(&self.counter) => {
+                Some("injected vector insert failure")
+            }
+            _ => None,
+        }
+    }
 }
 
 // Namespace-keyed one-shot arm sets — see docs/operations.md#fault-injection-static-state
@@ -121,9 +188,10 @@ pub(super) static FTS_SEARCH_FAIL_NS: std::sync::Mutex<Option<String>> =
 /// arm at their post-commit reindex step, after the row and its FTS document
 /// are already committed in one unit.
 ///
-/// The next `create_note` or `create_entity` call whose namespace equals `ns` returns
-/// an injected error at the FTS upsert step (after the row is committed), then disarms
-/// — only that namespace's entry is consumed. The arm is process-wide and thread
+/// The next matching call that reaches the FTS step returns an injected error
+/// and disarms. A keyed entity create reaches it inside its write transaction
+/// after acquiring the key. Only the matched namespace's entry is
+/// consumed. The arm is process-wide and thread
 /// independent: it may be set from one OS thread and consumed by a `create_note`/
 /// `create_entity` call running on another (e.g. inside `tokio::spawn`). Concurrent
 /// arms of distinct namespaces do not interfere with each other.

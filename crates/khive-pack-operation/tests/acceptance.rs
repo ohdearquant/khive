@@ -1264,3 +1264,79 @@ async fn stated_in_part_walks_the_whole_chain_nearest_first_and_skips_a_general_
         "{view}"
     );
 }
+
+fn fact(key: &str, value: Value) -> Value {
+    json!({"kind": "fact", "key": key, "field": "note", "value": value})
+}
+
+#[tokio::test]
+async fn a_call_above_the_item_limit_is_refused_and_records_nothing() {
+    let store = Store::new();
+    let operation = store.opened().await;
+    let over: Vec<Value> = (0..1001)
+        .map(|i| fact(&format!("note-{i}"), json!(i)))
+        .collect();
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": over}),
+        )
+        .await;
+    assert!(refused.contains("too_many_items"), "{refused}");
+    assert!(
+        refused.contains("1001") && refused.contains("1000"),
+        "{refused}"
+    );
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(
+        frontier["records_applied"], 4,
+        "nothing was recorded: {frontier}"
+    );
+
+    // The control: a call of exactly the limit is recorded whole.
+    let at_limit: Vec<Value> = (0..1000)
+        .map(|i| fact(&format!("note-{i}"), json!(i)))
+        .collect();
+    let recorded = store.record(&operation, json!(at_limit)).await;
+    assert_eq!(
+        recorded["recorded"].as_array().expect("recorded").len(),
+        1000
+    );
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(frontier["records_applied"], 1004, "{frontier}");
+}
+
+#[tokio::test]
+async fn a_fact_value_above_the_size_limit_is_refused_and_its_call_records_nothing() {
+    let store = Store::new();
+    let operation = store.opened().await;
+    // A string of n characters is n + 2 bytes as JSON.
+    let at_limit = "x".repeat(8192 - 2);
+    let over = "x".repeat(8192 - 1);
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [fact("small", json!("paper")), fact("large", json!(over))]}),
+        )
+        .await;
+    assert!(refused.contains("fact_value_too_large"), "{refused}");
+    assert!(
+        refused.contains("items[1]") && refused.contains("8193"),
+        "{refused}"
+    );
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(
+        frontier["records_applied"], 4,
+        "the small fact beside it was not recorded either: {frontier}"
+    );
+
+    // The control: a value of exactly the limit is recorded.
+    let recorded = store
+        .record(&operation, json!([fact("large", json!(at_limit))]))
+        .await;
+    assert_eq!(recorded["recorded"][0]["replayed"], false, "{recorded}");
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(frontier["records_applied"], 5, "{frontier}");
+}

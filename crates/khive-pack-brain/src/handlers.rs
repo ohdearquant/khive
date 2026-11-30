@@ -388,7 +388,8 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
     },
     HandlerDef {
         name: "brain.auto_feedback",
-        description: "Emit caller-attributed feedback for one recall result. Omitting signal \
+        description: "Emit caller-attributed feedback for one recall result or supply items to \
+            process up to 100 judgments atomically. Omitting signal \
             records no judgment and emits no feedback event; when signal is present, target_id must \
             identify exactly one object in results. signal=unjudged records serve telemetry \
             without training or consuming a serve-ledger grade.",
@@ -398,15 +399,22 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
             khive_types::ParamDef {
                 name: "query",
                 param_type: "string",
-                required: true,
-                description: "Recall query that produced the results.",
+                required: false,
+                description: "Recall query that produced the results. Required in each item or in the single-result form.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {
                 name: "results",
                 param_type: "array",
-                required: true,
-                description: "Recall result objects retained as candidate context: each object has id (UUID or compact id), optionally full_id and served_by_profile_id. Match target_id by id or full_id on exactly one result object; equal aliases on that object count once. Supplied full_id must be a full UUID and determines canonical attribution; otherwise id is resolved. Bare id strings are rejected. No result is credited by rank position.",
+                required: false,
+                description: "Required in each item or in the single-result form. Recall result objects retained as candidate context: each object has id (UUID or compact id), optionally full_id and served_by_profile_id. Match target_id by id or full_id on exactly one result object; equal aliases on that object count once. Supplied full_id must be a full UUID and determines canonical attribution; otherwise id is resolved. Bare id strings are rejected. No result is credited by rank position.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            khive_types::ParamDef {
+                name: "items",
+                param_type: "array",
+                required: false,
+                description: "An array of up to 100 objects using the single-result arguments. An empty array returns empty results. Supply only items and an optional batch namespace at the top level. Results follow input order. A refused item rolls back the whole batch and the error names its index.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {
@@ -858,6 +866,18 @@ impl khive_runtime::pack::PackRuntime for BrainPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
+        let (params, feedback_batch) =
+            if verb == "brain.auto_feedback" && params.get("items").is_some() {
+                (
+                    Value::Null,
+                    Some(
+                        self.check_auto_feedback_batch(token, params, registry)
+                            .await?,
+                    ),
+                )
+            } else {
+                (params, None)
+            };
         // Serialise the (ensure_loaded → handler) pair under the dispatch gate
         // so no concurrent dispatch for a different namespace can swap the
         // single shared BrainState slot between the two steps.
@@ -890,6 +910,9 @@ impl khive_runtime::pack::PackRuntime for BrainPack {
             }
         }
 
+        if let Some(batch) = feedback_batch {
+            return self.commit_auto_feedback_batch(token, batch).await;
+        }
         match verb {
             // Assertive
             "brain.state" => self.handle_state(params).await,

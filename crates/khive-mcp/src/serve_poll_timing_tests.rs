@@ -77,8 +77,15 @@ async fn finish(mut task: tokio::task::JoinHandle<()>) {
 }
 
 fn registry() -> khive_runtime::VerbRegistry {
+    registry_with_gate(None)
+}
+
+fn registry_with_gate(gate: Option<khive_runtime::GateRef>) -> khive_runtime::VerbRegistry {
     let runtime = khive_runtime::KhiveRuntime::memory().expect("in-memory runtime");
     let mut builder = khive_runtime::VerbRegistryBuilder::new();
+    if let Some(gate) = gate {
+        builder.with_gate(gate);
+    }
     khive_runtime::PackRegistry::register_packs(
         &["kg".to_string(), "comm".to_string()],
         runtime,
@@ -130,8 +137,8 @@ mod email {
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
     use khive_channel::{
-        Channel, ChannelCheckpoint, ChannelEnvelope, ChannelError, ChannelPollPage,
-        StoredChannelCheckpoint,
+        Channel, ChannelCheckpoint, ChannelEnvelope, ChannelError, ChannelPollAttempt,
+        ChannelPollPage, StoredChannelCheckpoint,
     };
 
     const KIND: &str = "mock_timing";
@@ -199,10 +206,12 @@ mod email {
         channels.register(channel.clone());
         let token = CancellationToken::new();
         let gate = Gate::new(boundary);
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&channels);
         let mut task = tokio::spawn(ACTIVE.scope(
             gate.clone(),
-            channel_poll_loop(
+            channel_poll_loop_registered(
                 Arc::new(channels),
+                selected_keys,
                 registry.clone(),
                 "local".into(),
                 "actor:test".into(),
@@ -278,6 +287,317 @@ mod email {
         }
     }
 
+    const BODY_TIMEOUT: &str = "IMAP UID FETCH body timed out (16s) for UID 9 (UIDVALIDITY 1)";
+    const EMAIL_KIND: &str = "email";
+    const OVERSIZED_ID: &str = "imap:mail.example:reader@example.com:1:8";
+
+    #[derive(Default)]
+    struct InterruptedPage {
+        attempts: std::sync::Mutex<Vec<(DateTime<Utc>, Option<ChannelCheckpoint>)>>,
+        replay_first_page: bool,
+    }
+
+    #[async_trait]
+    impl Channel for InterruptedPage {
+        fn kind(&self) -> &'static str {
+            EMAIL_KIND
+        }
+
+        fn quarantine_retention_limit(&self) -> Option<usize> {
+            Some(0)
+        }
+
+        async fn send(&self, _: ChannelEnvelope) -> Result<(), ChannelError> {
+            panic!("inbound fixture must not send");
+        }
+
+        async fn poll(&self, _: DateTime<Utc>) -> Result<Vec<ChannelEnvelope>, ChannelError> {
+            panic!("email coordinator must use the checkpointed poll");
+        }
+
+        async fn poll_page(
+            &self,
+            since: DateTime<Utc>,
+            checkpoint: Option<&StoredChannelCheckpoint>,
+        ) -> Result<ChannelPollPage, ChannelError> {
+            let attempt = self.poll_page_with_interruption(since, checkpoint).await?;
+            match attempt.interruption {
+                Some(error) => Err(error),
+                None => Ok(attempt.page),
+            }
+        }
+
+        async fn poll_page_with_interruption(
+            &self,
+            since: DateTime<Utc>,
+            checkpoint_in: Option<&StoredChannelCheckpoint>,
+        ) -> Result<ChannelPollAttempt, ChannelError> {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push((since, checkpoint_in.map(|stored| stored.checkpoint.clone())));
+            let timeout = || ChannelError::Transport(BODY_TIMEOUT.into());
+            let (uids, interruption) = match attempts.len() {
+                1 => ([7, 8], Some(timeout())),
+                2 if self.replay_first_page => ([7, 8], Some(timeout())),
+                2 => return Err(timeout()),
+                3 => ([9, 10], None),
+                _ => panic!("unexpected poll after the retry succeeded"),
+            };
+            Ok(ChannelPollAttempt {
+                page: ChannelPollPage {
+                    envelopes: uids
+                        .into_iter()
+                        .map(|uid| {
+                            if uid == 8 {
+                                let mut envelope = ChannelEnvelope::new(
+                                    "email:quarantine",
+                                    "email:sender@example.com",
+                                    "(khive: IMAP message UID 8 was quarantined: too-large)",
+                                )
+                                .with_quarantine_replay(Vec::new(), "email:sender@example.com")
+                                .with_external_id(OVERSIZED_ID)
+                                .with_legacy_external_id("imap:mail.example:1:8");
+                                envelope
+                                    .metadata
+                                    .insert("quarantined".into(), "true".into());
+                                envelope
+                                    .metadata
+                                    .insert("quarantine_reason".into(), "too-large".into());
+                                return envelope;
+                            }
+                            ChannelEnvelope::new(
+                                "email:sender@example.com",
+                                "email:reader@example.com",
+                                "timing selected page",
+                            )
+                            .with_external_id(format!("timing-page:{uid}"))
+                        })
+                        .collect(),
+                    next_checkpoint: Some(checkpoint(uids[1])),
+                },
+                interruption,
+            })
+        }
+    }
+
+    fn assert_oversized_disposition(rows: &serde_json::Value) {
+        let oversized = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["properties"]["external_id"] == OVERSIZED_ID)
+            .expect("UID 8's terminal quarantine is durably stored");
+        assert_eq!(oversized["properties"]["quarantined"], "true");
+        assert_eq!(oversized["properties"]["quarantine_reason"], "too-large");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_ledger)]
+    async fn body_timeout_commits_settled_prefix_and_retry_delivers_each_uid_once() {
+        let registry = registry();
+        let channel = Arc::new(InterruptedPage::default());
+        let mut channels = khive_channel::ChannelRegistry::new();
+        channels.register(channel.clone());
+        let token = CancellationToken::new();
+        let gate = Gate::new(Boundary::EmailBeforePoll);
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&channels);
+        let mut task = tokio::spawn(ACTIVE.scope(
+            gate.clone(),
+            channel_poll_loop_registered(
+                Arc::new(channels),
+                selected_keys,
+                registry.clone(),
+                "local".into(),
+                "actor:test".into(),
+                token.clone(),
+            ),
+        ));
+
+        let snapshot = || async {
+            (
+                load_channel_cursor(&registry, EMAIL_KIND, EMAIL_KIND)
+                    .await
+                    .unwrap(),
+                messages(&registry, Some("actor:test")).await.unwrap(),
+                registry
+                    .dispatch("comm.health", serde_json::json!({}))
+                    .await
+                    .unwrap(),
+            )
+        };
+        reach(&gate, &mut task).await;
+        gate.release.add_permits(1);
+        reach(&gate, &mut task).await;
+        let (prefix_checkpoint, prefix_rows, prefix_health) = observe(snapshot(), &mut task).await;
+        gate.release.add_permits(1);
+        reach(&gate, &mut task).await;
+        let (blocked_checkpoint, blocked_rows, blocked_health) =
+            observe(snapshot(), &mut task).await;
+        gate.release.add_permits(1);
+        reach(&gate, &mut task).await;
+        token.cancel();
+        gate.release.add_permits(1);
+        finish(task).await;
+        let (recovered_checkpoint, recovered_rows, recovered_health) = snapshot().await;
+
+        let prefix_checkpoint = prefix_checkpoint.expect("settled prefix was committed");
+        assert_eq!(prefix_checkpoint.checkpoint, checkpoint(8));
+        assert_eq!(blocked_checkpoint, Some(prefix_checkpoint));
+        assert_eq!(recovered_checkpoint.unwrap().checkpoint, checkpoint(10));
+
+        let stored_ids = |rows: &serde_json::Value| {
+            let mut ids: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    row["properties"]["external_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(stored_ids(&prefix_rows), [OVERSIZED_ID, "timing-page:7"]);
+        assert_oversized_disposition(&prefix_rows);
+        assert_eq!(blocked_rows, prefix_rows);
+        assert_eq!(
+            stored_ids(&recovered_rows),
+            [
+                OVERSIZED_ID,
+                "timing-page:10",
+                "timing-page:7",
+                "timing-page:9"
+            ]
+        );
+
+        let attempt_records = channel.attempts.lock().unwrap();
+        assert_eq!(attempt_records.len(), 3);
+        assert_eq!(attempt_records[0].1, None);
+        assert_eq!(attempt_records[1].1, Some(checkpoint(8)));
+        assert_eq!(attempt_records[2].1, Some(checkpoint(8)));
+        assert!(attempt_records
+            .iter()
+            .all(|(since, _)| *since == attempt_records[0].0));
+
+        for (health, count) in [
+            (prefix_health, 1),
+            (blocked_health, 2),
+            (recovered_health, 0),
+        ] {
+            let row = health["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["channel_kind"] == EMAIL_KIND)
+                .expect("channel writes an existing heartbeat row");
+            assert_eq!(row["consecutive_failures"], count);
+            assert_eq!(row["last_error"]["class"], "transport");
+            assert_eq!(
+                row["last_error"]["message"],
+                format!("transport error: {BODY_TIMEOUT}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_ledger)]
+    async fn interrupted_checkpoint_waits_for_uid_eight_quarantine_to_persist() {
+        #[derive(Debug, Default)]
+        struct UidEightGate {
+            refuse: std::sync::atomic::AtomicBool,
+            refusals: AtomicUsize,
+        }
+
+        impl khive_runtime::Gate for UidEightGate {
+            fn check(
+                &self,
+                request: &khive_runtime::GateRequest,
+            ) -> Result<khive_runtime::GateDecision, khive_runtime::GateError> {
+                if request.verb == "comm.ingest"
+                    && request.args["external_id"] == OVERSIZED_ID
+                    && self.refuse.load(Ordering::SeqCst)
+                {
+                    self.refusals.fetch_add(1, Ordering::SeqCst);
+                    return Ok(khive_runtime::GateDecision::deny("UID 8 fixture refusal"));
+                }
+                Ok(khive_runtime::GateDecision::allow())
+            }
+        }
+
+        let ingest_gate = Arc::new(UidEightGate::default());
+        ingest_gate.refuse.store(true, Ordering::SeqCst);
+        let registry = registry_with_gate(Some(ingest_gate.clone()));
+        commit_channel_cursor(&registry, EMAIL_KIND, EMAIL_KIND, &checkpoint(6))
+            .await
+            .expect("seed prior confirmed progress");
+        let cursor = || load_channel_cursor(&registry, EMAIL_KIND, EMAIL_KIND);
+        let before = cursor().await.unwrap().expect("seeded checkpoint");
+        let channel = Arc::new(InterruptedPage {
+            replay_first_page: true,
+            ..InterruptedPage::default()
+        });
+        let mut channels = khive_channel::ChannelRegistry::new();
+        channels.register(channel.clone());
+        let selected_keys = crate::serve::channel_registration::test_channel_keys(&channels);
+        let channels = Arc::new(channels);
+        let start = |gate, token: &CancellationToken| {
+            tokio::spawn(ACTIVE.scope(
+                gate,
+                channel_poll_loop_registered(
+                    channels.clone(),
+                    selected_keys.clone(),
+                    registry.clone(),
+                    "local".into(),
+                    "actor:test".into(),
+                    token.clone(),
+                ),
+            ))
+        };
+        let token = CancellationToken::new();
+        let gate = Gate::new(Boundary::EmailBeforePoll);
+        let mut task = start(gate.clone(), &token);
+        reach(&gate, &mut task).await;
+        gate.release.add_permits(1);
+        reach(&gate, &mut task).await;
+        token.cancel();
+        gate.release.add_permits(1);
+        finish(task).await;
+
+        assert!(ingest_gate.refusals.load(Ordering::SeqCst) > 0);
+        assert_eq!(cursor().await.unwrap(), Some(before.clone()));
+        let rows = messages(&registry, Some("actor:test")).await.unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "only the ordinary UID committed");
+        assert_eq!(rows[0]["properties"]["external_id"], "timing-page:7");
+
+        ingest_gate.refuse.store(false, Ordering::SeqCst);
+        let token = CancellationToken::new();
+        let gate = Gate::new(Boundary::EmailBeforeCommit);
+        let mut task = start(gate.clone(), &token);
+        reach(&gate, &mut task).await;
+        let rows = observe(messages(&registry, Some("actor:test")), &mut task)
+            .await
+            .unwrap();
+        assert_oversized_disposition(&rows);
+        assert_eq!(rows.as_array().unwrap().len(), 2, "UID 7 replay deduped");
+        assert_eq!(cursor().await.unwrap(), Some(before));
+        token.cancel();
+        gate.release.add_permits(1);
+        finish(task).await;
+        assert_eq!(
+            cursor().await.unwrap().unwrap().checkpoint,
+            checkpoint(8),
+            "the checkpoint advances only after UID 8 commits"
+        );
+        assert_eq!(
+            channel.attempts.lock().unwrap()[1].1,
+            Some(checkpoint(6)),
+            "the retry starts from the prior settled checkpoint"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial(config_ledger)]
     async fn both_ready_cancel_wins_before_transport_selection() {
@@ -322,10 +642,12 @@ mod telegram {
         );
         let token = CancellationToken::new();
         let gate = Gate::new(boundary);
+        let channels = isolated_test_registry(channel.clone());
         let mut task = tokio::spawn(ACTIVE.scope(
             gate.clone(),
-            telegram_poll_loop(
+            telegram_poll_loop_registered(
                 channel,
+                channels,
                 registry.clone(),
                 "local".into(),
                 "local".into(),

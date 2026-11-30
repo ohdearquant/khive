@@ -268,6 +268,11 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
                 "retryable": false,
             });
         }
+        RuntimeError::BatchMember { index, source } => {
+            let mut value = runtime_error_value_inner(*source, disposition);
+            value["member_index"] = json!(index);
+            return value;
+        }
         RuntimeError::CanonicalAdmission { op_index, source } => {
             // Preparation precedes all domain DML. Keep the original typed
             // refusal (including secret detector/permission receipt) and add
