@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `brain.auto_feedback` accepts up to 100 judgments in `items` and commits them in one transaction.
   Receipts follow input order. Batch policies authorize the envelope and each item. Member storage
   failures report their position before a write or after confirmed rollback (#6800).
+- `gtd.tasks`, `gtd.next`, `memory.recall` and `session.list` accept optional `fields`
+  to select from each verb's closed row field list. Selection controls canonical chain
+  values and preserves page metadata, requested nulls, empty values and full UUIDs
+  across presentation and formatting. Recall retains actual serving diagnostics (#6694).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores
@@ -101,6 +105,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Lean extractor recognizes parent projections across differences in declaration-kind case
   and surrounding whitespace. A projection back to its own parent retains its reference edge
   and omits the self-referential parent edge (#6749).
+- Default Agent JSON for `memory.recall` shows `id`, `full_id`, `content`, `name`
+  and `score`, plus actual serving diagnostics and requested optional evidence.
+  Verbose presentation retains the full row and ordinary chaining retains the
+  canonical values. When `fields` omits the first hit's UUID and profile attribution, the
+  Brain dispatch hook still receives them (#6694).
 - The secret gate scores recognized form references using all of their caller-supplied fields.
   This admits ordinary form keys beside a key label while preserving whole-value and URL
   credential checks (#6863).
@@ -146,6 +155,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust crates)
 
+- `VerbPresentationPolicy` adds `RecallCompact`; update exhaustive Rust matches (#6694).
 - `RuntimeConfig` adds the public `quiet_operator` field. Code that constructs it with a
   complete struct literal must supply the field (#6563).
 - `GitWriteActorConfig` adds the public `identity_proof` field. Code that constructs it with a

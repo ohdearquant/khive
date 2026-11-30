@@ -533,3 +533,138 @@ async fn memory_recall_through_real_registry_updates_brain_posteriors() {
         "no per-entity posterior may change on a recall hit"
     );
 }
+
+#[tokio::test]
+async fn projected_recall_preserves_real_brain_hook_hit_and_attribution() {
+    use std::sync::Mutex;
+
+    use khive_storage::{Event, EventView};
+
+    struct RecordingBrain {
+        brain: Arc<BrainPack>,
+        recalls: Mutex<Vec<Event>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DispatchHook for RecordingBrain {
+        async fn on_dispatch(&self, view: &EventView) {
+            if view.event.verb == "memory.recall" {
+                self.recalls.lock().unwrap().push(view.event.clone());
+            }
+            self.brain.on_dispatch(view).await;
+        }
+    }
+
+    const CONTENT: &str = "recall projection witness for a cedar orchard";
+    const PROFILE: &str = "balanced-recall-v1";
+    let runtime = KhiveRuntime::memory().expect("in-memory runtime");
+    let brain = Arc::new(BrainPack::new(runtime.clone()));
+    promote_namespace(&brain, &runtime, "local").await;
+    let hook = Arc::new(RecordingBrain {
+        brain: brain.clone(),
+        recalls: Mutex::new(Vec::new()),
+    });
+
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(runtime.clone()));
+    builder.register(BrainPack::new(runtime.clone()));
+    builder.register(MemoryPack::new(
+        receipt_credentials::with_receipt_credentials(runtime),
+    ));
+    builder.with_dispatch_hook(hook.clone());
+    let registry = builder.build().unwrap();
+    let remembered = registry
+        .dispatch(
+            "memory.remember",
+            json!({"content": CONTENT, "salience": 0.7}),
+        )
+        .await
+        .unwrap();
+    let note_id = remembered["id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    let before = brain.snapshot().balanced_recall.total_events;
+
+    let args = json!({
+        "query": CONTENT, "limit": 1, "fusion_strategy": "keyword_only",
+        "min_score": 0.0, "profile_id": PROFILE,
+    });
+    let full = registry
+        .dispatch("memory.recall", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(full[0]["id"], note_id.to_string());
+    assert_eq!(full[0]["served_by_profile_id"], PROFILE);
+    assert_eq!(full[0]["serve_attribution"], "profile");
+    {
+        let recalls = hook.recalls.lock().unwrap();
+        assert_eq!(recalls.len(), 1);
+        assert_eq!(recalls[0].target_id, Some(note_id));
+    }
+
+    let mut selection = args;
+    selection["fields"] = json!(["content"]);
+    let projected = registry
+        .dispatch("memory.recall", selection.clone())
+        .await
+        .unwrap();
+    assert_eq!(projected, json!([{"content": CONTENT}]));
+    {
+        let recalls = hook.recalls.lock().unwrap();
+        assert_eq!(recalls.len(), 2);
+        assert_eq!(
+            recalls[1].target_id,
+            Some(note_id),
+            "projected recall must keep the real hook hit instead of reporting a miss"
+        );
+        assert_eq!(recalls[1].payload, recalls[0].payload);
+        assert_eq!(
+            recalls[1].payload,
+            json!({
+                "served_by_profile_id": PROFILE, "serve_attribution": "profile",
+            })
+        );
+    }
+
+    selection["include_timings"] = json!(true);
+    let enveloped = registry
+        .dispatch("memory.recall", selection.clone())
+        .await
+        .unwrap();
+    assert_eq!(enveloped["results"], projected);
+    assert!(enveloped["timings"].is_object());
+    {
+        let recalls = hook.recalls.lock().unwrap();
+        assert_eq!(recalls.len(), 3);
+        assert_eq!(recalls[2].target_id, recalls[1].target_id);
+        assert_eq!(recalls[2].payload, recalls[1].payload);
+    }
+
+    selection["include_timings"] = json!(false);
+    selection["query"] = json!("zebra glacier unmatchable");
+    let failures_before_miss = brain.snapshot().balanced_recall.temporal.beta();
+    assert_eq!(
+        registry
+            .dispatch("memory.recall", selection.clone())
+            .await
+            .unwrap(),
+        json!([])
+    );
+    {
+        let recalls = hook.recalls.lock().unwrap();
+        assert_eq!(recalls.len(), 4);
+        assert_eq!(recalls[3].target_id, None);
+        assert_eq!(recalls[3].payload, json!({}));
+    }
+    assert_eq!(
+        brain.snapshot().balanced_recall.temporal.beta(),
+        failures_before_miss + 1.0
+    );
+
+    selection["fields"] = json!(["unknown_field"]);
+    assert!(registry.dispatch("memory.recall", selection).await.is_err());
+    assert_eq!(hook.recalls.lock().unwrap().len(), 4);
+    assert_eq!(brain.snapshot().balanced_recall.total_events, before + 4);
+}

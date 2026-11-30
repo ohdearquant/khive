@@ -451,3 +451,30 @@ async fn dependency_completion_override_is_published_on_both_verbs() {
         assert!(override_param.description.contains("Default false"));
     }
 }
+
+#[tokio::test]
+async fn task_reads_advertise_closed_optional_fields() {
+    let fixture = pack(rt());
+    let definitions = fixture.verbs();
+    for name in ["gtd.tasks", "gtd.next"] {
+        let verb = definitions.iter().find(|verb| verb.name == name).unwrap();
+        let fields = verb
+            .params
+            .iter()
+            .find(|param| param.name == "fields")
+            .unwrap();
+        assert_eq!(fields.param_type, "array of string");
+        assert!(!fields.required);
+        for field in [
+            "full_id",
+            "dependency_state",
+            "blocked_by",
+            "depends_on",
+            "completed_at",
+            "duplicate_of",
+        ] {
+            assert!(fields.description.contains(field), "{name}: {field}");
+        }
+        assert!(fields.description.contains("chain values"));
+    }
+}

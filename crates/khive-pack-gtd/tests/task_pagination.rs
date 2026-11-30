@@ -364,3 +364,160 @@ async fn tasks_continuation_survives_presentation() {
     }
     assert_eq!(stored_notes(&runtime).await, before);
 }
+
+#[tokio::test]
+async fn fields_preserve_task_populations_pages_and_stored_state() {
+    let runtime = rt();
+    let fixture = pack(runtime.clone());
+    let ids = seed_tasks_with(&runtime, 6, |_, properties| {
+        properties["tags"] = json!(["projection"]);
+    })
+    .await;
+    let foreign = runtime
+        .authorize(Namespace::parse("other").unwrap())
+        .unwrap();
+    let mut outside = Note::new("other", "task", "foreign projection task");
+    outside.properties = Some(json!({"status": "next", "priority": "p0"}));
+    outside.created_at = 9_000_000;
+    let outside_id = outside.id;
+    runtime
+        .notes(&foreign)
+        .unwrap()
+        .upsert_note(outside)
+        .await
+        .unwrap();
+
+    let before = stored_notes(&runtime).await;
+    let selected_fields = json!([
+        "full_id",
+        "title",
+        "dependency_state",
+        "blocked_by",
+        "tags",
+        "result",
+        "title"
+    ]);
+    for (verb, args, expected) in [
+        ("gtd.tasks", json!({"limit": 2, "offset": 1}), &ids[1..3]),
+        ("gtd.next", json!({"limit": 2}), &ids[2..4]),
+    ] {
+        let full = fixture.dispatch(verb, args.clone()).await.unwrap();
+        let mut args = args;
+        args["fields"] = selected_fields.clone();
+        let selected = fixture.dispatch(verb, args.clone()).await.unwrap();
+        let (rows, originals) = if verb == "gtd.tasks" {
+            assert_eq!(selected["has_more"], true);
+            assert_keys(&selected, &["tasks", "has_more"]);
+            (&selected["tasks"], &full["tasks"])
+        } else {
+            (&selected, &full)
+        };
+        let rows = rows.as_array().unwrap();
+        assert_ids(rows, expected);
+        for (row, original) in rows.iter().zip(originals.as_array().unwrap()) {
+            assert_keys(
+                row,
+                &[
+                    "full_id",
+                    "title",
+                    "dependency_state",
+                    "blocked_by",
+                    "tags",
+                    "result",
+                ],
+            );
+            for key in ["full_id", "title", "dependency_state", "blocked_by"] {
+                assert_eq!(row[key], original[key], "{verb}: {key}");
+            }
+            assert_eq!(row["tags"], json!(["projection"]));
+            assert_eq!(row.get("result"), Some(&Value::Null));
+        }
+        args["fields"] = Value::Null;
+        assert_eq!(fixture.dispatch(verb, args).await.unwrap(), full);
+
+        let clamped = fixture
+            .dispatch(verb, json!({"limit": 201, "fields": ["title"]}))
+            .await
+            .unwrap();
+        let unprojected = fixture.dispatch(verb, json!({"limit": 201})).await.unwrap();
+        for key in [
+            "requested_limit",
+            "effective_limit",
+            "limit_clamped",
+            "has_more",
+        ] {
+            assert_eq!(clamped.get(key), unprojected.get(key), "{verb}: {key}");
+        }
+        assert_eq!(clamped["limit_clamped"], true);
+        assert_eq!(
+            clamped["tasks"].as_array().unwrap().len(),
+            unprojected["tasks"].as_array().unwrap().len()
+        );
+        for row in clamped["tasks"].as_array().unwrap() {
+            assert_keys(row, &["title"]);
+        }
+
+        let unmatched = fixture
+            .dispatch(verb, json!({"assignee": "absent", "fields": ["title"]}))
+            .await
+            .unwrap();
+        assert_eq!(unmatched, json!([]));
+    }
+    assert_eq!(stored_notes(&runtime).await, before);
+    assert!(runtime
+        .notes(&foreign)
+        .unwrap()
+        .get_note(outside_id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn task_fields_compose_with_existing_compact_rows() {
+    let runtime = rt();
+    let fixture = pack(runtime.clone());
+    let ids = seed_tasks(&runtime, 3).await;
+    let full = fixture
+        .dispatch("gtd.tasks", json!({"limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(full["tasks"][0]["full_id"], ids[0].to_string());
+    assert!(full["tasks"][0]["dependency_state"].is_string());
+
+    let compact = fixture
+        .dispatch("gtd.tasks", json!({"limit": 1, "compact": true}))
+        .await
+        .unwrap();
+    let projected = fixture
+        .dispatch(
+            "gtd.tasks",
+            json!({
+                "limit": 1, "compact": true,
+                "fields": ["full_id", "title", "dependency_state", "blocked_by", "tags", "title"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(projected["has_more"], compact["has_more"]);
+    assert_eq!(
+        projected["tasks"],
+        json!([{
+            "full_id": null,
+            "title": compact["tasks"][0]["title"],
+            "dependency_state": null,
+            "blocked_by": null,
+            "tags": [],
+        }])
+    );
+    assert_eq!(
+        fixture
+            .dispatch(
+                "gtd.tasks",
+                json!({"limit": 1, "compact": true, "fields": null})
+            )
+            .await
+            .unwrap(),
+        compact
+    );
+}

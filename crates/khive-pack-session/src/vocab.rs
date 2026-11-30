@@ -130,6 +130,13 @@ pub(crate) static SESSION_HANDLERS: [HandlerDef; 7] = [
         category: VerbCategory::Assertive,
         params: &[
             ParamDef {
+                name: "fields",
+                param_type: "array of string",
+                required: false,
+                description: "Optional nonempty, case-sensitive field list: id, full_id, kind, title, provider, provider_session_id, tags, created_at, updated_at, namespace. Omitted or null keeps default fields. Duplicate names collapse; unknown names refuse before retrieval. Projection changes canonical rows and chain values only; page metadata stays unchanged. Missing optional values are null. Only summary fields are available; content is not included.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
                 name: "limit",
                 param_type: "integer",
                 required: false,

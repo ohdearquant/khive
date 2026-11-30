@@ -14,6 +14,67 @@ use khive_types::VerbPresentationPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::secret_gate::{mask_for_redaction_surface, RedactionSurface};
+use crate::RuntimeError;
+
+/// Validate an opt-in row projection before the handler retrieves any records.
+/// Names are exact, case-sensitive members of the caller's closed field list.
+pub fn validate_projection_fields(
+    verb: &str,
+    fields: Option<&[String]>,
+    allowed: &[&str],
+) -> Result<(), RuntimeError> {
+    let Some(fields) = fields else {
+        return Ok(());
+    };
+    if fields.is_empty() {
+        return Err(RuntimeError::InvalidInput(format!(
+            "{verb}: `fields` must contain at least one field"
+        )));
+    }
+    if let Some(unknown) = fields
+        .iter()
+        .find(|field| !allowed.contains(&field.as_str()))
+    {
+        let unknown = mask_for_redaction_surface(RedactionSurface::GateProbe, unknown);
+        return Err(RuntimeError::InvalidInput(format!(
+            "{verb}: unknown projection field {unknown:?}; expected one of: {}",
+            allowed.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Select validated top-level fields from one canonical row.
+///
+/// Only explicitly declared aliases fall back to `properties`; an existing
+/// top-level null wins. Missing optional values become null, and duplicates
+/// produce one key. This helper never changes a containing page envelope.
+pub fn project_row_fields(
+    row: Value,
+    fields: Option<&[String]>,
+    property_aliases: &[&str],
+) -> Value {
+    let Some(fields) = fields else {
+        return row;
+    };
+    let mut projected = Map::new();
+    for field in fields {
+        let value = row.get(field).cloned().or_else(|| {
+            property_aliases
+                .contains(&field.as_str())
+                .then(|| {
+                    row.get("properties")
+                        .and_then(|properties| properties.get(field))
+                })
+                .flatten()
+                .cloned()
+        });
+        projected.insert(field.clone(), value.unwrap_or(Value::Null));
+    }
+    Value::Object(projected)
+}
+
 /// Exact note-body locations selected by the request boundary for
 /// `get/list(parse_content=true)`. No policy marker is inferred from user JSON.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -887,6 +948,9 @@ pub fn present_with_policy_at(
     if policy == VerbPresentationPolicy::AlwaysVerbose {
         return value;
     }
+    if policy == VerbPresentationPolicy::RecallCompact && mode == PresentationMode::Agent {
+        return compact_recall_display(value, now);
+    }
     match mode {
         PresentationMode::Verbose | PresentationMode::Human => value,
         PresentationMode::Agent => {
@@ -933,6 +997,72 @@ pub fn present_with_policy_at(
             value
         }
     }
+}
+
+/// Compact only direct recall hits. Outer diagnostics and optional envelopes
+/// remain intact; nested objects are never mistaken for another recall result.
+fn compact_recall_display(mut value: Value, now: PresentationNow) -> Value {
+    fn compact_row(row: Value, now: PresentationNow) -> Value {
+        let Some(source) = row.as_object() else {
+            return row;
+        };
+        const FIELDS: &[&str] = &[
+            "id",
+            "full_id",
+            "content",
+            "name",
+            "score",
+            "source_id",
+            "breakdown",
+            "degraded",
+            "degraded_reason",
+            "truncated",
+        ];
+        let selected: Map<String, Value> = FIELDS
+            .iter()
+            .filter_map(|key| {
+                source
+                    .get(*key)
+                    .map(|value| ((*key).to_string(), value.clone()))
+            })
+            .collect();
+        let mut compact = present_with_policy_at(
+            Value::Object(selected.clone()),
+            PresentationMode::Agent,
+            now,
+            VerbPresentationPolicy::Standard,
+        );
+        let result = compact
+            .as_object_mut()
+            .expect("an object remains an object");
+        // The compact row still describes unnamed/empty-content hits, and a
+        // requested optional value may be null. Actual status markers are
+        // never invented or discarded by the generic metadata transform.
+        for (key, value) in selected {
+            if matches!(key.as_str(), "id" | "score") {
+                result.entry(key).or_insert(value);
+            } else {
+                result.insert(key, value);
+            }
+        }
+        compact
+    }
+    match &mut value {
+        Value::Array(rows) => {
+            for row in rows {
+                *row = compact_row(std::mem::take(row), now);
+            }
+        }
+        Value::Object(envelope) => {
+            if let Some(Value::Array(rows)) = envelope.get_mut("results") {
+                for row in rows {
+                    *row = compact_row(std::mem::take(row), now);
+                }
+            }
+        }
+        _ => {}
+    }
+    value
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
