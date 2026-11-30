@@ -1453,7 +1453,8 @@ the list is the whole set:
   pins, with the slot the entry is about.
 
 An undeclared one is refused (`unknown_fact_field`), naming where it is read. A field name matches
-exactly as declared, and a rule term spelled otherwise is refused `unknown_fact_field`. A
+exactly as declared, after define writes canonical names, and a rule term spelled otherwise is
+refused `unknown_fact_field`. A
 declared entry that nothing reads stays valid, because a caller may record facts for its own
 reads. An item that later adds a term reading a fact adds it to this check.
 
