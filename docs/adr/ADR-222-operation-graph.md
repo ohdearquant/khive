@@ -1996,6 +1996,14 @@ supplier}`
 
 A document record does not make any step done, and an act does not meet a line.
 
+Not asked is different from missing (#6892 section 4.5): a requiring line that the form's rules do
+not activate, or whose subject sits on an optional slot that is unbound, is absent from the items
+and counted where `value_missing`'s not-asked lines are counted, by the same evaluation. The
+frontier does not evaluate a form line's activation yet, and it gives no `value_missing`: both are
+owed by the pull request of item 11 that gives `value_missing`, which evaluates activation once for
+both kinds and adds the arm for a requiring line. Until it lands, every requiring line of a revision
+the frontier reads is taken as asked.
+
 ### A8.4 A missing document that a step of the operation issues
 
 The issue gives both an issue step by the municipality and a requiring line for its certificate,
@@ -2011,6 +2019,14 @@ still counts wherever an owed unit counts, and the item is grouped under the sam
 `act_owed` would have been. A unit that gives `act_blocked` or `input_missing` is never folded.
 Once a document record of the type applies, the line is met and the unit's `act_owed` is listed
 again until its act.
+
+The ordinary path lists neither. An act is done on a document instance (#6892 section 4.3), and
+`record` appends documents and acts in one transaction (its section 4.4), so the issue act and the
+`document` record of the certificate it issued normally arrive in one `record` call. Items of one
+call that give no `observed_at` take the same observed time, so no as-of time reads one of the two
+without the other: before them the unit gives `document_missing` with `issued_by_step`, and from
+them the step is done, the line is met and the steps after it are released. The two arms below
+that record only one of the two are the exceptions, not the normal path.
 
 Submission is blocked by section 4's precondition `after`, unchanged: the submit step comes after
 the issue step and gives `act_blocked` with `waits_on` naming the issue step and its supplier, the
@@ -2044,6 +2060,9 @@ It lands as one pull request in item 11, after this amendment. Arms:
   `zoning-certificate` with the municipality as supplier and `issued_by_step` naming
   `issue-zoning-certificate`; no `act_owed` names `issue-zoning-certificate`, whose row in `steps`
   reads `owed`.
+- The issue act and a `document` record of `zoning-certificate` in one `record` call:
+  `document_missing` and the `act_blocked` on `submit-application` both go, `submit-application` is
+  owed, and no as-of time lists an `act_owed` for `issue-zoning-certificate`.
 - A `document` record of `zoning-certificate`: `document_missing` goes, and `act_owed` for the
   issue step is listed. The issue act then recorded: `submit-application` is owed.
 - The issue act recorded with no document: the step is done, `document_missing` stays without
