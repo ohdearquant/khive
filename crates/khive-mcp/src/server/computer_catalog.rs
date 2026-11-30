@@ -301,6 +301,9 @@ impl KhiveMcpServer {
     /// Starts the one read of the computer's catalog that the tool description
     /// is built from, so that it is under way as the bridge starts serving.
     pub(crate) fn read_computer_catalog_in_background(&self) {
+        if self.bridge_read_only {
+            return;
+        }
         if let Some(computer) = self.computer.clone() {
             tokio::spawn(async move {
                 computer.catalog_at_start().await;

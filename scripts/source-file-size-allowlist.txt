@@ -15,4 +15,4 @@
 # commit the split before running it locally. The script header states the
 # population rule.
 crates/khive-db/src/stores/note.rs 3025
-crates/kkernel/src/cli.rs 3423
+crates/kkernel/src/cli.rs 3419

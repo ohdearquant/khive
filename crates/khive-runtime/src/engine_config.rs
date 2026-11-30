@@ -1691,6 +1691,7 @@ where
 /// - `[packs.<name>]`: per-pack backend assignments (ADR-028)
 /// - `code_map_root` and `[[code_maps]]`: registered code maps (ADR-139)
 /// - `[display]`: rendering timezone (ADR-169)
+/// - `[mcp]`: stdio bridge options
 /// - `[blob]`: server-local file-transfer opt-in
 /// - `[knowledge]`: directories `knowledge.import` may read
 /// - `[git_digest]`: sources `git.digest` may read
@@ -1763,6 +1764,10 @@ pub struct KhiveConfig {
     /// Runtime knobs: namespace overrides, brain profile, etc.
     #[serde(default)]
     pub runtime: RuntimeSectionConfig,
+
+    /// Operator settings for the MCP stdio bridge.
+    #[serde(default)]
+    pub mcp: McpSectionConfig,
 
     /// Named storage backends (ADR-028).
     ///
@@ -1903,6 +1908,15 @@ pub struct RuntimeSectionConfig {
     /// directly through `RuntimeConfig`).
     #[serde(default)]
     pub blob_hydration_bytes: Option<u64>,
+}
+
+/// `[mcp]` settings for the foreground stdio bridge (ADR-049 Amendment 17).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct McpSectionConfig {
+    /// Restrict this bridge's requests to reviewed reads.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// `[display]` section in `khive.toml` — the timezone khive anchors date-only

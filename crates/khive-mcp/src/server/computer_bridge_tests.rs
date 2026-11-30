@@ -955,6 +955,74 @@ async fn arm_13_a_scheduled_store_action_is_stored_as_before() {
 
 #[tokio::test]
 #[serial_test::serial(computer_bridge)]
+async fn read_only_catalog_and_plan_skip_the_configured_computer() {
+    reset_frames();
+    let computer = TestComputer::start(ACTOR);
+    let mut caller = Caller::new().routing_packs_to(&computer, &["git"]);
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register_trusted(khive_pack_kg::KgPack::new(caller.runtime.clone()));
+    builder.register_trusted(khive_pack_git::GitPack::new(caller.runtime.clone()));
+    caller.server.registry = builder.build().unwrap();
+    caller.server.bridge_read_only = true;
+    caller.server.stdio_bridge = true;
+    assert!(caller
+        .server
+        .registry
+        .serves_reviewed_native_read("git.ingest_cursor"));
+
+    let ordinary = caller.server.clone().with_bridge_read_only(false);
+    let params = || RequestParams {
+        ops: "[stats(), git.ingest_cursor()]".into(),
+        plan: Some(true),
+        ..Default::default()
+    };
+    let baseline: Value = serde_json::from_str(
+        &ordinary
+            .request_with_forward(params(), spy_forward)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mut plan: Value = serde_json::from_str(
+        &caller
+            .server
+            .request_with_forward(params(), spy_forward)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let denial = caller
+        .server
+        .request_with_forward(
+            RequestParams {
+                plan: None,
+                ..params()
+            },
+            spy_forward,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denial.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(denial.message.contains("git.ingest_cursor"));
+    assert_eq!(
+        plan.as_object_mut().unwrap().remove("admitted"),
+        Some(json!(false))
+    );
+    assert_eq!(
+        plan.as_object_mut().unwrap().remove("refusal_reason"),
+        Some(json!(denial.message))
+    );
+    assert_eq!(plan, baseline);
+    assert_eq!(plan["stages"][1]["served_by"], "computer");
+
+    let catalog = caller.request(r#"verbs(pack="git")"#).await;
+    assert_eq!(catalog["results"][0]["result"]["total"], 0);
+    assert!(computer.calls().is_empty());
+    assert!(frames().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(computer_bridge)]
 async fn a_plan_names_the_home_of_each_stage_and_sends_nothing() {
     reset_frames();
     let computer = TestComputer::start(ACTOR);

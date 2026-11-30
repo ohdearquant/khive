@@ -18,6 +18,30 @@ fn in_memory_runtime_config() -> crate::RuntimeConfig {
     }
 }
 
+#[test]
+fn mcp_bridge_read_only_is_a_closed_boolean_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    for (toml, expected) in [
+        ("", false),
+        ("[mcp]\n", false),
+        ("[mcp]\nread_only = false\n", false),
+        ("[mcp]\nread_only = true\n", true),
+    ] {
+        let path = write_toml(&dir, toml);
+        let loaded = KhiveConfig::load(Some(&path)).unwrap().unwrap();
+        assert_eq!(loaded.mcp.read_only, expected, "{toml:?}");
+    }
+    for (toml, expected) in [
+        ("[mcp]\nreadonly = true\n", "unknown field"),
+        ("[mcp]\nread_only = \"true\"\n", "boolean"),
+        ("[mcp]\nread_only = 1\n", "boolean"),
+    ] {
+        let path = write_toml(&dir, toml);
+        let error = KhiveConfig::load(Some(&path)).expect_err("invalid MCP setting");
+        assert!(error.to_string().contains(expected), "{toml:?}: {error}");
+    }
+}
+
 /// Load errors must name the config file they came from (#1892): the
 /// validation and I/O errors gain the loader's `InFile` context, while
 /// `Parse` keeps carrying its own path. The message suffix is the

@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `brain.auto_feedback` accepts up to 100 judgments in `items` and commits them in one transaction.
   Receipts follow input order. Batch policies authorize the envelope and each item. Member storage
   failures report their position before a write or after confirmed rollback (#6800).
+- `kkernel mcp --read-only` and the `[mcp].read_only` setting restrict a stdio bridge to reviewed
+  native reads. The bridge checks the entire request before forwarding it and serves standalone
+  `verbs()` from its native catalog (#6708).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores
@@ -112,6 +115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust crates)
 
+- Complete Rust literals for `khive_mcp::args::Args` and `khive_runtime::KhiveConfig` now require
+  `read_only` and `mcp` respectively. Use `false` and `Default::default()` for ordinary clients
+  (#6708).
 - `RuntimeConfig` adds the public `quiet_operator` field. Code that constructs it with a
   complete struct literal must supply the field (#6563).
 - `GitWriteActorConfig` adds the public `identity_proof` field. Code that constructs it with a

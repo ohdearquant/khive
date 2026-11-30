@@ -66,6 +66,8 @@ pub struct VerbRegistry {
     /// Static handler metadata indexed once at build time. Duplicate internal
     /// subhandler names retain the first pack's declaration, as before.
     pub(super) handler_by_name: Arc<HashMap<&'static str, &'static HandlerDef>>,
+    /// Trusted public native reads owned by the first provider dispatch would select.
+    pub(super) reviewed_native_reads: Arc<HashSet<&'static str>>,
     /// Verbs eligible for admission-pressure audit degradation, precomputed
     /// once at `build()` time from registration-time pack trust plus each
     /// handler's declared category and
