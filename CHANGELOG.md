@@ -101,6 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `forms.neighbourhood` lists only asking lines in a field’s `asked_by` and `asked_of` and in the
+  fields asked of a subject or role. Stating lines remain available under `stated_by` (#6892).
 - An indexing failure during keyed entity creation could briefly expose the entity or key
   claim. The entity, key claim, and required indexes now commit together (#6879).
 - After an IMAP body fetch times out, the daemon delivers and durably checkpoints the
