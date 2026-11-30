@@ -236,6 +236,7 @@ fn governance_plan_covers_all_three_lifecycle_ops() {
 fn add_entity_plan_guard_is_anchored_to_the_row_statement_not_the_fts_mirror() {
     let id = Uuid::new_v4();
     let plan = AddEntityPlan {
+        index_faults: None,
         entity_id: id,
         statements: vec![
             guarded("entity-insert", AffectedRowGuard::exactly(1)),

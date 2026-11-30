@@ -277,6 +277,8 @@ fn add_entity_record_plan(
     }
 
     Ok(AddEntityPlan {
+        #[cfg(any(test, feature = "fault-injection"))]
+        index_faults: None,
         entity_id: entity.id,
         statements,
         post_commit: PostCommitEffect::ReindexEntity {
