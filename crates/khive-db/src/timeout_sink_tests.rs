@@ -727,3 +727,149 @@ fn writer_attempt_sequence_is_per_sink_and_unrouted_attempts_take_none() {
         "sink b must number its own rows 1, 2"
     );
 }
+
+#[test]
+fn directory_cap_prunes_oldest_rotations_across_repeated_opens() {
+    let dir = tempfile::tempdir().expect("log directory");
+    let dir = dir.path();
+    let live_path = dir.join(ndjson_file_name());
+    let peer_path = dir.join(format!(
+        "writer_timeouts.{}.ndjson",
+        std::process::id().wrapping_add(1)
+    ));
+    let peer_row = b"{}\n";
+    fs::write(&peer_path, peer_row).expect("peer writer file");
+    // A running peer holds the lock on its live file.
+    let peer = File::open(&peer_path).expect("peer handle");
+    peer.try_lock().expect("peer lock");
+    let unrelated = dir.join("writer_timeouts.manual.r9.ndjson");
+    fs::write(&unrelated, [0; 48]).expect("unrelated file");
+
+    let oldest = std::time::SystemTime::now() - Duration::from_secs(60);
+    let rows = ["\"aa\"\n", "\"bbbbb\"\n", "\"ccccccc\"\n", "\"dddd\"\n"];
+    let expected = [&rows[..1], &rows[..2], &rows[1..3], &rows[2..]];
+    for (index, row) in rows.into_iter().enumerate() {
+        let mut sink = AppendSink::<File>::new();
+        sink.ensure_open_with_cap(dir, 24);
+        assert!(sink.is_open());
+        assert!(sink.write_line(row));
+        drop(sink);
+        OpenOptions::new()
+            .write(true)
+            .open(&live_path)
+            .unwrap()
+            .set_modified(oldest + Duration::from_secs(index as u64))
+            .expect("controlled rotation order");
+
+        let mut retained = vec![fs::read_to_string(&live_path).unwrap()];
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("writer_timeouts.{}.r", std::process::id()))
+            {
+                retained.push(fs::read_to_string(entry.path()).unwrap());
+            }
+        }
+        retained.sort_unstable();
+        let retained_rows: Vec<&str> = retained.iter().map(String::as_str).collect();
+        assert_eq!(retained_rows.as_slice(), expected[index]);
+        assert!(retained.iter().map(String::len).sum::<usize>() + peer_row.len() <= 24);
+        assert_eq!(fs::read(&peer_path).unwrap(), peer_row);
+        assert_eq!(fs::metadata(&unrelated).unwrap().len(), 48);
+    }
+}
+
+#[test]
+fn directory_cap_prunes_existing_rotations_on_open() {
+    let dir = tempfile::tempdir().expect("log directory");
+    let dir = dir.path();
+    let oldest = std::time::SystemTime::now() - Duration::from_secs(60);
+    let mut paths = Vec::new();
+    // Reverse the filename order of the rotations to pin their age ordering.
+    for (index, rotation) in [3, 2, 1].into_iter().enumerate() {
+        let path = dir.join(format!(
+            "writer_timeouts.{}.r{rotation}.ndjson",
+            std::process::id()
+        ));
+        fs::write(&path, [0; 9]).expect("older rotation");
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(oldest + Duration::from_secs(index as u64))
+            .expect("controlled modification time");
+        paths.push(path);
+    }
+
+    let mut sink = AppendSink::<File>::new();
+    sink.ensure_open_with_cap(dir, 24);
+    assert!(sink.is_open());
+    assert!(!paths[0].exists());
+    assert!(paths[1..].iter().all(|path| path.exists()));
+    assert_eq!(fs::metadata(dir.join(ndjson_file_name())).unwrap().len(), 0);
+}
+
+#[test]
+fn directory_cap_refuses_whole_rows_when_only_live_files_remain() {
+    let dir = tempfile::tempdir().expect("log directory");
+    let dir = dir.path();
+    let live_path = dir.join(ndjson_file_name());
+    let peer_path = dir.join(format!(
+        "writer_timeouts.{}.ndjson",
+        std::process::id().wrapping_add(1)
+    ));
+    fs::write(&peer_path, b"12345\n").expect("peer writer file");
+    // A running peer holds the lock on its live file.
+    let peer = File::open(&peer_path).expect("peer handle");
+    peer.try_lock().expect("peer lock");
+
+    let mut sink = AppendSink::<File>::new();
+    sink.ensure_open_with_cap(dir, 12);
+    assert!(sink.write_line("67890\n"));
+    assert!(!sink.write_line("{}\n"));
+    assert!(sink.is_open());
+    assert!(!sink.is_poisoned());
+    assert_eq!(fs::read(&live_path).unwrap(), b"67890\n");
+    assert_eq!(fs::read(&peer_path).unwrap(), b"12345\n");
+
+    fs::remove_file(peer_path).expect("space was freed");
+    assert!(sink.write_line("{}\n"));
+    assert_eq!(fs::read(&live_path).unwrap(), b"67890\n{}\n");
+    drop(peer);
+}
+
+#[test]
+fn directory_cap_evicts_live_files_left_by_exited_writers() {
+    let dir = tempfile::tempdir().expect("log directory");
+    let dir = dir.path();
+    let oldest = std::time::SystemTime::now() - Duration::from_secs(60);
+    // Nobody holds the locks on these live files, so their writers are gone.
+    let exited: Vec<_> = [1, 2]
+        .into_iter()
+        .map(|offset| {
+            let path = dir.join(format!(
+                "writer_timeouts.{}.ndjson",
+                std::process::id().wrapping_add(offset)
+            ));
+            fs::write(&path, b"12345\n").expect("exited writer file");
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(oldest + Duration::from_secs(u64::from(offset)))
+                .expect("controlled modification time");
+            path
+        })
+        .collect();
+
+    let mut sink = AppendSink::<File>::new();
+    sink.ensure_open_with_cap(dir, 12);
+    assert!(sink.is_open());
+    assert!(exited.iter().all(|path| path.exists()));
+    assert!(sink.write_line("{}\n"));
+    assert!(!exited[0].exists(), "the oldest abandoned file makes room");
+    assert!(exited[1].exists());
+    assert_eq!(fs::read(dir.join(ndjson_file_name())).unwrap(), b"{}\n");
+}

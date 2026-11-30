@@ -322,9 +322,11 @@ async fn assert_private_timeout_sink(root: &Path, expected: bool) {
 
     for entry in std::fs::read_dir(&directory).expect("private timeout sink directory") {
         let entry = entry.expect("private timeout sink entry");
-        assert_eq!(
-            entry.file_name().as_os_str(),
-            std::ffi::OsStr::new(&filename)
+        let name = entry.file_name();
+        assert!(
+            name.as_os_str() == std::ffi::OsStr::new(&filename)
+                || name.as_os_str() == std::ffi::OsStr::new(".writer_timeouts.lock"),
+            "unexpected entry in private timeout sink directory: {name:?}"
         );
         assert!(entry
             .file_type()
