@@ -1856,7 +1856,8 @@ read it (A7.4). It changes no sentence of the sections above.
 ### A7.1 Declaring the order
 
 An entry of `facts` (A4.1) may give `after`, a list of steps of the operation type. It states that
-the fact is recorded only after each named step is done. `define` refuses a step the type does not
+the fact is recorded only after an act of each named step. The measure is the act, as the issue's
+"signed before" says, and not the step being done. `define` refuses a step the type does not
 declare (`unknown_step`), and an empty list or one naming a step twice (`invalid_document`).
 Because `after` sits on a `facts` entry, only a type that gives `facts` can declare it.
 
@@ -1895,7 +1896,8 @@ observed time and then sequence under `basis="observed"`, sequence alone under
 - In order. The fact is in order for a unit when an applying, non-void act of that unit comes
   before it. An inferred unit (A3.5) is compared through the act it is inferred from, named by
   `inferred_from`. A void act (A3.3) is never compared, so a fact whose only earlier act was voided
-  afterwards is not in order.
+  afterwards is not in order. A unit with an earlier applying, non-void act is in order even when
+  it was held (A6.3) or a requirement it needs was unmet (A3.2, A6.4) when the act was recorded.
 - Out of order. Otherwise the fact gives one finding for that unit: `{kind: "fact_before_step",
   field, fact: {key, sequence, observed_at}, step, identity?, act}`. `act` is the unit's earliest
   applying, non-void act, which comes after the fact, as `{sequence, observed_at, basis}`, or
@@ -1927,6 +1929,8 @@ It lands as one pull request in item 11, after this amendment. Arms:
 - The fact and the act with the same observed time are ordered by sequence, once each way.
 - Under `basis="recorded"`, a fact recorded after the act but observed before it is in order.
 - A consent act voided by a reopening observation after the fact, then a new act: one finding.
+- A consent act recorded while a `hold` rule on the consent step fires, then the fact: no finding.
+  The same with a `require` rule on the consent step whose requirement is unmet: no finding.
 - A consent unit inferred from a later act that comes before the fact: no finding.
 - A step asked per a repeating slot: a fact about one identity is compared with that identity's
   unit alone; a fact about the operation gives one finding per unit out of order.
