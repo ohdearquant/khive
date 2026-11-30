@@ -136,29 +136,48 @@ async fn agent_note_list_created_at_has_exact_and_relative_forms() -> anyhow::Re
 }
 
 #[tokio::test]
-async fn agent_memory_recall_created_at_has_exact_and_relative_forms() -> anyhow::Result<()> {
+async fn agent_memory_recall_exposes_exact_created_at_on_explicit_selection() -> anyhow::Result<()>
+{
     let client = connect_full().await?;
     let ops = r#"memory.recall(query="am9 memory timestamp witness", limit=1, fusion_strategy="keyword_only", min_score=0.0)"#;
+    let selected_ops = r#"memory.recall(query="am9 memory timestamp witness", limit=1, fusion_strategy="keyword_only", min_score=0.0, fields=["full_id", "created_at"])"#;
     ok_one(
         &client,
         r#"memory.remember(content="am9 memory timestamp witness")"#,
     )
     .await?;
 
-    let request_started = chrono::Utc::now();
-    let agent = agent_one(&client, ops).await?;
-    let response_received = chrono::Utc::now();
+    let compact = agent_one(&client, ops).await?;
+    let selected = agent_one(&client, selected_ops).await?;
     let canonical = ok_one(&client, ops).await?;
-    let agent_row = agent
+    let compact_row = compact
         .as_array()
         .and_then(|rows| rows.first())
-        .expect("Agent recall must return the seeded memory");
+        .expect("Default recall must return the seeded memory");
+    let selected_row = selected
+        .as_array()
+        .and_then(|rows| rows.first())
+        .expect("Projected recall must return the seeded memory");
     let canonical_row = canonical
         .as_array()
         .and_then(|rows| rows.first())
         .expect("Verbose recall must return the seeded memory");
-    assert_eq!(agent_row["full_id"], canonical_row["full_id"]);
-    assert_agent_created_at_pair(agent_row, canonical_row, request_started, response_received);
+
+    let timestamp = canonical_row["created_at"]
+        .as_str()
+        .expect("Verbose recall must carry the exact timestamp");
+    assert!(timestamp.ends_with('Z'), "the fixture emits UTC Z");
+    assert!(chrono::DateTime::parse_from_rfc3339(timestamp).is_ok());
+    assert_eq!(compact_row["full_id"], canonical_row["full_id"]);
+    assert!(compact_row.get("created_at").is_none());
+    assert!(compact_row.get("created_at_relative").is_none());
+    assert_eq!(
+        *selected_row,
+        json!({
+            "full_id": canonical_row["full_id"],
+            "created_at": timestamp,
+        })
+    );
     Ok(())
 }
 

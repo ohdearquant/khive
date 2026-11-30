@@ -262,6 +262,34 @@ fn parsed_mcp_args(config: &std::path::Path, extra: &[&str]) -> khive_mcp::args:
 }
 
 #[tokio::test]
+async fn multi_backend_mcp_read_only_non_stdio_refuses_before_opening_backends() {
+    let fixture = tempfile::tempdir().unwrap();
+    let config = fixture.path().join("khive.toml");
+    let main = fixture.path().join("main.db");
+    let tasks = fixture.path().join("tasks.db");
+    std::fs::write(
+        &config,
+        format!(
+            "[mcp]\nread_only = true\n\
+             [[backends]]\nname = 'main'\npath = {main:?}\n\
+             [[backends]]\nname = 'tasks'\npath = {tasks:?}\n"
+        ),
+    )
+    .unwrap();
+    let args = parsed_mcp_args(&config, &["--transport", "http"]);
+    let error = prepare_multi_backend_mcp_command(&args)
+        .await
+        .err()
+        .expect("read-only non-stdio boot must refuse");
+    assert_eq!(
+        error.to_string(),
+        "[mcp].read_only requires the stdio transport"
+    );
+    assert!(!main.exists());
+    assert!(!tasks.exists());
+}
+
+#[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn parsed_mcp_preparation_refuses_invalid_inputs_before_opening_backends() {
     if crate::test_process::run_in_child() {

@@ -572,9 +572,29 @@ impl VerbRegistryBuilder {
         // the registry's existing pack-order metadata lookup behavior. Public
         // verb names have already been checked for uniqueness above.
         let mut handler_by_name: HashMap<&'static str, &'static HandlerDef> = HashMap::new();
-        for pack in &ordered_packs {
+        let mut reviewed_native_reads = HashSet::new();
+        let mut mounted_prefixes = HashSet::new();
+        for (pack, &trusted) in ordered_packs.iter().zip(&ordered_trusted) {
+            mounted_prefixes.extend(pack.mounted_namespace());
             for handler in pack.handlers() {
-                handler_by_name.entry(handler.name).or_insert(handler);
+                // Dispatch picks the first matching handler or mounted namespace. A later
+                // declaration cannot qualify the provider that actually receives a request.
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    handler_by_name.entry(handler.name)
+                {
+                    slot.insert(handler);
+                    let mounted = handler
+                        .name
+                        .split_once('.')
+                        .is_some_and(|(prefix, _)| mounted_prefixes.contains(prefix));
+                    if trusted
+                        && !mounted
+                        && matches!(handler.visibility, Visibility::Verb)
+                        && VerbRegistry::is_reviewed_read_only_operation(handler.name)
+                    {
+                        reviewed_native_reads.insert(handler.name);
+                    }
+                }
             }
         }
 
@@ -629,8 +649,7 @@ impl VerbRegistryBuilder {
             for handler in pack.handlers() {
                 if matches!(handler.visibility, Visibility::Verb)
                     && has_canonical_replay_owner(pack_name, handler.name)
-                    && crate::classify_operation(handler.name) == Some(crate::OperationAccess::Read)
-                    && !VerbRegistry::SIDE_EFFECTING_ASSERTIVE_VERBS.contains(&handler.name)
+                    && VerbRegistry::is_reviewed_read_only_operation(handler.name)
                 {
                     read_replay_safe_verbs.insert(handler.name);
                 }
@@ -722,6 +741,7 @@ impl VerbRegistryBuilder {
             available_verbs: Arc::new(available_verbs),
             disabled_verbs: Arc::new(disabled_verbs),
             handler_by_name: Arc::new(handler_by_name),
+            reviewed_native_reads: Arc::new(reviewed_native_reads),
             degrade_safe_verbs: Arc::new(degrade_safe_verbs),
             audit_success_rows_mode,
             audit_success_row_omitted_verbs: Arc::new(audit_success_row_omitted_verbs),
