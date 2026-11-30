@@ -2020,7 +2020,7 @@ still counts wherever an owed unit counts, and the item is grouped under the sam
 Once a document record of the type applies, the line is met and the unit's `act_owed` is listed
 again until its act.
 
-The ordinary path lists neither. An act is done on a document instance (#6892 section 4.3), and
+On the ordinary path the municipality is never shown owing what it has supplied. An act is done on a document instance (#6892 section 4.3), and
 `record` appends documents and acts in one transaction (its section 4.4), so the issue act and the
 `document` record of the certificate it issued normally arrive in one `record` call. Items of one
 call that give no `observed_at` take the same observed time, so no as-of time reads one of the two
