@@ -88,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `operation.record` refuses an act on a step whose required slot nobody has bound as
+  `act_slot_unbound`, where it used to record the act and read the step done. A binding earlier
+  in the same call counts (#6899).
 - `operation.bind` and `operation.record` read only existing binding payloads when checking
   identities and use the operation's sequence index to find the next record number (#6899).
 - `operation.frontier` reads the source order and the forms pack only for the inputs the
