@@ -33,7 +33,9 @@ pub use khive_retrieval::{
     HybridSearchOutcome, RankScoreKind, SearchHit, SearchSignals, SearchSource,
 };
 
+mod document_window;
 mod search_profile;
+pub use document_window::DocumentEmbeddingWindow;
 mod single_engine;
 
 impl KhiveRuntime {

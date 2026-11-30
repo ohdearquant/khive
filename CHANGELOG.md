@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Knowledge atoms can keep passage embeddings beside the ordinary atom vector. A new
+  table pair holds one active and one staged passage generation per atom, and
+  `kkernel reindex` embeds each atom's passages within the default document embedding
+  window and reports passage coverage (#6805).
 - Rust channel adapters can implement `Channel::poll_page_with_interruption` to return a
   settled page and its interruption together in a `ChannelPollAttempt`. The default
   implementation delegates to `poll_page` (#6779).

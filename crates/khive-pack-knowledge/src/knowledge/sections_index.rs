@@ -12,6 +12,13 @@ use khive_storage::types::{SqlStatement, SqlValue};
 
 use super::util::{now_us, row_str, sql_err};
 
+mod passage_reindex;
+mod passage_render;
+mod passage_store;
+
+pub(crate) use passage_reindex::embed_passages;
+pub use passage_reindex::KnowledgePassageReindexReport;
+
 struct SectionEmbeddingInput {
     id: String,
     atom_name: String,

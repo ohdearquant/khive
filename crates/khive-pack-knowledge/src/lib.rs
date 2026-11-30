@@ -7,6 +7,7 @@ mod lint;
 mod pack;
 mod vocab;
 
+pub use knowledge::sections_index::KnowledgePassageReindexReport;
 pub use knowledge::snapshot_invalidation::invalidate_legacy_vamana_snapshots;
 pub use pack::KnowledgePack;
 
@@ -89,6 +90,7 @@ pub async fn reindex_knowledge(
     let mut sections_indexed = 0u64;
     let mut sections_failed = 0u64;
     let mut sections_superseded = 0u64;
+    let mut passage_coverage = None;
     if opts.sections {
         let batch = opts
             .batch_size
@@ -107,6 +109,26 @@ pub async fn reindex_knowledge(
         sections_indexed = indexed as u64;
         sections_failed = sec_failed as u64;
         sections_superseded = superseded as u64;
+        passage_coverage = Some(
+            match knowledge::sections_index::embed_passages(
+                runtime,
+                token,
+                opts.drop_existing,
+                batch,
+            )
+            .await
+            {
+                Ok(coverage) => coverage,
+                Err(error) => {
+                    tracing::warn!(%error, "private knowledge passage reindex stopped");
+                    KnowledgePassageReindexReport {
+                        supported: true,
+                        failed: 1,
+                        ..Default::default()
+                    }
+                }
+            },
+        );
         if section_truncation.any_truncated() {
             let model = runtime.default_embedder_name().to_string();
             let existing = truncation_by_model
@@ -128,7 +150,7 @@ pub async fn reindex_knowledge(
         }
     }
 
-    Ok(json!({
+    let mut report = json!({
         "atoms_indexed": atoms_indexed,
         "sections_indexed": sections_indexed,
         "failed": failed,
@@ -136,7 +158,11 @@ pub async fn reindex_knowledge(
         "sections_failed": sections_failed,
         "sections_superseded": sections_superseded,
         "truncation_by_model": truncation_by_model,
-    }))
+    });
+    if let Some(coverage) = passage_coverage {
+        report["passage_coverage"] = json!(coverage);
+    }
+    Ok(report)
 }
 
 /// Rebuild and rank-1 integrity-check both external-content knowledge FTS

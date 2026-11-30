@@ -262,6 +262,8 @@ struct ReindexReport {
     /// write. A later keep-existing pass can fill their NULL vectors.
     #[serde(skip_serializing_if = "Option::is_none")]
     knowledge_sections_superseded: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    knowledge_passage_coverage: Option<khive_pack_knowledge::KnowledgePassageReindexReport>,
     /// Present only when `--rebuild-fts` actually ran the global FTS rebuild.
     #[serde(skip_serializing_if = "Option::is_none")]
     knowledge_fts_rebuild: Option<KnowledgeFtsRebuildReport>,
@@ -309,6 +311,10 @@ impl ReindexReport {
             || self.knowledge_pass_errored
             || self.knowledge_ann_failed
             || self.knowledge_sections_failed > 0
+            || self
+                .knowledge_passage_coverage
+                .as_ref()
+                .is_some_and(|coverage| coverage.failed > 0)
             || self.epoch_bump_failed
             || self.vamana_snapshot_invalidation_failed
     }
@@ -903,6 +909,7 @@ async fn run_reindex_with_setup(
     let mut knowledge_atoms_indexed: Option<u64> = None;
     let mut knowledge_sections_indexed: Option<u64> = None;
     let mut knowledge_sections_superseded: Option<u64> = None;
+    let mut knowledge_passage_coverage = None;
     let mut knowledge_atoms_failed: u64 = 0;
     let mut knowledge_pass_errored = false;
     let mut knowledge_ann_failed = false;
@@ -963,6 +970,9 @@ async fn run_reindex_with_setup(
                         .and_then(|n| n.as_u64())
                         .unwrap_or(0);
                     knowledge_sections_superseded = (superseded > 0).then_some(superseded);
+                    knowledge_passage_coverage = v
+                        .get("passage_coverage")
+                        .and_then(|coverage| serde_json::from_value(coverage.clone()).ok());
                     knowledge_sections_failed = v
                         .get("sections_failed")
                         .and_then(|n| n.as_u64())
@@ -1007,6 +1017,7 @@ async fn run_reindex_with_setup(
         knowledge_atoms_indexed,
         knowledge_sections_indexed,
         knowledge_sections_superseded,
+        knowledge_passage_coverage,
         knowledge_fts_rebuild,
         knowledge_atoms_failed,
         knowledge_pass_errored,
@@ -1326,6 +1337,16 @@ fn render_human_report(report: &ReindexReport) -> String {
         output.push_str(&format!(
             "Knowledge sections: {superseded} changed during embedding; run a keep-existing reindex to fill remaining NULL vectors\n"
         ));
+    }
+    if let Some(coverage) = &report.knowledge_passage_coverage {
+        if coverage.supported {
+            output.push_str(&format!(
+                "Knowledge passages: {} complete, {} ordinary, {} pending, {} failed\n",
+                coverage.complete, coverage.ordinary, coverage.pending, coverage.failed
+            ));
+        } else {
+            output.push_str("Knowledge passages: default engine cannot verify passage input\n");
+        }
     }
     if report.vamana_snapshot_invalidation_failed {
         output.push_str(

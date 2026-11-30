@@ -96,17 +96,85 @@ pub(crate) async fn with_embedding_admission<T>(
         .await
 }
 
-#[derive(Clone, Copy)]
+struct PassageBatch {
+    space: String,
+    width: usize,
+    token_limit: usize,
+}
+
+struct IdentifiedPassageJob {
+    native: Arc<NativeEmbeddingService>,
+    cached: Arc<OnceLock<Option<(String, usize)>>>,
+    batch: Option<PassageBatch>,
+}
+
+impl IdentifiedPassageJob {
+    async fn resolve(
+        self,
+        texts: &[String],
+        model: EmbeddingModel,
+    ) -> lattice_embed::Result<EmbeddingOutput> {
+        let role = EmbeddingRole::Passage;
+        if let Some(expected) = &self.batch {
+            let counts = self.native.count_tokens(texts, model, role).await?;
+            if counts.len() != texts.len()
+                || counts.iter().any(|count| {
+                    count.truncated() || count.before_truncation > expected.token_limit
+                })
+            {
+                return Ok(EmbeddingOutput::IdentifiedPassages(None));
+            }
+        } else if let Some(identity) = self.cached.get() {
+            return Ok(EmbeddingOutput::PassageIdentity(identity.clone()));
+        }
+
+        let report = self.native.embed_identified(texts, model, role).await?;
+        let space = match report.identity {
+            lattice_embed::service::EmbeddingSpaceIdentity::Known(space) => Some(space.to_string()),
+            lattice_embed::service::EmbeddingSpaceIdentity::Unavailable => None,
+        };
+        if let Some(expected) = self.batch {
+            let complete = space.as_deref() == Some(expected.space.as_str())
+                && report.embeddings.len() == texts.len()
+                && report
+                    .embeddings
+                    .iter()
+                    .all(|vector| vector.len() == expected.width);
+            return Ok(EmbeddingOutput::IdentifiedPassages(
+                complete.then_some(report.embeddings),
+            ));
+        }
+
+        let [vector] = report.embeddings.as_slice() else {
+            return Err(lattice_embed::EmbedError::Internal(
+                "passage identity returned a mismatched vector count".into(),
+            ));
+        };
+        if vector.is_empty() {
+            return Err(lattice_embed::EmbedError::Internal(
+                "passage identity returned an empty vector".into(),
+            ));
+        }
+        let identity = space.map(|space| (space, vector.len()));
+        // The queue worker owns the result even if the requesting task drops it.
+        let _ = self.cached.set(identity.clone());
+        Ok(EmbeddingOutput::PassageIdentity(identity))
+    }
+}
+
 enum EmbeddingCall {
     Generic,
     Query,
     Passage,
     CountTokens(EmbeddingRole),
+    IdentifiedPassage(IdentifiedPassageJob),
 }
 
 enum EmbeddingOutput {
     Vectors(Vec<Vec<f32>>),
     TokenCounts(Vec<TokenCount>),
+    PassageIdentity(Option<(String, usize)>),
+    IdentifiedPassages(Option<Vec<Vec<f32>>>),
 }
 
 const EMBEDDING_QUEUE_CAPACITY: usize = 32;
@@ -247,30 +315,40 @@ impl<S: EmbeddingService + 'static> BlockingEmbeddingService<S> {
         mut receiver: mpsc::Receiver<EmbeddingJob>,
     ) {
         while let Some(job) = receiver.blocking_recv() {
-            if job.reply.is_closed() {
+            let EmbeddingJob {
+                texts,
+                model,
+                call,
+                reply,
+                _in_flight,
+            } = job;
+            if reply.is_closed() {
                 continue;
             }
             let result = runtime.block_on(async {
-                match job.call {
+                match call {
                     EmbeddingCall::Generic => inner
-                        .embed(&job.texts, job.model)
+                        .embed(&texts, model)
                         .await
                         .map(EmbeddingOutput::Vectors),
                     EmbeddingCall::Query => inner
-                        .embed_query(&job.texts, job.model)
+                        .embed_query(&texts, model)
                         .await
                         .map(EmbeddingOutput::Vectors),
                     EmbeddingCall::Passage => inner
-                        .embed_passage(&job.texts, job.model)
+                        .embed_passage(&texts, model)
                         .await
                         .map(EmbeddingOutput::Vectors),
                     EmbeddingCall::CountTokens(role) => inner
-                        .count_tokens(&job.texts, job.model, role)
+                        .count_tokens(&texts, model, role)
                         .await
                         .map(EmbeddingOutput::TokenCounts),
+                    EmbeddingCall::IdentifiedPassage(identity) => {
+                        identity.resolve(&texts, model).await
+                    }
                 }
             });
-            let _ = job.reply.send(result);
+            let _ = reply.send(result);
         }
     }
 
@@ -282,8 +360,8 @@ impl<S: EmbeddingService + 'static> BlockingEmbeddingService<S> {
     ) -> lattice_embed::Result<Vec<Vec<f32>>> {
         match self.run_job(texts, model, call).await? {
             EmbeddingOutput::Vectors(vectors) => Ok(vectors),
-            EmbeddingOutput::TokenCounts(_) => Err(lattice_embed::EmbedError::Internal(
-                "embedding worker returned token counts for a vector request".to_owned(),
+            _ => Err(lattice_embed::EmbedError::Internal(
+                "embedding worker returned a non-vector result for a vector request".to_owned(),
             )),
         }
     }
@@ -413,8 +491,9 @@ impl<S: EmbeddingService + 'static> EmbeddingService for BlockingEmbeddingServic
             .await?
         {
             EmbeddingOutput::TokenCounts(counts) => Ok(counts),
-            EmbeddingOutput::Vectors(_) => Err(lattice_embed::EmbedError::Internal(
-                "embedding worker returned vectors for a token-count request".to_owned(),
+            _ => Err(lattice_embed::EmbedError::Internal(
+                "embedding worker returned an unexpected result for a token-count request"
+                    .to_owned(),
             )),
         }
     }
@@ -463,6 +542,12 @@ pub trait EmbedderProvider: Send + Sync {
     /// [`OnceCell`]; concurrent callers block on the first call and share
     /// the result thereafter.
     async fn build(&self) -> RuntimeResult<Arc<dyn EmbeddingService>>;
+
+    /// The exact native engine used for private passage coverage when available.
+    #[doc(hidden)]
+    fn identified_passage_engine(&self) -> Option<Arc<IdentifiedPassageEngine>> {
+        None
+    }
 }
 
 /// An entry in the [`EmbedderRegistry`] combining a provider with its
@@ -787,6 +872,10 @@ impl EmbedderEntry {
         self.audited_document_preparation
     }
 
+    pub(crate) fn identified_passage_engine(&self) -> Option<Arc<IdentifiedPassageEngine>> {
+        self.provider.identified_passage_engine()
+    }
+
     /// Lazily initialise and return the embedding service for this entry.
     ///
     /// `OnceCell::get_or_try_init` single-flights concurrent cold callers: only
@@ -832,13 +921,18 @@ pub struct LatticeEmbedderProvider {
     model: EmbeddingModel,
     /// Cached `to_string()` result so `name()` can return `&str`.
     name: String,
+    passages: OnceLock<Arc<IdentifiedPassageEngine>>,
 }
 
 impl LatticeEmbedderProvider {
     /// Create a new provider wrapping the given lattice model.
     pub fn new(model: EmbeddingModel) -> Self {
         let name = model.to_string();
-        Self { model, name }
+        Self {
+            model,
+            name,
+            passages: OnceLock::new(),
+        }
     }
 }
 
@@ -861,11 +955,88 @@ impl EmbedderProvider for LatticeEmbedderProvider {
         unsafe {
             libc::malloc_trim(0);
         }
-        Ok(cached_blocking_service(native))
+        let worker = Arc::new(BlockingEmbeddingService::new(native));
+        let _ = self.passages.set(Arc::new(IdentifiedPassageEngine {
+            worker: Arc::clone(&worker),
+            model: self.model,
+            space: Arc::new(OnceLock::new()),
+        }));
+        Ok(Arc::new(CachedEmbeddingService::with_default_cache(worker)))
+    }
+
+    fn identified_passage_engine(&self) -> Option<Arc<IdentifiedPassageEngine>> {
+        self.passages.get().cloned()
+    }
+}
+
+/// Verified native passage work shares the default model's existing worker.
+#[doc(hidden)]
+pub struct IdentifiedPassageEngine {
+    worker: Arc<BlockingEmbeddingService<NativeEmbeddingService>>,
+    model: EmbeddingModel,
+    space: Arc<OnceLock<Option<(String, usize)>>>,
+}
+
+impl IdentifiedPassageEngine {
+    async fn submit(
+        &self,
+        texts: &[String],
+        batch: Option<PassageBatch>,
+    ) -> RuntimeResult<EmbeddingOutput> {
+        let work = IdentifiedPassageJob {
+            native: Arc::clone(&self.worker.inner),
+            cached: Arc::clone(&self.space),
+            batch,
+        };
+        with_embedding_admission(self.worker.run_job(
+            texts,
+            self.model,
+            EmbeddingCall::IdentifiedPassage(work),
+        ))
+        .await
+    }
+
+    pub(crate) async fn space(&self) -> RuntimeResult<Option<(String, usize)>> {
+        if let Some(identity) = self.space.get() {
+            return Ok(identity.clone());
+        }
+        match self.submit(&["passage identity".to_owned()], None).await? {
+            EmbeddingOutput::PassageIdentity(identity) => Ok(identity),
+            _ => Err(RuntimeError::Internal(
+                "embedding worker returned an unexpected passage identity result".into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn embed_complete(
+        &self,
+        texts: &[String],
+        space: &str,
+        width: usize,
+        token_limit: usize,
+    ) -> RuntimeResult<Option<Vec<Vec<f32>>>> {
+        let result = self
+            .submit(
+                texts,
+                Some(PassageBatch {
+                    space: space.to_owned(),
+                    width,
+                    token_limit,
+                }),
+            )
+            .await;
+        crate::usage::count(crate::usage::UsageUnit::EmbedCalls, texts.len() as u64);
+        match result? {
+            EmbeddingOutput::IdentifiedPassages(vectors) => Ok(vectors),
+            _ => Err(RuntimeError::Internal(
+                "embedding worker returned an unexpected passage vector result".into(),
+            )),
+        }
     }
 }
 
 /// Keep result-cache lookup outside worker admission for every retrieval role.
+#[cfg(test)]
 fn cached_blocking_service<S: EmbeddingService + 'static>(
     inner: Arc<S>,
 ) -> Arc<dyn EmbeddingService> {

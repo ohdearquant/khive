@@ -702,6 +702,7 @@ fn report_with(errors: u64, k_failed: u64, k_errored: bool) -> ReindexReport {
         knowledge_atoms_indexed: Some(0),
         knowledge_sections_indexed: None,
         knowledge_sections_superseded: None,
+        knowledge_passage_coverage: None,
         knowledge_fts_rebuild: None,
         knowledge_atoms_failed: k_failed,
         knowledge_pass_errored: k_errored,
@@ -789,6 +790,24 @@ fn has_failures_flags_each_failure_source() {
 }
 
 #[test]
+fn passage_coverage_reports_pending_separately_from_failures() {
+    let mut report = report_with(0, 0, false);
+    report.knowledge_passage_coverage = Some(khive_pack_knowledge::KnowledgePassageReindexReport {
+        supported: true,
+        complete: 2,
+        ordinary: 4,
+        pending: 3,
+        failed: 0,
+    });
+    assert!(!report.has_failures());
+    let human = render_human_report(&report);
+    assert!(human.contains("2 complete, 4 ordinary, 3 pending, 0 failed"));
+    let coverage = report.knowledge_passage_coverage.as_mut().unwrap();
+    coverage.failed = 1;
+    assert!(report.has_failures());
+}
+
+#[test]
 fn has_failures_flags_knowledge_ann_failed() {
     let report = ReindexReport {
         entities_processed: 0,
@@ -796,6 +815,7 @@ fn has_failures_flags_knowledge_ann_failed() {
         knowledge_atoms_indexed: Some(10),
         knowledge_sections_indexed: None,
         knowledge_sections_superseded: None,
+        knowledge_passage_coverage: None,
         knowledge_fts_rebuild: None,
         knowledge_atoms_failed: 0,
         knowledge_pass_errored: false,
@@ -832,6 +852,7 @@ fn has_failures_flags_knowledge_sections_failed() {
         knowledge_atoms_indexed: None,
         knowledge_sections_indexed: Some(0),
         knowledge_sections_superseded: None,
+        knowledge_passage_coverage: None,
         knowledge_fts_rebuild: None,
         knowledge_atoms_failed: 0,
         knowledge_pass_errored: false,
@@ -1879,6 +1900,7 @@ fn has_failures_flags_notes_fts_failed() {
         knowledge_atoms_indexed: None,
         knowledge_sections_indexed: None,
         knowledge_sections_superseded: None,
+        knowledge_passage_coverage: None,
         knowledge_fts_rebuild: None,
         knowledge_atoms_failed: 0,
         knowledge_pass_errored: false,
@@ -2701,6 +2723,7 @@ fn has_failures_flags_entities_fts_failed() {
         knowledge_atoms_indexed: None,
         knowledge_sections_indexed: None,
         knowledge_sections_superseded: None,
+        knowledge_passage_coverage: None,
         knowledge_fts_rebuild: None,
         knowledge_atoms_failed: 0,
         knowledge_pass_errored: false,

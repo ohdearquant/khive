@@ -124,6 +124,20 @@ impl KhiveRuntime {
         self.embedder_inner(name, token).await
     }
 
+    pub(crate) fn identified_passage_engine(
+        &self,
+        model: EmbeddingModel,
+    ) -> RuntimeResult<Option<Arc<crate::embedder_registry::IdentifiedPassageEngine>>> {
+        let key = model.to_string();
+        Ok(self
+            .embedder_registry
+            .read()
+            .map_err(|_| RuntimeError::Internal("embedder registry lock poisoned".into()))?
+            .get_entry(&key)
+            .ok_or_else(|| RuntimeError::UnknownModel(key))?
+            .identified_passage_engine())
+    }
+
     /// Register a custom embedding provider with this runtime.
     ///
     /// The provider is added to the shared [`EmbedderRegistry`] so all clones

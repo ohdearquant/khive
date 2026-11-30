@@ -447,6 +447,8 @@ const V69_UP: &str = include_str!("../sql/069-entity-key-kind-guard.sql");
 /// names `entity_keys`, so it runs after that DDL.
 pub const ENTITY_KEY_KIND_GUARD_DDL: &str = V69_UP;
 
+const V70_UP: &str = include_str!("../sql/070-knowledge-passage-companion.sql");
+
 /// Retained V66 schema needs only its ledger restored, not an index rebuild.
 fn migrate_undelivered_due_index(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     let installed: Option<String> = tx
@@ -938,6 +940,11 @@ pub const MIGRATIONS: &[VersionedMigration] = &[
         version: 69,
         name: "entity_key_kind_guard",
         up: V69_UP,
+    },
+    VersionedMigration {
+        version: 70,
+        name: "knowledge_passage_companion",
+        up: V70_UP,
     },
 ];
 
