@@ -16,6 +16,8 @@ mod claim_entity_reservation;
 mod embed_failure_latency;
 #[path = "operations/tests/entity_list_pages.rs"]
 mod entity_list_pages;
+#[path = "operations/tests/keyed_index_failures.rs"]
+mod keyed_index_failures;
 #[path = "operations/tests/try_create_note.rs"]
 mod try_create_note;
 

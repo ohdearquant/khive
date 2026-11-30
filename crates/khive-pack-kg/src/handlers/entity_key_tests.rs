@@ -1,7 +1,13 @@
 //! Keyed entity create and lookup through the kg verbs (ADR-221 section 1).
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use khive_runtime::RuntimeError;
+use khive_storage::SqlStatement;
+use lattice_embed::{EmbedError, EmbeddingModel, EmbeddingService};
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 async fn configured() -> (
     khive_runtime::KhiveRuntime,
@@ -138,6 +144,314 @@ async fn keyed_entity_create_replays_and_refuses_a_different_payload() {
         .map(Vec::len)
         .unwrap_or_else(|| listed.as_array().map(Vec::len).unwrap_or_default());
     assert_eq!(count, 1, "replay and conflict write nothing: {listed}");
+}
+
+struct BlockedEmbedding {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+#[derive(Clone)]
+struct FailFirstEmbedding(Arc<Mutex<Option<BlockedEmbedding>>>);
+
+#[async_trait::async_trait]
+impl khive_runtime::EmbedderProvider for FailFirstEmbedding {
+    fn name(&self) -> &str {
+        "keyed-create-publication-fixture"
+    }
+
+    fn dimensions(&self) -> usize {
+        1
+    }
+
+    async fn build(&self) -> Result<Arc<dyn EmbeddingService>, RuntimeError> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+#[async_trait::async_trait]
+impl EmbeddingService for FailFirstEmbedding {
+    async fn embed(
+        &self,
+        texts: &[String],
+        _model: EmbeddingModel,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let first = self.0.lock().unwrap().take();
+        if let Some(first) = first {
+            let _ = first.entered.send(());
+            let _ = first.release.await;
+            return Err(EmbedError::InferenceFailed(
+                "forced first keyed create embedding failure".into(),
+            ));
+        }
+        Ok(vec![vec![1.0]; texts.len()])
+    }
+
+    fn supports_model(&self, _model: EmbeddingModel) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "keyed-create-publication-fixture"
+    }
+}
+
+#[derive(Clone)]
+struct AliasFixtureEmbedding {
+    name: String,
+    dimensions: usize,
+}
+
+#[async_trait::async_trait]
+impl khive_runtime::EmbedderProvider for AliasFixtureEmbedding {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    async fn build(&self) -> Result<Arc<dyn EmbeddingService>, RuntimeError> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+#[async_trait::async_trait]
+impl EmbeddingService for AliasFixtureEmbedding {
+    async fn embed(
+        &self,
+        texts: &[String],
+        _model: EmbeddingModel,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        Ok(vec![vec![1.0; self.dimensions]; texts.len()])
+    }
+
+    fn supports_model(&self, _model: EmbeddingModel) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "keyed-create-alias-fixture"
+    }
+}
+
+#[tokio::test]
+async fn keyed_create_preserves_canonical_embedding_identity_for_alias_reads() {
+    let (rt, token, _pack, registry) = configured().await;
+    let model = EmbeddingModel::ParaphraseMultilingualMiniLmL12V2;
+    let canonical = model.to_string();
+    let alias = "paraphrase";
+    assert_ne!(canonical, alias);
+    // The two admitted names resolve the same table. The last write must
+    // still carry the model value the canonical reader uses as its filter.
+    for name in [canonical.as_str(), alias] {
+        rt.try_register_embedder(AliasFixtureEmbedding {
+            name: name.to_owned(),
+            dimensions: model.dimensions(),
+        })
+        .expect("register fixture provider");
+    }
+    assert_eq!(
+        rt.registered_embedding_model_names(),
+        vec![canonical.clone(), alias.to_owned()]
+    );
+
+    let legacy = registry
+        .dispatch(
+            "create",
+            json!({"kind":"concept", "name":"Unkeyed vector fixture", "skip_dedup_check":true}),
+        )
+        .await
+        .expect("unkeyed create");
+    let keyed = registry
+        .dispatch("create", keyed_create("Keyed vector fixture"))
+        .await
+        .expect("keyed create");
+    assert_eq!(keyed["created"], true);
+
+    let ids = [legacy, keyed].map(|entity| {
+        entity["id"]
+            .as_str()
+            .expect("created ID")
+            .parse::<uuid::Uuid>()
+            .expect("created UUID")
+    });
+    for spelling in [canonical.as_str(), alias] {
+        let vectors = rt
+            .vectors_for_model(&token, spelling)
+            .expect("vector reader");
+        let present = vectors
+            .batch_exists(&ids, token.namespace().as_str())
+            .await
+            .expect("read indexed entity IDs");
+        assert!(present.contains(&ids[0]), "read the unkeyed create vector");
+        assert!(
+            present.contains(&ids[1]),
+            "the canonical vector reader must find the keyed create vector"
+        );
+        for id in ids {
+            let stored = vectors
+                .provenance(id)
+                .await
+                .expect("read stored vector metadata")
+                .expect("created entity has a vector row");
+            assert_eq!(stored.embedding_model, canonical);
+            assert_eq!(stored.field, "entity.body");
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyed_create_replay_cannot_observe_a_create_that_fails_to_index() {
+    let (rt, _token, _pack, registry) = configured().await;
+    let (entered, wait_for_first) = oneshot::channel();
+    let (release_first, release) = oneshot::channel();
+    rt.try_register_embedder(FailFirstEmbedding(Arc::new(Mutex::new(Some(
+        BlockedEmbedding { entered, release },
+    )))))
+    .expect("register the fixture embedder");
+
+    let args = keyed_create("Keyed publication race");
+    let first = registry.dispatch("create", args.clone());
+    let second = async {
+        let entered = tokio::time::timeout(Duration::from_secs(5), wait_for_first).await;
+        let result = if matches!(entered, Ok(Ok(()))) {
+            Some(
+                tokio::time::timeout(Duration::from_secs(5), registry.dispatch("create", args))
+                    .await,
+            )
+        } else {
+            None
+        };
+        let _ = release_first.send(());
+        result
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .expect("both creates settled");
+
+    let error = first.expect_err("the first create must fail to index");
+    assert!(matches!(
+        error.refusal_source(),
+        RuntimeError::Embedding(EmbedError::InferenceFailed(message))
+            if message == "forced first keyed create embedding failure"
+    ));
+    let second = second
+        .expect("first create reached the embedding barrier")
+        .expect("second create settled while the first was paused")
+        .expect("the identical create succeeds while the first is paused");
+    let id = &second["id"];
+    let by_id = registry
+        .dispatch("get", json!({"id": id}))
+        .await
+        .expect("the second create's receipt must name a live record after the first fails");
+    assert_eq!(&by_id["id"], id);
+    assert_eq!(
+        &key_holder(&registry, "paper:smith2024")
+            .await
+            .expect("live key holder")["id"],
+        id
+    );
+    assert_eq!(second["created"], json!(true), "{second}");
+    assert_eq!(concept_count(&registry).await, 1);
+}
+
+#[tokio::test]
+async fn keyed_create_index_failure_never_commits_entity_or_claim() {
+    let (rt, token, _pack, registry) = configured().await;
+    let name = "PublicationSentinel";
+    let mut args = keyed_create(name);
+    args["aliases"] = json!(["PublicationAlias"]);
+    let search_args = json!({"kind": "concept", "query": name, "source": "text"});
+    rt.text(&token).expect("initialize entity FTS");
+    let sql = rt.sql();
+    let mut writer = sql.writer().await.expect("test writer");
+    writer
+        .execute_script(
+            "CREATE TABLE observed_keyed_publications (entity_id TEXT NOT NULL); \
+             CREATE TRIGGER observe_keyed_publication AFTER INSERT ON entities \
+             BEGIN INSERT INTO observed_keyed_publications VALUES (NEW.id); END; \
+             CREATE TRIGGER fail_keyed_publication_fts BEFORE INSERT ON fts_entities_rowids \
+             BEGIN SELECT RAISE(ABORT, 'forced keyed create FTS failure'); END;"
+                .into(),
+        )
+        .await
+        .expect("install test triggers");
+    drop(writer);
+
+    let error = registry
+        .dispatch("create", args.clone())
+        .await
+        .expect_err("an actual FTS write failure refuses the create");
+    assert!(
+        error
+            .to_string()
+            .contains("forced keyed create FTS failure"),
+        "{error}"
+    );
+    let entities = concept_count(&registry).await;
+    let holder = key_holder(&registry, "paper:smith2024").await;
+    let search = registry
+        .dispatch("search", search_args.clone())
+        .await
+        .expect("name search after failure");
+    let mut reader = sql.reader().await.expect("read write evidence");
+    // The old compensation could erase the row, key and FTS document but
+    // could not erase this evidence of their earlier transaction's commit.
+    let observed = reader
+        .count(SqlStatement::new(
+            "SELECT count(*) FROM observed_keyed_publications",
+            vec![],
+        ))
+        .await
+        .expect("read the committed insert observer");
+    assert_eq!(observed, 0, "the failed create committed an entity insert");
+    assert_eq!(entities, 0);
+    assert!(holder.is_none());
+    assert_eq!(search, json!([]));
+    for table in [
+        "entities",
+        "entity_keys",
+        "entity_aliases",
+        "fts_entities",
+        "fts_entities_rowids",
+    ] {
+        let count = reader
+            .count(SqlStatement::new(
+                format!("SELECT count(*) FROM {table}"),
+                vec![],
+            ))
+            .await
+            .expect("read failed create state");
+        assert_eq!(count, 0, "rows left in {table}");
+    }
+    drop(reader);
+
+    let mut writer = sql.writer().await.expect("test writer");
+    writer
+        .execute_script("DROP TRIGGER fail_keyed_publication_fts".into())
+        .await
+        .expect("restore FTS writes");
+    drop(writer);
+    let created = registry
+        .dispatch("create", args.clone())
+        .await
+        .expect("retry after FTS recovers");
+    assert_eq!(created["created"], json!(true), "{created}");
+    let replay = registry
+        .dispatch("create", args)
+        .await
+        .expect("replay of the committed create");
+    assert_eq!(replay, json!({"id": created["id"], "created": false}));
+    let search = registry
+        .dispatch("search", search_args)
+        .await
+        .expect("name search after commit");
+    assert_eq!(search.as_array().expect("search hits").len(), 1);
+    assert_eq!(search[0]["id"], created["id"]);
 }
 
 #[tokio::test]

@@ -496,6 +496,7 @@ async fn a_claim_on_a_held_key_writes_nothing() {
             .await
             .unwrap(),
     );
+    let _arm = crate::arm_fts_fail_scoped(tok.namespace().as_str());
     let write = rt
         .create_entity_with_embedding_report_inner(
             &tok,
@@ -513,6 +514,18 @@ async fn a_claim_on_a_held_key_writes_nothing() {
         .unwrap();
     assert!(matches!(write, EntityCreateWrite::KeyHeld));
     assert_eq!(live_count(&rt, &tok, "concept").await, 1);
+    assert_eq!(holder_id(&rt, &tok, "concept", "k").await, Some(first.id));
+    let next = keyed(&rt, &tok, "concept", "next", "Next", None, vec![]).await;
+    assert!(next
+        .unwrap_err()
+        .to_string()
+        .contains("injected FTS failure"));
+    assert_eq!(holder_id(&rt, &tok, "concept", "next").await, None);
+    created(
+        keyed(&rt, &tok, "concept", "next", "Next", None, vec![])
+            .await
+            .unwrap(),
+    );
     assert_eq!(holder_id(&rt, &tok, "concept", "k").await, Some(first.id));
 }
 

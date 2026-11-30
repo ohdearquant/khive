@@ -897,13 +897,42 @@ impl KhiveRuntime {
                 });
             }
             statements.extend(super::entity_aliases::unguarded(alias_statements));
+            // A keyed replay can observe the holder as soon as the claim commits.
+            // Publish the required indexes in that same transaction so a failed
+            // index write cannot leave a replay pointing at a compensated row.
+            let embedding_report = if key.is_some() {
+                let (indexes, report) = self
+                    .prepare_entity_indexes(
+                        token,
+                        &entity,
+                        &[],
+                        super::entity_indexes::EntityIndexEmbeddings::Concurrent,
+                    )
+                    .await?;
+                statements.extend(indexes);
+                Some(report)
+            } else {
+                None
+            };
             let plan = AddEntityPlan {
+                #[cfg(any(test, feature = "fault-injection"))]
+                index_faults: key
+                    .map(|_| super::fault_injection::KeyedIndexFaults::new(ns, &statements)),
                 entity_id: entity.id,
                 statements,
                 post_commit: PostCommitEffect::None,
             };
             match run_atomic_unit(self.sql().as_ref(), vec![AtomicOpPlan::AddEntity(plan)]).await {
-                Ok(AtomicRunOutcome::Committed { .. }) => {}
+                Ok(AtomicRunOutcome::Committed { .. }) => {
+                    if let Some(report) = embedding_report {
+                        let degradations = self.record_created_entity_event(token, &entity).await;
+                        return Ok(EntityCreateWrite::Written(
+                            Box::new(entity),
+                            report,
+                            degradations,
+                        ));
+                    }
+                }
                 Ok(AtomicRunOutcome::RolledBack {
                     failure:
                         AtomicOpFailure::GuardFailed {
@@ -1013,29 +1042,10 @@ impl KhiveRuntime {
         } else if !embed_model_names.is_empty() {
             // Multi-model path: embed with each model in parallel, then insert sequentially
             // with inserted_models tracking for rollback on partial failure.
-            let rt_clone = self.clone();
-            let body_owned = embed_body.clone();
-            let usage_ctx = crate::usage::current();
-            let mut join_set = tokio::task::JoinSet::new();
-            for (idx, model_name) in embed_model_names.iter().enumerate() {
-                let rt = rt_clone.clone();
-                let text = body_owned.clone();
-                let name = model_name.clone();
-                let ctx = usage_ctx.clone();
-                let token = (*token).clone();
-                join_set.spawn(crate::runtime::inherit_request_embedder_scope(async move {
-                    let fut = rt.embed_document_with_model_outcome_for_token(&token, &name, &text);
-                    let result = match ctx {
-                        Some(ctx) => crate::usage::scope(ctx, fut).await,
-                        None => fut.await,
-                    };
-                    (idx, result)
-                }));
-            }
-            // The first failed or panicked handle aborts and detaches its
-            // siblings. Embed usage is counted at dispatch, so a synchronous
-            // provider winding down in the background cannot change it.
-            let outcomes = match drain_embed_join_set(join_set, embed_model_names.len()).await {
+            let outcomes = match self
+                .embed_entity_models(token, &embed_model_names, &embed_body)
+                .await
+            {
                 Ok(outcomes) => outcomes,
                 Err(e) => {
                     let cleanup_errors = self
@@ -1050,17 +1060,7 @@ impl KhiveRuntime {
                 embedding_report.observe(&outcome);
                 // Count-targetable fault injection for multi-model insert path.
                 #[cfg(any(test, feature = "fault-injection"))]
-                let count_inject = VECTOR_FAIL_AFTER.with(|cell| match cell.get() {
-                    Some(0) => {
-                        cell.set(None);
-                        true
-                    }
-                    Some(n) => {
-                        cell.set(Some(n - 1));
-                        false
-                    }
-                    None => false,
-                });
+                let count_inject = consume_counted_vector_fault();
                 #[cfg(not(any(test, feature = "fault-injection")))]
                 let count_inject = false;
 

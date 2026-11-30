@@ -7,12 +7,14 @@
 #[path = "serve/channel_poll.rs"]
 mod channel_poll;
 #[cfg(all(test, feature = "channel-email"))]
-pub(crate) use channel_poll::channel_outbox_loop;
+pub(crate) use channel_poll::channel_outbox_loop_registered;
 #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
 use channel_poll::*;
 
 #[path = "serve/channel_registration.rs"]
 mod channel_registration;
+#[cfg(all(test, any(feature = "channel-email", feature = "channel-telegram")))]
+pub(crate) use channel_registration::isolated_test_registry;
 pub use channel_registration::ServeRegistrations;
 
 #[cfg(test)]
@@ -33,7 +35,7 @@ mod gate_boot_disclosure;
 #[path = "serve/telegram.rs"]
 mod telegram;
 #[cfg(all(test, feature = "channel-telegram"))]
-pub(crate) use telegram::telegram_outbox_loop;
+pub(crate) use telegram::telegram_outbox_loop_registered;
 #[cfg(feature = "channel-telegram")]
 use telegram::*;
 

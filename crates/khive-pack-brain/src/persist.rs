@@ -1,7 +1,11 @@
 //! Brain state persistence — snapshot upsert and namespace-scoped reload.
 
 mod feedback;
-pub(crate) use feedback::persist_feedback_state_mutation;
+pub(crate) use feedback::{
+    append_feedback_on_writer, append_private_feedback_on_writer, feedback_snapshot,
+    persist_feedback_state_mutation, publish_feedback_snapshot, rebase_feedback_snapshot,
+    store_feedback_snapshot,
+};
 
 use crate::sql::{sql, sql_err};
 

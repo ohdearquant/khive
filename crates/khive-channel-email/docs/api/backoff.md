@@ -66,12 +66,18 @@ write, the complete literal and the final tagged completion. It is an elapsed
 budget, not an inactivity timer. Each UID starts a new budget, so a page may take
 longer than one command's allowance.
 
-A command timeout returns `ChannelError::Transport` identifying the phase and
-budget. It follows the existing backoff classification. The incomplete page is
-rejected without advancing its progress, even if an earlier UID on that page
-was fetched successfully. Dropping the session releases the credential's
-single-flight permit so a later poll can reconnect and retry the same progress.
-The permit is acquired before connecting and remains held through logout.
+A command timeout follows the existing transport-error backoff. After a body
+fetch timeout, the daemon ingests the preceding settled UIDs and commits only
+that prefix once it is durable. A timeout before the first settled UID leaves
+the checkpoint and date floor at the prior values. Other command timeouts
+reject the page. A subsequent poll reconnects and retries the timed-out UID
+from the durable checkpoint. The timed-out session is closed without logout,
+releasing the credential's single-flight permit. On complete pages, the
+permit remains held through logout.
+The body timeout records the blocked UID and mailbox UIDVALIDITY in the
+existing `comm.health` error message. Subsequent failures increment the
+channel's existing `consecutive_failures` count. A successful poll resets
+that count.
 
 Logout also has a 15-second elapsed budget on all successful page branches:
 an exhausted UID range, an empty search and a populated page. A logout error or
@@ -79,6 +85,6 @@ timeout is ignored after the page is complete; it does not discard that page.
 
 The size allowance sets a finite transfer-rate floor. A server that repeatedly
 takes longer than the base allowance plus the 512 KiB/s transfer allowance can
-time out on every poll. That message remains retryable at the same progress;
-timeouts do not automatically skip or quarantine it. These limits do not add a
-whole-page deadline, a memory limit or external poll-loop liveness monitoring.
+time out on every poll. That UID remains retryable from the same progress.
+These limits do not include a whole-page deadline or external poll-loop liveness
+monitoring.

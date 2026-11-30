@@ -2182,23 +2182,36 @@ persisted events retain the `brain.feedback` verb and
 
 ### `brain.auto_feedback` — Commissive
 
-Emit caller-attributed feedback for one recall result — the convenience verb to call
-right after `memory.recall` instead of hand-building `brain.feedback`.
+Record caller-attributed feedback for one recall result, or submit up to 100 items in one atomic batch.
 
 | Param                  | Type   | Required    | Notes                                                                                                                                                                            |
 | ---------------------- | ------ | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `query`                | string | yes         | The recall query that produced the results.                                                                                                                                      |
-| `results`              | array  | yes         | Recall result objects retained as candidate context: objects with an `id` field (result UUID or compact id) and optionally `served_by_profile_id`; bare id strings are rejected. |
-| `target_id`            | string | with signal | Full UUID or compact id; must exactly equal one `results[].id`.                                                                                                                  |
+| `query`                | string | per result  | The recall query that produced the results.                                                                                                                                      |
+| `results`              | array  | per result  | Recall result objects retained as candidate context: objects with an `id` field (result UUID or compact id) and optionally `served_by_profile_id`; bare id strings are rejected. |
+| `target_id`            | string | with signal | Full UUID or compact id; must match the `id` or `full_id` of exactly one result.                                                                                                 |
 | `signal`               | string | no          | `unjudged` records `feedback_unjudged` telemetry without training; `useful`, `not_useful`, `wrong` record judgments. Omission abstains: no feedback event or posterior update.   |
 | `served_by_profile_id` | string | no          | Profile that served the recall.                                                                                                                                                  |
 | `serve_attribution`    | string | no          | Serve-time tri-state; otherwise copied from the selected result.                                                                                                                 |
 | `scorer_run_id`        | string | no          | Supply with `serve_ledger_id`; `unjudged` keeps the pair unclaimed, judgments claim it atomically.                                                                               |
 | `serve_ledger_id`      | string | no          | Supply with `scorer_run_id`; must match the serve.                                                                                                                               |
-| `namespace`            | string | no          | Exact namespace for the event and posterior fold; invalid values fail.                                                                                                           |
+| `namespace`            | string | no          | Exact event and posterior namespace. In a batch it applies to every item and must match the request namespace.                                                                   |
+| `items`                | array  | batch       | Array of 0 to 100 objects, each using the single-result fields above.                                                                                                            |
 
-Top-level serve-attribution fields are one pair and take precedence over the selected
-result's pair. If neither top-level field is supplied, both fields are copied from the
+A batch accepts only `items` and optional `namespace` at the top level. Put `query`,
+`results` and other single-result fields inside each item. If an item specifies a
+namespace, it must repeat the explicit batch namespace as a string. Both an
+explicit null namespace and `items=null` are invalid. A policy that admits
+batches must authorize the outer `items` request and each single-result request
+it contains. The outer check also applies to an empty batch. A policy that
+only admits single-result requests continues to admit those requests individually.
+The response carries one receipt per item in input order under `results`. An empty
+array returns `{"results":[]}`. Member refusals identify their position.
+A storage failure associated with a member carries a zero-based `member_index`
+when detected before writing or after a confirmed rollback. Batch-wide and
+uncertain transaction failures retain their storage outcome.
+
+Within each single-result object, the serve-attribution fields are one pair and take precedence over the selected
+result's pair. If neither field is supplied, both fields are copied from the
 selected result together. Feedback events retain the canonical event verb
 `brain.feedback` and record the originating feedback handler in
 `payload.originating_verb`.

@@ -143,7 +143,7 @@ fn spawn_telegram_channel_loops(
             match outbox_runtime {
                 Some(rt) => {
                     crate::components::start_channel_component(
-                        "telegram-outbound",
+                        crate::components::TELEGRAM_OUTBOUND_COMPONENT_NAME,
                         server,
                         move |ctx| {
                             Box::pin(telegram_outbox_loop_registered(
@@ -459,7 +459,7 @@ pub(super) async fn telegram_poll_loop_registered(
 /// note-scan/send/mark-delivered shape without the Message-ID minting logic
 /// (Telegram has no RFC 822 Message-ID concept).
 #[cfg(feature = "channel-telegram")]
-pub(super) async fn telegram_outbox_loop_registered(
+pub(crate) async fn telegram_outbox_loop_registered(
     telegram_channel: Arc<dyn khive_channel::Channel>,
     channels: Arc<khive_channel::ChannelRegistry>,
     runtime: khive_runtime::KhiveRuntime,
@@ -515,12 +515,10 @@ pub(super) async fn telegram_outbox_once(
 pub(super) fn prepare_telegram_channel(
     server: &KhiveMcpServer,
     args: &Args,
+    persistent: bool,
 ) -> Option<Arc<khive_channel_telegram::TelegramChannel>> {
     let admission = channel_loop_plan(server, args);
-    if !args.daemon
-        || args.daemon_options().lifetime == khive_runtime::daemon::DaemonLifetime::Demand
-        || (!admission.inbound_poll && !admission.outbound_delivery)
-    {
+    if !persistent || (!admission.inbound_poll && !admission.outbound_delivery) {
         return None;
     }
     #[cfg(all(test, feature = "test-channel-timing"))]
@@ -535,43 +533,4 @@ pub(super) fn prepare_telegram_channel(
             None
         }
     }
-}
-
-#[cfg(test)]
-pub(super) fn spawn_telegram_channel_loops_if_daemon(server: &KhiveMcpServer, args: &Args) {
-    let prepared = prepare_telegram_channel(server, args);
-    let builtins: Vec<Arc<dyn khive_channel::Channel>> = prepared
-        .iter()
-        .map(|channel| {
-            let channel: Arc<dyn khive_channel::Channel> = channel.clone();
-            channel
-        })
-        .collect();
-    let channels = super::ServeRegistrations::default()
-        .merge_channels(builtins)
-        .expect("isolated telegram fixture registry");
-    spawn_telegram_channel_loops_if_daemon_registered(server, args, prepared, channels);
-}
-
-#[cfg(test)]
-pub(super) async fn telegram_poll_loop(
-    channel: Arc<impl TelegramPollChannel>,
-    registry: khive_runtime::VerbRegistry,
-    namespace: String,
-    actor: String,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    let channels = super::channel_registration::isolated_test_registry(channel.clone());
-    telegram_poll_loop_registered(channel, channels, registry, namespace, actor, shutdown).await;
-}
-
-#[cfg(test)]
-pub(crate) async fn telegram_outbox_loop(
-    channel: Arc<dyn khive_channel::Channel>,
-    runtime: khive_runtime::KhiveRuntime,
-    namespace: String,
-    ctx: crate::components::HostContext,
-) -> Result<(), crate::components::ComponentError> {
-    let channels = super::channel_registration::isolated_test_registry(channel.clone());
-    telegram_outbox_loop_registered(channel, channels, runtime, namespace, ctx).await
 }

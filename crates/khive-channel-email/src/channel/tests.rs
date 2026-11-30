@@ -87,6 +87,7 @@ impl ImapConnector for FixedImap {
                 .map(|e| SelectedMessage::Email(Box::new(e)))
                 .collect(),
             next_progress: crate::connector::imap::ImapProgress::default(),
+            interruption: None,
         })
     }
 }
@@ -1811,6 +1812,7 @@ impl ImapConnector for KeysetMockImap {
         Ok(ImapFetchPage {
             emails,
             next_progress,
+            interruption: None,
         })
     }
 }
@@ -1961,6 +1963,7 @@ async fn poll_page_quarantine_disabled_drop_still_advances_checkpoint() {
                     uid_validity: NonZeroU32::new(3),
                     last_seen_uid: NonZeroU32::new(self.email.uid),
                 },
+                interruption: None,
             })
         }
     }
@@ -2020,6 +2023,7 @@ async fn poll_page_malformed_uid_produces_a_stable_external_id_and_quarantine_me
                     uid_validity: NonZeroU32::new(4),
                     last_seen_uid: NonZeroU32::new(2),
                 },
+                interruption: None,
             })
         }
     }
@@ -2659,6 +2663,7 @@ impl ImapConnector for SingleEmailPageImap {
                 uid_validity: NonZeroU32::new(3),
                 last_seen_uid: NonZeroU32::new(self.email.uid),
             },
+            interruption: None,
         })
     }
 }
@@ -2736,6 +2741,7 @@ async fn malformed_message_with_a_valid_token_is_quarantined_not_unsubscribed() 
                     uid_validity: NonZeroU32::new(3),
                     last_seen_uid: NonZeroU32::new(5),
                 },
+                interruption: None,
             })
         }
     }

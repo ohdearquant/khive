@@ -399,12 +399,14 @@ pub use fault_injection::{
 use fault_injection::{arm_fault, FaultArmSet, LINK_FAIL_AFTER};
 #[cfg(any(test, feature = "fault-injection"))]
 use fault_injection::{
-    consume_fault, ENTITY_COMPENSATION_FAIL_NS, FTS_FAIL_MANY_NS, FTS_FAIL_MANY_PARTIAL_NS,
-    FTS_FAIL_NS, FTS_SEARCH_FAIL_NS, PREFIX_RESOLVE_FAIL_NS, ROLLBACK_CLEANUP_FAIL_NS,
-    VECTOR_FAIL_AFTER, VECTOR_FAIL_NS,
+    consume_counted_vector_fault, consume_fault, ENTITY_COMPENSATION_FAIL_NS, FTS_FAIL_MANY_NS,
+    FTS_FAIL_MANY_PARTIAL_NS, FTS_FAIL_NS, FTS_SEARCH_FAIL_NS, PREFIX_RESOLVE_FAIL_NS,
+    ROLLBACK_CLEANUP_FAIL_NS, VECTOR_FAIL_NS,
 };
 #[cfg(any(test, feature = "fault-injection"))]
-pub(crate) use fault_injection::{consume_fts_fail_fault, consume_vector_fail_fault};
+pub(crate) use fault_injection::{
+    consume_fts_fail_fault, consume_vector_fail_fault, KeyedIndexFaults,
+};
 pub use resolve_prefix_in::PrefixScope;
 
 /// A by-ID edge-endpoint substrate kind, including `Edge` itself.
@@ -1275,17 +1277,7 @@ impl KhiveRuntime {
             #[cfg(any(test, feature = "fault-injection"))]
             let vec_inject = {
                 let ns_inject = consume_fault(&VECTOR_FAIL_NS, ns);
-                let count_inject = VECTOR_FAIL_AFTER.with(|cell| match cell.get() {
-                    Some(0) => {
-                        cell.set(None);
-                        true
-                    }
-                    Some(n) => {
-                        cell.set(Some(n - 1));
-                        false
-                    }
-                    None => false,
-                });
+                let count_inject = consume_counted_vector_fault();
                 ns_inject || count_inject
             };
             #[cfg(not(any(test, feature = "fault-injection")))]

@@ -271,8 +271,9 @@ async fn a15_withheld_actual_poll_owns_original_before_cursor_and_safe_reads() {
     let mut channels = ChannelRegistry::new();
     channels.register(Arc::new(ReplayChannel(envelope(true, false))));
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(channel_poll_loop(
+    let task = tokio::spawn(channel_poll_loop_registered(
         Arc::new(channels),
+        vec![("email".into(), "adr200".into())],
         registry.clone(),
         "local".into(),
         "actor:fallback".into(),

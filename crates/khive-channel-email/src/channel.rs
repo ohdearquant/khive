@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use khive_channel::{
-    Channel, ChannelCheckpoint, ChannelEnvelope, ChannelError, ChannelPollPage,
+    Channel, ChannelCheckpoint, ChannelEnvelope, ChannelError, ChannelPollAttempt, ChannelPollPage,
     InboundChannelDelivery, StoredChannelCheckpoint,
 };
 use mail_parser::MessageParser;
