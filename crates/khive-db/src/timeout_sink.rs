@@ -824,6 +824,11 @@ struct AppendSink<W> {
     poisoned: bool,
     attempt_bytes_remaining: usize,
     retention: Option<DirectoryRetention>,
+    /// Until this instant the directory lock is taken to be held elsewhere:
+    /// set when a wait for it runs out, so a queue drained while a peer holds
+    /// the lock drops its rows at once instead of waiting out the lock for
+    /// each one.
+    lock_blocked_until: Option<Instant>,
     /// Test-only: sleep this long before every write attempt. `Duration::ZERO`
     /// (the default) means no delay — the ordinary production path.
     write_delay: Duration,
@@ -836,6 +841,7 @@ impl<W: Write> AppendSink<W> {
             poisoned: false,
             attempt_bytes_remaining: WRITER_ATTEMPT_BYTES_PER_OPEN,
             retention: None,
+            lock_blocked_until: None,
             write_delay: Duration::ZERO,
         }
     }
@@ -884,8 +890,20 @@ impl<W: Write> AppendSink<W> {
         }
         let _retention_lock = match &self.retention {
             Some(retention) => {
-                let Ok(locked) = retention.lock() else {
+                if self
+                    .lock_blocked_until
+                    .is_some_and(|until| Instant::now() < until)
+                {
                     return false;
+                }
+                let locked = match retention.lock() {
+                    Ok(locked) => locked,
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            self.lock_blocked_until = Some(Instant::now() + DRAIN_INTERVAL);
+                        }
+                        return false;
+                    }
                 };
                 if !locked.make_room(line.len() as u64).unwrap_or(false) {
                     return false;
@@ -908,6 +926,21 @@ impl<W: Write> AppendSink<W> {
         }
     }
 
+    /// Whether a recent wait for the directory lock ran out and its back-off
+    /// has not yet passed.
+    fn lock_blocked(&self) -> bool {
+        self.lock_blocked_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// A wait for the directory lock that ran out holds off the next attempt
+    /// for one drain interval.
+    fn note_lock_error(&mut self, error: &io::Error) {
+        if error.kind() == io::ErrorKind::TimedOut {
+            self.lock_blocked_until = Some(Instant::now() + DRAIN_INTERVAL);
+        }
+    }
+
     #[cfg(test)]
     fn into_target(self) -> Option<W> {
         self.target
@@ -925,7 +958,7 @@ impl AppendSink<File> {
     }
 
     fn ensure_open_with_cap(&mut self, dir: &Path, max_bytes: u64) {
-        if self.poisoned || self.target.is_some() {
+        if self.poisoned || self.target.is_some() || self.lock_blocked() {
             return;
         }
         if fs::create_dir_all(dir).is_err() {
@@ -950,8 +983,12 @@ impl AppendSink<File> {
             return;
         };
         let opened = {
-            let Ok(locked) = retention.lock() else {
-                return;
+            let locked = match retention.lock() {
+                Ok(locked) => locked,
+                Err(error) => {
+                    self.note_lock_error(&error);
+                    return;
+                }
             };
             // Rotate the previous epoch before pruning. Never append to its
             // potentially incomplete terminal line.

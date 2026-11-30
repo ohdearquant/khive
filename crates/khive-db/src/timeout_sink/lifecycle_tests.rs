@@ -83,6 +83,56 @@ async fn two_pools_share_sink_until_last_owner_drops_and_queue_drains() {
     assert!(route(&second_db, QueuedEventKind::Timeout).is_none());
 }
 
+#[tokio::test]
+async fn close_returns_while_another_handle_holds_the_directory_lock() {
+    if isolated_sink_environment() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let held = pool(temp.path().join("held.db"));
+    let db = super::super::db_label(&held);
+    let close = held.timeout_sink_close_handle().unwrap();
+    let dir = temp.path().join(super::super::FALLBACK_LOG_SUBDIR);
+    let log = dir.join(super::super::ndjson_file_name());
+    // The sink opens its file and the lock file on its own thread: wait for
+    // its startup row.
+    tokio::time::timeout(WATCHDOG, async {
+        while !std::fs::read_to_string(&log).is_ok_and(|text| text.contains('\n')) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("startup row");
+    let holder = File::open(dir.join(super::super::retention::LOCK_FILE_NAME)).unwrap();
+    holder.lock().unwrap();
+    for _ in 0..64 {
+        super::super::emit_timeout(&db, super::super::Site::PoolAdmission, "held", None);
+    }
+    drop(held);
+    // Each row may wait for the lock at most once per drain interval, so the
+    // queue drains in about one wait, not one wait per row.
+    let started = std::time::Instant::now();
+    tokio::time::timeout(WATCHDOG, close.close())
+        .await
+        .expect("close returns while another handle holds the lock")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "close took {:?}",
+        started.elapsed()
+    );
+    holder.unlock().unwrap();
+    let held_rows = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("\"held\""))
+        .count();
+    assert_eq!(
+        held_rows, 0,
+        "no row is appended while the lock is held elsewhere"
+    );
+}
+
 async fn held_native_writer(abort_parent: bool) {
     let temp = tempfile::tempdir().unwrap();
     let first = pool(temp.path().join("writer.db"));
