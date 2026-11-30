@@ -1834,3 +1834,102 @@ It lands as 5d, one pull request after 5c. Arms:
 - An act recorded on a held unit makes the step done.
 - One arm per new refusal code, `unknown_requirement` on a rule included, and the digest arm of
   A4.5.
+
+## Amendment 7 (2026-11-30): item 11, `operation.check` and the order of a fact after a step
+
+Serves #6892 section 4.9 row 10:
+
+> | 10 | C, eligibility fact dated before the consent act | a finding from `operation.check`; the
+> frontier is unchanged |
+
+and the sentence of its section 4.8 that row 10 rests on, for fixture C:
+
+> a precondition that the consent is signed *before* any eligibility fact is recorded (a
+> precondition over time, checked from `observed_at`)
+
+The issue calls this order a precondition. It is declared on the fact entry of A4.1 (A7.1) and not
+as a precondition term, because a precondition term is read by the frontier and changes it, and
+row 10 requires the frontier unchanged. This amendment adds the verb `operation.check` for one
+operation (A7.2), the one finding row 10 asks for (A7.3), and states that the frontier does not
+read it (A7.4). It changes no sentence of the sections above.
+
+### A7.1 Declaring the order
+
+An entry of `facts` (A4.1) may give `after`, a list of steps of the operation type. It states that
+the fact is recorded only after each named step is done. `define` refuses a step the type does not
+declare (`unknown_step`), and an empty list or one naming a step twice (`invalid_document`).
+Because `after` sits on a `facts` entry, only a type that gives `facts` can declare it.
+
+### A7.2 The verb
+
+`operation.check(operation, as_of?, basis?)` reads one operation and returns `findings`, a list.
+It writes nothing. As every `operation.*` read does, it filters by the token's visible namespaces
+(section 10), and `as_of` and `basis` are read as section 9 reads them for `frontier`.
+
+The findings list is open, and each finding's `kind` tells it apart from the others. This amendment
+defines one kind (A7.3). It does not define the whole verb. Section 4.4 of #6892 names four more
+kinds, and each is still owed:
+
+- conflicts and must-match failures, which row 11 of section 4.9 tests, in item 11;
+- values outside a domain and placeholder values on required lines, which no row of section 4.9
+  tests, in item 11, whose pull request for them adds one acceptance row each.
+
+Section 8's `operation.check(type=..., mode="sources")` is a second form of the same verb, read
+over a type, and item 6 builds it. The two forms are told apart by `operation` and `type`. Until
+item 6 lands, a call that gives `type` is refused (`invalid_params`), and a call that gives both is
+refused the same way after it.
+
+### A7.3 The finding `fact_before_step`
+
+"Dated" in row 10 is read as the fact's observed time (section 9), never as a date inside the
+fact's value: `json_type` has no date type, and A4.1 rules out a schema language.
+
+For each applying fact record on a field whose entry gives `after`, and for each step that `after`
+names, the fact is compared with the step's units in section 9's order under the read's basis:
+observed time and then sequence under `basis="observed"`, sequence alone under
+`basis="recorded"`.
+
+- Which units. A fact about an identity bound to the slot the step is asked per is compared with
+  that identity's unit. Any other fact, about the operation or about another slot, is compared with
+  every asked unit of the step. A unit that a rule skips or does not activate is not compared.
+- In order. The fact is in order for a unit when an applying, non-void act of that unit comes
+  before it. An inferred unit (A3.5) is compared through the act it is inferred from, named by
+  `inferred_from`. A void act (A3.3) is never compared, so a fact whose only earlier act was voided
+  afterwards is not in order.
+- Out of order. Otherwise the fact gives one finding for that unit: `{kind: "fact_before_step",
+  field, fact: {key, sequence, observed_at}, step, identity?, act}`. `act` is the unit's earliest
+  applying, non-void act, which comes after the fact, as `{sequence, observed_at, basis}`, or
+  `null` when the unit has none. A fact recorded while the step has no act is the plainest breach
+  of the order, and it gives the finding with `act: null`.
+
+A finding stays once the step is done later: consent signed after the eligibility fact leaves the
+fact before it, and the finding then names that act.
+
+### A7.4 The frontier does not read findings
+
+No item, status, count or group of `frontier` changes because a finding exists, and `frontier`
+returns no field from this amendment.
+
+### A7.5 Digests, admission and landing
+
+`after` is left out of the bytes when absent, as A3.7 says of the other stored fields, so a type
+published before this item keeps its digest. The pack gains the read verb `operation.check`, which
+reads only the pack's tables, so `REQUIRES` is unchanged. `define` gains `unknown_step` on a fact
+entry. The working graph gains no node or edge.
+
+It lands as one pull request in item 11, after this amendment. Arms:
+
+- #6892 section 4.9 row 10, as fixture C: an eligibility fact observed before the consent act gives
+  one `fact_before_step` naming the act, and the frontier's items and steps equal those of the same
+  history with the fact observed after the consent act, which gives no finding.
+- A fact recorded with no consent act at all gives one finding with `act: null`. The consent act
+  recorded afterwards, observed after the fact, leaves one finding, now naming that act.
+- The fact and the act with the same observed time are ordered by sequence, once each way.
+- Under `basis="recorded"`, a fact recorded after the act but observed before it is in order.
+- A consent act voided by a reopening observation after the fact, then a new act: one finding.
+- A consent unit inferred from a later act that comes before the fact: no finding.
+- A step asked per a repeating slot: a fact about one identity is compared with that identity's
+  unit alone; a fact about the operation gives one finding per unit out of order.
+- A step that a rule does not activate gives no finding.
+- `define` refuses `unknown_step`, an empty `after` and a step named twice; a call giving `type`
+  is refused `invalid_params`; a type published before this item keeps its digest.
