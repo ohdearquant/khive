@@ -322,6 +322,13 @@ fn enqueue_drops_and_counts_on_full_channel() {
 }
 
 #[test]
+fn queued_event_kind_slots_match_discriminants() {
+    for (slot, kind) in QueuedEventKind::ALL.into_iter().enumerate() {
+        assert_eq!(kind as usize, slot, "{kind:?}");
+    }
+}
+
+#[test]
 fn full_attempt_share_leaves_failure_capacity_in_fifo_order() {
     let attempt_share = QUEUE_CAPACITY - 256;
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
