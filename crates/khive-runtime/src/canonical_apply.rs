@@ -261,6 +261,38 @@ impl KeyLedger {
     }
 }
 
+/// A canonical apply failure with an optional visibility-checked cause for proposal history.
+#[derive(Debug)]
+pub struct CanonicalApplyError {
+    error: RuntimeError,
+    proposal_cause: Option<String>,
+}
+
+impl From<RuntimeError> for CanonicalApplyError {
+    fn from(error: RuntimeError) -> Self {
+        Self {
+            error,
+            proposal_cause: None,
+        }
+    }
+}
+
+impl From<CanonicalApplyError> for RuntimeError {
+    fn from(failure: CanonicalApplyError) -> Self {
+        failure.error
+    }
+}
+
+impl CanonicalApplyError {
+    /// Format the durable ProposalApplied failure without rendering arbitrary admission sources.
+    pub fn proposal_failure_message(&self) -> String {
+        match &self.proposal_cause {
+            Some(cause) => format!("{}: {cause}", self.error),
+            None => self.error.to_string(),
+        }
+    }
+}
+
 /// Prepare a bounded canonical changeset without admitting any writer work.
 ///
 /// Schema, count, and unsupported operation checks run before asynchronous preparation.
@@ -272,6 +304,18 @@ pub async fn prepare_canonical_changeset(
     token: &NamespaceToken,
     changeset: &ChangeSet,
 ) -> RuntimeResult<Vec<AtomicOpPlan>> {
+    prepare_canonical_changeset_with_diagnostics(runtime, registry, token, changeset)
+        .await
+        .map_err(RuntimeError::from)
+}
+
+/// Prepare the same plans while retaining a safe diagnostic for an approved proposal's history.
+pub async fn prepare_canonical_changeset_with_diagnostics(
+    runtime: &KhiveRuntime,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    changeset: &ChangeSet,
+) -> Result<Vec<AtomicOpPlan>, CanonicalApplyError> {
     validate(changeset)?;
     let now = chrono::Utc::now().timestamp_micros();
     let mut shadow: HashMap<Uuid, Option<Record>> = HashMap::new();
@@ -281,6 +325,7 @@ pub async fn prepare_canonical_changeset(
     // Operation tokens narrow visibility; retain the caller scope only for diagnostic disclosure.
     let request_scope = Arc::new(token.clone());
     for (op_index, op) in changeset.ops.iter().enumerate() {
+        let mut proposal_cause = None;
         let prepared: RuntimeResult<AtomicOpPlan> = async {
             let (verb, id, args) = gate_args(op)?;
             let op_token = registry
@@ -368,7 +413,10 @@ pub async fn prepare_canonical_changeset(
                             link.relation,
                             source_note,
                             target_note,
-                        )?;
+                        )
+                        // Only this validator formats the visibility-checked namespaces.
+                        // Other link refusals can contain submitted edge properties.
+                        .inspect_err(|error| proposal_cause = Some(error.to_string()))?;
                     }
                     let edge = links::draft(link, &source, &target, now)?;
                     if let Record::Note(note) = source {
@@ -571,9 +619,12 @@ pub async fn prepare_canonical_changeset(
             })))
         }
         .await;
-        plans.push(prepared.map_err(|source| RuntimeError::CanonicalAdmission {
-            op_index,
-            source: Box::new(source),
+        plans.push(prepared.map_err(|source| CanonicalApplyError {
+            error: RuntimeError::CanonicalAdmission {
+                op_index,
+                source: Box::new(source),
+            },
+            proposal_cause,
         })?);
     }
     // Preserve the owner hook's batch view so cycles spanning several links

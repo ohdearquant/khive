@@ -487,7 +487,7 @@ async fn legacy_add_edge_supersedes_onto_foreign_memory_refuses_as_link_does() {
     };
     assert_eq!(
         message,
-        "link: the memory row a supersedes edge names is in namespace proposal-foreign-fixture; \
+        "link: the memory row that a supersedes edge names is in namespace proposal-foreign-fixture; \
          a supersede may name only a memory row in the write namespace proposal-link-fixture, \
          in the shared namespace local, or in a namespace the caller owns, as \
          memory.apply_batch requires"

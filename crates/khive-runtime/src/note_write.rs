@@ -346,7 +346,7 @@ impl NoteSupersedeTarget {
         )
         .map(|found| {
             format!(
-                "The memory row properties.supersedes names {found}. A supersede may name only a \
+                "The memory row that properties.supersedes names {found}. A supersede may name only a \
                  memory row in the carrier's namespace, in the shared namespace local, or in a \
                  namespace the caller owns, as memory.apply_batch requires."
             )

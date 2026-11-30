@@ -2,7 +2,8 @@ use khive_changeset::{ChangeSet, CreateTarget, Op};
 use khive_runtime::atomic_prepare::apply_post_commit_effects_with_report;
 use khive_runtime::retrieval::EmbeddingTruncationReport;
 use khive_runtime::{
-    AtomicOpFailure, AtomicRunOutcome, KhiveRuntime, NamespaceToken, RuntimeError, VerbRegistry,
+    AtomicOpFailure, AtomicRunOutcome, CanonicalApplyError, KhiveRuntime, NamespaceToken,
+    RuntimeError, VerbRegistry,
 };
 use khive_types::event::ProposalPreimageStatus;
 use khive_types::{Details, EntityDraft, KhiveError, NoteDraft, ProposalChangeset};
@@ -219,11 +220,13 @@ pub(crate) async fn apply_delta(
     token: &NamespaceToken,
     delta: &str,
     outer_version: Option<u32>,
-) -> Result<CanonicalApplyOutcome, RuntimeError> {
+) -> Result<CanonicalApplyOutcome, CanonicalApplyError> {
     let changeset = decode_delta(delta, outer_version)?;
     validate_canonical_admission(&changeset, registry)?;
-    let plans =
-        khive_runtime::prepare_canonical_changeset(runtime, registry, token, &changeset).await?;
+    let plans = khive_runtime::prepare_canonical_changeset_with_diagnostics(
+        runtime, registry, token, &changeset,
+    )
+    .await?;
     let outcome = match khive_runtime::run_atomic_unit(runtime.sql().as_ref(), plans).await {
         Ok(outcome) => outcome,
         Err(error) => {

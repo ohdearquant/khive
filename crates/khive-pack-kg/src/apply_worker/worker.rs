@@ -9,8 +9,8 @@ use khive_runtime::{
     },
     curation::{ContentMergeStrategy, EntityDedupMergePolicy, EntityPatch},
     retrieval::EmbeddingTruncationReport,
-    AtomicOpPlan, AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError,
-    VerbRegistry,
+    AtomicOpPlan, AtomicRunOutcome, CanonicalApplyError, EdgeListFilter, KhiveRuntime,
+    NamespaceToken, RuntimeError, VerbRegistry,
 };
 use khive_storage::types::PageRequest;
 use khive_storage::{EdgeRelation, EventFilter};
@@ -290,8 +290,14 @@ impl ProposalApplyWorker {
                 EmbeddingTruncationReport::default()
             }
             Err(e) => {
-                self.emit_apply_failed(token, proposal_id, e.to_string(), 0, legacy_preimage)
-                    .await;
+                self.emit_apply_failed(
+                    token,
+                    proposal_id,
+                    e.proposal_failure_message(),
+                    0,
+                    legacy_preimage,
+                )
+                .await;
                 if let Err(e2) = self
                     .projection
                     .revert_applying_to_approved(token, proposal_id)
@@ -360,7 +366,7 @@ impl ProposalApplyWorker {
         changeset: &ProposalChangeset,
         registry: &VerbRegistry,
         budget: &mut WriteBudget,
-    ) -> Result<ApplyChangesetOutcome, RuntimeError> {
+    ) -> Result<ApplyChangesetOutcome, CanonicalApplyError> {
         // ADR-021 Delta 4 clears declared ownership before preparing any
         // approved proposal, including a legacy changeset.
         let applying_token = token.without_declared_ownership();
@@ -403,7 +409,9 @@ impl ProposalApplyWorker {
                         embedding_truncation,
                     }),
                 },
-                crate::canonical_apply::CanonicalApplyOutcome::RolledBack { error } => Err(error),
+                crate::canonical_apply::CanonicalApplyOutcome::RolledBack { error } => {
+                    Err(error.into())
+                }
                 crate::canonical_apply::CanonicalApplyOutcome::OutcomeUnknown { error } => {
                     Ok(ApplyChangesetOutcome::OutcomeUnknown { error })
                 }
@@ -459,7 +467,8 @@ impl ProposalApplyWorker {
                         failure,
                     } => Err(RuntimeError::Internal(format!(
                         "atomic proposal apply rolled back at plan {failed_op_index}: {failure:?}"
-                    ))),
+                    ))
+                    .into()),
                 }
             }
             PreparedApply::CanonicalMerge { into_id, from_id } => {
