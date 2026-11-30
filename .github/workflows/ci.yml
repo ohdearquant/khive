@@ -485,6 +485,12 @@ jobs:
       # the two Linux shards only as well. They carry verbatim moves of code
       # between files and documentation changes; the Linux shards test them,
       # and the push to main that lands them runs both macOS shards.
+      # Pull requests from this repository's `app/` branches run the two Linux
+      # shards only too. Their author runs the changed crates' tests on a macOS
+      # host before opening them, and the push to main that lands them runs both
+      # macOS shards. A change to the khive-runtime daemon or to the git pack
+      # opens under another prefix: some of their tests run only on a hosted
+      # macOS runner.
       # The head-repository check keeps the rule to branches of this
       # repository: a pull request from a fork runs the three-job matrix
       # whatever its branch is called.
@@ -500,6 +506,7 @@ jobs:
         include: ${{ fromJSON(github.event_name == 'pull_request'
           && (startsWith(github.head_ref, 'codex/')
             || startsWith(github.head_ref, 'split/')
+            || startsWith(github.head_ref, 'app/')
             || startsWith(github.head_ref, 'docs/'))
           && github.event.pull_request.head.repo.full_name == github.repository
           && '[{"os":"ubuntu-latest","shard":1},{"os":"ubuntu-latest","shard":2}]'
