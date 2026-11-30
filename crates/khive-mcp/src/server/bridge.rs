@@ -5,7 +5,6 @@ use std::future::Future;
 use khive_request::{parse_request, ArgValue, ExecutionMode, ParsedRequest};
 use khive_runtime::{
     present_with_policy, render_format, DomainDisposition, OutputFormat, PresentationMode,
-    VerbPresentationPolicy,
 };
 use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
@@ -323,7 +322,11 @@ impl KhiveMcpServer {
             result,
             effective_presentation,
             chrono::Utc::now().timestamp(),
-            VerbPresentationPolicy::Standard,
+            if tool == "verbs" {
+                self.registry.presentation_policy_for(tool)
+            } else {
+                khive_runtime::VerbPresentationPolicy::Standard
+            },
         );
         let batch_format = parse_output_format(p.format.as_deref())
             .map_err(invalid_request_error)?
@@ -363,17 +366,125 @@ impl KhiveMcpServer {
         })))
     }
 
+    async fn standalone_native_catalog(
+        &self,
+        p: &RequestParams,
+        op: &khive_request::ParsedOp,
+    ) -> Result<String, McpError> {
+        let args = op
+            .args
+            .iter()
+            .map(|(name, arg)| {
+                arg.as_value()
+                    .cloned()
+                    .map(|value| (name.clone(), value))
+                    .ok_or_else(|| {
+                        invalid_request_error(
+                            "standalone verbs() requires literal arguments".into(),
+                        )
+                    })
+            })
+            .collect::<Result<serde_json::Map<_, _>, _>>()?;
+        let params = Value::Object(args);
+        let identity = self.local_request_identity(p.request_id);
+        let result = if params.get("help").and_then(Value::as_bool) == Some(true) {
+            // The eligible native handler is known; the registry's ordinary help path
+            // describes it before Gate admission or handler invocation.
+            self.registry
+                .dispatch_with_disposition("verbs", params, identity)
+                .await
+        } else {
+            self.registry
+                .dispatch_intercepted_with_metadata_and_disposition(
+                    "verbs",
+                    &params,
+                    identity.as_ref(),
+                    |_| async {
+                        let result = khive_pack_kg::native_verb_catalog(
+                            &self.registry,
+                            params.clone(),
+                            |verb| self.admits_native_read(verb),
+                        )?;
+                        Ok(khive_runtime::InterceptedDispatchResult::new(result, ()))
+                    },
+                )
+                .await
+                .map(|outcome| outcome.result)
+        };
+        match result {
+            Ok(value) => self.bridge_result_envelope(p, "verbs", value),
+            Err(error) => {
+                let entry = super::DispatchFailure::from_dispatch("verbs", error).into_entry();
+                Ok(serialize_response_value(&json!({
+                    "results": [entry], "status": "partial",
+                    "summary": { "total": 1, "succeeded": 0, "failed": 1, "aborted": 0 }
+                })))
+            }
+        }
+    }
+
+    pub(super) fn admits_native_read(&self, verb: &str) -> bool {
+        #[cfg(unix)]
+        if let Some(computer) = &self.computer {
+            use super::computer_routing::{Home, Placement};
+            if computer.routing.place_tool(verb) != Placement::Home(Home::Store) {
+                return false;
+            }
+        }
+        self.registry.serves_reviewed_native_read(verb)
+    }
+
+    fn read_only_refusal(&self, p: &RequestParams, parsed: &ParsedRequest) -> Option<String> {
+        if p.save_to.is_some() {
+            return Some("--read-only refuses save_to".into());
+        }
+        for op in &parsed.ops {
+            if !self.admits_native_read(&op.tool) {
+                return Some(khive_runtime::VerbRegistry::read_only_refusal_message(
+                    &op.tool,
+                ));
+            }
+            if op.tool == "verbs" && parsed.mode != ExecutionMode::Single {
+                return Some("--read-only requires verbs() as a standalone operation".into());
+            }
+        }
+        None
+    }
+
     pub(super) fn plan_response(&self, p: &RequestParams) -> Result<Option<String>, McpError> {
         if p.plan != Some(true) {
             return Ok(None);
         }
         p.validate_plan_envelope()?;
-        let plan = self.plan_ops(&p.ops);
-        #[cfg(unix)]
-        let plan = match &self.computer {
-            Some(computer) => computer.plan_with_homes(plan, &p.ops),
-            None => plan,
+        let parsed = parse_request(&p.ops).ok();
+        let has_bridge_control = self.stdio_bridge
+            && parsed.as_ref().is_some_and(|request| {
+                request.ops.iter().any(|op| {
+                    op.tool == "bridge.diagnostics" || (cfg!(unix) && op.tool == "bridge.share")
+                })
+            });
+        let plan = if has_bridge_control {
+            // Ordinary stdio control plans describe the process-local verb without annotating homes.
+            self.plan_bridge_ops(&p.ops)
+        } else {
+            let plan = self.plan_ops(&p.ops);
+            #[cfg(unix)]
+            let plan = match &self.computer {
+                Some(computer) => computer.plan_with_homes(plan, &p.ops),
+                None => plan,
+            };
+            plan
         };
+        if self.bridge_read_only {
+            if let Some(parsed) = parsed {
+                if let Some(reason) = self.read_only_refusal(p, &parsed) {
+                    let mut plan: Value = serde_json::from_str(&plan).expect("plan output is JSON");
+                    plan["admitted"] = Value::Bool(false);
+                    plan["refusal_reason"] = Value::String(reason);
+                    return Ok(Some(plan.to_string()));
+                }
+            }
+        }
         Ok(Some(plan))
     }
 
@@ -382,7 +493,17 @@ impl KhiveMcpServer {
         p: RequestParams,
     ) -> Result<String, McpError> {
         let parsed = parse_request(&p.ops);
+        if self.bridge_read_only {
+            if let Some(plan) = self.plan_response(&p)? {
+                return Ok(plan);
+            }
+        }
         if let Ok(ref parsed) = parsed {
+            if self.bridge_read_only {
+                if let Some(reason) = self.read_only_refusal(&p, parsed) {
+                    return Err(invalid_request_error(reason));
+                }
+            }
             #[cfg(unix)]
             if super::bridge_share::parsed_contains_bridge_share(parsed) {
                 if p.plan == Some(true) && self.stdio_bridge {
@@ -413,7 +534,7 @@ impl KhiveMcpServer {
         if let Some(plan) = self.plan_response(&p)? {
             return Ok(plan);
         }
-        parsed.map_err(dsl_err_to_mcp)?;
+        let parsed = parsed.map_err(dsl_err_to_mcp)?;
         let mut p = p;
         let request_id = ensure_bridge_request_id(&mut p);
         tracing::debug!(
@@ -422,16 +543,15 @@ impl KhiveMcpServer {
             "MCP request admitted with bridge correlation id"
         );
         #[cfg(unix)]
-        return self.request_with_forward(p, forward_or_spawn_boxed).await;
+        return self
+            .route_parsed_request(p, parsed, forward_or_spawn_boxed)
+            .await;
         #[cfg(not(unix))]
-        return self.request_with_forward(p).await;
+        return self.route_parsed_request(p, parsed).await;
     }
 
-    /// Inner implementation of `request_with_cancellation`, parameterized
-    /// over the daemon-forwarding seam so tests can drive the real dispatch
-    /// path (registry resolution included) while asserting on what would
-    /// have reached `forward_or_spawn_with_config_and_packs`, without spawning or
-    /// contacting a real daemon.
+    /// Exercise admission and routing with a test-provided forwarding seam.
+    #[cfg(test)]
     pub(super) async fn request_with_forward(
         &self,
         p: RequestParams,
@@ -440,14 +560,24 @@ impl KhiveMcpServer {
         if let Some(plan) = self.plan_response(&p)? {
             return Ok(plan);
         }
-        // Parse before the daemon decision. The daemon protocol's historical
-        // error channel is string-only, so forwarding malformed DSL would turn
-        // `invalid_params` plus its structured `parse-error` reason into an
-        // untyped `internal_error` on the bridge back to MCP. This cheap,
-        // side-effect-free preflight keeps the local and warm-daemon surfaces on
-        // the same RPC contract; valid requests are still parsed authoritatively
-        // inside `dispatch_request_inner` at the dispatch seam.
         let parsed = parse_request(&p.ops).map_err(dsl_err_to_mcp)?;
+        if self.bridge_read_only {
+            if let Some(reason) = self.read_only_refusal(&p, &parsed) {
+                return Err(invalid_request_error(reason));
+            }
+        }
+        #[cfg(unix)]
+        return self.route_parsed_request(p, parsed, forward_fn).await;
+        #[cfg(not(unix))]
+        return self.route_parsed_request(p, parsed).await;
+    }
+
+    async fn route_parsed_request(
+        &self,
+        p: RequestParams,
+        parsed: ParsedRequest,
+        #[cfg(unix)] forward_fn: ForwardFnPtr,
+    ) -> Result<String, McpError> {
         #[cfg(unix)]
         if super::bridge_share::parsed_contains_bridge_share(&parsed) {
             return self.bridge_share_response(&p, &parsed).await;
@@ -456,6 +586,11 @@ impl KhiveMcpServer {
             return self.bridge_diagnostics_response(&p, &parsed);
         }
         validate_request_overrides(&p, parsed.ops.len())?;
+        if let [op] = parsed.ops.as_slice() {
+            if self.bridge_read_only && parsed.mode == ExecutionMode::Single && op.tool == "verbs" {
+                return self.standalone_native_catalog(&p, op).await;
+            }
+        }
         // A caller with a computer sees the computer's verbs for each routed
         // pack (ADR-220 section 8).
         #[cfg(unix)]
@@ -891,3 +1026,7 @@ fn strict_fallback_envelope_response_with_pid(
     }))
     .expect("envelope of string/bool JSON values always serializes"))
 }
+
+#[cfg(test)]
+#[path = "bridge_read_only_tests.rs"]
+mod bridge_read_only_tests;

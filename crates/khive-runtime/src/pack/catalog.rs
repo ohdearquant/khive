@@ -703,6 +703,25 @@ impl VerbRegistry {
     pub const SIDE_EFFECTING_ASSERTIVE_VERBS: &'static [&'static str] =
         &["memory.recall", "search", "telemetry.emit", "tool.check"];
 
+    /// Check the reviewed native verb classifications shared by the read-only CLI and bridge.
+    /// The caller also verifies which provider would serve a routed verb.
+    pub fn is_reviewed_read_only_operation(verb: &str) -> bool {
+        crate::classify_operation(verb) == Some(crate::OperationAccess::Read)
+            && !Self::SIDE_EFFECTING_ASSERTIVE_VERBS.contains(&verb)
+    }
+
+    /// Whether the enabled provider selected by this registry is a reviewed native read.
+    pub fn serves_reviewed_native_read(&self, verb: &str) -> bool {
+        self.reviewed_native_reads.contains(verb) && !self.is_verb_disabled(verb)
+    }
+
+    /// Common diagnostic for a verb refused by read-only request preflight.
+    pub fn read_only_refusal_message(verb: &str) -> String {
+        format!(
+            "--read-only refuses operation {verb:?}: it is not an allowed reviewed read operation"
+        )
+    }
+
     /// Whether a response lost to the daemon frame budget may be truthfully
     /// advertised as safe to re-issue: the verb is [`VerbCategory::Assertive`]
     /// (no institutional commitment was made) and is not on

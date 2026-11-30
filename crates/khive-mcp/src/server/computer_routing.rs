@@ -111,7 +111,7 @@ impl ComputerRouting {
 
     /// The placement of a tool name, by the pack it carries. A bare verb (the
     /// kg pack's verbs, `verbs`, `whoami`) is the store's.
-    fn place_tool(&self, tool: &str) -> Placement {
+    pub(super) fn place_tool(&self, tool: &str) -> Placement {
         let Some((pack, _verb)) = tool.split_once('.') else {
             return Placement::Home(Home::Store);
         };

@@ -197,7 +197,8 @@ mod email_host;
 /// Extracted from `run()` so that `kkernel`'s `Command::Mcp` arm can build a
 /// coordinator-equipped server and then call this to drive the
 /// daemon/transport dispatch. The `Args` object is still needed for `--daemon`,
-/// `--transport`, and `--bind` flags.
+/// `--transport`, `--bind`, and `--read-only` flags. Prebuilt hosts supply the
+/// selected file's setting through `KhiveMcpServer::with_bridge_read_only`.
 ///
 /// `boot_guard` is the recovery lock the caller acquired *before* building
 /// `server` (#667) — building a multi-backend coordinator server also runs
@@ -246,6 +247,8 @@ pub async fn serve_server_with_registrations(
     schedule_rt: Option<KhiveRuntime>,
     registrations: ServeRegistrations,
 ) -> anyhow::Result<()> {
+    let bridge_read_only = args.resolve_bridge_read_only(server.bridge_read_only)?;
+    let server = server.with_bridge_read_only(bridge_read_only);
     registrations.require_prebuilt_compatible()?;
     #[cfg(unix)]
     channel_registration::require_local_dispatch_for(

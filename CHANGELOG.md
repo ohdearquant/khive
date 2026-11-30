@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to select from each verb's closed row field list. Selection controls canonical chain
   values and preserves page metadata, requested nulls, empty values and full UUIDs
   across presentation and formatting. Recall retains actual serving diagnostics (#6694).
+- `kkernel mcp --read-only` and the `[mcp].read_only` setting restrict a stdio bridge to reviewed
+  native reads. The bridge checks the entire request before forwarding it and serves standalone
+  `verbs()` from its native catalog (#6708).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores
@@ -96,7 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `name` and `score`, with `source_id`, `breakdown`, `degraded`, `degraded_reason` and `truncated`
   when present. The other row keys, such as `rank_score`, stay in the value a chain reads through
   `$prev` and can be selected with `fields`. Verbose presentation and the auto and table formats
-  still show full rows (#6694).
+  still show full rows. When `fields` omits the first hit's UUID and profile attribution, the
+  Brain dispatch hook still receives them (#6694).
 - `operation.record` refuses an act on a step whose required slot nobody has bound as
   `act_slot_unbound`, where it used to record the act and read the step done. A binding earlier
   in the same call counts (#6899).
@@ -110,11 +114,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Lean extractor recognizes parent projections across differences in declaration-kind case
   and surrounding whitespace. A projection back to its own parent retains its reference edge
   and omits the self-referential parent edge (#6749).
-- Default Agent JSON for `memory.recall` shows `id`, `full_id`, `content`, `name`
-  and `score`, plus actual serving diagnostics and requested optional evidence.
-  Verbose presentation retains the full row and ordinary chaining retains the
-  canonical values. When `fields` omits the first hit's UUID and profile attribution, the
-  Brain dispatch hook still receives them (#6694).
 - The secret gate scores recognized form references using all of their caller-supplied fields.
   This admits ordinary form keys beside a key label while preserving whole-value and URL
   credential checks (#6863).
@@ -160,6 +159,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust crates)
 
+- Complete Rust literals for `khive_mcp::args::Args` and `khive_runtime::KhiveConfig` now require
+  `read_only` and `mcp` respectively. Use `false` and `Default::default()` for ordinary clients
+  (#6708).
 - `VerbPresentationPolicy` adds `RecallCompact`; update exhaustive Rust matches (#6694).
 - `RuntimeConfig` adds the public `quiet_operator` field. Code that constructs it with a
   complete struct literal must supply the field (#6563).

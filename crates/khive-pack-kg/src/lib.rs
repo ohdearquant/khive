@@ -12,9 +12,11 @@ pub mod handlers;
 mod pack;
 pub mod projection_worker;
 mod schema;
+mod verb_catalog;
 pub mod vocab;
 
 pub use entity_type_registry::{EntityTypeDef, EntityTypeRegistry, ResolvedType};
 pub use khive_types::EntityKind;
 pub use pack::KgPack;
+pub use verb_catalog::native_verb_catalog;
 pub use vocab::NoteKind;

@@ -253,6 +253,7 @@ pub(super) struct PreparedServerBoot {
     pub(super) db_anchor: Option<PathBuf>,
     pub(super) khive_cfg: KhiveConfig,
     pub(super) config_source: Option<PathBuf>,
+    bridge_read_only: bool,
 }
 
 /// Resolve storage topology without opening a database. The daemon takes its
@@ -264,6 +265,7 @@ pub(super) fn prepare_server_boot(
     namespace_explicit: bool,
     actor_explicit: bool,
 ) -> anyhow::Result<PreparedServerBoot> {
+    args.resolve_bridge_read_only(false)?;
     let (config, db_anchor) = resolve_runtime_config_with_db_anchor(RuntimeConfigInputs {
         db: args.db.as_deref(),
         config: args.config.as_deref(),
@@ -317,6 +319,7 @@ pub(super) fn prepare_server_boot(
         .as_ref()
         .map(|(config, _)| config.clone())
         .unwrap_or_default();
+    let bridge_read_only = args.resolve_bridge_read_only(khive_cfg.mcp.read_only)?;
 
     if !khive_cfg.backends.is_empty() {
         reject_conflicting_db_override_with_source(
@@ -331,6 +334,7 @@ pub(super) fn prepare_server_boot(
         db_anchor,
         khive_cfg,
         config_source: config_source.map(|path| path.to_path_buf()),
+        bridge_read_only,
     })
 }
 
@@ -345,7 +349,9 @@ pub(super) async fn build_server_from_prepared(
         db_anchor,
         khive_cfg,
         config_source,
+        bridge_read_only,
     } = prepared;
+    let bridge_read_only = mcp_host && bridge_read_only;
 
     #[cfg(unix)]
     let (spawn_config, spawn_db) = crate::daemon::select_daemon_spawn_overrides(
@@ -422,6 +428,7 @@ pub(super) async fn build_server_from_prepared(
             .map(|s| {
                 s.with_default_output_format(fmt)
                     .with_catalog_verbosity(args.catalog_verbosity)
+                    .with_bridge_read_only(bridge_read_only)
                     .with_daemon_spawn_overrides(spawn_config, spawn_db)
             })
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -454,6 +461,7 @@ pub(super) async fn build_server_from_prepared(
         None,
         args.catalog_verbosity,
     )
+    .with_bridge_read_only(bridge_read_only)
     .with_daemon_spawn_overrides(spawn_config, spawn_db);
     #[cfg(unix)]
     let server = server
@@ -1537,3 +1545,7 @@ mod catalog_tests {
             });
     }
 }
+
+#[cfg(test)]
+#[path = "bridge_read_only_startup_tests.rs"]
+mod bridge_read_only_startup_tests;
