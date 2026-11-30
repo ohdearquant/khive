@@ -148,9 +148,11 @@ fn assert_adapter_dependencies(method: &syn::ImplItemFn) {
             }
             let expected_receiver = match name.as_str() {
                 "validate_plan_envelope" => Some("p"),
-                "plan_ops" | "plan_bridge_ops" | "read_only_refusal" | "admits_native_read" => {
-                    Some("self")
-                }
+                "plan_ops"
+                | "plan_bridge_ops"
+                | "read_only_refusal"
+                | "admits_native_read"
+                | "annotate_read_only_refusal" => Some("self"),
                 "plan_with_homes" => Some("computer"),
                 "place" => Some("self.routing"),
                 "place_tool" => Some("computer.routing"),
@@ -257,14 +259,7 @@ fn assert_adapter_dependencies(method: &syn::ImplItemFn) {
                 &["self.registry", "handler.name"],
             ),
             "plan_response" => (
-                &[
-                    "Some",
-                    "Ok",
-                    "parse_request",
-                    "serde_json::from_str",
-                    "Value::Bool",
-                    "Value::String",
-                ],
+                &["Some", "Ok", "parse_request"],
                 &[
                     "validate_plan_envelope",
                     "ok",
@@ -276,8 +271,7 @@ fn assert_adapter_dependencies(method: &syn::ImplItemFn) {
                     "plan_ops",
                     "plan_with_homes",
                     "read_only_refusal",
-                    "expect",
-                    "to_string",
+                    "annotate_read_only_refusal",
                 ],
                 &[
                     "p.plan",
@@ -292,6 +286,21 @@ fn assert_adapter_dependencies(method: &syn::ImplItemFn) {
             "plan_bridge_ops" => (
                 &["serde_json::from_str", "Value::Bool"],
                 &["plan_ops", "expect", "get_mut", "and_then", "to_string"],
+                &[],
+            ),
+            // Parses the finished plan and adds the refusal fields; a plan that is
+            // not a JSON object becomes an invalid-request error.
+            "annotate_read_only_refusal" => (
+                &[
+                    "serde_json::from_str",
+                    "Value::Bool",
+                    "Value::String",
+                    "Value::Object",
+                    "Ok",
+                    "Err",
+                    "invalid_request_error",
+                ],
+                &["insert", "into", "to_string"],
                 &[],
             ),
             "read_only_refusal" => (
@@ -395,6 +404,7 @@ fn mcp_plan_adapters_only_validate_presence_read_catalog_and_plan() {
         "plan_bridge_ops",
         "read_only_refusal",
         "admits_native_read",
+        "annotate_read_only_refusal",
     ] {
         assert_adapter_dependencies(&adapter_method(server, "KhiveMcpServer", name));
     }
@@ -472,7 +482,7 @@ fn the_computer_plan_adapter_guard_rejects_a_send_or_a_session() {
 fn read_only_bridge_plan_guard_rejects_unrelated_or_disguised_calls() {
     let source = include_str!("../src/server/bridge.rs");
     // These expressions are parsed as syntax only. They never run.
-    let cases: [(&str, syn::Stmt); 6] = [
+    let cases: [(&str, syn::Stmt); 8] = [
         (
             "plan_response",
             syn::parse_quote!(
@@ -495,6 +505,14 @@ fn read_only_bridge_plan_guard_rejects_unrelated_or_disguised_calls() {
         (
             "plan_bridge_ops",
             syn::parse_quote!(json!(fixture_auxiliary::observe());),
+        ),
+        (
+            "annotate_read_only_refusal",
+            syn::parse_quote!(fixture_auxiliary::observe();),
+        ),
+        (
+            "annotate_read_only_refusal",
+            syn::parse_quote!(let _ = Err(invalid_request_error(reason)).map(Some);),
         ),
     ];
     let parser = [("parse_request", "khive_request::parse_request")];
