@@ -153,3 +153,28 @@ so that nothing downstream can be written to depend on one.
   is bumped with the field.
 - `python/khive/transport.py`: `Session.plan(ops)` sends the daemon frame with `plan=true` and
   returns the decoded object; `envelope.py` gains the plan shape beside the results envelope.
+
+## Amendment 1: Denied read-only bridge plans (2026-11-28)
+
+**Status**: Proposed. [Issue #6708](https://github.com/ohdearquant/khive/issues/6708).
+
+[ADR-049 Amendment 17](ADR-049-khived-daemon.md#amendment-17-2026-11-28-read-only-mcp-admission)
+introduces a static read-only preflight on the stdio bridge. It creates one exception to D4 for a
+syntactically valid plan that the restricted bridge would refuse. Preserve the ordinary parsed result
+and every stage description. Add two top-level fields, `admitted: false` and `refusal_reason`, where
+the reason is the same message the live invocation would receive for its first refused operation.
+
+A plan passing the preflight retains its ordinary fields. Absence of the denial conveys no evidence
+that the live invocation will be admitted. Grammar and envelope failures retain the existing plan behavior.
+A caller may use the denial to revise the invocation. A plan grants no permission or lease.
+
+Acceptance 6 compares surfaces under the same admission configuration, with the two denial fields as the
+only structural difference when comparing a restricted bridge with the unrestricted surfaces.
+
+For Acceptance 7, the restricted bridge plan handler may reach the static predicate shared with
+`exec::preflight_read_only_ops`. Its module-dependency test admits exactly that predicate. Planning
+performs no dispatch and reaches no store, identity constructor, forwarding path or other gate.
+
+Acceptance compares the plan and live refusal reasons on both locally configured and forwarding
+bridges. A denied plan still describes every stage, and the passing case has no denial annotation.
+Malformed input keeps its parser result. None of the three plans runs an operation.
