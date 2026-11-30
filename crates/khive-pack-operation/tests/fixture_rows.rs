@@ -438,7 +438,7 @@ async fn permit_rows() {
     run_source(
         &[("permit", include_str!("fixtures/permit-6894.json"))],
         PERMIT_ROWS,
-        &["6894-1", "6894-2", "6894-3", "6894-9"],
+        &["6894-1", "6894-2", "6894-3", "6894-8", "6894-9"],
     )
     .await;
 }

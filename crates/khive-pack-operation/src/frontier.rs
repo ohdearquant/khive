@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::definition::{
-    parse_max_age, Action, OperationType, ProducedClass, Quantifier, Requirement, Rule, RuleStatus,
-    StepRef, StepType, Term, TypeRequirement,
+    parse_max_age, Action, Condition, OperationType, ProducedClass, Quantifier, Requirement, Rule,
+    RuleStatus, StepRef, StepType, Term, TypeRequirement,
 };
 
 /// Who or what fills a slot. Two identities are the same when kind and key are.
@@ -373,6 +373,9 @@ impl Context<'_> {
         records: Option<&mut Vec<i64>>,
     ) -> bool {
         let record = match term {
+            // Named terms are expanded at the conjunction read. An unresolved
+            // reference from malformed stored data cannot provide evidence.
+            Term::Condition { .. } => return false,
             Term::Step(step) => {
                 let completed = self
                     .evals
@@ -440,9 +443,11 @@ impl Context<'_> {
         by: &str,
         unit: Option<&Identity>,
     ) -> Option<usize> {
-        alternatives
-            .iter()
-            .position(|terms| terms.iter().all(|term| self.holds(term, Some(by), unit)))
+        alternatives.iter().position(|terms| {
+            self.definition
+                .condition_leaves(terms)
+                .all(|term| self.holds(term, Some(by), unit))
+        })
     }
 
     fn activation(
@@ -453,7 +458,7 @@ impl Context<'_> {
         unit: Option<&Identity>,
     ) -> Activation {
         let mut records = Vec::new();
-        for term in &rule.when[alternative] {
+        for term in self.definition.condition_leaves(&rule.when[alternative]) {
             let holds = self.holds_with_records(term, Some(by), unit, Some(&mut records));
             debug_assert!(holds);
         }
@@ -477,7 +482,7 @@ impl Context<'_> {
         let asked = requirement.per.as_deref();
         let mut judged = Judged::default();
         match term {
-            Term::Step(_) | Term::Observation(_) => {
+            Term::Step(_) | Term::Observation(_) | Term::Condition { .. } => {
                 judged.failing = !self.holds(term, asked, unit);
             }
             Term::Check(check) => {
@@ -535,6 +540,35 @@ impl Context<'_> {
         judged
     }
 
+    /// Report a named condition at this as-of time without changing the contextual
+    /// interpretation of its terms at a rule or a requirement's own use.
+    fn condition_view(&self, condition: &Condition) -> Value {
+        let mut view = json!({"name": condition.name});
+        if let Some(note) = &condition.note {
+            view["note"] = json!(note);
+        }
+        let holds = |slot, identity| {
+            self.definition
+                .condition_leaves(&condition.holds)
+                .all(|term| self.holds(term, slot, identity))
+        };
+        if let Some(slot) = self.definition.condition_repeating_slot(condition) {
+            let (held, not_held): (Vec<_>, Vec<_>) = self
+                .state
+                .bindings
+                .get(slot)
+                .into_iter()
+                .flatten()
+                .partition(|identity| holds(Some(slot), Some(*identity)));
+            view["slot"] = json!(slot);
+            view["held_for"] = json!(held);
+            view["not_held_for"] = json!(not_held);
+        } else {
+            view["held"] = json!(holds(None, None));
+        }
+        view
+    }
+
     /// The steps whose step type reads `field` about `slot` (A3.2), each with its `by`.
     fn refreshed_by(&self, field: &str, slot: Option<&str>) -> Vec<Value> {
         self.definition
@@ -570,7 +604,12 @@ fn evaluation_order(definition: &OperationType) -> Result<Vec<String>, String> {
     }
     for rule in &definition.rules {
         let entry = deps.entry(rule.step.as_str()).or_default();
-        for term in rule.when.iter().chain(rule.unless.iter()).flatten() {
+        for term in rule
+            .when
+            .iter()
+            .chain(&rule.unless)
+            .flat_map(|terms| definition.condition_leaves(terms))
+        {
             if let Term::Step(step) = term {
                 entry.insert(step.name.as_str());
             }
@@ -787,9 +826,9 @@ fn requirement_items(
             }
             item
         };
-        let judged: Vec<Judged> = requirement
-            .holds
-            .iter()
+        let judged: Vec<Judged> = context
+            .definition
+            .condition_leaves(&requirement.holds)
             .map(|term| context.judge(term, requirement, unit, as_of_us))
             .collect();
         if judged.iter().any(|term| term.failing) {
@@ -1193,7 +1232,7 @@ pub(crate) fn evaluate(
         }
     }
 
-    Ok(json!({
+    let mut view = json!({
         "complete": complete,
         "outcome_step": outcome,
         "items": items,
@@ -1203,7 +1242,15 @@ pub(crate) fn evaluate(
             .collect::<Vec<_>>(),
         "not_asked": {"count": not_asked.len(), "steps": not_asked},
         "steps": steps_view,
-    }))
+    });
+    if !definition.conditions.is_empty() {
+        view["conditions"] = json!(definition
+            .conditions
+            .iter()
+            .map(|condition| context.condition_view(condition))
+            .collect::<Vec<_>>());
+    }
+    Ok(view)
 }
 
 #[cfg(test)]

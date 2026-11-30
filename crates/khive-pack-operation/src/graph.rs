@@ -510,7 +510,7 @@ impl TypeGraph {
                             words.entry(word).or_default().0.insert(check.name.as_str());
                         }
                     }
-                    Term::Step(_) => {}
+                    Term::Step(_) | Term::Condition { .. } => {}
                 }
             }
             for field in fields {

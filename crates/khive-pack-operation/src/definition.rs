@@ -93,13 +93,18 @@ pub(crate) enum RuleStatus {
 /// One condition of a rule or a requirement: a fact test, a step's completion, an observation
 /// of a status word, or the latest result of a check (ADR-222 A3.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Term {
+    Condition { name: String },
     Fact(FactTerm),
     Step(StepTerm),
     Observation(ObservationTerm),
     Check(CheckTerm),
 }
+
+mod conditions;
+pub(crate) use conditions::Condition;
+use conditions::{condition_leaves, parse_conditions, ConditionInput};
 
 /// Holds when an observation with `word`, about the subject, applies at the as-of time. The
 /// subject is found as for a fact term.
@@ -495,6 +500,8 @@ struct TypeInput {
     #[serde(default)]
     requirements: Vec<RequirementInput>,
     #[serde(default)]
+    conditions: Vec<ConditionInput>,
+    #[serde(default)]
     reopens: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     facts: Option<Vec<FactField>>,
@@ -613,6 +620,8 @@ pub(crate) struct OperationType {
     pub checks: Vec<Check>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<TypeRequirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reopens: BTreeMap<String, Vec<String>>,
     /// The facts the type takes (ADR-222 A4.1). Absent when not given, and then `record`
@@ -1200,21 +1209,25 @@ struct Scope<'a> {
     steps: BTreeMap<&'a str, &'a StepSpec>,
     words: BTreeSet<&'a str>,
     checks: BTreeMap<&'a str, &'a Check>,
+    conditions: BTreeMap<&'a str, &'a Condition>,
+    condition_slots: BTreeMap<&'a str, &'a str>,
 }
 
 /// What a term is tested for: a rule on a step, asked of the step's `by`, or a requirement,
 /// asked once or per identity of `per`.
 #[derive(Clone, Copy)]
 enum Governing<'a> {
+    Condition,
     Step { name: &'a str, by: &'a str },
     Requirement { name: &'a str, per: Option<&'a str> },
 }
 
-impl Governing<'_> {
-    fn asked_of(self) -> Option<String> {
+impl<'a> Governing<'a> {
+    fn asked_of(self) -> Option<&'a str> {
         match self {
-            Self::Step { by, .. } => Some(by.to_owned()),
-            Self::Requirement { per, .. } => per.map(str::to_owned),
+            Self::Condition => None,
+            Self::Step { by, .. } => Some(by),
+            Self::Requirement { per, .. } => per,
         }
     }
 }
@@ -1240,10 +1253,11 @@ impl Scope<'_> {
                 ),
             ));
         };
-        if !declared.repeats || governing.asked_of().as_deref() == Some(slot.as_str()) {
+        if !declared.repeats || governing.asked_of() == Some(slot.as_str()) {
             return Ok(());
         }
         let message = match governing {
+            Governing::Condition => return Ok(()),
             Governing::Step { name, by } => format!(
                 "{}: a rule on step {name} tests {} of repeating slot {slot}, but the step is asked of {by}; only the step's own repeating slot names one identity",
                 self.type_id,
@@ -1264,6 +1278,7 @@ impl Scope<'_> {
 
     fn check_term(&self, governing: Governing<'_>, term: &Term) -> Result<(), Refusal> {
         match term {
+            Term::Condition { name } => self.check_condition_use(name, governing),
             Term::Observation(observation) => {
                 if !self.words.contains(observation.word.as_str()) {
                     return Err(Refusal::new(
@@ -1395,13 +1410,6 @@ impl Scope<'_> {
         }
         Ok(())
     }
-}
-
-fn step_terms(alternatives: &[Vec<Term>]) -> impl Iterator<Item = &str> {
-    alternatives.iter().flatten().filter_map(|term| match term {
-        Term::Step(step) => Some(step.name.as_str()),
-        Term::Fact(_) | Term::Observation(_) | Term::Check(_) => None,
-    })
 }
 
 /// A cycle in `edges` (node to the nodes it depends on), as the path that closes it.
@@ -1599,6 +1607,25 @@ fn each_field_name(document: &mut Value, visit: &mut dyn FnMut(&mut Value, bool)
         .into_iter()
         .flatten();
     for type_ in types {
+        // Only conditions reached from requirements participate in their Forms field lookup.
+        // An untyped operation may read other facts in a rule or unused condition.
+        let required = conditions::required_condition_indices(type_);
+        if let Some(conditions) = type_.get_mut("conditions").and_then(Value::as_array_mut) {
+            for index in required {
+                if let Some(terms) = conditions[index]
+                    .get_mut("holds")
+                    .and_then(Value::as_array_mut)
+                {
+                    for term in terms {
+                        if let Some(field) =
+                            term.get_mut("fact").and_then(|fact| fact.get_mut("field"))
+                        {
+                            visit(field, false);
+                        }
+                    }
+                }
+            }
+        }
         let terms = type_
             .get_mut("requirements")
             .and_then(Value::as_array_mut)
@@ -1756,10 +1783,15 @@ fn compile_requirement(
     }
     let mut max_age = BTreeMap::new();
     for (field, duration) in &input.max_age {
-        let read = holds.iter().find_map(|term| match term {
-            Term::Fact(fact) if fold(&fact.field) == fold(field) => Some(fact.field.clone()),
-            _ => None,
-        });
+        let read =
+            condition_leaves(&holds, |name| scope.conditions.get(name).copied()).find_map(|term| {
+                match term {
+                    Term::Fact(fact) if fold(&fact.field) == fold(field) => {
+                        Some(fact.field.clone())
+                    }
+                    _ => None,
+                }
+            });
         let Some(read) = read else {
             return Err(Refusal::new(
                 "bad_max_age",
@@ -1856,6 +1888,14 @@ fn check_facts(
             }
         }
     }
+    for condition in scope.conditions.values() {
+        let place = format!("condition {} reads", condition.name);
+        for term in &condition.holds {
+            if let Term::Fact(fact) = term {
+                check(&place, &fact.field, fact.slot.as_deref())?;
+            }
+        }
+    }
     for requirement in requirements {
         let place = format!("requirement {} reads", requirement.name);
         for term in &requirement.holds {
@@ -1930,12 +1970,15 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         .into_iter()
         .map(|step| step_spec(&input.id, step, available))
         .collect::<Result<Vec<_>, _>>()?;
+    let conditions = parse_conditions(&input.id, &input.conditions)?;
     let mut scope = Scope {
         type_id: &input.id,
         slots: BTreeMap::new(),
         steps: BTreeMap::new(),
         words: BTreeSet::new(),
         checks: BTreeMap::new(),
+        conditions: conditions.iter().map(|c| (c.name.as_str(), c)).collect(),
+        condition_slots: BTreeMap::new(),
     };
     for word in &input.status_words {
         if word.trim().is_empty() || word.trim() != word {
@@ -2045,6 +2088,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             ));
         }
     }
+    scope.check_conditions(&conditions)?;
     for step in &specs {
         let Some(slot) = scope.slots.get(step.by.as_str()) else {
             return Err(Refusal::new(
@@ -2278,8 +2322,13 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
     let mut ruled = after_edges.clone();
     for rule in &rules {
         let entry = ruled.entry(rule.step.as_str()).or_default();
-        entry.extend(step_terms(&rule.when));
-        entry.extend(step_terms(&rule.unless));
+        for alternative in rule.when.iter().chain(&rule.unless) {
+            for term in condition_leaves(alternative, |name| scope.conditions.get(name).copied()) {
+                if let Term::Step(step) = term {
+                    entry.insert(step.name.as_str());
+                }
+            }
+        }
     }
     if let Some(cycle) = find_cycle(&order, &ruled) {
         return Err(Refusal::new(
@@ -2373,6 +2422,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             .collect(),
         steps: step_refs,
         rules,
+        conditions,
         status_words: input.status_words.clone(),
         checks: input.checks.clone(),
         requirements,
@@ -2422,6 +2472,225 @@ mod tests {
         assert!(compiled.operation_type.digest.starts_with("blake3:"));
         let again = one(base()).expect("compiles");
         assert_eq!(again.operation_type.digest, compiled.operation_type.digest);
+    }
+
+    #[test]
+    fn named_conditions_keep_rules_referential_and_empty_conditions_keep_old_bytes() {
+        let before = one(base()).unwrap();
+        let mut old = base();
+        old["conditions"] = json!([]);
+        let empty = one(old).unwrap();
+        assert_eq!(empty.operation_type.bytes, before.operation_type.bytes);
+        assert_eq!(empty.operation_type.digest, before.operation_type.digest);
+        let historical: OperationType =
+            serde_json::from_slice(&before.operation_type.bytes).unwrap();
+        assert!(historical.conditions.is_empty());
+        assert!(serde_json::to_value(&historical)
+            .unwrap()
+            .get("conditions")
+            .is_none());
+
+        let reference = json!({"condition": {"name": "registered"}});
+        let mut source = base();
+        source["steps"] = json!([
+            {"name":"review","by":"office","activated_by":[[reference]]},
+            {"name":"approve","by":"office","activated_by":[[reference]]},
+            {"name":"issue","by":"office","activated_by":[[reference]],"outcome":true}
+        ]);
+        source["conditions"] = json!([
+            {"name":"registered","note":"as stated by the office", "holds":[{"fact":{"field":"copies","equals":1}}]}
+        ]);
+        let v1 = one(source.clone()).unwrap();
+        source["version"] = json!(2);
+        source["conditions"][0]["holds"][0]["fact"]["equals"] = json!(2);
+        let v2 = one(source).unwrap();
+        let stored = |compiled: &Compiled| -> Value {
+            serde_json::from_slice(&compiled.operation_type.bytes).unwrap()
+        };
+        let a = stored(&v1);
+        let b = stored(&v2);
+        assert_eq!(a["conditions"][0]["note"], "as stated by the office");
+        assert_ne!(a["conditions"], b["conditions"]);
+        assert_ne!(v1.operation_type.digest, v2.operation_type.digest);
+        assert_eq!(
+            canonical_json(&a["rules"]).unwrap(),
+            canonical_json(&b["rules"]).unwrap()
+        );
+        assert_eq!(a["rules"].as_array().unwrap().len(), 3);
+        for rule in a["rules"].as_array().unwrap() {
+            assert_eq!(rule["when"], json!([[reference]]));
+        }
+    }
+
+    #[test]
+    fn named_condition_definitions_report_unknown_duplicate_cycle_empty_alternatives_and_names() {
+        let read = |name: &str| json!({"condition":{"name":name}});
+        let fulfilled = json!({"fact":{"field":"x","present":true}});
+        let cases = [
+            (
+                json!([{"name":"root","holds":[read("absent")]}]),
+                "unknown_condition",
+                "absent",
+            ),
+            (
+                json!([{"name":"ready","holds":[fulfilled]}, {"name":"ready","holds":[fulfilled]}]),
+                "duplicate_condition",
+                "ready",
+            ),
+            (
+                json!([{"name":"outer","holds":[read("a")]},{"name":"a","holds":[read("b")]},{"name":"b","holds":[read("a")]}]),
+                "condition_cycle",
+                "a -> b -> a",
+            ),
+            (
+                json!([{"name":"solo","holds":[read("solo")]}]),
+                "condition_cycle",
+                "solo -> solo",
+            ),
+            (
+                json!([{"name":"empty","holds":[]}]),
+                "invalid_term",
+                "empty",
+            ),
+            (
+                json!([{"name":"either","holds":[[fulfilled],[fulfilled]]}]),
+                "invalid_term",
+                "either",
+            ),
+            (
+                json!([{"name":"two/parts","holds":[fulfilled]}]),
+                "invalid_name",
+                "two/parts",
+            ),
+        ];
+        for (conditions, code, subject) in cases {
+            let mut source = base();
+            source["conditions"] = conditions;
+            let refused = one(source).unwrap_err();
+            assert_eq!(refused.code, code, "{refused}");
+            assert!(refused.message.contains(subject), "{refused}");
+        }
+        let mut source = base();
+        source["steps"][1]["unless"] = json!([[read("absent")]]);
+        assert_eq!(one(source).unwrap_err().code, "unknown_condition");
+    }
+
+    #[test]
+    fn nested_conditions_validate_the_repeating_slot_at_each_use_and_support_max_age() {
+        let reference = json!({"condition":{"name":"nested"}});
+        let mut source = base();
+        source["conditions"] = json!([
+            {"name":"nested","holds":[{"condition":{"name":"filed"}}]},
+            {"name":"filed","holds":[{"fact":{"slot":"applicant","field":"filing date","present":true}}]},
+            {"name":"unused","holds":[{"fact":{"slot":"office","field":"office state","present":true}}]}
+        ]);
+        source["rules"] = json!([{"action":"activate","step":"sign","when":[[reference]]}]);
+        source["requirements"] = json!([{"name":"current","level":"hard","per":"applicant",
+            "resolved_by":"office","holds":[reference],"max_age":{"filing date":"P1D"}}]);
+        let definition = one(source.clone()).unwrap().definition;
+        assert_eq!(
+            definition
+                .conditions
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["nested", "filed", "unused"]
+        );
+        assert_eq!(
+            definition.condition_repeating_slot(&definition.conditions[0]),
+            Some("applicant")
+        );
+        assert_eq!(
+            definition.condition_repeating_slot(&definition.conditions[2]),
+            None
+        );
+        assert_eq!(definition.requirements[0].max_age["filing date"], "P1D");
+
+        let mut other_step = source.clone();
+        other_step["rules"][0]["step"] = json!("issue");
+        let refused = one(other_step).unwrap_err();
+        assert_eq!(refused.code, "fact_term_outside_expansion");
+        assert!(
+            refused.message.contains("nested") && refused.message.contains("issue"),
+            "{refused}"
+        );
+        let mut once = source.clone();
+        once["requirements"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("per");
+        let refused = one(once).unwrap_err();
+        assert_eq!(refused.code, "fact_term_outside_expansion");
+        assert!(
+            refused.message.contains("nested") && refused.message.contains("current"),
+            "{refused}"
+        );
+
+        source["slots"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"witness","repeats":true}));
+        source["conditions"][0]["holds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"observation":{"word":"seen","slot":"witness"}}));
+        source["status_words"] = json!(["seen"]);
+        let refused = one(source).unwrap_err();
+        assert_eq!(refused.code, "fact_term_outside_expansion");
+        assert!(
+            ["nested", "applicant", "witness"]
+                .iter()
+                .all(|word| refused.message.contains(*word)),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn unused_condition_facts_must_be_declared_and_condition_steps_enter_rule_cycles() {
+        let mut source = base();
+        source["facts"] = json!([{"field":"dated","json_type":"boolean"}]);
+        source["conditions"] = json!([{"name":"unused","holds":[{"fact":{"field":"dated","slot":"applicant","present":true}}]}]);
+        let refused = one(source.clone()).unwrap_err();
+        assert_eq!(refused.code, "unknown_fact_field");
+        assert!(
+            refused.message.contains("unused") && refused.message.contains("dated"),
+            "{refused}"
+        );
+        source["facts"][0]["slot"] = json!("applicant");
+        assert!(one(source).is_ok());
+        let mut source = base();
+        source["conditions"] = json!([
+            {"name":"gate","holds":[{"condition":{"name":"issued"}}]},
+            {"name":"issued","holds":[{"step":{"name":"issue","done":true}}]}]);
+        source["steps"][0]["activated_by"] = json!([[{"condition":{"name":"gate"}}]]);
+        assert_eq!(one(source).unwrap_err().code, "rule_cycle");
+    }
+
+    #[test]
+    fn requirements_resolve_only_the_fields_they_read_through_named_conditions() {
+        let mut document = json!({"operation_types": [{
+            "conditions": [
+                {"name":"outer","holds":[{"condition":{"name":"inner"}}]},
+                {"name":"inner","holds":[{"fact":{"field":"Filing DATE","present":true}}]},
+                {"name":"rule only","holds":[{"fact":{"field":"untyped","present":true}}]}],
+            "requirements":[{"holds":[{"condition":{"name":"outer"}}]}]
+        }]});
+        assert_eq!(
+            named_fields(&document),
+            BTreeSet::from(["Filing DATE".to_owned()])
+        );
+        write_canonical_field_names(
+            &mut document,
+            &BTreeMap::from([("filing date".to_owned(), "Filing date".to_owned())]),
+        );
+        assert_eq!(
+            document["operation_types"][0]["conditions"][1]["holds"][0]["fact"]["field"],
+            "Filing date"
+        );
+        assert_eq!(
+            document["operation_types"][0]["conditions"][2]["holds"][0]["fact"]["field"],
+            "untyped"
+        );
     }
 
     #[test]

@@ -225,6 +225,7 @@ async fn one_signature_of_two_leaves_the_other_owed_and_the_submission_blocked()
     let frontier = store.frontier(&operation, json!({})).await;
 
     let owed = items_of(&frontier, "act_owed");
+    assert!(frontier.get("conditions").is_none(), "{frontier}");
     assert_eq!(owed.len(), 1, "{frontier}");
     assert_eq!(owed[0]["step"], "sign");
     assert_eq!(owed[0]["identity"]["key"], "a2");
@@ -389,6 +390,177 @@ async fn activation_reports_the_first_holding_alternative_and_its_fact_record() 
             assert!(file.get("activated").is_none(), "{fields:?}: {frontier}");
         }
     }
+}
+
+#[tokio::test]
+async fn named_condition_partitions_applicants_and_cites_activation_records() {
+    let store = Store::new();
+    let note = "Checked against the register at intake.";
+    let document = json!({"operation_types": [{
+        "id": "application-review", "version": 1,
+        "slots": [{"name": "applicant", "repeats": true}, {"name": "clerk"}],
+        "steps": [{"name": "sign", "by": "applicant", "quantifier": "all_of", "outcome": true}],
+        "conditions": [
+            {"name": "on-register", "note": note, "holds": [
+                {"fact": {"field": "listed", "slot": "applicant", "equals": true}}
+            ]},
+            {"name": "office-open", "holds": [{"fact": {"field": "open", "slot": "clerk", "equals": true}}]},
+            {"name": "eligible", "holds": [
+                {"condition": {"name": "on-register"}}, {"condition": {"name": "office-open"}}
+            ]},
+            {"name": "paused", "holds": [{"fact": {"field": "pause", "present": true}}]}
+        ],
+        "rules": [{"step": "sign", "action": "activate", "citation": "Intake rule 2",
+            "when": [[{"condition": {"name": "eligible"}}]],
+            "unless": [[{"condition": {"name": "paused"}}]]}]
+    }]});
+    store
+        .call(author(), "operation.define", json!({"document": document}))
+        .await;
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            json!({
+                "type": "application-review", "bindings": {
+                    "applicant": [person("z"), person("a")], "clerk": person(PREPARER)
+                }
+            }),
+        )
+        .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let before = store.frontier(operation, json!({})).await;
+    let conditions = before["conditions"].as_array().expect("conditions");
+    let names: Vec<_> = conditions
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["on-register", "office-open", "eligible", "paused"]);
+    assert_eq!(conditions[0]["note"], note);
+    assert_eq!(conditions[0]["slot"], "applicant");
+    assert_eq!(
+        conditions[0]["not_held_for"],
+        json!([person("z"), person("a")])
+    );
+    assert_eq!(conditions[1]["held"], false);
+    assert!(items_of(&before, "act_owed").is_empty(), "{before}");
+
+    let receipt = store.record(operation, json!([
+        {"kind": "fact", "key": "office-opens", "field": "open", "identity": person(PREPARER), "value": true},
+        {"kind": "fact", "key": "listed-a", "field": "listed", "identity": person("a"), "value": true}
+    ])).await;
+    let frontier = store.frontier(operation, json!({})).await;
+    for index in [0, 2] {
+        let condition = &frontier["conditions"][index];
+        assert_eq!(condition["slot"], "applicant", "{condition}");
+        assert_eq!(condition["held_for"], json!([person("a")]), "{condition}");
+        assert_eq!(
+            condition["not_held_for"],
+            json!([person("z")]),
+            "{condition}"
+        );
+    }
+    assert_eq!(frontier["conditions"][1]["held"], true);
+    let owed = items_of(&frontier, "act_owed");
+    assert_eq!(owed.len(), 1, "{frontier}");
+    assert_eq!(owed[0]["identity"], person("a"));
+    let evidence = json!({"rule": "Intake rule 2", "alternative": 0, "records": [
+        receipt["recorded"][0]["sequence"].as_i64().unwrap(),
+        receipt["recorded"][1]["sequence"].as_i64().unwrap()
+    ]});
+    assert_eq!(owed[0]["activated"], evidence);
+    assert_eq!(frontier["steps"][0]["activated"], evidence);
+
+    store.record(operation, json!([
+        {"kind": "fact", "key": "listed-z", "field": "listed", "identity": person("z"), "value": true},
+        {"kind": "fact", "key": "pause-intake", "field": "pause", "value": true}
+    ])).await;
+    let paused = store.frontier(operation, json!({})).await;
+    assert_eq!(
+        paused["conditions"][2]["held_for"],
+        json!([person("z"), person("a")])
+    );
+    assert_eq!(paused["conditions"][2]["not_held_for"], json!([]));
+    assert_eq!(paused["conditions"][3]["held"], true);
+    assert!(items_of(&paused, "act_owed").is_empty(), "{paused}");
+}
+
+#[tokio::test]
+async fn nested_requirement_condition_reports_missing_and_stale_source_facts() {
+    let store = Store::new();
+    store
+        .load_fields("REGISTER", &[("lien status", "text"), ("receipt", "text")])
+        .await;
+    let document = json!({"operation_types": [{
+        "id": "lien-review", "version": 1, "slots": [{"name": "clerk"}],
+        "steps": [{"name": "read register", "by": "clerk", "outcome": true,
+            "produces": [{"field": "lien status", "class": "read"}]}],
+        "conditions": [
+            {"name": "clear", "holds": [{"fact": {"field": "lien status", "equals": "clear"}}]},
+            {"name": "file-ready", "holds": [
+                {"condition": {"name": "clear"}}, {"fact": {"field": "receipt", "equals": "filed"}}
+            ]}
+        ],
+        "requirements": [{"name": "registry-check", "level": "soft", "resolved_by": "clerk",
+            "holds": [{"condition": {"name": "file-ready"}}], "max_age": {"lien status": "P30D"}}]
+    }]});
+    store
+        .call(author(), "operation.define", json!({"document": document}))
+        .await;
+    let opened = store
+        .call(office(), "operation.open", json!({"type": "lien-review"}))
+        .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    store
+        .record(
+            operation,
+            json!([
+                {"kind": "fact", "key": "register-read", "field": "lien status", "value": "clear",
+                 "observed_at": "2030-01-01T09:00:00Z"},
+                {"kind": "fact", "key": "receipt-filed", "field": "receipt", "value": "filed",
+                 "observed_at": "2030-02-03T09:00:00Z"}
+            ]),
+        )
+        .await;
+    let absent = store
+        .frontier(operation, json!({"as_of": "2029-12-31T09:00:00Z"}))
+        .await;
+    let unknown = items_of(&absent, "requirement_unknown");
+    assert_eq!(unknown.len(), 1, "{absent}");
+    assert_eq!(
+        unknown[0]["looks_for"],
+        json!([{"field": "lien status"}, {"field": "receipt"}])
+    );
+    assert!(items_of(&absent, "fact_stale").is_empty());
+    assert!(items_of(&absent, "requirement_unmet").is_empty());
+
+    let old = store
+        .frontier(operation, json!({"as_of": "2030-02-01T09:00:00Z"}))
+        .await;
+    let unknown = items_of(&old, "requirement_unknown");
+    assert_eq!(unknown.len(), 1, "{old}");
+    assert_eq!(unknown[0]["looks_for"], json!([{"field": "receipt"}]));
+    let stale = items_of(&old, "fact_stale");
+    assert_eq!(stale.len(), 1, "{old}");
+    assert_eq!(stale[0]["requirement"], "registry-check");
+    assert_eq!(stale[0]["field"], "lien status");
+    assert_eq!(stale[0]["observed_at"], "2030-01-01T09:00:00.000000Z");
+    assert_eq!(stale[0]["max_age"], "P30D");
+    assert_eq!(
+        stale[0]["refreshed_by"],
+        json!([{"step": "read register", "by": "clerk"}])
+    );
+    assert_eq!(old["conditions"][0]["held"], true);
+    assert_eq!(old["conditions"][1]["held"], false);
+    assert!(items_of(&old, "requirement_unmet").is_empty());
+
+    let filed = store
+        .frontier(operation, json!({"as_of": "2030-02-04T09:00:00Z"}))
+        .await;
+    assert_eq!(filed["conditions"][1]["held"], true);
+    assert!(items_of(&filed, "requirement_unknown").is_empty());
+    assert!(items_of(&filed, "requirement_unmet").is_empty());
+    assert_eq!(items_of(&filed, "fact_stale"), stale);
 }
 
 #[tokio::test]

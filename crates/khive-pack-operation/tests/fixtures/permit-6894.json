@@ -834,6 +834,497 @@
       }
     },
     {
+      "row": "6894-8",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "PARCEL-INDEX",
+              "revision": "1",
+              "title": "Parcel index",
+              "source": {
+                "url": "https://forms.example/PARCEL-INDEX.pdf",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "document_type": {
+                "id": "parcel-index",
+                "name": "Parcel index",
+                "system": true
+              },
+              "terms": {
+                "kinds": [
+                  "parcel"
+                ],
+                "roles": [
+                  "subject parcel"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "parcel",
+                  "kind": "parcel",
+                  "role": "subject parcel"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The identifier assigned to the parcel in the register.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "parcel",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "permit-parcel-review",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "officer"
+                    }
+                  ],
+                  "facts": [
+                    {
+                      "field": "parcel number",
+                      "json_type": "string"
+                    }
+                  ],
+                  "conditions": [
+                    {
+                      "name": "parcel in review area",
+                      "holds": [
+                        {
+                          "fact": {
+                            "field": "parcel number",
+                            "equals": "P-42"
+                          }
+                        }
+                      ],
+                      "note": "Measured from the parcel number in the register."
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "check boundary",
+                      "by": "officer"
+                    },
+                    {
+                      "name": "review zoning",
+                      "by": "officer"
+                    },
+                    {
+                      "name": "issue permit",
+                      "by": "officer",
+                      "outcome": true
+                    }
+                  ],
+                  "rules": [
+                    {
+                      "step": "check boundary",
+                      "action": "activate",
+                      "citation": "Permit handbook §8.1",
+                      "when": [
+                        [
+                          {
+                            "condition": {
+                              "name": "parcel in review area"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "step": "review zoning",
+                      "action": "activate",
+                      "citation": "Permit handbook §8.2",
+                      "when": [
+                        [
+                          {
+                            "condition": {
+                              "name": "parcel in review area"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "step": "issue permit",
+                      "action": "activate",
+                      "citation": "Permit handbook §8.3",
+                      "when": [
+                        [
+                          {
+                            "condition": {
+                              "name": "parcel in review area"
+                            }
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "published": [
+                {
+                  "id": "permit-parcel-review",
+                  "version": 1
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-parcel-review",
+            "version": 1
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "permit-parcel-review",
+                "version": 1
+              }
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "assign-officer",
+                "slot": "officer",
+                "identity": {
+                  "kind": "person",
+                  "key": "preparer-1"
+                },
+                "observed_at": "2030-01-02T08:00:00Z"
+              },
+              {
+                "kind": "fact",
+                "key": "read-parcel",
+                "field": "parcel number",
+                "value": "P-42",
+                "observed_at": "2030-01-02T08:15:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                {
+                  "sequence": 1
+                },
+                {
+                  "sequence": 2
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-02T09:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "permit-parcel-review",
+                "version": 1
+              },
+              "conditions": [
+                {
+                  "name": "parcel in review area",
+                  "note": "Measured from the parcel number in the register.",
+                  "held": true
+                }
+              ],
+              "steps": [
+                {
+                  "step": "check boundary",
+                  "status": "owed",
+                  "activated": {
+                    "rule": "Permit handbook §8.1",
+                    "alternative": 0,
+                    "records": [
+                      2
+                    ]
+                  }
+                },
+                {
+                  "step": "review zoning",
+                  "status": "owed",
+                  "activated": {
+                    "rule": "Permit handbook §8.2",
+                    "alternative": 0,
+                    "records": [
+                      2
+                    ]
+                  }
+                },
+                {
+                  "step": "issue permit",
+                  "status": "owed",
+                  "activated": {
+                    "rule": "Permit handbook §8.3",
+                    "alternative": 0,
+                    "records": [
+                      2
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "permit-parcel-review",
+                  "version": 2,
+                  "slots": [
+                    {
+                      "name": "officer"
+                    }
+                  ],
+                  "facts": [
+                    {
+                      "field": "parcel number",
+                      "json_type": "string"
+                    }
+                  ],
+                  "conditions": [
+                    {
+                      "name": "parcel in review area",
+                      "holds": [
+                        {
+                          "fact": {
+                            "field": "parcel number",
+                            "equals": "P-43"
+                          }
+                        }
+                      ],
+                      "note": "Measured from the parcel number in the register."
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "check boundary",
+                      "by": "officer"
+                    },
+                    {
+                      "name": "review zoning",
+                      "by": "officer"
+                    },
+                    {
+                      "name": "issue permit",
+                      "by": "officer",
+                      "outcome": true
+                    }
+                  ],
+                  "rules": [
+                    {
+                      "step": "check boundary",
+                      "action": "activate",
+                      "citation": "Permit handbook §8.1",
+                      "when": [
+                        [
+                          {
+                            "condition": {
+                              "name": "parcel in review area"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "step": "review zoning",
+                      "action": "activate",
+                      "citation": "Permit handbook §8.2",
+                      "when": [
+                        [
+                          {
+                            "condition": {
+                              "name": "parcel in review area"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "step": "issue permit",
+                      "action": "activate",
+                      "citation": "Permit handbook §8.3",
+                      "when": [
+                        [
+                          {
+                            "condition": {
+                              "name": "parcel in review area"
+                            }
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "published": [
+                {
+                  "id": "permit-parcel-review",
+                  "version": 2
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-parcel-review",
+            "version": 2
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "permit-parcel-review",
+                "version": 2
+              }
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "assign-officer",
+                "slot": "officer",
+                "identity": {
+                  "kind": "person",
+                  "key": "preparer-1"
+                },
+                "observed_at": "2030-01-02T08:00:00Z"
+              },
+              {
+                "kind": "fact",
+                "key": "read-parcel",
+                "field": "parcel number",
+                "value": "P-42",
+                "observed_at": "2030-01-02T08:15:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                {
+                  "sequence": 1
+                },
+                {
+                  "sequence": 2
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-02T09:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "permit-parcel-review",
+                "version": 2
+              },
+              "conditions": [
+                {
+                  "name": "parcel in review area",
+                  "note": "Measured from the parcel number in the register.",
+                  "held": false
+                }
+              ],
+              "steps": [
+                {
+                  "step": "check boundary",
+                  "status": "bypassed"
+                },
+                {
+                  "step": "review zoning",
+                  "status": "bypassed"
+                },
+                {
+                  "step": "issue permit",
+                  "status": "bypassed"
+                }
+              ],
+              "items": [],
+              "not_asked": {
+                "count": 3,
+                "steps": [
+                  {
+                    "step": "check boundary",
+                    "reason": "not_activated"
+                  },
+                  {
+                    "step": "review zoning",
+                    "reason": "not_activated"
+                  },
+                  {
+                    "step": "issue permit",
+                    "reason": "not_activated"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
       "row": "6894-9",
       "setup": [
         {
@@ -1047,11 +1538,6 @@
       "row": "6894-7",
       "item": 5,
       "reason": "Fire the rule for either alternative premise and report which one held."
-    },
-    {
-      "row": "6894-8",
-      "item": 5,
-      "reason": "Change one named condition and apply the change to all three rules that reference it."
     },
     {
       "row": "6894-10",
