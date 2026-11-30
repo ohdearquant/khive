@@ -92,7 +92,7 @@
     {
       "row": "6892-4.9-10",
       "item": 11,
-      "reason": "A dated eligibility fact that predates consent needs a temporal finding from operation.check while the frontier stays unchanged."
+      "reason": "Runs in tests/check.rs, which declares the eligibility fact after both consent steps; this document declares no facts, so the row has no case here."
     },
     {
       "row": "6892-4.9-11",

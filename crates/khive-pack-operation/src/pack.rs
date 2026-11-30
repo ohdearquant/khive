@@ -23,7 +23,7 @@ use crate::definition::{
     OperationType, Refusal, SourceOrder, StepType, Stored,
 };
 use crate::frontier::{
-    evaluate, missing_sought, Applied, Found, GroupBy, Identity, Payload, Places,
+    check_operation, evaluate, missing_sought, Applied, Found, GroupBy, Identity, Payload, Places,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -54,18 +54,25 @@ const OBSERVED_AT: ParamDef = param(
     false,
     "RFC 3339 time the thing happened; default the time it is recorded.",
 );
+const AS_OF: ParamDef = param("as_of", "string", false, "RFC 3339 time; default now.");
+const BASIS: ParamDef = param(
+    "basis",
+    "string",
+    false,
+    "observed (default): records whose observed time is at or before as_of, in observed order; recorded: records stored at or before as_of, in stored order.",
+);
 
-pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
+pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
             "document",
             "object",
             true,
-            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
+            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
         )],
     },
     HandlerDef {
@@ -116,10 +123,17 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
         category: VerbCategory::Assertive,
         params: &[
             OPERATION,
-            param("as_of", "string", false, "RFC 3339 time; default now."),
-            param("basis", "string", false, "observed (default): records whose observed time is at or before as_of, in observed order; recorded: records stored at or before as_of, in stored order."),
+            AS_OF,
+            BASIS,
             param("group_by", "string", false, "supplier (default): one group per identity or opener; by: one group per slot."),
         ],
+    },
+    HandlerDef {
+        name: "operation.check",
+        description: "What is out of order in an operation's records as of a time, as a list of findings told apart by kind. One kind is built: fact_before_step, for a fact recorded before an act of a step that the type's facts entry for that field names in after. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[OPERATION, AS_OF, BASIS],
     },
     HandlerDef {
         name: "operation.resolve",
@@ -211,6 +225,7 @@ impl PackRuntime for OperationPack {
             "operation.bind" => self.bind(params, token).await,
             "operation.record" => self.record(params, token).await,
             "operation.frontier" => self.frontier(params, registry, token).await,
+            "operation.check" => self.check(params, token).await,
             "operation.resolve" => self.resolve(params, registry, token).await,
             "operation.decide" => self.decide(params, registry, token).await,
             _ => Err(RuntimeError::InvalidInput(format!(
@@ -311,6 +326,21 @@ impl Params {
             })
             .transpose()
     }
+}
+
+/// The read's basis (section 9) and whether it orders by sequence alone.
+fn read_basis(params: &Params) -> Result<(String, bool), RuntimeError> {
+    let basis = params
+        .opt_str("basis")?
+        .unwrap_or_else(|| "observed".to_owned());
+    let by_recorded = match basis.as_str() {
+        "observed" => false,
+        "recorded" => true,
+        other => {
+            return Err(params.invalid(format!("basis must be observed or recorded, got {other:?}")))
+        }
+    };
+    Ok((basis, by_recorded))
 }
 
 fn parse_time(raw: &str) -> Result<i64, String> {
@@ -1414,18 +1444,7 @@ impl OperationPack {
     ) -> Result<Value, RuntimeError> {
         let operation_id = params.str("operation")?;
         let as_of = params.time("as_of")?;
-        let basis = params
-            .opt_str("basis")?
-            .unwrap_or_else(|| "observed".to_owned());
-        let by_recorded = match basis.as_str() {
-            "observed" => false,
-            "recorded" => true,
-            other => {
-                return Err(
-                    params.invalid(format!("basis must be observed or recorded, got {other:?}"))
-                )
-            }
-        };
+        let (basis, by_recorded) = read_basis(&params)?;
         let group_by = match params.opt_str("group_by")?.as_deref() {
             None | Some("supplier") => GroupBy::Supplier,
             Some("by") => GroupBy::By,
@@ -1436,43 +1455,7 @@ impl OperationPack {
             }
         };
         let loaded = self.load(&operation_id, token).await?;
-        let mut reader = self.runtime.sql().reader().await?;
-        let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/records-for-operation.sql"),
-                vec![text(&loaded.operation_id)],
-            ))
-            .await?;
-        drop(reader);
-        let mut records: Vec<(i64, Applied)> = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let observed = col_i64(row, "observed_at_us")?;
-            let recorded = col_i64(row, "recorded_at_us")?;
-            let time = if by_recorded { recorded } else { observed };
-            if as_of.is_some_and(|as_of| time > as_of) {
-                continue;
-            }
-            let payload: Payload = serde_json::from_slice(&col_bytes(row, "payload_bytes")?)
-                .map_err(|e| {
-                    RuntimeError::Internal(format!("operation {operation_id}: record payload: {e}"))
-                })?;
-            records.push((
-                time,
-                Applied {
-                    sequence: col_i64(row, "sequence")?,
-                    observed_us: observed,
-                    payload,
-                },
-            ));
-        }
-        records.sort_by_key(|(time, record)| {
-            if by_recorded {
-                (record.sequence, 0)
-            } else {
-                (*time, record.sequence)
-            }
-        });
-        let applied: Vec<Applied> = records.into_iter().map(|(_, record)| record).collect();
+        let applied = self.applied(&loaded, as_of, by_recorded).await?;
         let as_of_us = as_of.unwrap_or_else(now_us);
         let evaluate_with = |places: &Places| {
             evaluate(
@@ -1516,6 +1499,78 @@ impl OperationPack {
             map.insert("form_revisions".to_owned(), json!(form_revisions));
         }
         Ok(view)
+    }
+
+    /// The findings of one operation's records as of a time (ADR-222 A7.2). Reads only the
+    /// pack's tables.
+    async fn check(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
+        let operation_id = params.str("operation")?;
+        let as_of = params.time("as_of")?;
+        let (basis, by_recorded) = read_basis(&params)?;
+        let loaded = self.load(&operation_id, token).await?;
+        let applied = self.applied(&loaded, as_of, by_recorded).await?;
+        let findings = check_operation(&loaded.definition, &loaded.step_types, &applied, &basis)
+            .map_err(|message| {
+                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+            })?;
+        Ok(json!({
+            "operation_id": loaded.operation_id,
+            "namespace": loaded.namespace,
+            "type": loaded.type_view(),
+            "as_of": as_of.map(format_time).unwrap_or(Value::Null),
+            "basis": basis,
+            "records_applied": applied.len(),
+            "findings": findings,
+        }))
+    }
+
+    /// An operation's records cut to `as_of` and in section 9's order: observed time and then
+    /// sequence, or sequence alone when `by_recorded`.
+    async fn applied(
+        &self,
+        loaded: &Loaded,
+        as_of: Option<i64>,
+        by_recorded: bool,
+    ) -> Result<Vec<Applied>, RuntimeError> {
+        let operation_id = &loaded.operation_id;
+        let mut reader = self.runtime.sql().reader().await?;
+        let rows = reader
+            .query_all(stmt(
+                include_str!("../sql/records-for-operation.sql"),
+                vec![text(operation_id)],
+            ))
+            .await?;
+        drop(reader);
+        let mut records: Vec<(i64, Applied)> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let observed = col_i64(row, "observed_at_us")?;
+            let recorded = col_i64(row, "recorded_at_us")?;
+            let time = if by_recorded { recorded } else { observed };
+            if as_of.is_some_and(|as_of| time > as_of) {
+                continue;
+            }
+            let payload: Payload = serde_json::from_slice(&col_bytes(row, "payload_bytes")?)
+                .map_err(|e| {
+                    RuntimeError::Internal(format!("operation {operation_id}: record payload: {e}"))
+                })?;
+            records.push((
+                time,
+                Applied {
+                    sequence: col_i64(row, "sequence")?,
+                    observed_us: observed,
+                    key: col_text(row, "caller_key")?,
+                    payload,
+                },
+            ));
+        }
+        records.sort_by_key(|(time, record)| {
+            if by_recorded {
+                (record.sequence, 0)
+            } else {
+                (*time, record.sequence)
+            }
+        });
+        Ok(records.into_iter().map(|(_, record)| record).collect())
     }
 
     /// The slot decisions kept beside a type for one form, oldest first.

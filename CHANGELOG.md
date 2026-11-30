@@ -35,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not a loaded document type or system (ADR-222 Amendments 1 and 2).
 - `operation.frontier` reports which rule and alternative activated a step, with the record
   sequences that support it. The evidence appears on the step row and its owed acts (#6894).
+- `operation.check` reports, as of a time, each fact recorded before an act of a step that the
+  type's facts entry names in `after` (`fact_before_step`), compared per asked unit of the step,
+  and per identity when the fact is about one. `operation.define` takes `after` on a facts entry
+  and refuses a step the type does not declare, an empty list, or a step named twice.
+  `operation.frontier` is unchanged (#6892).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision
