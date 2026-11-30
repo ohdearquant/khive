@@ -1639,11 +1639,14 @@ and pins no step type that gives one gets neither field, so its reply is the one
 This adds one sentence to section 6, after the paragraph on gap codes: "A gap code on a
 requirement is declared on the operation type, since the requirement is."
 
-`define` refuses two codes of one step type on one `field` and `slot`, two codes of one operation
-type on one `requirement` and `state`, and one code name given twice across an operation type and
-the step types it pins (`duplicate_gap_code`); a `field` and `slot` that name no `requires` entry of
-the step type (`unknown_input`); a `requirement` the type does not give (`unknown_requirement`); and
-a code holding `/` (`invalid_name`).
+One code may be given more than once: on several inputs of a step type, on the inputs of several
+step types an operation type pins, or on several states of one requirement, so that a code covering
+more than one place loads without loss. Every giving of one code, across an operation type and the
+step types it pins, must name the same `party`. `define` refuses one code with two different
+parties, and two different codes on one selector, that is one `field` and `slot` of a step type or
+one `requirement` and `state` of an operation type (`duplicate_gap_code`); a `field` and `slot` that
+name no `requires` entry of the step type (`unknown_input`); a `requirement` the type does not give
+(`unknown_requirement`); and a code holding `/` (`invalid_name`).
 
 ### A5.4 `hold` and `require`
 
@@ -1710,4 +1713,8 @@ It lands as three pull requests after item 4, in this order.
   refused `unknown_slot`, and a pinned step that gives `gap_codes` is refused `pinned_step_shape`.
 - A type without gap codes gets the same reply as before, with no `gap` and no `uncoded`, and a
   step type published before this item keeps its digest.
-- One arm per new refusal code, `conflict` included.
+- One code on two inputs of a step type: both `input_missing` items carry it. One code on the
+  `unknown` and `stale` states of one requirement: both items carry it.
+- `duplicate_gap_code` for one code with two parties, given once on a pinned step type and once on
+  the operation type, and for two different codes on one selector.
+- One arm per other new refusal code, `conflict` included.
