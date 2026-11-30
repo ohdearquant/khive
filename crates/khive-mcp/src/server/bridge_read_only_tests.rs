@@ -648,3 +648,20 @@ async fn read_only_native_catalog_uses_the_configured_caller_gate() {
         }
     }
 }
+
+#[test]
+fn read_only_refusal_annotates_an_object_plan_and_refuses_any_other_plan() {
+    let reason = "refused by this fixture".to_string();
+    let annotated: Value = serde_json::from_str(
+        &super::refused_plan(r#"{"parsed":true,"stages":[]}"#, reason.clone()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(annotated["parsed"], json!(true));
+    assert_eq!(annotated["admitted"], json!(false));
+    assert_eq!(annotated["refusal_reason"], json!(reason));
+    for plan in ["not json", "[1, 2]", "null", "\"text\""] {
+        let error = super::refused_plan(plan, reason.clone()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{plan}");
+        assert!(error.message.contains(&reason), "{plan}: {}", error.message);
+    }
+}
