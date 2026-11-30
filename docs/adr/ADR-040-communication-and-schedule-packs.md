@@ -1929,7 +1929,10 @@ because message properties do not change after the write:
   `joined_by`, `left_at`, `left_by`, `last_post_number` and `seen_number`. A current participant has a row with
   `left_at` null. An actor added again after it left gets a new row, so the table is the membership
   history. A unique index on `(topic_id, actor)` where `left_at` is null keeps at most one current
-  row per actor.
+  row per actor. Every new row, for a first add or a re-add, starts with `seen_number` 0 and
+  `last_post_number` 0, except the opener's row written by `comm.topic_open`, whose
+  `last_post_number` starts at 1. A re-added actor therefore sweeps the topic from post 1, as any
+  added participant reads the full history, posts it acknowledged in an earlier span included.
 
 The tables live on the backend that serves comm notes, like `comm_channel_cursor`, so one writer
 transaction covers a post's notes and its table rows.
@@ -1963,8 +1966,10 @@ not cross deployments in this version.
   `topic_slug_taken`.
 - `comm.topic_members(id, add?, remove?)`, declaration. Changes the participant list. `add` and
   `remove` each take at most 64 labels, so one call writes at most 128 member statements (ADR-091
-  Amendment 24), and a label listed twice counts once. A call whose additions would take the topic
-  past 64 current participants is refused. The count is taken from the member list read under the
+  Amendment 24), and a label listed twice counts once. A label listed in both `add` and `remove` is
+  refused, and so is a call whose `add` and `remove` are both empty. The cap applies to the list
+  after the call: a call is refused when the current participants, with its removals and additions
+  applied, would number more than 64. The count is taken from the member list read under the
   `member_revision` compare (see Numbering), so two concurrent adds cannot pass it together. Any
   participant may add, and an added participant reads the topic's full history, posts written
   before it joined included: that is what
@@ -2040,7 +2045,8 @@ non-participant reads no post through them either.
 
 `comm.topics` is the sweep. Each membership row keeps one read cursor, `seen_number`, the highest
 post the caller has acknowledged. For each topic where the caller is a current participant, the
-sweep returns the posts by other participants numbered above `seen_number`, oldest first, up to
+sweep returns the posts not written by the caller numbered above `seen_number`, posts by actors that
+have since left included, oldest first, up to
 `limit` per topic (default 20, at most 200) with `has_more`, and the topic's slug, title and
 `last_number`. The caller's own posts are never returned and do not move
 `seen_number`, so a post by another participant written before the caller's latest post is still
@@ -2212,4 +2218,9 @@ Acceptance requires these arms, each selecting at least one test and passing:
     `topic_opener_stays`. `add` or `remove` with 65 distinct labels is refused,
     `comm.topic_open` with 64 labels that do not include the caller is refused, `comm.topic_members`
     adding one actor to a topic of 64 current participants is refused, and a title holding a
-    character of category Cf, Zl or Zp is refused.
+    character of category Cf, Zl or Zp is refused. On a topic of 64 current participants, a
+    `comm.topic_members` call that removes one participant and adds another succeeds, a label in
+    both `add` and `remove` is refused, and a call with both lists empty is refused.
+18. An actor removed and added again gets a new member row with `seen_number` 0, and its next sweep
+    returns every post it did not write from post 1, posts it acknowledged before it left included.
+    A control that copies the earlier row's `seen_number` into the new row must fail this arm.
