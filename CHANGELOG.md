@@ -94,6 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The secret gate scores recognized form references using all of their caller-supplied fields.
   This admits ordinary form keys beside a key label while preserving whole-value and URL
   credential checks (#6863).
+- `forms.replay` refuses a node whose supplied key is not the content key its type and
+  properties make, as `replay_key_mismatch` naming the node, the supplied key and the recomputed
+  one. It refuses a form's `relations_pending` entry that `forms.load` would not keep: one that
+  is not a relation between forms (`competes_with`, `composed_with`, `precedes`, `depends_on`)
+  with the form it waits for. Either refusal writes nothing. A load that completes pending
+  relations leaves an entry it cannot write pending with a warning, in place of refusing the
+  load (#6863).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
