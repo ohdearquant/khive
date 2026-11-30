@@ -439,6 +439,7 @@ async fn audits(rt: &KhiveRuntime, token: &NamespaceToken) -> Vec<Event> {
 }
 
 #[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn bulk_gate_checks_members_and_audits_the_wrapper_once_on_success() {
     let (_, rt) = make_pack();
     let token = rt.authorize(Namespace::local()).unwrap();
