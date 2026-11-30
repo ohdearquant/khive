@@ -249,8 +249,9 @@ The bridge checks every operation in a request before any stage runs. It admits 
 refuses file output through `save_to`, and advertises its available operations in `tools/list`.
 Use `verbs()` as a standalone request to filter or format the catalog. A denied plan includes the
 same reason the live invocation would report. Ordinary reads can use the same warm daemon, actor
-and pack configuration. The daemon ignores this client setting. A foreground non-stdio transport
-refuses an enabled setting, and `--daemon` conflicts with the explicit flag.
+and pack configuration. The daemon ignores this client setting. The setting limits what this
+client sends and is not access control for other clients of the same daemon. A foreground
+non-stdio transport refuses an enabled setting, and `--daemon` conflicts with the explicit flag.
 
 ### `[[backends]]` declared
 
