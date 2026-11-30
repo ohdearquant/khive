@@ -37,14 +37,16 @@ pub(super) struct LockedRetention<'a>(&'a DirectoryRetention);
 
 impl LockedRetention<'_> {
     /// Make room for a whole row. Every regular sink file counts, including
-    /// live files owned by other writers. Only rotated files can be evicted.
+    /// live files owned by other writers. Rotated files and live files left
+    /// by exited writers can be evicted, oldest modification time first.
     pub(super) fn make_room(&self, incoming_bytes: u64) -> io::Result<bool> {
         let DirectoryRetention { dir, max_bytes, .. } = self.0;
         if incoming_bytes > *max_bytes {
             return Ok(false);
         }
         let mut total = u128::from(incoming_bytes);
-        let mut rotated = Vec::new();
+        let mut evictable = Vec::new();
+        let mut live = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -61,16 +63,22 @@ impl LockedRetention<'_> {
             }
             let bytes = u128::from(metadata.len());
             total += bytes;
-            if kind == SinkFileKind::Rotated {
-                rotated.push((metadata.modified()?, entry.path(), bytes));
+            let candidate = (metadata.modified()?, entry.path(), bytes);
+            match kind {
+                SinkFileKind::Rotated => evictable.push(candidate),
+                SinkFileKind::Live => live.push(candidate),
             }
         }
         let limit = u128::from(*max_bytes);
         if total <= limit {
             return Ok(true);
         }
-        rotated.sort_unstable();
-        for (_, path, bytes) in rotated {
+        evictable.extend(
+            live.into_iter()
+                .filter(|(_, path, _)| writer_has_exited(path)),
+        );
+        evictable.sort_unstable();
+        for (_, path, bytes) in evictable {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound && !path.try_exists()? => {}
@@ -89,6 +97,25 @@ impl Drop for LockedRetention<'_> {
     fn drop(&mut self) {
         let _ = self.0.lock_file.unlock();
     }
+}
+
+/// Lock a live sink file for as long as its writer appends to it. The
+/// operating system releases the lock when the process exits, which is how
+/// [`writer_has_exited`] tells a running writer's file from an abandoned one.
+/// Called under the directory lock, before any peer can probe the new file.
+pub(super) fn hold_live_file(file: &File) {
+    // A file system without advisory locks leaves the file unlocked and
+    // unprobeable, so peers keep it, as they did before locks were taken.
+    let _ = file.try_lock();
+}
+
+/// A live file whose lock can be taken has no running writer. A file that
+/// cannot be opened or probed is kept.
+fn writer_has_exited(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    file.try_lock().is_ok()
 }
 
 #[derive(PartialEq, Eq)]

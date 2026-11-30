@@ -79,10 +79,13 @@
 //! can use the whole queue. Each loss summary gives the total and counts
 //! by row kind in `dropped_by_kind` since the last successful summary write.
 //!
-//! Regular sink files in the same directory share a 256 MiB limit. The
-//! writer prunes the oldest rotated files first, using modification time.
-//! When the live files leave too little room, the sink drops the row and
-//! can write again once space is available. The cap applies to every row
+//! Regular sink files in the same directory share a 256 MiB limit. A writer
+//! holds a lock on its live file while it appends there, and the operating
+//! system releases the lock when the process exits. When a row would pass
+//! the limit, the writer removes rotated files and live files left by exited
+//! processes, oldest modification time first. When the files of running
+//! writers leave too little room, the sink drops the row and can write again
+//! once space is available. The cap applies to every row
 //! type. Special targets such as FIFOs keep their existing open behavior.
 //!
 //! EVENT LOSS AT PROCESS EXIT IS EXPECTED AND SCOPED: an event that has been
@@ -120,7 +123,7 @@ mod lifecycle;
 mod retention;
 pub(crate) use lifecycle::{Registration, WriterLease};
 pub use lifecycle::{TimeoutSinkCloseError, TimeoutSinkCloseHandle};
-use retention::{DirectoryRetention, RETENTION_MAX_BYTES};
+use retention::{hold_live_file, DirectoryRetention, RETENTION_MAX_BYTES};
 
 /// Default liveness cadence. A 24h-zero-timeouts claim is only valid
 /// alongside heartbeats at (at least) this cadence — see module docs.
@@ -956,7 +959,11 @@ impl AppendSink<File> {
             {
                 return;
             }
-            OpenOptions::new().create_new(true).append(true).open(path)
+            let opened = OpenOptions::new().create_new(true).append(true).open(path);
+            if let Ok(file) = &opened {
+                hold_live_file(file);
+            }
+            opened
         };
         if let Ok(file) = opened {
             self.retention = Some(retention);
