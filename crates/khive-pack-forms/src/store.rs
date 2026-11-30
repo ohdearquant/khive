@@ -15,11 +15,18 @@ use khive_types::{EdgeRelation, EntityKind, Id128, Namespace, PropertyValue, Tim
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod graph_tests;
+
 use crate::text::normalize;
 use crate::vocab::{
     self, DOCUMENT_TYPE, FIELD, FIELD_VALUE, FORM, FORM_ISSUER, FORM_ITEM, FORM_RULE, FORM_SECTION,
     FORM_SUBJECT, FORM_TERM,
 };
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;
 
 const ENTITY_PAGE: u32 = 500;
 const EDGE_PAGE: u32 = 1000;
@@ -63,9 +70,11 @@ pub(crate) fn prop<'a>(entity: &'a Entity, key: &str) -> Option<&'a Value> {
 
 /// A string or number property as non-blank text.
 pub(crate) fn prop_text(entity: &Entity, key: &str) -> Option<String> {
-    prop(entity, key)
-        .and_then(scalar)
-        .filter(|s| !s.trim().is_empty())
+    prop(entity, key).and_then(nonblank_scalar)
+}
+
+fn nonblank_scalar(value: &Value) -> Option<String> {
+    scalar(value).filter(|text| !text.trim().is_empty())
 }
 
 /// The strings of a list value; absent or other shapes read as empty.
@@ -215,31 +224,88 @@ pub(crate) fn quoted_names(entities: &[&Entity]) -> String {
         .join(", ")
 }
 
+/// The key shared by export and replay. A field value takes its prefix from its parent.
+pub(crate) fn node_content_key<'a>(
+    entity_type: &str,
+    name: &str,
+    text: impl Fn(&str) -> Option<String>,
+    parent_field_name: impl FnOnce() -> Option<&'a str>,
+) -> Option<String> {
+    let label = || text("label").unwrap_or_else(|| name.to_owned());
+    Some(match entity_type {
+        FORM_ISSUER => format!("issuer:{}", normalize(name)),
+        FORM => form_key(&text("form_id")?, &text("revision")?),
+        FORM_SECTION => format!("{}/section:{}", text("form_key")?, normalize(&label())),
+        FORM_ITEM => format!(
+            "{}/item:{}:{}",
+            text("form_key")?,
+            text("order")?,
+            normalize(&label())
+        ),
+        FIELD => format!("field:{}", normalize(name)),
+        FIELD_VALUE => format!(
+            "field:{}/value:{}",
+            normalize(parent_field_name()?),
+            normalize(name)
+        ),
+        FORM_RULE => format!(
+            "{}/rule:{}:{}",
+            text("form_key")?,
+            text("source_page")?,
+            normalize(&text("text").unwrap_or_else(|| name.to_owned()))
+        ),
+        FORM_SUBJECT => format!(
+            "{}/subject:{}",
+            text("form_key")?,
+            normalize(&text("subject_id")?)
+        ),
+        FORM_TERM => format!("term:{}:{}", text("list")?, normalize(name)),
+        DOCUMENT_TYPE => document_type_key(&text("document_type_id")?),
+        _ => return None,
+    })
+}
+
 /// Every live forms node of a namespace and the forms edges between them.
 pub(crate) struct Graph {
     nodes: HashMap<Uuid, Entity>,
     edges: Vec<(Uuid, EdgeRelation, Uuid)>,
+    edge_positions: HashMap<Uuid, Vec<usize>>,
 }
 
 impl Graph {
+    fn from_parts(nodes: HashMap<Uuid, Entity>, edges: Vec<(Uuid, EdgeRelation, Uuid)>) -> Self {
+        let mut edge_positions: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        for (position, &(source, _, target)) in edges.iter().enumerate() {
+            edge_positions.entry(source).or_default().push(position);
+            if source != target {
+                edge_positions.entry(target).or_default().push(position);
+            }
+        }
+        Self {
+            nodes,
+            edges,
+            edge_positions,
+        }
+    }
+
     pub(crate) async fn load(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
     ) -> Result<Self, RuntimeError> {
         let mut nodes = HashMap::new();
         for entity_type in vocab::ALL_TYPES {
-            let mut offset = 0;
+            let mut after = None;
             loop {
-                let page = runtime
-                    .list_entities(
+                let (page, next) = runtime
+                    .list_entities_after(
                         token,
                         Some("concept"),
                         Some(entity_type),
+                        &[],
+                        after,
                         ENTITY_PAGE,
-                        offset,
                     )
                     .await?;
-                let read = page.len() as u32;
                 for entity in page {
                     if entity.deleted_at.is_none()
                         && entity.merged_into.is_none()
@@ -248,35 +314,42 @@ impl Graph {
                         nodes.insert(entity.id, entity);
                     }
                 }
-                if read < ENTITY_PAGE {
+                if next.is_none() {
                     break;
                 }
-                offset += read;
+                after = next;
             }
         }
         let mut edges = Vec::new();
-        let mut offset = 0;
+        let mut after = None;
         loop {
             let filter = EdgeListFilter {
                 relations: GRAPH_RELATIONS.to_vec(),
                 ..Default::default()
             };
-            let page = runtime.list_edges(token, filter, EDGE_PAGE, offset).await?;
-            let read = page.len() as u32;
+            let (page, next) = runtime
+                .list_edges_after(token, filter, after, EDGE_PAGE)
+                .await?;
             for edge in page {
                 if edge.deleted_at.is_none()
                     && nodes.contains_key(&edge.source_id)
                     && nodes.contains_key(&edge.target_id)
                 {
-                    edges.push((edge.source_id, edge.relation, edge.target_id));
+                    edges.push((
+                        (edge.created_at, Uuid::from(edge.id)),
+                        (edge.source_id, edge.relation, edge.target_id),
+                    ));
                 }
             }
-            if read < EDGE_PAGE {
+            if next.is_none() {
                 break;
             }
-            offset += read;
+            after = next;
         }
-        Ok(Self { nodes, edges })
+        // The cursor follows insertion sequence. Keep the snapshot's (creation time, ID) order.
+        edges.sort_unstable_by_key(|(order, _)| *order);
+        let edges = edges.into_iter().map(|(_, edge)| edge).collect();
+        Ok(Self::from_parts(nodes, edges))
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Option<&Entity> {
@@ -293,6 +366,18 @@ impl Graph {
 
     pub(crate) fn edges(&self) -> &[(Uuid, EdgeRelation, Uuid)] {
         &self.edges
+    }
+
+    /// Incident rows in the original snapshot order, including parallel edges.
+    pub(crate) fn incident_edges(
+        &self,
+        id: Uuid,
+    ) -> impl Iterator<Item = &(Uuid, EdgeRelation, Uuid)> {
+        self.edge_positions
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(move |&index| &self.edges[index])
     }
 
     fn sorted(&self, ids: impl Iterator<Item = Uuid>) -> Vec<Uuid> {
@@ -315,8 +400,7 @@ impl Graph {
 
     pub(crate) fn out(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
         self.sorted(
-            self.edges
-                .iter()
+            self.incident_edges(id)
                 .filter(|(s, r, _)| *s == id && *r == relation)
                 .map(|(_, _, t)| *t),
         )
@@ -324,8 +408,7 @@ impl Graph {
 
     pub(crate) fn incoming(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
         self.sorted(
-            self.edges
-                .iter()
+            self.incident_edges(id)
                 .filter(|(_, r, t)| *t == id && *r == relation)
                 .map(|(s, _, _)| *s),
         )
@@ -334,50 +417,23 @@ impl Graph {
     /// Both directions, for the symmetric relations.
     pub(crate) fn either(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
         self.sorted(
-            self.out(id, relation)
-                .into_iter()
-                .chain(self.incoming(id, relation)),
+            self.incident_edges(id)
+                .filter_map(|&(source, kind, target)| {
+                    (kind == relation).then_some(if source == id { target } else { source })
+                }),
         )
     }
 
     /// The content key a node is exported under; absent when the properties
     /// it is made of are missing.
     pub(crate) fn key(&self, id: Uuid) -> Option<String> {
-        let e = self.get(id)?;
-        Some(match type_of(e) {
-            FORM_ISSUER => format!("issuer:{}", normalize(&e.name)),
-            FORM => form_key(&prop_text(e, "form_id")?, &prop_text(e, "revision")?),
-            FORM_SECTION => format!(
-                "{}/section:{}",
-                prop_text(e, "form_key")?,
-                normalize(&label(e))
-            ),
-            FORM_ITEM => format!(
-                "{}/item:{}:{}",
-                prop_text(e, "form_key")?,
-                prop_text(e, "order")?,
-                normalize(&label(e))
-            ),
-            FIELD => format!("field:{}", normalize(&e.name)),
-            FIELD_VALUE => {
-                let parent = self.parent_field(id)?;
-                format!("{}/value:{}", self.key(parent)?, normalize(&e.name))
-            }
-            FORM_RULE => format!(
-                "{}/rule:{}:{}",
-                prop_text(e, "form_key")?,
-                prop_text(e, "source_page")?,
-                normalize(&prop_text(e, "text").unwrap_or_else(|| e.name.clone()))
-            ),
-            FORM_SUBJECT => format!(
-                "{}/subject:{}",
-                prop_text(e, "form_key")?,
-                normalize(&prop_text(e, "subject_id")?)
-            ),
-            FORM_TERM => format!("term:{}:{}", prop_text(e, "list")?, normalize(&e.name)),
-            DOCUMENT_TYPE => document_type_key(&prop_text(e, "document_type_id")?),
-            _ => return None,
-        })
+        let node = self.get(id)?;
+        node_content_key(
+            type_of(node),
+            &node.name,
+            |key| prop_text(node, key),
+            || Some(self.get(self.parent_field(id)?)?.name.as_str()),
+        )
     }
 
     pub(crate) fn form_by_key(&self, key: &str) -> Option<&Entity> {
@@ -588,9 +644,21 @@ fn id128(id: Uuid) -> Id128 {
     Id128::from_bytes(*id.as_bytes())
 }
 
-fn property_map(map: Map<String, Value>) -> Result<BTreeMap<String, PropertyValue>, RuntimeError> {
+pub(crate) fn property_map(
+    map: Map<String, Value>,
+) -> Result<BTreeMap<String, PropertyValue>, RuntimeError> {
     serde_json::from_value(Value::Object(map))
         .map_err(|e| invalid(format!("a property value cannot be stored: {e}")))
+}
+
+/// Project a staged scalar with the same JSON encoding the canonical writer uses.
+pub(crate) fn staged_property_text(value: &PropertyValue) -> Option<String> {
+    match value {
+        PropertyValue::String(_) | PropertyValue::Integer(_) | PropertyValue::Float(_) => {
+            nonblank_scalar(&serde_json::to_value(value).ok()?)
+        }
+        _ => None,
+    }
 }
 
 /// What a committed write reports beside success.
@@ -630,7 +698,13 @@ impl Writes {
         properties: Map<String, Value>,
     ) -> Result<Uuid, RuntimeError> {
         let id = Uuid::new_v4();
-        self.create_entity_with_id(id, entity_type, name, description, properties)?;
+        self.create_entity_with_id(
+            id,
+            entity_type,
+            name,
+            description,
+            property_map(properties)?,
+        );
         Ok(id)
     }
 
@@ -640,8 +714,8 @@ impl Writes {
         entity_type: &str,
         name: &str,
         description: Option<&str>,
-        properties: Map<String, Value>,
-    ) -> Result<(), RuntimeError> {
+        properties: BTreeMap<String, PropertyValue>,
+    ) {
         self.ops.push(Op::Create(CreateOp {
             id: id128(id),
             namespace: self.namespace.clone(),
@@ -650,13 +724,12 @@ impl Writes {
                 entity_type: Some(entity_type.to_owned()),
                 name: name.to_owned(),
                 description: description.map(str::to_owned),
-                properties: property_map(properties)?,
+                properties,
                 tags: Vec::new(),
                 key: None,
                 aliases: vec![],
             }),
         }));
-        Ok(())
     }
 
     pub(crate) fn create_note(
@@ -786,7 +859,7 @@ impl Writes {
                 failed_op_index,
                 failure,
             }) => Err(invalid(format!(
-                "the forms write rolled back at operation {failed_op_index} and wrote nothing: {failure:?}"
+                "the forms write rolled back at operation {failed_op_index} and wrote nothing: {failure}"
             ))),
             Ok(AtomicRunOutcome::Committed { post_commit }) => {
                 let index_warning =

@@ -207,8 +207,7 @@ fn find_node<'g>(graph: &'g Graph, spec: &str) -> Result<&'g Entity, RuntimeErro
         .ok_or_else(|| invalid(format!("no form, field or term is named \"{spec}\"")))
 }
 
-/// Sections and items of a container in printed order, nested.
-fn outline(graph: &Graph, container: Uuid) -> Value {
+fn printed_children(graph: &Graph, container: Uuid) -> Vec<&Entity> {
     let mut children: Vec<&Entity> = graph
         .out(container, EdgeRelation::Contains)
         .into_iter()
@@ -235,23 +234,59 @@ fn outline(graph: &Graph, container: Uuid) -> Value {
             .then(number_of(a, "order").total_cmp(&number_of(b, "order")))
             .then(a.name.cmp(&b.name))
     });
-    Value::Array(
-        children
-            .into_iter()
-            .map(|child| {
-                if type_of(child) == FORM_SECTION {
-                    json!({
-                        "section": label(child),
-                        "id": child.id.to_string(),
-                        "order": prop(child, "order"),
-                        "contents": outline(graph, child.id),
-                    })
-                } else {
-                    item_view(graph, child)
-                }
-            })
-            .collect(),
-    )
+    children
+}
+
+/// Sections and items of a container in printed order, nested. A section may
+/// appear under two parents, but cannot contain one of its own ancestors.
+fn outline(graph: &Graph, root: &Entity) -> Result<Value, RuntimeError> {
+    struct Frame<'a> {
+        container: &'a Entity,
+        children: std::vec::IntoIter<&'a Entity>,
+        contents: Vec<Value>,
+    }
+    impl<'a> Frame<'a> {
+        fn new(graph: &'a Graph, container: &'a Entity) -> Self {
+            Self {
+                container,
+                children: printed_children(graph, container.id).into_iter(),
+                contents: Vec::new(),
+            }
+        }
+    }
+    let mut active = HashSet::from([root.id]);
+    let mut parents: Vec<Frame<'_>> = Vec::new();
+    let mut current = Frame::new(graph, root);
+    loop {
+        if let Some(child) = current.children.next() {
+            if type_of(child) == FORM_ITEM {
+                current.contents.push(item_view(graph, child));
+                continue;
+            }
+            if !active.insert(child.id) {
+                return Err(invalid(format!(
+                    "form outline revisits section {} within its own contents",
+                    child.id
+                )));
+            }
+            parents.push(current);
+            current = Frame::new(graph, child);
+        } else {
+            let Some(mut parent) = parents.pop() else {
+                return Ok(Value::Array(current.contents));
+            };
+            let section = current.container;
+            active.remove(&section.id);
+            let mut view = json!({
+                "section": label(section),
+                "id": section.id.to_string(),
+                "order": prop(section, "order"),
+            });
+            view["contents"] = Value::Array(current.contents);
+            parent.contents.push(view);
+            current = parent;
+        }
+    }
 }
 
 pub(super) fn names(graph: &Graph, ids: &[Uuid]) -> Vec<String> {
@@ -301,19 +336,14 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
     let root = find_node(&graph, &spec)?;
 
     let mut reached = vec![root.id];
+    let mut within = HashSet::from([root.id]);
     let mut frontier = vec![root.id];
     for _ in 0..depth {
         let mut next = Vec::new();
         for id in &frontier {
-            for (source, _, target) in graph.edges() {
-                let other = if source == id {
-                    *target
-                } else if target == id {
-                    *source
-                } else {
-                    continue;
-                };
-                if !reached.contains(&other) {
+            for (source, _, target) in graph.incident_edges(*id) {
+                let other = if source == id { *target } else { *source };
+                if within.insert(other) {
                     reached.push(other);
                     next.push(other);
                 }
@@ -321,7 +351,6 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
         }
         frontier = next;
     }
-    let within: HashSet<Uuid> = reached.iter().copied().collect();
     let mut others: Vec<&Entity> = reached[1..]
         .iter()
         .filter_map(|id| graph.get(*id))
@@ -363,12 +392,15 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
     match type_of(root) {
         FORM => {
             let key = graph.key(root.id).unwrap_or_default();
-            reply["outline"] = outline(&graph, root.id);
+            reply["outline"] = outline(&graph, root)?;
             let mut subjects: Vec<&Entity> = graph.subjects_of(&key).into_values().collect();
             subjects.sort_by(|a, b| a.name.cmp(&b.name));
             reply["subjects"] = Value::Array(subjects.into_iter().map(subject_view).collect());
             reply["purposes"] = json!(strings(prop(root, "purposes")));
             reply["constraints"] = prop(root, "constraints").cloned().unwrap_or(json!([]));
+            reply["relations_pending"] = prop(root, "relations_pending")
+                .cloned()
+                .unwrap_or(json!([]));
             reply["rules"] = json!(rules_of(&graph, &key));
             reply["related"] = json!({
                 "competes_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::CompetesWith)),
