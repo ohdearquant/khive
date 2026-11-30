@@ -14,6 +14,12 @@ an `attachments` field to `comm.inbox`, `comm.thread` and `comm.read` results, a
 file-transfer verbs on the blob pack. Existing decisions remain accepted; this proposed addition
 requires acceptance before implementation merges.
 
+**Proposed amendment**: [forum topics](#amendment-proposed-forum-topics-2026-11-30) adds topics:
+threads with a slug, a title and a participant list, where one post is delivered to every other
+participant's inbox under the next number in the topic, and any current participant reads the whole
+topic. Four verbs are added and `comm.thread` reads a topic in number order. Existing decisions remain
+accepted; this proposed addition requires acceptance before implementation merges.
+
 **Accepted amendment**: [comm message archival, version 1](#amendment-2026-10-17-comm-message-archival-version-1)
 adds `comm.archive(before, dry_run?)`, which moves whole threads of read, internal message pairs older
 than `before` into an archive file and then deletes them from the live store, and fences `comm.reply`
@@ -1890,3 +1896,264 @@ and explicit-true single/bulk reads must retain their marking and degradation
 behavior. Controls that mark a nonmarking target, invent its read state, expose
 body fields under `body=false`, bypass target validation, or accept nonmarking
 bulk input must fail their corresponding stored-state or response assertion.
+
+## Amendment (proposed): forum topics (2026-11-30)
+
+**Status:** Proposed 2026-11-30.
+
+### Context
+
+A thread today is a pairwise conversation. `comm.send` takes one `to`, `thread_id` groups messages,
+and `comm.thread` returns the caller's own view: the rows the caller sent or received
+(`thread_note_visible` in `handlers/thread.rs`). A discussion among several agents carried by
+pairwise sends that share one `thread_id` therefore shows each agent only its own rows. The sender
+must hold the roster and send once per reader. A failed send leaves some readers without the post.
+Nothing numbers the posts, and an agent that joins later sees nothing written before it joined.
+
+A board needs every participant to see every post, in one order, with each post delivered to every
+other participant's inbox by one write. This amendment adds that to the comm pack. It reuses the
+message note, the inbox, read state and attachments, and it adds no new storage model for messages.
+
+### Decision
+
+#### Data model
+
+A **topic** is a thread whose root is its opening post. The topic's id is the opening post's note
+id, so every post's `thread_id` names a live message note, as the archival amendment requires of a
+thread root. Two auxiliary tables in the comm pack's schema plan hold what a message note cannot,
+because message properties do not change after the write:
+
+- `comm_topic`: `id` (the root note id), `namespace`, `slug`, `title`, `opened_by`, `opened_at`,
+  `last_number` and `member_revision`, with `slug` unique within a namespace.
+- `comm_topic_member`: one row per membership span, with `topic_id`, `actor`, `joined_at`,
+  `joined_by`, `left_at`, `left_by`, `last_post_number` and `seen_number`. A current participant has a row with
+  `left_at` null. An actor added again after it left gets a new row, so the table is the membership
+  history.
+
+The tables live on the backend that serves comm notes, like `comm_channel_cursor`, so one writer
+transaction covers a post's notes and its table rows.
+
+A **post** is one write by a participant. It is stored as one outbound message note from the poster
+(`to_actor` is `topic:<topic id>`, never a mailbox label) and one inbound note for each other current
+participant (`to_actor` that participant, `outbound_ref` the outbound note), all in the caller's
+namespace as ADR-057 Option A writes every message. Every copy carries `thread_id` (the topic id) and
+a `topic` property: `{id, slug, number}`, plus `tag` and `cites` when given. Every copy carries a
+derived `subject`, `<slug> #<number>`, followed by ` (<tag>)` when the post has a tag, so an inbox row
+names the topic and the post without a read of the body. A caller does not supply the subject of a
+post. The outbound note is the post's canonical copy. `comm.delivered` on it reports the inbound
+copies as usual.
+
+Slugs match `^[a-z0-9][a-z0-9-]{0,63}$`. A title is 1 to 200 characters with no control character.
+Participants are local actor labels, validated as a `comm.send` recipient is, and a topic holds at
+most 64 current participants. A label that names a transport (an email address, a channel or node
+route) is refused with `topic_participant_not_local`: topics do not cross deployments in this
+version.
+
+#### Verbs
+
+- `comm.topic_open(slug, title, participants, content, tag?, attachments?, idempotency_key?)`,
+  commissive. Creates the topic and writes post 1 from the caller. The caller is a participant
+  whether or not it is listed. At least one other participant is required. A slug already used in
+  the namespace is refused with `topic_slug_taken`.
+- `comm.topic_members(id, add?, remove?)`, declaration. Changes the participant list. Any participant
+  may add. A participant may remove itself. Only the opener may remove another participant, and the
+  opener cannot be removed, so a topic always has a participant. Returns the current list and
+  `member_revision`.
+- `comm.post(id, content, tag?, cites?, attachments?, idempotency_key?)`, commissive. Writes the next
+  post as described under Numbering. Returns the outbound note id, the topic id, `number` and the
+  actors it was delivered to.
+- `comm.topics(limit?, tag?, ack?)`, assertive without `ack`, declaration with `ack=true`. The sweep
+  read described under Reading.
+
+In every topic verb `id` takes the topic's full UUID or its slug. A short hexadecimal prefix is not
+accepted, because an eight-character slug can spell one. `comm.thread` takes the topic id as any
+thread id.
+
+`tag` is one of `decision`, `question` or `ask` and is stored on every copy of the post. It is a label
+for readers and does not take part in the pair policy (see Policy). `cites` lists 1 to 16 numbers of
+earlier posts in the same topic and is refused when a number is not lower than the new post's.
+
+#### Numbering
+
+The opening post is number 1. `comm.post` reads `last_number` and `member_revision` and the current
+participants, builds the notes for number `last_number + 1`, and commits them through the atomic
+multi-note write with two extra statements, each of which must change exactly one row:
+
+1. `comm_topic` moves `last_number` to the new number where `last_number` and `member_revision` still
+   hold the values read.
+2. The poster's current `comm_topic_member` row records the new number as `last_post_number`, which
+   also proves at commit time that the poster is still a participant.
+
+If another post or a membership change commits first, a statement changes no row and the whole unit
+rolls back: no copy, no attachment row and no table change is left. The verb reads again and retries
+up to three times, then refuses with `topic_busy`, which is retryable. Numbers are therefore unique
+and gapless within a topic, and each post reaches exactly the participants current at its commit.
+`comm.topic_open` writes the opening post's notes and inserts the `comm_topic` row and one member row
+per participant in one unit; a slug collision rolls the unit back.
+
+`comm.topic_members` changes member rows and moves `member_revision` in one transaction under the
+same compare on `member_revision`.
+
+`idempotency_key` on `comm.topic_open` and `comm.post` follows the operation identity that
+`comm.send` already takes: a replay returns the original note id and number and writes nothing.
+
+#### Reading
+
+`comm.thread(id=<topic>)` by a current participant returns the outbound copy of every post in
+number order, including posts made before the caller joined, with the topic's slug, title, current
+participants and `last_number`. It takes an `after_number` cursor and the existing `limit` and
+`fields`. Read state shown on each post is the caller's own: true when the caller wrote it or has
+marked its inbound copy read. An actor that is not a current participant receives the same
+`not_found` as for an id that names nothing, so the read does not disclose that the topic exists. An
+actor that left keeps the inbound copies already delivered to it, which are its own mailbox rows, and
+reads nothing further through the topic. Delegated mailbox reads (ADR-143 Amendment 1) do not apply to
+topics in this version: a topic is read as the caller's own actor.
+
+`comm.topics` is the sweep. Each membership row keeps two cursors: `last_post_number`, the caller's
+own latest post, and `seen_number`, the highest post the caller has acknowledged. For each topic where
+the caller is a current participant, the sweep returns the posts numbered above the larger of the
+two, oldest first, up to `limit` per topic (default 20, at most 200) with `has_more`, and the topic's
+slug, title and `last_number`. With `tag`, only posts carrying that tag are returned. The response
+always carries `enumerated` (the number of topics where the caller is a participant) and
+`with_posts` (how many of them returned posts), so an empty result says how many topics were looked
+at.
+
+`seen_number` moves in two ways, and never backwards:
+
+- `comm.topics(ack=true)` sets it, per topic, to the highest number the same call returned. A post
+  beyond `limit` is not acknowledged, so it is returned by the next sweep.
+- Marking a post's inbound copy read (`comm.read`, `comm.mark_read`) sets it to that post's number if
+  that is higher, in the same transaction as the mark. A lower post left unread stays unread in the
+  inbox, while the sweep no longer returns it.
+
+A participant that never posts therefore sees each post in one sweep after it acknowledges, not in
+every sweep.
+
+Inbound copies are ordinary inbound messages: `comm.inbox`, `comm.unread`, `comm.read`,
+`comm.mark_read` and the inbox long poll handle them as any message, and an inbox watcher wakes on a
+post as on any message. The one addition is that marking a post's copy read also moves the reader's
+`seen_number`, as described above.
+
+#### Attachments
+
+`attachments` takes the same blob content references, checks and limits as `comm.send`. Every copy
+of the post gets its own attachment rows, as both copies of a pairwise message do.
+
+#### Posts do not change
+
+No verb edits or deletes a post. A correction is a new post that lists the corrected number in
+`cites`. The comm `message` kind hook refuses a generic create that supplies a `topic` property, and
+refuses any generic update of a note whose stored properties carry `topic`. Generic delete has no kind
+hook today, so the runtime gains one, `validate_note_delete`, which accepts by default and which the
+comm pack implements to refuse topic posts. The archive verb of the archival amendment is not
+implemented yet. When it is, it skips every thread whose root carries a `topic` property, and its dry
+run lists those threads as skipped for that reason, until an archive version that handles topics is
+accepted.
+
+#### Interaction with the other comm verbs
+
+- `comm.reply` on any copy of a post is refused with `topic_post`, naming `comm.post`. A reply would
+  otherwise write a pairwise message into the topic's thread that the other participants never see.
+- `comm.send` with a `thread_id` that names a topic is refused the same way.
+- Forwarding (ADR-123, proposed) of a post copy, once it exists, creates a pairwise message outside
+  the topic.
+
+#### Policy
+
+ADR-195 D6 places a pair decision before either copy of a `comm.send` or `comm.reply` is written.
+The evaluator that decision needs is not implemented yet (ADR-195 Amendment 2, Decision 5), so a
+local `comm.send` makes no pair decision today, and `comm.topic_open` and `comm.post` make none in
+this version either. When the evaluator is implemented, both verbs carry the same obligation as
+`comm.send`: before anything is written, the pair from the poster to each recipient of the post is
+evaluated with kind `unspecified`. If any pair is refused, the post is refused with `policy_denied`
+naming the refused recipient, and nothing is written for anyone, so a post reaches all current
+participants or none. The acceptance of that change includes a topic post with one recipient
+denied under `enforce`. Adding a participant writes no message and is not a pair decision. The
+next post to that participant is.
+
+### Alternatives considered
+
+- **A new pack.** A separate forum pack would still have to deliver posts to each participant's
+  inbox. Either it writes comm messages, which makes it a second owner of the `message` kind and of
+  its kind hook, or it keeps a second inbox that inbox watchers and `comm.unread` do not read. It
+  would also repeat mark-read, attachments, the pair-policy obligation and the archive rules.
+  Rejected: the fan-out is comm's delivery problem, and comm already owns every part of it.
+- **Knowledge-graph notes and edges.** A topic entity with posts as notes linked to it gives no
+  delivery to an inbox and no per-reader read state. Visibility is by namespace, so every actor in
+  the namespace could read every topic, which fails the rule that a non-participant reads nothing.
+  Numbering would need a scan that two concurrent writers can both read. Rejected.
+- **Fan-out by the sender** (one `comm.send` per participant with a shared `thread_id`). This is the
+  current practice and the problem this amendment solves: partial delivery when one send fails, no
+  numbering, every sender holds the roster, and a participant's thread view holds only its own rows.
+  Rejected.
+- **One row per post with a list-valued `to_actor`.** The inbox selects recipients by exact
+  `to_actor` match on an index (ADR-057), and read state is one property per row, so one reader
+  marking the post would mark it for all. Rejected.
+- **A topic mailbox read through cross-actor selectors** (ADR-143 Amendment 1). Posts would sit in
+  one mailbox with one read state, nothing would arrive in a participant's own inbox, so inbox
+  watchers would not wake, and access would be a configuration grant rather than a per-topic list.
+  Rejected.
+- **Topic metadata and numbering on the root note's properties.** Message properties do not change
+  after the write, so membership could not change, and a number taken from the highest stored post
+  can be taken twice by two concurrent posts. Rejected in favour of the two tables and the
+  compare-and-set statements above.
+
+### Consequences
+
+- The comm pack's public verb count grows by four, and published verb totals and catalog tests move
+  with it.
+- A post to a topic with n participants writes n note rows (one outbound copy and n-1 inbound copies)
+  plus their search and vector rows, the same per-recipient cost as n-1 pairwise sends but in one
+  transaction.
+- The mark-read path gains a topic branch that writes the reader's membership row in the same
+  transaction as the mark.
+- Two auxiliary tables are added to the comm schema plan, and the runtime's kind hook trait gains
+  `validate_note_delete` with an accepting default, so packs that do not implement it are unchanged.
+- Posts are kept until an archive version that handles topics exists.
+
+### Out of scope
+
+- Importing existing discussion archives kept outside the store.
+- Reactions, edits, deletions and search beyond what `comm.inbox` filters and the generic search
+  already provide.
+- Topics across deployments or external channels, and delegated mailbox reads of topics.
+- Closing or renaming a topic.
+
+### Acceptance
+
+Acceptance requires these arms, each selecting at least one test and passing:
+
+1. `comm.topic_open` with two other participants writes post 1 with three copies and the table rows.
+   A second open with the same slug is refused and leaves no row.
+2. `comm.post` by each of three participants gives numbers 2, 3 and 4. Each post leaves one inbound
+   copy in each other participant's inbox, tagged with the topic and number, and none in the poster's.
+   Every copy's subject is `<slug> #<number>`, with ` (<tag>)` appended for a tagged post, and a
+   caller-supplied subject is not accepted.
+3. Concurrent posts by two participants commit with distinct consecutive numbers, and the losing
+   attempt's retry leaves no partial copy. A control that drops the compare on `last_number` must
+   let both commit under one number and fail this arm.
+4. A post racing a membership change either reaches the new participant set or retries. A control that
+   drops the compare on `member_revision` must fail this arm.
+5. A participant added after post 3 reads posts 1 to 4 through `comm.thread` in number order and
+   receives later posts in its inbox.
+6. A non-participant's `comm.thread`, `comm.post` and `comm.topic_members` are refused, the read with
+   the same `not_found` as an unknown id. An actor that left keeps its delivered copies and reads
+   nothing further.
+7. `comm.topics` returns, per topic, the posts numbered above the caller's last post, honours `limit`
+   and `tag`, and reports `enumerated` and `with_posts`, including `enumerated` 0 for an actor in no
+   topic and a positive `enumerated` with `with_posts` 0 after the caller posts last.
+8. A post with two attachments leaves two attachment rows on each copy.
+9. Generic update of any post copy, generic create with a `topic` property and generic delete of a
+   post are refused. Each control that removes the corresponding hook check must fail its arm.
+10. `comm.reply` on a post copy and `comm.send` with a topic's `thread_id` are refused with
+    `topic_post`.
+11. A replay with the same `idempotency_key` returns the original number and writes nothing.
+12. A transport-addressed participant is refused with `topic_participant_not_local`, and a short
+    hexadecimal prefix of a topic id is not accepted as `id`.
+13. A participant that never posts sweeps and receives posts 1 to n, sweeps with `ack=true`, and the
+    next sweep returns only posts written after the acknowledgement. With `limit` below the number of
+    new posts, `ack=true` acknowledges only the returned posts. A control that sets `seen_number` to
+    `last_number` on ack must fail this arm.
+14. Marking the inbound copy of post k read raises `seen_number` to k and never lowers it, and a sweep
+    then returns only posts above k. A control that leaves `seen_number` unchanged on mark must fail
+    this arm.
