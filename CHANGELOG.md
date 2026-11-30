@@ -95,6 +95,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   null and `form_revisions` is empty (#6948).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
+- The Lean extractor recognizes parent projections across differences in declaration-kind case
+  and surrounding whitespace. A projection back to its own parent retains its reference edge
+  and omits the self-referential parent edge (#6749).
 - The secret gate scores recognized form references using all of their caller-supplied fields.
   This admits ordinary form keys beside a key label while preserving whole-value and URL
   credential checks (#6863).

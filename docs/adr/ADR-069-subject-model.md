@@ -738,3 +738,39 @@ this paragraph does not claim that certificate has run.
 - **Attach proof-body dependencies to the goal.** Rejected: two attempts can cite different
   lemmas, while the goal's statement remains the same. Those dependencies belong to the
   individual proof artifacts.
+
+## Amendment (2026-11-28): v1 projection conditions 5, 6 and 7 (#6749)
+
+**Status**: Accepted 2026-11-30 (Proposed 2026-11-28). Issue [#6749](https://github.com/ohdearquant/khive/issues/6749). The ADR's status stands unchanged.
+
+These are the accepted tests for the Mathlib v1 parent-projection heuristic and the disposition
+of each.
+
+- **Condition 5.** Bring the extractor to the accepted rule "`P` and `H` both have raw
+  declaration kind `inductive`" by comparing both input tokens with `inductive` after the same
+  spelling normalization used before ontology alias lookup.
+- **Condition 6.** Bring the extractor to the accepted rule "`N` has raw declaration kind
+  `def`" by comparing the normalized input token with `def` before alias lookup.
+- **Condition 7.** For the accepted rule "`N`'s type carries an immediate `self` binder whose
+  type head resolves to `P`, the mark of a generated parent projection", ratify main's parser
+  by specifying a `self` binder in the leading binder spine, including after implicit or
+  typeclass parameters, whose type head resolves to `P`.
+
+For conditions 5 and 6, normalize each raw token with `to_snake_case(raw.trim())`. This
+accepts the input string `" DEF "` as the spelling of `def`. The ontology also recognizes `class` and `struct`
+as aliases of the entity type `structure`. Their distinct raw declaration forms remain
+ineligible for condition 5. The ontology can still create their entity intents. For condition
+7, a binder nested inside another parameter's type remains outside the leading spine.
+Item 3 offered resolved-kind comparison or rejecting noncanonical input; this amendment
+chooses spelling normalization so case and whitespace are accepted while raw `class` and
+`struct` stay outside the narrower `inductive` check.
+
+Emit a derived parent edge only if `P` and `H` resolve to different corpus records. The
+projection `P.toP : (self : P) → P` therefore emits no derived `P extends P` intent.
+Ordinary in-corpus references in its `refs` still produce their usual reference intents.
+
+Acceptance covers the leading implicit and instance binder examples, a nested binder,
+a self-projection, case and whitespace on all three declaration tokens, and a member whose
+endpoint has raw kind `class`. The last example must still create that endpoint as a structure
+while producing no derived parent edge. Check ordinary references and existing generated
+projections in the same fixture.
