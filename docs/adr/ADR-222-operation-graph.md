@@ -1955,9 +1955,10 @@ bytes live (the store never needs the bytes), a digest, who issued it, its date.
 
 The requiring line is ADR-223's (section 3), and its document type and issuer class are
 ADR-223's (section 1). This amendment adds the slot that an issuer class is bound through (A8.1),
-the `document` record (A8.2), the item (A8.3), the one place where the item stands for an owed
-act (A8.4), and the fixture (A8.5). It changes no sentence of the sections above. ADR-223 section
-3's `forms.check`, which reports nothing for a requiring line, is unchanged.
+a step's document type (A8.1a), the `document` record (A8.2), the item (A8.3), the one place
+where the item stands for an owed act (A8.4), and the fixture (A8.5). It changes no sentence of
+the sections above. ADR-223 section 3's `forms.check`, which reports nothing for a requiring line,
+is unchanged.
 
 ### A8.1 An issuer class bound through a slot
 
@@ -1966,6 +1967,16 @@ A slot of an operation type may give `issuer_classes`, a list of issuer classes 
 the slot. `define` refuses one class on two slots of the type (`duplicate_issuer_class`) and an
 empty list (`invalid_document`). A class that no loaded document type carries is taken, since a
 type may be loaded later.
+
+### A8.1a A step's document type
+
+A step type, and a step given inside a type, may give `document_type`, the document type its act
+is done on (#6892 section 4.2, where a step is the tuple of act type, document type, by slot,
+necessity and preconditions). `define` refuses one that the forms pack has not loaded
+(`unknown_document_type`), as #6892 section 4.4 asks. Section 4.2 reads the document type as
+always present, but here it is optional: an absent `document_type` is left out of the bytes, so a
+step type published before this item keeps its digest. A step without one names no document type,
+and A8.3 reads no requiring line for it.
 
 ### A8.2 The `document` record
 
@@ -2044,14 +2055,15 @@ whose form carries one requiring line for `zoning-certificate`. `issue-zoning-ce
 
 ### A8.6 Digests, admission and landing
 
-`issuer_classes` is left out of the bytes when absent, so a type published before this item keeps
-its digest. No verb is added. `record` gains the `document` item. `define` gains
-`duplicate_issuer_class`, and `record` gains `unknown_document_type`. The new frontier item is
-`document_missing`, with `issued_by_step`. The forms pack gains one output: `forms.neighbourhood`
-on a `document_type:<id>` node lists `requires`, one row per requiring line of the revision loaded
-last of each form the type contains, `{form, revision, item, document_type, necessity}`. That
-changes a published read, so it carries a CHANGELOG line and an update to the verb's description.
-The working graph gains no node or edge.
+`issuer_classes` and a step's `document_type` are left out of the bytes when absent, so a type or
+step type published before this item keeps its digest. No verb is added. `record` gains the
+`document` item. `define` gains `document_type` on steps and step types, and the refusals
+`duplicate_issuer_class` and `unknown_document_type`; `record` gains `unknown_document_type`.
+The new frontier item is `document_missing`, with `issued_by_step`. The forms pack gains one
+output: `forms.neighbourhood` on a `document_type:<id>` node lists `requires`, one row per
+requiring line of the revision loaded last of each form the type contains, `{form, revision, item,
+document_type, necessity}`. That changes a published read, so it carries a CHANGELOG line and an
+update to the verb's description. The working graph gains no node or edge.
 
 It lands as one pull request in item 11, after this amendment. Arms:
 
@@ -2076,3 +2088,6 @@ It lands as one pull request in item 11, after this amendment. Arms:
 - Two steps naming the application type give one item whose `steps` names both.
 - `record` refuses `unknown_document_type` with nothing written; `define` refuses
   `duplicate_issuer_class` and an empty list; a type published before this item keeps its digest.
+- `define` refuses a step type, and a step given inside a type, whose `document_type` the forms
+  pack has not loaded (`unknown_document_type`), and writes nothing; a step type published before
+  this item keeps its digest.
