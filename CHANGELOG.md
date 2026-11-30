@@ -92,6 +92,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The default Agent JSON display of `memory.recall` shows each hit as `id`, `full_id`, `content`,
+  `name` and `score`, with `source_id`, `breakdown`, `degraded`, `degraded_reason` and `truncated`
+  when present. The other row keys, such as `rank_score`, stay in the value a chain reads through
+  `$prev` and can be selected with `fields`. Verbose presentation and the auto and table formats
+  still show full rows (#6694).
 - `operation.record` refuses an act on a step whose required slot nobody has bound as
   `act_slot_unbound`, where it used to record the act and read the step done. A binding earlier
   in the same call counts (#6899).
