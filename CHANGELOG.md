@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rust channel adapters can implement `Channel::poll_page_with_interruption` to return a
+  settled page and its interruption together in a `ChannelPollAttempt`. The default
+  implementation delegates to `poll_page` (#6779).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores
@@ -85,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An indexing failure during keyed entity creation could briefly expose the entity or key
   claim. The entity, key claim, and required indexes now commit together (#6879).
+- After an IMAP body fetch times out, the daemon delivers and durably checkpoints the
+  settled prefix, then retries from the timed-out UID. The existing error messages in
+  `comm.health` and poll failure events include the UID and UIDVALIDITY (#6779).
 
 ### Breaking (Rust crates)
 

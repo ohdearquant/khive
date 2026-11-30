@@ -258,6 +258,7 @@ impl ImapConnector for RawFixtureImap {
                 uid_validity: NonZeroU32::new(7),
                 last_seen_uid: NonZeroU32::new(self.uid),
             },
+            interruption: None,
         })
     }
 }

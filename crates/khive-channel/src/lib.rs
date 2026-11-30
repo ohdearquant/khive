@@ -289,6 +289,15 @@ impl ChannelPollPage {
     }
 }
 
+/// A checkpointed poll that may include a settled prefix before a retryable interruption.
+#[derive(Debug)]
+pub struct ChannelPollAttempt {
+    /// Only envelopes settled by the adapter and a checkpoint covering that prefix.
+    pub page: ChannelPollPage,
+    /// A transport failure that still needs the normal failure reporting and retry.
+    pub interruption: Option<ChannelError>,
+}
+
 /// Transport identity covered by a recipient's signature (ADR-105).
 ///
 /// Agent identifiers are immutable service identities, distinct from local actor
@@ -727,6 +736,21 @@ pub trait Channel: Send + Sync + 'static {
     ) -> Result<ChannelPollPage, ChannelError> {
         let _ = checkpoint;
         Ok(ChannelPollPage::stateless(self.poll(since).await?))
+    }
+
+    /// Poll a checkpointed page, retaining any settled prefix an interrupted transport can return.
+    ///
+    /// A caller may commit the returned checkpoint only after handling every envelope in
+    /// the page. An interruption still counts as a failed poll, even if its prefix commits.
+    async fn poll_page_with_interruption(
+        &self,
+        since: DateTime<Utc>,
+        checkpoint: Option<&StoredChannelCheckpoint>,
+    ) -> Result<ChannelPollAttempt, ChannelError> {
+        Ok(ChannelPollAttempt {
+            page: self.poll_page(since, checkpoint).await?,
+            interruption: None,
+        })
     }
 
     /// Poll envelopes with receipt tickets while preserving checkpoint semantics.
