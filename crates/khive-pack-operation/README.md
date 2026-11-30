@@ -11,6 +11,15 @@ namespace that holds the type. It grows only by appended records (bindings, fact
 each with the time it was observed and the time it was recorded. Records are never changed or
 removed, and a caller key makes a retry land once.
 
+An operation type may declare the facts it takes (`facts: [{field, slot?, json_type}]`): a loaded
+field by its canonical name, about the operation or about the identity bound to a slot, and the
+JSON type of its value (`string`, `number`, `boolean`, `object` or `array`). `operation.record`
+then refuses a fact about any other field or subject (`unknown_fact_field`) and a value of
+another JSON type, `null` included (`fact_json_type_mismatch`), and writes nothing of the call.
+`operation.define` refuses such a type when its rules, requirements or steps read or write a fact
+it does not declare. A field name matches exactly as declared. A type without `facts` takes a
+fact about any field.
+
 `operation.frontier` reads, as of a time, every act owed now and who supplies it, every act
 blocked and what it waits on, and every required slot nobody has bound yet, grouped by
 supplier. A step every rule skips is bypassed, and the steps after it wait on what it waited on.
