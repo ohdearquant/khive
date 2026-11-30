@@ -754,11 +754,14 @@ For each token, in order:
 9. **Structured-identifier exemption** off-trigger only — must come after the UUID/content-hash
    and hex-credential-token checks (neither of which it weakens) and before the entropy
    computation, since an identifier can exceed `ENTROPY_THRESHOLD` on Shannon entropy alone.
-10. **Form-reference entropy** — for a recognized forms key, consider the combined score of
-    all caller-supplied fields without the fixed key syntax. In JSON, use the validated scalar
-    bounds for that check. The combined fields must score below the threshold and the
-    constituent parts must pass the existing checks. The known-pattern, hex, per-run and
-    bridge checks take precedence. Other tokens follow the ordinary whole-value score.
+10. **Form-reference entropy** — applies only to a token at or over the threshold that is a
+    recognized forms key: `form:<id>@<rev>`, optionally followed by `/section:<name>`,
+    `/subject:<name>`, `/item:<pos>:<name>` or `/rule:<pos>:<name>`. No `:`- or `@`-separated
+    part may refuse alone: a part at least `MIN_ENTROPY_LEN` long that scores at or over
+    `ENTROPY_THRESHOLD` keeps the token refused. The caller-supplied fields, joined without the
+    fixed key syntax, must then score below the threshold; in JSON the value is read inside the
+    validated scalar bounds. The known-pattern, hex, per-run and bridge checks run first and are
+    not weakened. Other tokens follow the ordinary whole-value score.
 
 ## Bridge fragment reconstruction
 

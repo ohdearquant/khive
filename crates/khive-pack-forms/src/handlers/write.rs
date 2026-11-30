@@ -687,6 +687,34 @@ fn relation_named(name: &str) -> Result<EdgeRelation, RuntimeError> {
         .ok_or_else(|| invalid(format!("\"{name}\" is not a forms relation")))
 }
 
+/// The relations a document states between forms: the only ones a form keeps pending.
+const FORM_RELATIONS: [&str; 4] = ["competes_with", "composed_with", "precedes", "depends_on"];
+
+/// Refuse a form node's `relations_pending` unless every entry is what `forms.load` keeps:
+/// a relation between forms and the form it waits for.
+fn check_replay_pending(key: &str, pending: &Value) -> Result<(), RuntimeError> {
+    let entries = pending.as_array().ok_or_else(|| {
+        invalid(format!(
+            "node {key} has relations_pending that is not a list"
+        ))
+    })?;
+    for entry in entries {
+        let relation = entry.get("relation").and_then(Value::as_str);
+        let form = entry.get("form").and_then(Value::as_str);
+        match (relation, form) {
+            (Some(relation), Some(form))
+                if FORM_RELATIONS.contains(&relation) && !form.trim().is_empty() => {}
+            _ => {
+                return Err(invalid(format!(
+                    "node {key} has a pending relation forms.load would not keep: {entry}; each names one of {} and the form it waits for",
+                    FORM_RELATIONS.join(", ")
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `spec`, written `form_id` or `form_id@revision` as a relation names its target,
 /// names the form revision `form_id`@`revision`. The same reading as `Graph::find_form`.
 fn names_form(spec: &str, form_id: &str, revision: &str) -> bool {
@@ -869,11 +897,7 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
     let mut pending_relations = Vec::new();
     for relation in params::list(doc, "relations")? {
         let obj = params::entry(relation, "relation")?;
-        let name = params::one_of(
-            params::text(obj, "relation")?,
-            "relation",
-            &["competes_with", "composed_with", "precedes", "depends_on"],
-        )?;
+        let name = params::one_of(params::text(obj, "relation")?, "relation", &FORM_RELATIONS)?;
         let target = match params::opt_text(obj, "revision")? {
             Some(revision) => format!("{}@{revision}", params::text(obj, "form")?),
             None => params::text(obj, "form")?,
@@ -1624,6 +1648,16 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
                 left.push(entry.clone());
                 continue;
             }
+            if !FORM_RELATIONS.contains(&name) {
+                warnings.push(format!(
+                    "the {name} relation {} holds for this form is not a relation between forms, and stays pending",
+                    graph
+                        .key(holder.id)
+                        .unwrap_or_else(|| holder.id.to_string())
+                ));
+                left.push(entry.clone());
+                continue;
+            }
             let relation = relation_named(name)?;
             if !(relation.is_symmetric() && linked.contains(&(relation, holder.id))) {
                 writes.link(holder.id, relation, form);
@@ -2309,6 +2343,11 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
         let mut properties = params::object(node, "properties")?
             .cloned()
             .unwrap_or_default();
+        if entity_type == FORM {
+            if let Some(pending) = properties.get("relations_pending") {
+                check_replay_pending(key.trim(), pending)?;
+            }
+        }
         if let Some(means) = properties.get("means") {
             let mapped = strings(Some(means))
                 .iter()
