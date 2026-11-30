@@ -2516,3 +2516,107 @@ The docs-only proposal carries no implementation or executed acceptance. Before 
 measured restore on the target filesystem with idle descriptors held. Independent spec review and approval through
 the designated specification gate are required before dependent implementation merges; a merged Proposed text does
 not itself grant that acceptance.
+
+## Amendment 17 (2026-11-28): read-only MCP admission
+
+**Status**: Proposed. Addresses [#6708](https://github.com/ohdearquant/khive/issues/6708).
+
+Operators can serve reviewed reads over MCP while keeping their configured packs and warm daemon.
+With this mode enabled, the stdio bridge checks an entire invocation before choosing its execution path.
+
+### Operator configuration
+
+`kkernel mcp --read-only` enables the mode. The equivalent setting is `read_only = true` in the
+`[mcp]` table of the operator's selected TOML configuration. The flag enables the mode regardless
+of the file setting. With the flag absent, the setting defaults to false. The new table accepts a
+boolean and rejects unknown keys.
+
+The mode belongs to the stdio bridge and applies whether the bridge forwards to a daemon or dispatches
+locally. Reject the explicit flag with `--daemon` or a non-stdio transport. A foreground non-stdio
+transport also refuses an enabled file setting. The daemon ignores this bridge setting in shared
+configuration files. Keep it out of daemon spawn arguments, the request frame and the daemon
+configuration identity. A restricted and an ordinary bridge with the same daemon identity can use
+the same warm daemon.
+
+This setting is operator-owned. Authenticated deployments continue to enforce their authorization
+policy at the serving boundary under [ADR-127](ADR-127-authenticated-actor-and-grant-primitive.md).
+Admitted calls use the existing actor, namespace, Gate, storage and incidental-audit behavior.
+
+### One preflight for each invocation
+
+Share the verb predicate used by
+[`exec::preflight_read_only_ops`](../../crates/kkernel/src/exec/run.rs#L205).
+A name must resolve to `OperationAccess::Read` through the reviewed exact-name classifier, and must
+be absent from `SIDE_EFFECTING_ASSERTIVE_VERBS`. Keep one definition of that predicate. The existing
+`kkernel exec --read-only` errors and refusal text stay stable.
+
+Use `parse_request` from [ADR-016](ADR-016-request-dsl.md), with the existing envelope and parser
+error handling. Apply the predicate to every parsed leaf, including JSON operations, chains, flat
+batches and batches of chains. Refuse the whole invocation at the first disallowed leaf in request
+order. Perform this check before bridge controls, request-origin computer routing or discovery,
+daemon forwarding or spawn for that request, local dispatch or sink setup. No operation from a
+refused invocation runs.
+
+The predicate also governs bridge-local controls. Under the current classifier, the unclassified
+`bridge.diagnostics` and `bridge.share` are refused. A provider reached through a mount or the
+caller's computer needs a reviewed read classification for that implementation. A remote catalog
+description, reported effect, or shared spelling with a native verb supplies no reviewed
+classification. Refuse such unclassified routes and omit their entries. Keep configured routing
+authoritative when determining the provider.
+
+Refuse `save_to` in this mode before resolving a destination or creating a sink. Report
+`--read-only refuses save_to` through the same invocation error.
+
+### Refusal and plan results
+
+Report the whole-invocation refusal as MCP `INVALID_PARAMS` (JSON-RPC `-32602`) through the existing
+[`invalid_request_error`](../../crates/khive-mcp/src/server/rendering.rs#L93) helper.
+It carries `invalid_input` and `domain_disposition: not_committed`. The bridge uses this helper
+at the request preflight before the first bridge-local control in
+[`request_with_cancellation`](../../crates/khive-mcp/src/server/bridge.rs#L380).
+Use the CLI predicate's existing message, including the refused operation name.
+
+`plan=true` retains the envelope rules, grammar errors and stage descriptions in
+[ADR-178](ADR-178-plan-only-request.md). In this mode, a syntactically valid plan that fails the read
+preflight also includes top-level `admitted: false` and `refusal_reason` with the invocation's
+refusal message. This is a denial annotation for the restricted stdio bridge. It amends ADR-178 D4
+only for that case. Plans that pass the static check carry the ordinary fields. Plan handling uses
+no Gate, actor mint, store, sink or forwarding action.
+
+### Discovery
+
+The MCP `request` tool's catalog in `tools/list` and published `verbs()` answers show callable
+entries admitted by the same rule. Filter after determining each entry's actual provider and before
+presenting the catalog. Recompute catalog totals and pack counts from the retained rows, and preserve
+ordinary catalog filters and requested rendering.
+
+The restricted bridge answers standalone `verbs()`, including its ordinary filters, from its own
+native registry metadata. It omits ineligible entries and pack wildcards. It skips catalog reads
+from providers with no eligible entries. This also holds when the bridge shares a warm daemon.
+
+In a compound request, a `verbs` stage fails the whole read-only preflight. At that stage the
+reason is `--read-only requires verbs() as a standalone operation`. The live invocation and the
+denied plan report the same reason. No stage runs or is forwarded, and the bridge never splits
+the request or contacts a catalog provider to answer it.
+
+An explicit `help=true` request on a refused verb gets the same read-only refusal reason without
+calling that verb. Help for an admitted verb keeps its existing description.
+
+### Acceptance
+
+- Run an admitted read using a local fixture and a forwarding fixture. Verify the same intended
+  daemon identity and request frame when forwarding, and the same actor and namespace.
+- Use labeled fixtures for a declared write, an effectful assertive, an unclassified verb and a
+  refused leaf after an admitted leaf in chains and batches. Verify `INVALID_PARAMS`, the first
+  refused name, zero dispatch or forwarding attempts and no domain effects.
+- Check configured computer and mounted routes without reviewed read evidence, bridge controls,
+  and `save_to`. Assert the denial occurs before their handlers, client calls or sink creation.
+- Compare `tools/list` and standalone `verbs()` in full and compact discovery, with and without a
+  warm daemon. Check names, counts, filters and help, with zero catalog-provider or forwarding calls.
+  Compare the plan and live refusal reasons for a compound request containing `verbs()` and verify
+  that the bridge ran and forwarded zero stages.
+- Check a valid denied plan, a valid admissible plan and a malformed plan. Verify the denial
+  annotation, ordinary parser errors and no invocation effects in every case.
+- Retain the existing CLI refusal text and copied-store witness in
+  `zero_declared_backends_reads_explicit_existing_file_without_changing_store_tree`.
+  Check startup flag and file-setting precedence and the non-stdio refusal.
