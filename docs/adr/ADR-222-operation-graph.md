@@ -1501,14 +1501,15 @@ It lands as one pull request, after 4a. Arms:
 
 Serves build item 5 and #6894 rows 5, 6 and 8. Row 7, a rule whose premise has alternatives, is
 built as section 4 states it and needs no text here. This amendment states the stored shape and the
-reads of named conditions (A5.1), variants (A5.2) and gap codes (A5.3). It changes two sentences of
-section 6 and one of A3.2, each named where it is changed, and no other sentence.
+reads of named conditions (A5.1), variants (A5.2) and gap codes (A5.3). It changes one sentence of
+section 6 and adds one to it, names each where it is changed, and changes no other sentence.
 
 ### A5.1 Named conditions
 
-An operation type may give `conditions`, a list of `{name, holds}`. `holds` is one conjunction of
-terms (section 4). Alternatives belong to rules alone, and `define` refuses them here with
-`invalid_term`, as A3.2 does for a requirement.
+An operation type may give `conditions`, a list of `{name, holds, note?}`. `holds` is one
+conjunction of terms (section 4). Alternatives belong to rules alone, and `define` refuses them here
+with `invalid_term`, as A3.2 does for a requirement. `note` is free text on where the condition is
+measured. It is stored and returned with the condition, and nothing reads it.
 
 A term `{condition: {name}}` holds when the condition does. It may stand in a rule's `when` or
 `unless`, a requirement's `holds`, a variant's `when` (A5.2) and another condition's `holds`. A
@@ -1536,16 +1537,20 @@ variant that names it, and none of their stored bytes. That is #6894 row 8.
 - an empty `holds` (`invalid_term`);
 - a condition name holding `/` (`invalid_name`);
 - at each use, a term of the condition that A4.4 refuses at that place
-  (`fact_term_outside_expansion`), naming the condition and the use.
+  (`fact_term_outside_expansion`), naming the condition and the use;
+- a condition whose terms, followed through the conditions they name, read more than one repeating
+  slot (`fact_term_outside_expansion`), because no unit is asked per two slots.
 
 A condition that nothing uses stays valid. A4.3 already counts a condition's fact terms among the
 facts a type must declare.
 
-`frontier` gains `conditions`, listing `{name, held}` in declared order for each condition whose
-terms, followed through the conditions they name, name no repeating slot. `held` is false when a
-term is missing. A condition that reads a repeating slot has no single answer for the operation and
-is left out. A type without conditions gets no `conditions` field. `replay` reports the same list
-when item 8 builds it.
+`frontier` gains `conditions`, listing every condition of the type in declared order with its
+`note` when given, because that list is how a case is described (#6894 section 1.7). A condition
+that reads no repeating slot, its terms followed through the conditions they name, gives `held`,
+which is false when a term is missing. A condition that reads a repeating slot is read once per
+identity bound there and gives `slot`, `held_for` and `not_held_for`, each list in binding order, so
+a condition about the applicant says which applicants it holds for. A type without conditions gets
+no `conditions` field. `replay` reports the same list when item 8 builds it.
 
 ### A5.2 Variants
 
@@ -1585,15 +1590,21 @@ type does not give. It pins the choice from its observed time, and a later one c
 a step outside the selected variant is recorded and kept, and counts once a variant naming the step
 is selected.
 
-For a type with variants, the frontier's top level gains `variant: {name, by, records}`. `name` is
-the selected variant, or null. `by` is `record` or `selector`, or null when none is selected.
-`records` cites the `variant` record, or the records the selecting `when` read.
+For a type with variants, the frontier's top level gains `variant: {name, by, since, records}`.
+`name` is the selected variant, or null. `by` is `record` or `selector`, or null when none is
+selected. `since` is the observed time from which the selection holds: that of the pinning record,
+or of the latest record the selecting `when` read. It is null when no variant is selected or the
+selecting `when` read no record. `records` cites the `variant` record, or the records the selecting
+`when` read.
 
-This amends section 6's sentence "The resolved variant is a record of the operation": the variant is
-computed on every read from the selectors, and a record exists only where a caller pins one. Writing
-a record on each resolution would make `frontier`, a read, write to the history, and a choice
-recorded before a deciding fact changed would hide that change. Section 6's other sentence on the
-record, that a change of variant is a later record and never an edit, holds for the pinned record.
+This amends section 6's sentence "The resolved variant is a record of the operation", and departs
+in mechanism from #6894's "An operation records which variant it resolved to and when". The variant
+is computed on every read from the selectors, and a record exists only where a caller pins one.
+Writing a record on each resolution would make `frontier`, a read, write to the history, and a
+choice recorded before a deciding fact changed would hide that change. Which variant, and from when,
+are still answered at any as-of time: `frontier` at that as-of gives `variant.name` and
+`variant.since`, read from the same records. Section 6's other sentence on the record, that a change
+of variant is a later record and never an edit, holds for the pinned record.
 
 `define` refuses two variants with one name (`duplicate_variant`), a step name the type does not
 give (`unknown_step`) and a variant name holding `/` (`invalid_name`). An empty `variants` list is
@@ -1601,47 +1612,55 @@ the same as none.
 
 ### A5.3 Gap codes
 
-An operation type may give `gap_codes`, a list of `{code, on, state, party}`:
+A gap code names one kind of gap a frontier item can show, and the party that resolves it. It is
+declared where the thing it codes is declared.
 
-- `on` is `{requirement: <name>}`, a requirement of the type, or `{step: <name>, field, slot?}`,
-  one `requires` entry of that step (A2.2), with the slot the entry is about.
-- `state` is `unknown`, `unmet` or `stale` for a requirement, and `unknown` for a step input.
-  `unknown` matches `requirement_unknown` and `input_missing`, `unmet` matches
-  `requirement_unmet`, and `stale` matches the requirement's `fact_stale` items. `conflict` is
-  refused (`unsupported_gap_state`) until item 11 builds conflicts.
-- `party` is a slot of the type, the party that resolves the gap. It may differ from a
-  requirement's `resolved_by`: an unknown lien is looked up by the clerk, and an unmet one is
-  cleared by the owner.
+A step type may give `gap_codes`, a list of `{code, field, slot?, party}`, as section 3 and #6894
+section 1.4 give it. `field` and `slot` name one of its `requires` entries (A2.2), and the code
+matches that input's `input_missing` item. `party` is a slot name, as the step type's `by` is, so
+an operation type that pins the step type must declare it (`unknown_slot`, A2.1). A pinned step
+gives no `gap_codes` of its own (`pinned_step_shape`), and an in-type step gives them inline, as it gives
+`requires`. A step input's code has no `state`, because the one gap an input shows before item 11 is
+`input_missing`. A body of step definitions published once therefore keeps its codes with its steps
+in every operation type that pins them.
 
-An item of those four kinds that matches an entry carries `gap: {code, party}`. One that matches
-none carries `gap: null`, which is section 6's empty code, and the frontier's top-level `uncoded`
-counts those. No other kind of item carries `gap` or is counted. A type without `gap_codes` gets
-neither field, so its reply is the one it gets today.
+An operation type may give `gap_codes`, a list of `{code, requirement, state, party}`, because the
+requirement is the operation type's (A3.2). `state` is `unknown`, `unmet` or `stale`, matching the
+requirement's `requirement_unknown`, `requirement_unmet` and `fact_stale` items. `party` is a slot
+of the type, and it may differ from the requirement's `resolved_by`: an unknown lien is looked up by
+the clerk, and an unmet one is cleared by the owner. `conflict` is refused (`unsupported_gap_state`)
+until item 11 builds conflicts, because a selector that matches nothing would read as working.
 
-This amends section 6, which puts gap codes on the step type. They sit on the operation type,
-because requirements belong to the operation type (A3.2) and the party is one of its slots; a step
-type published alone has no slots to name.
+An item of those four kinds that matches a code carries `gap: {code, party}`. One that matches none
+carries `gap: null`, which is section 6's empty code, and the frontier's top-level `uncoded` counts
+those. No other kind of item carries `gap` or is counted. An operation type that gives no gap code
+and pins no step type that gives one gets neither field, so its reply is the one it gets today.
 
-`define` refuses two entries with one `code`, or with one `on` and `state` (`duplicate_gap_code`);
-an `on` naming no requirement, step or `requires` entry of that step (`unknown_requirement`,
-`unknown_step`, `unknown_input`); a state the selector cannot be in (`gap_state_mismatch`); a
-`party` that names no slot (`unknown_slot`); and a code holding `/` (`invalid_name`).
+This adds one sentence to section 6, after the paragraph on gap codes: "A gap code on a
+requirement is declared on the operation type, since the requirement is."
+
+`define` refuses two codes of one step type on one `field` and `slot`, two codes of one operation
+type on one `requirement` and `state`, and one code name given twice across an operation type and
+the step types it pins (`duplicate_gap_code`); a `field` and `slot` that name no `requires` entry of
+the step type (`unknown_input`); a `requirement` the type does not give (`unknown_requirement`); and
+a code holding `/` (`invalid_name`).
 
 ### A5.4 `hold` and `require`
 
 Section 4 lists four actions, and A3.2 says that item 5 builds `require`. Rows 5 to 8 need neither,
-and nothing yet states what a held step or a required step shows on the frontier. Both stay unbuilt
-in item 5, `define` keeps refusing them as it does today, and a later amendment states them before
-the pull request that builds them. This amends A3.2's "which item 5 builds".
+and nothing yet states what a held step or a required step shows on the frontier. Both stay out of
+5a to 5c below, and `define` keeps refusing them as it does today. Amendment 6 states them, and they
+land as 5d, after 5c, so A3.2's "which item 5 builds" stands: `require` is the last pull request of
+item 5.
 
 ### A5.5 Digests, admission and landing
 
-No verb is added, and `record` gains the `variant` item. The stored fields `conditions`, `variants`
-and `gap_codes` are left out of the bytes when empty, as A3.7 says of the others, so a type
-published before this item keeps its digest. The new refusal codes are `unknown_condition`,
-`duplicate_condition`, `condition_cycle`, `duplicate_variant`, `unknown_variant`,
-`duplicate_gap_code`, `unknown_requirement`, `unknown_input`, `gap_state_mismatch` and
-`unsupported_gap_state`. The new frontier items are `variant_undecided` and `variant_none`. The
+No verb is added, and `record` gains the `variant` item. An operation type's `conditions`,
+`variants` and `gap_codes`, and a step type's `gap_codes`, are left out of the bytes when empty, as
+A3.7 says of the others, so an operation type or step type published before this item keeps its
+digest. The new refusal codes are `unknown_condition`, `duplicate_condition`, `condition_cycle`,
+`duplicate_variant`, `unknown_variant`, `duplicate_gap_code`, `unknown_requirement`, `unknown_input`
+and `unsupported_gap_state`. The new frontier items are `variant_undecided` and `variant_none`. The
 working graph gains no node or edge in this item: section 2's `named_condition`, `variant` and
 `gap_code` nodes are written by a later amendment that gives their keys and edges, as A3.7 did for
 requirements.
@@ -1659,8 +1678,9 @@ It lands as three pull requests after item 4, in this order.
 - In a requirement, a condition with an absent fact gives `requirement_unknown` naming that fact,
   and one with a too-old fact gives `fact_stale`.
 - A condition that names another reads it, and a cycle of two is refused naming both.
-- `frontier.conditions` lists a condition that reads no repeating slot, once held and once not, and
-  leaves out one that reads a repeating slot.
+- `frontier.conditions` lists a condition that reads no repeating slot, once held and once not,
+  and a condition about the applicant with two applicants bound and holding for one, under
+  `held_for` and `not_held_for`. A `note` is returned as given.
 - An activation's `records` include the records the condition read.
 - One arm per new refusal code, and the digest arm of A4.5.
 
@@ -1671,8 +1691,9 @@ It lands as three pull requests after item 4, in this order.
   fact recorded, the selected variant's steps are asked beside the common ones.
 - Two variants that both hold: the first declared is selected.
 - None holds: `variant_none` and the common steps only.
-- A `variant` record selects from its observed time and the selectors decide before it; a second
-  record changes the choice.
+- A `variant` record selects from its observed time, with `since` that time, and the selectors
+  decide before it, with `since` the observed time of the deciding fact; a second record changes
+  the choice.
 - A common step after a variant's step is blocked while the variant is undecided. Once a variant is
   selected, a common step after the other variant's step is owed.
 - An act on a step outside the selected variant is kept, and counts once a variant naming the step
@@ -1683,6 +1704,10 @@ It lands as three pull requests after item 4, in this order.
 
 - #6894 row 5. A requirement with a code on `unknown` gives `requirement_unknown` carrying the code
   and party; a second requirement with no code gives an item with `gap: null`, and `uncoded` is 1.
-- Each of the four item kinds matched by an entry.
-- A type without `gap_codes` gets the same reply as before, with no `gap` and no `uncoded`.
+- Each of the four item kinds matched by a code: `input_missing` by a pinned step type's code and
+  by an in-type step's, and the three requirement items by the operation type's.
+- A step type whose code names a `party` slot the pinning operation type does not declare is
+  refused `unknown_slot`, and a pinned step that gives `gap_codes` is refused `pinned_step_shape`.
+- A type without gap codes gets the same reply as before, with no `gap` and no `uncoded`, and a
+  step type published before this item keeps its digest.
 - One arm per new refusal code, `conflict` included.
