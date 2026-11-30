@@ -1931,8 +1931,11 @@ because message properties do not change after the write:
   history. A unique index on `(topic_id, actor)` where `left_at` is null keeps at most one current
   row per actor. Every new row, for a first add or a re-add, starts with `seen_number` 0 and
   `last_post_number` 0, except the opener's row written by `comm.topic_open`, whose
-  `last_post_number` starts at 1. A re-added actor therefore sweeps the topic from post 1, as any
-  added participant reads the full history, posts it acknowledged in an earlier span included.
+  `last_post_number` starts at 1. A re-added actor's sweep therefore starts again from post 1, as
+  any added participant reads the full history, posts it acknowledged in an earlier span included,
+  until its new row moves as described under Reading. Posts written before an actor joined, or
+  while it was absent, have no inbound copy for that actor, so once its cursor passes them only
+  `comm.thread` returns them.
 
 The tables live on the backend that serves comm notes, like `comm_channel_cursor`, so one writer
 transaction covers a post's notes and its table rows.
@@ -2035,7 +2038,8 @@ number order, including posts made before the caller joined, with the topic's sl
 participants and `last_number`. It takes an `after_number` cursor and the existing `limit` and
 `fields`. Read state shown on each post is the caller's own: true when the caller wrote it or has
 marked its inbound copy read. An actor that is not a current participant receives the same
-`not_found` as for an id that names nothing, so the read does not disclose that the topic exists. An
+`not_found` as for an id that names nothing, so the read does not disclose that the topic exists;
+whether a slug is in use is known across the namespace, see Out of scope. An
 actor that left keeps the inbound copies already delivered to it, which are its own mailbox rows, and
 reads nothing further through the topic. Delegated mailbox reads (ADR-143 Amendment 1) do not apply to
 topics in this version: a topic is read as the caller's own actor. Generic note reads (`get`,
@@ -2229,3 +2233,7 @@ Acceptance requires these arms, each selecting at least one test and passing:
 18. An actor removed and added again gets a new member row with `seen_number` 0, and its next sweep
     returns every post it did not write from post 1, posts it acknowledged before it left included.
     A control that copies the earlier row's `seen_number` into the new row must fail this arm.
+    A re-added actor that marks read its copy of post k from an earlier span moves the new row's
+    `seen_number` to k, and its next sweep returns only posts above k, while `comm.thread` still
+    returns every post. An actor added after post 3 that marks its copy of post 4 read gets no post
+    numbered 4 or lower from the sweep, and `comm.thread` returns posts 1 to 4.
