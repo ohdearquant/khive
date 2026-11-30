@@ -1,7 +1,7 @@
 use super::*;
 use crate::pool::{ConnectionPool, PoolConfig};
 use std::fs::File;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 const WATCHDOG: Duration = Duration::from_secs(10);
@@ -79,8 +79,8 @@ async fn two_pools_share_sink_until_last_owner_drops_and_queue_drains() {
             1
         );
     }
-    assert!(route(&first_db).is_none());
-    assert!(route(&second_db).is_none());
+    assert!(route(&first_db, QueuedEventKind::Timeout).is_none());
+    assert!(route(&second_db, QueuedEventKind::Timeout).is_none());
 }
 
 async fn held_native_writer(abort_parent: bool) {
@@ -220,11 +220,7 @@ async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
         gate.recv_timeout(WATCHDOG)
             .expect("file release gate opened");
     });
-    let handle = Arc::new(SinkHandle {
-        sender,
-        dropped: Arc::new(AtomicU64::new(0)),
-        attempt_seq: AtomicU64::new(0),
-    });
+    let handle = Arc::new(SinkHandle::new(sender, Arc::new(DropCounts::new())));
     let entry = Arc::new(Entry {
         directory: directory.clone(),
         state: Mutex::new(State {
@@ -287,23 +283,28 @@ async fn registry_contention_drops_without_wait_and_transfers_loss_count() {
     let registration = init_in(&registry, temp.path().into(), "test-db")
         .unwrap()
         .unwrap();
-    let pending = Arc::new(AtomicU64::new(0));
+    let pending = Arc::new(DropCounts::new());
     let held = registry.lock();
     let worker_registry = registry.clone();
     let worker_pending = pending.clone();
     let (sent, received) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
-        sent.send(route_in(&worker_registry, &worker_pending, "test-db").is_none())
-            .unwrap();
+        let dropped = [QueuedEventKind::WriterAttempt, QueuedEventKind::Timeout]
+            .into_iter()
+            .all(|kind| route_in(&worker_registry, &worker_pending, "test-db", kind).is_none());
+        sent.send(dropped).unwrap();
     });
     let routed = received.recv_timeout(WATCHDOG);
     drop(held);
     worker.join().unwrap();
     assert!(routed.expect("producer routing must not wait for the registry"));
-    assert_eq!(pending.load(Ordering::Relaxed), 1);
-    let handle = route_in(&registry, &pending, "test-db").unwrap();
-    assert_eq!(handle.dropped.load(Ordering::Relaxed), 1);
-    assert_eq!(pending.load(Ordering::Relaxed), 0);
+    let mut expected = super::super::DropSnapshot::default();
+    expected[QueuedEventKind::WriterAttempt as usize] = 1;
+    expected[QueuedEventKind::Timeout as usize] = 1;
+    assert_eq!(pending.snapshot(), expected);
+    let handle = route_in(&registry, &pending, "test-db", QueuedEventKind::Timeout).unwrap();
+    assert_eq!(handle.dropped.snapshot(), expected);
+    assert_eq!(pending.snapshot(), super::super::DropSnapshot::default());
     let close = registration.close_handle();
     drop(handle);
     drop(registration);
@@ -311,6 +312,19 @@ async fn registry_contention_drops_without_wait_and_transfers_loss_count() {
         .await
         .unwrap()
         .unwrap();
+    let path = temp.path().join(super::super::ndjson_file_name());
+    let summaries: Vec<serde_json::Value> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["kind"] == "sink_error_summary")
+        .collect();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0]["error"], "sink drops since last summary: 2");
+    assert_eq!(
+        summaries[0]["dropped_by_kind"],
+        serde_json::json!({"writer_attempt": 1, "timeout": 1})
+    );
 }
 
 #[tokio::test]
@@ -331,7 +345,7 @@ async fn different_directories_do_not_share_a_sink_or_its_close() {
         .await
         .unwrap()
         .unwrap();
-    assert!(route_in(&registry, &AtomicU64::new(0), "b").is_some());
+    assert!(route_in(&registry, &DropCounts::new(), "b", QueuedEventKind::Timeout).is_some());
     assert_eq!(
         close_second.close().await,
         Err(TimeoutSinkCloseError::Busy {
