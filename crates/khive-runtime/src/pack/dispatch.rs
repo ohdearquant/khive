@@ -10,7 +10,8 @@ use crate::error::{AuditObligationFailure, DispatchError, RuntimeError};
 use crate::runtime::NamespaceToken;
 
 use super::audit::{
-    enrich_search_success, enrich_stream_truncate_success, stamp_client_cwd, stamp_error_class,
+    enrich_brain_feedback_batch_success, enrich_search_success, enrich_stream_truncate_success,
+    stamp_client_cwd, stamp_error_class,
 };
 use super::request_identity::edge_endpoint_table;
 #[cfg(doc)]
@@ -1214,6 +1215,11 @@ impl VerbRegistry {
                                     )
                                     .with_duration_us(dispatch_us);
                                 if let Ok(value) = &result {
+                                    enrich_brain_feedback_batch_success(
+                                        &mut storage_event,
+                                        &gate_req,
+                                        value,
+                                    );
                                     self.enrich_audit_subject_success(
                                         &mut storage_event,
                                         verb,

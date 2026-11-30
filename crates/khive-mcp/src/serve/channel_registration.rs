@@ -15,10 +15,10 @@ use khive_runtime::RuntimeConfig;
 /// No optional transport feature is needed to construct this bundle.
 #[derive(Clone, Default)]
 pub struct ServeRegistrations {
-    channels: Vec<Arc<dyn Channel>>,
+    channels: ChannelRegistry,
     residents: Vec<crate::components::ResidentComponentRegistration>,
-    config_validators: Vec<(String, ChannelConfigValidator)>,
-    send_routes: Vec<(String, Arc<dyn ChannelSendRoute>)>,
+    config_validators: ChannelConfigValidators,
+    send_routes: ChannelSendRoutes,
 }
 
 impl ServeRegistrations {
@@ -37,13 +37,7 @@ impl ServeRegistrations {
         name: impl Into<String>,
         validator: ChannelConfigValidator,
     ) -> anyhow::Result<()> {
-        let name = name.into();
-        let mut proposed = ChannelConfigValidators::default();
-        for (existing_name, existing) in &self.config_validators {
-            proposed.register(existing_name.clone(), existing.clone())?;
-        }
-        proposed.register(name.clone(), validator.clone())?;
-        self.config_validators.push((name, validator));
+        self.config_validators.register(name, validator)?;
         Ok(())
     }
 
@@ -58,25 +52,19 @@ impl ServeRegistrations {
         kind: impl Into<String>,
         route: Arc<dyn ChannelSendRoute>,
     ) -> anyhow::Result<()> {
-        let kind = kind.into();
-        let mut proposed = ChannelSendRoutes::default();
-        for (existing_kind, existing) in &self.send_routes {
-            proposed.register(existing_kind.clone(), existing.clone())?;
-        }
-        proposed.register(kind.clone(), route.clone())?;
-        self.send_routes.push((kind, route));
+        self.send_routes.register(kind, route)?;
         Ok(())
     }
 
     pub(super) fn install_runtime_config(&self, config: &mut RuntimeConfig) -> anyhow::Result<()> {
-        let mut proposed = config.channel_config_validators.clone();
-        for (name, validator) in &self.config_validators {
-            proposed.register(name.clone(), validator.clone())?;
-        }
-        let mut routes = config.channel_send_routes.clone();
-        for (kind, route) in &self.send_routes {
-            routes.register(kind.clone(), route.clone())?;
-        }
+        let proposed = config
+            .channel_config_validators
+            .clone()
+            .with_registrations(&self.config_validators)?;
+        let routes = config
+            .channel_send_routes
+            .clone()
+            .with_registrations(&self.send_routes)?;
         proposed.validate(&config.channel)?;
         config.channel_config_validators = proposed;
         config.channel_send_routes = routes;
@@ -114,18 +102,7 @@ impl ServeRegistrations {
     /// Registering a second channel of a built-in kind holds sends without a
     /// `channel_slug` until exactly one channel of that kind is registered.
     pub fn register_channel(&mut self, channel: Arc<dyn Channel>) -> anyhow::Result<()> {
-        if self
-            .channels
-            .iter()
-            .any(|existing| existing.kind() == channel.kind() && existing.slug() == channel.slug())
-        {
-            anyhow::bail!(
-                "duplicate channel registration ({}, {})",
-                channel.kind(),
-                channel.slug()
-            );
-        }
-        self.channels.push(channel);
+        self.channels.try_register(channel)?;
         Ok(())
     }
 
@@ -157,20 +134,10 @@ impl ServeRegistrations {
         builtins: impl IntoIterator<Item = Arc<dyn Channel>>,
     ) -> anyhow::Result<Arc<ChannelRegistry>> {
         let mut registry = ChannelRegistry::new();
-        for channel in builtins.into_iter().chain(self.channels.iter().cloned()) {
-            if registry
-                .get_by_slug(channel.kind(), &channel.slug())
-                .is_some()
-            {
-                anyhow::bail!(
-                    "duplicate channel registration ({}, {})",
-                    channel.kind(),
-                    channel.slug()
-                );
-            }
-            registry.register(channel);
+        for channel in builtins {
+            registry.try_register(channel)?;
         }
-        Ok(Arc::new(registry))
+        Ok(Arc::new(registry.with_registrations(&self.channels)?))
     }
 }
 
@@ -192,10 +159,18 @@ pub(super) fn selected_channel(
 }
 
 #[cfg(all(test, any(feature = "channel-email", feature = "channel-telegram")))]
-pub(super) fn isolated_test_registry(channel: Arc<dyn Channel>) -> Arc<ChannelRegistry> {
+pub(crate) fn isolated_test_registry(channel: Arc<dyn Channel>) -> Arc<ChannelRegistry> {
     ServeRegistrations::default()
         .merge_channels([channel])
         .expect("isolated channel fixture registry")
+}
+
+#[cfg(all(test, feature = "channel-email"))]
+pub(super) fn test_channel_keys(registry: &ChannelRegistry) -> Vec<(String, String)> {
+    registry
+        .iter()
+        .map(|(kind, slug, _)| (kind.to_owned(), slug.to_owned()))
+        .collect()
 }
 
 /// The local-dispatch rule shared by both serving entrypoints.

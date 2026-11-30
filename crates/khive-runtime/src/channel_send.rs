@@ -10,6 +10,28 @@ use serde_json::Value;
 
 use crate::{KhiveRuntime, NamespaceToken, RuntimeError, RuntimeResult};
 
+/// Prefix of an address owned by the node channel.
+pub const NODE_ADDRESS_PREFIX: &str = "khive1:";
+
+/// Resolve the built-in prefix for a bare address kind, ignoring ASCII case.
+pub fn builtin_address_prefix(kind: &str) -> Option<&'static str> {
+    [
+        NODE_ADDRESS_PREFIX,
+        "local:",
+        "email:",
+        "telegram:",
+        "actor:",
+        "lambda:",
+        "agent:",
+    ]
+    .into_iter()
+    .find(|prefix| {
+        prefix
+            .strip_suffix(':')
+            .is_some_and(|scheme| kind.eq_ignore_ascii_case(scheme))
+    })
+}
+
 /// The complete result of a custom send operation.
 pub type ChannelSendFuture<'a> = Pin<Box<dyn Future<Output = RuntimeResult<Value>> + Send + 'a>>;
 
@@ -38,7 +60,7 @@ pub trait ChannelSendRoute: Send + Sync {
 /// shares its callbacks; later registrations do not alter an existing clone.
 #[derive(Clone, Default)]
 pub struct ChannelSendRoutes {
-    routes: BTreeMap<String, Arc<dyn ChannelSendRoute>>,
+    routes: BTreeMap<String, (usize, Arc<dyn ChannelSendRoute>)>,
 }
 
 impl fmt::Debug for ChannelSendRoutes {
@@ -73,19 +95,19 @@ impl ChannelSendRoutes {
                     .into(),
             ));
         }
-        if [
-            "khive1", "local", "email", "telegram", "actor", "lambda", "agent",
-        ]
-        .iter()
-        .any(|reserved| kind.eq_ignore_ascii_case(reserved))
-        {
+        if builtin_address_prefix(&kind).is_some() {
             return Err(RuntimeError::InvalidInput(format!(
                 "channel send kind {kind:?} is reserved"
             )));
         }
+        self.insert(kind, route)
+    }
+
+    fn insert(&mut self, kind: String, route: Arc<dyn ChannelSendRoute>) -> RuntimeResult<()> {
+        let order = self.routes.len();
         match self.routes.entry(kind) {
             Entry::Vacant(entry) => {
-                entry.insert(route);
+                entry.insert((order, route));
                 Ok(())
             }
             Entry::Occupied(entry) => Err(RuntimeError::InvalidInput(format!(
@@ -93,6 +115,16 @@ impl ChannelSendRoutes {
                 entry.key()
             ))),
         }
+    }
+
+    /// Compose already validated registrations, preserving first-collision order.
+    pub fn with_registrations(mut self, added: &Self) -> RuntimeResult<Self> {
+        let mut routes: Vec<_> = added.routes.iter().collect();
+        routes.sort_unstable_by_key(|(_, (order, _))| *order);
+        for (kind, (_, route)) in routes {
+            self.insert(kind.clone(), route.clone())?;
+        }
+        Ok(self)
     }
 
     /// Select only an explicitly registered `kind:address` route.
@@ -104,7 +136,7 @@ impl ChannelSendRoutes {
         let Some((kind, _)) = recipient.trim().split_once(':') else {
             return Ok(None);
         };
-        let Some(route) = self.routes.get(kind) else {
+        let Some((_, route)) = self.routes.get(kind) else {
             return Ok(None);
         };
         if recipient != recipient.trim() {

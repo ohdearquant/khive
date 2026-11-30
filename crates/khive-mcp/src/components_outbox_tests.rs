@@ -152,11 +152,13 @@ fn email_registration_with_policy(
     runtime: KhiveRuntime,
     channel: Arc<ScriptedChannel>,
 ) -> ComponentRegistration {
+    let channels = crate::serve::isolated_test_registry(channel.clone());
     let mut registration = channel_component_registration(
         "email-outbound",
         Arc::new(move |ctx| {
-            Box::pin(crate::serve::channel_outbox_loop(
+            Box::pin(crate::serve::channel_outbox_loop_registered(
                 channel.clone(),
+                channels.clone(),
                 runtime.clone(),
                 "local".into(),
                 "sender@example.com".into(),
@@ -283,12 +285,14 @@ async fn telegram_outbound_cancellation_stamps_inflight_delivery_and_stops_befor
     });
     let health = HealthReporter::default();
     let captured_channel = channel.clone();
+    let channels = crate::serve::isolated_test_registry(channel.clone());
     let captured_runtime = runtime.clone();
     let registration = channel_component_registration(
         "telegram-outbound",
         Arc::new(move |ctx| {
-            Box::pin(crate::serve::telegram_outbox_loop(
+            Box::pin(crate::serve::telegram_outbox_loop_registered(
                 captured_channel.clone(),
+                channels.clone(),
                 captured_runtime.clone(),
                 "local".into(),
                 ctx,
@@ -593,6 +597,7 @@ async fn mismatched_outbox_kind_is_permanent_before_heartbeat() {
         let channel = Arc::new(ScriptedChannel::new("outbox-test", []));
         let health = HealthReporter::default();
         let captured_channel = channel.clone();
+        let channels = crate::serve::isolated_test_registry(channel.clone());
         let captured_runtime = runtime.clone().with_outbound_email_policy(
             khive_runtime::OutboundEmailPolicy::configured(vec!["recipient@example.com".into()])
                 .unwrap(),
@@ -601,11 +606,13 @@ async fn mismatched_outbox_kind_is_permanent_before_heartbeat() {
             "mismatched-outbox",
             Arc::new(move |ctx| {
                 let channel = captured_channel.clone();
+                let channels = channels.clone();
                 let runtime = captured_runtime.clone();
                 Box::pin(async move {
                     if kind == "email" {
-                        crate::serve::channel_outbox_loop(
+                        crate::serve::channel_outbox_loop_registered(
                             channel,
+                            channels,
                             runtime,
                             "local".into(),
                             "sender@example.com".into(),
@@ -613,8 +620,14 @@ async fn mismatched_outbox_kind_is_permanent_before_heartbeat() {
                         )
                         .await
                     } else {
-                        crate::serve::telegram_outbox_loop(channel, runtime, "local".into(), ctx)
-                            .await
+                        crate::serve::telegram_outbox_loop_registered(
+                            channel,
+                            channels,
+                            runtime,
+                            "local".into(),
+                            ctx,
+                        )
+                        .await
                     }
                 })
             }),
@@ -678,11 +691,13 @@ async fn email_delivery_without_policy_stops_permanently_without_smtp_or_restart
         Arc::new({
             let runtime = runtime.clone();
             let channel = channel.clone();
+            let channels = crate::serve::isolated_test_registry(channel.clone());
             let starts = starts.clone();
             move |ctx| {
                 starts.fetch_add(1, Ordering::SeqCst);
-                Box::pin(crate::serve::channel_outbox_loop(
+                Box::pin(crate::serve::channel_outbox_loop_registered(
                     channel.clone(),
+                    channels.clone(),
                     runtime.clone(),
                     "local".into(),
                     "sender@example.com".into(),

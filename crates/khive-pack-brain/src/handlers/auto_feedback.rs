@@ -1,10 +1,42 @@
+use super::brain_handlers::{CheckedFeedback, FeedbackPlan, FeedbackPlanningSource};
 use super::*;
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
+
+mod bulk;
 
 struct UnjudgedServe<'a> {
     profile_id: Option<&'a str>,
     attribution: Option<ServeAttribution>,
     scorer_pair: Option<(&'a str, &'a str)>,
+}
+
+enum CheckedAutoFeedback {
+    Ready(Value),
+    Unjudged {
+        checked: Box<CheckedUnjudged>,
+        result_count: usize,
+    },
+    Judged {
+        checked: Box<CheckedFeedback>,
+        result_count: usize,
+    },
+}
+
+struct CheckedUnjudged {
+    started: Instant,
+    target: uuid::Uuid,
+    target_substrate: khive_types::SubstrateKind,
+    profile_id: Option<String>,
+    attribution: ServeAttribution,
+    scorer_pair: Option<(String, String)>,
+    payload: Value,
+}
+
+fn auto_feedback_result(mut result: Value, result_count: usize) -> Value {
+    result["verb"] = json!("brain.auto_feedback");
+    result["feedback_verb"] = json!("brain.feedback");
+    result["result_count"] = json!(result_count);
+    result
 }
 
 impl BrainPack {
@@ -17,6 +49,43 @@ impl BrainPack {
         params: Value,
         registry: &VerbRegistry,
     ) -> Result<Value, RuntimeError> {
+        match self.check_auto_feedback(token, params, registry).await? {
+            CheckedAutoFeedback::Ready(result) => Ok(result),
+            CheckedAutoFeedback::Unjudged {
+                checked,
+                result_count,
+            } => {
+                let (event, result) = Self::plan_unjudged_feedback(
+                    token,
+                    *checked,
+                    FeedbackPlanningSource::Live(self),
+                )
+                .await?;
+                self.runtime.events(token)?.append_event(event).await?;
+                Ok(auto_feedback_result(result, result_count))
+            }
+            CheckedAutoFeedback::Judged {
+                checked,
+                result_count,
+            } => {
+                let raw = match self
+                    .plan_feedback(token, *checked, "brain.auto_feedback")
+                    .await?
+                {
+                    FeedbackPlan::Ready(result) => result,
+                    FeedbackPlan::Write(plan) => self.commit_feedback(token, *plan).await?,
+                };
+                Ok(auto_feedback_result(raw, result_count))
+            }
+        }
+    }
+
+    async fn check_auto_feedback(
+        &self,
+        token: &NamespaceToken,
+        params: Value,
+        registry: &VerbRegistry,
+    ) -> Result<CheckedAutoFeedback, RuntimeError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct AutoFeedbackParams {
@@ -123,19 +192,19 @@ impl BrainPack {
         let signal = match p.signal.as_deref() {
             Some(signal) => signal,
             None if p.results.is_empty() => {
-                return Ok(json!({
+                return Ok(CheckedAutoFeedback::Ready(json!({
                     "emitted": false,
                     "verb": "brain.auto_feedback",
                     "reason": "no_results",
-                }));
+                })));
             }
             None => {
-                return Ok(json!({
+                return Ok(CheckedAutoFeedback::Ready(json!({
                     "emitted": false,
                     "verb": "brain.auto_feedback",
                     "reason": "no_signal",
                     "result_count": p.results.len(),
-                }));
+                })));
             }
         };
 
@@ -208,38 +277,45 @@ impl BrainPack {
         feedback_params["candidate_ids"] =
             json!(p.results.iter().map(|r| r.id.clone()).collect::<Vec<_>>());
 
-        let mut out = if signal == "unjudged" {
-            self.handle_unjudged_feedback(
-                token,
-                target,
-                UnjudgedServe {
-                    profile_id: served_by_profile_id.map(String::as_str),
-                    attribution: serve_attribution,
-                    scorer_pair: p.scorer_run_id.as_deref().zip(p.serve_ledger_id.as_deref()),
-                },
-                feedback_params,
-                registry,
-            )
-            .await?
+        let result_count = p.results.len();
+        if signal == "unjudged" {
+            let checked = self
+                .check_unjudged_feedback(
+                    token,
+                    target,
+                    UnjudgedServe {
+                        profile_id: served_by_profile_id.map(String::as_str),
+                        attribution: serve_attribution,
+                        scorer_pair: p.scorer_run_id.as_deref().zip(p.serve_ledger_id.as_deref()),
+                    },
+                    feedback_params,
+                    registry,
+                )
+                .await?;
+            Ok(CheckedAutoFeedback::Unjudged {
+                checked: Box::new(checked),
+                result_count,
+            })
         } else {
-            self.handle_feedback_from(token, feedback_params, "brain.auto_feedback", registry)
-                .await?
-        };
-        out["verb"] = json!("brain.auto_feedback");
-        out["feedback_verb"] = json!("brain.feedback");
-        out["result_count"] = json!(p.results.len());
-        Ok(out)
+            let checked = self
+                .check_feedback(token, feedback_params, "brain.auto_feedback", registry)
+                .await?;
+            Ok(CheckedAutoFeedback::Judged {
+                checked: Box::new(checked),
+                result_count,
+            })
+        }
     }
 
     /// A3 telemetry has provenance but no training destination or grade claim.
-    async fn handle_unjudged_feedback(
+    async fn check_unjudged_feedback(
         &self,
         token: &NamespaceToken,
         target: uuid::Uuid,
         provenance: UnjudgedServe<'_>,
-        mut payload: Value,
+        payload: Value,
         registry: &VerbRegistry,
-    ) -> Result<Value, RuntimeError> {
+    ) -> Result<CheckedUnjudged, RuntimeError> {
         let started = Instant::now();
         let target_substrate = match registry
             .resolve_kg_read_by_id(&self.runtime, token, target, false)
@@ -253,8 +329,8 @@ impl BrainPack {
                 )));
             }
         };
-        let mut profile_id = provenance.profile_id.map(str::to_owned);
-        let mut attribution = provenance.attribution.unwrap_or_else(|| {
+        let profile_id = provenance.profile_id.map(str::to_owned);
+        let attribution = provenance.attribution.unwrap_or_else(|| {
             if profile_id.is_some() {
                 ServeAttribution::Profile
             } else {
@@ -276,16 +352,44 @@ impl BrainPack {
             _ => {}
         }
 
-        if let Some((scorer_run_id, serve_ledger_id)) = provenance.scorer_pair {
-            match crate::serve_ledger::resolve(
-                self.runtime.sql().as_ref(),
-                serve_ledger_id,
-                scorer_run_id,
-                token.namespace().as_str(),
-                &target.to_string(),
-                provenance.profile_id,
-            )
-            .await?
+        Ok(CheckedUnjudged {
+            started,
+            target,
+            target_substrate,
+            profile_id,
+            attribution,
+            scorer_pair: provenance
+                .scorer_pair
+                .map(|(scorer, ledger)| (scorer.to_owned(), ledger.to_owned())),
+            payload,
+        })
+    }
+
+    async fn plan_unjudged_feedback(
+        token: &NamespaceToken,
+        checked: CheckedUnjudged,
+        mut context: FeedbackPlanningSource<'_>,
+    ) -> Result<(Event, Value), RuntimeError> {
+        let CheckedUnjudged {
+            started,
+            target,
+            target_substrate,
+            mut profile_id,
+            mut attribution,
+            scorer_pair,
+            mut payload,
+        } = checked;
+        let started = context.member_started(started);
+        if let Some((scorer_run_id, serve_ledger_id)) = &scorer_pair {
+            match context
+                .resolve_ledger(
+                    serve_ledger_id,
+                    scorer_run_id,
+                    token.namespace().as_str(),
+                    &target.to_string(),
+                    profile_id.as_deref(),
+                )
+                .await?
             {
                 crate::serve_ledger::ServeLedgerResolution::NotFound => {
                     return Err(RuntimeError::NotFound(format!(
@@ -332,8 +436,7 @@ impl BrainPack {
         .with_payload(payload)
         .with_duration_us(started.elapsed().as_micros().max(1) as i64);
         let event_id = event.id;
-        self.runtime.events(token)?.append_event(event).await?;
-        Ok(json!({
+        let result = json!({
             "emitted": true,
             "event_id": event_id.to_string(),
             "verb": "brain.feedback",
@@ -341,6 +444,7 @@ impl BrainPack {
             "target_id": target.to_string(),
             "served_by_profile_id": profile_id,
             "serve_attribution": attribution,
-        }))
+        });
+        Ok((event, result))
     }
 }

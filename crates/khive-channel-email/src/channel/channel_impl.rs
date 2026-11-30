@@ -61,6 +61,25 @@ impl Channel for EmailChannel {
         since: DateTime<Utc>,
         checkpoint: Option<&StoredChannelCheckpoint>,
     ) -> Result<ChannelPollPage, ChannelError> {
+        Ok(self.poll_checkpointed(since, checkpoint, false).await?.page)
+    }
+
+    async fn poll_page_with_interruption(
+        &self,
+        since: DateTime<Utc>,
+        checkpoint: Option<&StoredChannelCheckpoint>,
+    ) -> Result<ChannelPollAttempt, ChannelError> {
+        self.poll_checkpointed(since, checkpoint, true).await
+    }
+}
+
+impl EmailChannel {
+    async fn poll_checkpointed(
+        &self,
+        since: DateTime<Utc>,
+        checkpoint: Option<&StoredChannelCheckpoint>,
+        keep_settled_prefix: bool,
+    ) -> Result<ChannelPollAttempt, ChannelError> {
         let (progress, committed_at) = self.decode_progress(checkpoint)?;
         let recovery_since = match committed_at {
             Some(committed_at) => since.min(committed_at),
@@ -71,6 +90,10 @@ impl Channel for EmailChannel {
             .imap
             .fetch_page(recovery_since, IMAP_PAGE_LIMIT, progress)
             .await?;
+        let interruption = match page.interruption {
+            Some(error) if !keep_settled_prefix => return Err(error),
+            other => other,
+        };
         let inbound = self.load_inbound_suppression().await?;
         let (envelopes, pending_unsubscribes) =
             self.disposition(page.emails, inbound.as_ref()).await?;
@@ -84,9 +107,12 @@ impl Channel for EmailChannel {
             Some(self.encode_checkpoint(page.next_progress))
         };
 
-        Ok(ChannelPollPage {
-            envelopes,
-            next_checkpoint,
+        Ok(ChannelPollAttempt {
+            page: ChannelPollPage {
+                envelopes,
+                next_checkpoint,
+            },
+            interruption,
         })
     }
 }

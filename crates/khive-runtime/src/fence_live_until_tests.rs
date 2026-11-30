@@ -517,6 +517,7 @@ async fn fence_live_until_arm7_two_deadline_entries_read_one_clock() {
             expected_version: Some(1),
             fence: Some(NoteFences::Many(fences)),
             create_key: None,
+            supersede_target: None,
         };
         let mut trace = LabelTrace {
             labels: vec![],

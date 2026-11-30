@@ -79,18 +79,47 @@ pub(super) fn note_filter(p: &ListParams, kind: Option<&str>) -> Result<NoteFilt
     .with_default_note_status(NoteStatusSelector::Active))
 }
 
-pub(super) async fn superseded_note_ids(
+// Keep every raw row in order for the scan counters and cursor boundaries.
+pub(super) async fn note_page_matches<F>(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
-    p: &ListParams,
-    notes: &[Note],
+    exclude_superseded: bool,
+    page: Vec<Note>,
+    matches: F,
+) -> Result<impl Iterator<Item = (Note, bool)>, RuntimeError>
+where
+    F: Fn(&Note) -> bool,
+{
+    let matched = if exclude_superseded {
+        khive_storage::ensure_request_read_active("list")?;
+        let mut matched: Vec<_> = page.iter().map(&matches).collect();
+        let ids: Vec<_> = page
+            .iter()
+            .zip(&matched)
+            .filter_map(|(note, &matched)| matched.then_some(note.id))
+            .collect();
+        let superseded = superseded_note_ids(runtime, token, &ids).await?;
+        for (note, matched) in page.iter().zip(&mut matched) {
+            *matched = *matched && !superseded.contains(&note.id);
+        }
+        Some(matched)
+    } else {
+        None
+    };
+    Ok(page.into_iter().enumerate().map(move |(index, note)| {
+        let matched = matched
+            .as_ref()
+            .map_or_else(|| matches(&note), |matched| matched[index]);
+        (note, matched)
+    }))
+}
+
+async fn superseded_note_ids(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    ids: &[Uuid],
 ) -> Result<HashSet<Uuid>, RuntimeError> {
     let mut superseded = HashSet::new();
-    if !p.exclude_superseded {
-        return Ok(superseded);
-    }
-    khive_storage::ensure_request_read_active("list")?;
-    let ids: Vec<Uuid> = notes.iter().map(|note| note.id).collect();
     if !ids.is_empty() {
         for namespace in token.visible_namespaces() {
             khive_storage::ensure_request_read_active("list")?;
@@ -99,7 +128,7 @@ pub(super) async fn superseded_note_ids(
                 runtime
                     .graph(&namespace_token)?
                     .batch_neighbors(
-                        &ids,
+                        ids,
                         NeighborQuery {
                             direction: Direction::In,
                             relations: Some(vec![EdgeRelation::Supersedes]),
@@ -213,16 +242,20 @@ pub(super) async fn list_keyed_notes(
                 },
             )
             .await?;
-        let superseded = superseded_note_ids(runtime, token, p, &page).await?;
-        if page.is_empty() {
+        let empty = page.is_empty();
+        let rows = note_page_matches(runtime, token, p.exclude_superseded, page, |note| {
+            note_matches_list_filters(note, p, token, view)
+        })
+        .await?;
+        if empty {
             break false;
         }
-        for note in page {
+        for (note, matched) in rows {
             scanned += 1;
             if view.permits_message_note(token, &note) {
                 last_scanned = Some(NoteKeyCursor::from(&note));
             }
-            if !superseded.contains(&note.id) && note_matches_list_filters(&note, p, token, view) {
+            if matched {
                 if skip > 0 {
                     skip -= 1;
                 } else {

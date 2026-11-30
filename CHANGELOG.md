@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rust channel adapters can implement `Channel::poll_page_with_interruption` to return a
+  settled page and its interruption together in a `ChannelPollAttempt`. The default
+  implementation delegates to `poll_page` (#6779).
+- Rust hosts can clone a `ChannelRegistry`, use `try_register` to receive a
+  `DuplicateChannelRegistration` error, and combine registries with `with_registrations`.
+  The runtime exposes `ChannelSendRoutes::with_registrations`, `ChannelConfigValidators::with_registrations`,
+  `channel_send::NODE_ADDRESS_PREFIX` and `channel_send::builtin_address_prefix` (#6753).
+- `brain.auto_feedback` accepts up to 100 judgments in `items` and commits them in one transaction.
+  Receipts follow input order. Batch policies authorize the envelope and each item. Member storage
+  failures report their position before a write or after confirmed rollback (#6800).
 - `apply_changeset` applies an entity restore, the inverse of a soft delete, and restores the
   entity's keys and aliases. If any key is taken, it returns `restore_key_conflict`, names every
   taken key, and writes nothing from the change set. It still refuses note and edge restores
@@ -20,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state a parent of the field. The frontier names the source order and the form revisions it read.
   `operation.define` publishes a `source_order` (`version`, `places`) and refuses a place that is
   not a loaded document type or system (ADR-222 Amendments 1 and 2).
+- `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
+  loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
+  `relations_completed`. A pending relation without a revision is written by the first revision
+  loaded. A symmetric relation both documents state is written once. A relation to the form itself
+  or to a form id with several loaded revisions and none named is not kept, with a warning (#6863).
 - `forms.load` takes `narrows` on a field: the one ordinary field of the same value type, loaded
   before or listed earlier in the document, whose values include every value of this one. The load
   holds it as a contains edge from the broader field. A narrows naming the field itself, a field
@@ -29,18 +44,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `forms.neighbourhood` on a field gives the field it narrows as `broader` and the fields that
   narrow it as `narrower`, and `general` lists only general wordings. `operation.frontier` follows
   the chain of broader fields, nearest first, for `stated_in_part` (ADR-223 Amendment 1).
+- `operation.record` takes `observation` items: a status word the operation type declares, who
+  made the statement, and optionally an identity, a check and a text. A check result is an
+  observation that names a check the type declares and one of that check's results. An operation
+  type declares `status_words`, `checks`, `requirements` and `reopens`, and `operation.define`
+  refuses requirements that do not hold together. `operation.frontier` reports each requirement
+  unmet, with the records it cites, or unknown, with what it looks for, and each fact older than
+  its requirement's `max_age` as `fact_stale`. A status word named in `reopens` voids the acts it
+  lists, and the step is owed again. Requirements and status words are nodes of the working type
+  graph, and a type without requirements keeps the digest it had (ADR-222 Amendment 3).
+- An operation type may declare the facts it takes as `facts: [{field, slot?, json_type}]`.
+  `operation.record` then refuses a fact about an undeclared field or subject as
+  `unknown_fact_field` and a value of another JSON type as `fact_json_type_mismatch`, with nothing
+  of the call written. `operation.define` refuses such a type when a rule, requirement or step
+  reads or writes a fact it does not declare, and a field declared twice about one subject as
+  `duplicate_fact`. A type without `facts` keeps the digest it had (ADR-222 Amendment 4).
+- `operation.define` writes the working type graph after each publish: a kg node for each
+  operation type, slot, step type and requirement, keyed as ADR-222 Amendment 2 A2.10 gives, with
+  `contains` edges between them and `links_to` edges to the forms pack's fields. A node shows the
+  highest published version whatever order the versions arrive in, a dropped slot or requirement
+  is removed, and every define derives again the graph of each id it names, so a failed write is
+  healed by the next define. The reply's `graph` names, per id, `written`, `unchanged` or `failed`
+  with the reason; the publish stands whatever the graph write does. `known_as` gives an operation
+  type, a step type, a slot or a step names in other vocabularies. Each step listed on a `pins`
+  edge carries the version and digest it pins. The operation pack now requires the `kg` pack and
+  does not load without it.
+- A `[git_write]` actor row takes `identity_proof`. With `installation`, the pull request verbs
+  prove the credential's account by the GraphQL `viewer` login, which a GitHub App installation
+  credential can read, in place of `GET /user`, which refuses that credential. The login must
+  still equal `platform_identity`. Absent or `user` keeps the `GET /user` read. Push and fetch
+  read no account and work with either credential. `RemoteTransport::viewer` is the read; a
+  transport that does not implement it refuses it as unavailable.
+- The workspace mirror accepts an optional per-file byte limit,
+  `KHIVE_MIRROR_WORKSPACE_MAX_FILE_BYTES`. Unset keeps today's behaviour (no
+  limit). A file over the limit is not committed: the pass reports it in
+  `MirrorPassSummary::oversized_files` with its masked path and the bytes
+  observed (a lower bound), and its cursor is unchanged. An invalid value is
+  refused as `WorkspaceMirrorConfigError::InvalidMaxFileBytes`.
 
 ### Changed
 
+- `operation.bind` and `operation.record` read only existing binding payloads when checking
+  identities and use the operation's sequence index to find the next record number (#6899).
+- `operation.frontier` reads the source order and the forms pack only for the inputs the
+  records leave missing. When none is missing it reads neither, and the reply's `source_order` is
+  null and `form_revisions` is empty (#6948).
+- Listing memories with supersession filtering now checks edges only for candidates that pass the
+  note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
+- The secret gate scores recognized form references using all of their caller-supplied fields.
+  This admits ordinary form keys beside a key label while preserving whole-value and URL
+  credential checks (#6863).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
   renewal (#6563).
+- Writer attempt logging allows up to 64 MiB of `writer_attempt` rows each time the
+  sink opens its target. A regular file already at the sink path is rotated away before
+  the open, so each such open starts a new file; a FIFO, symlink or device at the path is
+  opened as it is. Loss summaries include omitted attempts, and graceful close attempts
+  to write any pending summary (#6770).
+- Field-limited Knowledge vector purges seek each distinct model-key spelling once on the
+  provenance primary key, then delete same-namespace provenance using indexed model and
+  subject keys (#6781, #6801).
+
+### Fixed
+
+- The audit events reference now states that every unattributed client shares the
+  `anonymous:local` actor, so a default event-page read by one can return working
+  directories reported by another in a visible namespace. Which rows a caller reads is
+  unchanged (#7026).
+- An indexing failure during keyed entity creation could briefly expose the entity or key
+  claim. The entity, key claim, and required indexes now commit together (#6879).
+- After an IMAP body fetch times out, the daemon delivers and durably checkpoints the
+  settled prefix, then retries from the timed-out UID. The existing error messages in
+  `comm.health` and poll failure events include the UID and UIDVALIDITY (#6779).
+- `operation.record` refuses a call of more than 1000 items as `too_many_items`, and a fact whose
+  value is more than 8192 bytes as JSON as `fact_value_too_large`. A refused call records nothing
+  (#6899).
 
 ### Breaking (Rust crates)
 
 - `RuntimeConfig` adds the public `quiet_operator` field. Code that constructs it with a
   complete struct literal must supply the field (#6563).
+- `GitWriteActorConfig` adds the public `identity_proof` field. Code that constructs it with a
+  complete struct literal must supply the field; `Default::default()` keeps the `GET /user` read.
 
 ## [0.24.0] - 2026-11-28
 

@@ -541,15 +541,14 @@ class AggregateGateWorkflowTests(unittest.TestCase):
                        " && !startsWith(github.ref, 'refs/heads/integration/')")
     EVENT_SKIP_JOBS = SCOPED_SKIP_JOBS
     DOCS_LANE_JOBS = {
-        "ci", "khive-py", "kg-editor", "supply-chain", "doc-build",
+        "ci", "check-windows", "khive-py", "kg-editor", "supply-chain", "doc-build",
         "dependency-review", "coverage-measurement", "coverage-ratchet",
         "wasm-parity", "vamana-portability", "minio-blob-compat",
-        "msrv-check", "core-only", "release-checks", "channel-tests", "s3-blob-tests",
+        "core-only", "release-checks", "channel-tests", "s3-blob-tests",
         "clippy-checks",
     }
-    # The Windows compile check is not a gate dependency, so nothing forgives its skip; the lane skips it to
-    # save the runner, like the gated lane jobs.
-    UNGATED_DOCS_LANE_JOBS = {"check-windows"}
+    # Every job that skips on the documentation lane is a gate dependency, so none is ungated.
+    UNGATED_DOCS_LANE_JOBS = set()
 
     def setUp(self):
         self.workflow = workflow_text("ci.yml")
@@ -738,7 +737,7 @@ class AggregateGateWorkflowTests(unittest.TestCase):
 
 
 class CiConcurrencyWorkflowTests(unittest.TestCase):
-    def test_main_pushes_run_newest_commit_and_cancel_superseded_runs(self):
+    def test_main_runs_complete_and_pull_request_runs_cancel_superseded_runs(self):
         concurrency = indented_block(workflow_text("ci.yml"), "concurrency", 0)
         self.assertEqual(
             mapping_entries(concurrency),
@@ -747,12 +746,10 @@ class CiConcurrencyWorkflowTests(unittest.TestCase):
                 "github.event_name == 'pull_request' && github.ref || "
                 "github.event_name == 'push' && github.ref == 'refs/heads/main' "
                 "&& github.ref || github.run_id }}",
-                "cancel-in-progress: ${{ github.event_name == 'pull_request' || "
-                "(github.event_name == 'push' && github.ref == 'refs/heads/main') }}",
+                "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
             },
-            "Main pushes must share one group in which the newest push cancels "
-            "the running run and replaces the waiting one, so a burst of merges "
-            "leaves one main run at the newest head; PRs retain ref-scoped "
+            "Main pushes must share one group in which a running main run completes "
+            "and the newest push replaces the waiting one; PRs retain ref-scoped "
             "cancellation, and other events retain independent run groups.",
         )
 
@@ -867,6 +864,12 @@ class CiMatrixWorkflowTests(unittest.TestCase):
                     self.UBUNTU,
                 )
 
+    def test_own_app_branch_pull_requests_run_the_linux_shards_only(self):
+        self.assertEqual(
+            self.matrix_for("pull_request", "app/fix-frontier-order", "ohdearquant/khive"),
+            self.UBUNTU,
+        )
+
     def test_other_pull_requests_keep_the_macos_lane(self):
         expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
         for head_ref, head_repo in [
@@ -874,6 +877,10 @@ class CiMatrixWorkflowTests(unittest.TestCase):
             ("feature/codex/x", "ohdearquant/khive"),
             ("feature/split/x", "ohdearquant/khive"),
             ("splitter/x", "ohdearquant/khive"),
+            ("application/x", "ohdearquant/khive"),
+            ("feature/app/x", "ohdearquant/khive"),
+            ("app/some-change", "contributor/khive"),
+            ("app/some-change", None),
             ("documents/x", "ohdearquant/khive"),
             ("codex/some-change", "contributor/khive"),
             ("codex/some-change", None),
@@ -2270,8 +2277,48 @@ class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
         workflow = workflow_text("ci.yml")
         gate_needs = indented_block(indented_block(workflow, "ci-gate", 2), "needs", 4)
         needs = {line.strip().removeprefix("- ") for line in gate_needs.splitlines() if line.strip()}
-        self.assertIn("msrv-check", needs, "the needs list was read")
+        self.assertIn("clippy-checks", needs, "the needs list was read")
         self.assertIn("core-only", needs)
+
+
+class MsrvWorkflowTests(unittest.TestCase):
+    STEP = "MSRV equals the CI toolchain"
+
+    def run_step(self, manifest, rustc_version):
+        job = indented_block(workflow_text("ci.yml"), "ci", 2)
+        script = textwrap.dedent(step_block(job, self.STEP).split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "Cargo.toml").write_text(manifest)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            rustc = bin_dir / "rustc"
+            rustc.write_text(f"#!/bin/sh\necho 'rustc {rustc_version} (0000000 2026-01-01)'\n")
+            rustc.chmod(0o755)
+            return subprocess.run(
+                ["bash", "-e", "-c", script], cwd=root,
+                env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}"},
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+
+    def test_the_assertion_runs_before_the_locked_workspace_check_on_shard_one(self):
+        workflow = workflow_text("ci.yml")
+        job = indented_block(workflow, "ci", 2)
+        self.assertIn("if: env.CI_SUITE == 'full' && matrix.shard == 1\n", step_block(job, self.STEP))
+        self.assertLess(job.index(f"- name: {self.STEP}\n"), job.index("- name: Lockfile freshness\n"))
+        self.assertIn("  ci-gate:", workflow, "the workflow was read")
+        self.assertNotIn("  msrv-check:", workflow)
+
+    def test_a_toolchain_other_than_rust_version_fails_the_assertion(self):
+        manifest = (REPO_ROOT / "crates/Cargo.toml").read_text()
+        msrv = re.search(r'(?m)^rust-version = "([^"]+)"$', manifest).group(1)
+        matching = self.run_step(manifest, msrv)
+        self.assertEqual(matching.returncode, 0, matching.stdout + matching.stderr)
+        newer = self.run_step(manifest, "9.99.0")
+        self.assertEqual(newer.returncode, 1, newer.stdout + newer.stderr)
+        self.assertIn("restore a separate MSRV job", newer.stderr)
+        unset = self.run_step('[workspace.package]\nversion = "0.1.0"\n', msrv)
+        self.assertEqual(unset.returncode, 1, unset.stdout + unset.stderr)
 
 
 class HistoricalReplayWorkflowTests(unittest.TestCase):
@@ -2290,7 +2337,6 @@ class HistoricalReplayWorkflowTests(unittest.TestCase):
         "vamana-portability": "vamana portability (ADR-110 Layer A)",
         "minio-blob-compat": "MinIO BlobStore compatibility (ADR-111 Amendment 2)",
         "check-windows": "Windows compile check",
-        "msrv-check": "MSRV compile check",
         "core-only": "Core-only feature set build and tests",
         "release-checks": "Release build and release checks (${{ matrix.os }})",
         "channel-tests": "Channel feature tests (${{ matrix.os }})",

@@ -575,13 +575,14 @@ impl PackByIdResolver for KnowledgePack {
                     } else {
                         (None, false)
                     };
-                    let tables = if atom_namespace.is_some() && (hard || atom_live) {
-                        khive_runtime::atomic_prepare::discover_vector_tables_in_writer(
-                            writer, &runtime,
-                        )
-                        .await?
-                    } else {
-                        Vec::new()
+                    let purge = match atom_namespace {
+                        Some(namespace) if hard || atom_live => Some(
+                            khive_runtime::atomic_prepare::FieldVectorPurge::prepare(
+                                writer, &runtime, &namespace,
+                            )
+                            .await?,
+                        ),
+                        _ => None,
                     };
                     if hard {
                         writer
@@ -620,17 +621,13 @@ impl PackByIdResolver for KnowledgePack {
                             ))
                             .await?;
                     }
-                    if hard || atom_live {
-                        if let Some(namespace) = atom_namespace {
-                            for statement in khive_runtime::atomic_prepare::vector_purge_statements(
-                                &tables,
-                                &namespace,
-                                &[id.to_string()],
-                                Some("knowledge.atom"),
-                                "knowledge-delete-by-id",
-                            )? {
-                                writer.execute(statement).await?;
-                            }
+                    if let Some(purge) = purge {
+                        for statement in purge.statements(
+                            &[id.to_string()],
+                            "knowledge.atom",
+                            "knowledge-delete-by-id",
+                        )? {
+                            writer.execute(statement).await?;
                         }
                     }
                     Ok(Box::new(Some(kind.to_string())) as Box<dyn std::any::Any + Send>)

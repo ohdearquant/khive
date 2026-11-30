@@ -284,6 +284,8 @@ fn bulk_entity_plan(entity: &Entity) -> RuntimeResult<AddEntityPlan> {
             }),
     );
     Ok(AddEntityPlan {
+        #[cfg(any(test, feature = "fault-injection"))]
+        index_faults: None,
         entity_id: entity.id,
         statements,
         post_commit: PostCommitEffect::None,

@@ -5,11 +5,24 @@ what takes part, one identity or many), its steps (which slot acts, after which 
 every identity of a repeating slot must act or one is enough) and the rules that ask or skip a
 step on recorded facts and on other steps. Each step is published as its own step type, and the
 operation type pins each one by digest.
+Versions, including step-type pins and the source order, take JSON integers, while rule conditions
+keep `1` and `1.0` distinct in the definition digest.
 
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
 each with the time it was observed and the time it was recorded. Records are never changed or
-removed, and a caller key makes a retry land once.
+removed, and a caller key makes a retry land once. One `operation.record` call takes at most
+1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused
+(`too_many_items`, `fact_value_too_large`) and records nothing.
+
+An operation type may declare the facts it takes (`facts: [{field, slot?, json_type}]`): a loaded
+field by its canonical name, about the operation or about the identity bound to a slot, and the
+JSON type of its value (`string`, `number`, `boolean`, `object` or `array`). `operation.record`
+then refuses a fact about any other field or subject (`unknown_fact_field`) and a value of
+another JSON type, `null` included (`fact_json_type_mismatch`), and writes nothing of the call.
+`operation.define` refuses such a type when its rules, requirements or steps read or write a fact
+it does not declare. A field name matches exactly as declared. A type without `facts` takes a
+fact about any field.
 
 `operation.frontier` reads, as of a time, every act owed now and who supplies it, every act
 blocked and what it waits on, and every required slot nobody has bound yet, grouped by
@@ -20,6 +33,14 @@ a relation to another slot (`defined_by: {relation, slot}`), such as the party t
 in slot `parcel`. Kinds, roles and relations are the forms pack's terms: the operation pack is
 selected beside `forms` and `kg`, and `operation.define` refuses a slot whose kind, role or
 relation the publishing namespace has not loaded.
+
+A rule's fact term reads a fact about the operation when it omits `slot`. A term naming the step's
+own slot reads the identity for that step instance. For any other named slot, it reads the first
+distinct identity bound to the slot in the history used for this frontier. `operation.define`
+refuses a fact term on a different repeating slot (`fact_term_outside_expansion`). The default
+history order is observation time, then record sequence. With `basis="recorded"`, history uses
+record sequence. An unbound slot has no fact, so an absence test can succeed. Fact field names
+match the written record's `field` exactly.
 
 `operation.resolve` says which slot of a type each subject of a loaded form fills, and how it was
 found. In order: a recorded decision; the subject's kind and role, where a subject with no

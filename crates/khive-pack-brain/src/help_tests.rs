@@ -76,15 +76,20 @@ fn brain_feedback_declares_adr081_dedup_key_params() {
 fn brain_auto_feedback_handler_is_declared() {
     let h = find_handler("brain.auto_feedback");
     assert!(
-        h.params.iter().any(|p| p.name == "query" && p.required),
-        "brain.auto_feedback must have required query param"
+        h.params.iter().any(|p| p.name == "query"
+            && !p.required
+            && p.description.contains("Required in each item")),
+        "the query requirement must describe both feedback forms"
     );
     let results = h
         .params
         .iter()
         .find(|p| p.name == "results")
         .unwrap_or_else(|| panic!("brain.auto_feedback must declare results"));
-    assert!(results.required, "results must be required");
+    assert!(!results.required && results.description.contains("Required in each item"));
+    let items = h.params.iter().find(|p| p.name == "items").unwrap();
+    assert_eq!(items.param_type, "array");
+    assert!(!items.required && items.description.contains("100"));
     assert!(
         results.description.contains("id or full_id")
             && results.description.contains("exactly one result object")

@@ -5,9 +5,13 @@
 //! published with an explicit namespace; operations are opened in the default write namespace by
 //! a caller who can read the types.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use khive_pack_operation::OperationPack;
 use khive_runtime::{
-    KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+    AllowAllGate, Gate, GateDecision, GateError, GateRef, GateRequest, KhiveRuntime, PackRegistry,
+    RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
 };
 use khive_types::Pack;
 use serde_json::{json, Value};
@@ -59,8 +63,26 @@ fn with_namespace(caller: &Caller, mut params: Value) -> Value {
     params
 }
 
+#[derive(Debug, Default)]
+struct FormsDispatchCounter {
+    calls: AtomicUsize,
+}
+
+impl Gate for FormsDispatchCounter {
+    fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+        if request.verb.starts_with("forms.") {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        AllowAllGate.check(request)
+    }
+}
+
 impl Store {
     fn new() -> Self {
+        Self::with_gate(Arc::new(AllowAllGate))
+    }
+
+    fn with_gate(gate: GateRef) -> Self {
         let packs = vec![
             "kg".to_owned(),
             "forms".to_owned(),
@@ -75,6 +97,7 @@ impl Store {
         .expect("in-memory runtime without embedding services");
         let mut builder = VerbRegistryBuilder::new();
         builder.with_actor_id(Some(PREPARER.to_owned()));
+        builder.with_gate(gate);
         PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
             .expect("the operation pack and the packs it requires are discovered");
         let registry = builder.build().expect("registry");
@@ -465,6 +488,23 @@ async fn one_caller_key_records_one_row() {
     assert!(refused.contains("caller_key_conflict"), "{refused}");
     let unchanged = store.frontier(&operation, json!({})).await;
     assert_eq!(unchanged["records_applied"], 5);
+
+    let mixed = store
+        .record(
+            &operation,
+            json!([
+                act("request-1", "request", None),
+                {"kind": "fact", "key": "channel", "field": "channel", "value": "paper"}
+            ]),
+        )
+        .await;
+    assert_eq!(
+        mixed["recorded"],
+        json!([
+            {"key": "request-1", "sequence": 5, "replayed": true},
+            {"key": "channel", "sequence": 6, "replayed": false}
+        ])
+    );
 }
 
 #[tokio::test]
@@ -994,7 +1034,8 @@ fn stating_record(form_id: &str, n: u8, document_type: Value, lines: &[(&str, &s
 
 #[tokio::test]
 async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_stated_in_part() {
-    let store = Store::new();
+    let forms_dispatches = Arc::new(FormsDispatchCounter::default());
+    let store = Store::with_gate(forms_dispatches.clone());
     let system = |id: &str, name: &str| json!({"id": id, "name": name, "system": true});
     for (form_id, n, document_type, lines) in [
         (
@@ -1071,7 +1112,12 @@ async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_sta
 
     let line = |form: &str| json!({"form": form, "revision": "2026-01", "subject": "holder"});
     let place = |document_type: &str, system: bool, form: &str| json!({"document_type": document_type, "system": system, "lines": [line(form)]});
+    let before_missing = forms_dispatches.calls.load(Ordering::Relaxed);
     let view = store.frontier(&operation, json!({})).await;
+    assert!(
+        forms_dispatches.calls.load(Ordering::Relaxed) > before_missing,
+        "missing input must read forms"
+    );
     assert!(items_of(&view, "act_owed").is_empty(), "{view}");
     let missing = items_of(&view, "input_missing");
     assert_eq!(missing.len(), 1, "{view}");
@@ -1127,6 +1173,26 @@ async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_sta
         "{view}"
     );
     assert_eq!(view["source_order"]["version"], 2, "{view}");
+
+    // Once the holder's number is recorded no input is missing, so neither the source order
+    // nor any form is read.
+    store
+        .record(
+            &operation,
+            json!([{"kind": "fact", "key": "permit-h1", "field": PERMIT, "value": "P-1", "identity": person("h1")}]),
+        )
+        .await;
+    let before_supplied = forms_dispatches.calls.load(Ordering::Relaxed);
+    let held = store.frontier(&operation, json!({})).await;
+    assert_eq!(
+        forms_dispatches.calls.load(Ordering::Relaxed),
+        before_supplied,
+        "supplied input must skip forms"
+    );
+    assert!(items_of(&held, "input_missing").is_empty(), "{held}");
+    assert_eq!(items_of(&held, "act_owed").len(), 1, "{held}");
+    assert_eq!(held["source_order"], Value::Null, "{held}");
+    assert_eq!(held["form_revisions"], json!([]), "{held}");
 }
 
 #[tokio::test]
@@ -1232,4 +1298,80 @@ async fn stated_in_part_walks_the_whole_chain_nearest_first_and_skips_a_general_
         json!([part(PERMIT), part(REFERENCE)]),
         "{view}"
     );
+}
+
+fn fact(key: &str, value: Value) -> Value {
+    json!({"kind": "fact", "key": key, "field": "note", "value": value})
+}
+
+#[tokio::test]
+async fn a_call_above_the_item_limit_is_refused_and_records_nothing() {
+    let store = Store::new();
+    let operation = store.opened().await;
+    let over: Vec<Value> = (0..1001)
+        .map(|i| fact(&format!("note-{i}"), json!(i)))
+        .collect();
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": over}),
+        )
+        .await;
+    assert!(refused.contains("too_many_items"), "{refused}");
+    assert!(
+        refused.contains("1001") && refused.contains("1000"),
+        "{refused}"
+    );
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(
+        frontier["records_applied"], 4,
+        "nothing was recorded: {frontier}"
+    );
+
+    // The control: a call of exactly the limit is recorded whole.
+    let at_limit: Vec<Value> = (0..1000)
+        .map(|i| fact(&format!("note-{i}"), json!(i)))
+        .collect();
+    let recorded = store.record(&operation, json!(at_limit)).await;
+    assert_eq!(
+        recorded["recorded"].as_array().expect("recorded").len(),
+        1000
+    );
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(frontier["records_applied"], 1004, "{frontier}");
+}
+
+#[tokio::test]
+async fn a_fact_value_above_the_size_limit_is_refused_and_its_call_records_nothing() {
+    let store = Store::new();
+    let operation = store.opened().await;
+    // A string of n characters is n + 2 bytes as JSON.
+    let at_limit = "x".repeat(8192 - 2);
+    let over = "x".repeat(8192 - 1);
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [fact("small", json!("paper")), fact("large", json!(over))]}),
+        )
+        .await;
+    assert!(refused.contains("fact_value_too_large"), "{refused}");
+    assert!(
+        refused.contains("items[1]") && refused.contains("8193"),
+        "{refused}"
+    );
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(
+        frontier["records_applied"], 4,
+        "the small fact beside it was not recorded either: {frontier}"
+    );
+
+    // The control: a value of exactly the limit is recorded.
+    let recorded = store
+        .record(&operation, json!([fact("large", json!(at_limit))]))
+        .await;
+    assert_eq!(recorded["recorded"][0]["replayed"], false, "{recorded}");
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(frontier["records_applied"], 5, "{frontier}");
 }

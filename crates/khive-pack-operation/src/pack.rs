@@ -18,11 +18,13 @@ use khive_types::{
 };
 
 use crate::definition::{
-    canonical_json, compile_document, digest, fold, named_fields, step_type_refs,
-    write_canonical_field_names, Available, Compiled, Document, OperationType, Refusal,
-    SourceOrder, StepType, Stored,
+    canonical_json, compile_document, declared_subjects, digest, fold, named_fields,
+    step_type_refs, write_canonical_field_names, Available, Compiled, Document, FactField,
+    OperationType, Refusal, SourceOrder, StepType, Stored,
 };
-use crate::frontier::{evaluate, sought_inputs, Found, GroupBy, Identity, Payload, Places};
+use crate::frontier::{
+    evaluate, missing_sought, Applied, Found, GroupBy, Identity, Payload, Places,
+};
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
 const fn param(
@@ -56,14 +58,14 @@ const OBSERVED_AT: ParamDef = param(
 pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
             "document",
             "object",
             true,
-            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?}], operation_types?: [{id, version, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type.",
+            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
         )],
     },
     HandlerDef {
@@ -94,7 +96,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts and acts to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed.",
+        description: "Append bindings, facts, acts and observations to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -103,13 +105,13 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 7] = [
                 "items",
                 "array",
                 true,
-                "Items, each {kind, key, observed_at?} with: binding {slot, identity}; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one.",
+                "Items, each {kind, key, observed_at?} with: binding {slot, identity}; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results.",
             ),
         ],
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, grouped by supplier, and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), and each fact older than its requirement's max_age (fact_stale, with the steps that read it again), grouped by supplier; each step's status with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -159,9 +161,14 @@ impl Pack for OperationPack {
     const NOTE_KINDS: &'static [&'static str] = &[];
     const ENTITY_KINDS: &'static [&'static str] = &[];
     const HANDLERS: &'static [HandlerDef] = &OPERATION_HANDLERS;
+    const EDGE_RULES: &'static [khive_types::EdgeEndpointRule] =
+        &crate::graph::OPERATION_EDGE_RULES;
+    const ENTITY_TYPES: &'static [khive_types::EntityTypeDef] =
+        &crate::graph::OPERATION_ENTITY_TYPES;
     /// Slots name their kinds, roles and relations from the forms pack's term lists, and
-    /// resolve reads a form's subjects there.
-    const REQUIRES: &'static [&'static str] = &["forms"];
+    /// resolve reads a form's subjects there. The working type graph is written as kg nodes
+    /// and edges that link to the forms pack's fields.
+    const REQUIRES: &'static [&'static str] = &["kg", "forms"];
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: Self::NAME,
         statements: crate::schema::OPERATION_SCHEMA_STATEMENTS,
@@ -316,7 +323,7 @@ fn parse_time(raw: &str) -> Result<i64, String> {
     Ok(micros)
 }
 
-fn format_time(micros: i64) -> Value {
+pub(crate) fn format_time(micros: i64) -> Value {
     chrono::DateTime::<chrono::Utc>::from_timestamp_micros(micros)
         .map(|time| json!(time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
         .unwrap_or(Value::Null)
@@ -326,11 +333,11 @@ fn now_us() -> i64 {
     chrono::Utc::now().timestamp_micros()
 }
 
-fn stmt(sql: &str, params: Vec<SqlValue>) -> SqlStatement {
+pub(crate) fn stmt(sql: &str, params: Vec<SqlValue>) -> SqlStatement {
     SqlStatement::new(sql, params)
 }
 
-fn text(value: &str) -> SqlValue {
+pub(crate) fn text(value: &str) -> SqlValue {
     SqlValue::Text(value.to_owned())
 }
 
@@ -338,19 +345,19 @@ fn corrupt(message: impl Into<String>) -> StorageError {
     StorageError::Internal(format!("operation: {}", message.into()))
 }
 
-fn col_text(row: &SqlRow, name: &str) -> StorageResult<String> {
+pub(crate) fn col_text(row: &SqlRow, name: &str) -> StorageResult<String> {
     row.text(name)
         .map(str::to_owned)
         .map_err(|e| corrupt(format!("column {name}: {e}")))
 }
 
-fn col_opt_text(row: &SqlRow, name: &str) -> StorageResult<Option<String>> {
+pub(crate) fn col_opt_text(row: &SqlRow, name: &str) -> StorageResult<Option<String>> {
     row.opt_text(name)
         .map(|value| value.map(str::to_owned))
         .map_err(|e| corrupt(format!("column {name}: {e}")))
 }
 
-fn col_i64(row: &SqlRow, name: &str) -> StorageResult<i64> {
+pub(crate) fn col_i64(row: &SqlRow, name: &str) -> StorageResult<i64> {
     row.i64(name)
         .map_err(|e| corrupt(format!("column {name}: {e}")))
 }
@@ -404,7 +411,7 @@ fn parse_identity(params: &Params, what: &str, value: &Value) -> Result<Identity
 }
 
 /// A definition row read back and checked against the digest it is pinned by.
-fn checked_definition(row: &SqlRow, kind: &str, pinned: &str) -> StorageResult<Vec<u8>> {
+pub(crate) fn checked_definition(row: &SqlRow, kind: &str, pinned: &str) -> StorageResult<Vec<u8>> {
     let bytes = col_bytes(row, "definition_bytes")?;
     let held_kind = col_text(row, "kind")?;
     let held_digest = col_text(row, "digest")?;
@@ -452,23 +459,53 @@ struct Prepared {
 const ITEM_FIELDS_BINDING: &[&str] = &["kind", "key", "observed_at", "slot", "identity"];
 const ITEM_FIELDS_FACT: &[&str] = &["kind", "key", "observed_at", "field", "value", "identity"];
 const ITEM_FIELDS_ACT: &[&str] = &["kind", "key", "observed_at", "step", "identity"];
-const LATER_KINDS: &[&str] = &["document", "observation", "variant", "typing"];
+const ITEM_FIELDS_OBSERVATION: &[&str] = &[
+    "kind",
+    "key",
+    "observed_at",
+    "word",
+    "producer",
+    "identity",
+    "check",
+    "text",
+];
+const LATER_KINDS: &[&str] = &["document", "variant", "typing"];
 
-fn prepare(payload: Payload, key: String, observed_at_us: Option<i64>) -> Prepared {
-    let payload_value = serde_json::to_value(&payload).unwrap_or(Value::Null);
-    let bytes = canonical_json(&payload_value);
-    let digest = digest(&canonical_json(&json!({
-        "payload": payload_value,
-        "observed_at_us": observed_at_us,
-    })));
-    Prepared {
+fn prepare(
+    params: &Params,
+    payload: Payload,
+    key: String,
+    observed_at_us: Option<i64>,
+) -> Result<Prepared, RuntimeError> {
+    let encode_error = |error| params.invalid(format!("could not encode record: {error}"));
+    let payload_value = serde_json::to_value(&payload).map_err(encode_error)?;
+    let bytes = canonical_json(&payload_value)
+        .map_err(encode_error)?
+        .into_bytes();
+    let envelope = Value::Object(Map::from_iter([
+        ("payload".to_owned(), payload_value),
+        (
+            "observed_at_us".to_owned(),
+            observed_at_us.map_or(Value::Null, Value::from),
+        ),
+    ]));
+    let digest = digest(canonical_json(&envelope).map_err(encode_error)?.as_bytes());
+    Ok(Prepared {
         key,
         payload,
         digest,
         bytes,
         observed_at_us,
-    }
+    })
 }
+
+/// Items one `operation.record` call takes. Every item is parsed and checked against the pinned
+/// type before the write unit opens, so this bounds the work and the unit of one call.
+pub(crate) const MAX_RECORD_ITEMS: usize = 1000;
+
+/// Bytes a fact's value may hold, measured as its compact JSON. A fact is stored whole and read
+/// back by every frontier of its operation.
+pub(crate) const MAX_FACT_VALUE_BYTES: usize = 8192;
 
 fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, RuntimeError> {
     let Some(object) = value.as_object() else {
@@ -482,6 +519,7 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
         "binding" => ITEM_FIELDS_BINDING,
         "fact" => ITEM_FIELDS_FACT,
         "act" => ITEM_FIELDS_ACT,
+        "observation" => ITEM_FIELDS_OBSERVATION,
         later if LATER_KINDS.contains(&later) => {
             return Err(params.refused(Refusal::new(
                 "kind_not_available",
@@ -490,7 +528,7 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
         }
         other => {
             return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact or act, got {other:?}"
+                "items[{index}].kind must be binding, fact, act or observation, got {other:?}"
             )))
         }
     };
@@ -528,20 +566,60 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
                 params.invalid(format!("items[{index}]: a binding needs an identity"))
             })?,
         },
-        "fact" => Payload::Fact {
-            field: name("field")?,
-            value: object
+        "fact" => {
+            let field = name("field")?;
+            let value = object
                 .get("value")
                 .cloned()
-                .ok_or_else(|| params.invalid(format!("items[{index}]: a fact needs a value")))?,
-            identity,
-        },
+                .ok_or_else(|| params.invalid(format!("items[{index}]: a fact needs a value")))?;
+            let bytes = serde_json::to_vec(&value)
+                .map_err(|e| params.invalid(format!("items[{index}].value: {e}")))?
+                .len();
+            if bytes > MAX_FACT_VALUE_BYTES {
+                return Err(params.refused(Refusal::new(
+                    "fact_value_too_large",
+                    format!(
+                        "items[{index}].value is {bytes} bytes as JSON; a fact value holds at most {MAX_FACT_VALUE_BYTES}"
+                    ),
+                )));
+            }
+            Payload::Fact {
+                field,
+                value,
+                identity,
+            }
+        }
+        "observation" => {
+            if observed_at_us.is_none() {
+                return Err(
+                    params.invalid(format!("items[{index}]: an observation needs observed_at"))
+                );
+            }
+            let check = match object.get("check") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(name("check")?),
+            };
+            let text = match object.get("text") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return Err(params.invalid(format!("items[{index}].text must be a string")))
+                }
+            };
+            Payload::Observation {
+                word: name("word")?,
+                producer: name("producer")?,
+                identity,
+                check,
+                text,
+            }
+        }
         _ => Payload::Act {
             step: name("step")?,
             identity,
         },
     };
-    Ok(prepare(payload, key, observed_at_us))
+    prepare(params, payload, key, observed_at_us)
 }
 
 /// Checks an item against the pinned type before the unit opens.
@@ -558,7 +636,74 @@ fn check_item(params: &Params, loaded: &Loaded, item: &Prepared) -> Result<(), R
                 )));
             }
         }
-        Payload::Fact { .. } => {}
+        Payload::Fact {
+            field,
+            value,
+            identity,
+        } => {
+            // A type that declares its facts takes a fact only about a declared field and
+            // subject, with a value of the declared JSON type (ADR-222 A4.2). A fact about an
+            // identity is matched to its slot inside the unit, against the bindings read there.
+            if let Some(facts) = &loaded.definition.facts {
+                let id = &loaded.definition.id;
+                if !facts.iter().any(|fact| fact.field == *field) {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_fact_field",
+                        format!("{}: {id} declares no fact {field}", item.key),
+                    )));
+                }
+                if identity.is_none() {
+                    let Some(fact) = facts
+                        .iter()
+                        .find(|fact| fact.field == *field && fact.slot.is_none())
+                    else {
+                        return Err(params.refused(Refusal::new(
+                            "unknown_fact_field",
+                            format!(
+                                "{}: {id} declares {field} only about {}, so the fact names the identity it is about",
+                                item.key,
+                                declared_subjects(facts, field)
+                            ),
+                        )));
+                    };
+                    fact.check_value(&item.key, value)
+                        .map_err(|refusal| params.refused(refusal))?;
+                }
+            }
+        }
+        Payload::Observation { word, check, .. } => {
+            let definition = &loaded.definition;
+            if !definition.status_words.iter().any(|held| held == word) {
+                return Err(params.refused(Refusal::new(
+                    "unknown_status_word",
+                    format!(
+                        "{}: {} declares no status word {word:?}",
+                        item.key, definition.id
+                    ),
+                )));
+            }
+            if let Some(check) = check {
+                let Some(declared) = definition.check(check) else {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_check",
+                        format!(
+                            "{}: {} declares no check {check:?}",
+                            item.key, definition.id
+                        ),
+                    )));
+                };
+                if !declared.results.iter().any(|result| result == word) {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_check_result",
+                        format!(
+                            "{}: {word:?} is not a result of check {check:?}, whose results are {}",
+                            item.key,
+                            declared.results.join(", ")
+                        ),
+                    )));
+                }
+            }
+        }
         Payload::Act { step, identity } => {
             let Some(step_type) = loaded.step_types.get(step) else {
                 return Err(params.refused(Refusal::new(
@@ -610,6 +755,10 @@ impl OperationPack {
         check_terms(&params, &document.operation_types, registry, token).await?;
         check_value_types(&params, &document, &fields)?;
         check_places(&params, &document, registry, token).await?;
+        crate::graph_write::check_document(&self.runtime, token, &document)
+            .await?
+            .map_err(|refusal| params.refused(refusal))?;
+        let targets = crate::graph_write::targets(&document);
         let now = now_us();
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
@@ -671,7 +820,12 @@ impl OperationPack {
             })
         });
         let out = self.runtime.sql().atomic_unit(op).await?;
-        unit_value(out, &verb)
+        let mut reply = unit_value(out, &verb)?;
+        // The publish has committed and stands whatever the graph write does (A2.10).
+        reply["graph"] = Value::Array(
+            crate::graph_write::write_graphs(&self.runtime, registry, token, &targets).await,
+        );
+        Ok(reply)
     }
 
     /// The step types a document names by id and version that are already published in
@@ -823,6 +977,7 @@ impl OperationPack {
             .enumerate()
             .map(|(index, (slot, identity))| {
                 prepare(
+                    &params,
                     Payload::Binding {
                         slot: slot.clone(),
                         identity: identity.clone(),
@@ -831,7 +986,7 @@ impl OperationPack {
                     None,
                 )
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let verb = params.verb.clone();
         let (unit_id, unit_ns, unit_def_ns, unit_type_id) = (
             operation_id.clone(),
@@ -923,7 +1078,7 @@ impl OperationPack {
         let identity = parse_identity(&params, "identity", &identity_value)?;
         let observed_at_us = params.time("observed_at")?;
         let payload = Payload::Binding { slot, identity };
-        let mut item = prepare(payload, String::new(), observed_at_us);
+        let mut item = prepare(&params, payload, String::new(), observed_at_us)?;
         item.key = match params.opt_str("key")? {
             Some(key) => key,
             None => format!("bind:{}", item.digest),
@@ -943,11 +1098,20 @@ impl OperationPack {
     async fn record(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
         let operation_id = params.str("operation")?;
         let items = match params.opt_value("items") {
-            Some(Value::Array(items)) if !items.is_empty() => items.clone(),
+            Some(Value::Array(items)) if !items.is_empty() => items,
             Some(Value::Array(_)) => return Err(params.invalid("items must not be empty")),
             Some(_) => return Err(params.invalid("items must be an array")),
             None => return Err(params.invalid("items is required")),
         };
+        if items.len() > MAX_RECORD_ITEMS {
+            return Err(params.refused(Refusal::new(
+                "too_many_items",
+                format!(
+                    "operation.record was given {} items; one call takes at most {MAX_RECORD_ITEMS}",
+                    items.len()
+                ),
+            )));
+        }
         let prepared = items
             .iter()
             .enumerate()
@@ -1066,6 +1230,8 @@ impl OperationPack {
             .iter()
             .map(|(name, step_type)| (name.clone(), step_type.by.clone()))
             .collect();
+        let facts = loaded.definition.facts.clone();
+        let type_id = loaded.definition.id.clone();
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
         let unit_id = loaded.operation_id.clone();
@@ -1074,23 +1240,28 @@ impl OperationPack {
             Box::pin(async move {
                 let rows = writer
                     .query_all(stmt(
-                        include_str!("../sql/records-for-operation.sql"),
+                        include_str!("../sql/bindings-for-append.sql"),
                         vec![text(&unit_id)],
                     ))
                     .await?;
                 let mut bound: HashMap<String, Vec<String>> = HashMap::new();
-                for row in &rows {
-                    if col_text(row, "kind")? != "binding" {
-                        continue;
-                    }
+                for row in rows {
                     let payload: Payload =
-                        serde_json::from_slice(&col_bytes(row, "payload_bytes")?)
+                        serde_json::from_slice(&col_bytes(&row, "payload_bytes")?)
                             .map_err(|e| corrupt(format!("record payload: {e}")))?;
                     if let Payload::Binding { slot, identity } = payload {
                         bound.entry(slot).or_default().push(identity.reference());
                     }
                 }
-                let mut next = rows.len() as i64 + 1;
+                let Some(SqlValue::Integer(mut next)) = writer
+                    .query_scalar(stmt(
+                        include_str!("../sql/next-record-sequence.sql"),
+                        vec![text(&unit_id)],
+                    ))
+                    .await?
+                else {
+                    return Err(corrupt("expected an integer record sequence"));
+                };
                 let mut recorded = Vec::with_capacity(items.len());
                 for item in &items {
                     let held = writer
@@ -1160,7 +1331,46 @@ impl OperationPack {
                                 ));
                             }
                         }
-                        Payload::Act { .. } | Payload::Fact { .. } => {}
+                        Payload::Fact {
+                            field,
+                            value,
+                            identity: Some(identity),
+                        } => {
+                            if let Some(facts) = &facts {
+                                let reference = identity.reference();
+                                let matched: Vec<&FactField> = facts
+                                    .iter()
+                                    .filter(|fact| {
+                                        fact.field == *field
+                                            && fact.slot.as_ref().is_some_and(|slot| {
+                                                bound
+                                                    .get(slot)
+                                                    .is_some_and(|held| held.contains(&reference))
+                                            })
+                                    })
+                                    .collect();
+                                if matched.is_empty() {
+                                    return Err(refuse(
+                                        &unit_verb,
+                                        Refusal::new(
+                                            "unknown_fact_field",
+                                            format!(
+                                                "{}: {reference} is not bound to a slot {type_id} declares {field} about; it declares it about {}",
+                                                item.key,
+                                                declared_subjects(facts, field)
+                                            ),
+                                        ),
+                                    ));
+                                }
+                                for fact in matched {
+                                    fact.check_value(&item.key, value)
+                                        .map_err(|refusal| refuse(&unit_verb, refusal))?;
+                                }
+                            }
+                        }
+                        Payload::Act { .. }
+                        | Payload::Fact { .. }
+                        | Payload::Observation { .. } => {}
                     }
                     insert_record(&mut *writer, &unit_id, &namespace, next, item, now).await?;
                     recorded.push(json!({"key": item.key, "sequence": next, "replayed": false}));
@@ -1213,7 +1423,7 @@ impl OperationPack {
             ))
             .await?;
         drop(reader);
-        let mut records: Vec<(i64, i64, Payload)> = Vec::with_capacity(rows.len());
+        let mut records: Vec<(i64, Applied)> = Vec::with_capacity(rows.len());
         for row in &rows {
             let observed = col_i64(row, "observed_at_us")?;
             let recorded = col_i64(row, "recorded_at_us")?;
@@ -1225,29 +1435,49 @@ impl OperationPack {
                 .map_err(|e| {
                     RuntimeError::Internal(format!("operation {operation_id}: record payload: {e}"))
                 })?;
-            records.push((time, col_i64(row, "sequence")?, payload));
+            records.push((
+                time,
+                Applied {
+                    sequence: col_i64(row, "sequence")?,
+                    observed_us: observed,
+                    payload,
+                },
+            ));
         }
-        records.sort_by_key(|(time, sequence, _)| {
+        records.sort_by_key(|(time, record)| {
             if by_recorded {
-                (*sequence, 0)
+                (record.sequence, 0)
             } else {
-                (*time, *sequence)
+                (*time, record.sequence)
             }
         });
-        let applied: Vec<Payload> = records.into_iter().map(|(_, _, payload)| payload).collect();
+        let applied: Vec<Applied> = records.into_iter().map(|(_, record)| record).collect();
+        let as_of_us = as_of.unwrap_or_else(now_us);
+        let evaluate_with = |places: &Places| {
+            evaluate(
+                &loaded.definition,
+                &loaded.step_types,
+                places,
+                &applied,
+                &loaded.opened_by,
+                group_by,
+                as_of_us,
+            )
+            .map_err(|message| {
+                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+            })
+        };
+        // The forms pack is read only for the inputs the records leave missing. With none
+        // missing nothing is read, and the view evaluated without places is the answer.
+        let unplaced = evaluate_with(&Places::new())?;
+        let missing = missing_sought(&unplaced);
         let (places, source_order, form_revisions) =
-            self.read_places(&loaded, registry, token).await?;
-        let mut view = evaluate(
-            &loaded.definition,
-            &loaded.step_types,
-            &places,
-            &applied,
-            &loaded.opened_by,
-            group_by,
-        )
-        .map_err(|message| {
-            RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-        })?;
+            self.read_places(&loaded, missing, registry, token).await?;
+        let mut view = if places.is_empty() {
+            unplaced
+        } else {
+            evaluate_with(&places)?
+        };
         if let Value::Object(map) = &mut view {
             map.insert("operation_id".to_owned(), json!(loaded.operation_id));
             map.insert("namespace".to_owned(), json!(loaded.namespace));
@@ -1295,18 +1525,18 @@ impl OperationPack {
         Ok(decisions)
     }
 
-    /// Where each input the type may find missing can be found (ADR-222 A1.4), all read in the
+    /// Where each input the frontier finds missing can be found (ADR-222 A1.4), all read in the
     /// namespace that publishes the type: its newest source order, the lines that state each
     /// sought field and its parent fields in the forms pack, and the slot each subject of those
-    /// lines fills by A1.3. Returns
+    /// lines fills by A1.3. Nothing is read when nothing is sought. Returns
     /// the places by (field, slot), the source order read and the form revisions read.
     async fn read_places(
         &self,
         loaded: &Loaded,
+        sought: BTreeSet<(String, Option<String>)>,
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<(Places, Value, Vec<Value>), RuntimeError> {
-        let sought = sought_inputs(&loaded.definition, &loaded.step_types);
         if sought.is_empty() {
             return Ok((Places::new(), Value::Null, Vec::new()));
         }
@@ -1789,7 +2019,7 @@ impl OperationPack {
 }
 
 /// A read of the forms pack, made as the caller.
-async fn forms_read(
+pub(crate) async fn forms_read(
     registry: &VerbRegistry,
     token: &NamespaceToken,
     verb: &str,
@@ -2140,7 +2370,28 @@ async fn held_same(
             ),
         ));
     }
+    // Names in vocabularies are not in the published bytes, so the same digest can come with
+    // other names. A version keeps the names it was published with (A2.10).
+    let held_source = col_opt_text(&row, "source_bytes")?.unwrap_or_default();
+    if source_names(stored.kind, &stored.source) != source_names(stored.kind, &held_source) {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "version_conflict",
+                format!(
+                    "{} v{} is published with other names in vocabularies; publish a new version to name it otherwise",
+                    stored.id, stored.version
+                ),
+            ),
+        ));
+    }
     Ok(true)
+}
+
+fn source_names(kind: &str, source: &str) -> Vec<crate::graph::NameSpec> {
+    serde_json::from_str::<Value>(source)
+        .map(|source| crate::graph::names_in_source(kind, &source))
+        .unwrap_or_default()
 }
 
 async fn insert_record(
