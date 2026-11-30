@@ -77,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Writer attempt logging allows up to 64 MiB of `writer_attempt` rows in each
   freshly created regular sink file. Loss summaries include omitted attempts, and
   graceful close attempts to write any pending summary (#6770).
+- Field-limited Knowledge vector purges seek each distinct model-key spelling once on the
+  provenance primary key, then delete same-namespace provenance using indexed model and
+  subject keys (#6781, #6801).
 
 ### Breaking (Rust crates)
 
