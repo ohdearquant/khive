@@ -49,8 +49,9 @@ pub(super) fn endpoints(
     ))
 }
 
-/// Validate a relation edit using the stored edge namespace and the original
-/// caller scope for policy diagnostics.
+/// Validate a relation edit. For the supersede target rule the stored edge
+/// namespace is the write namespace, and the original caller scope decides
+/// whether the caller owns the target's namespace, so both decide admission.
 pub(super) fn validate_updated_relation(
     read_scope: &NamespaceToken,
     edge: &Edge,
