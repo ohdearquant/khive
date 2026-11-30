@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state a parent of the field. The frontier names the source order and the form revisions it read.
   `operation.define` publishes a `source_order` (`version`, `places`) and refuses a place that is
   not a loaded document type or system (ADR-222 Amendments 1 and 2).
+- `operation.frontier` reports which rule and alternative activated a step, with the record
+  sequences that support it. The evidence appears on the step row and its owed acts (#6894).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision
