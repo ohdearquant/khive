@@ -1390,3 +1390,73 @@ Two-stage fusion intentionally limits cross-engine consensus to its effect on th
 **MAY NOT:** resolve an omitted strategy from anything but the declared configured default; substitute linear blending for weighted RRF; reinterpret `Weighted`; drop or shift arm weights; broadcast unlabelled vectors; use HashMap iteration as weight order; silently replace providers or accept unused config; move pack policy into the executor; create a new embedder crate; remove restored surfaces; claim knowledge fan-out before paired indexing/readiness; silently change physical space identity.
 
 **VERIFY BY:** the acceptance matrix above plus source/wire migration examples and a production call path through the restored strategy runtime entry point. Proposed status persists until architectural sign-off; implementation passing tests is not substitute ratification.
+
+## Amendment 6 (2026-11-28): output width for a configured embedding engine
+
+**Status:** Proposed.
+
+This amendment extends Proposed Amendment 5's engine binding.
+It addresses [#6680](https://github.com/ohdearquant/khive/issues/6680). It specifies how the existing
+`[[engines]].dims` selects the output width of a variable-width model and how a reduced width
+identifies a distinct engine. Amendment 5's other decisions retain their proposed status.
+
+### Configuring and naming a width
+
+Use the existing model name and optional `dims`. Omitting `dims` or specifying the native width
+selects the existing native service and the same byte-for-byte engine identifier, storage key and
+stored index. For a supported reduced width, resolve built-in aliases first, then form the identifier
+`<canonical-model>@<width>`, with the effective width written in decimal without leading zeroes.
+The same model name may appear twice with distinct effective widths. For example:
+
+```toml
+[[engines]]
+name = "embeddinggemma-2"
+
+[[engines]]
+name = "embeddinggemma-2"
+dims = 256
+```
+
+The two peer identifiers are `embeddinggemma-2` and `embeddinggemma-2@256`. The qualified form
+identifies the configured peer in lookup, explicit selection and result provenance. Configuration
+uses `dims` as its sole width selector. Detect duplicate effective identities after resolving aliases
+and the native width. Reject distinct identities that resolve to the same physical key under the
+existing sanitizer, including collisions with custom provider names. Check the binding of any
+existing index before reuse.
+
+For a reduced-width built-in, use `ModelConfig::try_new(model, Some(width))` and
+`NativeEmbeddingService::with_model_config` from the pinned `lattice-embed 0.15.0`. Its
+EmbeddingGemma 2 model supports 32 through 768 dimensions, inclusive. Keep the native constructor
+for an omitted or explicit native width, including fixed-width models. A provider whose contract
+only advertises a fixed width keeps its dimension assertion. During configuration binding, refuse
+an unsupported request with the engine name and requested width before opening or changing an
+index. The previously rejected reduced-width configuration gains this meaning. Existing valid
+native configurations keep their results.
+
+### Storage and retrieval
+
+Use the effective identity and dimension for provider and embedding cache selection, writes,
+persisted index binding, reads and per-engine fusion provenance. A new reduced-width index
+receives vectors produced by the configured service, including its role-specific query and
+document processing. Its `dimensions()` and the length of each stored vector agree. Each peer
+searches its own space. Check identity and dimensions before similarity scoring or fusion.
+The two ranked result sets may contribute separate arms to rank fusion. Reordering peers preserves
+both bindings. Loading the configuration never starts a reindex, migrates a native index, or
+downloads weights.
+
+### Acceptance for Amendment 6
+
+1. Use already provisioned EmbeddingGemma 2 weights, the same text and retrieval role. Obtain real
+   native and 256-wide outputs. Compare the reduced vector against the leading 256 native coordinates
+   after L2 normalization within the provider's floating-point tolerance. Persist it and read back
+   256 coordinates from the reduced-width index. Repeat for query and document roles.
+2. Start from a populated native index. Omitted and explicit native width resolve to its original
+   name and key and retrieve its original rows, including after restart. Enabling both widths and
+   reversing their order preserves the original and creates a distinct address for new vectors.
+   Exercise the same text in both orders through the cache. Verify dimensions, index binding and
+   each ranked arm's origin. Deliberately supply the other peer's vector and require refusal
+   before similarity evaluation or fusion.
+3. Refuse a below-minimum or over-native width, a non-native width for a fixed-width provider,
+   a duplicate alias/native pair and a sanitized-key collision. Identify the offending engine.
+   Preserve existing index data across all refusals. Run the comparison on locally available
+   weights, with index population explicit and downloads disabled.
