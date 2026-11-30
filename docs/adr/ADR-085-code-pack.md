@@ -3334,9 +3334,12 @@ neither protected sample establishes an identity match:
 A refusal before an OS descriptor opens releases any reservation and consumes zero occupants.
 A transiently unreadable sample still spends a slot for the life of the process. Exhausting the
 map budget refuses further opens of that map before the OS open until process restart. Exhausting
-the process budget applies that refusal across maps. After the protected-identity check excludes an alias, a later
-refusal closes the descriptor and consumes no quarantine slot. Closing it is safe for protected
-locks because the descriptor refers to a different file.
+the process budget applies that refusal across maps; under Amendment 13's worker model, each
+worker's process budget covers its one map. The protected-identity check compares the device and
+inode read from the held descriptor with both protected samples, and an open descriptor keeps that
+identity until it closes. After that check excludes an alias, a later refusal closes the descriptor
+and consumes no quarantine slot. Closing it is safe for protected locks because the descriptor
+refers to a different file.
 
 ### Acceptance for Amendment 18
 
