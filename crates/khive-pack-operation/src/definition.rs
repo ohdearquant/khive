@@ -308,6 +308,10 @@ pub(crate) struct FactField {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
     pub json_type: JsonType,
+    /// The steps the fact is recorded after (ADR-222 A7.1): an act of each comes before it.
+    /// `operation.check` reads it; the frontier does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Vec<String>>,
 }
 
 impl FactField {
@@ -1784,6 +1788,46 @@ fn compile_requirement(
     })
 }
 
+/// The steps a facts entry is recorded after (ADR-222 A7.1): each a step of the type, named once,
+/// and at least one.
+fn check_fact_after(scope: &Scope<'_>, fact: &FactField, after: &[String]) -> Result<(), Refusal> {
+    let type_id = scope.type_id;
+    if after.is_empty() {
+        return Err(Refusal::new(
+            "invalid_document",
+            format!(
+                "{type_id}: facts gives {} about {} an empty after; leave it out",
+                fact.field,
+                fact.subject()
+            ),
+        ));
+    }
+    let mut named = BTreeSet::new();
+    for step in after {
+        if !scope.steps.contains_key(step.as_str()) {
+            return Err(Refusal::new(
+                "unknown_step",
+                format!(
+                    "{type_id}: facts records {} about {} after step {step}, which the type does not declare",
+                    fact.field,
+                    fact.subject()
+                ),
+            ));
+        }
+        if !named.insert(step.as_str()) {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!(
+                    "{type_id}: facts records {} about {} after step {step} twice",
+                    fact.field,
+                    fact.subject()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The facts a type declares (ADR-222 A4.1), and every fact the type itself reads or writes
 /// found among them (A4.3): the fact terms of its rules, those its steps' `activated_by` and
 /// `unless` compile to included, the fact terms of its requirements, and what its steps, pinned
@@ -1831,6 +1875,9 @@ fn check_facts(
                     fact.subject()
                 ),
             ));
+        }
+        if let Some(after) = &fact.after {
+            check_fact_after(scope, fact, after)?;
         }
     }
     let check = |place: &str, field: &str, slot: Option<&str>| -> Result<(), Refusal> {

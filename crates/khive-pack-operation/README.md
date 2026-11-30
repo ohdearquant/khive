@@ -30,6 +30,16 @@ supplier. A step every rule skips is bypassed, and the steps after it wait on wh
 An act on a step whose required slot nobody has bound is refused as `act_slot_unbound`; a
 binding earlier in the same call counts.
 
+`operation.check` reads, as of a time, what is out of order in an operation's records. A facts
+entry may name `after: [step, ...]`, the steps of the type its fact is recorded after. A fact
+recorded before an act of such a step is a `fact_before_step` finding, which names the fact, the
+step and the step's earliest act not voided, or `null` when it has none. The fact is compared with
+each asked unit of the step, or only with its own identity's unit when it is about an identity
+bound to the slot the step is asked per; a unit a rule skips or does not activate is not
+compared. `operation.define` refuses a step in `after` that the type does not declare
+(`unknown_step`), and an empty list or a step named twice (`invalid_document`). The frontier
+reports no finding.
+
 A slot may name the kind and role of what fills it, with an optional qualifier, or be defined by
 a relation to another slot (`defined_by: {relation, slot}`), such as the party that owns what is
 in slot `parcel`. Kinds, roles and relations are the forms pack's terms: the operation pack is
@@ -68,5 +78,6 @@ the decision is named as lapsed; when its subject is gone, the decision is liste
 | `operation.bind` | one binding |
 | `operation.record` | bindings, facts and acts |
 | `operation.frontier` | nothing |
+| `operation.check` | nothing |
 | `operation.resolve` | nothing |
 | `operation.decide` | one decision |
