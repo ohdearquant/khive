@@ -1130,6 +1130,22 @@ fn install_authorizer(conn: &Connection) {
     .unwrap();
 }
 
+/// The predicate `restore_memory_preimage` appends to a memory note's restore,
+/// with the stored-reference expression read from its source constant.
+fn restore_memory_preimage(version: usize) -> String {
+    let source =
+        std::fs::read_to_string(root().join("khive-runtime/src/operations/supersede_scope.rs"))
+            .unwrap();
+    let marker = "const STORED_SUPERSEDE_TEXT: &str = \"";
+    let start = source
+        .find(marker)
+        .expect("STORED_SUPERSEDE_TEXT is declared")
+        + marker.len();
+    let len = source[start..].find("\";").unwrap();
+    let text = &source[start..start + len];
+    format!(" AND version=?{version} AND {text} IS ?{}", version + 1)
+}
+
 fn version(conn: &Connection) -> i64 {
     conn.query_row("SELECT version FROM notes WHERE id=?1", [ID], |row| {
         row.get(0)
@@ -1152,7 +1168,13 @@ fn note_version_production_writers_never_assign_version() {
                 .replace("{p7}", "7")
                 .replace("{where_clause}", "WHERE namespace='local'")
         } else if owner == "restore_note" {
-            sql.replace("{key_clause}", "")
+            // A memory note's restore appends the stored-reference recheck and
+            // every other kind appends nothing, so both statements must parse.
+            let plain = sql.replace("{key_clause}", "");
+            let memory = plain.replace("{memory_preimage}", &restore_memory_preimage(6));
+            conn.prepare(&memory)
+                .unwrap_or_else(|e| panic!("{file}::{owner}: {e}\n{memory}"));
+            plain.replace("{memory_preimage}", "")
         } else {
             sql
         };
@@ -1308,8 +1330,17 @@ fn note_version_one_real_writer_per_file_advances_exactly_once() {
             CURATION => conn.execute(sql, params![200_i64, "local", ID]),
             CREATE => conn.execute(sql, params!["census/key", ID, "local", "memory"]),
             OPERATIONS => conn.execute(
-                &sql.replace("{key_clause}", ""),
-                params!["active", 200_i64, ID, "local", "memory"],
+                &sql.replace("{key_clause}", "")
+                    .replace("{memory_preimage}", &restore_memory_preimage(6)),
+                params![
+                    "active",
+                    200_i64,
+                    ID,
+                    "local",
+                    "memory",
+                    1_i64,
+                    rusqlite::types::Null
+                ],
             ),
             MESSAGE => conn.execute(sql, params!["census/key", ID, "local"]),
             GUARDED_PATCH => {
