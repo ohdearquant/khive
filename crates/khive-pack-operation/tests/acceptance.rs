@@ -593,6 +593,66 @@ async fn publishing_is_immutable_per_version() {
 }
 
 #[tokio::test]
+async fn an_act_waits_for_its_required_slot_to_be_bound() {
+    let store = Store::new();
+    store.defined().await;
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            json!({"type": "joint-filing", "bindings": {"preparer": person(PREPARER)}}),
+        )
+        .await;
+    let operation = opened["operation_id"].as_str().expect("id").to_owned();
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [act("sign-a1", "sign", Some("a1"))]}),
+        )
+        .await;
+    assert!(refused.contains("act_slot_unbound"), "{refused}");
+    assert!(refused.contains("applicant"), "{refused}");
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [act("issue-r", "issue", None)]}),
+        )
+        .await;
+    assert!(refused.contains("act_slot_unbound"), "{refused}");
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_ne!(status(&frontier, "sign"), "done", "{frontier}");
+    assert_ne!(status(&frontier, "issue"), "done", "{frontier}");
+
+    // A binding earlier in the same call counts, and the act after it lands.
+    let recorded = store
+        .record(
+            &operation,
+            json!([
+                {"kind": "binding", "key": "b-a1", "slot": "applicant", "identity": person("a1")},
+                act("sign-a1", "sign", Some("a1")),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        recorded["recorded"].as_array().expect("recorded").len(),
+        2,
+        "{recorded}"
+    );
+    assert_eq!(recorded["recorded"][1]["replayed"], false, "{recorded}");
+    // The slot the act is asked of is the one that must be bound: preparer is, so request lands.
+    store
+        .record(
+            &operation,
+            json!([act("request-p", "request", Some(PREPARER))]),
+        )
+        .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(status(&frontier, "request"), "done", "{frontier}");
+}
+
+#[tokio::test]
 async fn acts_name_an_identity_bound_to_their_slot() {
     let store = Store::new();
     let operation = store.opened().await;
