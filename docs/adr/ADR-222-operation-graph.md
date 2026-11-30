@@ -1718,3 +1718,376 @@ It lands as three pull requests after item 4, in this order.
 - `duplicate_gap_code` for one code with two parties, given once on a pinned step type and once on
   the operation type, and for two different codes on one selector.
 - One arm per other new refusal code, `conflict` included.
+
+## Amendment 6 (2026-11-30): item 5d, `hold` and `require`
+
+Serves build item 5d, which A5.4 deferred to this amendment. #6894 section 1.6 names the actions a
+rule may take, "the action is one of activate, skip, hold for a person, require", and gives no
+behaviour for the last two. Its section 4 has no acceptance row for either. This amendment states
+what a held step and a required step show (A6.1 to A6.4), and adds two acceptance rows of its own
+(A6.5). It changes no sentence of the sections above.
+
+### A6.1 The two rule shapes
+
+A `hold` rule is section 4's record with action `hold`: `{step, action: hold, owner, when,
+unless?, citation?, status}`. Its `owner` is required, because #6894 asks for the step to be held
+for a person, and the frontier must name that person. `define` refuses a `hold` rule without an
+owner (`missing_owner`). The owner is an opaque reference, as for the other actions.
+
+A `require` rule is `{step, action: require, requirement, when?, unless?, citation?, owner?,
+status}`. `requirement` names a requirement of the operation type (A3.2). A `require` rule given
+without `when` compiles to one empty conjunction, which always holds, so it fires whenever its
+`unless` does not. `define` refuses:
+
+- a `requirement` the type does not give (`unknown_requirement`);
+- a `require` rule without `requirement`, and a `requirement` on a rule of any other action
+  (`misplaced_requirement`).
+
+### A6.2 Which rule decides a unit
+
+Rules on a step are read per unit, as section 4 and A5.1 read them. When rules of several actions
+fire for one unit, they are taken in this order: skip, hold, require, activate.
+
+- A firing `skip` rule leaves the unit not asked, as today. No other rule on it is shown.
+- Otherwise activation decides whether the unit is asked, as today. `hold` and `require` never ask
+  a unit that is not asked.
+- For an asked unit with no act, a firing `hold` rule holds it (A6.3). Without one, a firing
+  `require` rule whose requirement does not hold for the unit holds it back (A6.4). Of several
+  firing rules of one action, the first declared is the one reported.
+- An `activated` record stays on the unit, whichever item it gives.
+
+A unit whose slot is unbound gives `slot_unbound`, as today, and neither action is read for it.
+
+### A6.3 Hold
+
+A held unit gives `act_blocked` in place of `act_owed`. The item gains `held_by: {rule,
+alternative, records, owner}`. `rule`, `alternative` and `records` are as section 4 gives them for
+`activated`, and `owner` is the rule's owner. When the step's predecessors are not all done, the
+item also carries `waits_on`, as today.
+
+No status word is added. A step reads `blocked` when every asked unit without an act is held, held
+back (A6.4) or waiting on a predecessor; otherwise it reads as today. A repeating step with one
+applicant held and one not gives `act_blocked` for the first and `act_owed` for the second, and its
+row reads `owed`. A held step is not done, so the steps after it wait on it, as on any step not
+done. `group_by` puts a held item under `{owner: <owner>}`, beside any `waits_on` suppliers.
+
+A hold is not a refusal. `record` keeps an act on a held unit, and the act counts: the unit is done,
+as an act on a blocked step is today. Measurement reports it: `conform` (section 12) lists such an
+act as the departure `done_while_held`, naming the rule. Until `conform` is built, the act is kept
+and counted, and nothing else reports it.
+
+### A6.4 Require
+
+A firing `require` rule reads its requirement for the unit, matched as below. When the requirement
+gives `requirement_unmet`, `requirement_unknown` or `fact_stale` for the matched unit, the step's
+unit is held back. It gives `act_blocked` in place of `act_owed`, and the item gains `required_by:
+{rule, alternative, records, requirement, level, items}`. `items` lists the requirement's items for
+the matched unit, as A3.2 gives them, `refreshed_by` included.
+
+- Every level holds a step back. `level` is returned so that a caller can sort, and `advisory` is
+  not a pass.
+- A stale fact alone holds a step back, though its value holds. The `fact_stale` item under `items`
+  names the read step that releases it under `refreshed_by`.
+- The requirement's own items are still given, as A3.2 says. `required_by` adds to them and
+  replaces none.
+
+A requirement unit is matched to a step unit as follows:
+
+- A requirement without `per` has one unit, which applies to every unit of the step.
+- A requirement whose `per` is the step's `by` slot is read for the same identity.
+- A requirement whose `per` is another repeating slot holds for the step only when it holds for
+  every identity bound there. One that does not holds back every unit of the step, and `items`
+  names each identity.
+
+### A6.5 Acceptance rows added here
+
+15. A `hold` rule on "issue the permit", with owner `planning-officer`, fires on a recorded
+    objection observation. The frontier gives `act_blocked` with `held_by` naming the rule,
+    alternative 0, the observation's sequence and the owner. The step reads `blocked`, and grouped by
+    supplier the item sits under the owner. After an observation that meets the rule's `unless`, the
+    step is owed. An act recorded while the hold fires is kept and counts.
+16. A `require` rule on "issue the permit" names the hard lien requirement, whose `max_age` is
+    `P30D`. With no lien fact, it gives `act_blocked` whose `required_by.items` holds
+    `requirement_unknown`. With a holding fact observed 31 days before the as-of time, `items` holds
+    `fact_stale` alone, with `refreshed_by` naming the read step. With a holding fact observed the
+    day before, the step is owed. With the requirement's level `advisory`, the first two reads are
+    unchanged.
+
+### A6.6 Digests, admission and landing
+
+No verb is added. `action` gains `hold` and `require`, and a rule's `requirement` is left out of the
+bytes when absent, so a type whose rules only activate or skip keeps its digest. The new refusal
+codes are `missing_owner` and `misplaced_requirement`, and `unknown_requirement` gains a second use.
+The new item fields are `held_by` and `required_by`. The working graph gains no node or edge.
+
+It lands as 5d, one pull request after 5c. Arms:
+
+- Rows 15 and 16 above.
+- Precedence. Firing `skip` and `hold` rules on one unit: not asked, with no `held_by`. Firing
+  `hold` and `require` rules: `held_by` alone. An `activate` rule that does not fire, beside a
+  firing `hold`: not asked.
+- Per unit. Two applicants, a `hold` rule premised on a fact about the applicant, recorded for one
+  of them: `act_blocked` for that one and `act_owed` for the other, and the step reads `owed`.
+- Matching. A `require` rule on a step asked per applicant, naming a requirement `per` the applicant
+  that fails for one applicant: that applicant's unit alone is held back. The same requirement
+  without `per`, failing: both units are held back.
+- An act recorded on a held unit makes the step done.
+- One arm per new refusal code, `unknown_requirement` on a rule included, and the digest arm of
+  A4.5.
+
+## Amendment 7 (2026-11-30): item 11, `operation.check` and the order of a fact after a step
+
+Serves #6892 section 4.9 row 10:
+
+> | 10 | C, eligibility fact dated before the consent act | a finding from `operation.check`; the
+> frontier is unchanged |
+
+and the sentence of its section 4.8 that row 10 rests on, for fixture C:
+
+> a precondition that the consent is signed _before_ any eligibility fact is recorded (a
+> precondition over time, checked from `observed_at`)
+
+The issue calls this order a precondition. It is declared on the fact entry of A4.1 (A7.1) and not
+as a precondition term, because a precondition term is read by the frontier and changes it, and
+row 10 requires the frontier unchanged. This amendment adds the verb `operation.check` for one
+operation (A7.2), the one finding row 10 asks for (A7.3), and states that the frontier does not
+read it (A7.4). It changes no sentence of the sections above.
+
+### A7.1 Declaring the order
+
+An entry of `facts` (A4.1) may give `after`, a list of steps of the operation type. It states that
+the fact is recorded only after an act of each named step. The measure is the act, as the issue's
+"signed before" says, and not the step being done. `define` refuses a step the type does not
+declare (`unknown_step`), and an empty list or one naming a step twice (`invalid_document`).
+Because `after` sits on a `facts` entry, only a type that gives `facts` can declare it.
+
+### A7.2 The verb
+
+`operation.check(operation, as_of?, basis?)` reads one operation and returns `findings`, a list.
+It writes nothing. As every `operation.*` read does, it filters by the token's visible namespaces
+(section 10), and `as_of` and `basis` are read as section 9 reads them for `frontier`.
+
+The findings list is open, and each finding's `kind` tells it apart from the others. This amendment
+defines one kind (A7.3). It does not define the whole verb. Section 4.4 of #6892 names four more
+kinds, and each is still owed:
+
+- conflicts and must-match failures, which row 11 of section 4.9 tests, in item 11;
+- values outside a domain and placeholder values on required lines, which no row of section 4.9
+  tests, in item 11, whose pull request for them adds one acceptance row each.
+
+Section 8's `operation.check(type=..., mode="sources")` is a second form of the same verb, read
+over a type, and item 6 builds it. The two forms are told apart by `operation` and `type`. Until
+item 6 lands, a call that gives `type` is refused (`invalid_params`), and a call that gives both is
+refused the same way after it.
+
+### A7.3 The finding `fact_before_step`
+
+"Dated" in row 10 is read as the fact's observed time (section 9), never as a date inside the
+fact's value: `json_type` has no date type, and A4.1 rules out a schema language.
+
+For each applying fact record on a field whose entry gives `after`, and for each step that `after`
+names, the fact is compared with the step's units in section 9's order under the read's basis:
+observed time and then sequence under `basis="observed"`, sequence alone under
+`basis="recorded"`.
+
+- Which units. A fact about an identity bound to the slot the step is asked per is compared with
+  that identity's unit. Any other fact, about the operation or about another slot, is compared with
+  every asked unit of the step. A unit that a rule skips or does not activate is not compared.
+- In order. The fact is in order for a unit when an applying, non-void act of that unit comes
+  before it. An inferred unit (A3.5) is compared through the act it is inferred from, named by
+  `inferred_from`. A void act (A3.3) is never compared, so a fact whose only earlier act was voided
+  afterwards is not in order. A unit with an earlier applying, non-void act is in order even when
+  it was held (A6.3) or a requirement it needs was unmet (A3.2, A6.4) when the act was recorded.
+- Out of order. Otherwise the fact gives one finding for that unit: `{kind: "fact_before_step",
+  field, fact: {key, sequence, observed_at}, step, identity?, act}`. `act` is the unit's earliest
+  applying, non-void act, which comes after the fact, as `{sequence, observed_at, basis}`, or
+  `null` when the unit has none. A fact recorded while the step has no act is the plainest breach
+  of the order, and it gives the finding with `act: null`.
+
+A finding stays once the step is done later: consent signed after the eligibility fact leaves the
+fact before it, and the finding then names that act.
+
+### A7.4 The frontier does not read findings
+
+No item, status, count or group of `frontier` changes because a finding exists, and `frontier`
+returns no field from this amendment.
+
+### A7.5 Digests, admission and landing
+
+`after` is left out of the bytes when absent, as A3.7 says of the other stored fields, so a type
+published before this item keeps its digest. The pack gains the read verb `operation.check`, which
+reads only the pack's tables, so `REQUIRES` is unchanged. `define` gains `unknown_step` on a fact
+entry. The working graph gains no node or edge.
+
+It lands as one pull request in item 11, after this amendment. Arms:
+
+- #6892 section 4.9 row 10, as fixture C: an eligibility fact observed before the consent act gives
+  one `fact_before_step` naming the act, and the frontier's items and steps equal those of the same
+  history with the fact observed after the consent act, which gives no finding.
+- A fact recorded with no consent act at all gives one finding with `act: null`. The consent act
+  recorded afterwards, observed after the fact, leaves one finding, now naming that act.
+- The fact and the act with the same observed time are ordered by sequence, once each way.
+- Under `basis="recorded"`, a fact recorded after the act but observed before it is in order.
+- A consent act voided by a reopening observation after the fact, then a new act: one finding.
+- A consent act recorded while a `hold` rule on the consent step fires, then the fact: no finding.
+  The same with a `require` rule on the consent step whose requirement is unmet: no finding.
+- A consent unit inferred from a later act that comes before the fact: no finding.
+- A step asked per a repeating slot: a fact about one identity is compared with that identity's
+  unit alone; a fact about the operation gives one finding per unit out of order.
+- A step that a rule does not activate gives no finding.
+- `define` refuses `unknown_step`, an empty `after` and a step named twice; a call giving `type`
+  is refused `invalid_params`; a type published before this item keeps its digest.
+
+## Amendment 8 (2026-11-30): item 11, document records and `document_missing`
+
+Serves #6892 section 4.9 row 9:
+
+> | 9 | B, zoning certificate absent | submission is `act_blocked`; the certificate is
+> `document_missing` under the municipality |
+
+with the issue's fixture B (section 4.8): "municipality issues a zoning certificate (precondition
+for submission)" and "`document_missing` whose supplier is a third party; `act_blocked` on
+submission until the certificate exists"; its section 4.5 rows, "`document_missing` | A `requires`
+line has no document instance of the type | the type's issuer class, bound through a slot" and
+"`act_blocked` | A step whose precondition does not hold | names the precondition and _its_
+supplier"; and its section 4.3: "Document instance: a document type, a reference to where the
+bytes live (the store never needs the bytes), a digest, who issued it, its date."
+
+The requiring line is ADR-223's (section 3), and its document type and issuer class are
+ADR-223's (section 1). This amendment adds the slot that an issuer class is bound through (A8.1),
+a step's document type (A8.1a), the `document` record (A8.2), the item (A8.3), the one place
+where the item stands for an owed act (A8.4), and the fixture (A8.5). It changes no sentence of
+the sections above. ADR-223 section 3's `forms.check`, which reports nothing for a requiring line,
+is unchanged.
+
+### A8.1 An issuer class bound through a slot
+
+A slot of an operation type may give `issuer_classes`, a list of issuer classes (ADR-223 section
+1). It states that a document of a type with that issuer class is issued by the identity bound to
+the slot. `define` refuses one class on two slots of the type (`duplicate_issuer_class`) and an
+empty list (`invalid_document`). A class that no loaded document type carries is taken, since a
+type may be loaded later.
+
+### A8.1a A step's document type
+
+A step type, and a step given inside a type, may give `document_type`, the document type its act
+is done on (#6892 section 4.2, where a step is the tuple of act type, document type, by slot,
+necessity and preconditions). `define` refuses one that the forms pack has not loaded
+(`unknown_document_type`), as #6892 section 4.4 asks. Section 4.2 reads the document type as
+always present, but here it is optional: an absent `document_type` is left out of the bytes, so a
+step type published before this item keeps its digest. A step without one names no document type,
+and A8.3 reads no requiring line for it.
+
+### A8.2 The `document` record
+
+`record` takes an item of kind `document`: `{kind, key, observed_at?, document_type, reference,
+digest, issued_by?, issued_on?}`. `reference` says where the bytes live and `digest` is theirs; the
+pack never holds the bytes. `issued_by` is an identity and `issued_on` a date as the caller states
+it. `record` refuses a document type the forms pack has not loaded (`unknown_document_type`). A
+document record applies from its observed time, as every record does (section 9).
+
+### A8.3 `document_missing`
+
+The frontier reads the requiring lines of the document types its steps name. For each asked unit
+without a done act whose step type names a document type, it reads that type's requiring lines,
+from the revision of each of its forms loaded last, and lists the revisions it read in
+`form_revisions`. A requiring line is met when a `document` record of the line's document type
+applies. Each line not met gives one item for the operation, however many steps name the type:
+
+`{kind: "document_missing", document_type, line: {form, revision, item, necessity}, steps,
+supplier}`
+
+- `steps` names every step whose unit led the frontier to the line.
+- `supplier` is `{slot, identity}` for the slot whose `issuer_classes` holds the document type's
+  issuer class, without `identity` while the slot is unbound. When no slot holds it, or the type
+  has no issuer class, `supplier` is `{issuer_class}`, which may be null.
+- `necessity` is the line's own, returned for the caller to sort. Every requiring line gives the
+  item, as `input_missing` is given for every required input.
+- `group_by="supplier"` groups the item under its supplier.
+
+A document record does not make any step done, and an act does not meet a line.
+
+Not asked is different from missing (#6892 section 4.5): a requiring line that the form's rules do
+not activate, or whose subject sits on an optional slot that is unbound, is absent from the items
+and counted where `value_missing`'s not-asked lines are counted, by the same evaluation. The
+frontier does not evaluate a form line's activation yet, and it gives no `value_missing`: both are
+owed by the pull request of item 11 that gives `value_missing`, which evaluates activation once for
+both kinds and adds the arm for a requiring line. Until it lands, every requiring line of a revision
+the frontier reads is taken as asked.
+
+### A8.4 A missing document that a step of the operation issues
+
+The issue gives both an issue step by the municipality and a requiring line for its certificate,
+and row 9 lists two items, `act_blocked` and `document_missing`, with no `act_owed`. The issue is
+silent on whether the issue step's `act_owed` is listed beside `document_missing`, and this
+amendment chooses not to list it.
+
+When the missing document's type is the document type of a step of the operation whose unit gives
+`act_owed`, and that unit's identity is the supplier's, the frontier lists `document_missing` alone
+and gives it `issued_by_step: {step, identity}`. The `act_owed` item is folded into it and not
+listed a second time. Nothing else changes: the step's row in `steps` still reads `owed`, the unit
+still counts wherever an owed unit counts, and the item is grouped under the same supplier the
+`act_owed` would have been. A unit that gives `act_blocked` or `input_missing` is never folded.
+Once a document record of the type applies, the line is met and the unit's `act_owed` is listed
+again until its act.
+
+On the ordinary path the municipality is never shown owing what it has supplied. An act is done
+on a document instance (#6892 section 4.3), and `record` appends documents and acts in one
+transaction (its section 4.4), so the issue act and the `document` record of the certificate it
+issued normally arrive in one `record` call. Items of one call that give no `observed_at` take the
+same observed time, so no as-of time reads one of the two without the other: before them the unit
+gives `document_missing` with `issued_by_step`, and from them the step is done, the line is met and
+the steps after it are released. The two arms below that record only one of the two are the
+exceptions, not the normal path.
+
+Submission is blocked by section 4's precondition `after`, unchanged: the submit step comes after
+the issue step and gives `act_blocked` with `waits_on` naming the issue step and its supplier, the
+municipality. The issue's "until the certificate exists" is read as that step being done. A
+`document` record alone does not release it.
+
+### A8.5 The fixture
+
+Fixture B gains the step `submit-application`, by `applicant`, after `issue-zoning-certificate`.
+`fill-application` and `submit-application` name the document type `building-permit-application`,
+whose form carries one requiring line for `zoning-certificate`. `issue-zoning-certificate` names
+`zoning-certificate`, whose issuer class is `municipality`. The `municipality` slot gives
+`issuer_classes: ["municipality"]`.
+
+### A8.6 Digests, admission and landing
+
+`issuer_classes` and a step's `document_type` are left out of the bytes when absent, so a type or
+step type published before this item keeps its digest. No verb is added. `record` gains the
+`document` item. `define` gains `document_type` on steps and step types, and the refusals
+`duplicate_issuer_class` and `unknown_document_type`; `record` gains `unknown_document_type`.
+The new frontier item is `document_missing`, with `issued_by_step`. The forms pack gains one
+output: `forms.neighbourhood` on a `document_type:<id>` node lists `requires`, one row per
+requiring line of the revision loaded last of each form the type contains, `{form, revision, item,
+document_type, necessity}`. That changes a published read, so it carries a CHANGELOG line and an
+update to the verb's description. The working graph gains no node or edge.
+
+It lands as one pull request in item 11, after this amendment. Arms:
+
+- #6892 section 4.9 row 9 on fixture B, with the application filled and the drawings and the letter
+  done: the items include `act_blocked` on `submit-application` waiting on
+  `issue-zoning-certificate` with the municipality as supplier, and `document_missing` for
+  `zoning-certificate` with the municipality as supplier and `issued_by_step` naming
+  `issue-zoning-certificate`; no `act_owed` names `issue-zoning-certificate`, whose row in `steps`
+  reads `owed`.
+- The issue act and a `document` record of `zoning-certificate` in one `record` call:
+  `document_missing` and the `act_blocked` on `submit-application` both go, `submit-application` is
+  owed, and no as-of time lists an `act_owed` for `issue-zoning-certificate`.
+- A `document` record of `zoning-certificate`: `document_missing` goes, and `act_owed` for the
+  issue step is listed. The issue act then recorded: `submit-application` is owed.
+- The issue act recorded with no document: the step is done, `document_missing` stays without
+  `issued_by_step`, and `submit-application` is owed.
+- A document of another type meets nothing; an `as_of` before the document's observed time gives
+  `document_missing` again.
+- The `municipality` slot unbound: the supplier names the slot without an identity, and the issue
+  unit gives `slot_unbound` and is not folded. No slot holding the class: `supplier:
+  {issuer_class: "municipality"}`.
+- Two steps naming the application type give one item whose `steps` names both.
+- `record` refuses `unknown_document_type` with nothing written; `define` refuses
+  `duplicate_issuer_class` and an empty list; a type published before this item keeps its digest.
+- `define` refuses a step type, and a step given inside a type, whose `document_type` the forms
+  pack has not loaded (`unknown_document_type`), and writes nothing; a step type published before
+  this item keeps its digest.
