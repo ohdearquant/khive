@@ -387,6 +387,7 @@ Amendments to accepted records:
 - [ADR-049 Amendment 16](ADR-049-khived-daemon.md#amendment-16-2026-10-25-declared-store-maintenance-with-responsive-stdio-bridges) (2026-10-25): proposed declared store maintenance for store-migrating upgrades: a hard admission fence over the store set, activity leases drained before an exclusive coordinator, responsive bridges that return a retryable maintenance error and keep their PID, and a release receipt checked before stale store work (#6063).
 - [ADR-051 Amendment 1](ADR-051-section-embeddings-hybrid-compose.md#amendment-1-blend-kg-entities-into-the-compose-candidate-pool): blend KG entities into the compose candidate pool.
 - [ADR-051 Amendment 3](ADR-051-section-embeddings-hybrid-compose.md#amendment-3-2026-10-08-knowledge-retrieval-under-ordered-peer-engines) (2026-10-08): proposed knowledge companion to ADR-031 Amendment 5: resolved and disclosed strategy on knowledge search and compose, one-engine applicable set before activation, paired single-switch activation with coverage evidence.
+- [ADR-051 Amendment 4][6805-passages] (2026-11-28): full-coverage vector admission for long atoms (#6805).
 - [ADR-061 Amendment 1](ADR-061-pack-extensible-by-id-resolution.md#amendment-1-unsupported-generic-mutation-of-pack-private-records) (2026-09-14): unsupported generic mutation of pack-private records.
 - [ADR-078 Amendment 4](ADR-078-output-format-shape-aware-rendering.md#amendment-4-2026-11-15-explicit-row-fields-and-compact-recall) (2026-11-15): accepted 2026-11-15; optional `fields` on `gtd.tasks`, `gtd.next`, `memory.recall` and `session.list` that changes rows only, a compact default Agent row for `memory.recall` that keeps `full_id`, and recall serving-status markers that survive both.
 - [ADR-079 Amendment 4](ADR-079-ann-persistence-warm-path-integration.md#amendment-4-2026-10-03-contract-for-a-shared-ann-lifecycle-host) (2026-10-03): contract for a shared ANN lifecycle host: the recovery fence, two generation counters, one tail reader, equal-score order and segment-key disjointness (#3921, #3922).
@@ -460,3 +461,5 @@ need returns as a new proposal against the current code.
 - [ADR-158](ADR-158-cargo-source-role-projections.md): withdrawn.
 - [ADR-161](ADR-161-agent-process-lineage.md): withdrawn.
 - [ADR-163](ADR-163-restart-boundary-event-legibility.md): withdrawn.
+
+[6805-passages]: ADR-051-section-embeddings-hybrid-compose.md#amendment-4-2026-11-28-long-atom-passages

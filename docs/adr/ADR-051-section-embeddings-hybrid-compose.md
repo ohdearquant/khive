@@ -488,3 +488,106 @@ note and memory retrieval are governed by ADR-031 directly.
 - ADR-031 Amendment 5 (Decisions C, E and F, Migration item 1); Amendment 1 of this record.
 - #4657 (search envelope), #4658 (multi-engine knowledge indexing and activation), #4659
   (composite strategy propagation).
+
+## Amendment 4 (2026-11-28): long atom passages
+
+**Status**: Proposed.
+
+[Issue #6805][6805] records that the default-model atom vector represents only the opening
+when the rendered input exceeds the model window. Authored section embeddings help compose
+score sections after it loads member atoms. They cannot admit a parent to the search shortlist.
+
+### Decision
+
+1. **Cover the whole source.** Keep the ordinary one-vector representation for atoms whose
+   rendered input fits. For a long atom, partition the stored atom content into deterministic
+   contiguous UTF-8 byte ranges covering `[0, content length)`. Prefer a verified section or
+   paragraph boundary when it fits near the end of a window. Split overlong sections and fill
+   gaps with the same windowing rule. Sectionless atoms and sections without reliable source
+   offsets use the atom content directly. Verify adjacent ranges meet and the last range reaches
+   the end. Repeated passage text at different offsets represents distinct ranges.
+2. **Fit the actual model input.** Render each passage with the atom name and, where the source
+   boundary is reliable, its section heading. Account for the document role, breadcrumb,
+   separators and special tokens with the default model's tokenizer, and respect the runtime byte
+   bound. Trim the breadcrumb deterministically if it would prevent forward progress. A passage
+   is complete only if its full source range reaches the embedder. If fit cannot be established or
+   the embedder reports truncation, split and retry the affected range within bounded work or
+   leave the generation unpublished. A provider without a verifiable fit keeps the ordinary
+   vector path and carries no passage coverage claim.
+3. **Keep derived passages private.** Extend the section-index embedding and reindex lifecycle
+   in `sections_index.rs` with a separate derived companion, keyed by namespace, parent atom,
+   model, generation and passage ordinal. Store the source byte range with each vector.
+   `knowledge_sections.embedding` lives on the authored row, whose `UNIQUE (atom_id, content_hash)`
+   would coalesce repeated ranges. Its external-content FTS indexes row inserts and text changes.
+   A companion preserves authored section IDs, sort order, challenge and adjudication targets,
+   section feedback and compose scoring. Passage rows contribute no authored sections or FTS
+   documents. Use the existing bounded embedding batches. Index and probe passages only in
+   the active default model's embedding space.
+4. **Admit parents through the vector arm.** Probe passage vectors before the parent shortlist
+   and use the best retrieved eligible passage similarity as that parent's vector-arm score.
+   Compare with ordinary vectors in the same embedding space under the existing vector metric.
+   Equal passages choose the earlier source range. Hydrate the parent in the request's authorized
+   namespace and apply the existing live, type and status checks and the active-generation check
+   before counting a survivor. Exclude an active passage parent's ordinary vector before
+   counting ordinary-vector survivors. Count each parent once. Widen the passage probe geometrically
+   when duplicates or ineligible candidates leave too few parents. Use at most four probes
+   (the initial depth and up to double, quadruple and eight times that depth), stopping earlier
+   on source exhaustion, enough eligible parents or the existing request deadline. Merge the
+   distinct parents into one vector shortlist under its existing limit, then apply the existing
+   fusion, filtering and reranking. Public results use the existing parent IDs, score
+   definitions and provenance. Passage IDs and raw passage similarities stay internal.
+   Domain-only suggestion and compose's explicit member selection and authored section
+   scoring keep their current inputs.
+5. **Fence publication and invalidation.** Build staged vectors against a captured source
+   revision and a fingerprint of the model, tokenizer, window and rendering recipe. An atom edit
+   or rename fences old coverage at the canonical write. Section edits that affect selected
+   headings or boundaries also fence coverage. Deletes leave no eligible parent. Publish a
+   generation only after verifying full range coverage and making all its vectors queryable.
+   Atomically replace the active generation after confirming that the source, model and
+   recipe still match a live parent. Staged, superseded and deleted generations
+   are filtered even if the vector index still returns them. The last complete generation serves
+   across a restart only while its fingerprint and source match. Resume or rebuild incomplete
+   generations idempotently, and reclaim superseded vectors after withdrawal. Reuse the existing
+   atom-rename invalidation in `crud.rs` for this fence. While work is pending, an ordinary
+   vector for the same live revision may serve as the current fallback. Once coverage is active,
+   the passages replace that parent's ordinary vector in the candidate arm. Reindex
+   verification distinguishes complete coverage from failures and pending work.
+
+### Alternatives considered
+
+- **Keep the opening vector.** Its cost is one vector per atom. It cannot admit parents whose
+  relevant text lies beyond the input window.
+- **Index authored sections alone.** This reuses existing vectors, but some sections still exceed
+  the window and gaps and sectionless atoms get uneven coverage.
+- **Embed one summary per atom.** A summary offers a fixed-size index at the cost of another
+  derived artifact and a lossy selection that can omit the passage a retrieval query needs.
+- **Write synthetic authored sections.** They share the section lifecycle but change FTS,
+  ordering and feedback surfaces, and the content-hash constraint collapses identical ranges.
+- **Rerank shortlisted atoms by passage.** This may improve ordering within the shortlist.
+  Relevant parents missed by both current admission arms remain absent.
+
+The passage index grows with source length. A maximum also gives a parent with more passages
+more chances to match by coincidence. Parent deduplication limits admission to one slot per
+parent, and the fixed-corpus comparison tests rank as well as recall.
+
+### Verification
+
+Run the comparison on one fixed reference machine. Pin the opening-vector baseline at `cd899dbc`
+and the implementation commit. Use the same fixed corpus, query set, default model and revision,
+tokenizer, runner configuration and parent `k`. Exercise both vector arms in isolation from
+lexical admission and reranking. Include no-cue paraphrase queries for gold parents with the
+answer in the middle and final windows, beyond the verified baseline cutoff. Include a long
+sectionless atom, an overlong section with gaps, repeated source text and a short-only control.
+
+Report per-slice parent `Recall@k`, each gold parent's rank or miss, vector rows and index bytes,
+and elapsed reindex time under the same cache conditions. Acceptance requires admitting the
+middle and final targets through the vector arm at the fixed `k` and improving tail `Recall@k`
+over baseline. The short-only control keeps its vector rankings and existing public result shape.
+Report measured index growth and reindex time alongside the retrieval gain.
+
+Verify declared byte-range coverage and zero truncated inputs on complete generations, including
+the sectionless and repeated-text cases. Exercise selective filters and duplicate passage hits
+to verify bounded refill, then test edit, rename, delete, restart between staging and publication,
+and a source change during a reindex. Check authored IDs, ordering, FTS and feedback stay stable.
+
+[6805]: https://github.com/ohdearquant/khive/issues/6805
