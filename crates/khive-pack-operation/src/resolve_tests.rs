@@ -12,6 +12,7 @@ fn slot(name: &str, kind: &str, role: &str, qualifier: Option<&str>, repeats: bo
         role: Some(role.to_owned()),
         qualifier: qualifier.map(str::to_owned),
         defined_by: None,
+        issuer_classes: None,
     }
 }
 
@@ -27,6 +28,7 @@ fn related(name: &str, relation: &str, to: &str) -> Slot {
             relation: relation.to_owned(),
             slot: to.to_owned(),
         }),
+        issuer_classes: None,
     }
 }
 
