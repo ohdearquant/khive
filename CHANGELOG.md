@@ -116,6 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `forms.neighbourhood` lists only asking lines in a field’s `asked_by` and `asked_of` and in the
+  fields asked of a subject or role. Stating lines remain available under `stated_by` (#6892).
 - The audit events reference now states that every unattributed client shares the
   `anonymous:local` actor, so a default event-page read by one can return working
   directories reported by another in a visible namespace. Which rows a caller reads is
