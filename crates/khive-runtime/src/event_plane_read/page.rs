@@ -26,7 +26,9 @@ struct EventPageParams {
 }
 
 impl KhiveRuntime {
-    /// Read and format the brain event page through the authorized token.
+    /// Implements the JSON wire contract for the Brain pack's `brain.event_page`.
+    /// Its public `Value` signature serves the cross-crate handler as an untyped wire interface.
+    /// See [`Self::page_events`] for the typed substrate.
     pub async fn read_event_page_response(
         &self,
         token: &NamespaceToken,

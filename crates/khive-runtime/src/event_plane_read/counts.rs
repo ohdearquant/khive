@@ -71,7 +71,9 @@ pub(crate) fn truncatable_total_key(base_key: &str, truncated: bool) -> String {
 }
 
 impl KhiveRuntime {
-    /// Read the brain event-count projection under the caller's existing read budget.
+    /// Implements the JSON wire contract for the Brain pack's `brain.event_counts`.
+    /// Its public `Value` signature serves the cross-crate handler as an untyped wire interface.
+    /// Applies the caller's existing read budget.
     pub async fn read_event_counts(
         &self,
         token: &NamespaceToken,
