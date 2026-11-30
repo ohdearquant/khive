@@ -5,9 +5,13 @@
 //! published with an explicit namespace; operations are opened in the default write namespace by
 //! a caller who can read the types.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use khive_pack_operation::OperationPack;
 use khive_runtime::{
-    KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+    AllowAllGate, Gate, GateDecision, GateError, GateRef, GateRequest, KhiveRuntime, PackRegistry,
+    RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
 };
 use khive_types::Pack;
 use serde_json::{json, Value};
@@ -59,8 +63,26 @@ fn with_namespace(caller: &Caller, mut params: Value) -> Value {
     params
 }
 
+#[derive(Debug, Default)]
+struct FormsDispatchCounter {
+    calls: AtomicUsize,
+}
+
+impl Gate for FormsDispatchCounter {
+    fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+        if request.verb.starts_with("forms.") {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        AllowAllGate.check(request)
+    }
+}
+
 impl Store {
     fn new() -> Self {
+        Self::with_gate(Arc::new(AllowAllGate))
+    }
+
+    fn with_gate(gate: GateRef) -> Self {
         let packs = vec![
             "kg".to_owned(),
             "forms".to_owned(),
@@ -75,6 +97,7 @@ impl Store {
         .expect("in-memory runtime without embedding services");
         let mut builder = VerbRegistryBuilder::new();
         builder.with_actor_id(Some(PREPARER.to_owned()));
+        builder.with_gate(gate);
         PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
             .expect("the operation pack and the packs it requires are discovered");
         let registry = builder.build().expect("registry");
@@ -1011,7 +1034,8 @@ fn stating_record(form_id: &str, n: u8, document_type: Value, lines: &[(&str, &s
 
 #[tokio::test]
 async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_stated_in_part() {
-    let store = Store::new();
+    let forms_dispatches = Arc::new(FormsDispatchCounter::default());
+    let store = Store::with_gate(forms_dispatches.clone());
     let system = |id: &str, name: &str| json!({"id": id, "name": name, "system": true});
     for (form_id, n, document_type, lines) in [
         (
@@ -1088,7 +1112,12 @@ async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_sta
 
     let line = |form: &str| json!({"form": form, "revision": "2026-01", "subject": "holder"});
     let place = |document_type: &str, system: bool, form: &str| json!({"document_type": document_type, "system": system, "lines": [line(form)]});
+    let before_missing = forms_dispatches.calls.load(Ordering::Relaxed);
     let view = store.frontier(&operation, json!({})).await;
+    assert!(
+        forms_dispatches.calls.load(Ordering::Relaxed) > before_missing,
+        "missing input must read forms"
+    );
     assert!(items_of(&view, "act_owed").is_empty(), "{view}");
     let missing = items_of(&view, "input_missing");
     assert_eq!(missing.len(), 1, "{view}");
@@ -1153,7 +1182,13 @@ async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_sta
             json!([{"kind": "fact", "key": "permit-h1", "field": PERMIT, "value": "P-1", "identity": person("h1")}]),
         )
         .await;
+    let before_supplied = forms_dispatches.calls.load(Ordering::Relaxed);
     let held = store.frontier(&operation, json!({})).await;
+    assert_eq!(
+        forms_dispatches.calls.load(Ordering::Relaxed),
+        before_supplied,
+        "supplied input must skip forms"
+    );
     assert!(items_of(&held, "input_missing").is_empty(), "{held}");
     assert_eq!(items_of(&held, "act_owed").len(), 1, "{held}");
     assert_eq!(held["source_order"], Value::Null, "{held}");
