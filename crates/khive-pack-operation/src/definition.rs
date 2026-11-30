@@ -756,11 +756,22 @@ pub(crate) fn compile_document(
     })
 }
 
+fn check_version_number(source: &Value, owner: &str) -> Result<(), Refusal> {
+    if source.get("version").is_some_and(Value::is_f64) {
+        return Err(Refusal::new(
+            "invalid_document",
+            format!("{owner}.version must be written as a JSON integer"),
+        ));
+    }
+    Ok(())
+}
+
 /// A source order: a version and the places in order. Two places that fold to one name are
 /// refused as a duplicate; otherwise a place is matched to a forms pack document type id
 /// exactly, and that each place is loaded is checked against the forms pack before anything
 /// is written.
 fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal> {
+    check_version_number(source, "source_order")?;
     let order: SourceOrder = serde_json::from_value(source.clone())
         .map_err(|e| Refusal::new("invalid_document", format!("source_order: {e}")))?;
     if order.version < 1 {
@@ -810,6 +821,7 @@ fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal
 /// A step type published on its own. Its `by` and the slots its values are about are slot
 /// names; an operation type that pins it must declare them.
 fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
+    check_version_number(source, "step_types[]")?;
     let input: StepTypeInput = serde_json::from_value(source.clone())
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
     check_name("step type id", &input.id)?;
@@ -1664,6 +1676,12 @@ fn compile_requirement(
 }
 
 fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refusal> {
+    check_version_number(source, "operation_types[]")?;
+    if let Some(steps) = source.get("steps").and_then(Value::as_array) {
+        for pin in steps.iter().filter_map(|step| step.get("step_type")) {
+            check_version_number(pin, "operation_types[].steps[].step_type")?;
+        }
+    }
     let mut input: TypeInput = serde_json::from_value(source.clone())
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
     check_name("operation type id", &input.id)?;
@@ -2287,6 +2305,61 @@ mod tests {
             &json!({"step_types": step_types, "operation_types": operation_types}),
             &Available::new(),
         )
+    }
+
+    #[test]
+    fn definition_versions_require_integer_number_forms() {
+        let mut operation = base();
+        operation["version"] = json!(1.0);
+        let mut step = sign_v1();
+        step["version"] = json!(1.0);
+        let pinned = pinning("filing", json!({"id": "sign", "version": 1.0}));
+        for (field, document) in [
+            (
+                "operation_types[].version",
+                json!({"operation_types": [operation]}),
+            ),
+            ("step_types[].version", json!({"step_types": [step]})),
+            (
+                "operation_types[].steps[].step_type.version",
+                json!({"operation_types": [pinned]}),
+            ),
+            (
+                "source_order.version",
+                json!({"source_order": {"version": 1.0, "places": ["office"]}}),
+            ),
+        ] {
+            let refusal = compile_document(&document, &Available::new()).expect_err(field);
+            assert_eq!(refusal.code, "invalid_document");
+            assert_eq!(
+                refusal.message,
+                format!("{field} must be written as a JSON integer")
+            );
+        }
+
+        let document = json!({
+            "step_types": [sign_v1()],
+            "operation_types": [pinning("filing", json!({"id": "sign", "version": 1}))],
+            "source_order": {"version": 1, "places": ["office"]},
+        });
+        compile_document(&document, &Available::new()).expect("integer versions compile");
+    }
+
+    #[test]
+    fn rule_condition_numbers_keep_their_form_in_the_definition_digest() {
+        let build = |value| {
+            let mut operation = base();
+            operation["steps"][1]["unless"] =
+                json!([[{"fact": {"field": "copies", "equals": value}}]]);
+            one(operation).expect("condition compiles").operation_type
+        };
+        let integer = build(json!(1));
+        let decimal = build(json!(1.0));
+        let bytes: Value = serde_json::from_slice(&decimal.bytes).expect("published definition");
+        let value = &bytes["rules"][0]["when"][0][0]["fact"]["equals"];
+        assert_eq!(value.to_string(), "1.0");
+        assert_eq!(decimal.digest, digest(&decimal.bytes));
+        assert_ne!(decimal.digest, integer.digest);
     }
 
     #[test]
