@@ -5,6 +5,21 @@ use khive_channel::{Channel, ChannelEnvelope, ChannelError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+fn rerun_without_channel_environment() -> bool {
+    crate::test_isolation::rerun_with_private_home_configured(|command| {
+        command.env_clear();
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            if let Some(path) = std::env::var_os(key) {
+                command.env(key, path);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+    })
+}
+
 fn config_args(
     path: &std::path::Path,
     database: Option<&std::path::Path>,
@@ -213,6 +228,10 @@ fn config_installation_refuses_duplicates_and_validation_without_partial_assignm
             }),
         )
         .unwrap();
+    config
+        .channel_config_validators
+        .register("also-existing", Arc::new(|_| Ok(())))
+        .unwrap();
     let proposed = Arc::new(AtomicUsize::new(0));
     let proposed_calls = proposed.clone();
     let mut duplicate = ServeRegistrations::new();
@@ -228,10 +247,14 @@ fn config_installation_refuses_duplicates_and_validation_without_partial_assignm
     duplicate
         .register_config_validator("existing", Arc::new(|_| Ok(())))
         .unwrap();
-    assert!(
-        duplicate.install_runtime_config(&mut config).is_err(),
-        "existing validators cannot be replaced"
-    );
+    duplicate
+        .register_config_validator("also-existing", Arc::new(|_| Ok(())))
+        .unwrap();
+    assert!(matches!(
+        duplicate.install_runtime_config(&mut config).unwrap_err().downcast_ref(),
+        Some(khive_runtime::RuntimeError::InvalidInput(message))
+            if message == "channel component \"existing\" is already registered"
+    ));
     config
         .channel_config_validators
         .validate(&config.channel)
@@ -636,14 +659,28 @@ fn duplicate_caller_and_builtin_identities_refuse_without_replacement() {
     let second = ProbeChannel::new("fixture", "same");
     let mut registrations = ServeRegistrations::new();
     registrations.register_channel(first.clone()).unwrap();
-    assert!(
-        registrations.register_channel(second.clone()).is_err(),
-        "duplicate caller identity must refuse"
+    assert_eq!(
+        registrations
+            .register_channel(second.clone())
+            .unwrap_err()
+            .to_string(),
+        "duplicate channel registration (fixture, same)"
     );
-    let builtins: Vec<Arc<dyn Channel>> = vec![second];
-    assert!(
-        registrations.merge_channels(builtins).is_err(),
-        "builtin caller collision must refuse before spawn"
+    registrations
+        .register_channel(ProbeChannel::new("fixture", "also-collides"))
+        .unwrap();
+    let builtins: Vec<Arc<dyn Channel>> = vec![
+        ProbeChannel::new("fixture", "also-collides"),
+        second.clone(),
+    ];
+    assert_eq!(
+        registrations
+            .merge_channels(builtins)
+            .err()
+            .unwrap()
+            .to_string(),
+        "duplicate channel registration (fixture, same)",
+        "builtin collisions preserve caller registration order"
     );
     assert_eq!(first.polls.load(Ordering::SeqCst), 0);
     let channels = registrations.merge_channels(Vec::new()).unwrap();
@@ -653,12 +690,25 @@ fn duplicate_caller_and_builtin_identities_refuse_without_replacement() {
         Arc::ptr_eq(&retained, &expected),
         "refused duplicate does not replace the caller"
     );
+    #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
+    {
+        let other: Arc<dyn Channel> = second;
+        let refused = super::channel_registration::selected_channel(&channels, &other)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(refused, crate::components::ComponentError::Permanent(message)
+            if message == "registered channel owner mismatch (fixture, same)")
+        );
+    }
 }
 
-#[cfg(not(any(feature = "channel-email", feature = "channel-telegram")))]
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-async fn host_preparation_installs_channels_without_optional_transports() {
+async fn host_preparation_installs_caller_only_channels() {
+    if rerun_without_channel_environment() {
+        return;
+    }
     use clap::Parser;
     let runtime = khive_runtime::KhiveRuntime::memory().unwrap();
     let server = crate::server::KhiveMcpServer::new(runtime).unwrap();
@@ -851,13 +901,13 @@ fn public_resident_registration_refuses_names_before_any_factory_runs() {
     );
 }
 
-#[cfg(all(
-    unix,
-    not(any(feature = "channel-email", feature = "channel-telegram"))
-))]
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn real_startup_reports_stdio_and_demand_resident_skips_without_idle_obligations() {
+    if rerun_without_channel_environment() {
+        return;
+    }
     use clap::Parser;
     let runtime = khive_runtime::KhiveRuntime::memory().unwrap();
     let server = crate::server::KhiveMcpServer::new(runtime).unwrap();
@@ -907,10 +957,12 @@ async fn real_startup_reports_stdio_and_demand_resident_skips_without_idle_oblig
     assert_eq!(starts.load(Ordering::SeqCst), 0);
 }
 
-#[cfg(not(any(feature = "channel-email", feature = "channel-telegram")))]
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn real_persistent_startup_drives_captured_resident_with_shared_channels_and_cancellation() {
+    if rerun_without_channel_environment() {
+        return;
+    }
     use clap::Parser;
     let runtime = khive_runtime::KhiveRuntime::memory().unwrap();
     let server = crate::server::KhiveMcpServer::new(runtime).unwrap();
@@ -1003,13 +1055,11 @@ async fn real_persistent_startup_drives_captured_resident_with_shared_channels_a
     );
 }
 
-#[cfg(not(any(feature = "channel-email", feature = "channel-telegram")))]
 struct CombinedProofRoute {
     channel: Arc<dyn Channel>,
     seen: std::sync::Mutex<Vec<serde_json::Value>>,
 }
 
-#[cfg(not(any(feature = "channel-email", feature = "channel-telegram")))]
 #[test]
 #[serial_test::serial(config_ledger)]
 fn route_registration_preserves_existing_bindings_and_requires_local_construction() {
@@ -1054,9 +1104,21 @@ fn route_registration_preserves_existing_bindings_and_requires_local_constructio
     }
 
     let mut config = khive_runtime::RuntimeConfig::no_embeddings();
+    let preconfigured: Arc<dyn khive_runtime::channel_send::ChannelSendRoute> =
+        Arc::new(CombinedProofRoute {
+            channel: ProbeChannel::new("fixture", "preconfigured"),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
     config
         .channel_send_routes
-        .register("fixture", route.clone())
+        .register("fixture", preconfigured.clone())
+        .unwrap();
+    config
+        .channel_send_routes
+        .register("also-registered", preconfigured.clone())
+        .unwrap();
+    registrations
+        .register_send_route("also-registered", route.clone())
         .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
@@ -1069,17 +1131,18 @@ fn route_registration_preserves_existing_bindings_and_requires_local_constructio
             }),
         )
         .unwrap();
-    assert!(
-        registrations.install_runtime_config(&mut config).is_err(),
-        "an installed route collision refuses the whole registration bundle"
-    );
+    assert!(matches!(
+        registrations.install_runtime_config(&mut config).unwrap_err().downcast_ref(),
+        Some(khive_runtime::RuntimeError::InvalidInput(message))
+            if message == "channel send kind \"fixture\" is already registered"
+    ));
     assert!(Arc::ptr_eq(
         &config
             .channel_send_routes
             .resolve("fixture:destination")
             .unwrap()
             .unwrap(),
-        &route
+        &preconfigured
     ));
     config
         .channel_config_validators
@@ -1106,6 +1169,10 @@ fn route_registration_preserves_existing_bindings_and_requires_local_constructio
         )
         .unwrap();
     let mut empty = khive_runtime::RuntimeConfig::no_embeddings();
+    empty
+        .channel_send_routes
+        .register("existing-only", preconfigured.clone())
+        .unwrap();
     assert!(invalid.install_runtime_config(&mut empty).is_err());
     assert!(
         empty
@@ -1133,9 +1200,16 @@ fn route_registration_preserves_existing_bindings_and_requires_local_constructio
         "successful construction preserves the exact registered callback"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(
+        &empty
+            .channel_send_routes
+            .resolve("existing-only:destination")
+            .unwrap()
+            .unwrap(),
+        &preconfigured,
+    ));
 }
 
-#[cfg(not(any(feature = "channel-email", feature = "channel-telegram")))]
 impl khive_runtime::channel_send::ChannelSendRoute for CombinedProofRoute {
     fn send<'a>(
         &'a self,
@@ -1163,10 +1237,12 @@ impl khive_runtime::channel_send::ChannelSendRoute for CombinedProofRoute {
     }
 }
 
-#[cfg(not(any(feature = "channel-email", feature = "channel-telegram")))]
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn configured_resident_uses_shared_channel_and_actual_comm_route_then_stops() {
+    if rerun_without_channel_environment() {
+        return;
+    }
     use clap::Parser;
     use khive_runtime::{KhiveConfig, KhiveRuntime, RuntimeConfig};
     use std::time::Duration;

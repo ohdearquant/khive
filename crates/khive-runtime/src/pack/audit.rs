@@ -13,6 +13,43 @@ fn target_id_from_args(verb: &str, args: &serde_json::Value) -> Option<uuid::Uui
         .and_then(|s| s.parse::<uuid::Uuid>().ok())
 }
 
+#[derive(serde::Serialize)]
+struct BrainFeedbackBatchAudit {
+    member_count: usize,
+    target_ids: Vec<Option<uuid::Uuid>>,
+}
+
+pub(super) fn enrich_brain_feedback_batch_success(
+    event: &mut Event,
+    request: &GateRequest,
+    response: &Value,
+) {
+    if request.verb != "brain.auto_feedback" {
+        return;
+    }
+    let (Some(items), Some(results)) = (
+        request.args.get("items").and_then(Value::as_array),
+        response.get("results").and_then(Value::as_array),
+    ) else {
+        return;
+    };
+    if items.len() != results.len() {
+        return;
+    }
+    let target_ids = results
+        .iter()
+        .map(|row| {
+            row.get("target_id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse().ok())
+        })
+        .collect();
+    event.payload["feedback_batch"] = serde_json::json!(BrainFeedbackBatchAudit {
+        member_count: results.len(),
+        target_ids,
+    });
+}
+
 /// Build the [`AuditEvent`] for one gate check, masking `deny_reason` before
 /// it can reach either downstream sink.
 ///
@@ -65,25 +102,33 @@ pub(crate) const CLIENT_CWD_MAX_BYTES: usize = 512;
 /// The `client_cwd` value of an anonymous audit row: the reported directory with every control,
 /// format, line-separator and paragraph-separator character removed, then cut at a character
 /// boundary to [`CLIENT_CWD_MAX_BYTES`]; `cut` says whether the cut removed anything.
+///
+/// The value is a self-reported, unauthenticated diagnostic hint from the client.
 pub(crate) fn bounded_client_cwd(raw: &str) -> Value {
+    client_cwd_prefix(raw.chars())
+}
+
+fn client_cwd_prefix(chars: impl Iterator<Item = char>) -> Value {
     use unicode_general_category::{get_general_category, GeneralCategory};
-    let clean: String = raw
-        .chars()
-        .filter(|c| {
-            !matches!(
-                get_general_category(*c),
-                GeneralCategory::Control
-                    | GeneralCategory::Format
-                    | GeneralCategory::LineSeparator
-                    | GeneralCategory::ParagraphSeparator
-            )
-        })
-        .collect();
-    let mut end = clean.len().min(CLIENT_CWD_MAX_BYTES);
-    while !clean.is_char_boundary(end) {
-        end -= 1;
+
+    let capacity = chars.size_hint().1.unwrap_or(CLIENT_CWD_MAX_BYTES);
+    let mut path = String::with_capacity(capacity.min(CLIENT_CWD_MAX_BYTES));
+    for ch in chars {
+        if matches!(
+            get_general_category(ch),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        ) {
+            continue;
+        }
+        if ch.len_utf8() > CLIENT_CWD_MAX_BYTES - path.len() {
+            return serde_json::json!({ "path": path, "cut": true });
+        }
+        path.push(ch);
     }
-    serde_json::json!({ "path": &clean[..end], "cut": end < clean.len() })
+    serde_json::json!({ "path": path, "cut": false })
 }
 
 /// Add `client_cwd` to an anonymous caller's audit row when the request's client reported one.

@@ -292,6 +292,9 @@ impl UpdatePlan {
 /// effect because embedding may suspend.
 #[derive(Debug, Clone)]
 pub struct AddEntityPlan {
+    /// Fault steps for the standalone keyed create, applied only after the claim.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) index_faults: Option<crate::operations::KeyedIndexFaults>,
     /// The freshly generated id of the entity being created.
     pub(crate) entity_id: Uuid,
     /// Row + FTS insert statements to apply inside the atomic unit, in

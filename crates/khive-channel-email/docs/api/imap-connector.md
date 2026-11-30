@@ -27,8 +27,11 @@ Every UID that passed the size preflight must appear exactly once in `fetched_ra
   an empty replay body. Only the remaining UIDs are fetched, in order, with a
   bounded partial `BODY.PEEK[]` request. Aggregate fetched body bytes stay within
   `KHIVE_EMAIL_IMAP_MAX_PAGE_BYTES`, apart from at most one probe byte used to
-  detect a body that grew after the size check. The first UID that would exceed the page
-  budget is left for the next poll, and the checkpoint advances only through
+  detect a body that grew after the size check. A body command that exceeds its deadline
+  leaves that UID and every later UID for retry. The daemon may durably commit the preceding
+  settled UIDs, including oversized or malformed messages that reached their terminal disposition.
+  The first UID that would exceed the page budget is left for the next poll,
+  and the checkpoint advances only through
   the processed prefix. Missing or duplicate size responses reject the page.
 - `KHIVE_EMAIL_IMAP_MAX_MESSAGE_BYTES` is accepted up to 64 MiB, and a larger value refuses
   at startup. A quarantined message's original bytes are stored as one blob before the

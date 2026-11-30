@@ -538,6 +538,20 @@ pub(crate) async fn apply_plan_preserving_storage(
     }
     for (index, (stmt, read_assertion)) in plan.plan_statements().into_iter().enumerate() {
         let label = stmt.statement.label.clone();
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let AtomicOpPlan::AddEntity(entity) = plan {
+            if let Some(message) = entity
+                .index_faults
+                .as_ref()
+                .and_then(|faults| faults.failure_before(label.as_deref()))
+            {
+                return Err(AtomicOpFailure::SqlError {
+                    statement_label: label,
+                    message: message.to_owned(),
+                }
+                .into());
+            }
+        }
         // No-op GTD plans are typed read assertions, not equal-value writes:
         // even assigning a column to itself would fire the version trigger.
         let result = if read_assertion

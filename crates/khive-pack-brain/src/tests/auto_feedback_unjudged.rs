@@ -116,7 +116,7 @@ use khive_storage::event::{Event, EventFilter};
 use khive_storage::types::{PageRequest, SqlStatement};
 use khive_types::{EventKind, SubstrateKind};
 
-fn auto_request(target: &str, signal: &str) -> Value {
+pub(super) fn auto_request(target: &str, signal: &str) -> Value {
     json!({
         "query": "unjudged provenance regression",
         "results": [{"id": target}],
@@ -125,13 +125,13 @@ fn auto_request(target: &str, signal: &str) -> Value {
     })
 }
 
-async fn warm(pack: &BrainPack, token: &NamespaceToken) {
+pub(super) async fn warm(pack: &BrainPack, token: &NamespaceToken) {
     pack.dispatch("brain.profiles", json!({}), &empty_registry(), token)
         .await
         .expect("warm state before observing the feedback call");
 }
 
-async fn feedback_events(rt: &KhiveRuntime, token: &NamespaceToken) -> Vec<Event> {
+pub(super) async fn feedback_events(rt: &KhiveRuntime, token: &NamespaceToken) -> Vec<Event> {
     rt.events(token)
         .unwrap()
         .query_events(
@@ -151,7 +151,11 @@ async fn feedback_events(rt: &KhiveRuntime, token: &NamespaceToken) -> Vec<Event
 
 // Snapshot/version and complete durable rows, not merely total_events: a
 // spurious zero-weight gate, grade update or replay row must also be detected.
-async fn training_state(pack: &BrainPack, rt: &KhiveRuntime, token: &NamespaceToken) -> Value {
+pub(super) async fn training_state(
+    pack: &BrainPack,
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+) -> Value {
     let durable = crate::persist::load_latest_snapshot(
         rt.sql().as_ref(),
         token.namespace().as_str(),
@@ -198,7 +202,7 @@ async fn training_state(pack: &BrainPack, rt: &KhiveRuntime, token: &NamespaceTo
     })
 }
 
-async fn record_serve(
+pub(super) async fn record_serve(
     rt: &KhiveRuntime,
     id: &str,
     namespace: &str,

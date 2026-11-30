@@ -74,7 +74,7 @@ pub type ChannelConfigValidator =
 /// registration state; callbacks must not start resident work during validation.
 #[derive(Clone, Default)]
 pub struct ChannelConfigValidators {
-    validators: BTreeMap<String, ChannelConfigValidator>,
+    validators: BTreeMap<String, (usize, ChannelConfigValidator)>,
 }
 
 impl fmt::Debug for ChannelConfigValidators {
@@ -99,9 +99,18 @@ impl ChannelConfigValidators {
                 "channel component name must not be empty".into(),
             ));
         }
+        self.insert(name, validator)
+    }
+
+    fn insert(
+        &mut self,
+        name: String,
+        validator: ChannelConfigValidator,
+    ) -> Result<(), RuntimeError> {
+        let order = self.validators.len();
         match self.validators.entry(name) {
             Entry::Vacant(entry) => {
-                entry.insert(validator);
+                entry.insert((order, validator));
                 Ok(())
             }
             Entry::Occupied(entry) => Err(RuntimeError::InvalidInput(format!(
@@ -109,6 +118,16 @@ impl ChannelConfigValidators {
                 entry.key()
             ))),
         }
+    }
+
+    /// Compose already validated registrations, preserving first-collision order.
+    pub fn with_registrations(mut self, added: &Self) -> Result<Self, RuntimeError> {
+        let mut callbacks: Vec<_> = added.validators.iter().collect();
+        callbacks.sort_unstable_by_key(|(_, (order, _))| *order);
+        for (name, (_, validator)) in callbacks {
+            self.insert(name.clone(), validator.clone())?;
+        }
+        Ok(self)
     }
 
     /// Whether no component validator is registered.
@@ -119,7 +138,7 @@ impl ChannelConfigValidators {
     /// Validate registered components in name order, preserving their typed errors.
     /// Unregistered configuration remains retained and inert.
     pub fn validate(&self, section: &ChannelSectionConfig) -> Result<(), RuntimeError> {
-        for (name, validator) in &self.validators {
+        for (name, (_, validator)) in &self.validators {
             validator(section.get(name))?;
         }
         Ok(())

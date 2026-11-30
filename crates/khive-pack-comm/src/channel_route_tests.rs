@@ -217,6 +217,17 @@ async fn common_validation_and_padded_address_refuse_before_route() {
     let route = TestRoute::new(true);
     let runtime = runtime(config(&route));
     let registry = registry(&runtime).unwrap();
+    let refused = registry
+        .dispatch(
+            "comm.send",
+            json!({"to": " fixture:recipient", "content": " "}),
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::InvalidInput(message))
+            if message == "send: `content` must not be empty"),
+        "common validation must precede a custom-route refusal: {refused:?}"
+    );
     for params in [
         json!({"to": "fixture:recipient", "content": " "}),
         json!({"to": "fixture:recipient", "content": "body", "unknown": true}),
@@ -304,6 +315,8 @@ async fn unregistered_actor_and_legacy_node_paths_do_not_call_custom_route() {
 
 #[test]
 fn route_registration_rejects_duplicates_reserved_kinds_and_preserves_exact_matching() {
+    use crate::node_route::{classify_recipient, refusal_before_write, RecipientForm};
+
     let first = TestRoute::new(true);
     let second = TestRoute::new(false);
     let mut routes = ChannelSendRoutes::default();
@@ -319,29 +332,38 @@ fn route_registration_rejects_duplicates_reserved_kinds_and_preserves_exact_matc
         &first_route
     ));
     for kind in [
-        "khive1",
-        "KHIVE1",
-        "local",
-        "LOCAL",
-        "email",
-        "EMAIL",
-        "telegram",
-        "TELEGRAM",
-        "actor",
-        "ACTOR",
-        "lambda",
-        "LAMBDA",
-        "agent",
-        "AGENT",
-        "",
-        " fixture",
-        "fixture:",
-        "fixture\n",
+        "khive1", "KHIVE1", "local", "LOCAL", "email", "EMAIL", "telegram", "TELEGRAM", "actor",
+        "ACTOR", "lambda", "LAMBDA", "agent", "AGENT",
     ] {
-        assert!(
-            routes.register(kind, second.clone()).is_err(),
-            "reserved or malformed kind must refuse: {kind:?}"
-        );
+        let refusal = routes.register(kind, second.clone()).unwrap_err();
+        assert!(matches!(refusal, RuntimeError::InvalidInput(message)
+            if message == format!("channel send kind {kind:?} is reserved")));
+
+        let recipient = format!("{kind}:recipient");
+        let form = classify_recipient(&recipient);
+        if kind.eq_ignore_ascii_case("khive1") {
+            assert_eq!(form, RecipientForm::Node, "{recipient}");
+            let refusal = refusal_before_write(form, false)
+                .unwrap()
+                .into_runtime_error();
+            assert!(matches!(refusal, RuntimeError::InvalidInput(message)
+                if message == "send: the node channel is disabled; node addresses cannot be sent to"));
+            let padded = classify_recipient(&format!(" {recipient}"));
+            assert_eq!(padded, RecipientForm::PaddedNode, "{recipient}");
+            let refusal = refusal_before_write(padded, true)
+                .unwrap()
+                .into_runtime_error();
+            assert!(matches!(refusal, RuntimeError::InvalidInput(message)
+                if message == "send: `to` is not a valid node address: surrounding whitespace is not allowed"));
+        } else {
+            assert_eq!(form, RecipientForm::Local, "{recipient}");
+            assert_eq!(refusal_before_write(form, false), None, "{recipient}");
+        }
+    }
+    for kind in ["", " fixture", "fixture:", "fixture\n"] {
+        let refusal = routes.register(kind, second.clone()).unwrap_err();
+        assert!(matches!(refusal, RuntimeError::InvalidInput(message)
+            if message == "channel send kind must be nonempty and contain no colon, whitespace or control characters"));
     }
     assert!(routes.resolve("Fixture:recipient").unwrap().is_none());
     assert!(routes.resolve("actor:recipient").unwrap().is_none());

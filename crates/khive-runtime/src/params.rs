@@ -54,12 +54,19 @@ fn whole_float_as_integer(value: &Value) -> Option<Value> {
 /// message serde reports with recognized secrets masked, for example a missing required field
 /// or a field rejected by `deny_unknown_fields`. Ordinary diagnostics remain unchanged.
 pub fn deser_params<T: DeserializeOwned>(params: Value) -> Result<T, RuntimeError> {
-    serde_json::from_value(params).map_err(|e| {
-        RuntimeError::InvalidInput(format!(
-            "bad params: {}",
-            mask_for_redaction_surface(RedactionSurface::GateProbe, &e.to_string())
-        ))
-    })
+    serde_json::from_value(params).map_err(bad_params)
+}
+
+/// Decode the same parameter shape when a handler also needs the original JSON.
+pub fn deser_params_ref<T: DeserializeOwned>(params: &Value) -> Result<T, RuntimeError> {
+    T::deserialize(params).map_err(bad_params)
+}
+
+fn bad_params(error: serde_json::Error) -> RuntimeError {
+    RuntimeError::InvalidInput(format!(
+        "bad params: {}",
+        mask_for_redaction_surface(RedactionSurface::GateProbe, &error.to_string())
+    ))
 }
 
 #[cfg(test)]
@@ -67,7 +74,7 @@ mod tests {
     use serde::Deserialize;
     use serde_json::json;
 
-    use crate::{deser_params, RuntimeError};
+    use crate::{deser_params, deser_params_ref, RuntimeError};
 
     #[derive(Debug, Deserialize, PartialEq)]
     #[serde(deny_unknown_fields)]
@@ -90,7 +97,9 @@ mod tests {
         let want = serde_message(&params);
         assert!(want.contains("missing field `name`"), "{want}");
 
+        let borrowed_error = deser_params_ref::<Sample>(&params).unwrap_err();
         let err = deser_params::<Sample>(params).unwrap_err();
+        assert_eq!(err.to_string(), borrowed_error.to_string());
         let RuntimeError::InvalidInput(message) = err else {
             panic!("expected InvalidInput, got {err:?}");
         };
@@ -114,13 +123,14 @@ mod tests {
 
     #[test]
     fn valid_params_deserialize_into_the_requested_type() {
-        let params = json!({"name": "alpha", "count": 3});
-        let parsed: Sample = deser_params(params).unwrap();
         let expected = Sample {
             name: "alpha".to_string(),
             count: 3,
         };
-        assert_eq!(parsed, expected);
+        for params in [json!({"name": "alpha", "count": 3}), json!(["alpha", 3])] {
+            assert_eq!(deser_params_ref::<Sample>(&params).unwrap(), expected);
+            assert_eq!(deser_params::<Sample>(params).unwrap(), expected);
+        }
 
         let params = json!({"name": "beta"});
         let defaulted: Sample = deser_params(params).unwrap();
