@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::definition::{
-    parse_max_age, Action, OperationType, ProducedClass, Quantifier, Requirement, RuleStatus,
+    parse_max_age, Action, OperationType, ProducedClass, Quantifier, Requirement, Rule, RuleStatus,
     StepRef, StepType, Term, TypeRequirement,
 };
 
@@ -124,15 +124,16 @@ struct State {
 }
 
 impl State {
-    /// The identities whose acts on `step` stand: every act not voided.
-    fn live_acts(&self, step: &str) -> HashSet<Option<String>> {
-        self.acts
-            .get(step)
-            .into_iter()
-            .flatten()
-            .filter(|act| act.voided_by.is_none())
-            .map(|act| act.identity.as_ref().map(Identity::reference))
-            .collect()
+    /// The first live act in evaluation order for each identity, or for the step itself.
+    fn live_acts(&self, step: &str) -> HashMap<Option<String>, i64> {
+        let mut live = HashMap::new();
+        for act in self.acts.get(step).into_iter().flatten() {
+            if act.voided_by.is_none() {
+                live.entry(act.identity.as_ref().map(Identity::reference))
+                    .or_insert(act.sequence);
+            }
+        }
+        live
     }
 
     /// Apply records in order. An observation whose word reopens steps voids every act of
@@ -222,10 +223,18 @@ enum Asked {
     NotActivated,
 }
 
+#[derive(Serialize)]
+struct Activation {
+    rule: Option<String>,
+    alternative: usize,
+    records: Vec<i64>,
+}
+
 struct Unit {
     identity: Option<Identity>,
     asked: Asked,
-    acted: bool,
+    act: Option<i64>,
+    activation: Option<Activation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,7 +306,7 @@ struct Judged {
 
 struct Context<'a> {
     state: &'a State,
-    done: &'a HashMap<String, bool>,
+    evals: &'a HashMap<String, StepEval>,
     definition: &'a OperationType,
     step_types: &'a HashMap<String, StepType>,
 }
@@ -353,28 +362,76 @@ impl Context<'_> {
     }
 
     fn holds(&self, term: &Term, asked: Option<&str>, unit: Option<&Identity>) -> bool {
-        match term {
-            Term::Step(step) => self.done.get(&step.name).copied().unwrap_or(false) == step.done,
+        self.holds_with_records(term, asked, unit, None)
+    }
+
+    fn holds_with_records(
+        &self,
+        term: &Term,
+        asked: Option<&str>,
+        unit: Option<&Identity>,
+        records: Option<&mut Vec<i64>>,
+    ) -> bool {
+        let record = match term {
+            Term::Step(step) => {
+                let completed = self
+                    .evals
+                    .get(&step.name)
+                    .filter(|eval| eval.status == Status::Done);
+                if completed.is_some() != step.done {
+                    return false;
+                }
+                if let (Some(eval), Some(records)) = (completed, records) {
+                    let all = self
+                        .step_types
+                        .get(&step.name)
+                        .is_some_and(|step_type| step_type.quantifier == Some(Quantifier::AllOf));
+                    // One act suffices for a singleton or at-least-one step. An all-of
+                    // step needs one live act for every unit that was asked.
+                    let count = if all { eval.units.len() } else { 1 };
+                    records.extend(
+                        eval.units
+                            .iter()
+                            .filter(|unit| unit.asked == Asked::Yes)
+                            .filter_map(|unit| unit.act)
+                            .take(count),
+                    );
+                }
+                return true;
+            }
             Term::Fact(fact) => {
                 let subject = self.subject(&fact.slot, asked, unit);
-                Self::fact_passes(
-                    fact,
-                    self.fact(&fact.field, &subject).map(|held| &held.value),
-                )
+                let held = self.fact(&fact.field, &subject);
+                if !Self::fact_passes(fact, held.map(|held| &held.value)) {
+                    return false;
+                }
+                held.map(|held| held.sequence)
             }
             Term::Observation(observation) => {
                 let subject = self.subject(&observation.slot, asked, unit);
-                self.state.observations.iter().any(|held| {
+                let Some(held) = self.state.observations.iter().find(|held| {
                     held.word == observation.word && subject.matches(held.identity.as_deref())
-                })
+                }) else {
+                    return false;
+                };
+                Some(held.sequence)
             }
             Term::Check(check) => {
                 let subject = self.subject(&check.slot, asked, unit);
-                self.state
+                let Some(held) = self
+                    .state
                     .latest_result(&check.name, &subject)
-                    .is_some_and(|held| check.accepts().contains(&held.word.as_str()))
+                    .filter(|held| check.accepts().contains(&held.word.as_str()))
+                else {
+                    return false;
+                };
+                Some(held.sequence)
             }
+        };
+        if let Some(records) = records {
+            records.extend(record);
         }
+        true
     }
 
     fn first_holding(
@@ -386,6 +443,27 @@ impl Context<'_> {
         alternatives
             .iter()
             .position(|terms| terms.iter().all(|term| self.holds(term, Some(by), unit)))
+    }
+
+    fn activation(
+        &self,
+        rule: &Rule,
+        alternative: usize,
+        by: &str,
+        unit: Option<&Identity>,
+    ) -> Activation {
+        let mut records = Vec::new();
+        for term in &rule.when[alternative] {
+            let holds = self.holds_with_records(term, Some(by), unit, Some(&mut records));
+            debug_assert!(holds);
+        }
+        records.sort_unstable();
+        records.dedup();
+        Activation {
+            rule: rule.citation.clone(),
+            alternative,
+            records,
+        }
     }
 
     /// One term of a requirement, judged for one unit at `as_of_us`.
@@ -766,7 +844,6 @@ pub(crate) fn evaluate(
 ) -> Result<Value, String> {
     let state = State::apply(records, &definition.reopens);
     let order = evaluation_order(definition)?;
-    let mut done: HashMap<String, bool> = HashMap::new();
     let mut evals: HashMap<String, StepEval> = HashMap::new();
     for name in &order {
         let step = definition
@@ -803,14 +880,14 @@ pub(crate) fn evaluate(
         let acts = state.live_acts(name);
         let context = Context {
             state: &state,
-            done: &done,
+            evals: &evals,
             definition,
             step_types,
         };
         let units: Vec<Unit> = identities
             .into_iter()
             .map(|identity| {
-                let fires = |rule: &crate::definition::Rule| {
+                let fires = |rule: &Rule| {
                     let alternative =
                         context.first_holding(&rule.when, &step_type.by, identity.as_ref())?;
                     context
@@ -822,29 +899,40 @@ pub(crate) fn evaluate(
                     .iter()
                     .filter(|(_, rule)| rule.action == Action::Skip)
                     .find_map(|(index, rule)| fires(rule).map(|alternative| (*index, alternative)));
-                let asked = if let Some((rule, alternative)) = skipped {
-                    Asked::Skipped { rule, alternative }
-                } else if has_activate
-                    && !rules
-                        .iter()
-                        .filter(|(_, rule)| rule.action == Action::Activate)
-                        .any(|(_, rule)| fires(rule).is_some())
+                let (asked, activation) = if let Some((rule, alternative)) = skipped {
+                    (Asked::Skipped { rule, alternative }, None)
+                } else if !has_activate {
+                    (Asked::Yes, None)
+                } else if let Some((rule, alternative)) = rules
+                    .iter()
+                    .filter(|(_, rule)| rule.action == Action::Activate)
+                    .find_map(|(_, rule)| fires(rule).map(|alternative| (*rule, alternative)))
                 {
-                    Asked::NotActivated
+                    (
+                        Asked::Yes,
+                        Some(context.activation(
+                            rule,
+                            alternative,
+                            &step_type.by,
+                            identity.as_ref(),
+                        )),
+                    )
                 } else {
-                    Asked::Yes
+                    (Asked::NotActivated, None)
                 };
-                let acted = match (&identity, slot.repeats) {
-                    (Some(identity), true) => acts.contains(&Some(identity.reference())),
-                    (Some(identity), false) => {
-                        acts.contains(&None) || acts.contains(&Some(identity.reference()))
-                    }
-                    (None, _) => !acts.is_empty(),
+                let act = match (&identity, slot.repeats) {
+                    (Some(identity), true) => acts.get(&Some(identity.reference())).copied(),
+                    (Some(identity), false) => acts
+                        .get(&None)
+                        .or_else(|| acts.get(&Some(identity.reference())))
+                        .copied(),
+                    (None, _) => acts.values().copied().min(),
                 };
                 Unit {
                     identity,
                     asked,
-                    acted,
+                    act,
+                    activation,
                 }
             })
             .collect();
@@ -853,9 +941,10 @@ pub(crate) fn evaluate(
             .filter(|unit| unit.asked == Asked::Yes)
             .collect();
         let is_done = match step_type.quantifier {
-            Some(Quantifier::AllOf) => !asked.is_empty() && asked.iter().all(|unit| unit.acted),
-            Some(Quantifier::AtLeastOne) => asked.iter().any(|unit| unit.acted),
-            None => !asked.is_empty() && asked.iter().any(|unit| unit.acted),
+            Some(Quantifier::AllOf) => {
+                !asked.is_empty() && asked.iter().all(|unit| unit.act.is_some())
+            }
+            Some(Quantifier::AtLeastOne) | None => asked.iter().any(|unit| unit.act.is_some()),
         };
         // Derived predecessors (ADR-222 A2.3) hold a step back as `after` does, and a
         // bypassed one passes its own predecessors on in the same way.
@@ -892,7 +981,6 @@ pub(crate) fn evaluate(
         } else {
             Status::Blocked
         };
-        done.insert(name.clone(), status == Status::Done);
         evals.insert(
             name.clone(),
             StepEval {
@@ -918,7 +1006,7 @@ pub(crate) fn evaluate(
             .unwrap_or_default();
         eval.units
             .iter()
-            .filter(|unit| unit.asked == Asked::Yes && !unit.acted)
+            .filter(|unit| unit.asked == Asked::Yes && unit.act.is_none())
             .map(|unit| unit_supplier(by, unit.identity.as_ref()))
             .collect()
     };
@@ -944,6 +1032,10 @@ pub(crate) fn evaluate(
             continue;
         };
         let mut view = json!({"step": step.name, "status": eval.status.as_str()});
+        // Each owed act has its unit's evidence. The shared step row uses the first activated unit.
+        if let Some(activation) = eval.units.iter().find_map(|unit| unit.activation.as_ref()) {
+            view["activated"] = json!(activation);
+        }
         // A void act stays in the history, named with the observation that voided it (A3.3).
         let void: Vec<Value> = state
             .acts
@@ -1008,7 +1100,7 @@ pub(crate) fn evaluate(
                 for unit in eval
                     .units
                     .iter()
-                    .filter(|unit| unit.asked == Asked::Yes && !unit.acted)
+                    .filter(|unit| unit.asked == Asked::Yes && unit.act.is_none())
                 {
                     let owed = eval.status == Status::Owed;
                     if owed {
@@ -1035,7 +1127,11 @@ pub(crate) fn evaluate(
                     if let Some(quantifier) = step_type.quantifier {
                         item["quantifier"] = json!(quantifier.as_str());
                     }
-                    if !owed {
+                    if owed {
+                        if let Some(activation) = &unit.activation {
+                            item["activated"] = json!(activation);
+                        }
+                    } else {
                         item["waits_on"] = json!(waits_on);
                     }
                     items.push(item);
@@ -1055,7 +1151,7 @@ pub(crate) fn evaluate(
     // Requirement items are given whether or not the outcome is done (A3.2).
     let context = Context {
         state: &state,
-        done: &done,
+        evals: &evals,
         definition,
         step_types,
     };
