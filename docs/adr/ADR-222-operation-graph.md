@@ -845,6 +845,8 @@ sentence changes. The forms pack holds them under its own prefix, `forms/<vocabu
 on the field entity. `forms.load` takes `known_as` on a field and writes them; this pack reads them
 and writes none. `operation/<vocabulary>/<entity_type>/<name>` stays for this pack's own nodes.
 
+When `forms.load` creates a form entity, it claims `forms/form/<form_id>@<revision>` on that entity.
+
 A key's prefix then names the pack that writes it, so a reader knows whose uniqueness refused a
 clash, and neither pack writes under the other's prefix. A field name and an operation node name in
 one vocabulary never clash, which is section 7's per-node-type reading already. #6894 row 9's clash

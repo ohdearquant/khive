@@ -132,6 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Concurrent `forms.load` calls create at most one form entity per revision in a namespace (#6863)
 - `forms.neighbourhood` lists only asking lines in a field’s `asked_by` and `asked_of` and in the
   fields asked of a subject or role. Stating lines remain available under `stated_by` (#6892).
 - The audit events reference now states that every unattributed client shares the

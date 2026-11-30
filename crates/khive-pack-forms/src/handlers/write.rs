@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use khive_runtime::RuntimeError;
+use khive_runtime::{entity_key_conflict, RuntimeError};
 use khive_storage::Entity;
 use khive_types::EdgeRelation;
 use serde_json::{json, Map, Value};
@@ -17,9 +17,9 @@ use super::params::{self, Args};
 use super::views::{field_reply, nearest};
 use super::Ctx;
 use crate::store::{
-    aliases, document_type_key, field_name_key, form_key, invalid, is_general, is_system,
-    known_as_of, known_as_pairs, known_as_value, label, node_content_key, pending_premise,
-    pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
+    aliases, document_type_key, field_name_key, form_key, form_revision_entity_key, invalid,
+    is_general, is_system, known_as_of, known_as_pairs, known_as_value, label, node_content_key,
+    pending_premise, pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
     staged_property_text, strings, type_of, wordings, Graph, Writes, GRAPH_RELATIONS,
 };
 use crate::text::normalize;
@@ -845,6 +845,16 @@ fn stage_sections(
     Ok(())
 }
 
+fn already_loaded(form: &Entity, key: &str) -> Value {
+    json!({
+        "loaded": false,
+        "form": {"id": form.id.to_string(), "key": key},
+        "counts": Counts::default().to_json(),
+        "items": [],
+        "warnings": [format!("{key} is already loaded; nothing changed")],
+    })
+}
+
 /// forms.load: one form revision from one document, all or nothing.
 pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
@@ -860,13 +870,7 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
 
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
     if let Some(existing) = graph.form_by_key(&key) {
-        return Ok(json!({
-            "loaded": false,
-            "form": {"id": existing.id.to_string(), "key": key},
-            "counts": Counts::default().to_json(),
-            "items": [],
-            "warnings": [format!("{key} is already loaded; nothing changed")],
-        }));
+        return Ok(already_loaded(existing, &key));
     }
 
     let mut writes = Writes::new(ctx.token);
@@ -921,6 +925,8 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
         form_properties.insert("relations_pending".to_owned(), json!(pending_relations));
     }
     let form = writes.create_entity(FORM, &title, None, form_properties)?;
+    let revision_key = form_revision_entity_key(&key)?;
+    writes.add_key(form, revision_key.clone());
     counts.forms = 1;
 
     // Every revision belongs to a document type. A document that names none
@@ -1679,7 +1685,39 @@ pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
     }
     counts.relations_completed = relations_completed.len();
 
-    let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
+    let committed = match writes
+        .commit_tracking_key(
+            ctx.runtime,
+            ctx.registry,
+            ctx.token,
+            Some((form, revision_key.as_str())),
+        )
+        .await
+    {
+        Ok(committed) => committed,
+        Err(failure) if failure.tracked_key_held => {
+            let latest = Graph::load(ctx.runtime, ctx.token).await?;
+            if let Some(winner) = latest.form_by_key(&key).filter(|form| {
+                prop_text(form, "form_id").as_deref() == Some(form_id.as_str())
+                    && prop_text(form, "revision").as_deref() == Some(revision.as_str())
+            }) {
+                return Ok(already_loaded(winner, &key));
+            }
+            let existing_id = if ctx
+                .registry
+                .allows_entity_key_disclosure(ctx.token, "concept")
+            {
+                ctx.runtime
+                    .get_entity_by_key(ctx.token, "concept", &revision_key)
+                    .await?
+                    .map(|entity| entity.id)
+            } else {
+                None
+            };
+            return Err(entity_key_conflict(&revision_key, existing_id));
+        }
+        Err(failure) => return Err(failure.error),
+    };
     warnings.extend(committed.index_warning);
     Ok(json!({
         "loaded": true,
@@ -2382,6 +2420,7 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
             properties,
         );
         match entity_type.as_str() {
+            FORM => writes.add_key(id, form_revision_entity_key(&key)?),
             FIELD => {
                 fields.insert(id, name);
             }
