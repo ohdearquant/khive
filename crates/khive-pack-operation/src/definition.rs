@@ -477,6 +477,8 @@ struct StepTypeInput {
     requires: Vec<Requirement>,
     #[serde(default)]
     produces: Vec<Product>,
+    #[serde(default)]
+    document_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -539,6 +541,8 @@ struct SlotInput {
     qualifier: Option<String>,
     #[serde(default)]
     defined_by: Option<SlotRelation>,
+    #[serde(default)]
+    issuer_classes: Option<Vec<String>>,
 }
 
 /// A slot given by a relation to another slot: what stands in `relation` to the identity
@@ -578,6 +582,8 @@ struct StepInput {
     produces: Vec<Product>,
     #[serde(default)]
     supplies: Vec<Supply>,
+    #[serde(default)]
+    document_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -653,6 +659,11 @@ pub(crate) struct Slot {
     pub qualifier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_by: Option<SlotRelation>,
+    /// The issuer classes of the document types whose documents the identity bound here
+    /// issues (ADR-222 A8.1). Absent from the stored bytes when not given, so a type published
+    /// before it keeps its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_classes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -695,6 +706,11 @@ pub(crate) struct StepType {
     pub requires: Vec<Requirement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<Product>,
+    /// The document type the step's act is done on, a forms pack document type id (ADR-222
+    /// A8.1a). Absent from the stored bytes when not given, so a step type published before it
+    /// keeps its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_type: Option<String>,
 }
 
 /// A rule asks (`activate`) or skips a step when one of its `when` alternatives holds in full
@@ -936,6 +952,9 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
     check_name("act", &act)?;
     check_known_as(&format!("step type {}", input.id), &input.known_as)?;
     check_values(&input.id, &name, &input.requires, &input.produces)?;
+    if let Some(document_type) = &input.document_type {
+        check_document_type_name(&format!("step type {}", input.id), document_type)?;
+    }
     let step_type = StepType {
         kind: "step_type".to_owned(),
         id: input.id,
@@ -946,6 +965,7 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         quantifier: input.quantifier,
         requires: input.requires,
         produces: input.produces,
+        document_type: input.document_type,
     };
     let value = serde_json::to_value(&step_type)
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
@@ -957,6 +977,18 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         source,
     )?;
     Ok((stored, step_type))
+}
+
+/// A step's document type is a forms pack document type id, matched exactly; that it is
+/// loaded is checked against the forms pack before anything is written (ADR-222 A8.1a).
+fn check_document_type_name(owner: &str, document_type: &str) -> Result<(), Refusal> {
+    if document_type.trim().is_empty() || document_type.trim() != document_type {
+        return Err(Refusal::new(
+            "invalid_name",
+            format!("{owner}: document_type {document_type:?} must be non-empty with no surrounding space"),
+        ));
+    }
+    Ok(())
 }
 
 /// The values a step requires and produces: each names a field, a requirement names its value
@@ -1022,6 +1054,7 @@ struct StepSpec {
     requires: Vec<Requirement>,
     produces: Vec<Product>,
     supplies: Vec<Supply>,
+    document_type: Option<String>,
     pinned: Option<DefinitionRef>,
 }
 
@@ -1051,8 +1084,12 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
         requires: step.requires,
         produces: step.produces,
         supplies: step.supplies,
+        document_type: step.document_type,
         pinned: None,
     };
+    if let Some(document_type) = &spec.document_type {
+        check_document_type_name(&format!("{type_id}: step {}", spec.name), document_type)?;
+    }
     match (step.step_type, step.by) {
         (Some(pin), by) => {
             if by.is_some()
@@ -1060,11 +1097,12 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                 || spec.quantifier.is_some()
                 || !spec.requires.is_empty()
                 || !spec.produces.is_empty()
+                || spec.document_type.is_some()
             {
                 return Err(Refusal::new(
                     "pinned_step_shape",
                     format!(
-                        "{type_id}: step {} pins step type {} v{}, which says who acts and what it requires and produces; drop by, act, quantifier, requires and produces",
+                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, act, quantifier, requires, produces and document_type",
                         spec.name, pin.id, pin.version
                     ),
                 ));
@@ -1084,6 +1122,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
             spec.quantifier = step_type.quantifier;
             spec.requires = step_type.requires.clone();
             spec.produces = step_type.produces.clone();
+            spec.document_type = step_type.document_type.clone();
             spec.pinned = Some(DefinitionRef {
                 id: pin.id,
                 version: pin.version,
@@ -2055,6 +2094,49 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             ));
         }
     }
+    // An issuer class says whose documents a slot's identity issues, so it names one slot of
+    // the type (ADR-222 A8.1). A class no loaded document type carries is taken, since a type
+    // may be loaded later.
+    let mut issuers: BTreeMap<&str, &str> = BTreeMap::new();
+    for slot in &input.slots {
+        let Some(classes) = &slot.issuer_classes else {
+            continue;
+        };
+        if classes.is_empty() {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!(
+                    "{}: slot {} gives an empty issuer_classes; drop it or name a class",
+                    input.id, slot.name
+                ),
+            ));
+        }
+        for class in classes {
+            if class.trim().is_empty() || class.trim() != class {
+                return Err(Refusal::new(
+                    "invalid_name",
+                    format!(
+                        "{}: slot {} gives the issuer class {class:?}, which must be non-empty with no surrounding space",
+                        input.id, slot.name
+                    ),
+                ));
+            }
+            if let Some(first) = issuers.insert(class.as_str(), slot.name.as_str()) {
+                let where_ = if first == slot.name {
+                    format!("slot {first} names it twice")
+                } else {
+                    format!("slots {first} and {} both name it", slot.name)
+                };
+                return Err(Refusal::new(
+                    "duplicate_issuer_class",
+                    format!(
+                        "{}: issuer class {class:?} is bound through one slot, and {where_}",
+                        input.id
+                    ),
+                ));
+            }
+        }
+    }
     let mut by_role: BTreeMap<(&str, &str, String), &str> = BTreeMap::new();
     for slot in &input.slots {
         check_slot_shape(&input.id, slot, &scope.slots)?;
@@ -2376,6 +2458,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                     quantifier: slot_repeats.then(|| step.quantifier.unwrap_or(Quantifier::AllOf)),
                     requires: step.requires.clone(),
                     produces: step.produces.clone(),
+                    document_type: step.document_type.clone(),
                 };
                 let value = serde_json::to_value(&step_type)
                     .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
@@ -2416,6 +2499,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 role: slot.role.clone(),
                 qualifier: slot.qualifier.clone(),
                 defined_by: slot.defined_by.clone(),
+                issuer_classes: slot.issuer_classes.clone(),
             })
             .collect(),
         steps: step_refs,

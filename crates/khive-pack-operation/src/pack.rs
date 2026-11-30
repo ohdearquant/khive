@@ -23,7 +23,8 @@ use crate::definition::{
     OperationType, Refusal, SourceOrder, StepType, Stored,
 };
 use crate::frontier::{
-    check_operation, evaluate, missing_sought, Applied, Found, GroupBy, Identity, Payload, Places,
+    check_operation, document_types_sought, evaluate, missing_sought, Applied, Found, GroupBy,
+    Identity, Payload, Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -65,14 +66,14 @@ const BASIS: ParamDef = param(
 pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. A pinned step gives none (pinned_step_shape). A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
             "document",
             "object",
             true,
-            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
+            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, document_type?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, issuer_classes?: [class, ...], known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, document_type?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
         )],
     },
     HandlerDef {
@@ -103,7 +104,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts and observations to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -112,13 +113,13 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
                 "items",
                 "array",
                 true,
-                "Items, each {kind, key, observed_at?} with: binding {slot, identity}; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results.",
+                "Items, each {kind, key, observed_at?} with: binding {slot, identity}; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results; document {document_type, reference, digest, issued_by?, issued_on?}, the document of that type the operation holds, with the identity that issued it and the day it was issued.",
             ),
         ],
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), and each fact older than its requirement's max_age (fact_stale, with the steps that read it again), grouped by supplier; each step's status with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record holds (document_missing: the requiring line of the form revision loaded last, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step in place of its own item), grouped by supplier; each step's status with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -223,7 +224,7 @@ impl PackRuntime for OperationPack {
             "operation.define" => self.define(params, registry, token).await,
             "operation.open" => self.open(params, token).await,
             "operation.bind" => self.bind(params, token).await,
-            "operation.record" => self.record(params, token).await,
+            "operation.record" => self.record(params, registry, token).await,
             "operation.frontier" => self.frontier(params, registry, token).await,
             "operation.check" => self.check(params, token).await,
             "operation.resolve" => self.resolve(params, registry, token).await,
@@ -499,7 +500,17 @@ const ITEM_FIELDS_OBSERVATION: &[&str] = &[
     "check",
     "text",
 ];
-const LATER_KINDS: &[&str] = &["document", "variant", "typing"];
+const ITEM_FIELDS_DOCUMENT: &[&str] = &[
+    "kind",
+    "key",
+    "observed_at",
+    "document_type",
+    "reference",
+    "digest",
+    "issued_by",
+    "issued_on",
+];
+const LATER_KINDS: &[&str] = &["variant", "typing"];
 
 fn prepare(
     params: &Params,
@@ -550,6 +561,7 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
         "fact" => ITEM_FIELDS_FACT,
         "act" => ITEM_FIELDS_ACT,
         "observation" => ITEM_FIELDS_OBSERVATION,
+        "document" => ITEM_FIELDS_DOCUMENT,
         later if LATER_KINDS.contains(&later) => {
             return Err(params.refused(Refusal::new(
                 "kind_not_available",
@@ -558,7 +570,7 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
         }
         other => {
             return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact, act or observation, got {other:?}"
+                "items[{index}].kind must be binding, fact, act, observation or document, got {other:?}"
             )))
         }
     };
@@ -642,6 +654,27 @@ fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, 
                 identity,
                 check,
                 text,
+            }
+        }
+        "document" => {
+            let issued_by = match object.get("issued_by") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(parse_identity(
+                    params,
+                    &format!("items[{index}].issued_by"),
+                    value,
+                )?),
+            };
+            let issued_on = match object.get("issued_on") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(name("issued_on")?),
+            };
+            Payload::Document {
+                document_type: name("document_type")?,
+                reference: name("reference")?,
+                digest: name("digest")?,
+                issued_by,
+                issued_on,
             }
         }
         _ => Payload::Act {
@@ -764,6 +797,9 @@ fn check_item(params: &Params, loaded: &Loaded, item: &Prepared) -> Result<(), R
                 )));
             }
         }
+        // Whether the forms pack has loaded the document's type is read in `record`, before
+        // the unit opens (A8.2).
+        Payload::Document { .. } => {}
     }
     Ok(())
 }
@@ -791,6 +827,7 @@ impl OperationPack {
         check_terms(&params, &document.operation_types, registry, token).await?;
         check_value_types(&params, &document, &fields)?;
         check_places(&params, &document, registry, token).await?;
+        check_document_types(&params, &document, registry, token).await?;
         crate::graph_write::check_document(&self.runtime, token, &document)
             .await?
             .map_err(|refusal| params.refused(refusal))?;
@@ -1131,7 +1168,12 @@ impl OperationPack {
         }))
     }
 
-    async fn record(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
+    async fn record(
+        &self,
+        params: Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
         let operation_id = params.str("operation")?;
         let items = match params.opt_value("items") {
             Some(Value::Array(items)) if !items.is_empty() => items,
@@ -1153,7 +1195,48 @@ impl OperationPack {
             .enumerate()
             .map(|(index, value)| parse_item(&params, index, value))
             .collect::<Result<Vec<_>, _>>()?;
+        self.check_documents(&params, &operation_id, &prepared, registry, token)
+            .await?;
         self.append(&params, &operation_id, prepared, token).await
+    }
+
+    /// Refuse a `document` item whose type the forms pack has not loaded where the operation's
+    /// type is published (ADR-222 A8.2), before anything is written. Each type is read once.
+    async fn check_documents(
+        &self,
+        params: &Params,
+        operation_id: &str,
+        items: &[Prepared],
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<(), RuntimeError> {
+        let mut named: BTreeMap<&str, &str> = BTreeMap::new();
+        for item in items {
+            if let Payload::Document { document_type, .. } = &item.payload {
+                named
+                    .entry(document_type.as_str())
+                    .or_insert(item.key.as_str());
+            }
+        }
+        if named.is_empty() {
+            return Ok(());
+        }
+        let loaded = self.load(operation_id, token).await?;
+        for (document_type, key) in named {
+            if document_type_node(registry, token, Some(&loaded.type_namespace), document_type)
+                .await?
+                .is_none()
+            {
+                return Err(params.refused(Refusal::new(
+                    "unknown_document_type",
+                    format!(
+                        "{key}: document type \"{document_type}\" is not loaded in the forms pack of {}, where {} is published; load it with forms.load",
+                        loaded.type_namespace, loaded.definition.id
+                    ),
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn load(
@@ -1421,7 +1504,9 @@ impl OperationPack {
                                 }
                             }
                         }
-                        Payload::Fact { .. } | Payload::Observation { .. } => {}
+                        Payload::Fact { .. }
+                        | Payload::Observation { .. }
+                        | Payload::Document { .. } => {}
                     }
                     insert_record(&mut *writer, &unit_id, &namespace, next, item, now).await?;
                     recorded.push(json!({"key": item.key, "sequence": next, "replayed": false}));
@@ -1457,11 +1542,20 @@ impl OperationPack {
         let loaded = self.load(&operation_id, token).await?;
         let applied = self.applied(&loaded, as_of, by_recorded).await?;
         let as_of_us = as_of.unwrap_or_else(now_us);
+        // The forms pack is read for requiring lines only when a step that names a document
+        // type is still open (ADR-222 A8.3).
+        let sought_types = document_types_sought(&loaded.definition, &loaded.step_types, &applied)
+            .map_err(|message| {
+                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
+            })?;
+        let (requiring, requiring_read) =
+            read_requiring(registry, token, &loaded.type_namespace, &sought_types).await?;
         let evaluate_with = |places: &Places| {
             evaluate(
                 &loaded.definition,
                 &loaded.step_types,
                 places,
+                &requiring,
                 &applied,
                 &loaded.opened_by,
                 group_by,
@@ -1482,6 +1576,20 @@ impl OperationPack {
         } else {
             evaluate_with(&places)?
         };
+        let mut read: BTreeSet<(String, String)> = form_revisions
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["form"].as_str()?.to_owned(),
+                    row["revision"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        read.extend(requiring_read);
+        let form_revisions: Vec<Value> = read
+            .into_iter()
+            .map(|(form, revision)| json!({"form": form, "revision": revision}))
+            .collect();
         if let Value::Object(map) = &mut view {
             map.insert("operation_id".to_owned(), json!(loaded.operation_id));
             map.insert("namespace".to_owned(), json!(loaded.namespace));
@@ -2105,6 +2213,80 @@ pub(crate) async fn forms_read(
         .await
 }
 
+/// A document type's `forms.neighbourhood` reply, read in `namespace` when given and else in
+/// the caller's, or none when the forms pack holds no document type by that id there.
+async fn document_type_node(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: Option<&str>,
+    id: &str,
+) -> Result<Option<Value>, RuntimeError> {
+    let mut args = json!({ "node": format!("document_type:{id}") });
+    if let Some(namespace) = namespace {
+        args["namespace"] = json!(namespace);
+    }
+    match forms_read(registry, token, "forms.neighbourhood", args).await {
+        Ok(reply) if reply["node"]["type"].as_str() == Some("document_type") => Ok(Some(reply)),
+        Ok(_) | Err(RuntimeError::InvalidInput(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The requiring lines of each document type in `sought`, read in `namespace` where the type is
+/// published, with the issuer class of each document type those lines require and the form
+/// revisions whose lines were read (ADR-222 A8.3). Nothing is read when nothing is sought. A
+/// type the forms pack no longer holds has no lines.
+async fn read_requiring(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    sought: &BTreeSet<String>,
+) -> Result<(Requiring, BTreeSet<(String, String)>), RuntimeError> {
+    let mut requiring = Requiring::default();
+    let mut read = BTreeSet::new();
+    for document_type in sought {
+        let reply = document_type_node(registry, token, Some(namespace), document_type).await?;
+        let mut lines = Vec::new();
+        for row in reply
+            .as_ref()
+            .and_then(|reply| reply["node"]["requires"].as_array())
+            .into_iter()
+            .flatten()
+        {
+            let (Some(form), Some(revision), Some(item), Some(required)) = (
+                row["form"].as_str(),
+                row["revision"].as_str(),
+                row["item"].as_str(),
+                row["document_type"].as_str(),
+            ) else {
+                continue;
+            };
+            read.insert((form.to_owned(), revision.to_owned()));
+            lines.push(RequiringLine {
+                form: form.to_owned(),
+                revision: revision.to_owned(),
+                item: item.to_owned(),
+                document_type: required.to_owned(),
+                necessity: row["necessity"].as_str().map(str::to_owned),
+            });
+        }
+        requiring.lines.insert(document_type.clone(), lines);
+    }
+    let required: BTreeSet<String> = requiring
+        .lines
+        .values()
+        .flatten()
+        .map(|line| line.document_type.clone())
+        .collect();
+    for document_type in required {
+        let issuer_class = document_type_node(registry, token, Some(namespace), &document_type)
+            .await?
+            .and_then(|reply| reply["node"]["issuer_class"].as_str().map(str::to_owned));
+        requiring.issuer_classes.insert(document_type, issuer_class);
+    }
+    Ok((requiring, read))
+}
+
 /// A field's `forms.neighbourhood` reply, or null when the forms pack holds no field by that
 /// name for the caller.
 async fn field_lines(
@@ -2315,6 +2497,46 @@ async fn check_places(
         };
         if reply["node"]["type"].as_str() != Some("document_type") {
             return Err(unknown("names a forms node that is not a document type"));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a step type, or a step given inside a type, whose document type the forms pack has
+/// not loaded in the publishing namespace (ADR-222 A8.1a). Each type is read once, through
+/// `forms.neighbourhood` as `document_type:<id>`, as the caller.
+async fn check_document_types(
+    params: &Params,
+    document: &Document,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+) -> Result<(), RuntimeError> {
+    let mut named: BTreeMap<String, String> = BTreeMap::new();
+    for stored in document.step_types.iter().chain(
+        document
+            .operation_types
+            .iter()
+            .flat_map(|type_| type_.step_types.iter()),
+    ) {
+        let step_type: StepType = serde_json::from_slice(&stored.bytes)
+            .map_err(|e| RuntimeError::Internal(format!("step type {}: {e}", stored.id)))?;
+        if let Some(document_type) = step_type.document_type {
+            named
+                .entry(document_type)
+                .or_insert_with(|| stored.id.clone());
+        }
+    }
+    for (document_type, step_type) in &named {
+        if document_type_node(registry, token, None, document_type)
+            .await?
+            .is_none()
+        {
+            return Err(params.refused(Refusal::new(
+                "unknown_document_type",
+                format!(
+                    "step type {step_type} names the document type \"{document_type}\", which the forms pack has not loaded in this namespace; document types load before the operation types that name them, so load it with forms.load first"
+                ),
+            )));
         }
     }
     Ok(())

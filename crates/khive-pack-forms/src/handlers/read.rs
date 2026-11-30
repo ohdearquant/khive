@@ -546,6 +546,47 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
                 .filter(|f| type_of(f) == FORM)
                 .collect();
             forms.sort_by_key(|f| graph.key(f.id));
+            // The requiring lines of the revision of each form loaded last (ADR-222
+            // A8.6), one row per line, for a reader that asks what a document of this
+            // type needs attached.
+            let mut last: BTreeMap<String, &Entity> = BTreeMap::new();
+            for form in &forms {
+                let Some(form_id) = prop_text(form, "form_id") else {
+                    continue;
+                };
+                let order = |f: &Entity| (f.created_at, prop_text(f, "revision"));
+                match last.get(&form_id) {
+                    Some(held) if order(held) >= order(form) => {}
+                    _ => {
+                        last.insert(form_id, form);
+                    }
+                }
+            }
+            let mut requires: Vec<Value> = Vec::new();
+            for form in last.values() {
+                let Some(key) = graph.key(form.id) else {
+                    continue;
+                };
+                for item in graph.of_type(FORM_ITEM) {
+                    if prop_text(item, "form_key").as_deref() != Some(key.as_str())
+                        || line_relation(item) != "requires"
+                    {
+                        continue;
+                    }
+                    requires.push(json!({
+                        "form": prop_text(form, "form_id"),
+                        "revision": prop_text(form, "revision"),
+                        "item": label(item),
+                        "document_type": prop_text(item, "document_type"),
+                        "necessity": prop_text(item, "necessity"),
+                    }));
+                }
+            }
+            requires.sort_by_key(|row| {
+                ["form", "revision", "item", "document_type"]
+                    .map(|key| row[key].as_str().unwrap_or_default().to_owned())
+            });
+            reply["node"]["requires"] = Value::Array(requires);
             reply["node"]["document_type_id"] = json!(prop_text(root, "document_type_id"));
             reply["node"]["system"] = json!(is_system(root));
             for key in ["origin", "issuer_class"] {

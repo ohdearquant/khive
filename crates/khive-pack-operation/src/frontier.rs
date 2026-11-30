@@ -66,6 +66,17 @@ pub(crate) enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+    /// A document instance (ADR-222 A8.2): its type, where its bytes live and their digest,
+    /// and who issued it on what date as the caller states it. The pack never holds the bytes.
+    Document {
+        document_type: String,
+        reference: String,
+        digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issued_by: Option<Identity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issued_on: Option<String>,
+    },
 }
 
 impl Payload {
@@ -75,6 +86,7 @@ impl Payload {
             Self::Fact { .. } => "fact",
             Self::Act { .. } => "act",
             Self::Observation { .. } => "observation",
+            Self::Document { .. } => "document",
         }
     }
 }
@@ -88,6 +100,26 @@ pub(crate) struct Applied {
     /// The caller key the item was recorded under.
     pub key: String,
     pub payload: Payload,
+}
+
+/// One requiring line of a form revision (ADR-223 section 3), as the forms pack lists it on a
+/// document type node: the line takes a document of `document_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequiringLine {
+    pub form: String,
+    pub revision: String,
+    pub item: String,
+    pub document_type: String,
+    pub necessity: Option<String>,
+}
+
+/// What the frontier reads of the forms pack for `document_missing` (ADR-222 A8.3): the
+/// requiring lines of each document type its steps name, and the issuer class of each
+/// document type those lines require.
+#[derive(Debug, Default)]
+pub(crate) struct Requiring {
+    pub lines: HashMap<String, Vec<RequiringLine>>,
+    pub issuer_classes: HashMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +155,8 @@ struct State {
     facts: HashMap<(String, Option<String>), FactHeld>,
     acts: HashMap<String, Vec<ActHeld>>,
     observations: Vec<ObservationHeld>,
+    /// The document types of which a `document` record applies (A8.3).
+    documents: HashSet<String>,
 }
 
 impl State {
@@ -205,6 +239,9 @@ impl State {
                         check: check.clone(),
                         sequence: *sequence,
                     });
+                }
+                Payload::Document { document_type, .. } => {
+                    state.documents.insert(document_type.clone());
                 }
             }
         }
@@ -1007,12 +1044,157 @@ fn evaluate_steps(
     Ok(Evaluated { state, evals })
 }
 
+/// Whether the type's outcome step is done.
+fn outcome_done(definition: &OperationType, evals: &HashMap<String, StepEval>) -> bool {
+    definition
+        .steps
+        .iter()
+        .find(|step| step.outcome)
+        .is_some_and(|step| {
+            evals
+                .get(&step.name)
+                .is_some_and(|eval| eval.status == Status::Done)
+        })
+}
+
+/// The steps whose units lead the frontier to requiring lines (ADR-222 A8.3), in the type's
+/// order, each with the document type its step type names: a step owed, blocked or held with
+/// an asked unit that has no act. Once the outcome is done no step leads to one, as no act is
+/// listed then.
+fn document_steps<'a>(
+    definition: &'a OperationType,
+    step_types: &'a HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+) -> Vec<(&'a str, &'a str)> {
+    if outcome_done(definition, evals) {
+        return Vec::new();
+    }
+    definition
+        .steps
+        .iter()
+        .filter_map(|step| {
+            let document_type = step_types.get(&step.name)?.document_type.as_deref()?;
+            let eval = evals.get(&step.name)?;
+            let open = matches!(eval.status, Status::Owed | Status::Blocked | Status::Held)
+                && eval
+                    .units
+                    .iter()
+                    .any(|unit| unit.asked == Asked::Yes && unit.act.is_none());
+            open.then_some((step.name.as_str(), document_type))
+        })
+        .collect()
+}
+
+/// The document types whose requiring lines the frontier reads for these records (A8.3), so
+/// the caller reads only those from the forms pack.
+pub(crate) fn document_types_sought(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+) -> Result<BTreeSet<String>, String> {
+    let Evaluated { evals, .. } = evaluate_steps(definition, step_types, records)?;
+    Ok(document_steps(definition, step_types, &evals)
+        .into_iter()
+        .map(|(_, document_type)| document_type.to_owned())
+        .collect())
+}
+
+/// The `document_missing` items (A8.3): one per requiring line no `document` record meets,
+/// naming every step that led to it, under the slot whose `issuer_classes` holds the required
+/// type's issuer class, else under that class. An `act_owed` item of a step that issues the
+/// missing type, owed by the same supplier, is folded into the item as `issued_by_step` and
+/// taken out of `items` (A8.4); an `act_blocked` or `input_missing` item never is.
+fn document_items(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    state: &State,
+    requiring: &Requiring,
+    items: &mut Vec<Value>,
+) -> Vec<Value> {
+    let mut missing: Vec<(&RequiringLine, Vec<&str>)> = Vec::new();
+    for (step, document_type) in document_steps(definition, step_types, evals) {
+        for line in requiring.lines.get(document_type).into_iter().flatten() {
+            if state.documents.contains(&line.document_type) {
+                continue;
+            }
+            match missing.iter_mut().find(|(held, _)| *held == line) {
+                Some((_, steps)) => {
+                    if !steps.contains(&step) {
+                        steps.push(step);
+                    }
+                }
+                None => missing.push((line, vec![step])),
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(missing.len());
+    for (line, steps) in missing {
+        let issuer_class = requiring
+            .issuer_classes
+            .get(&line.document_type)
+            .cloned()
+            .flatten();
+        let issuer_slot = issuer_class.as_deref().and_then(|class| {
+            definition.slots.iter().find(|slot| {
+                slot.issuer_classes
+                    .as_ref()
+                    .is_some_and(|classes| classes.iter().any(|held| held == class))
+            })
+        });
+        let supplier = match issuer_slot {
+            Some(slot) => unit_supplier(
+                &slot.name,
+                state
+                    .bindings
+                    .get(&slot.name)
+                    .and_then(|bound| bound.first()),
+            ),
+            None => json!({"issuer_class": issuer_class}),
+        };
+        let mut item = json!({
+            "kind": "document_missing",
+            "document_type": line.document_type,
+            "line": {
+                "form": line.form,
+                "revision": line.revision,
+                "item": line.item,
+                "necessity": line.necessity,
+            },
+            "steps": steps,
+            "supplier": supplier,
+        });
+        if supplier.get("identity").is_some() {
+            let issues = |owed: &Value| {
+                owed["kind"] == "act_owed"
+                    && owed["supplier"] == supplier
+                    && owed["step"]
+                        .as_str()
+                        .and_then(|step| step_types.get(step))
+                        .and_then(|step_type| step_type.document_type.as_deref())
+                        == Some(line.document_type.as_str())
+            };
+            if let Some(index) = items.iter().position(issues) {
+                let owed = items.remove(index);
+                item["issued_by_step"] = json!({
+                    "step": owed["step"],
+                    "identity": supplier["identity"],
+                });
+            }
+        }
+        out.push(item);
+    }
+    out
+}
+
 /// Read the frontier of one operation from its records, already cut to the as-of time and in
 /// the order they apply.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
     places: &Places,
+    requiring: &Requiring,
     records: &[Applied],
     opened_by: &str,
     group_by: GroupBy,
@@ -1043,11 +1225,7 @@ pub(crate) fn evaluate(
         .iter()
         .find(|step| step.outcome)
         .map(|step| step.name.clone());
-    let complete = outcome.as_ref().is_some_and(|name| {
-        evals
-            .get(name)
-            .is_some_and(|eval| eval.status == Status::Done)
-    });
+    let complete = outcome_done(definition, &evals);
 
     let mut items: Vec<Value> = Vec::new();
     let mut held: Vec<(String, Vec<String>)> = Vec::new();
@@ -1167,6 +1345,10 @@ pub(crate) fn evaluate(
             Status::Done | Status::Bypassed => {}
         }
     }
+    let documents = document_items(
+        definition, step_types, &evals, &state, requiring, &mut items,
+    );
+    items.extend(documents);
     for (slot, steps) in held {
         items.push(json!({
             "kind": "slot_unbound",
