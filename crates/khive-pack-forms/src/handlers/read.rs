@@ -573,13 +573,18 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
                     {
                         continue;
                     }
-                    requires.push(json!({
+                    let mut row = json!({
                         "form": prop_text(form, "form_id"),
                         "revision": prop_text(form, "revision"),
                         "item": label(item),
                         "document_type": prop_text(item, "document_type"),
                         "necessity": prop_text(item, "necessity"),
-                    }));
+                    });
+                    // A one_of line names its group: a document for any line of it is enough.
+                    if let Some(group) = prop_text(item, "group") {
+                        row["group"] = json!(group);
+                    }
+                    requires.push(row);
                 }
             }
             requires.sort_by_key(|row| {

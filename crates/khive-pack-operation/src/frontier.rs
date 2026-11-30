@@ -111,6 +111,8 @@ pub(crate) struct RequiringLine {
     pub item: String,
     pub document_type: String,
     pub necessity: Option<String>,
+    /// The group of a `one_of` line.
+    pub group: Option<String>,
 }
 
 /// What the frontier reads of the forms pack for `document_missing` (ADR-222 A8.3): the
@@ -1099,7 +1101,32 @@ pub(crate) fn document_types_sought(
         .collect())
 }
 
-/// The `document_missing` items (A8.3): one per requiring line no `document` record meets,
+/// Whether a requiring line owes a document, by the rule `forms.check` applies to every line:
+/// `required`, `at_least_one_row` and `one_of` open it; `optional`, or no necessity, does not.
+fn line_opens(line: &RequiringLine) -> bool {
+    matches!(
+        line.necessity.as_deref(),
+        Some("required" | "at_least_one_row" | "one_of")
+    )
+}
+
+/// Whether a `one_of` line is met through its group: a document of another line of the same
+/// group, on the same form revision, is held.
+fn one_of_met(lines: &[RequiringLine], line: &RequiringLine, state: &State) -> bool {
+    line.necessity.as_deref() == Some("one_of")
+        && line.group.is_some()
+        && lines.iter().any(|other| {
+            other.necessity.as_deref() == Some("one_of")
+                && other.group == line.group
+                && other.form == line.form
+                && other.revision == line.revision
+                && state.documents.contains(&other.document_type)
+        })
+}
+
+/// The `document_missing` items (A8.3): one per requiring line that owes a document as
+/// [`line_opens`] reads its necessity, is not met through its `one_of` group, and no `document`
+/// record meets,
 /// naming every step that led to it, under the slot whose `issuer_classes` holds the required
 /// type's issuer class, else under that class. An `act_owed` item of a step that issues the
 /// missing type, owed by the same supplier, is folded into the item as `issued_by_step` and
@@ -1114,8 +1141,16 @@ fn document_items(
 ) -> Vec<Value> {
     let mut missing: Vec<(&RequiringLine, Vec<&str>)> = Vec::new();
     for (step, document_type) in document_steps(definition, step_types, evals) {
-        for line in requiring.lines.get(document_type).into_iter().flatten() {
-            if state.documents.contains(&line.document_type) {
+        let lines = requiring
+            .lines
+            .get(document_type)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for line in lines {
+            if !line_opens(line)
+                || state.documents.contains(&line.document_type)
+                || one_of_met(lines, line, state)
+            {
                 continue;
             }
             match missing.iter_mut().find(|(held, _)| *held == line) {
@@ -1164,6 +1199,9 @@ fn document_items(
             "steps": steps,
             "supplier": supplier,
         });
+        if let Some(group) = &line.group {
+            item["line"]["group"] = json!(group);
+        }
         if supplier.get("identity").is_some() {
             let issues = |owed: &Value| {
                 owed["kind"] == "act_owed"

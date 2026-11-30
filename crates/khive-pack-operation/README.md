@@ -50,7 +50,12 @@ by two slots or by one (`duplicate_issuer_class`). `operation.record` takes a `d
 that is not loaded where the operation's type is published. When a step that acts on a document
 type is owed, blocked or held and has no act, the frontier reads the requiring lines of that
 type's forms, each from the form revision loaded last. It reports `document_missing` for each
-line that no document record of the required type meets as of the time asked. The item names the
+line that owes a document as `forms.check` reads its necessity (`required`, `at_least_one_row`,
+or `one_of` when no line of its group on that form revision is met) and that no document record
+of the required type meets as of the time asked; an `optional` line owes nothing, and the item
+names the group of a `one_of` line. A document type the frontier must read that the forms pack
+does not return where the type is published is refused (`unknown_document_type`), as
+`operation.record` refuses it. The item names the
 line, the steps that lead to it, and the supplier: the slot whose `issuer_classes` hold the
 required type's issuer class, with its first bound identity, or else the class alone. An owed act
 of a step that issues the missing type, owed by the same supplier, is carried in the item as

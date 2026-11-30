@@ -45,7 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and refuses a step the type does not declare, an empty list, or a step named twice.
   `operation.frontier` is unchanged (#6892).
 - `operation.frontier` reports `document_missing` for each document a form requires that no
-  `document` record holds, when a step acting on that form's document type has no act yet. The
+  `document` record holds, when a step acting on that form's document type has no act yet. A
+  line requires a document when its necessity is `required` or `at_least_one_row`, or `one_of`
+  with no line of its group met, as `forms.check` reads it; an `optional` line does not. A
+  document type the frontier must read that the forms pack does not return is refused
+  (`unknown_document_type`). The
   item names the requiring line of the form revision loaded last, the steps that lead to it, and
   the slot whose `issuer_classes` hold the required type's issuer class. An owed act of the step
   that issues that document is carried in the item as `issued_by_step`. `operation.record` takes
@@ -53,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `issuer_classes` on a slot. It refuses a document type the forms pack has not loaded
   (`unknown_document_type`) and a class given twice (`duplicate_issuer_class`).
   `forms.neighbourhood` lists, under `requires` on a document type, the requiring lines of the
-  revision of each of its forms loaded last (ADR-222 Amendment 8, #6892).
+  revision of each of its forms loaded last, with the group of a `one_of` line (ADR-222
+  Amendment 8, #6892).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision
