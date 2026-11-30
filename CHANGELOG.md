@@ -106,6 +106,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Field-limited Knowledge vector purges seek each distinct model-key spelling once on the
   provenance primary key, then delete same-namespace provenance using indexed model and
   subject keys (#6781, #6801).
+- The writer sink lets attempts use up to 768 of its 1,024 queue slots, reserving
+  the rest for failures and other diagnostics. `sink_error_summary` adds
+  `dropped_by_kind` and retains the aggregate total (#6774).
 
 ### Fixed
 

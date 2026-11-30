@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -10,7 +9,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use super::{
-    heartbeat_interval_from_env, mpsc, thread, writer_thread_loop, SinkHandle, QUEUE_CAPACITY,
+    heartbeat_interval_from_env, mpsc, thread, writer_thread_loop, DropCounts, QueuedEventKind,
+    SinkHandle, QUEUE_CAPACITY,
 };
 use crate::error::SqliteError;
 
@@ -36,7 +36,7 @@ struct State {
 }
 
 static REGISTRY: OnceLock<SharedRegistry> = OnceLock::new();
-static ROUTING_DROPPED: AtomicU64 = AtomicU64::new(0);
+static ROUTING_DROPPED: DropCounts = DropCounts::new();
 
 /// Failure to finish an explicitly enrolled diagnostic sink shutdown.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -182,7 +182,7 @@ fn init_in(
         }
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (go_sender, go_receiver) = mpsc::sync_channel(1);
-        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(DropCounts::new());
         let thread_dropped = dropped.clone();
         let thread_dir = dir.clone();
         let identity = db.to_owned();
@@ -208,11 +208,7 @@ fn init_in(
             state: Mutex::new(State {
                 pools: 0,
                 writers: 0,
-                handle: Some(Arc::new(SinkHandle {
-                    sender,
-                    dropped,
-                    attempt_seq: AtomicU64::new(0),
-                })),
+                handle: Some(Arc::new(SinkHandle::new(sender, dropped))),
                 join: Some(join),
                 result: None,
             }),
@@ -242,25 +238,23 @@ fn init_in(
 }
 
 /// Producer routing never waits for initialization or shutdown registry locks.
-pub(super) fn route(db: &str) -> Option<Arc<SinkHandle>> {
+pub(super) fn route(db: &str, kind: QueuedEventKind) -> Option<Arc<SinkHandle>> {
     let registry = REGISTRY.get()?;
-    route_in(registry, &ROUTING_DROPPED, db)
+    route_in(registry, &ROUTING_DROPPED, db, kind)
 }
 
 fn route_in(
     registry: &SharedRegistry,
-    routing_dropped: &AtomicU64,
+    routing_dropped: &DropCounts,
     db: &str,
+    kind: QueuedEventKind,
 ) -> Option<Arc<SinkHandle>> {
     let Some(guard) = registry.try_lock() else {
-        routing_dropped.fetch_add(1, Ordering::Relaxed);
+        routing_dropped.increment(kind);
         return None;
     };
     let handle = guard.routes.get(db)?.clone();
-    handle.dropped.fetch_add(
-        routing_dropped.swap(0, Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
+    routing_dropped.transfer_to(&handle.dropped);
     Some(handle)
 }
 
