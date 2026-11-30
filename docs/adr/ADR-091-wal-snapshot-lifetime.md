@@ -2064,7 +2064,10 @@ read and every statement's bindings precede `SqlAccess::atomic_unit`. Within
 result returns a bounded "moved" outcome and writes nothing, and the handler re-reads and retries
 outside the transaction. A member statement that affects any number of rows other than one rolls
 the unit back. The closure performs no non-SQL await, service call, filesystem, process or network
-I/O, or unbounded computation while holding the writer.
+I/O, or unbounded computation while holding the writer. The bound of 128 member statements holds
+because `comm.topic_members` takes at most 64 labels in `add` and 64 in `remove`, and a label that
+changes nothing (an add of a current participant, a removal of an actor that is not one) writes no
+statement.
 
 `comm.topic_open` and `comm.post` add no owner. Their topic and member rows are extra statements
 of the existing runtime atomic runner unit that writes the message notes, and each is guarded to

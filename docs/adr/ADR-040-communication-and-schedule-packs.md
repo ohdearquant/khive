@@ -1928,7 +1928,8 @@ because message properties do not change after the write:
 - `comm_topic_member`: one row per membership span, with `topic_id`, `actor`, `joined_at`,
   `joined_by`, `left_at`, `left_by`, `last_post_number` and `seen_number`. A current participant has a row with
   `left_at` null. An actor added again after it left gets a new row, so the table is the membership
-  history.
+  history. A unique index on `(topic_id, actor)` where `left_at` is null keeps at most one current
+  row per actor.
 
 The tables live on the backend that serves comm notes, like `comm_channel_cursor`, so one writer
 transaction covers a post's notes and its table rows.
@@ -1938,40 +1939,53 @@ A **post** is one write by a participant. It is stored as one outbound message n
 participant (`to_actor` that participant, `outbound_ref` the outbound note), all in the caller's
 namespace as ADR-057 Option A writes every message. Every copy carries `thread_id` (the topic id) and
 a `topic` property: `{id, slug, number}`, plus `tag` and `cites` when given. Every copy carries a
-derived `subject`, `<slug> #<number>`, followed by ` (<tag>)` when the post has a tag, so an inbox row
-names the topic and the post without a read of the body. A caller does not supply the subject of a
-post. The outbound note is the post's canonical copy. `comm.delivered` on it reports the inbound
-copies as usual.
+derived `subject`: `<slug> #<number>`, followed by a space and `(<tag>)` when the post has a tag, so
+an inbox row names the topic and the post without a read of the body. A caller does not supply the
+subject of a post. The outbound note is the post's canonical copy. `comm.delivered` on it reports
+the inbound copies as usual.
 
-Slugs match `^[a-z0-9][a-z0-9-]{0,63}$`. A title is 1 to 200 characters with no control character.
-Participants are local actor labels, validated as a `comm.send` recipient is, and a topic holds at
-most 64 current participants. A label that names a transport (an email address, a channel or node
-route) is refused with `topic_participant_not_local`: topics do not cross deployments in this
-version.
+Slugs match `^[a-z0-9][a-z0-9-]{0,63}$`, and a slug that parses as a UUID is refused, so a slug and
+a topic id cannot be confused. A title is 1 to 200 characters, none of them of Unicode general
+category Cc, Cf, Zl or Zp. A post's `content` takes the same size limit as `comm.send`. Participants
+are local actor labels, validated as a `comm.send` recipient is, and a topic holds at most 64
+current participants, the opener and the caller included. A label that names a transport (an
+email address, a channel or node route) is refused with `topic_participant_not_local`: topics do
+not cross deployments in this version.
 
 #### Verbs
 
 - `comm.topic_open(slug, title, participants, content, tag?, attachments?, idempotency_key?)`,
   commissive. Creates the topic and writes post 1 from the caller. The caller is a participant
-  whether or not it is listed. At least one other participant is required. A slug already used in
-  the namespace is refused with `topic_slug_taken`.
-- `comm.topic_members(id, add?, remove?)`, declaration. Changes the participant list. Any participant
-  may add. A participant may remove itself. Only the opener may remove another participant, and the
-  opener cannot be removed, so a topic always has a participant. Returns the current list and
-  `member_revision`.
+  whether or not it is listed. `participants` takes at most 64 labels, and a label listed twice, or
+  the caller's own label, counts once. At least one other participant is required. A slug already
+  used in the namespace is refused with `topic_slug_taken`.
+- `comm.topic_members(id, add?, remove?)`, declaration. Changes the participant list. `add` and
+  `remove` each take at most 64 labels, so one call writes at most 128 member statements (ADR-091
+  Amendment 24), and a label listed twice counts once. Any participant may add, and an added
+  participant reads the topic's full history, posts written before it joined included: that is what
+  a topic is. Adding an actor that is already a current participant (the caller included), or
+  removing one that is not, writes nothing for it, and the response lists it under `unchanged`. A
+  participant may remove itself. Only the opener may remove another participant. The opener cannot
+  leave or be removed in this version: its removal of itself is refused with `topic_opener_stays`,
+  and so is any other participant's removal of it, so a topic always has a participant. Returns the
+  current list, `unchanged` and `member_revision`.
 - `comm.post(id, content, tag?, cites?, attachments?, idempotency_key?)`, commissive. Writes the next
   post as described under Numbering. Returns the outbound note id, the topic id, `number` and the
   actors it was delivered to.
 - `comm.topics(limit?, tag?, ack?)`, assertive without `ack`, declaration with `ack=true`. The sweep
-  read described under Reading.
+  read described under Reading. `ack=true` together with `tag` is refused with
+  `topic_ack_with_tag`, because the acknowledgement would cover untagged posts the call did not
+  return.
 
-In every topic verb `id` takes the topic's full UUID or its slug. A short hexadecimal prefix is not
-accepted, because an eight-character slug can spell one. `comm.thread` takes the topic id as any
-thread id.
+In every topic verb `id` takes the topic's full UUID or its slug. A value that parses as a UUID is
+resolved as a topic id and never as a slug; any other value is resolved as a slug. A short
+hexadecimal prefix is not accepted, because an eight-character slug can spell one. `comm.thread`
+takes the topic id as any thread id.
 
 `tag` is one of `decision`, `question` or `ask` and is stored on every copy of the post. It is a label
 for readers and does not take part in the pair policy (see Policy). `cites` lists 1 to 16 numbers of
-earlier posts in the same topic and is refused when a number is not lower than the new post's.
+earlier posts in the same topic and is refused when a number is 0 or not lower than the new post's.
+Numbers are gapless from 1, so every number it accepts names an existing post.
 
 #### Numbering
 
@@ -1995,7 +2009,9 @@ per participant in one unit; a slug collision rolls the unit back.
 same compare on `member_revision`.
 
 `idempotency_key` on `comm.topic_open` and `comm.post` follows the operation identity that
-`comm.send` already takes: a replay returns the original note id and number and writes nothing.
+`comm.send` already takes and is scoped to the calling actor: a replay by the same actor with the
+same key returns the original note id and number and writes nothing, and the same key from another
+actor names a different operation.
 
 #### Reading
 
@@ -2009,11 +2025,15 @@ actor that left keeps the inbound copies already delivered to it, which are its 
 reads nothing further through the topic. Delegated mailbox reads (ADR-143 Amendment 1) do not apply to
 topics in this version: a topic is read as the caller's own actor.
 
-`comm.topics` is the sweep. Each membership row keeps two cursors: `last_post_number`, the caller's
-own latest post, and `seen_number`, the highest post the caller has acknowledged. For each topic where
-the caller is a current participant, the sweep returns the posts numbered above the larger of the
-two, oldest first, up to `limit` per topic (default 20, at most 200) with `has_more`, and the topic's
-slug, title and `last_number`. With `tag`, only posts carrying that tag are returned. The response
+`comm.topics` is the sweep. Each membership row keeps one read cursor, `seen_number`, the highest
+post the caller has acknowledged. For each topic where the caller is a current participant, the
+sweep returns the posts by other participants numbered above `seen_number`, oldest first, up to
+`limit` per topic (default 20, at most 200) with `has_more`, and the topic's slug, title and
+`last_number`. The caller's own posts are never returned and do not move
+`seen_number`, so a post by another participant written before the caller's latest post is still
+returned until it is acknowledged. `last_post_number` is not a read cursor: it records the caller's
+latest post and is the commit-time proof of membership described under Numbering, and nothing else.
+With `tag`, only posts carrying that tag are returned. The response
 always carries `enumerated` (the number of topics where the caller is a participant) and
 `with_posts` (how many of them returned posts), so an empty result says how many topics were looked
 at.
@@ -2026,8 +2046,8 @@ at.
   that is higher, in the same transaction as the mark. A lower post left unread stays unread in the
   inbox, while the sweep no longer returns it.
 
-A participant that never posts therefore sees each post in one sweep after it acknowledges, not in
-every sweep.
+A participant therefore receives each post by another participant in every sweep until it
+acknowledges that post, or marks that post or a later one read, whether or not it posts itself.
 
 Inbound copies are ordinary inbound messages: `comm.inbox`, `comm.unread`, `comm.read`,
 `comm.mark_read` and the inbox long poll handle them as any message, and an inbox watcher wakes on a
@@ -2103,8 +2123,8 @@ next post to that participant is.
 - The comm pack's public verb count grows by four, and published verb totals and catalog tests move
   with it.
 - A post to a topic with n participants writes n note rows (one outbound copy and n-1 inbound copies)
-  plus their search and vector rows, the same per-recipient cost as n-1 pairwise sends but in one
-  transaction.
+  plus their search and vector rows, in one transaction. The same text sent as n-1 pairwise messages
+  writes 2(n-1) note rows, an outbound and an inbound copy for each recipient.
 - The mark-read path gains a topic branch that writes the reader's membership row in the same
   transaction as the mark.
 - Two auxiliary tables are added to the comm schema plan, and the runtime's kind hook trait gains
@@ -2118,6 +2138,13 @@ next post to that participant is.
   already provide.
 - Topics across deployments or external channels, and delegated mailbox reads of topics.
 - Closing or renaming a topic.
+- A verb that retracts a post. A correction is a new post that cites the corrected number, as Posts
+  do not change says.
+- Hiding whether a slug is in use. Slugs are unique within a namespace, so `topic_slug_taken` tells
+  a caller in that namespace that the slug is used. It discloses nothing else about the topic, and a
+  non-participant still reads nothing through it.
+- A rate limit on posts. `comm.send` has none, and the 64-participant cap bounds the copies one post
+  writes.
 
 ### Acceptance
 
@@ -2127,8 +2154,8 @@ Acceptance requires these arms, each selecting at least one test and passing:
    A second open with the same slug is refused and leaves no row.
 2. `comm.post` by each of three participants gives numbers 2, 3 and 4. Each post leaves one inbound
    copy in each other participant's inbox, tagged with the topic and number, and none in the poster's.
-   Every copy's subject is `<slug> #<number>`, with ` (<tag>)` appended for a tagged post, and a
-   caller-supplied subject is not accepted.
+   Every copy's subject is `<slug> #<number>`, followed by a space and `(<tag>)` for a tagged post,
+   and a caller-supplied subject is not accepted.
 3. Concurrent posts by two participants commit with distinct consecutive numbers, and the losing
    attempt's retry leaves no partial copy. A control that drops the compare on `last_number` must
    let both commit under one number and fail this arm.
@@ -2139,9 +2166,12 @@ Acceptance requires these arms, each selecting at least one test and passing:
 6. A non-participant's `comm.thread`, `comm.post` and `comm.topic_members` are refused, the read with
    the same `not_found` as an unknown id. An actor that left keeps its delivered copies and reads
    nothing further.
-7. `comm.topics` returns, per topic, the posts numbered above the caller's last post, honours `limit`
-   and `tag`, and reports `enumerated` and `with_posts`, including `enumerated` 0 for an actor in no
-   topic and a positive `enumerated` with `with_posts` 0 after the caller posts last.
+7. `comm.topics` returns, per topic, the posts by other participants numbered above the caller's
+   `seen_number`, honours `limit` and `tag`, and reports `enumerated` and `with_posts`, including
+   `enumerated` 0 for an actor in no topic and a positive `enumerated` with `with_posts` 0 after the
+   caller acknowledges every post. A post by the caller is not returned and does not hide an earlier
+   unacknowledged post by another participant. A control that starts the sweep above the larger of
+   `last_post_number` and `seen_number` must fail this arm.
 8. A post with two attachments leaves two attachment rows on each copy.
 9. Generic update of any post copy, generic create with a `topic` property and generic delete of a
    post are refused. Each control that removes the corresponding hook check must fail its arm.
@@ -2149,7 +2179,8 @@ Acceptance requires these arms, each selecting at least one test and passing:
     `topic_post`.
 11. A replay with the same `idempotency_key` returns the original number and writes nothing.
 12. A transport-addressed participant is refused with `topic_participant_not_local`, and a short
-    hexadecimal prefix of a topic id is not accepted as `id`.
+    hexadecimal prefix of a topic id is not accepted as `id`. A slug that parses as a UUID is refused
+    at `comm.topic_open`, and an `id` that parses as a UUID is resolved only as a topic id.
 13. A participant that never posts sweeps and receives posts 1 to n, sweeps with `ack=true`, and the
     next sweep returns only posts written after the acknowledgement. With `limit` below the number of
     new posts, `ack=true` acknowledges only the returned posts. A control that sets `seen_number` to
@@ -2157,3 +2188,11 @@ Acceptance requires these arms, each selecting at least one test and passing:
 14. Marking the inbound copy of post k read raises `seen_number` to k and never lowers it, and a sweep
     then returns only posts above k. A control that leaves `seen_number` unchanged on mark must fail
     this arm.
+15. `comm.topics` with `ack=true` and a `tag` is refused with `topic_ack_with_tag` and moves no
+    `seen_number`.
+16. Adding a current participant, the caller included, writes no member row and lists the actor under
+    `unchanged`, and so does removing an actor that is not a current participant. A second current
+    row for one actor is refused by the unique index on current rows.
+17. The opener's removal of itself and another participant's removal of the opener are refused with
+    `topic_opener_stays`. `add` or `remove` with 65 distinct labels is refused, and a title holding a
+    character of category Cf, Zl or Zp is refused.
