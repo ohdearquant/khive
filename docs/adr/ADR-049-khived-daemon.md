@@ -2538,8 +2538,10 @@ configuration files. Keep it out of daemon spawn arguments, the request frame an
 configuration identity. A restricted and an ordinary bridge with the same daemon identity can use
 the same warm daemon.
 
-This setting is operator-owned. Authenticated deployments continue to enforce their authorization
-policy at the serving boundary under [ADR-127](ADR-127-authenticated-actor-and-grant-primitive.md).
+This setting is operator-owned. It limits what this bridge sends and is not an authorization
+boundary for other clients of the same daemon. Authenticated deployments continue to enforce their
+authorization policy at the serving boundary under
+[ADR-127](ADR-127-authenticated-actor-and-grant-primitive.md).
 Admitted calls use the existing actor, namespace, Gate, storage and incidental-audit behavior.
 
 ### One preflight for each invocation
@@ -2562,7 +2564,9 @@ The predicate also governs bridge-local controls. Under the current classifier, 
 caller's computer needs a reviewed read classification for that implementation. A remote catalog
 description, reported effect, or shared spelling with a native verb supplies no reviewed
 classification. Refuse such unclassified routes and omit their entries. Keep configured routing
-authoritative when determining the provider.
+authoritative when determining the provider. No reviewed classification exists yet for any mount
+or computer provider, so this mode refuses every such route, omits its entries and reads no
+catalog from those providers.
 
 Refuse `save_to` in this mode before resolving a destination or creating a sink. Report
 `--read-only refuses save_to` through the same invocation error.
