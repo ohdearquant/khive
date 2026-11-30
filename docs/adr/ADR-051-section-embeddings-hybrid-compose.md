@@ -525,6 +525,8 @@ score sections after it loads member atoms. They cannot admit a parent to the se
    the active default model's embedding space.
 4. **Admit parents through the vector arm.** Probe passage vectors before the parent shortlist
    and use the best retrieved eligible passage similarity as that parent's vector-arm score.
+   The probe reads only passages in the request's authorized namespace, so probe depth, refill
+   and survivor counts never depend on another namespace's passages.
    Compare with ordinary vectors in the same embedding space under the existing vector metric.
    Equal passages choose the earlier source range. Hydrate the parent in the request's authorized
    namespace and apply the existing live, type and status checks and the active-generation check
@@ -539,7 +541,8 @@ score sections after it loads member atoms. They cannot admit a parent to the se
    Domain-only suggestion and compose's explicit member selection and authored section
    scoring keep their current inputs.
 5. **Fence publication and invalidation.** Build staged vectors against a captured source
-   revision and a fingerprint of the model, tokenizer, window and rendering recipe. An atom edit
+   revision and a fingerprint of the effective engine identity, including any configured output
+   width, and the tokenizer, window and rendering recipe. An atom edit
    or rename fences old coverage at the canonical write. Section edits that affect selected
    headings or boundaries also fence coverage. Deletes leave no eligible parent. Publish a
    generation only after verifying full range coverage and making all its vectors queryable.
