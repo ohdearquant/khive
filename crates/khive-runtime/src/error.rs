@@ -723,6 +723,13 @@ pub enum RuntimeError {
     /// A required search read failed; public context excludes source contents.
     #[error(transparent)]
     SearchRead { context: SearchReadContext },
+    /// A batch member failed. Its position adds context to the original typed error.
+    #[error("items[{index}]: {source}")]
+    BatchMember {
+        index: usize,
+        #[source]
+        source: Box<RuntimeError>,
+    },
     /// A decoded canonical operation has no live apply implementation.
     #[error(
         "canonical operation {op_index}: {operation} is KnownUnimplemented for canonical apply"
@@ -1182,6 +1189,7 @@ impl RuntimeError {
     /// Read only this operation's proof, never a nested earlier action's finality.
     pub fn batch_write_disposition(&self) -> Option<DomainDisposition> {
         match self {
+            Self::BatchMember { source, .. } => source.batch_write_disposition(),
             Self::BatchWrite { context } => Some(context.disposition),
             Self::RefusedWithEvents { context } => context.source.batch_write_disposition(),
             Self::SearchRead { context } => context.source.batch_write_disposition(),
@@ -1230,7 +1238,9 @@ impl RuntimeError {
                 Self::WithResolution { context } => context.source.as_ref(),
                 Self::SearchRead { context } => context.source.as_ref(),
                 Self::LintFix { source, .. } => source.as_ref(),
-                Self::CanonicalAdmission { source, .. } => source.as_ref(),
+                Self::BatchMember { source, .. } | Self::CanonicalAdmission { source, .. } => {
+                    source.as_ref()
+                }
                 _ => return error,
             };
         }
@@ -1330,7 +1340,9 @@ impl RuntimeError {
             Self::WithResolution { context } => context.source.variant_name(),
             Self::SearchRead { context } => context.source.variant_name(),
             Self::LintFix { source, .. } => source.variant_name(),
-            Self::CanonicalAdmission { source, .. } => source.variant_name(),
+            Self::BatchMember { source, .. } | Self::CanonicalAdmission { source, .. } => {
+                source.variant_name()
+            }
             Self::CanonicalUnsupportedOperation { .. } => "CanonicalUnsupportedOperation",
         }
     }
@@ -1472,6 +1484,7 @@ impl RuntimeError {
         loop {
             match enclosing {
                 Self::LintFix { .. } => return None,
+                Self::BatchMember { source, .. } => enclosing = source,
                 Self::RefusedWithEvents { context } => enclosing = &context.source,
                 Self::BatchWrite { context } => enclosing = &context.source,
                 Self::WithResolution { context } => enclosing = &context.source,
