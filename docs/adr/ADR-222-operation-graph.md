@@ -1844,7 +1844,7 @@ Serves #6892 section 4.9 row 10:
 
 and the sentence of its section 4.8 that row 10 rests on, for fixture C:
 
-> a precondition that the consent is signed *before* any eligibility fact is recorded (a
+> a precondition that the consent is signed _before_ any eligibility fact is recorded (a
 > precondition over time, checked from `observed_at`)
 
 The issue calls this order a precondition. It is declared on the fact entry of A4.1 (A7.1) and not
@@ -1949,7 +1949,7 @@ with the issue's fixture B (section 4.8): "municipality issues a zoning certific
 for submission)" and "`document_missing` whose supplier is a third party; `act_blocked` on
 submission until the certificate exists"; its section 4.5 rows, "`document_missing` | A `requires`
 line has no document instance of the type | the type's issuer class, bound through a slot" and
-"`act_blocked` | A step whose precondition does not hold | names the precondition and *its*
+"`act_blocked` | A step whose precondition does not hold | names the precondition and _its_
 supplier"; and its section 4.3: "Document instance: a document type, a reference to where the
 bytes live (the store never needs the bytes), a digest, who issued it, its date."
 
