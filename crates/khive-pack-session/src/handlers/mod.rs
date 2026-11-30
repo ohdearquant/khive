@@ -254,6 +254,8 @@ impl StoreParams {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListParams {
     #[serde(default)]
+    pub fields: Option<Vec<String>>,
+    #[serde(default)]
     pub limit: Option<u32>,
     #[serde(default)]
     pub offset: Option<u32>,

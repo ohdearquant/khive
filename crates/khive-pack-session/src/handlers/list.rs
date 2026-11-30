@@ -3,6 +3,7 @@
 use chrono::DateTime;
 use serde_json::Value;
 
+use khive_runtime::presentation::{project_row_fields, validate_projection_fields};
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::note::{FilterOp, NoteFilter, PropertyFilter};
@@ -12,6 +13,18 @@ use super::{deser, require_non_empty_if_present, to_session_summary, ListParams,
 use crate::vocab::{DEFAULT_LIMIT, MAX_LIMIT, SESSION_KIND};
 
 const VERB: &str = "session.list";
+const SESSION_PROJECTION_FIELDS: &[&str] = &[
+    "id",
+    "full_id",
+    "kind",
+    "title",
+    "provider",
+    "provider_session_id",
+    "tags",
+    "created_at",
+    "updated_at",
+    "namespace",
+];
 
 /// Round a parsed timestamp up to the nearest whole microsecond.
 ///
@@ -34,6 +47,7 @@ pub(crate) async fn handle_list(
     params: Value,
 ) -> Result<Value, RuntimeError> {
     let p: ListParams = deser(params)?;
+    validate_projection_fields(VERB, p.fields.as_deref(), SESSION_PROJECTION_FIELDS)?;
     require_non_empty_if_present(&p.provider, "provider", VERB)?;
     require_non_empty_if_present(&p.agent_id, "agent_id", VERB)?;
 
@@ -103,7 +117,16 @@ pub(crate) async fn handle_list(
         limit,
         offset,
     };
-    Ok(serde_json::to_value(result).expect("ListResult serializes"))
+    let mut result = serde_json::to_value(result).expect("ListResult serializes");
+    if let (Some(fields), Some(rows)) = (
+        p.fields.as_deref(),
+        result.get_mut("sessions").and_then(Value::as_array_mut),
+    ) {
+        for row in rows {
+            *row = project_row_fields(std::mem::take(row), Some(fields), &[]);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

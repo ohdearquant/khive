@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `brain.auto_feedback` accepts up to 100 judgments in `items` and commits them in one transaction.
   Receipts follow input order. Batch policies authorize the envelope and each item. Member storage
   failures report their position before a write or after confirmed rollback (#6800).
+- `gtd.tasks`, `gtd.next`, `memory.recall` and `session.list` accept optional `fields`
+  to select from each verb's closed row field list. Selection controls canonical chain
+  values and preserves page metadata, requested nulls, empty values and full UUIDs
+  across presentation and formatting. Recall retains actual serving diagnostics (#6694).
 - `kkernel mcp --read-only` and the `[mcp].read_only` setting restrict a stdio bridge to reviewed
   native reads. The bridge checks the entire request before forwarding it and serves standalone
   `verbs()` from its native catalog (#6708).
@@ -91,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The default Agent JSON display of `memory.recall` shows each hit as `id`, `full_id`, `content`,
+  `name` and `score`, with `source_id`, `breakdown`, `degraded`, `degraded_reason` and `truncated`
+  when present. The other row keys, such as `rank_score`, stay in the value a chain reads through
+  `$prev` and can be selected with `fields`. Verbose presentation and the auto and table formats
+  still show full rows. When `fields` omits the first hit's UUID and profile attribution, the
+  Brain dispatch hook still receives them (#6694).
 - `operation.record` refuses an act on a step whose required slot nobody has bound as
   `act_slot_unbound`, where it used to record the act and read the step done. A binding earlier
   in the same call counts (#6899).
@@ -152,6 +162,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Complete Rust literals for `khive_mcp::args::Args` and `khive_runtime::KhiveConfig` now require
   `read_only` and `mcp` respectively. Use `false` and `Default::default()` for ordinary clients
   (#6708).
+- `VerbPresentationPolicy` adds `RecallCompact`; update exhaustive Rust matches (#6694).
 - `RuntimeConfig` adds the public `quiet_operator` field. Code that constructs it with a
   complete struct literal must supply the field (#6563).
 - `GitWriteActorConfig` adds the public `identity_proof` field. Code that constructs it with a

@@ -88,6 +88,26 @@ without a `has_more` marker. Its limit-clamp report is not a completeness
 signal. Use paged `gtd.tasks` for inventory, with its different ordering and
 dependency diagnostics.
 
+## Select task fields
+
+`gtd.tasks` and `gtd.next` accept optional `fields`. Supply a nonempty,
+case-sensitive list from `id`, `full_id`, `kind`, `title`, `status`,
+`priority`, `assignee`, `due`, `due_timezone`, `context_entity_id`,
+`namespace`, `created_at`, `updated_at`, `properties`, `dependency_state`,
+`actionable`, `blocked_by`, `tags`, `depends_on`, `completed_at`,
+`result` and `duplicate_of`.
+
+The last five names can read stored task properties when the top-level value
+is absent. A present top-level null wins. Unknown and non-string names are
+refused before reading tasks, duplicates produce one key, and other missing
+values appear as null. Omission or null returns the ordinary row.
+
+The same filters, order, dependency checks and page shapes apply with or without
+`fields`. For example, a known nonempty bare array can chain through
+`$prev[0].full_id` when `full_id` was selected. A known nonempty object page
+uses `$prev.tasks[0].full_id`. The chain receives only the selected fields.
+Requested nulls, timestamps and full UUIDs survive presentation and formatting.
+
 ## Compact task pages
 
 Pass `gtd.tasks(compact=true)` to request `id`, `title`, `status`, `priority`,
@@ -95,6 +115,9 @@ Pass `gtd.tasks(compact=true)` to request `id`, `title`, `status`, `priority`,
 description length counts UTF-8 bytes and is zero when there is no stored
 description. Compact pages use the same filters, task order, and continuation
 metadata as default pages. Omit `compact` or pass `compact=false` for full rows.
+If you combine `compact=true` and `fields`, the selection reads from the
+compact row. For example, `fields=["title", "full_id", "dependency_state"]`
+returns the title and nulls for the two values absent from that row.
 
 ## `fetch_all_matching_tasks` — bounded single-snapshot scan (issue #772, #825)
 

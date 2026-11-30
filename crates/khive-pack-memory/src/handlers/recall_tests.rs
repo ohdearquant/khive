@@ -8692,3 +8692,459 @@ async fn hidden_incoming_timings_distinguish_zero_count_from_skipped_step() {
         "a skipped count has no measured duration: {skipped:?}"
     );
 }
+
+// #6694: projection oracles use stored records and actual recall before presentation.
+fn recall_fields_rows(value: &Value) -> &[Value] {
+    value
+        .as_array()
+        .or_else(|| value.get("results").and_then(Value::as_array))
+        .expect("actual recall rows")
+}
+
+fn recall_fields_compact(value: Value) -> Value {
+    khive_runtime::presentation::present_with_policy(
+        value,
+        khive_runtime::presentation::PresentationMode::Agent,
+        0,
+        khive_types::VerbPresentationPolicy::RecallCompact,
+    )
+}
+
+async fn recall_fields_stored_fixture() -> (
+    KhiveRuntime,
+    khive_runtime::VerbRegistry,
+    khive_storage::Note,
+    Uuid,
+) {
+    let rt = KhiveRuntime::new(khive_runtime::RuntimeConfig {
+        db_path: None,
+        embedding_model: None,
+        additional_embedding_models: vec![],
+        ..Default::default()
+    })
+    .expect("model-free recall fields runtime");
+    let token = rt.authorize(Namespace::local()).unwrap();
+    let source = Entity::new("local", "concept", "fields provenance");
+    let source_id = source.id;
+    rt.entities(&token)
+        .unwrap()
+        .upsert_entity(source)
+        .await
+        .unwrap();
+    let note = rt
+        .create_note(
+            &token,
+            "memory",
+            Some("stored recall name"),
+            "recallfields stored atlas orchard",
+            Some(0.7),
+            Some(
+                json!({"memory_type": "semantic", "tags": ["fields-proof"], "detail": "retained"}),
+            ),
+            vec![source_id],
+        )
+        .await
+        .expect("stored named annotated memory");
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(MemoryPack::new(
+        crate::test_support::with_receipt_credentials(rt.clone()),
+    ));
+    (rt, builder.build().unwrap(), note, source_id)
+}
+
+fn recall_fields_stored_args() -> Value {
+    json!({
+        "query": "recallfields stored atlas orchard", "namespace": "local",
+        "fusion_strategy": "keyword_only", "min_score": 0.0, "limit": 1,
+        "full_content": true,
+    })
+}
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial_test::serial(config_ledger)]
+async fn recall_fields_select_every_compact_dropped_stored_key() {
+    let (_rt, registry, note, _) = recall_fields_stored_fixture().await;
+    let canonical = registry
+        .dispatch("memory.recall", recall_fields_stored_args())
+        .await
+        .unwrap();
+    let hits = recall_fields_rows(&canonical);
+    assert_eq!(hits.len(), 1, "one actual stored hit is required");
+    let hit = hits[0].as_object().unwrap();
+    assert_eq!(hit["id"], note.id.to_string());
+    assert_eq!(hit["name"], "stored recall name");
+    assert_eq!(hit["namespace"], "local");
+    assert_eq!(hit["memory_type"], "semantic");
+    assert_eq!(hit["tags"], json!(["fields-proof"]));
+    assert!(hit["created_at"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(hit["salience"].as_f64().is_some_and(|v| v > 0.0));
+    let short = recall_fields_compact(canonical.clone());
+    let short_hit = recall_fields_rows(&short)[0].as_object().unwrap();
+    let mut short_keys = short_hit.keys().map(String::as_str).collect::<Vec<_>>();
+    short_keys.sort_unstable();
+    assert_eq!(short_keys, ["content", "full_id", "id", "name", "score"]);
+    assert_eq!(short_hit["full_id"], note.id.to_string());
+    assert_eq!(short_hit["name"], "stored recall name");
+    let dropped: Vec<_> = hit
+        .keys()
+        .filter(|key| !short_hit.contains_key(*key))
+        .cloned()
+        .collect();
+    for required in ["namespace", "memory_type", "created_at", "salience", "tags"] {
+        assert!(
+            dropped.iter().any(|key| key == required),
+            "fixture must exercise {required}"
+        );
+    }
+    for key in dropped {
+        let mut args = recall_fields_stored_args();
+        args["fields"] = json!([key]);
+        let projected = registry.dispatch("memory.recall", args).await.unwrap();
+        let rows = recall_fields_rows(&projected);
+        assert_eq!(rows.len(), 1, "stored selection for {key}");
+        let row = rows[0].as_object().unwrap();
+        assert_eq!(row.len(), 1, "only selected key {key}: {row:?}");
+        assert!(
+            row.contains_key(&key),
+            "compact-dropped key must be selectable: {key}"
+        );
+        if matches!(key.as_str(), "rank_score" | "raw_score") {
+            // Scores can change with age or corpus statistics between real recalls.
+            // Projection must retain the existing numeric/null storage class.
+            assert_eq!(row[&key].is_number(), hit[&key].is_number());
+            assert_eq!(row[&key].is_null(), hit[&key].is_null());
+        } else {
+            assert_eq!(row[&key], hit[&key], "actual stored value for {key}");
+        }
+    }
+    let verbose = khive_runtime::presentation::present_with_policy(
+        canonical.clone(),
+        khive_runtime::presentation::PresentationMode::Verbose,
+        0,
+        khive_types::VerbPresentationPolicy::RecallCompact,
+    );
+    assert_eq!(
+        verbose, canonical,
+        "compact display must not mutate canonical evidence"
+    );
+}
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial_test::serial(config_ledger)]
+async fn recall_fields_optional_evidence_and_healthy_marker_absence_follow_flags() {
+    let (_rt, registry, note, source_id) = recall_fields_stored_fixture().await;
+    let mut args = recall_fields_stored_args();
+    args["fields"] = json!([
+        "content",
+        "name",
+        "source_id",
+        "breakdown",
+        "served_by_profile_id",
+        "degraded",
+        "degraded_reason",
+        "truncated"
+    ]);
+    let uncomputed = registry
+        .dispatch("memory.recall", args.clone())
+        .await
+        .unwrap();
+    let row = &recall_fields_rows(&uncomputed)[0];
+    assert_eq!(row["content"], note.content);
+    assert_eq!(row["name"], "stored recall name");
+    for key in ["source_id", "breakdown", "served_by_profile_id"] {
+        assert_eq!(
+            row.get(key),
+            Some(&Value::Null),
+            "selected absent optional {key}"
+        );
+    }
+    for key in ["degraded", "degraded_reason", "truncated"] {
+        assert!(
+            row.get(key).is_none(),
+            "healthy selection must not invent {key}"
+        );
+    }
+    args["include_source_id"] = json!(true);
+    args["include_breakdown"] = json!(true);
+    args["include_timings"] = json!(true);
+    let computed = registry
+        .dispatch("memory.recall", args.clone())
+        .await
+        .unwrap();
+    assert!(
+        computed["timings"].is_object(),
+        "timings envelope survives projection"
+    );
+    let row = &recall_fields_rows(&computed)[0];
+    assert_eq!(row["source_id"], source_id.to_string());
+    assert!(row["breakdown"].is_object());
+    assert_eq!(row["name"], "stored recall name");
+    assert!(row.get("id").is_none());
+    for key in ["degraded", "degraded_reason", "truncated"] {
+        assert!(
+            row.get(key).is_none(),
+            "healthy evidence must not invent {key}"
+        );
+    }
+    args["fields"] = json!(["content"]);
+    let content_only = registry
+        .dispatch("memory.recall", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        recall_fields_rows(&content_only),
+        [json!({"content": note.content})]
+    );
+    args["fields"] = Value::Null;
+    let canonical = registry.dispatch("memory.recall", args).await.unwrap();
+    let short = recall_fields_compact(canonical.clone());
+    let full_row = &recall_fields_rows(&canonical)[0];
+    let short_row = &recall_fields_rows(&short)[0];
+    assert_eq!(short_row["source_id"], full_row["source_id"]);
+    assert_eq!(short_row["breakdown"], full_row["breakdown"]);
+    assert_eq!(short["timings"], canonical["timings"]);
+    let mut empty = recall_fields_stored_args();
+    empty["query"] = json!("unseeded violet quartz");
+    empty["fields"] = json!(["content", "degraded", "degraded_reason", "truncated"]);
+    assert_eq!(
+        registry.dispatch("memory.recall", empty).await.unwrap(),
+        json!([])
+    );
+}
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial_test::serial(config_ledger)]
+async fn recall_fields_preserve_actual_ann_degradation_and_short_default() {
+    const MODEL: &str = "recall-fields-degraded-provider";
+    const CONTENT: &str = "recallfields degraded cedar lantern";
+    let rt = memory_runtime_with_fresh_tail(false);
+    rt.register_embedder(HashVecProvider {
+        model_name: MODEL.into(),
+        dims: 16,
+    });
+    let token = rt.authorize(Namespace::local()).unwrap();
+    let note = rt
+        .create_note(&token, "memory", None, CONTENT, Some(0.7), None, vec![])
+        .await
+        .unwrap();
+    let pack = MemoryPack::new(crate::test_support::with_receipt_credentials(rt.clone()));
+    crate::ann::ensure_ann_for_model(&rt, &token, &pack.ann, MODEL)
+        .await
+        .unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(pack);
+    let registry = builder.build().unwrap();
+    for timings in [false, true] {
+        let result = registry
+            .dispatch(
+                "memory.recall",
+                json!({
+                    "query": CONTENT, "limit": 1, "min_score": 0.0,
+                    "fields": ["content"], "include_timings": timings,
+                }),
+            )
+            .await
+            .unwrap();
+        let rows = recall_fields_rows(&result);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["content"], CONTENT);
+        assert_eq!(
+            rows[0]["degraded"], "ann_unavailable",
+            "projected recall must retain the degraded marker"
+        );
+        assert!(
+            rows[0]["degraded_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "projected recall must retain the degradation reason"
+        );
+        assert_eq!(rows[0].as_object().unwrap().len(), 3);
+        assert!(rows[0].get("truncated").is_none());
+        if timings {
+            assert!(result["timings"].is_object());
+        }
+    }
+    let canonical = registry
+        .dispatch(
+            "memory.recall",
+            json!({"query": CONTENT, "limit": 1, "min_score": 0.0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recall_fields_rows(&canonical)[0]["id"], note.id.to_string());
+    let short = recall_fields_compact(canonical.clone());
+    let row = &recall_fields_rows(&short)[0];
+    assert_eq!(
+        row["degraded"], "ann_unavailable",
+        "compact recall must retain the degraded marker"
+    );
+    assert_eq!(
+        row["degraded_reason"],
+        recall_fields_rows(&canonical)[0]["degraded_reason"],
+        "compact recall must retain the degradation reason"
+    );
+    assert_eq!(row.get("name"), Some(&Value::Null));
+    assert_eq!(row["full_id"], note.id.to_string());
+    assert!(row.get("namespace").is_none());
+}
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial_test::serial(config_ledger)]
+async fn recall_fields_preserve_actual_budget_stamps_and_empty_envelope() {
+    let rt = KhiveRuntime::new(khive_runtime::RuntimeConfig {
+        db_path: None,
+        embedding_model: None,
+        additional_embedding_models: vec![],
+        ..Default::default()
+    })
+    .unwrap();
+    let token = rt.authorize(Namespace::local()).unwrap();
+    let contents = ["recallfieldsbudget one", "recallfieldsbudget two"];
+    assert_eq!(contents[0].len(), contents[1].len());
+    for content in contents {
+        rt.create_note(&token, "memory", None, content, Some(0.7), None, vec![])
+            .await
+            .unwrap();
+    }
+    let pack = MemoryPack::new(crate::test_support::with_receipt_credentials(rt.clone()));
+    pack.config.lock().unwrap().scoring = Some(crate::scoring::ScoringConfig {
+        default_token_budget: contents[0].len(),
+        chars_per_token: 1,
+        ..Default::default()
+    });
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(pack);
+    let registry = builder.build().unwrap();
+    let params = || {
+        json!({
+            "query": "recallfieldsbudget", "fusion_strategy": "keyword_only", "min_score": 0.0,
+            "limit": 10, "full_content": true,
+        })
+    };
+    let mut uncapped_args = params();
+    uncapped_args["config"] =
+        json!({"scoring": {"default_token_budget": contents[0].len() * 2, "chars_per_token": 1}});
+    let uncapped = registry
+        .dispatch("memory.recall", uncapped_args)
+        .await
+        .unwrap();
+    assert_eq!(
+        recall_fields_rows(&uncapped).len(),
+        2,
+        "two stored candidates before the cap"
+    );
+    let canonical = registry.dispatch("memory.recall", params()).await.unwrap();
+    assert_eq!(recall_fields_rows(&canonical).len(), 1);
+    assert_eq!(recall_fields_rows(&canonical)[0]["truncated"], true);
+    let short = recall_fields_compact(canonical);
+    assert_eq!(
+        recall_fields_rows(&short)[0]["truncated"],
+        true,
+        "compact recall must retain the truncation marker"
+    );
+    assert!(recall_fields_rows(&short)[0].get("salience").is_none());
+    for timings in [false, true] {
+        let mut args = params();
+        args["fields"] = json!(["content"]);
+        args["include_timings"] = json!(timings);
+        let response = registry.dispatch("memory.recall", args).await.unwrap();
+        let rows = recall_fields_rows(&response);
+        assert_eq!(rows.len(), 1);
+        assert!(contents
+            .iter()
+            .any(|content| rows[0]["content"] == *content));
+        assert_eq!(
+            rows[0]["truncated"], true,
+            "projected recall must retain the truncation marker"
+        );
+        assert_eq!(rows[0].as_object().unwrap().len(), 2);
+        assert!(rows[0].get("degraded").is_none());
+        if timings {
+            assert!(response["timings"].is_object());
+        }
+    }
+    let mut empty_args = params();
+    empty_args["fields"] = json!(["content"]);
+    empty_args["config"] = json!({"scoring": {"default_token_budget": 1, "chars_per_token": 1}});
+    let empty = registry
+        .dispatch("memory.recall", empty_args)
+        .await
+        .unwrap();
+    assert_eq!(empty, json!({"results": [], "truncated": true}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial(background_tasks)]
+#[serial_test::serial(config_ledger)]
+async fn recall_fields_project_real_multi_model_results_and_keep_outer_evidence() {
+    const MODELS: [&str; 2] = ["recall-fields-multi-a", "recall-fields-multi-b"];
+    const CONTENT: &str = "recallfields multi model jade willow";
+    let rt = KhiveRuntime::memory().unwrap();
+    for model in MODELS {
+        rt.register_embedder(HashVecProvider {
+            model_name: model.into(),
+            dims: 16,
+        });
+    }
+    let pack = MemoryPack::new(crate::test_support::with_receipt_credentials(rt.clone()));
+    let ann = pack.ann.clone();
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(pack);
+    let registry = builder.build().unwrap();
+    let created = registry
+        .dispatch(
+            "memory.remember",
+            json!({
+                "content": CONTENT, "memory_type": "semantic", "namespace": "local"
+            }),
+        )
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let token = rt.authorize(Namespace::local()).unwrap();
+    for model in MODELS {
+        crate::ann::ensure_ann_for_model(&rt, &token, &ann, model)
+            .await
+            .unwrap();
+    }
+    let response = registry
+        .dispatch(
+            "memory.recall",
+            json!({
+                "query": CONTENT, "namespace": "local", "limit": 1, "min_score": 0.0,
+                "include_breakdown": true, "include_timings": true, "fields": ["content"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recall_fields_rows(&response), [json!({"content": CONTENT})]);
+    assert!(response["timings"].is_object());
+    assert_eq!(response["budget_capped"], false);
+    assert_eq!(response["truncated_for_budget"], 0);
+    let per_model = response["candidates"]["vector_candidates_per_model"]
+        .as_array()
+        .unwrap();
+    assert_eq!(per_model.len(), 2);
+    for model in MODELS {
+        let entry = per_model
+            .iter()
+            .find(|entry| entry["model"] == model)
+            .unwrap();
+        assert!(
+            entry["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["id"] == id),
+            "projecting rows must preserve each model's actual candidate evidence"
+        );
+    }
+}

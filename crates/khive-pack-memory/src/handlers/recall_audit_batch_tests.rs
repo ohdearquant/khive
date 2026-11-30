@@ -1202,3 +1202,169 @@ async fn no_batch_real_dispatch_retains_original_runtime_append() {
     assert!(f.spy.batches.lock().unwrap().is_empty());
     assert!(f.registry.audit_batch_handle().is_none());
 }
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial(config_ledger)]
+async fn projected_recall_keeps_real_audit_targets_and_hit_posterior() {
+    let f = Fixture::new(AuditBatchConfig::default(), false, true);
+    let query = "projected recall sapphire lantern";
+    let id = f.seed(query).await;
+    let token = f
+        .runtime
+        .authorize(Namespace::parse(REQUEST_NS).unwrap())
+        .unwrap();
+    let pack = MemoryPack::new(crate::test_support::with_receipt_credentials(
+        f.runtime.clone(),
+    ));
+    let before = {
+        let state = pack.recall_state.lock().unwrap();
+        (
+            state.total_events,
+            state.relevance.alpha(),
+            state.relevance.beta(),
+        )
+    };
+    for invalid in [json!([]), json!(["unknown_field"]), json!(["Content"])] {
+        let error = pack
+            .handle_recall(
+                &token,
+                json!({
+                    "query": query, "fusion_strategy": "keyword_only", "min_score": 0.0,
+                    "fields": invalid,
+                }),
+                &f.registry,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            khive_runtime::RuntimeError::InvalidInput(_)
+        ));
+    }
+    f.settle("invalid fields produce no recall audit").await;
+    assert!(f.rows(query).await.is_empty());
+    {
+        let state = pack.recall_state.lock().unwrap();
+        assert_eq!(
+            (
+                state.total_events,
+                state.relevance.alpha(),
+                state.relevance.beta()
+            ),
+            before
+        );
+    }
+    let result = pack
+        .handle_recall(
+            &token,
+            json!({
+                "query": query, "fusion_strategy": "keyword_only", "min_score": 0.0,
+                "limit": 1, "fields": ["content"],
+            }),
+            &f.registry,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, json!([{"content": query}]));
+    {
+        let state = pack.recall_state.lock().unwrap();
+        assert_eq!(state.total_events, before.0 + 1);
+        assert!(
+            (state.relevance.alpha() - (before.1 + 1.0)).abs() < 1e-12,
+            "projecting away id must still account for an actual hit"
+        );
+        assert_eq!(
+            state.relevance.beta(),
+            before.2,
+            "a projected hit must not become a recall miss"
+        );
+        assert!(
+            state.entity_posteriors.is_empty(),
+            "exposure is not a judgment"
+        );
+    }
+    f.settle("projected hit producer drain").await;
+    let rows = f.rows(query).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].payload["selected"], json!([id.to_string()]));
+    assert_eq!(rows[0].payload["candidates"], json!([id.to_string()]));
+    assert_eq!(rows[0].payload["result_count"], 1);
+    assert_eq!(rows[0].namespace, REQUEST_NS);
+    assert_eq!(f.spy.recall_attempts(query), rows);
+    assert_eq!(f.spy.direct.load(Ordering::SeqCst), 0);
+    f.finish().await;
+}
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial(config_ledger)]
+async fn projected_degraded_hit_and_empty_envelope_keep_real_audit_evidence() {
+    let f = Fixture::new(AuditBatchConfig::default(), true, true);
+    let query = "projected degraded copper orchard";
+    let id = f.seed(query).await;
+    let key = crate::ann::AnnKey::new(MODEL);
+    let held = crate::ann::hold_model_warm_lock_for_test(&f.ann, &key).await;
+    let recall = |text| {
+        json!({
+            "query": text, "limit": 10, "namespace": REQUEST_NS,
+            "fields": ["content"],
+            "config": {"ann_ready_timeout_ms": 25, "recall_deadline_ms": 1000}
+        })
+    };
+    let identity = || {
+        Some(RequestIdentity {
+            namespace: REQUEST_NS.into(),
+            actor_id: Some("request-actor".into()),
+            ..Default::default()
+        })
+    };
+    let hit = f
+        .registry
+        .dispatch_with_identity("memory.recall", recall(query), identity())
+        .await
+        .unwrap();
+    let rows = hit.as_array().expect("degraded hit remains an array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["content"], query);
+    assert_eq!(rows[0]["degraded"], "ann_unavailable");
+    assert!(rows[0]["degraded_reason"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(rows[0].as_object().unwrap().len(), 3);
+    let empty_query = "unseeded garnet cypress";
+    let empty = f
+        .registry
+        .dispatch_with_identity("memory.recall", recall(empty_query), identity())
+        .await
+        .unwrap();
+    assert_eq!(empty["results"], json!([]));
+    assert_eq!(empty["degraded"], true);
+    assert!(empty["degraded_reason"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(empty.get("truncated").is_none());
+    drop(held);
+    f.settle("projected degraded producers drain").await;
+    let events = f.rows(query).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["selected"], json!([id.to_string()]));
+    assert_eq!(events[0].payload["degraded"], true);
+    assert_eq!(
+        events[0].payload["degraded_reason"],
+        rows[0]["degraded_reason"]
+    );
+    assert_eq!(f.spy.recall_attempts(query), events);
+    let empty_events = f.rows(empty_query).await;
+    assert_eq!(empty_events.len(), 1);
+    assert_eq!(empty_events[0].payload["selected"], json!([]));
+    assert_eq!(empty_events[0].payload["result_count"], 0);
+    assert_eq!(
+        empty_events[0].payload["degraded_reason"],
+        empty["degraded_reason"]
+    );
+    assert_eq!(f.spy.recall_attempts(empty_query), empty_events);
+    f.finish().await;
+}

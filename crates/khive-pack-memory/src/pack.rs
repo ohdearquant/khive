@@ -207,6 +207,13 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
         category: VerbCategory::Assertive,
         params: &[
             ParamDef {
+                name: "fields",
+                param_type: "array of string",
+                required: false,
+                description: "Optional nonempty, case-sensitive field list: id, full_id, name, score, rank_score, raw_score, content, salience, decay_factor, memory_type, created_at, namespace, tags, properties, hidden_incoming_edges, source_id, breakdown, served_by_profile_id, serve_attribution, degraded, degraded_reason, truncated. Omitted or null keeps default fields. Duplicate names collapse; unknown names refuse before retrieval. Projection changes canonical rows and chain values only; page metadata stays unchanged. Missing optional values are null. Actual degraded, degraded_reason and truncated row markers survive even when unselected; missing markers are never synthesized, including when selected. Selecting source_id or breakdown does not enable their optional computation. Without fields, Agent JSON displays id/full_id/content/name/score and actual diagnostics plus requested optional evidence; Verbose retains full canonical evidence.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
                 name: "query",
                 param_type: "string",
                 required: true,

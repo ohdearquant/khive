@@ -51,6 +51,7 @@ fn validate_memory_type_accepts_semantic() {
 #[test]
 fn effective_config_uses_defaults() {
     let p = RecallParams {
+        fields: None,
         query: "test".to_string(),
         limit: None,
         memory_type: None,
@@ -88,6 +89,7 @@ fn effective_config_uses_defaults() {
 #[test]
 fn effective_config_legacy_overrides() {
     let p = RecallParams {
+        fields: None,
         query: "test".to_string(),
         limit: None,
         memory_type: None,
@@ -124,6 +126,7 @@ fn effective_config_legacy_overrides() {
 #[test]
 fn effective_config_explicit_config_wins() {
     let p = RecallParams {
+        fields: None,
         query: "test".to_string(),
         limit: None,
         memory_type: None,
@@ -170,6 +173,7 @@ fn test_weighted_strategy_preserves_pack_weights() {
     };
 
     let p = RecallParams {
+        fields: None,
         query: "test".to_string(),
         limit: None,
         memory_type: None,
@@ -236,6 +240,7 @@ fn test_weighted_strategy_from_rrf_config_uses_vector_heavy_defaults() {
     };
 
     let p = RecallParams {
+        fields: None,
         query: "test".to_string(),
         limit: None,
         memory_type: None,
@@ -1183,6 +1188,7 @@ fn recall_handler_schema_params_are_all_accepted_by_recall_params() {
     let mut obj = serde_json::Map::new();
     for p in recall_def.params {
         let value = match (p.name, p.param_type) {
+            ("fields", "array of string") => serde_json::json!(["content"]),
             ("tag_mode", _) => Value::String("any".into()),
             ("memory_type", _) => Value::String("episodic".into()),
             (_, "string") => Value::String("x".into()),

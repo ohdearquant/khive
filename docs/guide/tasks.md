@@ -92,6 +92,21 @@ unknown, inspect the response first and pass the selected identifier in a
 separate call. See the [page contract](../../crates/khive-pack-gtd/docs/api/task-query.md#gtdtasks-page-continuation-6549)
 for examples and the wrong-shape diagnostic.
 
+## Select the fields you need
+
+Use the same filters and pagination with a shorter row by passing `fields` to
+`gtd.tasks` or `gtd.next`.
+
+```text
+request(ops='gtd.next(assignee="docs-maintainer", fields=["full_id","title","priority"])')
+```
+
+The list must be nonempty and use the
+[documented task field names](../../crates/khive-pack-gtd/docs/api/task-query.md#select-task-fields).
+Omit it or pass null for ordinary rows. Selected fields stay available in both
+JSON and rendered views. A chain sees only the selected row fields, so retain the
+identifier if the next step needs it.
+
 ## Start and finish work
 
 Use `gtd.transition` for an explicit lifecycle change. This chained request

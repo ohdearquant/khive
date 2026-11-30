@@ -1588,11 +1588,15 @@ request(ops="gtd.assign(title=\"Ship API reference\", priority=\"p1\", assignee=
 List actionable tasks (status `next` or `active`) by priority. By default, tasks with
 unfinished or structurally broken dependencies are omitted.
 
-| Param             | Type    | Required | Notes                                                                             |
-| ----------------- | ------- | -------- | --------------------------------------------------------------------------------- |
-| `limit`           | integer | no       | Default 10.                                                                       |
-| `assignee`        | string  | no       | Filter to this assignee.                                                          |
-| `include_blocked` | boolean | no       | Include blocked/broken candidates after ready work for diagnosis (default false). |
+| Param             | Type            | Required | Notes                                                                             |
+| ----------------- | --------------- | -------- | --------------------------------------------------------------------------------- |
+| `limit`           | integer         | no       | Default 10.                                                                       |
+| `assignee`        | string          | no       | Filter to this assignee.                                                          |
+| `include_blocked` | boolean         | no       | Include blocked/broken candidates after ready work for diagnosis (default false). |
+| `fields`          | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.           |
+
+`fields` selects only row fields, preserving the normal result shape. See
+[task field names](../../crates/khive-pack-gtd/docs/api/task-query.md#select-task-fields).
 
 ```
 request(ops="gtd.next(assignee=\"agent:docs\", limit=10)")
@@ -1636,6 +1640,10 @@ and a `blocked_by` array whose entries carry a `state` of `pending`, `cancelled`
 | `duplicate_of`      | uuid            | no       | Kept task UUID or unique 8+ hex prefix. Defaults to `status="cancelled"` when status is omitted; an explicit status overrides that default.    |
 | `limit`             | integer         | no       | Default 50; clamped to 1–200. A requested zero selects one row without an upper-limit clamp report.                                            |
 | `offset`            | integer         | no       | Default 0. Advance by the number of returned tasks, keeping the same filters.                                                                  |
+| `fields`            | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.                                                                        |
+
+`fields` selects from the [closed task field list](../../crates/khive-pack-gtd/docs/api/task-query.md#select-task-fields).
+It preserves the page metadata and controls which row fields a chain can read.
 
 Filters apply before pagination in stable `created_at DESC, id ASC` order. See
 [task-query.md](../../crates/khive-pack-gtd/docs/api/task-query.md) for filter,
@@ -1772,26 +1780,32 @@ Recall memory notes with decay-aware hybrid ranking. Each hit carries resolved
 (read-model) values — `memory_type` defaults to `episodic` when unset; `salience` and
 `decay_factor` reflect the effective defaults used for ranking.
 
-| Param               | Type    | Required | Notes                                                                   |
-| ------------------- | ------- | -------- | ----------------------------------------------------------------------- |
-| `query`             | string  | yes      | Semantic recall query.                                                  |
-| `limit`             | integer | no       | Default 10.                                                             |
-| `top_k`             | integer | no       | Overrides `limit` (max 100).                                            |
-| `min_score`         | number  | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.     |
-| `score_floor`       | number  | no       | Alias for `min_score`.                                                  |
-| `min_salience`      | number  | no       | Salience floor.                                                         |
-| `memory_type`       | string  | no       | Filter to this type.                                                    |
-| `fusion_strategy`   | string  | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`.              |
-| `embedding_model`   | string  | no       | Registered model name; defaults to pack config.                         |
-| `include_breakdown` | bool    | no       | Include per-component score breakdown; see below.                       |
-| `include_timings`   | bool    | no       | Return per-stage retrieval timings; see below.                          |
-| `entity_names`      | array   | no       | Names to boost; matches get a 1.3x multiplier.                          |
-| `full_content`      | bool    | no       | Default true; false truncates content to 200 chars.                     |
-| `tags`              | array   | no       | Filter by `properties.tags`.                                            |
-| `tag_mode`          | string  | no       | `any` (default, OR) or `all` (AND).                                     |
-| `prefer_tags`       | array   | no       | Memories with any of these tags rank first; others fill the rest.       |
-| `namespace`         | string  | no       | Exact-match read scope; absent uses the caller's visible namespace set. |
-| `label`             | string  | no       | Caller tag stored on the `RecallExecuted` event; see below.             |
+| Param               | Type            | Required | Notes                                                                   |
+| ------------------- | --------------- | -------- | ----------------------------------------------------------------------- |
+| `query`             | string          | yes      | Semantic recall query.                                                  |
+| `limit`             | integer         | no       | Default 10.                                                             |
+| `top_k`             | integer         | no       | Overrides `limit` (max 100).                                            |
+| `min_score`         | number          | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.     |
+| `score_floor`       | number          | no       | Alias for `min_score`.                                                  |
+| `min_salience`      | number          | no       | Salience floor.                                                         |
+| `memory_type`       | string          | no       | Filter to this type.                                                    |
+| `fusion_strategy`   | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`.              |
+| `embedding_model`   | string          | no       | Registered model name; defaults to pack config.                         |
+| `include_breakdown` | bool            | no       | Include per-component score breakdown; see below.                       |
+| `include_timings`   | bool            | no       | Return per-stage retrieval timings; see below.                          |
+| `entity_names`      | array           | no       | Names to boost; matches get a 1.3x multiplier.                          |
+| `full_content`      | bool            | no       | Default true; false truncates content to 200 chars.                     |
+| `tags`              | array           | no       | Filter by `properties.tags`.                                            |
+| `tag_mode`          | string          | no       | `any` (default, OR) or `all` (AND).                                     |
+| `prefer_tags`       | array           | no       | Memories with any of these tags rank first; others fill the rest.       |
+| `namespace`         | string          | no       | Exact-match read scope; absent uses the caller's visible namespace set. |
+| `label`             | string          | no       | Caller tag stored on the `RecallExecuted` event; see below.             |
+| `fields`            | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows. |
+
+`fields` selects from the [closed recall field list](../../crates/khive-pack-memory/docs/api/recall-pipeline.md#row-projection-and-presentation).
+Projection preserves actual row diagnostics `degraded`, `degraded_reason` and
+`truncated`; a healthy complete hit acquires no diagnostic fields. Outer
+diagnostics and bookkeeping use the same records and shape.
 
 `label` names the purpose of a recall (for example `hook` or `wake`) so a caller can
 count its recalls by purpose with `brain.event_counts`. It does not change ranking or
@@ -1804,11 +1818,12 @@ Each result carries `serve_attribution` (`profile`, `unattributed`, or
 `unspecified`). `profile` also carries `served_by_profile_id`; `unattributed`
 means a selected profile record was unreadable and downstream feedback must not
 fall back to a current binding/default.
-Each result also carries canonical `full_id`; pass it directly to
-`memory.feedback(id=...)` in a later request without an extra `get`.
-`full_id` is present when the resolved output format is `json`, the builtin
-default, under any presentation mode. The `auto` and `table` formats omit it
-unless the request sets `presentation=verbose`.
+Default Agent JSON displays `id`, canonical `full_id`, `content`, `name`
+(null for unnamed records), `score`, actual serving diagnostics and any
+requested source or breakdown evidence. Human and Verbose JSON keep the full
+row, including the ranking and attribution fields above. `auto` and `table`
+retain their view reductions. A selected `full_id` survives every format and
+can be passed directly to `memory.feedback(id=...)`.
 
 `keyword_only` runs only the full-text search: the query is not embedded and the
 vector index is not searched, so such a recall never reports `degraded`.
@@ -3255,18 +3270,23 @@ request(ops="session.store(content=\"...\", provider=\"claude_code\", title=\"pa
 ### `session.list` — Assertive
 
 List stored sessions newest first.
-Every summary includes canonical `full_id` for direct reuse with
-`session.resume` or `session.export` across requests. As with other records,
-`full_id` is present under the default `json` output format and is omitted by
-`format=auto` and `format=table` unless the request sets `presentation=verbose`.
+The default JSON summary's canonical `full_id` goes directly into
+`session.resume` or `session.export`. An explicit selection of `full_id`
+keeps it in every format, including `auto` and `table`.
 
-| Param      | Type    | Required | Notes                                               |
-| ---------- | ------- | -------- | --------------------------------------------------- |
-| `limit`    | integer | no       | 1–200, default 20.                                  |
-| `offset`   | integer | no       | Default 0.                                          |
-| `provider` | string  | no       | Exact filter on `properties.provider`.              |
-| `agent_id` | string  | no       | Exact filter on legacy `properties.agent_id`.       |
-| `since`    | string  | no       | Inclusive RFC 3339 lower bound on session creation. |
+| Param      | Type            | Required | Notes                                                                   |
+| ---------- | --------------- | -------- | ----------------------------------------------------------------------- |
+| `limit`    | integer         | no       | 1–200, default 20.                                                      |
+| `offset`   | integer         | no       | Default 0.                                                              |
+| `provider` | string          | no       | Exact filter on `properties.provider`.                                  |
+| `agent_id` | string          | no       | Exact filter on legacy `properties.agent_id`.                           |
+| `since`    | string          | no       | Inclusive RFC 3339 lower bound on session creation.                     |
+| `fields`   | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows. |
+
+`fields` selects summary keys only: `id`, `full_id`, `kind`, `title`,
+`provider`, `provider_session_id`, `tags`, `created_at`, `updated_at` and
+`namespace`. The `sessions` array, filters, counts, offset and limit keep their
+ordinary meanings.
 
 ```
 request(ops="session.list(provider=\"claude_code\", limit=10)")

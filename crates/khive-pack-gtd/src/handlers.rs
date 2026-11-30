@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use khive_runtime::note_write::NoteWriteOptions;
+use khive_runtime::presentation::{project_row_fields, validate_projection_fields};
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 use khive_runtime::time_anchor::anchor_date_to_earliest_instant;
 use khive_runtime::{micros_to_iso, KhiveRuntime, NamespaceToken, Resolved, RuntimeError};
@@ -32,6 +33,38 @@ use crate::schema::{
     normalize_status, TASK_LIFECYCLE_HELP, TASK_STATUSES,
 };
 use crate::GtdPack;
+
+const TASK_PROJECTION_FIELDS: &[&str] = &[
+    "id",
+    "full_id",
+    "kind",
+    "title",
+    "status",
+    "priority",
+    "assignee",
+    "due",
+    "due_timezone",
+    "context_entity_id",
+    "namespace",
+    "created_at",
+    "updated_at",
+    "properties",
+    "dependency_state",
+    "actionable",
+    "blocked_by",
+    "tags",
+    "depends_on",
+    "completed_at",
+    "result",
+    "duplicate_of",
+];
+const TASK_PROPERTY_ALIASES: &[&str] = &[
+    "tags",
+    "depends_on",
+    "completed_at",
+    "result",
+    "duplicate_of",
+];
 
 fn idempotency_conflict(key: &str, existing_id: Uuid) -> RuntimeError {
     let key = mask_for_redaction_surface(RedactionSurface::GateProbe, key);
@@ -229,6 +262,8 @@ struct AssignParams {
 #[serde(deny_unknown_fields)]
 struct NextParams {
     #[serde(default)]
+    fields: Option<Vec<String>>,
+    #[serde(default)]
     limit: Option<u32>,
     #[serde(default)]
     assignee: Option<String>,
@@ -274,6 +309,8 @@ fn complete_target_status(status: Option<&str>) -> Result<&'static str, RuntimeE
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TasksParams {
+    #[serde(default)]
+    fields: Option<Vec<String>>,
     #[serde(default)]
     compact: bool,
     #[serde(default)]
@@ -1310,6 +1347,7 @@ impl GtdPack {
         params: Value,
     ) -> Result<Value, RuntimeError> {
         let p: NextParams = deser(params)?;
+        validate_projection_fields("gtd.next", p.fields.as_deref(), TASK_PROJECTION_FIELDS)?;
         // #744 → #2679: the response shape is a bare JSON array (`Value::Array`),
         // consumed directly via `.as_array()` by every caller in this crate and
         // beyond (kkernel, li surfaces) since long before `limit` existed as a
@@ -1379,7 +1417,13 @@ impl GtdPack {
 
         let result: Vec<Value> = actionable
             .iter()
-            .map(|(note, diagnostic)| diagnostic.render(note))
+            .map(|(note, diagnostic)| {
+                project_row_fields(
+                    diagnostic.render(note),
+                    p.fields.as_deref(),
+                    TASK_PROPERTY_ALIASES,
+                )
+            })
             .collect();
         if requested_limit > limit {
             let mut response = json!({ "tasks": result });
@@ -1484,6 +1528,7 @@ impl GtdPack {
         params: Value,
     ) -> Result<Value, RuntimeError> {
         let p: TasksParams = deser(params)?;
+        validate_projection_fields("gtd.tasks", p.fields.as_deref(), TASK_PROJECTION_FIELDS)?;
         let requested_limit = p.limit.unwrap_or(50);
         let limit = requested_limit.clamp(1, 200);
         let limit_clamped = requested_limit > limit;
@@ -1648,7 +1693,7 @@ impl GtdPack {
         // The lookahead only witnesses continuation; it is not part of the
         // caller's page and must not incur dependency diagnostics.
         page.items.truncate(limit as usize);
-        let result: Vec<Value> = if p.compact {
+        let mut result: Vec<Value> = if p.compact {
             page.items.iter().map(render_compact_task).collect()
         } else {
             let diagnostics =
@@ -1659,6 +1704,12 @@ impl GtdPack {
                 .map(|(note, diagnostic)| diagnostic.render(note))
                 .collect()
         };
+
+        if let Some(fields) = p.fields.as_deref() {
+            for row in &mut result {
+                *row = project_row_fields(std::mem::take(row), Some(fields), TASK_PROPERTY_ALIASES);
+            }
+        }
 
         // #96: a bare `[]` is indistinguishable from "no such task" when the
         // *default* state exclusion is what emptied the result —

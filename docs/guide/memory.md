@@ -110,26 +110,82 @@ entity.
 request(ops="memory.recall(query=\"attention optimization\", limit=5)")
 ```
 
-Returns a scored list of matching memories:
+The default Agent JSON shows a compact scored list of matching memories:
 
 ```json
 [
-  {"id": "...", "content": "FlashAttention-3 uses async tiling...", "score": 0.72, "salience": 0.7, ...},
-  {"id": "...", "content": "PagedAttention reduces KV cache...", "score": 0.58, "salience": 0.6, ...}
+  {
+    "id": "11111111",
+    "full_id": "11111111-1111-4111-8111-111111111111",
+    "content": "FlashAttention-3 uses async tiling...",
+    "name": null,
+    "score": 0.72
+  },
+  {
+    "id": "22222222",
+    "full_id": "22222222-2222-4222-8222-222222222222",
+    "content": "PagedAttention reduces KV cache...",
+    "name": null,
+    "score": 0.58
+  }
 ]
 ```
+
+The five default fields are `id`, `full_id`, `content`, `name` and `score`.
+An unnamed memory has `name: null`. Use `full_id` for strict
+`memory.feedback(id=...)` across requests. Actual serving-status markers and
+explicitly requested source/breakdown evidence also remain visible.
+`presentation=verbose` returns full canonical rows, including salience,
+properties, scoring internals and attribution. Human JSON also keeps full
+rows. Verbose does not implicitly enable `include_breakdown`,
+`include_source_id` or `full_content`.
 
 ### Recall parameters
 
 | Parameter      | Type   | Default  | Description                                |
 | -------------- | ------ | -------- | ------------------------------------------ |
 | `query`        | string | required | Search query                               |
+| `fields`       | list   | none     | Nonempty list of returned row fields       |
 | `limit`        | int    | 10       | Max results                                |
 | `min_score`    | float  | none     | Minimum composite score threshold          |
 | `min_salience` | float  | none     | Minimum salience filter                    |
 | `memory_type`  | string | none     | Filter by memory type                      |
 | `tags`         | list   | none     | Filter by tags                             |
 | `tag_mode`     | string | "any"    | `any` (OR) or `all` (AND) for tag matching |
+
+### Select recall fields
+
+```text
+request(ops="memory.recall(query=\"attention optimization\", fields=[\"full_id\",\"content\",\"rank_score\"])")
+```
+
+`fields` accepts only the [closed recall field list](../../crates/khive-pack-memory/docs/api/recall-pipeline.md#row-projection-and-presentation).
+Names are exact and case-sensitive; empty lists, unknown names, non-string
+entries, wildcards and dotted paths are refused before retrieval. Duplicate
+names produce one key. Omission or null keeps the ordinary canonical row and
+default presentation. A requested absent optional value is null. There are no
+property aliases; select `properties` to return that object.
+
+Selecting `source_id` or `breakdown` does not turn on their optional work; use
+`include_source_id` or `include_breakdown` too. Requested nulls, empty values,
+full UUIDs and numeric precision survive presentation, including `auto` and
+`table`; the chosen format still determines rendering. Without explicit fields,
+those view formats keep their ordinary reductions and omit `full_id` unless
+Verbose.
+
+A nonempty degraded hit keeps its actual `degraded` and failure-site
+`degraded_reason` under any selection, and a budget-capped hit keeps
+`truncated`. Thus `fields=["content"]` returns content plus those markers when
+present, and content alone for a healthy complete hit. No false or null marker
+is added, even when its name is selected. Existing outer diagnostics and timing
+reports remain intact, with no new wrapper.
+
+Projection changes rows only, after serving evidence and hit/miss bookkeeping.
+Matching, ranking, visibility, budgets and stored data are unchanged. `$prev`
+sees the projected row: selecting only content removes `$prev[0].full_id`.
+By contrast, compact default display leaves full canonical rows available to
+chains. Keep `full_id` in a selection when the next operation needs a feedback
+handle.
 
 ### Tag-filtered recall
 

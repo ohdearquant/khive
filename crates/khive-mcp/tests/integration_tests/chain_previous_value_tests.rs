@@ -363,3 +363,172 @@ async fn test_h3_prev_nonexistent_field_error_lists_available_fields() -> anyhow
 
     Ok(())
 }
+
+/// Explicit projection is part of the canonical handler result. A chain cannot
+/// recover a field the caller omitted, and refusal must not complete a task.
+#[tokio::test]
+async fn explicit_gtd_projection_limits_canonical_chain_fields() -> anyhow::Result<()> {
+    for (verb, previous, row_pointer) in [
+        ("gtd.tasks", "$prev.tasks[0]", "/tasks/0"),
+        ("gtd.next", "$prev[0]", "/0"),
+    ] {
+        let client = connect().await?;
+        let mut ids = Vec::new();
+        for index in 0..2 {
+            let task = ok_one(
+                &client,
+                &format!(
+                    r#"gtd.assign(title="projected-chain-{index}", status="next", priority="p1")"#
+                ),
+            )
+            .await?;
+            ids.push(
+                task["full_id"]
+                    .as_str()
+                    .expect("canonical task id")
+                    .to_string(),
+            );
+        }
+        let denied = call(
+            &client,
+            "request",
+            json!({
+                "ops": format!(r#"{verb}(limit=1, fields=["title"]) | gtd.complete(id={previous}.id)"#),
+                "presentation": "agent"
+            }),
+        )
+        .await?;
+        let body: Value = serde_json::from_str(&first_text(&denied))?;
+        assert_eq!(body["results"][0]["ok"], true, "{body}");
+        let row = body["results"][0]["result"].pointer(row_pointer).unwrap();
+        assert_eq!(row.as_object().unwrap().len(), 1);
+        assert!(row["title"].is_string());
+        assert_eq!(body["results"][1]["ok"], false, "{body}");
+        assert!(
+            body["results"][1]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("id"),
+            "missing projected id: {body}"
+        );
+        for id in &ids {
+            let unchanged = ok_one(&client, &format!(r#"get(id="{id}")"#)).await?;
+            assert_eq!(
+                unchanged["status"], "next",
+                "failed substitution cannot write"
+            );
+        }
+        let allowed = call(
+            &client,
+            "request",
+            json!({
+                "ops": format!(r#"{verb}(limit=1, fields=["id"]) | gtd.complete(id={previous}.id)"#),
+                "presentation": "agent"
+            }),
+        )
+        .await?;
+        let body: Value = serde_json::from_str(&first_text(&allowed))?;
+        assert_eq!(body["summary"]["succeeded"], 2, "{body}");
+        let row = body["results"][0]["result"].pointer(row_pointer).unwrap();
+        assert_eq!(row.as_object().unwrap().len(), 1);
+        let selected = row["id"].as_str().unwrap();
+        assert_eq!(
+            selected.len(),
+            8,
+            "projection preserves the GTD handler's short id"
+        );
+        assert!(ids.iter().any(|id| id.starts_with(selected)));
+        assert_eq!(body["results"][1]["result"]["to"], "done");
+        for id in &ids {
+            let persisted = ok_one(&client, &format!(r#"get(id="{id}")"#)).await?;
+            assert_eq!(
+                persisted["status"],
+                if id.starts_with(selected) {
+                    "done"
+                } else {
+                    "next"
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Compact recall is display-only; opt-in fields instead constrain the value
+/// handed to $prev. The full_id feedback handle survives the compact display.
+#[tokio::test]
+async fn recall_default_compaction_and_explicit_projection_have_distinct_chain_values(
+) -> anyhow::Result<()> {
+    let client = connect_full().await?;
+    let remembered = ok_one(
+        &client,
+        r#"memory.remember(content="canonical projection recall sentinel", salience=0.9)"#,
+    )
+    .await?;
+    let remembered_id = remembered["id"].as_str().expect("memory UUID");
+    for fields in ["", ", fields=null"] {
+        let result = call(
+            &client,
+            "request",
+            json!({
+                "ops": format!(r#"memory.recall(query="canonical projection recall sentinel", limit=1, fusion_strategy="keyword_only", min_score=0.0{fields}) | create(kind="observation", content="captured canonical recall", properties={{"captured_full_id":$prev[0].full_id,"captured_rank_score":$prev[0].rank_score}})"#),
+                "presentation": "agent"
+            }),
+        )
+        .await?;
+        let body: Value = serde_json::from_str(&first_text(&result))?;
+        assert_eq!(body["summary"]["succeeded"], 2, "{body}");
+        let displayed = &body["results"][0]["result"][0];
+        assert_eq!(displayed["full_id"], remembered_id);
+        assert!(
+            displayed.get("rank_score").is_none(),
+            "short default and fields=null stay compact: {displayed}"
+        );
+        assert!(
+            displayed.get("name").is_some(),
+            "compact recall keeps the name slot"
+        );
+        assert!(displayed["score"].is_number());
+        let captured_id = body["results"][1]["result"]["full_id"]
+            .as_str()
+            .or_else(|| body["results"][1]["result"]["id"].as_str())
+            .expect("created observation id");
+        let stored = ok_one(&client, &format!(r#"get(id="{captured_id}")"#)).await?;
+        assert_eq!(stored["properties"]["captured_full_id"], remembered_id);
+        assert!(
+            stored["properties"]["captured_rank_score"].is_number(),
+            "chain receives canonical full recall before display"
+        );
+    }
+    let feedback = agent_one(
+        &client,
+        &format!(r#"memory.feedback(id="{remembered_id}", signal="useful")"#),
+    )
+    .await?;
+    assert_eq!(feedback["target_id"], remembered_id);
+
+    let projected = call(
+        &client,
+        "request",
+        json!({
+            "ops": r#"memory.recall(query="canonical projection recall sentinel", limit=1, fusion_strategy="keyword_only", min_score=0.0, fields=["content"]) | get(id=$prev[0].full_id)"#,
+            "presentation": "agent"
+        }),
+    )
+    .await?;
+    let body: Value = serde_json::from_str(&first_text(&projected))?;
+    assert_eq!(body["results"][0]["ok"], true, "{body}");
+    assert_eq!(
+        body["results"][0]["result"][0],
+        json!({"content": "canonical projection recall sentinel"})
+    );
+    assert_eq!(
+        body["results"][1]["ok"], false,
+        "projection must also constrain $prev: {body}"
+    );
+    assert!(body["results"][1]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("full_id"));
+    Ok(())
+}

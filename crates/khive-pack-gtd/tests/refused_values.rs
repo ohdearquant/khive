@@ -227,3 +227,37 @@ async fn shared_task_create_uses_the_same_masked_refusals() {
     }
     assert_eq!(f.dispatch("gtd.tasks", json!({})).await.unwrap(), json!([]));
 }
+
+#[tokio::test]
+async fn task_field_lists_are_closed_typed_and_redacted() {
+    let registry = fixture();
+    for verb in ["gtd.tasks", "gtd.next"] {
+        for fields in [
+            json!([]),
+            json!(["ID"]),
+            json!(["id "]),
+            json!(["properties.tags"]),
+            json!(["*"]),
+            json!([1]),
+            json!("id"),
+            json!(true),
+        ] {
+            assert!(
+                registry
+                    .dispatch(verb, json!({"fields": fields}))
+                    .await
+                    .is_err(),
+                "{verb}: {fields}"
+            );
+        }
+        let secret = format!("sk-proj-{}", "A".repeat(80));
+        let error = registry
+            .dispatch(verb, json!({"fields": [secret]}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown projection field"), "{error}");
+        assert!(error.contains("***MASKED***"), "{error}");
+        assert!(!error.contains(&secret));
+    }
+}
