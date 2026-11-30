@@ -239,7 +239,10 @@ fn printed_children(graph: &Graph, container: Uuid) -> Vec<&Entity> {
 }
 
 /// Sections and items of a container in printed order, nested. A section may
-/// appear under two parents, but cannot contain one of its own ancestors.
+/// appear under two parents: its contents are shown at its first appearance,
+/// and each later appearance names it with `repeat: true` and no contents, so
+/// the outline grows with the form's sections and items rather than with the
+/// paths through them. A section cannot contain one of its own ancestors.
 fn outline(graph: &Graph, root: &Entity) -> Result<Value, RuntimeError> {
     struct Frame<'a> {
         container: &'a Entity,
@@ -256,6 +259,7 @@ fn outline(graph: &Graph, root: &Entity) -> Result<Value, RuntimeError> {
         }
     }
     let mut active = HashSet::from([root.id]);
+    let mut expanded = HashSet::new();
     let mut parents: Vec<Frame<'_>> = Vec::new();
     let mut current = Frame::new(graph, root);
     loop {
@@ -264,12 +268,22 @@ fn outline(graph: &Graph, root: &Entity) -> Result<Value, RuntimeError> {
                 current.contents.push(item_view(graph, child));
                 continue;
             }
-            if !active.insert(child.id) {
+            if active.contains(&child.id) {
                 return Err(invalid(format!(
                     "form outline revisits section {} within its own contents",
                     child.id
                 )));
             }
+            if !expanded.insert(child.id) {
+                current.contents.push(json!({
+                    "section": label(child),
+                    "id": child.id.to_string(),
+                    "order": prop(child, "order"),
+                    "repeat": true,
+                }));
+                continue;
+            }
+            active.insert(child.id);
             parents.push(current);
             current = Frame::new(graph, child);
         } else {
