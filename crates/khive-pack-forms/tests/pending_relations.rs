@@ -46,6 +46,13 @@ impl Store {
             .unwrap_or_else(|e| panic!("{verb} {params}: {e}"))
     }
 
+    async fn refused(&self, verb: &str, params: Value) -> String {
+        match self.registry.dispatch(verb, params.clone()).await {
+            Ok(reply) => panic!("{verb} {params} was accepted: {reply}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
     async fn load(&self, document: Value) -> Value {
         let reply = self.call("forms.load", json!({"document": document})).await;
         assert_eq!(reply["loaded"], true, "{reply}");
@@ -283,4 +290,97 @@ async fn pending_relations_survive_replay_and_partial_settlement() {
         ]
     );
     assert!(pending(&settled.call("forms.export", json!({})).await).is_none());
+}
+
+fn holder_mut(export: &mut Value) -> &mut Value {
+    export["nodes"]
+        .as_array_mut()
+        .expect("export nodes")
+        .iter_mut()
+        .find(|node| node["key"] == "form:A-1@2026-01")
+        .expect("export includes the relation holder")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_refuses_a_pending_relation_a_load_would_not_keep() {
+    let original = Store::new();
+    original
+        .load(document(
+            "A-1",
+            "2026-01",
+            1,
+            json!([{"relation": "depends_on", "form": "B-1", "revision": "2026-02"}]),
+        ))
+        .await;
+    let snapshot = original.call("forms.export", json!({})).await;
+
+    for bad in [
+        json!([{"relation": "not_a_relation", "form": "B-1@2026-02"}]),
+        json!([{"relation": "contains", "form": "B-1@2026-02"}]),
+        json!([{"relation": "depends_on"}]),
+        json!([{"relation": "depends_on", "form": " "}]),
+        json!({"relation": "depends_on", "form": "B-1@2026-02"}),
+    ] {
+        let mut changed = snapshot.clone();
+        holder_mut(&mut changed)["properties"]["relations_pending"] = bad.clone();
+        let target = Store::new();
+        let before = target.call("forms.export", json!({})).await;
+        let refused = target
+            .refused("forms.replay", json!({"document": changed}))
+            .await;
+        assert!(
+            refused.contains("node form:A-1@2026-01 has") && refused.contains("pending"),
+            "{bad}: {refused}"
+        );
+        assert_eq!(
+            target.call("forms.export", json!({})).await,
+            before,
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_pending_relation_a_load_cannot_write_stays_pending_with_a_warning() {
+    let store = Store::new();
+    let first = store
+        .load(document(
+            "A-1",
+            "2026-01",
+            1,
+            json!([{"relation": "depends_on", "form": "B-1", "revision": "2026-02"}]),
+        ))
+        .await;
+    let mut export = store.call("forms.export", json!({})).await;
+    let mut properties = holder_mut(&mut export)["properties"].clone();
+    let unknown = json!({"relation": "not_a_relation", "form": "B-1@2026-02"});
+    properties["relations_pending"] =
+        json!([unknown.clone(), {"relation": "depends_on", "form": "B-1@2026-02"}]);
+    store
+        .call(
+            "update",
+            json!({"id": first["form"]["id"], "properties": properties}),
+        )
+        .await;
+
+    let second = store.load(document("B-1", "2026-02", 2, json!([]))).await;
+    assert_eq!(
+        second["relations_completed"],
+        json!([{"form": "form:A-1@2026-01", "relation": "depends_on"}]),
+        "{second}"
+    );
+    assert!(
+        warnings(&second).contains(
+            "the not_a_relation relation form:A-1@2026-01 holds for this form is not a relation between forms, and stays pending"
+        ),
+        "{second}"
+    );
+    assert_eq!(
+        store.edges("depends_on").await,
+        vec![("form:A-1@2026-01".to_owned(), "form:B-1@2026-02".to_owned())]
+    );
+    assert_eq!(
+        store.form(&first).await["relations_pending"],
+        json!([unknown])
+    );
 }

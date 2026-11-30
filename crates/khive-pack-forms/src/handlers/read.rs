@@ -13,8 +13,8 @@ use super::views::{field_reply, usage};
 use super::write::{DECISION, FORMAT, LOG_KEYS};
 use super::Ctx;
 use crate::store::{
-    aliases, definition, invalid, is_general, is_stating, is_system, label, prop, prop_text, props,
-    scalar, strings, type_of, wordings, Graph,
+    aliases, definition, invalid, is_general, is_stating, is_system, label, line_relation, prop,
+    prop_text, props, scalar, strings, type_of, wordings, Graph,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -156,6 +156,7 @@ fn fields_asked_of(graph: &Graph, subject: &Entity) -> Vec<String> {
         .filter(|i| {
             prop_text(i, "form_key").as_deref() == Some(form_key.as_str())
                 && prop_text(i, "about").is_some_and(|a| normalize(&a) == normalize(&id))
+                && line_relation(i) == "asks"
         })
         .collect();
     items.sort_by(|a, b| {
@@ -413,20 +414,17 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
         }
         FIELD => {
             reply["field"] = field_reply(&graph, root);
-            reply["asked_by"] = Value::Array(
-                graph
-                    .items_of_field(root.id)
-                    .into_iter()
-                    .filter_map(|i| graph.get(i))
-                    .map(usage)
-                    .collect(),
-            );
+            let asking: Vec<&Entity> = graph
+                .items_of_field(root.id)
+                .into_iter()
+                .filter_map(|i| graph.get(i))
+                .filter(|item| line_relation(item) == "asks")
+                .collect();
+            reply["asked_by"] = Value::Array(asking.iter().copied().map(usage).collect());
             // Whom each line on this field asks it of, on forms that declare subjects.
             reply["asked_of"] = Value::Array(
-                graph
-                    .items_of_field(root.id)
+                asking
                     .into_iter()
-                    .filter_map(|i| graph.get(i))
                     .filter_map(|item| {
                         let form = prop_text(item, "form_key")?;
                         let about = prop_text(item, "about")?;
