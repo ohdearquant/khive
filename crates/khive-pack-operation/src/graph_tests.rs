@@ -264,3 +264,39 @@ fn the_declared_edge_rules_cover_every_edge_the_graph_builds() {
         );
     }
 }
+
+/// A requirement that reads a field and a status word through a nested named condition links to
+/// them exactly as it does when the same terms are written in its `holds`.
+#[test]
+fn a_requirement_links_what_it_reads_through_a_named_condition() {
+    let edges = |holds: Value| {
+        let type_ = operation_type(json!({
+            "kind": "operation_type", "id": "filing", "version": 1,
+            "slots": [{"name": "office", "repeats": false, "required": true}],
+            "steps": [], "rules": [],
+            "conditions": [
+                {"name": "outer", "holds": [{"condition": {"name": "inner"}}]},
+                {"name": "inner", "holds": [{"fact": {"field": "filing date", "present": true}},
+                                            {"observation": {"word": "seen"}}]}
+            ],
+            "requirements": [{"name": "current", "level": "hard", "resolved_by": "office",
+                              "holds": holds}]
+        }));
+        TypeGraph::of_operation_type(&type_, "t")
+            .edges
+            .into_iter()
+            .filter(|(edge, _)| edge.source == "operation/requirement/filing/current")
+            .collect::<Vec<_>>()
+    };
+    let nested = edges(json!([{"condition": {"name": "outer"}}]));
+    let inline = edges(json!([{"fact": {"field": "filing date", "present": true}},
+                              {"observation": {"word": "seen"}}]));
+    assert_eq!(nested, inline);
+    assert!(nested.iter().any(|(edge, properties)| {
+        edge.target == Target::Field("filing date".to_owned()) && properties["role"] == "requires"
+    }));
+    assert!(nested.iter().any(|(edge, properties)| {
+        edge.target == Target::Node(status_word_key("filing", "seen"))
+            && properties["role"] == "reads"
+    }));
+}

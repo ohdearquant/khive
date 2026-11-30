@@ -93,13 +93,18 @@ pub(crate) enum RuleStatus {
 /// One condition of a rule or a requirement: a fact test, a step's completion, an observation
 /// of a status word, or the latest result of a check (ADR-222 A3.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Term {
+    Condition { name: String },
     Fact(FactTerm),
     Step(StepTerm),
     Observation(ObservationTerm),
     Check(CheckTerm),
 }
+
+mod conditions;
+pub(crate) use conditions::Condition;
+use conditions::{condition_leaves, parse_conditions, ConditionInput};
 
 /// Holds when an observation with `word`, about the subject, applies at the as-of time. The
 /// subject is found as for a fact term.
@@ -501,6 +506,8 @@ struct TypeInput {
     #[serde(default)]
     requirements: Vec<RequirementInput>,
     #[serde(default)]
+    conditions: Vec<ConditionInput>,
+    #[serde(default)]
     reopens: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     facts: Option<Vec<FactField>>,
@@ -623,6 +630,8 @@ pub(crate) struct OperationType {
     pub checks: Vec<Check>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<TypeRequirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reopens: BTreeMap<String, Vec<String>>,
     /// The facts the type takes (ADR-222 A4.1). Absent when not given, and then `record`
@@ -1243,21 +1252,25 @@ struct Scope<'a> {
     steps: BTreeMap<&'a str, &'a StepSpec>,
     words: BTreeSet<&'a str>,
     checks: BTreeMap<&'a str, &'a Check>,
+    conditions: BTreeMap<&'a str, &'a Condition>,
+    condition_slots: BTreeMap<&'a str, &'a str>,
 }
 
 /// What a term is tested for: a rule on a step, asked of the step's `by`, or a requirement,
 /// asked once or per identity of `per`.
 #[derive(Clone, Copy)]
 enum Governing<'a> {
+    Condition,
     Step { name: &'a str, by: &'a str },
     Requirement { name: &'a str, per: Option<&'a str> },
 }
 
-impl Governing<'_> {
-    fn asked_of(self) -> Option<String> {
+impl<'a> Governing<'a> {
+    fn asked_of(self) -> Option<&'a str> {
         match self {
-            Self::Step { by, .. } => Some(by.to_owned()),
-            Self::Requirement { per, .. } => per.map(str::to_owned),
+            Self::Condition => None,
+            Self::Step { by, .. } => Some(by),
+            Self::Requirement { per, .. } => per,
         }
     }
 }
@@ -1283,10 +1296,11 @@ impl Scope<'_> {
                 ),
             ));
         };
-        if !declared.repeats || governing.asked_of().as_deref() == Some(slot.as_str()) {
+        if !declared.repeats || governing.asked_of() == Some(slot.as_str()) {
             return Ok(());
         }
         let message = match governing {
+            Governing::Condition => return Ok(()),
             Governing::Step { name, by } => format!(
                 "{}: a rule on step {name} tests {} of repeating slot {slot}, but the step is asked of {by}; only the step's own repeating slot names one identity",
                 self.type_id,
@@ -1307,6 +1321,7 @@ impl Scope<'_> {
 
     fn check_term(&self, governing: Governing<'_>, term: &Term) -> Result<(), Refusal> {
         match term {
+            Term::Condition { name } => self.check_condition_use(name, governing),
             Term::Observation(observation) => {
                 if !self.words.contains(observation.word.as_str()) {
                     return Err(Refusal::new(
@@ -1438,13 +1453,6 @@ impl Scope<'_> {
         }
         Ok(())
     }
-}
-
-fn step_terms(alternatives: &[Vec<Term>]) -> impl Iterator<Item = &str> {
-    alternatives.iter().flatten().filter_map(|term| match term {
-        Term::Step(step) => Some(step.name.as_str()),
-        Term::Fact(_) | Term::Observation(_) | Term::Check(_) => None,
-    })
 }
 
 /// A cycle in `edges` (node to the nodes it depends on), as the path that closes it.
@@ -1642,6 +1650,25 @@ fn each_field_name(document: &mut Value, visit: &mut dyn FnMut(&mut Value, bool)
         .into_iter()
         .flatten();
     for type_ in types {
+        // Only conditions reached from requirements participate in their Forms field lookup.
+        // An untyped operation may read other facts in a rule or unused condition.
+        let required = conditions::required_condition_indices(type_);
+        if let Some(conditions) = type_.get_mut("conditions").and_then(Value::as_array_mut) {
+            for index in required {
+                if let Some(terms) = conditions[index]
+                    .get_mut("holds")
+                    .and_then(Value::as_array_mut)
+                {
+                    for term in terms {
+                        if let Some(field) =
+                            term.get_mut("fact").and_then(|fact| fact.get_mut("field"))
+                        {
+                            visit(field, false);
+                        }
+                    }
+                }
+            }
+        }
         let terms = type_
             .get_mut("requirements")
             .and_then(Value::as_array_mut)
@@ -1799,10 +1826,15 @@ fn compile_requirement(
     }
     let mut max_age = BTreeMap::new();
     for (field, duration) in &input.max_age {
-        let read = holds.iter().find_map(|term| match term {
-            Term::Fact(fact) if fold(&fact.field) == fold(field) => Some(fact.field.clone()),
-            _ => None,
-        });
+        let read =
+            condition_leaves(&holds, |name| scope.conditions.get(name).copied()).find_map(|term| {
+                match term {
+                    Term::Fact(fact) if fold(&fact.field) == fold(field) => {
+                        Some(fact.field.clone())
+                    }
+                    _ => None,
+                }
+            });
         let Some(read) = read else {
             return Err(Refusal::new(
                 "bad_max_age",
@@ -1942,6 +1974,14 @@ fn check_facts(
             }
         }
     }
+    for condition in scope.conditions.values() {
+        let place = format!("condition {} reads", condition.name);
+        for term in &condition.holds {
+            if let Term::Fact(fact) = term {
+                check(&place, &fact.field, fact.slot.as_deref())?;
+            }
+        }
+    }
     for requirement in requirements {
         let place = format!("requirement {} reads", requirement.name);
         for term in &requirement.holds {
@@ -2016,12 +2056,15 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         .into_iter()
         .map(|step| step_spec(&input.id, step, available))
         .collect::<Result<Vec<_>, _>>()?;
+    let conditions = parse_conditions(&input.id, &input.conditions)?;
     let mut scope = Scope {
         type_id: &input.id,
         slots: BTreeMap::new(),
         steps: BTreeMap::new(),
         words: BTreeSet::new(),
         checks: BTreeMap::new(),
+        conditions: conditions.iter().map(|c| (c.name.as_str(), c)).collect(),
+        condition_slots: BTreeMap::new(),
     };
     for word in &input.status_words {
         if word.trim().is_empty() || word.trim() != word {
@@ -2174,6 +2217,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             ));
         }
     }
+    scope.check_conditions(&conditions)?;
     for step in &specs {
         let Some(slot) = scope.slots.get(step.by.as_str()) else {
             return Err(Refusal::new(
@@ -2407,8 +2451,13 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
     let mut ruled = after_edges.clone();
     for rule in &rules {
         let entry = ruled.entry(rule.step.as_str()).or_default();
-        entry.extend(step_terms(&rule.when));
-        entry.extend(step_terms(&rule.unless));
+        for alternative in rule.when.iter().chain(&rule.unless) {
+            for term in condition_leaves(alternative, |name| scope.conditions.get(name).copied()) {
+                if let Term::Step(step) = term {
+                    entry.insert(step.name.as_str());
+                }
+            }
+        }
     }
     if let Some(cycle) = find_cycle(&order, &ruled) {
         return Err(Refusal::new(
@@ -2504,6 +2553,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             .collect(),
         steps: step_refs,
         rules,
+        conditions,
         status_words: input.status_words.clone(),
         checks: input.checks.clone(),
         requirements,
