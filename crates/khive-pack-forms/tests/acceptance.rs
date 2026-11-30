@@ -1262,6 +1262,76 @@ async fn a_section_sorts_at_the_first_page_of_what_it_contains() {
     assert_eq!(outline[1]["label"], "Reference", "{around}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outline_shows_a_shared_section_under_each_parent_and_refuses_a_cycle() {
+    let store = Store::new();
+    let loaded = store
+        .call(
+            "forms.load",
+            json!({"document": {
+                "form_id": "NEST-1",
+                "revision": "2026-07",
+                "title": "Nested contact sheet",
+                "source": {"url": "https://forms.example/nest-1.pdf", "sha256": "8".repeat(64)},
+                "fields": [
+                    {"name": "contact name", "definition": "Name of the person to contact.", "value_type": "text"},
+                    {"name": "postal address", "definition": "Where to send the letter.", "value_type": "text"}
+                ],
+                "sections": [{"label": "Contact", "order": 1, "sections": [{"label": "Address", "order": 2}]}],
+                "items": [
+                    sectioned("Contact name", 1, 1, "Contact", "contact name"),
+                    sectioned("Postal address", 2, 1, "Address", "postal address")
+                ]
+            }}),
+        )
+        .await;
+    let form = loaded["form"]["id"].clone();
+    let around = store
+        .call("forms.neighbourhood", json!({"node": "NEST-1"}))
+        .await;
+    let contact = around["outline"][0].clone();
+    assert_eq!(contact["section"], "Contact", "{around}");
+    let address = contact["contents"][1].clone();
+    assert_eq!(address["section"], "Address", "{around}");
+
+    // A section under two parents is shown under each, with its contents.
+    store
+        .call(
+            "link",
+            json!({"source_id": form, "target_id": address["id"], "relation": "contains"}),
+        )
+        .await;
+    let around = store
+        .call("forms.neighbourhood", json!({"node": "NEST-1"}))
+        .await;
+    let outline = around["outline"].as_array().expect("outline");
+    let shown: Vec<&Value> = outline
+        .iter()
+        .chain(outline[0]["contents"].as_array().expect("contact contents"))
+        .filter(|view| view["id"] == address["id"])
+        .collect();
+    assert_eq!(shown.len(), 2, "{around}");
+    for view in shown {
+        assert_eq!(view["contents"][0]["label"], "Postal address", "{around}");
+    }
+
+    // A section that contains one of its own ancestors is refused, naming it.
+    store
+        .call(
+            "link",
+            json!({"source_id": address["id"], "target_id": contact["id"], "relation": "contains"}),
+        )
+        .await;
+    let refused = store
+        .refused("forms.neighbourhood", json!({"node": "NEST-1"}))
+        .await;
+    let contact_id = contact["id"].as_str().expect("contact id");
+    assert!(
+        refused.contains(&format!("revisits section {contact_id}")),
+        "{refused}"
+    );
+}
+
 fn payment_form() -> Value {
     let mut by_cheque = item("By cheque", 1, 2, "choice", "payment method");
     by_cheque["value"] = json!("cheque");
