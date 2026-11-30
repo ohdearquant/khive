@@ -259,6 +259,9 @@ pub enum VerbPresentationPolicy {
     /// Preserve the root agenda continuation and empty event array in Agent mode.
     /// Event rows retain the ordinary metadata transform.
     AgendaContinuation,
+    /// Compact direct recall rows in Agent presentation while retaining the
+    /// full canonical response for chains and Verbose/Human presentation.
+    RecallCompact,
 }
 
 impl HandlerDef {
@@ -288,6 +291,7 @@ impl HandlerDef {
             "stream.append" => VerbPresentationPolicy::StreamAppendReceipt,
             "stream.batch" => VerbPresentationPolicy::StreamBatchReceipts,
             "schedule.agenda" => VerbPresentationPolicy::AgendaContinuation,
+            "memory.recall" => VerbPresentationPolicy::RecallCompact,
             _ => VerbPresentationPolicy::Standard,
         }
     }
@@ -819,6 +823,34 @@ mod tests {
                 params: &[],
             };
             assert_eq!(handler.presentation_policy(), policy, "{name}");
+        }
+    }
+
+    #[test]
+    fn recall_compact_policy_is_exactly_the_registered_memory_verb() {
+        for name in [
+            "memory.recall",
+            "recall",
+            "memory.recall.other",
+            "memory.recallx",
+            "MEMORY.RECALL",
+        ] {
+            let handler = HandlerDef {
+                name,
+                description: "",
+                visibility: Visibility::Verb,
+                category: VerbCategory::Assertive,
+                params: &[],
+            };
+            assert_eq!(
+                handler.presentation_policy(),
+                if name == "memory.recall" {
+                    VerbPresentationPolicy::RecallCompact
+                } else {
+                    VerbPresentationPolicy::Standard
+                },
+                "{name}",
+            );
         }
     }
 

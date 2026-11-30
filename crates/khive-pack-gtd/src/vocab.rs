@@ -288,6 +288,13 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
         category: VerbCategory::Assertive,
         params: &[
             ParamDef {
+                name: "fields",
+                param_type: "array of string",
+                required: false,
+                description: "Optional nonempty, case-sensitive field list: id, full_id, kind, title, status, priority, assignee, due, due_timezone, context_entity_id, namespace, created_at, updated_at, properties, dependency_state, actionable, blocked_by, tags, depends_on, completed_at, result, duplicate_of. Omitted or null keeps default fields. Duplicate names collapse; unknown names refuse before retrieval. Projection changes canonical rows and chain values only; page metadata stays unchanged. Missing optional values are null. tags, depends_on, completed_at, result and duplicate_of may read stored properties; a top-level value including null takes precedence.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
                 name: "limit",
                 param_type: "integer",
                 required: false,
@@ -370,6 +377,13 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
+            ParamDef {
+                name: "fields",
+                param_type: "array of string",
+                required: false,
+                description: "Optional nonempty, case-sensitive field list: id, full_id, kind, title, status, priority, assignee, due, due_timezone, context_entity_id, namespace, created_at, updated_at, properties, dependency_state, actionable, blocked_by, tags, depends_on, completed_at, result, duplicate_of. Omitted or null keeps default fields. Duplicate names collapse; unknown names refuse before retrieval. Projection changes canonical rows and chain values only; page metadata stays unchanged. Missing optional values are null. tags, depends_on, completed_at, result and duplicate_of may read stored properties; a top-level value including null takes precedence.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
             ParamDef {
                 name: "duplicate_of",
                 param_type: "uuid",

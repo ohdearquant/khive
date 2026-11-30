@@ -1,6 +1,8 @@
 //! Batch work items, response budgets and typed dispatch failure envelopes.
 
-use khive_runtime::{DispatchError, DomainDisposition, RuntimeError};
+use khive_runtime::{
+    DispatchError, DomainDisposition, OutputFormat, PresentationMode, RuntimeError,
+};
 use khive_types::RefusalReason;
 use serde_json::{json, Value};
 
@@ -55,14 +57,18 @@ impl<F> UnitTask<F> {
     }
 }
 
-/// One unit's flattened leaf entries plus the `parse_content` recomputations
-/// its own dispatched leaves produced (mirroring plain chain mode's per-step
-/// recompute), reported back to the caller for merging into the shared
-/// request-wide `parse_content` vector.
+/// A leaf's resolved rendering choices, kept outside the wire envelope.
+pub(super) struct LeafPresentation {
+    pub(super) index: usize,
+    pub(super) parse_content: bool,
+    pub(super) mode: PresentationMode,
+}
+
+/// One unit's flattened leaf entries and their resolved rendering metadata.
 pub(super) struct UnitOutcome {
     pub(super) unit_index: usize,
     pub(super) entries: Vec<Value>,
-    pub(super) content_updates: Vec<(usize, bool)>,
+    pub(super) presentation: Vec<LeafPresentation>,
 }
 
 /// The ADR-016 Amendment 2 aggregate response budget, shared by every unit of
@@ -124,6 +130,18 @@ pub(super) struct RunParsedContext<'a> {
     pub(super) max_batch_concurrency: usize,
     pub(super) from_wire: bool,
     pub(super) identity: Option<&'a khive_runtime::RequestIdentity>,
+    pub(super) batch_format: OutputFormat,
+    pub(super) format_per_op: Option<&'a [Option<OutputFormat>]>,
+}
+
+impl RunParsedContext<'_> {
+    pub(super) fn format_for_op(&self, index: usize) -> OutputFormat {
+        self.format_per_op
+            .and_then(|formats| formats.get(index))
+            .copied()
+            .flatten()
+            .unwrap_or(self.batch_format)
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -4,7 +4,7 @@
 
 ## Request parsing and namespace scope
 
-`RecallParams` rejects unknown fields. The required `query` is accompanied by optional limits, memory type, score and salience floors, configuration, fusion strategy, embedding model, score breakdowns, tags, entity names, full-content selection, serving profile, and exact namespace override.
+`RecallParams` rejects unknown fields. The required `query` is accompanied by optional limits, memory type, score and salience floors, configuration, fusion strategy, embedding model, score breakdowns, tags, entity names, full-content selection, serving profile, exact namespace override, and row `fields`. The field list is validated immediately after deserialization, before retrieval.
 
 `created_after` and `created_before` bound results to a half-open creation-time window (`created_at >= after`, `created_at < before`), the `brain.event_counts` since/until convention. Each bound must be a full RFC 3339 timestamp with offset; date-only and offset-less forms are rejected rather than anchored, and a window where `created_after` is not earlier than `created_before` is rejected as empty.
 
@@ -125,7 +125,7 @@ The rule changes fusion only. A result's reported raw `score` still takes the be
 
 Profile resolution happens before candidate scoring. An explicit `profile_id` wins; otherwise recall resolves an actor-plus-namespace binding for consumer kind `recall`. An explicit unknown ID is an error. An absent or malformed optional profile snapshot degrades to configured defaults rather than failing recall.
 
-Every result carries `serve_attribution`: `profile` with `served_by_profile_id` when a readable profile actually served it, `unattributed` when a selected profile record could not be read, or `unspecified` when no profile resolved. The latter two omit the profile id; only `unspecified` permits later binding/default fallback. A served profile scores with the configured default weights. The resolved `BalancedRecallState` supplies the per-entity posterior term; the shared-pool factor comes from the profile record's `local_factor`. The weights the profile's posterior means project to are computed only for the `profile_component` breakdown field and never enter `rank_score`. The configured pack state is not mutated by serving another profile.
+Every canonical result before row projection carries `serve_attribution`: `profile` with `served_by_profile_id` when a readable profile actually served it, `unattributed` when a selected profile record could not be read, or `unspecified` when no profile resolved. The latter two omit the profile id; only `unspecified` permits later binding/default fallback. A served profile scores with the configured default weights. The resolved `BalancedRecallState` supplies the per-entity posterior term; the shared-pool factor comes from the profile record's `local_factor`. The weights the profile's posterior means project to are computed only for the `profile_component` breakdown field and never enter `rank_score`. The configured pack state is not mutated by serving another profile.
 
 When a profile with a `local_factor` serves the request, each candidate whose namespace is `local` has its rank score multiplied by that factor at the point where the entity term is applied, before the first `min_score` admission; every other candidate is multiplied by 1. The returned `score` is taken before the factor. The duplicate-prefix penalty, supersedes suppression, the second `min_score` admission, the sort, the `limit` and the character budget then run on the adjusted rank scores.
 
@@ -146,6 +146,65 @@ Recall resolves legacy missing properties at read time: memory type defaults to 
 Results sort deterministically by descending score with stable tie behavior. Optional score breakdowns expose component contributions and profile effects. `full_content = false` truncates returned content to 200 characters; ranking always uses full stored content.
 
 Superseded candidates are suppressed by inbound `supersedes` graph edges, with the archive-compatible property shortcut as a secondary route. The inbound-edge lookup walks stable storage pages to exhaustion, so multiple superseders of one candidate cannot hide an edge targeting another candidate. MMR reduces near-duplicate prefixes, and the token budget bounds aggregate response text. Both token-budget factors must be positive and their effective character-budget product must be representable; invalid configurations fail before retrieval. Default responses are arrays; when the budget removes candidates, surviving results carry `truncated: true`. When the budget removes every ranked candidate, the default response becomes `{ "results": [], "truncated": true }` so the cutoff stays distinguishable from a genuine no-match, which remains an unadorned empty array.
+
+## Row projection and presentation
+
+`fields` selects top-level values from each returned memory. Omitted or null
+means no projection. A supplied list must be a nonempty array of exact,
+case-sensitive names from this closed list:
+
+```text
+id, full_id, name, score, rank_score, raw_score, content, salience,
+decay_factor, memory_type, created_at, namespace, tags, properties,
+hidden_incoming_edges, source_id, breakdown, served_by_profile_id,
+serve_attribution, degraded, degraded_reason, truncated
+```
+
+Unknown names, non-string entries, wildcards and dotted paths are refused
+before retrieval. Duplicate names produce one output key. There are no
+property aliases: selecting `properties` returns its complete object, while a
+requested optional value absent from the canonical row becomes null, except
+for the actual-status diagnostics below. Selecting `source_id` or `breakdown`
+does not enable their computation; use `include_source_id` or
+`include_breakdown` as appropriate. `full_content` and timing options retain
+their existing meanings.
+
+Projection runs after selection, serving-evidence ID capture and hit/miss
+bookkeeping. It does not change retrieval, scoring, order, visibility,
+content budgets or existing write effects. It changes the canonical row, so
+`fields=["content"]` also removes identifier paths from `$prev`. Ordinary
+display compaction happens later and does not remove fields from canonical
+chain values.
+
+With no projection, Agent JSON displays `id`, `full_id`, `content`, `name` and
+`score`, plus actual serving-status markers and requested optional `source_id`
+or `breakdown` evidence. An unnamed memory has `name: null`. The complete
+`full_id` remains usable by strict `memory.feedback`. Human JSON and
+`presentation=verbose` retain full canonical rows, including scoring internals
+and attribution; Verbose does not itself enable optional breakdown, source
+lookup or full-content computation.
+
+Explicit `fields` bypasses automatic metadata and redundancy reductions in
+all presentation modes and formats. Requested UUIDs, timestamps, numeric
+precision, nulls and empty values remain available. The requested format
+still controls rendering; without explicit fields, `auto` and `table` retain
+their ordinary view reductions, including omission of `full_id` unless Verbose.
+
+### Actual recall diagnostics
+
+A hit's actual `degraded`, `degraded_reason` and `truncated` values survive
+both explicit projection and the compact Agent default, even when unselected.
+For example, a nonempty degraded `fields=["content"]` hit retains its content,
+`degraded: "ann_unavailable"` and the failure-site `degraded_reason`; a
+budget-capped hit retains `truncated: true`. A healthy complete hit returns
+content alone. Absent diagnostic markers remain absent, even when named in
+`fields`; no false or null status is manufactured.
+
+These exceptions apply only to recall's three actual row diagnostics. Outer
+fields such as `budget_capped`, `truncated_for_budget`, degradation evidence,
+candidate diagnostics and `timings` remain unchanged when present. Projection
+adds no wrapper: nonempty root arrays, existing result envelopes and empty
+response branches keep their existing shapes.
 
 ## Slow-request stage telemetry
 

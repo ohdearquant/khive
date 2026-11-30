@@ -107,6 +107,8 @@ pub mod preference_verification;
 pub mod presentation;
 pub mod process_group;
 pub mod process_retry;
+#[doc(hidden)]
+pub mod recall_hook;
 pub mod reference_resolution;
 pub mod reference_ring;
 pub mod registry;

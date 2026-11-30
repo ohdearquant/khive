@@ -486,6 +486,8 @@ pub(super) fn note_has_any_tag(props: Option<&Value>, excluded: &[String]) -> bo
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecallParams {
+    #[serde(default)]
+    pub(super) fields: Option<Vec<String>>,
     pub(super) query: String,
     pub(super) limit: Option<u32>,
     pub(super) memory_type: Option<String>,

@@ -1023,8 +1023,12 @@ impl VerbRegistry {
                 let mounted_audit = definition.as_ref().ok().and_then(|v| v.as_ref()).map(|v| {
                     serde_json::json!({"mount": pack.name(), "effect": v.effect, "generation": v.generation})
                 });
-                let (mut result, search_arms) =
-                    crate::search_audit::capture(verb == "search", async {
+                let capture_recall_hook = verb == "memory.recall"
+                    && self.dispatch_hook.is_some()
+                    && params.get("fields").is_some_and(|fields| !fields.is_null());
+                let ((mut result, recall_evidence), search_arms) = crate::search_audit::capture(
+                    verb == "search",
+                    crate::recall_hook::capture(capture_recall_hook, async {
                         match definition {
                             Ok(Some(definition)) => {
                                 pack.dispatch_mounted(&definition, verb, params, self, &token)
@@ -1033,8 +1037,9 @@ impl VerbRegistry {
                             Ok(None) => pack.dispatch(verb, params, self, &token).await,
                             Err(error) => Err(error),
                         }
-                    })
-                    .await;
+                    }),
+                )
+                .await;
                 let domain_succeeded = result.is_ok();
                 let dispatch_us = dispatch_start.elapsed().as_micros() as i64;
 
@@ -1279,48 +1284,11 @@ impl VerbRegistry {
                     .with_outcome(EventOutcome::Success)
                     .with_duration_us(dispatch_us);
 
-                    // For recall verbs: extract the first result's id as
-                    // target_id so the brain temporal posterior can observe
-                    // real hit/miss and latency. Copy the serve-attribution
-                    // fields from that same hit so the hook credits the profile
-                    // that actually served instead of always crediting default.
                     if verb == "memory.recall" {
-                        let first_result =
-                            ok_val.as_array().and_then(|arr| arr.first()).or_else(|| {
-                                ok_val
-                                    .get("results")
-                                    .and_then(Value::as_array)
-                                    .and_then(|arr| arr.first())
-                            });
-                        let first_note_id = first_result
-                            .and_then(|v| v.get("id"))
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| s.parse::<uuid::Uuid>().ok());
-                        if let Some(note_id) = first_note_id {
-                            dispatch_event = dispatch_event.with_target(note_id);
-                        }
-                        let mut payload = serde_json::Map::new();
-                        if let Some(profile_id) = first_result
-                            .and_then(|v| v.get("served_by_profile_id"))
-                            .and_then(Value::as_str)
-                        {
-                            payload.insert(
-                                "served_by_profile_id".to_string(),
-                                Value::String(profile_id.to_string()),
-                            );
-                        }
-                        if let Some(attribution) = first_result
-                            .and_then(|v| v.get("serve_attribution"))
-                            .and_then(Value::as_str)
-                        {
-                            payload.insert(
-                                "serve_attribution".to_string(),
-                                Value::String(attribution.to_string()),
-                            );
-                        }
-                        dispatch_event = dispatch_event.with_payload(Value::Object(payload));
-                        // No first result → target_id stays None (RecallMiss
-                        // in brain's event interpreter).
+                        let evidence = recall_evidence.unwrap_or_else(|| {
+                            crate::recall_hook::RecallHookEvidence::from_result(ok_val)
+                        });
+                        dispatch_event = evidence.attach(dispatch_event);
                     }
 
                     let dispatch_view = EventView {

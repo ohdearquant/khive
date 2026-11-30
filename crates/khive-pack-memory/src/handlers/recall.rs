@@ -12,6 +12,7 @@ use uuid::Uuid;
 use khive_brain_core::{compute_query_class, PackTunable, ServeAttribution};
 use khive_fusion::FusionStrategy;
 use khive_runtime::audit_batch::{AuditBatchControl, AuditProducer, PreparedAuditRow};
+use khive_runtime::presentation::{project_row_fields, validate_projection_fields};
 use khive_runtime::{
     micros_to_iso, EventAttribution, KhiveRuntime, Namespace, NamespaceToken, RequestIdentity,
     RuntimeError, SearchSource, VerbRegistry,
@@ -36,6 +37,56 @@ use super::common::{
     TextSnippetPolicy, DEFAULT_DECAY_EPISODIC, DEFAULT_DECAY_SEMANTIC, DEFAULT_SALIENCE_EPISODIC,
     DEFAULT_SALIENCE_SEMANTIC, PROF_CID, RECALL_CALL_ID, RECALL_SLOW_THRESHOLD_MS,
 };
+
+const RECALL_PROJECTION_FIELDS: &[&str] = &[
+    "id",
+    "full_id",
+    "name",
+    "score",
+    "rank_score",
+    "raw_score",
+    "content",
+    "salience",
+    "decay_factor",
+    "memory_type",
+    "created_at",
+    "namespace",
+    "tags",
+    "properties",
+    "hidden_incoming_edges",
+    "source_id",
+    "breakdown",
+    "served_by_profile_id",
+    "serve_attribution",
+    "degraded",
+    "degraded_reason",
+    "truncated",
+];
+const RECALL_STATUS_FIELDS: &[&str] = &["degraded", "degraded_reason", "truncated"];
+
+fn project_recall_hit(row: Value, fields: Option<&[String]>) -> Value {
+    let Some(fields) = fields else {
+        return row;
+    };
+    let markers: Vec<_> = RECALL_STATUS_FIELDS
+        .iter()
+        .filter_map(|key| {
+            row.get(*key)
+                .map(|value| ((*key).to_string(), value.clone()))
+        })
+        .collect();
+    let mut projected = project_row_fields(row, Some(fields), &[]);
+    let object = projected
+        .as_object_mut()
+        .expect("projection returns an object");
+    // These three recall diagnostics describe actual serving conditions. Even
+    // explicitly selecting an absent marker must not manufacture a null marker.
+    for key in RECALL_STATUS_FIELDS {
+        object.remove(*key);
+    }
+    object.extend(markers);
+    projected
+}
 
 fn compare_rank_scores_desc(left: f32, right: f32) -> std::cmp::Ordering {
     khive_score::cmp_desc_then_id_f32(left, &(), right, &())
@@ -311,6 +362,11 @@ impl MemoryPack {
     ) -> Result<Value, RuntimeError> {
         let recall_start = Instant::now();
         let p: RecallParams = deser(params)?;
+        validate_projection_fields(
+            "memory.recall",
+            p.fields.as_deref(),
+            RECALL_PROJECTION_FIELDS,
+        )?;
 
         // Registry dispatch already supplies an exact token for an explicit
         // namespace. Direct callers must present a token authorized for the
@@ -1302,6 +1358,7 @@ impl MemoryPack {
                 let mut result = json!({
                     "id": sn.id.to_string(),
                     "full_id": sn.id.to_string(),
+                    "name": sn.note.name,
                     "score": sn.score,
                     "rank_score": sn.rank_score,
                     "raw_score": sn.raw_score,
@@ -1403,6 +1460,16 @@ impl MemoryPack {
                     on_recall_miss(&mut state);
                 }
             }
+        }
+
+        // Selection, serve attribution and posterior accounting use complete
+        // records above. Only the returned canonical rows are projected.
+        if p.fields.is_some() {
+            khive_runtime::recall_hook::record_first_row(results.first());
+            results = results
+                .into_iter()
+                .map(|row| project_recall_hit(row, p.fields.as_deref()))
+                .collect();
         }
 
         // #30/#889: unconditional slow-request observability, mirroring the

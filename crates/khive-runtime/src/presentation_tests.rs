@@ -4,6 +4,146 @@ use serde_json::json;
 /// A fixed "now" for deterministic tests: 2025-05-23T16:08:00Z.
 const NOW: i64 = 1_748_016_480;
 
+#[test]
+fn explicit_row_projection_preserves_values_and_only_declared_property_aliases() {
+    let row = json!({
+        "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "title": null,
+        "score": 0.123456789, "empty": [],
+        "properties": {"title": "must not replace null", "tags": ["one"], "optional": "not a declared alias", "secret_key": "opaque"}
+    });
+    let fields: Vec<String> = ["id", "title", "score", "empty", "tags", "optional", "title"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    validate_projection_fields(
+        "fixture",
+        Some(&fields),
+        &["id", "title", "score", "empty", "tags", "optional"],
+    )
+    .unwrap();
+    let selected = project_row_fields(row.clone(), Some(&fields), &["tags", "title"]);
+    assert_eq!(
+        selected,
+        json!({
+            "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "title": null,
+            "score": 0.123456789, "empty": [], "tags": ["one"], "optional": null
+        })
+    );
+    for format in [OutputFormat::Json, OutputFormat::Auto, OutputFormat::Table] {
+        assert_eq!(
+            prepare_format_value(selected.clone(), format, PresentationMode::Verbose),
+            selected
+        );
+    }
+    assert_eq!(project_row_fields(row.clone(), None, &[]), row);
+    for invalid in [
+        vec![],
+        vec!["ID".into()],
+        vec!["properties.tags".into()],
+        vec![" id".into()],
+    ] {
+        assert!(validate_projection_fields("fixture", Some(&invalid), &["id"]).is_err());
+    }
+    let secret = format!("sk-proj-{}", "A".repeat(80));
+    let error = validate_projection_fields("fixture", Some(std::slice::from_ref(&secret)), &["id"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("***MASKED***"), "{error}");
+    assert!(!error.contains(&secret));
+}
+
+#[test]
+fn compact_recall_retains_actual_diagnostics_optional_evidence_and_feedback_handle() {
+    let id = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+    let healthy = json!({
+        "id": id, "full_id": id, "content": "", "name": null, "score": 0.123456789,
+        "raw_score": 8.5, "salience": 0.9, "namespace": "local",
+        "properties": {"results": [{"salience": 2}]}, "tags": []
+    });
+    let mut stamped = healthy.clone();
+    stamped["content"] = json!("matching memory");
+    stamped["degraded"] = json!("ann_unavailable");
+    stamped["degraded_reason"] = json!("query_embed");
+    stamped["truncated"] = json!(true);
+    stamped["source_id"] = json!(id);
+    stamped["breakdown"] = json!({"signals": [], "score": 0.987654321});
+    let canonical = json!([healthy.clone(), stamped.clone()]);
+    let display = present_with_policy(
+        canonical.clone(),
+        PresentationMode::Agent,
+        NOW,
+        VerbPresentationPolicy::RecallCompact,
+    );
+    assert_eq!(
+        display[0],
+        json!({"id": "a1b2c3d4", "full_id": id, "content": "", "name": null, "score": 0.123})
+    );
+    for key in [
+        "degraded",
+        "degraded_reason",
+        "truncated",
+        "source_id",
+        "breakdown",
+    ] {
+        assert_eq!(display[1].get(key), stamped.get(key), "{key}");
+        assert!(display[0].get(key).is_none(), "healthy hit gained {key}");
+    }
+    for mode in [PresentationMode::Human, PresentationMode::Verbose] {
+        assert_eq!(
+            present_with_policy(
+                canonical.clone(),
+                mode,
+                NOW,
+                VerbPresentationPolicy::RecallCompact
+            ),
+            canonical
+        );
+    }
+    let machine =
+        prepare_format_value(display.clone(), OutputFormat::Json, PresentationMode::Agent);
+    assert_eq!(machine[0]["full_id"], id);
+    let view = prepare_format_value(display.clone(), OutputFormat::Auto, PresentationMode::Agent);
+    assert!(view[0].get("full_id").is_none());
+    let ordinary = present_with_policy(
+        canonical,
+        PresentationMode::Agent,
+        NOW,
+        VerbPresentationPolicy::Standard,
+    );
+    assert!(
+        ordinary[0].get("salience").is_some(),
+        "unrelated policies must not compact recall-shaped data"
+    );
+
+    let envelope = json!({"results": [stamped], "timings": {"stage": 0}, "budget_capped": true,
+        "truncated_for_budget": 3, "candidates": {"vector_candidates_per_model": [{"id": id, "score": 0.987654321}]}});
+    let shown = present_with_policy(
+        envelope.clone(),
+        PresentationMode::Agent,
+        NOW,
+        VerbPresentationPolicy::RecallCompact,
+    );
+    for key in [
+        "timings",
+        "budget_capped",
+        "truncated_for_budget",
+        "candidates",
+    ] {
+        assert_eq!(shown.get(key), envelope.get(key), "outer {key}");
+    }
+    assert_eq!(shown["results"][0], display[1]);
+    let empty = json!({"results": [], "truncated": true, "degraded": true, "degraded_reason": "ann_query", "timings": {}});
+    assert_eq!(
+        present_with_policy(
+            empty.clone(),
+            PresentationMode::Agent,
+            NOW,
+            VerbPresentationPolicy::RecallCompact
+        ),
+        empty
+    );
+}
+
 include!("presentation_tests/timestamp_conversion_tests.rs");
 
 fn agent(v: Value) -> Value {

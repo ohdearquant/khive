@@ -43,13 +43,14 @@ field.
 
 ### List
 
-| Param      | Type    | Required | Notes                                            |
-| ---------- | ------- | -------- | ------------------------------------------------ |
-| `limit`    | integer | no       | 1 to 200; default 20.                            |
-| `offset`   | integer | no       | Default 0.                                       |
-| `provider` | string  | no       | Exact match filter on `properties.provider`.     |
-| `agent_id` | string  | no       | Exact match on the legacy `properties.agent_id`. |
-| `since`    | string  | no       | Inclusive RFC 3339 lower bound on `created_at`.  |
+| Param      | Type            | Required | Notes                                            |
+| ---------- | --------------- | -------- | ------------------------------------------------ |
+| `limit`    | integer         | no       | 1 to 200; default 20.                            |
+| `fields`   | array of string | no       | Nonempty selection of summary fields.            |
+| `offset`   | integer         | no       | Default 0.                                       |
+| `provider` | string          | no       | Exact match filter on `properties.provider`.     |
+| `agent_id` | string          | no       | Exact match on the legacy `properties.agent_id`. |
+| `since`    | string          | no       | Inclusive RFC 3339 lower bound on `created_at`.  |
 
 ```
 request(ops="session.list(provider=\"codex\", limit=10)")
@@ -61,6 +62,34 @@ filters and pagination are applied by the note store, so a sparse match is not
 lost behind an in-memory overfetch window. `agent_id` is a compatibility query
 for records that already carry that property; it does not add an `agent_id`
 parameter to `session.store`.
+
+The response is an object with `ok`, `sessions`, `count`, `total`, `limit`
+and `offset`. Optional `fields` changes only the summaries in `sessions`;
+counts, filters, order, pagination and stored records remain unchanged.
+Omitting `fields` or passing null keeps the ordinary summary. The closed,
+case-sensitive field list is:
+
+```text
+id, full_id, kind, title, provider, provider_session_id, tags,
+created_at, updated_at, namespace
+```
+
+The list must be nonempty and contain strings. Unknown names, wildcards and
+dotted paths are refused before retrieval; duplicates produce one output key.
+There are no property aliases. Requested absent optional values become null,
+including an untitled session's `title` and an absent `provider_session_id`;
+empty `tags` remains an empty array. `content`, `properties` and `agent_id`
+are not selectable summary fields. Use `session.resume` for content.
+
+```text
+request(ops="session.list(provider=\"codex\", fields=[\"full_id\",\"title\",\"provider_session_id\"])")
+```
+
+Selected values survive Agent metadata reduction and `auto`/`table` format
+preparation, including full UUIDs, nulls and empty values. The chosen format
+still controls rendering. `$prev` sees only the selected summary fields:
+on a known nonempty result, the example permits `$prev.sessions[0].full_id`
+and omits `id`. Inspect the page first when it may be empty.
 
 ### Resume
 

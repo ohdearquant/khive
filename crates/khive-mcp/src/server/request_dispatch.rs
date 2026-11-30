@@ -401,7 +401,7 @@ impl KhiveMcpServer {
             })
             .transpose()?;
 
-        let (mut result, content_scopes) = self
+        let (mut result, content_scopes, effective_modes) = self
             .run_parsed(
                 parsed.ops,
                 parsed.mode,
@@ -413,6 +413,16 @@ impl KhiveMcpServer {
                     max_batch_concurrency,
                     from_wire,
                     identity: identity.as_ref(),
+                    batch_format: if save_to.is_some() {
+                        OutputFormat::Json
+                    } else {
+                        batch_format
+                    },
+                    format_per_op: if save_to.is_some() {
+                        None
+                    } else {
+                        format_per_op.as_deref()
+                    },
                 },
             )
             .await;
@@ -442,7 +452,7 @@ impl KhiveMcpServer {
             batch_format,
             &format_per_op,
             presentation,
-            &presentation_per_op,
+            &Some(effective_modes),
             &RenderContext {
                 registry: &self.registry,
                 content_scopes: &content_scopes,

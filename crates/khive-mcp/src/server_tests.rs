@@ -6080,7 +6080,7 @@ async fn chain_with_deep_accumulated_prev_result_errors_cleanly() {
     let parsed = parse_request(&dsl).expect("each op's own args stay shallow; DSL must parse");
     assert_eq!(parsed.mode, ExecutionMode::Chain);
 
-    let (response, _) = server
+    let (response, _, _) = server
         .run_parsed(
             parsed.ops,
             parsed.mode,
@@ -6092,6 +6092,8 @@ async fn chain_with_deep_accumulated_prev_result_errors_cleanly() {
                 max_batch_concurrency: MAX_BATCH_CONCURRENCY,
                 from_wire: false,
                 identity: None,
+                batch_format: OutputFormat::Json,
+                format_per_op: None,
             },
         )
         .await;
@@ -6155,7 +6157,7 @@ async fn request_boundary_raw_control_bytes_reach_handler() {
     let server = KhiveMcpServer::new(runtime).expect("server builds with kg");
 
     let parsed = parse_request(&params.ops).expect("literal newline inside quotes must parse");
-    let (response, _) = server
+    let (response, _, _) = server
         .run_parsed(
             parsed.ops,
             parsed.mode,
@@ -6167,6 +6169,8 @@ async fn request_boundary_raw_control_bytes_reach_handler() {
                 max_batch_concurrency: MAX_BATCH_CONCURRENCY,
                 from_wire: false,
                 identity: None,
+                batch_format: OutputFormat::Json,
+                format_per_op: None,
             },
         )
         .await;

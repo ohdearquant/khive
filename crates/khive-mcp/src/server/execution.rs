@@ -4,7 +4,7 @@ use khive_request::{unit_write_key_conflicts, ArgValue, ExecutionMode, ParsedOp}
 use khive_runtime::presentation::{NoteContentScope, PresentationNow};
 #[cfg(doc)]
 use khive_runtime::VerbRegistry;
-use khive_runtime::{DomainDisposition, PresentationMode, VerbPresentationPolicy};
+use khive_runtime::{DomainDisposition, OutputFormat, PresentationMode, VerbPresentationPolicy};
 use rmcp::ServiceExt;
 use serde_json::{json, Value};
 
@@ -12,8 +12,8 @@ use crate::args::CatalogVerbosity;
 use crate::coordinator::CoordinatorService;
 
 use super::batch_types::{
-    aborted_entry, failure_entry, BatchTask, DispatchFailure, RunParsedContext, UnitBudget,
-    UnitOutcome, UnitTask,
+    aborted_entry, failure_entry, BatchTask, DispatchFailure, LeafPresentation, RunParsedContext,
+    UnitBudget, UnitOutcome, UnitTask,
 };
 use super::config_id::build_verb_catalog;
 use super::search_diagnostics::{op_success_from_registry_result, validated_search_text_mode};
@@ -36,6 +36,43 @@ use super::{
 
 const COMPACT_CATALOG_HEADER: &str = "Compact catalog: each entry shows the first nonempty line of its description, shortened to at most 160 characters where marked with …; verb(help=true) returns the full text.";
 const COMPACT_SUMMARY_LIMIT: usize = 160;
+
+/// Explicit row projection is canonical output, so neither presentation stage may
+/// reduce it again. Resolve request arguments, never infer policy from row shape.
+fn effective_presentation(
+    op: &ParsedOp,
+    previous: Option<&Value>,
+    requested: PresentationMode,
+    policy: VerbPresentationPolicy,
+    format: OutputFormat,
+) -> (PresentationMode, VerbPresentationPolicy) {
+    let argument = |name: &str| {
+        op.args.get(name).and_then(|arg| match arg {
+            ArgValue::Value(value) => Some(value.clone()),
+            _ => previous.and_then(|value| arg.resolve_all(value)),
+        })
+    };
+    let is_help = argument("help") == Some(Value::Bool(true));
+    let projected = !is_help
+        && matches!(
+            op.tool.as_str(),
+            "gtd.tasks" | "gtd.next" | "memory.recall" | "session.list"
+        )
+        && argument("fields").is_some_and(|fields| !fields.is_null());
+    let mode = if policy == VerbPresentationPolicy::AlwaysVerbose || projected {
+        PresentationMode::Verbose
+    } else {
+        requested
+    };
+    let policy = if policy == VerbPresentationPolicy::RecallCompact
+        && (is_help || format != OutputFormat::Json)
+    {
+        VerbPresentationPolicy::Standard
+    } else {
+        policy
+    };
+    (mode, policy)
+}
 
 fn compact_verb_summary(description: &str) -> String {
     let summary = description
@@ -464,12 +501,13 @@ impl KhiveMcpServer {
         presentation: PresentationMode,
         presentation_per_op: Option<Vec<Option<PresentationMode>>>,
         context: RunParsedContext<'_>,
-    ) -> (Value, Vec<NoteContentScope>) {
+    ) -> (Value, Vec<NoteContentScope>, Vec<Option<PresentationMode>>) {
         let RunParsedContext {
             enforce_response_budget,
             max_batch_concurrency,
             from_wire,
             identity,
+            ..
         } = context;
         debug_assert!(max_batch_concurrency > 0);
         let response_budget = if mode == ExecutionMode::Parallel && enforce_response_budget {
@@ -492,6 +530,10 @@ impl KhiveMcpServer {
             .iter()
             .map(|op| parse_content_requested(op, None))
             .collect();
+        // Request-derived modes also reach format preparation. No policy marker
+        // is inserted into the public result or the canonical $prev value.
+        let mut effective_modes: Vec<Option<PresentationMode>> =
+            (0..ops.len()).map(|i| Some(mode_for_op(i))).collect();
         let response = match mode {
             // ADR-016 Amendment 2: a bracketed batch whose ranges partition
             // `ops` into units longer than one leaf is a parallel batch of
@@ -499,7 +541,7 @@ impl KhiveMcpServer {
             // batch keeps `ranges.len() == ops.len()` (one leaf per range)
             // and falls through to the unchanged arm below.
             ExecutionMode::Parallel if ranges.iter().any(|range| range.len() > 1) => {
-                let (resp, content_updates) = self
+                let (resp, leaf_presentation) = self
                     .run_parallel_units(
                         ops,
                         ranges,
@@ -509,8 +551,9 @@ impl KhiveMcpServer {
                         now_unix,
                     )
                     .await;
-                for (index, requested) in content_updates {
-                    parse_content[index] = requested;
+                for leaf in leaf_presentation {
+                    parse_content[leaf.index] = leaf.parse_content;
+                    effective_modes[leaf.index] = Some(leaf.mode);
                 }
                 resp
             }
@@ -554,6 +597,14 @@ impl KhiveMcpServer {
                     let op_identity = identity_owned.clone();
                     let op_vector_selected = vector_selected;
                     let op_mode = mode_for_op(i);
+                    let (effective_mode, presentation_policy) = effective_presentation(
+                        &op,
+                        None,
+                        op_mode,
+                        registry.presentation_policy_for(&op.tool),
+                        context.format_for_op(i),
+                    );
+                    effective_modes[i] = Some(effective_mode);
                     let task_tool = op.tool.clone();
                     let parse_content = parse_content[i];
                     BatchTask::checked_inline_size(BatchTask {
@@ -581,15 +632,6 @@ impl KhiveMcpServer {
                             entry["conflict_ops"] = json!(participants);
                             return entry;
                         }
-                        // AlwaysVerbose verbs override the caller's presentation mode.
-                        let presentation_policy = registry.presentation_policy_for(&tool);
-                        let effective_mode =
-                            if presentation_policy == VerbPresentationPolicy::AlwaysVerbose
-                            {
-                                PresentationMode::Verbose
-                            } else {
-                                op_mode
-                            };
                         // No $prev in parallel/single mode — PrevRef, Array(PrevRef),
                         // and Object(PrevRef) are all errors here.
                         let mut resolved: serde_json::Map<String, Value> =
@@ -770,14 +812,14 @@ impl KhiveMcpServer {
                     }
                     parse_content[i] = parse_content_requested(&op, prev_result.as_ref());
                     let op_mode = mode_for_op(i);
-                    // AlwaysVerbose verbs override the caller's presentation mode.
-                    let presentation_policy = self.registry.presentation_policy_for(&op.tool);
-                    let effective_mode =
-                        if presentation_policy == VerbPresentationPolicy::AlwaysVerbose {
-                            PresentationMode::Verbose
-                        } else {
-                            op_mode
-                        };
+                    let (effective_mode, presentation_policy) = effective_presentation(
+                        &op,
+                        prev_result.as_ref(),
+                        op_mode,
+                        self.registry.presentation_policy_for(&op.tool),
+                        context.format_for_op(i),
+                    );
+                    effective_modes[i] = Some(effective_mode);
                     let usage_ctx = khive_runtime::usage::UsageContext::new();
                     let operation = khive_types::OperationAttribution {
                         op_index: u32::try_from(i).expect("parser bounds operation count"),
@@ -877,7 +919,7 @@ impl KhiveMcpServer {
                 )
             })
             .collect();
-        (response, content_scopes)
+        (response, content_scopes, effective_modes)
     }
 
     /// ADR-016 Amendment 2 executor for a bracketed batch of linear chains.
@@ -896,10 +938,9 @@ impl KhiveMcpServer {
     /// one unit is left alone, since that unit's own leaves are already
     /// ordered.
     ///
-    /// Returns the response envelope plus the `(global leaf index,
-    /// parse_content)` pairs for every leaf this call actually dispatched,
-    /// so the caller can fold them into the request-wide `parse_content`
-    /// vector before its own trailing `content_scopes` pass.
+    /// Returns the response envelope and per-leaf content and presentation
+    /// updates, so both rendering stages use each dispatched leaf's resolved
+    /// request arguments without exposing private metadata in the response.
     async fn run_parallel_units(
         &self,
         ops: Vec<ParsedOp>,
@@ -908,12 +949,13 @@ impl KhiveMcpServer {
         presentation_per_op: Option<Vec<Option<PresentationMode>>>,
         context: RunParsedContext<'_>,
         now_unix: PresentationNow,
-    ) -> (Value, Vec<(usize, bool)>) {
+    ) -> (Value, Vec<LeafPresentation>) {
         let RunParsedContext {
             enforce_response_budget,
             max_batch_concurrency,
             from_wire,
             identity,
+            ..
         } = context;
         let total = ops.len();
         let response_budget = if enforce_response_budget {
@@ -950,8 +992,7 @@ impl KhiveMcpServer {
                     // unit driver keeps several copies of its task type in one stack frame.
                     future: Box::pin(async move {
                         let mut entries: Vec<Value> = Vec::with_capacity(leaves.len());
-                        let mut content_updates: Vec<(usize, bool)> =
-                            Vec::with_capacity(leaves.len());
+                        let mut leaf_presentation = Vec::with_capacity(leaves.len());
 
                         if let Some(conflicts) = conflicts {
                             let positions: Vec<String> = conflicts
@@ -988,7 +1029,7 @@ impl KhiveMcpServer {
                             return UnitOutcome {
                                 unit_index,
                                 entries,
-                                content_updates,
+                                presentation: leaf_presentation,
                             };
                         }
 
@@ -1021,19 +1062,22 @@ impl KhiveMcpServer {
 
                             let content_requested =
                                 parse_content_requested(&op, prev_result.as_ref());
-                            content_updates.push((global_index, content_requested));
                             let op_mode = presentation_per_op
                                 .get(global_index)
                                 .and_then(|mode| *mode)
                                 .unwrap_or(presentation);
-                            let presentation_policy =
-                                self.registry.presentation_policy_for(&op.tool);
-                            let effective_mode =
-                                if presentation_policy == VerbPresentationPolicy::AlwaysVerbose {
-                                    PresentationMode::Verbose
-                                } else {
-                                    op_mode
-                                };
+                            let (effective_mode, presentation_policy) = effective_presentation(
+                                &op,
+                                prev_result.as_ref(),
+                                op_mode,
+                                self.registry.presentation_policy_for(&op.tool),
+                                context.format_for_op(global_index),
+                            );
+                            leaf_presentation.push(LeafPresentation {
+                                index: global_index,
+                                parse_content: content_requested,
+                                mode: effective_mode,
+                            });
                             let usage_ctx = khive_runtime::usage::UsageContext::new();
                             let operation = khive_types::OperationAttribution {
                                 op_index: u32::try_from(global_index)
@@ -1099,7 +1143,7 @@ impl KhiveMcpServer {
                         UnitOutcome {
                             unit_index,
                             entries,
-                            content_updates,
+                            presentation: leaf_presentation,
                         }
                     }),
                 })
@@ -1109,7 +1153,7 @@ impl KhiveMcpServer {
         let outcomes = execute_bounded_units(unit_tasks, max_batch_concurrency).await;
 
         let mut results: Vec<Option<Value>> = (0..total).map(|_| None).collect();
-        let mut content_updates: Vec<(usize, bool)> = Vec::new();
+        let mut leaf_presentation = Vec::new();
         for outcome in outcomes {
             let range = ranges[outcome.unit_index].clone();
             for (offset, mut entry) in outcome.entries.into_iter().enumerate() {
@@ -1123,7 +1167,7 @@ impl KhiveMcpServer {
                 }
                 results[range.start + offset] = Some(entry);
             }
-            content_updates.extend(outcome.content_updates);
+            leaf_presentation.extend(outcome.presentation);
         }
         let results: Vec<Value> = results
             .into_iter()
@@ -1144,7 +1188,7 @@ impl KhiveMcpServer {
             "summary": { "total": total, "succeeded": succeeded, "failed": failed, "aborted": aborted },
             "status": batch_status(failed, aborted),
         });
-        (response, content_updates)
+        (response, leaf_presentation)
     }
 }
 
