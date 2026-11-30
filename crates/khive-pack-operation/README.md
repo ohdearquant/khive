@@ -5,6 +5,8 @@ what takes part, one identity or many), its steps (which slot acts, after which 
 every identity of a repeating slot must act or one is enough) and the rules that ask or skip a
 step on recorded facts and on other steps. Each step is published as its own step type, and the
 operation type pins each one by digest.
+Versions, including step-type pins and the source order, take JSON integers, while rule conditions
+keep `1` and `1.0` distinct in the definition digest.
 
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
