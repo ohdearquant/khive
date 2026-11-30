@@ -15,8 +15,8 @@ use khive_runtime::{
 use khive_storage::{PhaseCancelledPayload, PhaseCompletedPayload, PhaseStartedPayload};
 use khive_types::EventKind;
 
-use crate::handler_defs::handle_verbs;
 use crate::pack::KgPack;
+use crate::verb_catalog::handle_verbs;
 
 struct KgPackFactory;
 

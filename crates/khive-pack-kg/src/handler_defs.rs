@@ -1,4 +1,4 @@
-//! Static `KG_HANDLERS` table (32 `HandlerDef` entries) and the `verbs` introspection handler.
+//! Static `KG_HANDLERS` table (32 `HandlerDef` entries).
 
 // Illocutionary classification (Searle 1976):
 //   Assertive  -- retrieves/presents state of affairs
@@ -9,10 +9,8 @@
 // lifecycle. verbs serves verb discovery. stats provides namespace
 // statistics.
 
-use serde_json::Value;
-
-use khive_runtime::{RuntimeError, VerbRegistry};
 use khive_types::{HandlerDef, IdResolutionMode, ParamDef, VerbCategory, Visibility};
+
 pub(crate) static SEARCH_PARAMS: &[ParamDef] = &[
     ParamDef {
         name: "created_after",
@@ -1769,73 +1767,6 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
         ],
     },
 ];
-
-/// Render a `HandlerDef`'s params as a one-line call shape a caller can copy
-/// and fill in, e.g. `search(kind, query, limit?, entity_kind?, ...)`.
-///
-/// Required params are listed bare; optional params carry a trailing `?`.
-/// This is deliberately compact (names only, no types/descriptions) — the
-/// full schema is still available per-verb via `help=true`; `verbs()` is a
-/// catalog, not a `help=true` dump for every row.
-fn compact_signature(handler: &HandlerDef) -> String {
-    let params = handler
-        .params
-        .iter()
-        .map(|p| {
-            if p.required {
-                p.name.to_string()
-            } else {
-                format!("{}?", p.name)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{}({params})", handler.name)
-}
-
-/// Handle the `verbs` introspection verb — returns all public verbs, with optional category/pack filters.
-pub(crate) async fn handle_verbs(
-    params: Value,
-    registry: &VerbRegistry,
-) -> Result<Value, RuntimeError> {
-    #[derive(serde::Deserialize, Default)]
-    struct VerbsParams {
-        category: Option<String>,
-        pack: Option<String>,
-    }
-    let p: VerbsParams =
-        serde_json::from_value(params).map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
-    let mut verbs: Vec<Value> = registry.all_verbs_with_names().into_iter().map(|(pack, handler)| serde_json::json!({
-        "verb": handler.name, "pack": pack, "description": handler.description,
-        "category": format!("{:?}", handler.category), "signature": compact_signature(handler),
-    })).collect();
-    verbs.extend(registry.mounted_verb_catalog().await?);
-    let pack_counts: serde_json::Map<String, Value> = registry
-        .pack_names()
-        .into_iter()
-        .map(|pack| {
-            (
-                pack.to_string(),
-                serde_json::json!(verbs
-                    .iter()
-                    .filter(|verb| verb["pack"].as_str() == Some(pack))
-                    .count()),
-            )
-        })
-        .collect();
-    verbs.retain(|verb| {
-        p.category.as_deref().is_none_or(|filter| {
-            verb["category"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(filter))
-        }) && p.pack.as_deref().is_none_or(|filter| {
-            verb["pack"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(filter))
-        })
-    });
-    Ok(serde_json::json!({"total": verbs.len(), "verbs": verbs, "pack_counts": pack_counts}))
-}
 
 #[cfg(test)]
 #[path = "handler_defs_tests.rs"]

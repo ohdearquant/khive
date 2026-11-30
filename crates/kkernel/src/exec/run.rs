@@ -205,15 +205,10 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
 fn preflight_read_only_ops(ops: &str) -> Result<()> {
     let parsed = khive_request::parse_request(ops).map_err(|error| anyhow::anyhow!("{error}"))?;
     for op in &parsed.ops {
-        let declared_read = khive_runtime::classify_operation(&op.tool)
-            == Some(khive_runtime::OperationAccess::Read);
-        let side_effecting_assertion =
-            khive_runtime::VerbRegistry::SIDE_EFFECTING_ASSERTIVE_VERBS.contains(&op.tool.as_str());
-        if !declared_read || side_effecting_assertion {
-            anyhow::bail!(
-                "--read-only refuses operation {:?}: it is not an allowed reviewed read operation",
-                op.tool
-            );
+        if !khive_runtime::VerbRegistry::is_reviewed_read_only_operation(&op.tool) {
+            anyhow::bail!(khive_runtime::VerbRegistry::read_only_refusal_message(
+                &op.tool
+            ));
         }
     }
     Ok(())

@@ -123,6 +123,8 @@ pub struct KhiveMcpServer {
     /// override this at dispatch time.
     pub(super) default_output_format: OutputFormat,
     pub(super) catalog_verbosity: crate::args::CatalogVerbosity,
+    /// Request admission for this foreground stdio bridge.
+    pub(crate) bridge_read_only: bool,
     /// Last instant at which this process's daemon schedule loop began a tick.
     /// Zero means this server instance has never observed the loop running.
     /// Shared by server clones but never persisted, so a replacement process

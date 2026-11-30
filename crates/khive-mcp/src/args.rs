@@ -109,6 +109,10 @@ pub struct Args {
     #[arg(long)]
     pub daemon: bool,
 
+    /// Limit requests on this stdio bridge to reviewed reads.
+    #[arg(long, conflicts_with = "daemon")]
+    pub read_only: bool,
+
     /// Daemon lifetime. Omitted means persistent; thin clients launch demand mode.
     #[arg(long, value_enum, requires = "daemon")]
     pub lifetime: Option<LifetimeMode>,
@@ -164,6 +168,24 @@ pub struct Args {
 }
 
 impl Args {
+    /// Resolve the local stdio bridge setting using the selected operator file.
+    pub fn resolve_bridge_read_only(&self, configured: bool) -> anyhow::Result<bool> {
+        if self.daemon {
+            anyhow::ensure!(!self.read_only, "--read-only cannot be used with --daemon");
+            return Ok(false);
+        }
+        let enabled = self.read_only || configured;
+        if enabled && self.transport.as_deref().unwrap_or("stdio") != "stdio" {
+            let source = if self.read_only {
+                "--read-only"
+            } else {
+                "[mcp].read_only"
+            };
+            anyhow::bail!("{source} requires the stdio transport");
+        }
+        Ok(enabled)
+    }
+
     pub(crate) fn daemon_options(&self) -> khive_runtime::daemon::DaemonOptions {
         khive_runtime::daemon::DaemonOptions {
             lifetime: self.lifetime.unwrap_or(LifetimeMode::Persistent).into(),
@@ -245,5 +267,53 @@ mod catalog_verbosity_tests {
             assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
         }
         assert!(Args::try_parse_from(["mcp", "--catalog-verbosity"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bridge_read_only_tests {
+    use super::Args;
+    use clap::Parser;
+
+    #[test]
+    fn bridge_read_only_flag_file_and_role_precedence() {
+        let stdio = Args::try_parse_from(["mcp"]).unwrap();
+        assert!(!stdio.resolve_bridge_read_only(false).unwrap());
+        assert!(stdio.resolve_bridge_read_only(true).unwrap());
+
+        let flagged = Args::try_parse_from(["mcp", "--transport", "stdio", "--read-only"]).unwrap();
+        assert!(flagged.resolve_bridge_read_only(false).unwrap());
+        let conflict = Args::try_parse_from(["mcp", "--daemon", "--read-only"]).unwrap_err();
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let mut daemon = Args::try_parse_from(["mcp", "--daemon", "--transport", "http"]).unwrap();
+        assert!(!daemon.resolve_bridge_read_only(true).unwrap());
+        daemon.read_only = true;
+        assert_eq!(
+            daemon
+                .resolve_bridge_read_only(false)
+                .unwrap_err()
+                .to_string(),
+            "--read-only cannot be used with --daemon"
+        );
+
+        let non_stdio = Args::try_parse_from(["mcp", "--transport", "http"]).unwrap();
+        assert!(!non_stdio.resolve_bridge_read_only(false).unwrap());
+        assert_eq!(
+            non_stdio
+                .resolve_bridge_read_only(true)
+                .unwrap_err()
+                .to_string(),
+            "[mcp].read_only requires the stdio transport"
+        );
+        let flagged_http =
+            Args::try_parse_from(["mcp", "--transport", "http", "--read-only"]).unwrap();
+        assert_eq!(
+            flagged_http
+                .resolve_bridge_read_only(false)
+                .unwrap_err()
+                .to_string(),
+            "--read-only requires the stdio transport"
+        );
     }
 }
