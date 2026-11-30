@@ -41,3 +41,46 @@ fn a_path_of_exactly_the_limit_is_not_cut() {
     );
     assert_eq!(value["cut"], false);
 }
+
+#[test]
+fn a_long_path_stops_at_the_first_retained_character_that_will_not_fit() {
+    let prefix = "a".repeat(CLIENT_CWD_MAX_BYTES - 1);
+    let removed = "\n\u{202e}\u{2028}\u{2029}";
+    let witness = 'é';
+    let input = format!("{prefix}{removed}{witness}{}", "x".repeat(128 * 1024));
+    let expected = serde_json::json!({ "path": prefix, "cut": true });
+    assert_eq!(bounded_client_cwd(&input), expected);
+
+    let mut visited = 0;
+    let chars = input.chars().inspect(|_| visited += 1);
+    assert_eq!(super::client_cwd_prefix(chars), expected);
+    assert_eq!(visited, prefix.len() + removed.chars().count() + 1);
+}
+
+#[test]
+fn ignored_characters_after_an_exact_fit_do_not_mark_it_cut() {
+    let expected = "a".repeat(CLIENT_CWD_MAX_BYTES);
+    let input = format!("{expected}\n\u{202e}\u{2028}\u{2029}");
+    assert_eq!(
+        bounded_client_cwd(&input),
+        serde_json::json!({ "path": expected, "cut": false })
+    );
+}
+
+#[test]
+fn public_audit_docs_name_the_current_limit_and_filtered_categories() {
+    let doc = include_str!("../../../khive-gate/docs/api/audit-events.md");
+    let section = doc
+        .split_once("## Client working directory (anonymous rows)")
+        .unwrap()
+        .1;
+    assert!(section.contains(&format!("to {CLIENT_CWD_MAX_BYTES} bytes")));
+    for category in [
+        "control (`Cc`)",
+        "format (`Cf`)",
+        "line separator (`Zl`)",
+        "paragraph separator (`Zp`)",
+    ] {
+        assert!(section.contains(category), "{category}");
+    }
+}

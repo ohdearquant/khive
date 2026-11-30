@@ -283,6 +283,7 @@ pub(super) fn daemon_startup_report(
 
 #[derive(Default)]
 pub(super) struct PreparedHostBackgroundTasks {
+    persistent: bool,
     pub(super) channels: Arc<khive_channel::ChannelRegistry>,
     pub(super) residents: Vec<crate::components::ResidentComponentRegistration>,
     #[cfg(feature = "channel-email")]
@@ -301,25 +302,22 @@ pub(super) async fn prepare_host_background_tasks(
 }
 
 pub(super) async fn prepare_host_background_tasks_with_registrations(
-    _args: &Args,
+    args: &Args,
     _server: &KhiveMcpServer,
     registrations: &ServeRegistrations,
 ) -> anyhow::Result<PreparedHostBackgroundTasks> {
     let residents = registrations.resident_roster()?;
+    let persistent = is_persistent_daemon(args);
     #[allow(unused_mut)]
     let mut builtin_channels: Vec<Arc<dyn khive_channel::Channel>> = Vec::new();
     #[cfg(feature = "channel-email")]
-    let email = prepare_email_channel_loops(
-        _server,
-        _args.daemon
-            && _args.daemon_options().lifetime != khive_runtime::daemon::DaemonLifetime::Demand,
-    )?;
+    let email = prepare_email_channel_loops(_server, persistent)?;
     #[cfg(feature = "channel-email")]
     if let Some(prepared) = &email {
         builtin_channels.push(prepared.registered_channel());
     }
     #[cfg(feature = "channel-telegram")]
-    let telegram = prepare_telegram_channel(_server, _args);
+    let telegram = prepare_telegram_channel(_server, args, persistent);
     #[cfg(feature = "channel-telegram")]
     if let Some(channel) = &telegram {
         builtin_channels.push(channel.clone());
@@ -328,6 +326,7 @@ pub(super) async fn prepare_host_background_tasks_with_registrations(
     // either entrypoint starts any polling, outbox, or supervised component.
     let channels = registrations.merge_channels(builtin_channels)?;
     Ok(PreparedHostBackgroundTasks {
+        persistent,
         channels,
         residents,
         #[cfg(feature = "channel-email")]
@@ -344,9 +343,7 @@ pub(super) fn start_host_background_tasks(
     prepared: PreparedHostBackgroundTasks,
 ) -> khive_runtime::daemon::DaemonStartupReport {
     let mut report = daemon_startup_report(args, server, schedule_rt.is_some());
-    let persistent = args.daemon
-        && args.daemon_options().lifetime != khive_runtime::daemon::DaemonLifetime::Demand;
-    if !persistent {
+    if !prepared.persistent {
         report.skipped_components.extend(
             prepared
                 .residents
@@ -354,9 +351,7 @@ pub(super) fn start_host_background_tasks(
                 .map(|resident| resident.name.to_owned()),
         );
     }
-    if args.daemon
-        && args.daemon_options().lifetime == khive_runtime::daemon::DaemonLifetime::Demand
-    {
+    if args.daemon && !prepared.persistent {
         for component in &report.skipped_components {
             tracing::info!(target: "khive_mcp::serve", component, "demand daemon: background component skipped");
         }
@@ -380,7 +375,7 @@ pub(super) fn start_host_background_tasks(
     // A generic resident may be read-only or capture another authorized runtime.
     // Its own dispatch/runtime policy remains authoritative; only host lifetime
     // determines whether this supervisor starts.
-    if persistent {
+    if prepared.persistent {
         crate::components::start_resident_components(
             &prepared.residents,
             prepared.channels,
@@ -389,6 +384,10 @@ pub(super) fn start_host_background_tasks(
     }
     start_daemon_components_if_daemon(args, server, schedule_rt);
     report
+}
+
+pub(super) fn is_persistent_daemon(args: &Args) -> bool {
+    args.daemon && args.daemon_options().lifetime != khive_runtime::daemon::DaemonLifetime::Demand
 }
 
 /// Whether this process owns the email channel loops (#602).
@@ -677,20 +676,4 @@ pub(super) fn start_daemon_components_if_daemon(
 /// pack routed to a read-only secondary.
 pub(super) fn writable_schedule_runtime(runtime: Option<KhiveRuntime>) -> Option<KhiveRuntime> {
     runtime.filter(|runtime| !runtime.is_read_only())
-}
-
-#[cfg(all(test, feature = "channel-email"))]
-pub(super) fn spawn_email_channel_loops_if_daemon(
-    server: &KhiveMcpServer,
-    args: &Args,
-    prepared: Option<PreparedEmailChannelLoops>,
-) {
-    let channels = ServeRegistrations::default()
-        .merge_channels(
-            prepared
-                .as_ref()
-                .map(PreparedEmailChannelLoops::registered_channel),
-        )
-        .expect("isolated email fixture registry");
-    spawn_email_channel_loops_if_daemon_registered(server, args, prepared, channels);
 }

@@ -60,6 +60,7 @@ pub(crate) struct ImapProgress {
 pub(crate) struct ImapFetchPage {
     pub(crate) emails: Vec<SelectedMessage>,
     pub(crate) next_progress: ImapProgress,
+    pub(crate) interruption: Option<ChannelError>,
 }
 
 /// Why a selected UID could not be parsed into a [`RawEmail`] (khive #449
@@ -349,6 +350,7 @@ impl LiveImap {
             return Ok(ImapFetchPage {
                 emails: vec![],
                 next_progress: progress,
+                interruption: None,
             });
         };
 
@@ -366,6 +368,7 @@ impl LiveImap {
             return Ok(ImapFetchPage {
                 emails: vec![],
                 next_progress: next,
+                interruption: None,
             });
         }
 
@@ -405,6 +408,7 @@ impl LiveImap {
         let mut processed = Vec::new();
         let mut oversized = plan.oversized;
         let mut page_bytes = 0usize;
+        let mut interruption = None;
         for uid in plan.selected {
             if oversized.contains(&uid.get()) {
                 processed.push(uid);
@@ -422,7 +426,7 @@ impl LiveImap {
             let body_query = format!("BODY.PEEK[]<0.{}>", allowed + 1);
             let uid_str = uid.get().to_string();
             let body_timeout = body_fetch_timeout(rfc822_size);
-            let (body, body_len) = tokio::time::timeout(body_timeout, async {
+            let body_result = tokio::time::timeout(body_timeout, async {
                 let mut stream = session
                     .uid_fetch(&uid_str, &body_query)
                     .await
@@ -458,10 +462,21 @@ impl LiveImap {
                     ))
                 })
             })
-            .await
-            .map_err(|_| ChannelError::Transport(format!(
-                "IMAP UID FETCH body timed out ({}s)", body_timeout.as_secs()
-            )))??;
+            .await;
+            let (body, body_len) = match body_result {
+                Ok(result) => result?,
+                Err(_) => {
+                    let error = ChannelError::Transport(format!(
+                        "IMAP UID FETCH body timed out ({}s) for UID {uid} (UIDVALIDITY {uid_validity})",
+                        body_timeout.as_secs()
+                    ));
+                    if processed.is_empty() {
+                        return Err(error);
+                    }
+                    interruption = Some(error);
+                    break;
+                }
+            };
 
             if body_len > allowed {
                 if allowed < self.max_message_bytes {
@@ -476,7 +491,12 @@ impl LiveImap {
             processed.push(uid);
         }
 
-        let _ = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, session.logout()).await;
+        if interruption.is_none() {
+            let _ = tokio::time::timeout(IMAP_COMMAND_TIMEOUT, session.logout()).await;
+        } else {
+            // The timed-out command may still be in flight. Drop the session without another command.
+            drop(session);
+        }
 
         let emails = process_selected_page(
             uid_validity,
@@ -489,6 +509,7 @@ impl LiveImap {
         Ok(ImapFetchPage {
             emails,
             next_progress: next,
+            interruption,
         })
     }
 }
@@ -977,6 +998,9 @@ impl ImapFetcher {
     ) -> Result<Vec<SelectedMessage>, ChannelError> {
         let mut progress = self.legacy_progress.lock().await;
         let page = self.inner.fetch_page(since, limit, *progress).await?;
+        if let Some(error) = page.interruption {
+            return Err(error);
+        }
         *progress = page.next_progress;
         Ok(page.emails)
     }
@@ -1024,6 +1048,7 @@ mod tests {
                     .map(|e| SelectedMessage::Email(Box::new(e)))
                     .collect(),
                 next_progress: ImapProgress::default(),
+                interruption: None,
             })
         }
     }
@@ -1727,6 +1752,7 @@ mod tests {
                 Ok(ImapFetchPage {
                     emails,
                     next_progress: next,
+                    interruption: None,
                 })
             }
         }
@@ -2307,41 +2333,29 @@ mod tests {
                     "same-size body remains pending before 17 seconds"
                 );
                 run.advance(2).await;
-                wire_timeout(run, "IMAP UID FETCH body timed out (17s)");
+                wire_timeout(
+                    run,
+                    "IMAP UID FETCH body timed out (17s) for UID 7 (UIDVALIDITY 41)",
+                );
             }
         }
 
         let raw = minimal_rfc822("sender@example.com", "small body");
-        for shape in ["partial-literal", "missing-tag", "second-uid"] {
+        for shape in ["partial-literal", "missing-tag"] {
             let mut steps = wire_auth();
             wire_examine(&mut steps);
-            let second = shape == "second-uid";
-            wire_search(
-                &mut steps,
-                "SINCE 01-Jan-2024",
-                if second { "7 8" } else { "7" },
-            );
-            let sizes = if second {
-                vec![(7, raw.len()), (8, raw.len())]
-            } else {
-                vec![(7, raw.len())]
-            };
-            wire_sizes(&mut steps, if second { "7,8" } else { "7" }, &sizes);
+            wire_search(&mut steps, "SINCE 01-Jan-2024", "7");
+            wire_sizes(&mut steps, "7", &[(7, raw.len())]);
             wire_body_start(&mut steps, 7, 2 * 1024 * 1024);
-            if second {
-                wire_body_reply(&mut steps, 7, &raw);
-                wire_body_start(&mut steps, 8, 2 * 1024 * 1024);
+            steps.push(WireStep::Reply(format!(
+                "* 1 FETCH (UID 7 BODY[] {{{}}}\r\n",
+                raw.len()
+            )));
+            if shape == "partial-literal" {
+                steps.push(WireStep::Bytes(raw[..raw.len() / 2].to_vec()));
             } else {
-                steps.push(WireStep::Reply(format!(
-                    "* 1 FETCH (UID 7 BODY[] {{{}}}\r\n",
-                    raw.len()
-                )));
-                if shape == "partial-literal" {
-                    steps.push(WireStep::Bytes(raw[..raw.len() / 2].to_vec()));
-                } else {
-                    steps.push(WireStep::Bytes(raw.clone()));
-                    steps.push(WireStep::Reply(")\r\n".into()));
-                }
+                steps.push(WireStep::Bytes(raw.clone()));
+                steps.push(WireStep::Reply(")\r\n".into()));
             }
             steps.extend([WireStep::Mark("body-waiting"), WireStep::Stall]);
             let mut run = wire_page(
@@ -2356,8 +2370,179 @@ mod tests {
             run.advance(15).await;
             assert!(run.result.is_none());
             run.advance(2).await;
-            wire_timeout(run, "IMAP UID FETCH body timed out (16s)");
+            wire_timeout(
+                run,
+                "IMAP UID FETCH body timed out (16s) for UID 7 (UIDVALIDITY 41)",
+            );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn imap_body_timeout_returns_settled_prefix_and_retries_from_its_checkpoint() {
+        use crate::channel::EmailChannel;
+        use crate::config::{EmailAuth, EmailChannelConfig, TrustAnchor};
+        use crate::connector::{smtp::SmtpSender, MailAddress};
+        use khive_channel::Channel;
+
+        let live = wire_live(4096, 8192);
+        let mut raw =
+            b"Authentication-Results: mx.example.com; dmarc=pass header.from=example.com\r\n"
+                .to_vec();
+        raw.extend(minimal_rfc822("sender@example.com", "ordinary body"));
+        let mut steps = wire_auth();
+        wire_examine(&mut steps);
+        wire_search(&mut steps, "SINCE 01-Jan-2024", "10 8 9 7");
+        wire_sizes(
+            &mut steps,
+            "7,8,9,10",
+            &[(7, raw.len()), (8, 4097), (9, raw.len()), (10, raw.len())],
+        );
+        wire_body_start(&mut steps, 7, 4096);
+        wire_body_reply(&mut steps, 7, &raw);
+        wire_body_start(&mut steps, 9, 4096);
+        steps.push(WireStep::Reply(format!(
+            "* 1 FETCH (UID 9 BODY[] {{{}}}\r\n",
+            raw.len()
+        )));
+        steps.push(WireStep::Bytes(raw.clone()));
+        steps.push(WireStep::Reply(")\r\n".into()));
+        // The body alone is insufficient. With no tagged completion, there
+        // must be no later FETCH or LOGOUT on this session.
+        steps.extend([WireStep::Mark("missing-tag"), WireStep::Eof]);
+        let (client, peer) = tokio::io::duplex(8192);
+        let config = EmailChannelConfig {
+            smtp_host: "mail.example".into(),
+            smtp_port: 587,
+            imap_host: "mail.example".into(),
+            imap_port: 993,
+            imap_max_message_bytes: 4096,
+            imap_max_page_bytes: 8192,
+            username: "reader".into(),
+            mailbox: "reader@example.com".into(),
+            auth: EmailAuth::Basic {
+                password: "fixture".into(),
+            },
+            maintainer_addresses: vec![MailAddress::parse("sender@example.com").unwrap()],
+            trust_anchor: TrustAnchor::AuthservId("mx.example.com".into()),
+            quarantine_store: true,
+            trust_exchange_internal: false,
+            quarantine_max_retained: 0,
+        };
+        let channel = EmailChannel::with_connectors(
+            config,
+            SmtpSender::new("mail.example", 587, "reader", "fixture"),
+            ImapFetcher::with_connector(WireConnector {
+                live: wire_live(4096, 8192),
+                connections: std::sync::Mutex::new([client].into_iter().collect()),
+                polls: Arc::default(),
+            }),
+        );
+        let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut run = WireRun::new(
+            channel.poll_page_with_interruption(wire_since(), None),
+            protocol_peer(peer, steps, trace.clone()),
+            trace,
+        );
+        run.reach("missing-tag").await;
+        run.advance(17).await;
+        let (result, peer, _) = run.finish();
+        assert_eq!(peer, Some(Ok(())));
+        let prefix = result
+            .expect("IMAP attempt settled")
+            .expect("checkpointed IMAP poll retains settled prefix");
+        let error = prefix
+            .interruption
+            .expect("prefix still reports the timeout");
+        assert!(crate::backoff::is_backoff_eligible(&error));
+        assert!(matches!(
+            error,
+            ChannelError::Transport(message) if message == "IMAP UID FETCH body timed out (16s) for UID 9 (UIDVALIDITY 41)"
+        ));
+        let checkpoint = prefix.page.next_checkpoint.expect("UID 8 was settled");
+        assert_eq!(checkpoint.generation, 41);
+        assert_eq!(checkpoint.high_water, Some(8));
+        let progress = ImapProgress {
+            uid_validity: NonZeroU32::new(checkpoint.generation.try_into().unwrap()),
+            last_seen_uid: checkpoint
+                .high_water
+                .and_then(|uid| NonZeroU32::new(uid.try_into().unwrap())),
+        };
+        let [ordinary, oversized] = prefix.page.envelopes.as_slice() else {
+            panic!("UIDs 7 and 8 must both be settled");
+        };
+        assert_eq!(
+            ordinary.external_id.as_deref(),
+            Some("imap:mail.example:reader@example.com:41:7")
+        );
+        assert_eq!(ordinary.from, "email:sender@example.com");
+        assert!(!ordinary.metadata.contains_key("quarantined"));
+        assert_eq!(ordinary.quarantine_replay.as_ref().unwrap().bytes, raw);
+        assert_eq!(
+            oversized.external_id.as_deref(),
+            Some("imap:mail.example:reader@example.com:41:8")
+        );
+        assert_eq!(oversized.metadata["quarantine_reason"], "too-large");
+        assert!(oversized
+            .quarantine_replay
+            .as_ref()
+            .unwrap()
+            .bytes
+            .is_empty());
+
+        let mut blocked = wire_auth();
+        wire_examine(&mut blocked);
+        wire_search(&mut blocked, "UID 9:*", "9 10");
+        wire_sizes(&mut blocked, "9,10", &[(9, raw.len()), (10, raw.len())]);
+        wire_body_start(&mut blocked, 9, 4096);
+        blocked.extend([WireStep::Mark("still-blocked"), WireStep::Stall]);
+        let mut run = wire_page(&live, blocked, progress, 10, 8192, Arc::default());
+        run.reach("still-blocked").await;
+        run.advance(17).await;
+        wire_timeout(
+            run,
+            "IMAP UID FETCH body timed out (16s) for UID 9 (UIDVALIDITY 41)",
+        );
+
+        let mut retry = wire_auth();
+        wire_examine(&mut retry);
+        wire_search(&mut retry, "UID 9:*", "9 10");
+        wire_sizes(&mut retry, "9,10", &[(9, raw.len()), (10, raw.len())]);
+        for uid in [9, 10] {
+            wire_body_start(&mut retry, uid, 4096);
+            wire_body_reply(&mut retry, uid, &raw);
+        }
+        wire_logout(&mut retry);
+        let mut run = wire_page(&live, retry, progress, 10, 8192, Arc::default());
+        run.pump().await;
+        let page = wire_ok(run);
+        assert!(page.interruption.is_none());
+        assert_eq!(page.next_progress.last_seen_uid, NonZeroU32::new(10));
+        assert_eq!(page.emails.len(), 2);
+        assert_wire_email(&page.emails[0], 9, &raw);
+        assert_wire_email(&page.emails[1], 10, &raw);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn imap_body_timeout_on_changed_epoch_returns_no_checkpoint_without_prefix() {
+        let live = wire_live(4096, 8192);
+        let raw = minimal_rfc822("sender@example.com", "ordinary body");
+        let prior = ImapProgress {
+            uid_validity: NonZeroU32::new(40),
+            last_seen_uid: NonZeroU32::new(100),
+        };
+        let mut steps = wire_auth();
+        wire_examine(&mut steps);
+        wire_search(&mut steps, "SINCE 01-Jan-2024", "7");
+        wire_sizes(&mut steps, "7", &[(7, raw.len())]);
+        wire_body_start(&mut steps, 7, 4096);
+        steps.extend([WireStep::Mark("timeout-before-progress"), WireStep::Stall]);
+        let mut run = wire_page(&live, steps, prior, 10, 8192, Arc::default());
+        run.reach("timeout-before-progress").await;
+        run.advance(17).await;
+        wire_timeout(
+            run,
+            "IMAP UID FETCH body timed out (16s) for UID 7 (UIDVALIDITY 41)",
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2405,7 +2590,7 @@ mod tests {
             wire_timeout(
                 run,
                 if body {
-                    "IMAP UID FETCH body timed out (16s)"
+                    "IMAP UID FETCH body timed out (16s) for UID 7 (UIDVALIDITY 41)"
                 } else {
                     "IMAP UID FETCH size timed out (15s)"
                 },
@@ -2643,7 +2828,10 @@ mod tests {
         );
         run.reach("retry-body").await;
         run.advance(17).await;
-        wire_timeout(run, "IMAP UID FETCH body timed out (16s)");
+        wire_timeout(
+            run,
+            "IMAP UID FETCH body timed out (16s) for UID 7 (UIDVALIDITY 41)",
+        );
         assert_eq!(
             *fetcher.legacy_progress.lock().await,
             ImapProgress::default()

@@ -173,8 +173,8 @@ pub(crate) fn validate_resident_components(
     names.extend([
         SCHEDULE_COMPONENT_NAME,
         BLOB_UPLOAD_COMPONENT_NAME,
-        "email-outbound",
-        "telegram-outbound",
+        EMAIL_OUTBOUND_COMPONENT_NAME,
+        TELEGRAM_OUTBOUND_COMPONENT_NAME,
     ]);
     for resident in residents {
         if resident.name.is_empty()
@@ -237,6 +237,8 @@ impl From<&'static DaemonComponentRegistration> for ComponentRegistration {
 }
 
 const SCHEDULE_COMPONENT_NAME: &str = "schedule-tick";
+pub(crate) const EMAIL_OUTBOUND_COMPONENT_NAME: &str = "email-outbound";
+pub(crate) const TELEGRAM_OUTBOUND_COMPONENT_NAME: &str = "telegram-outbound";
 const SCHEDULE_MAX_RESTARTS: u32 = 5;
 const SCHEDULE_BACKOFF_INITIAL_MS: u64 = 1_000;
 const SCHEDULE_BACKOFF_MAX_MS: u64 = 60_000;

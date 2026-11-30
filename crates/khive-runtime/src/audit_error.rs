@@ -68,9 +68,9 @@ impl RuntimeError {
     pub fn audit_error_class(&self) -> AuditErrorClass {
         use AuditErrorClass as C;
         match self {
-            Self::CanonicalAdmission { source, .. } | Self::LintFix { source, .. } => {
-                source.audit_error_class()
-            }
+            Self::BatchMember { source, .. }
+            | Self::CanonicalAdmission { source, .. }
+            | Self::LintFix { source, .. } => source.audit_error_class(),
             Self::RefusedWithEvents { context } => context.source.audit_error_class(),
             Self::BatchWrite { context } => context.source.audit_error_class(),
             Self::WithResolution { context } => context.source.audit_error_class(),

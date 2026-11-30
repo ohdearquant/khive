@@ -9,12 +9,12 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use khive_runtime::channel_send::builtin_address_prefix;
 use khive_runtime::comm_transport::SenderEnvelope;
 use khive_runtime::RuntimeError;
 use uuid::Uuid;
 
-/// Prefix that marks a recipient as a node address. The scheme is matched case-insensitively.
-pub const NODE_ADDRESS_PREFIX: &str = "khive1:";
+pub use khive_runtime::channel_send::NODE_ADDRESS_PREFIX;
 
 /// How a raw `to` value relates to the node-address form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,8 +32,9 @@ pub enum RecipientForm {
 pub fn classify_recipient(raw: &str) -> RecipientForm {
     let trimmed = raw.trim();
     let has_scheme = trimmed
-        .get(..NODE_ADDRESS_PREFIX.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(NODE_ADDRESS_PREFIX));
+        .split_once(':')
+        .and_then(|(kind, _)| builtin_address_prefix(kind))
+        == Some(NODE_ADDRESS_PREFIX);
     if !has_scheme {
         RecipientForm::Local
     } else if trimmed.len() != raw.len() {

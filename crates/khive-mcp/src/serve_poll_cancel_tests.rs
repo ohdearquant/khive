@@ -162,9 +162,11 @@ async fn email_inflight_poll_cancels_without_committing_cursor_and_restart_inges
     let mut channels = khive_channel::ChannelRegistry::new();
     channels.register(channel.clone());
     let channels = Arc::new(channels);
+    let selected_keys = super::channel_registration::test_channel_keys(&channels);
     let spawn = |token| {
-        tokio::spawn(channel_poll_loop(
+        tokio::spawn(channel_poll_loop_registered(
             channels.clone(),
+            selected_keys.clone(),
             registry.clone(),
             "local".into(),
             "actor:test".into(),
@@ -214,9 +216,11 @@ async fn email_inflight_poll_cancels_without_committing_cursor_and_restart_inges
 async fn telegram_inflight_poll_cancels_without_ack_and_restart_ingests_once() {
     let registry = registry();
     let channel = Arc::new(ParkedChannel::new("telegram"));
+    let channels = isolated_test_registry(channel.clone());
     let spawn = |token| {
-        tokio::spawn(telegram_poll_loop(
+        tokio::spawn(telegram_poll_loop_registered(
             channel.clone(),
+            channels.clone(),
             registry.clone(),
             "local".into(),
             "local".into(),

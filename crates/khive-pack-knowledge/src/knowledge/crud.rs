@@ -1485,7 +1485,12 @@ impl KnowledgeHandlers {
                 Ok(ids) => ids,
                 Err(message) => return Ok(Box::new(Err::<usize, String>(message)) as Box<dyn std::any::Any + Send>),
             };
-            let tables = khive_runtime::atomic_prepare::discover_vector_tables_in_writer(writer, &runtime).await?;
+            if atom_ids.is_empty() {
+                // Keep table validation on a no-op without scanning provenance.
+                khive_runtime::atomic_prepare::discover_vector_tables_in_writer(writer, &runtime).await?;
+                return Ok(Box::new(Ok::<usize, String>(0)) as Box<dyn std::any::Any + Send>);
+            }
+            let purge = khive_runtime::atomic_prepare::FieldVectorPurge::prepare(writer, &runtime, &ns).await?;
             // Keep the exact stored spelling; parsing and re-serializing a UUID
             // could redirect cleanup away from a historical text key.
             let ids: Vec<String> = atom_ids.into_iter().collect();
@@ -1499,9 +1504,7 @@ impl KnowledgeHandlers {
                 deleted += writer.execute(SqlStatement::new(format!(
                     "{update_head} WHERE id IN ({placeholders}) AND +namespace = ?1 AND +deleted_at IS NULL"), params,
                 )).await? as usize;
-                for statement in khive_runtime::atomic_prepare::vector_purge_statements(
-                    &tables, &ns, chunk, Some("knowledge.atom"), "knowledge-delete-atoms",
-                )? {
+                for statement in purge.statements(chunk, "knowledge.atom", "knowledge-delete-atoms")? {
                     writer.execute(statement).await?;
                 }
             }

@@ -8,6 +8,12 @@ const PARENT_PID: &str = "KHIVE_MCP_PRIVATE_HOME_PARENT_PID";
 pub(crate) const PARENT_HOME: &str = "KHIVE_MCP_PRIVATE_HOME_PARENT_HOME";
 
 pub(crate) fn rerun_with_private_home() -> bool {
+    rerun_with_private_home_configured(|_| {})
+}
+
+pub(crate) fn rerun_with_private_home_configured(
+    configure: impl FnOnce(&mut std::process::Command),
+) -> bool {
     let thread = std::thread::current();
     let test_name = thread
         .name()
@@ -46,6 +52,7 @@ pub(crate) fn rerun_with_private_home() -> bool {
     let home = tempfile::tempdir().expect("MCP private child home");
     let mut command =
         std::process::Command::new(std::env::current_exe().expect("MCP test executable"));
+    configure(&mut command);
     command
         .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
         .env("HOME", home.path())

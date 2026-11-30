@@ -2,6 +2,7 @@
 #[path = "../../khive-runtime/tests/support/receipt_credentials.rs"]
 mod receipt_credentials;
 
+mod auto_feedback_bulk;
 mod auto_feedback_unjudged;
 mod resolve_absence_tests;
 
