@@ -15,7 +15,7 @@ pub use sender_receipt::{
     LOGICAL_MESSAGE_ID_METADATA_KEY,
 };
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -791,9 +791,17 @@ pub trait Channel: Send + Sync + 'static {
 /// (e.g. two mailboxes, both `kind() == "email"`) must coexist as distinct
 /// registered adapters, or they collapse before the heartbeat writer ever
 /// gets a chance to persist separate `channel_health` rows for them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ChannelRegistry {
-    channels: HashMap<(String, String), Arc<dyn Channel>>,
+    channels: HashMap<(String, String), (usize, Arc<dyn Channel>)>,
+}
+
+/// A checked registration found an existing adapter with the same identity.
+#[derive(Debug, thiserror::Error)]
+#[error("duplicate channel registration ({kind}, {slug})")]
+pub struct DuplicateChannelRegistration {
+    kind: String,
+    slug: String,
 }
 
 impl ChannelRegistry {
@@ -809,7 +817,45 @@ impl ChannelRegistry {
     /// of the same kind with distinct `slug()` values now coexist.
     pub fn register(&mut self, channel: Arc<dyn Channel>) {
         let key = (channel.kind().to_string(), channel.slug());
-        self.channels.insert(key, channel);
+        let order = self.channels.len();
+        match self.channels.entry(key) {
+            Entry::Occupied(mut entry) => entry.get_mut().1 = channel,
+            Entry::Vacant(entry) => {
+                entry.insert((order, channel));
+            }
+        }
+    }
+
+    /// Register a channel without replacing an adapter with the same identity.
+    pub fn try_register(
+        &mut self,
+        channel: Arc<dyn Channel>,
+    ) -> Result<(), DuplicateChannelRegistration> {
+        let key = (channel.kind().to_string(), channel.slug());
+        let order = self.channels.len();
+        match self.channels.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert((order, channel));
+                Ok(())
+            }
+            Entry::Occupied(entry) => {
+                let (kind, slug) = entry.key().clone();
+                Err(DuplicateChannelRegistration { kind, slug })
+            }
+        }
+    }
+
+    /// Compose independent registries, checking collisions in registration order.
+    pub fn with_registrations(
+        mut self,
+        added: &Self,
+    ) -> Result<Self, DuplicateChannelRegistration> {
+        let mut added_channels: Vec<_> = added.channels.values().collect();
+        added_channels.sort_unstable_by_key(|(order, _)| *order);
+        for (_, channel) in added_channels {
+            self.try_register(channel.clone())?;
+        }
+        Ok(self)
     }
 
     /// Look up a channel by kind only.
@@ -827,21 +873,21 @@ impl ChannelRegistry {
         self.channels
             .iter()
             .find(|((k, _), _)| k == kind)
-            .map(|(_, v)| Arc::clone(v))
+            .map(|(_, (_, channel))| channel.clone())
     }
 
     /// Look up a channel by its exact `(kind, slug)` composite identity.
     pub fn get_by_slug(&self, kind: &str, slug: &str) -> Option<Arc<dyn Channel>> {
         self.channels
             .get(&(kind.to_string(), slug.to_string()))
-            .cloned()
+            .map(|(_, channel)| channel.clone())
     }
 
     /// Iterate over all registered channels as `(kind, slug, channel)` triples.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str, &Arc<dyn Channel>)> {
         self.channels
             .iter()
-            .map(|((k, s), v)| (k.as_str(), s.as_str(), v))
+            .map(|((kind, slug), (_, channel))| (kind.as_str(), slug.as_str(), channel))
     }
 
     /// Returns `true` if no channels are registered.

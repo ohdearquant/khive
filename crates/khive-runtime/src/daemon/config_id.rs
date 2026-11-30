@@ -14,7 +14,7 @@ pub(super) struct ConfigIdFields<'a> {
     telemetry: &'a str,
     pub(super) display_timezone: &'a str,
     visibility_receipts: &'a str,
-    /// Digest of an enabled `[channel.node]` table; absent from ids that carry none.
+    /// Digest of an enabled `[channel.node]` table, accepted only in legacy IDs.
     pub(super) node_channel: Option<&'a str>,
     backends: Option<&'a str>,
     pub(super) pack_backends: Option<&'a str>,
@@ -38,7 +38,8 @@ pub(super) fn parse_config_id(config_id: &str) -> Option<ConfigIdFields<'_>> {
 
     let base = base.strip_prefix("packs=[")?;
     let (packs, rest) = base.split_once("];db=")?;
-    // The digest is 64 lowercase hex characters. Trailing policy segments that
+    // Current config IDs omit the legacy node-channel digest. An older ID may
+    // carry the 64 lowercase hex characters. Trailing policy segments that
     // this parser does not split out (`blob_file_transfers`, `disabled_verbs`)
     // may follow it; they stay in the compared value so a difference there
     // still refuses reuse.
