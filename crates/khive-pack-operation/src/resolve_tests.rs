@@ -42,6 +42,7 @@ fn type_of(slots: Vec<Slot>) -> OperationType {
         checks: Vec::new(),
         requirements: Vec::new(),
         reopens: Default::default(),
+        facts: None,
     }
 }
 

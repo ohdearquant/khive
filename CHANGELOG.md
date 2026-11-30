@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state a parent of the field. The frontier names the source order and the form revisions it read.
   `operation.define` publishes a `source_order` (`version`, `places`) and refuses a place that is
   not a loaded document type or system (ADR-222 Amendments 1 and 2).
+- `operation.frontier` reports which rule and alternative activated a step, with the record
+  sequences that support it. The evidence appears on the step row and its owed acts (#6894).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision
@@ -53,6 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its requirement's `max_age` as `fact_stale`. A status word named in `reopens` voids the acts it
   lists, and the step is owed again. Requirements and status words are nodes of the working type
   graph, and a type without requirements keeps the digest it had (ADR-222 Amendment 3).
+- An operation type may declare the facts it takes as `facts: [{field, slot?, json_type}]`.
+  `operation.record` then refuses a fact about an undeclared field or subject as
+  `unknown_fact_field` and a value of another JSON type as `fact_json_type_mismatch`, with nothing
+  of the call written. A fact whose field differs from a declared one only in case or spacing is
+  refused naming the declared spelling. `operation.define` refuses such a type when a rule,
+  requirement or step reads or writes a fact it does not declare, and a field declared twice about
+  one subject as `duplicate_fact`. A type without `facts` keeps the digest it had (ADR-222
+  Amendment 4).
 - `operation.define` writes the working type graph after each publish: a kg node for each
   operation type, slot, step type and requirement, keyed as ADR-222 Amendment 2 A2.10 gives, with
   `contains` edges between them and `links_to` edges to the forms pack's fields. A node shows the
@@ -78,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `operation.record` refuses an act on a step whose required slot nobody has bound as
+  `act_slot_unbound`, where it used to record the act and read the step done. A binding earlier
+  in the same call counts (#6899).
 - `operation.bind` and `operation.record` read only existing binding payloads when checking
   identities and use the operation's sequence index to find the next record number (#6899).
 - `operation.frontier` reads the source order and the forms pack only for the inputs the
@@ -85,22 +98,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   null and `form_revisions` is empty (#6948).
 - Listing memories with supersession filtering now checks edges only for candidates that pass the
   note filters. For one namespace, the next internal page starts after the last row of the previous page (#6797).
+- The Lean extractor recognizes parent projections across differences in declaration-kind case
+  and surrounding whitespace. A projection back to its own parent retains its reference edge
+  and omits the self-referential parent edge (#6749).
 - The secret gate scores recognized form references using all of their caller-supplied fields.
   This admits ordinary form keys beside a key label while preserving whole-value and URL
   credential checks (#6863).
+- `forms.replay` refuses a node whose supplied key is not the content key its type and
+  properties make, as `replay_key_mismatch` naming the node, the supplied key and the recomputed
+  one. It refuses a form's `relations_pending` entry that `forms.load` would not keep: one that
+  is not a relation between forms (`competes_with`, `composed_with`, `precedes`, `depends_on`)
+  with the form it waits for. Either refusal writes nothing. A load that completes pending
+  relations leaves an entry it cannot write pending with a warning, in place of refusing the
+  load (#6863).
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks
   renewal (#6563).
-- Writer attempt logging allows up to 64 MiB of `writer_attempt` rows in each
-  freshly created regular sink file. Loss summaries include omitted attempts, and
-  graceful close attempts to write any pending summary (#6770).
+- Writer attempt logging allows up to 64 MiB of `writer_attempt` rows each time the
+  sink opens its target. A regular file already at the sink path is rotated away before
+  the open, so each such open starts a new file; a FIFO, symlink or device at the path is
+  opened as it is. Loss summaries include omitted attempts, and graceful close attempts
+  to write any pending summary (#6770).
 - Field-limited Knowledge vector purges seek each distinct model-key spelling once on the
   provenance primary key, then delete same-namespace provenance using indexed model and
   subject keys (#6781, #6801).
+- The writer sink lets attempts use up to 768 of its 1,024 queue slots, reserving
+  the rest for failures and other diagnostics. `sink_error_summary` adds
+  `dropped_by_kind` and retains the aggregate total (#6774).
 
 ### Fixed
 
+- `forms.neighbourhood` lists only asking lines in a field’s `asked_by` and `asked_of` and in the
+  fields asked of a subject or role. Stating lines remain available under `stated_by` (#6892).
+- The audit events reference now states that every unattributed client shares the
+  `anonymous:local` actor, so a default event-page read by one can return working
+  directories reported by another in a visible namespace. Which rows a caller reads is
+  unchanged (#7026).
 - Writer timeout logs share a 256 MiB directory cap. The background writer evicts the oldest
   rotated logs first and preserves live files (#7035).
 - An indexing failure during keyed entity creation could briefly expose the entity or key

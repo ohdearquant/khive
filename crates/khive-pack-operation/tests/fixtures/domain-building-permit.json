@@ -1,0 +1,86 @@
+{
+  "document": {
+    "operation_types": [
+      {
+        "id": "building-permit",
+        "version": 1,
+        "slots": [
+          {
+            "name": "applicant"
+          },
+          {
+            "name": "property-owner"
+          },
+          {
+            "name": "parcel"
+          },
+          {
+            "name": "structure"
+          },
+          {
+            "name": "licensed-designer"
+          },
+          {
+            "name": "municipality"
+          }
+        ],
+        "steps": [
+          {
+            "name": "fill-application",
+            "by": "applicant",
+            "act": "fill"
+          },
+          {
+            "name": "issue-drawings",
+            "by": "licensed-designer",
+            "act": "issue"
+          },
+          {
+            "name": "sign-drawings",
+            "by": "licensed-designer",
+            "act": "sign"
+          },
+          {
+            "name": "sign-letter-of-authority",
+            "by": "property-owner",
+            "act": "sign",
+            "activated_by": [
+              [
+                {
+                  "fact": {
+                    "field": "applicant-is-property-owner",
+                    "equals": false
+                  }
+                }
+              ]
+            ]
+          },
+          {
+            "name": "issue-zoning-certificate",
+            "by": "municipality",
+            "act": "issue"
+          },
+          {
+            "name": "issue-permit",
+            "by": "municipality",
+            "act": "issue",
+            "outcome": true
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [],
+  "waiting": [
+    {
+      "row": "6892-4.9-8",
+      "item": 11,
+      "reason": "The permit example supplies no published form subject for the owner's letter, so checking that it is neither requested nor in the frontier requires document support."
+    },
+    {
+      "row": "6892-4.9-9",
+      "item": 11,
+      "reason": "A missing zoning certificate must yield a document item for the municipality as well as a blocked submission, and the current frontier cannot name a missing document."
+    }
+  ]
+}

@@ -5,9 +5,13 @@
 //! published with an explicit namespace; operations are opened in the default write namespace by
 //! a caller who can read the types.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use khive_pack_operation::OperationPack;
 use khive_runtime::{
-    KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+    AllowAllGate, Gate, GateDecision, GateError, GateRef, GateRequest, KhiveRuntime, PackRegistry,
+    RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
 };
 use khive_types::Pack;
 use serde_json::{json, Value};
@@ -59,8 +63,26 @@ fn with_namespace(caller: &Caller, mut params: Value) -> Value {
     params
 }
 
+#[derive(Debug, Default)]
+struct FormsDispatchCounter {
+    calls: AtomicUsize,
+}
+
+impl Gate for FormsDispatchCounter {
+    fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+        if request.verb.starts_with("forms.") {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        AllowAllGate.check(request)
+    }
+}
+
 impl Store {
     fn new() -> Self {
+        Self::with_gate(Arc::new(AllowAllGate))
+    }
+
+    fn with_gate(gate: GateRef) -> Self {
         let packs = vec![
             "kg".to_owned(),
             "forms".to_owned(),
@@ -75,6 +97,7 @@ impl Store {
         .expect("in-memory runtime without embedding services");
         let mut builder = VerbRegistryBuilder::new();
         builder.with_actor_id(Some(PREPARER.to_owned()));
+        builder.with_gate(gate);
         PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
             .expect("the operation pack and the packs it requires are discovered");
         let registry = builder.build().expect("registry");
@@ -302,6 +325,133 @@ async fn the_online_channel_skips_the_submission_and_the_office_owes_the_issue()
     let done = store.frontier(&operation, json!({})).await;
     assert_eq!(done["complete"], true, "{done}");
     assert_eq!(done["items"], json!([]));
+}
+
+#[tokio::test]
+async fn activation_reports_the_first_holding_alternative_and_its_fact_record() {
+    let store = Store::new();
+    let citation = "Filing handbook §4";
+    let document = json!({"operation_types": [{
+        "id": "filing-review", "version": 1, "slots": [{"name": "clerk"}],
+        "steps": [
+            {"name": "review", "by": "clerk", "outcome": true},
+            {"name": "file", "by": "clerk"}
+        ],
+        "rules": [{"step": "review", "action": "activate", "citation": citation, "when": [
+            [{"fact": {"field": "letter", "present": true}}],
+            [{"fact": {"field": "notice", "present": true}}]
+        ]}]
+    }]});
+    let published = store
+        .call(author(), "operation.define", json!({"document": document}))
+        .await;
+    let digest = published["published"][0]["digest"]
+        .as_str()
+        .expect("type digest");
+
+    for (fields, alternative, witness) in [
+        (&["letter"][..], 0, 0),
+        (&["notice"][..], 1, 0),
+        // The first declared alternative wins even when its record arrives last.
+        (&["notice", "letter"][..], 0, 1),
+    ] {
+        let opened = store
+            .call(
+                office(),
+                "operation.open",
+                json!({"type": "filing-review", "bindings": {"clerk": person(PREPARER)}}),
+            )
+            .await;
+        let operation = opened["operation_id"].as_str().expect("operation id");
+        let facts: Vec<Value> = fields
+            .iter()
+            .map(|field| json!({"kind": "fact", "key": field, "field": field, "value": true}))
+            .collect();
+        let recorded = store.record(operation, json!(facts)).await;
+        let sequence = recorded["recorded"][witness]["sequence"]
+            .as_i64()
+            .expect("fact sequence");
+        let expected = json!({"rule": citation, "alternative": alternative, "records": [sequence]});
+        let frontier = store.frontier(operation, json!({})).await;
+        assert_eq!(frontier["type"]["digest"], digest);
+        let steps = frontier["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .collect();
+        for rows in [steps, items_of(&frontier, "act_owed")] {
+            let review = rows
+                .iter()
+                .find(|row| row["step"] == "review")
+                .expect("review");
+            assert_eq!(review["activated"], expected, "{fields:?}: {frontier}");
+            let file = rows.iter().find(|row| row["step"] == "file").expect("file");
+            assert!(file.get("activated").is_none(), "{fields:?}: {frontier}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn inline_activation_cites_only_the_live_records_that_support_its_terms() {
+    let store = Store::new();
+    let document = json!({"operation_types": [{
+        "id": "filing-check", "version": 1, "slots": [{"name": "clerk"}],
+        "status_words": ["invalid", "valid"],
+        "checks": [{"name": "validation", "results": ["invalid", "valid"]}],
+        "reopens": {"invalid": ["inspect"]},
+        "steps": [
+            {"name": "inspect", "by": "clerk"},
+            {"name": "issue", "by": "clerk", "outcome": true, "activated_by": [[
+                {"step": {"name": "inspect", "done": true}},
+                {"check": {"name": "validation", "result": "valid"}},
+                {"observation": {"word": "valid"}},
+                {"fact": {"field": "objection", "present": false}}
+            ]]}
+        ]
+    }]});
+    store
+        .call(author(), "operation.define", json!({"document": document}))
+        .await;
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            json!({"type": "filing-check", "bindings": {"clerk": person(PREPARER)}}),
+        )
+        .await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    let result = |word: &str, at: &str| {
+        json!({
+            "kind": "observation", "key": word, "word": word, "producer": "registry",
+            "check": "validation", "observed_at": at
+        })
+    };
+    let receipt = store
+        .record(
+            operation,
+            json!([
+                act("first-inspection", "inspect", None),
+                result("invalid", "2026-01-01T00:00:00Z"),
+                result("valid", "2026-01-02T00:00:00Z"),
+                act("second-inspection", "inspect", None)
+            ]),
+        )
+        .await;
+    let frontier = store
+        .frontier(operation, json!({"basis": "recorded"}))
+        .await;
+    let owed = items_of(&frontier, "act_owed");
+    assert_eq!(owed.len(), 1, "{frontier}");
+    assert_eq!(owed[0]["step"], "issue");
+    // The current result is also the matching observation. It precedes the live act
+    // in the stream even though the step term comes first in the rule.
+    assert_eq!(
+        owed[0]["activated"],
+        json!({
+            "rule": null, "alternative": 0,
+            "records": [receipt["recorded"][2]["sequence"], receipt["recorded"][3]["sequence"]]
+        })
+    );
 }
 
 #[tokio::test]
@@ -567,6 +717,66 @@ async fn publishing_is_immutable_per_version() {
         .call(author(), "operation.define", json!({"document": changed}))
         .await;
     assert_eq!(second["published"][0]["version"], 2);
+}
+
+#[tokio::test]
+async fn an_act_waits_for_its_required_slot_to_be_bound() {
+    let store = Store::new();
+    store.defined().await;
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            json!({"type": "joint-filing", "bindings": {"preparer": person(PREPARER)}}),
+        )
+        .await;
+    let operation = opened["operation_id"].as_str().expect("id").to_owned();
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [act("sign-a1", "sign", Some("a1"))]}),
+        )
+        .await;
+    assert!(refused.contains("act_slot_unbound"), "{refused}");
+    assert!(refused.contains("applicant"), "{refused}");
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [act("issue-r", "issue", None)]}),
+        )
+        .await;
+    assert!(refused.contains("act_slot_unbound"), "{refused}");
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_ne!(status(&frontier, "sign"), "done", "{frontier}");
+    assert_ne!(status(&frontier, "issue"), "done", "{frontier}");
+
+    // A binding earlier in the same call counts, and the act after it lands.
+    let recorded = store
+        .record(
+            &operation,
+            json!([
+                {"kind": "binding", "key": "b-a1", "slot": "applicant", "identity": person("a1")},
+                act("sign-a1", "sign", Some("a1")),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        recorded["recorded"].as_array().expect("recorded").len(),
+        2,
+        "{recorded}"
+    );
+    assert_eq!(recorded["recorded"][1]["replayed"], false, "{recorded}");
+    // The slot the act is asked of is the one that must be bound: preparer is, so request lands.
+    store
+        .record(
+            &operation,
+            json!([act("request-p", "request", Some(PREPARER))]),
+        )
+        .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(status(&frontier, "request"), "done", "{frontier}");
 }
 
 #[tokio::test]
@@ -1011,7 +1221,8 @@ fn stating_record(form_id: &str, n: u8, document_type: Value, lines: &[(&str, &s
 
 #[tokio::test]
 async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_stated_in_part() {
-    let store = Store::new();
+    let forms_dispatches = Arc::new(FormsDispatchCounter::default());
+    let store = Store::with_gate(forms_dispatches.clone());
     let system = |id: &str, name: &str| json!({"id": id, "name": name, "system": true});
     for (form_id, n, document_type, lines) in [
         (
@@ -1088,7 +1299,12 @@ async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_sta
 
     let line = |form: &str| json!({"form": form, "revision": "2026-01", "subject": "holder"});
     let place = |document_type: &str, system: bool, form: &str| json!({"document_type": document_type, "system": system, "lines": [line(form)]});
+    let before_missing = forms_dispatches.calls.load(Ordering::Relaxed);
     let view = store.frontier(&operation, json!({})).await;
+    assert!(
+        forms_dispatches.calls.load(Ordering::Relaxed) > before_missing,
+        "missing input must read forms"
+    );
     assert!(items_of(&view, "act_owed").is_empty(), "{view}");
     let missing = items_of(&view, "input_missing");
     assert_eq!(missing.len(), 1, "{view}");
@@ -1153,7 +1369,13 @@ async fn a_missing_input_lists_its_places_in_the_source_order_and_its_parent_sta
             json!([{"kind": "fact", "key": "permit-h1", "field": PERMIT, "value": "P-1", "identity": person("h1")}]),
         )
         .await;
+    let before_supplied = forms_dispatches.calls.load(Ordering::Relaxed);
     let held = store.frontier(&operation, json!({})).await;
+    assert_eq!(
+        forms_dispatches.calls.load(Ordering::Relaxed),
+        before_supplied,
+        "supplied input must skip forms"
+    );
     assert!(items_of(&held, "input_missing").is_empty(), "{held}");
     assert_eq!(items_of(&held, "act_owed").len(), 1, "{held}");
     assert_eq!(held["source_order"], Value::Null, "{held}");

@@ -836,6 +836,51 @@ async fn a_field_name_in_a_vocabulary_names_one_field() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn neighbourhood_lists_only_asking_lines_for_a_field_subject_and_role() {
+    let store = Store::new();
+    let mut document = identity_form();
+    document["items"]
+        .as_array_mut()
+        .expect("items")
+        .push(asking("Confirm name", 3));
+    store.load(document).await;
+
+    let field = store
+        .call("forms.neighbourhood", json!({"node": NAME}))
+        .await;
+    for key in ["asked_by", "asked_of"] {
+        let lines = field[key].as_array().expect(key);
+        assert_eq!(lines.len(), 1, "{key}: {field}");
+        assert_eq!(lines[0]["item"], "Confirm name", "{key}: {field}");
+    }
+    assert_eq!(field["asked_of"][0]["role"], "holder");
+    assert_eq!(
+        field["stated_by"],
+        json!([{
+            "document_type": IDENTITY_TYPE, "system": false, "form": IDENTITY,
+            "revision": "2026-01", "subject": "holder", "role": "holder"
+        }])
+    );
+
+    let form = store
+        .call("forms.neighbourhood", json!({"node": IDENTITY}))
+        .await;
+    let holder = node(&form, "form_subject", "holder");
+    let subject = store
+        .call("forms.neighbourhood", json!({"node": holder["id"]}))
+        .await;
+    assert_eq!(subject["fields"], json!([NAME]), "{subject}");
+
+    let role = store
+        .call("forms.neighbourhood", json!({"node": "role:holder"}))
+        .await;
+    let subjects = role["subjects"].as_array().expect("subjects");
+    assert_eq!(subjects.len(), 1, "{role}");
+    assert_eq!(subjects[0]["id"], "holder", "{role}");
+    assert_eq!(subjects[0]["fields"], json!([NAME]), "{role}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_field_lists_the_lines_that_state_it_and_a_document_type_is_a_node() {
     let store = Store::with_both().await;
     store.load(portal_record(PORTAL, 3)).await;

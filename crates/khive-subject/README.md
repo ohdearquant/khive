@@ -44,7 +44,8 @@ The v1 `extends` heuristic emits `P → H` only when all these conditions hold:
 4. `S` equals the last name component of `H`.
 5. Both endpoint records have raw kind `inductive`.
 6. The projection declaration has raw kind `def`.
-7. Its type has an immediate `self` binder whose type head resolves to `P`.
+7. Its type has a `self` binder in the leading binder spine whose type head resolves to `P`.
+   Implicit or typeclass parameters can precede this binder.
 
 For example, `Point3.toPoint2 : (self : Point3) → Point2` can emit
 `Point3 extends Point2`. Balanced arrows and leading forall binders are handled textually;
@@ -53,6 +54,11 @@ produces no `extends` candidate and retains ordinary reference intents. A self-l
 between inductives also produces no `extends`. This bounded heuristic does not elaborate Lean;
 a generated projection without the extracted `self` binder remains a v1 false negative.
 Typed references are a separate v2 extension.
+
+The extractor compares raw `inductive` and `def` tokens after the ontology's
+spelling normalization and suppresses derived edges from a parent to itself. The distinct raw
+kind `class` can create a structure entity without qualifying as an `inductive` endpoint for
+this heuristic. Ordinary references keep their existing extraction rules.
 
 To consume a plan with KG, create entities using each intent's canonical `entity_type` as the
 public `kind`, copy `doc` into `description`, and put `type_expr` and `module` in properties.

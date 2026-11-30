@@ -187,9 +187,14 @@ This answers #6894 section 6, which gives no lean:
 
 Decided: accepted, at the top of a rule's `when` and `unless` only; `define` refuses it anywhere
 else. #6893 refused disjunction so that "every term can be traced to a record"; each alternative is
-still a conjunction whose terms each name the record they read, and a fired rule reports the index
-of the alternative that held. One rule with several premises is the same as several rules sharing
-one citation and one owner, so nothing becomes expressible that was not before.
+still a conjunction. A fired activation rule adds `activated: {rule, alternative, records}` to the
+frontier step and its `act_owed` item. `rule` is the citation, or `null` when the rule has none.
+`alternative` is the zero-based index of the first holding alternative of the first firing rule.
+`records` lists the distinct supporting record sequences in ascending order. A term that holds by
+absence contributes no sequence. For a repeating slot, each owed act has its own evidence and the
+shared step row shows the first activated unit in binding order. One rule with several premises is
+the same as several rules sharing one citation and one owner, so nothing becomes expressible that
+was not before.
 
 This answers #6893 section 6:
 
@@ -1453,7 +1458,8 @@ the list is the whole set:
   pins, with the slot the entry is about.
 
 An undeclared one is refused (`unknown_fact_field`), naming where it is read. A field name matches
-exactly as declared, and a rule term spelled otherwise is refused `unknown_fact_field`. A
+exactly as declared, after define writes canonical names, and a rule term spelled otherwise is
+refused `unknown_fact_field`. A
 declared entry that nothing reads stays valid, because a caller may record facts for its own
 reads. An item that later adds a term reading a fact adds it to this check.
 

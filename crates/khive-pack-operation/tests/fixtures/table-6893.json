@@ -1,0 +1,395 @@
+{
+  "document": {
+    "operation_types": [
+      {
+        "id": "joint-filing",
+        "version": 1,
+        "slots": [
+          {
+            "name": "applicant",
+            "repeats": true
+          },
+          {
+            "name": "item",
+            "repeats": true,
+            "required": false
+          },
+          {
+            "name": "office"
+          },
+          {
+            "name": "preparer"
+          }
+        ],
+        "steps": [
+          {
+            "name": "request",
+            "by": "preparer"
+          },
+          {
+            "name": "sign",
+            "by": "applicant",
+            "after": [
+              "request"
+            ]
+          },
+          {
+            "name": "submit",
+            "by": "preparer",
+            "after": [
+              "sign"
+            ],
+            "unless": [
+              [
+                {
+                  "fact": {
+                    "field": "channel",
+                    "equals": "online"
+                  }
+                }
+              ]
+            ]
+          },
+          {
+            "name": "issue",
+            "by": "office",
+            "after": [
+              "submit"
+            ],
+            "outcome": true
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "row": "6893-1",
+      "given": {
+        "bindings": {
+          "applicant": [
+            {
+              "kind": "person",
+              "key": "a1"
+            },
+            {
+              "kind": "person",
+              "key": "a2"
+            }
+          ],
+          "office": {
+            "kind": "office",
+            "key": "registry"
+          },
+          "preparer": {
+            "kind": "person",
+            "key": "preparer-1"
+          }
+        },
+        "records": [
+          {
+            "kind": "act",
+            "key": "request-1",
+            "step": "request"
+          },
+          {
+            "kind": "act",
+            "key": "sign-a1",
+            "step": "sign",
+            "identity": {
+              "kind": "person",
+              "key": "a1"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "items": [
+          {
+            "kind": "act_owed",
+            "step": "sign",
+            "identity": {
+              "key": "a2"
+            }
+          },
+          {
+            "kind": "act_blocked",
+            "step": "submit"
+          },
+          {
+            "kind": "act_blocked"
+          }
+        ]
+      }
+    },
+    {
+      "row": "6893-2",
+      "given": {
+        "bindings": {
+          "applicant": [
+            {
+              "kind": "person",
+              "key": "a1"
+            },
+            {
+              "kind": "person",
+              "key": "a2"
+            }
+          ],
+          "office": {
+            "kind": "office",
+            "key": "registry"
+          },
+          "preparer": {
+            "kind": "person",
+            "key": "preparer-1"
+          }
+        },
+        "records": [
+          {
+            "kind": "fact",
+            "key": "channel",
+            "field": "channel",
+            "value": "online"
+          },
+          {
+            "kind": "act",
+            "key": "request-1",
+            "step": "request"
+          },
+          {
+            "kind": "act",
+            "key": "sign-a1",
+            "step": "sign",
+            "identity": {
+              "kind": "person",
+              "key": "a1"
+            }
+          },
+          {
+            "kind": "act",
+            "key": "sign-a2",
+            "step": "sign",
+            "identity": {
+              "kind": "person",
+              "key": "a2"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "items": [
+          {
+            "kind": "act_owed",
+            "step": "issue",
+            "by": "office"
+          }
+        ]
+      }
+    },
+    {
+      "row": "6893-9",
+      "setup": [
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": "$document"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "joint-filing",
+                  "version": 2,
+                  "slots": [
+                    {
+                      "name": "preparer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "review",
+                      "by": "preparer",
+                      "outcome": true
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "joint-filing",
+            "version": 2,
+            "bindings": {
+              "preparer": {
+                "kind": "person",
+                "key": "preparer-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "steps": [
+                {
+                  "step": "review",
+                  "status": "owed"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "joint-filing",
+            "version": 1,
+            "bindings": {
+              "applicant": [
+                {
+                  "kind": "person",
+                  "key": "a1"
+                },
+                {
+                  "kind": "person",
+                  "key": "a2"
+                }
+              ],
+              "office": {
+                "kind": "office",
+                "key": "registry"
+              },
+              "preparer": {
+                "kind": "person",
+                "key": "preparer-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "joint-filing",
+                "version": 1,
+                "digest": "$prev.type.digest"
+              },
+              "steps": [
+                {
+                  "step": "request",
+                  "status": "owed"
+                },
+                {
+                  "step": "sign",
+                  "status": "blocked"
+                },
+                {
+                  "step": "submit",
+                  "status": "blocked"
+                },
+                {
+                  "step": "issue",
+                  "status": "blocked"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "waiting": [
+    {
+      "row": "6893-3",
+      "item": 4,
+      "reason": "Report an unknown validity requirement for the item and identify the applicant as its supplier."
+    },
+    {
+      "row": "6893-4",
+      "item": 4,
+      "reason": "Cite the invalid observation in the unmet requirement."
+    },
+    {
+      "row": "6893-5",
+      "item": 4,
+      "reason": "Infer the missing submission from the recorded offline outcome."
+    },
+    {
+      "row": "6893-6",
+      "item": 4,
+      "reason": "Keep the applicant and the office system as separate by and via groupings."
+    },
+    {
+      "row": "6893-7",
+      "item": 6,
+      "reason": "Render the contract with stable bytes, a digest per part and a source for every line."
+    },
+    {
+      "row": "6893-8",
+      "item": 7,
+      "reason": "Carry approvals forward for unchanged parts when a revised requirement is published."
+    },
+    {
+      "row": "6893-10",
+      "item": 8,
+      "reason": "Replay ten labelled operations and compare the repeatable aggregate counts."
+    },
+    {
+      "row": "6893-11",
+      "item": 8,
+      "reason": "Reject a replay predicate that reads its label kind and name the term."
+    },
+    {
+      "row": "6893-12",
+      "item": 9,
+      "reason": "Score the proposed online submission change before and after without publishing it."
+    },
+    {
+      "row": "6893-13",
+      "item": 9,
+      "reason": "Publish the approved proposal, identify parts needing approval and retain the first scoreboard."
+    },
+    {
+      "row": "6893-14",
+      "item": 10,
+      "reason": "Trace the four records of an untyped operation without exposing identities or values."
+    },
+    {
+      "row": "6893-15",
+      "item": 10,
+      "reason": "Bind a previously untyped operation, report its departures and keep its earlier records."
+    },
+    {
+      "row": "6893-16",
+      "item": 8,
+      "reason": "Aggregate departures by descending count without instance content."
+    }
+  ]
+}

@@ -7,10 +7,10 @@ fn attempt_log_capped_file_reports_drops_and_keeps_failure_rows() {
     let path = dir.path().join("first.ndjson");
     let mut sink = AppendSink::new();
     sink.set_target(File::create(&path).unwrap());
-    let dropped = AtomicU64::new(0);
-    let mut last_summary = 0;
+    let dropped = DropCounts::new();
+    let mut last_summary = DropSnapshot::default();
     let attempt = |db: &str| {
-        let mut event = QueuedEvent::new(WRITER_ATTEMPT_KIND, db);
+        let mut event = QueuedEvent::new(QueuedEventKind::WriterAttempt, db);
         event.ts_utc = "2026-01-01T00:00:00.000Z".into();
         event
     };
@@ -20,11 +20,18 @@ fn attempt_log_capped_file_reports_drops_and_keeps_failure_rows() {
     write_event(&mut sink, &dropped, attempt("db"));
     write_event(&mut sink, &dropped, attempt("longer-identity"));
     write_event(&mut sink, &dropped, attempt("db"));
-    write_event(&mut sink, &dropped, QueuedEvent::new("slow_write", "db"));
+    write_event(
+        &mut sink,
+        &dropped,
+        QueuedEvent::new(QueuedEventKind::SlowWrite, "db"),
+    );
     write_drop_summary(&mut sink, &dropped, &mut last_summary);
     write_drop_summary(&mut sink, &dropped, &mut last_summary);
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
-    assert_eq!(last_summary, 2);
+    assert_eq!(
+        dropped.snapshot()[QueuedEventKind::WriterAttempt as usize],
+        2
+    );
+    assert_eq!(last_summary, dropped.snapshot());
 
     let content = std::fs::read_to_string(&path).unwrap();
     let rows: Vec<serde_json::Value> = content
@@ -32,10 +39,14 @@ fn attempt_log_capped_file_reports_drops_and_keeps_failure_rows() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0]["kind"], WRITER_ATTEMPT_KIND);
+    assert_eq!(rows[0]["kind"], "writer_attempt");
     assert_eq!(rows[1]["kind"], "slow_write");
     assert_eq!(rows[2]["kind"], "sink_error_summary");
     assert_eq!(rows[2]["error"], "sink drops since last summary: 2");
+    assert_eq!(
+        rows[2]["dropped_by_kind"],
+        serde_json::json!({"writer_attempt": 2})
+    );
 
     let next_path = dir.path().join("next.ndjson");
     sink.set_target(File::create(&next_path).unwrap());
@@ -44,7 +55,7 @@ fn attempt_log_capped_file_reports_drops_and_keeps_failure_rows() {
         std::fs::read_to_string(next_path).unwrap(),
         attempt("db").into_line()
     );
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(dropped.snapshot(), last_summary);
 }
 
 #[test]
@@ -56,11 +67,16 @@ fn disconnected_writer_drains_and_reports_cap_drops_before_first_heartbeat() {
     sink.attempt_bytes_remaining = 1;
 
     let (sender, receiver) = mpsc::sync_channel(3);
-    for kind in [WRITER_ATTEMPT_KIND, WRITER_ATTEMPT_KIND, "slow_write"] {
-        sender.send(QueuedEvent::new(kind, "db")).unwrap();
+    let dropped = Arc::new(DropCounts::new());
+    let handle = SinkHandle::new(sender, Arc::clone(&dropped));
+    for kind in [
+        QueuedEventKind::WriterAttempt,
+        QueuedEventKind::WriterAttempt,
+        QueuedEventKind::SlowWrite,
+    ] {
+        handle.enqueue(QueuedEvent::new(kind, "db"));
     }
-    drop(sender);
-    let dropped = AtomicU64::new(0);
+    drop(handle);
     drain_writer_events(sink, receiver, dir.path(), "db", &dropped, Duration::MAX);
 
     let content = std::fs::read_to_string(path).unwrap();
@@ -68,12 +84,18 @@ fn disconnected_writer_drains_and_reports_cap_drops_before_first_heartbeat() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    let mut expected = DropSnapshot::default();
+    expected[QueuedEventKind::WriterAttempt as usize] = 2;
+    assert_eq!(dropped.snapshot(), expected);
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["kind"], "startup");
     assert_eq!(rows[1]["kind"], "slow_write");
     assert_eq!(rows[2]["kind"], "sink_error_summary");
     assert_eq!(rows[2]["error"], "sink drops since last summary: 2");
+    assert_eq!(
+        rows[2]["dropped_by_kind"],
+        serde_json::json!({"writer_attempt": 2})
+    );
 }
 
 #[test]
@@ -222,7 +244,8 @@ fn slow_write_line_carries_elapsed_and_depth_and_omits_inapplicable_fields() {
         labels: vec!["resolve_prefix".to_string()],
         labels_truncated: Some(2),
     };
-    let line = QueuedEvent::with_writer_stages("slow_write", "test-db", &stages).into_line();
+    let line =
+        QueuedEvent::with_writer_stages(QueuedEventKind::SlowWrite, "test-db", &stages).into_line();
     let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(parsed["kind"], "slow_write");
     assert_eq!(parsed["elapsed_ms"], 1234);
@@ -268,27 +291,77 @@ fn truncate_error_respects_utf8_char_boundaries() {
     assert!(truncated.is_char_boundary(truncated.len() - "...(truncated)".len()));
 }
 
-/// `enqueue` (the whole of what a caller-path emission does) never
-/// blocks on a full channel — it drops the event and counts it. No
-/// `SINK`/`OnceLock`/thread involved, so this is deterministic.
 #[test]
 fn enqueue_drops_and_counts_on_full_channel() {
-    let (sender, _receiver) = mpsc::sync_channel::<QueuedEvent>(1);
-    let dropped = AtomicU64::new(0);
+    let (sender, _receiver) = mpsc::sync_channel(1);
+    let dropped = Arc::new(DropCounts::new());
+    let handle = SinkHandle::new(sender, dropped.clone());
+    let kind = QueuedEventKind::Timeout;
     let make_event = || {
-        let mut event = QueuedEvent::with_error("timeout", "test-db", "boom");
+        let mut event = QueuedEvent::with_error(kind, "test-db", "boom");
         event.site = Some(Site::PoolAdmission.as_str());
         event.timeout_ms = Some(5);
         event
     };
 
-    enqueue(&sender, &dropped, make_event());
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    handle.enqueue(make_event());
+    assert_eq!(dropped.snapshot(), DropSnapshot::default());
 
     // Channel capacity is 1 and nothing has drained it yet, so this
     // second enqueue must be dropped rather than block.
-    enqueue(&sender, &dropped, make_event());
-    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    handle.enqueue(make_event());
+    assert_eq!(dropped.snapshot()[kind as usize], 1);
+
+    let attempt = QueuedEventKind::WriterAttempt;
+    handle.enqueue(QueuedEvent::new(attempt, "test-db"));
+    assert_eq!(dropped.snapshot()[attempt as usize], 1);
+    assert_eq!(
+        handle.attempt_slots.load(Ordering::Relaxed),
+        ATTEMPT_QUEUE_CAPACITY
+    );
+}
+
+#[test]
+fn queued_event_kind_slots_match_discriminants() {
+    for (slot, kind) in QueuedEventKind::ALL.into_iter().enumerate() {
+        assert_eq!(kind as usize, slot, "{kind:?}");
+    }
+}
+
+#[test]
+fn full_attempt_share_leaves_failure_capacity_in_fifo_order() {
+    let attempt_share = QUEUE_CAPACITY - 256;
+    let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+    let dropped = Arc::new(DropCounts::new());
+    let handle = SinkHandle::new(sender, dropped.clone());
+    let attempt = QueuedEventKind::WriterAttempt;
+    let timeout = QueuedEventKind::Timeout;
+    let slow_write = QueuedEventKind::SlowWrite;
+    for _ in 0..attempt_share {
+        handle.enqueue(QueuedEvent::new(attempt, "primary"));
+    }
+    handle.enqueue(QueuedEvent::new(attempt, "dropped-attempt"));
+    for _ in attempt_share..QUEUE_CAPACITY {
+        handle.enqueue(QueuedEvent::new(timeout, "primary"));
+    }
+    handle.enqueue(QueuedEvent::new(slow_write, "dropped-failure"));
+
+    assert_eq!(receiver.try_recv().unwrap().take_event().kind, attempt);
+    handle.enqueue(QueuedEvent::new(attempt, "accepted-after-dequeue"));
+    for _ in 1..attempt_share {
+        assert_eq!(receiver.try_recv().unwrap().take_event().kind, attempt);
+    }
+    for _ in attempt_share..QUEUE_CAPACITY {
+        assert_eq!(receiver.try_recv().unwrap().take_event().kind, timeout);
+    }
+    let last = receiver.try_recv().unwrap().take_event();
+    assert_eq!(last.kind, attempt);
+    assert_eq!(last.db, "accepted-after-dequeue");
+    assert!(receiver.try_recv().is_err());
+    let mut expected = DropSnapshot::default();
+    expected[attempt as usize] = 1;
+    expected[slow_write as usize] = 1;
+    assert_eq!(dropped.snapshot(), expected);
 }
 
 /// A short write (partial acceptance) is TERMINAL for the sink instance
@@ -404,6 +477,50 @@ fn append_sink_hard_error_is_recoverable_not_poisoned() {
     assert!(sink.write_line("second line\n"));
 }
 
+#[test]
+fn loss_summary_recovers_pending_kinds_once_after_reopen() {
+    let already_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let target = || ErrorOnceThenOk {
+        already_failed: already_failed.clone(),
+        written: Vec::new(),
+    };
+    let mut sink = AppendSink::new();
+    sink.set_target(target());
+    let dropped = DropCounts::new();
+    let mut last_summary = DropSnapshot::default();
+    dropped.increment(QueuedEventKind::WriterAttempt);
+    dropped.increment(QueuedEventKind::Timeout);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    assert!(!sink.is_open());
+    assert_eq!(last_summary, DropSnapshot::default());
+
+    dropped.increment(QueuedEventKind::WriterAttempt);
+    sink.set_target(target());
+    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    dropped.increment(QueuedEventKind::SlowWrite);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+
+    let written = sink.into_target().unwrap().written;
+    let rows: Vec<serde_json::Value> = std::str::from_utf8(&written)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["error"], "sink drops since last summary: 3");
+    assert_eq!(
+        rows[0]["dropped_by_kind"],
+        serde_json::json!({"writer_attempt": 2, "timeout": 1})
+    );
+    assert_eq!(rows[1]["error"], "sink drops since last summary: 1");
+    assert_eq!(
+        rows[1]["dropped_by_kind"],
+        serde_json::json!({"slow_write": 1})
+    );
+    assert_eq!(last_summary, dropped.snapshot());
+}
+
 /// A temporarily unwritable log directory must heal once it becomes
 /// writable — a permanent silent disable after one failed open is not
 /// acceptable behavior.
@@ -441,48 +558,46 @@ fn append_sink_recovers_after_transient_directory_failure() {
 /// under real concurrent load.
 #[test]
 fn concurrent_enqueue_then_single_threaded_drain_produces_intact_lines() {
-    let (sender, receiver) = mpsc::sync_channel::<QueuedEvent>(QUEUE_CAPACITY);
-    let dropped = Arc::new(AtomicU64::new(0));
+    let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+    let dropped = Arc::new(DropCounts::new());
+    let handle = Arc::new(SinkHandle::new(sender, dropped.clone()));
+    let kind = QueuedEventKind::Timeout;
 
     const THREADS: usize = 64;
     let handles: Vec<_> = (0..THREADS)
         .map(|i| {
-            let sender = sender.clone();
-            let dropped = Arc::clone(&dropped);
+            let handle = handle.clone();
             thread::spawn(move || {
-                let mut event = QueuedEvent::with_error(
-                    "timeout",
-                    "concurrent-test",
-                    &format!("contention-{i}"),
-                );
+                let mut event =
+                    QueuedEvent::with_error(kind, "concurrent-test", &format!("contention-{i}"));
                 event.site = Some(Site::StandaloneGraph.as_str());
                 event.timeout_ms = Some(i as u64);
-                enqueue(&sender, &dropped, event);
+                handle.enqueue(event);
             })
         })
         .collect();
     for h in handles {
         h.join().unwrap();
     }
-    drop(sender);
+    drop(handle);
 
     let mut sink = AppendSink::<Vec<u8>>::new();
     sink.set_target(Vec::new());
     let mut written_lines = 0usize;
     while let Ok(event) = receiver.try_recv() {
-        let line = event.into_line();
+        let line = event.take_event().into_line();
         if sink.write_line(&line) {
             written_lines += 1;
         }
     }
 
     assert_eq!(
-        written_lines + dropped.load(Ordering::Relaxed) as usize,
+        written_lines + dropped.snapshot()[kind as usize] as usize,
         THREADS,
         "every enqueue must be either written or counted as dropped"
     );
     assert_eq!(
-        dropped.load(Ordering::Relaxed),
+        dropped.snapshot()[kind as usize],
         0,
         "queue capacity exceeds THREADS"
     );
@@ -535,7 +650,7 @@ fn sqlite_full_escalation_has_its_own_event_kind() {
     );
     assert!(is_sqlite_full(&wrapped));
     let event = sqlite_full_event("test.db", &wrapped);
-    assert_eq!(event.kind, "sqlite_full");
+    assert_eq!(event.kind, QueuedEventKind::SqliteFull);
     assert_eq!(event.site, None);
     assert_eq!(event.timeout_ms, None);
 
@@ -592,7 +707,7 @@ fn writer_attempt_sequence_is_per_sink_and_unrouted_attempts_take_none() {
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .filter(|row| row["kind"] == WRITER_ATTEMPT_KIND && row["db"] == db)
+                .filter(|row| row["kind"] == "writer_attempt" && row["db"] == db)
                 .filter_map(|row| row["attempt_seq"].as_u64())
                 .collect();
             if seqs.len() >= 2 || std::time::Instant::now() >= deadline {

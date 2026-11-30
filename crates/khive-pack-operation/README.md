@@ -5,6 +5,8 @@ what takes part, one identity or many), its steps (which slot acts, after which 
 every identity of a repeating slot must act or one is enough) and the rules that ask or skip a
 step on recorded facts and on other steps. Each step is published as its own step type, and the
 operation type pins each one by digest.
+Versions, including step-type pins and the source order, take JSON integers, while rule conditions
+keep `1` and `1.0` distinct in the definition digest.
 
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
@@ -13,9 +15,20 @@ removed, and a caller key makes a retry land once. One `operation.record` call t
 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused
 (`too_many_items`, `fact_value_too_large`) and records nothing.
 
+An operation type may declare the facts it takes (`facts: [{field, slot?, json_type}]`): a loaded
+field by its canonical name, about the operation or about the identity bound to a slot, and the
+JSON type of its value (`string`, `number`, `boolean`, `object` or `array`). `operation.record`
+then refuses a fact about any other field or subject (`unknown_fact_field`) and a value of
+another JSON type, `null` included (`fact_json_type_mismatch`), and writes nothing of the call.
+`operation.define` refuses such a type when its rules, requirements or steps read or write a fact
+it does not declare. A field name matches exactly as declared. A type without `facts` takes a
+fact about any field.
+
 `operation.frontier` reads, as of a time, every act owed now and who supplies it, every act
 blocked and what it waits on, and every required slot nobody has bound yet, grouped by
 supplier. A step every rule skips is bypassed, and the steps after it wait on what it waited on.
+An act on a step whose required slot nobody has bound is refused as `act_slot_unbound`; a
+binding earlier in the same call counts.
 
 A slot may name the kind and role of what fills it, with an optional qualifier, or be defined by
 a relation to another slot (`defined_by: {relation, slot}`), such as the party that owns what is

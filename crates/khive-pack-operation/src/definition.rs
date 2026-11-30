@@ -263,6 +263,90 @@ pub(crate) struct StepTerm {
     pub done: bool,
 }
 
+/// The JSON type a declared fact's value must have (ADR-222 A4.1). `number` covers integers
+/// and fractions alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JsonType {
+    String,
+    Number,
+    Boolean,
+    Object,
+    Array,
+}
+
+impl JsonType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Object => "object",
+            Self::Array => "array",
+        }
+    }
+}
+
+/// The JSON type of a value as a word, `null` included.
+pub(crate) fn json_type_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// A fact an operation type takes (ADR-222 A4.1): a loaded field, about the operation or about
+/// the identity bound to `slot`, whose value has `json_type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FactField {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    pub json_type: JsonType,
+}
+
+impl FactField {
+    pub fn subject(&self) -> String {
+        about_slot(self.slot.as_deref())
+    }
+
+    /// Refuses a value whose JSON type is not the declared one; `key` names the record item.
+    pub fn check_value(&self, key: &str, value: &Value) -> Result<(), Refusal> {
+        let given = json_type_of(value);
+        if given == self.json_type.as_str() {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            "fact_json_type_mismatch",
+            format!(
+                "{key}: {} about {} is declared as {}, but the value given is {given}",
+                self.field,
+                self.subject(),
+                self.json_type.as_str()
+            ),
+        ))
+    }
+}
+
+/// The subjects `facts` declares `field` about, as words for a refusal.
+pub(crate) fn declared_subjects(facts: &[FactField], field: &str) -> String {
+    let subjects: Vec<String> = facts
+        .iter()
+        .filter(|fact| fact.field == field)
+        .map(FactField::subject)
+        .collect();
+    subjects.join(" and ")
+}
+
+fn about_slot(slot: Option<&str>) -> String {
+    slot.map_or_else(|| "the operation".to_owned(), |slot| format!("slot {slot}"))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocumentInput {
@@ -412,6 +496,8 @@ struct TypeInput {
     requirements: Vec<RequirementInput>,
     #[serde(default)]
     reopens: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    facts: Option<Vec<FactField>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -529,6 +615,11 @@ pub(crate) struct OperationType {
     pub requirements: Vec<TypeRequirement>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reopens: BTreeMap<String, Vec<String>>,
+    /// The facts the type takes (ADR-222 A4.1). Absent when not given, and then `record`
+    /// takes a fact about any field; absent from the stored bytes then, so a type published
+    /// before it keeps its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<Vec<FactField>>,
 }
 
 impl OperationType {
@@ -756,11 +847,22 @@ pub(crate) fn compile_document(
     })
 }
 
+fn check_version_number(source: &Value, owner: &str) -> Result<(), Refusal> {
+    if source.get("version").is_some_and(Value::is_f64) {
+        return Err(Refusal::new(
+            "invalid_document",
+            format!("{owner}.version must be written as a JSON integer"),
+        ));
+    }
+    Ok(())
+}
+
 /// A source order: a version and the places in order. Two places that fold to one name are
 /// refused as a duplicate; otherwise a place is matched to a forms pack document type id
 /// exactly, and that each place is loaded is checked against the forms pack before anything
 /// is written.
 fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal> {
+    check_version_number(source, "source_order")?;
     let order: SourceOrder = serde_json::from_value(source.clone())
         .map_err(|e| Refusal::new("invalid_document", format!("source_order: {e}")))?;
     if order.version < 1 {
@@ -810,6 +912,7 @@ fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal
 /// A step type published on its own. Its `by` and the slots its values are about are slot
 /// names; an operation type that pins it must declare them.
 fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
+    check_version_number(source, "step_types[]")?;
     let input: StepTypeInput = serde_json::from_value(source.clone())
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
     check_name("step type id", &input.id)?;
@@ -1510,6 +1613,24 @@ fn each_field_name(document: &mut Value, visit: &mut dyn FnMut(&mut Value, bool)
             }
         }
     }
+    // A declared fact names a loaded field (ADR-222 A4.1).
+    let types = document
+        .get_mut("operation_types")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten();
+    for type_ in types {
+        let entries = type_
+            .get_mut("facts")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten();
+        for entry in entries {
+            if let Some(name) = entry.get_mut("field") {
+                visit(name, false);
+            }
+        }
+    }
 }
 
 /// The field names a document's requirements and products give, as written.
@@ -1663,7 +1784,119 @@ fn compile_requirement(
     })
 }
 
+/// The facts a type declares (ADR-222 A4.1), and every fact the type itself reads or writes
+/// found among them (A4.3): the fact terms of its rules, those its steps' `activated_by` and
+/// `unless` compile to included, the fact terms of its requirements, and what its steps, pinned
+/// ones included, require and produce. A field matches by its exact name, as the frontier
+/// reads it.
+fn check_facts(
+    scope: &Scope<'_>,
+    facts: &[FactField],
+    rules: &[Rule],
+    requirements: &[TypeRequirement],
+    specs: &[StepSpec],
+) -> Result<(), Refusal> {
+    let type_id = scope.type_id;
+    if facts.is_empty() {
+        return Err(Refusal::new(
+            "invalid_document",
+            format!("{type_id}: facts is empty; leave it out to take a fact about any field"),
+        ));
+    }
+    let mut declared = BTreeSet::new();
+    for fact in facts {
+        if fact.field.trim().is_empty() {
+            return Err(Refusal::new(
+                "invalid_document",
+                format!("{type_id}: a facts entry names no field"),
+            ));
+        }
+        if let Some(slot) = &fact.slot {
+            if !scope.slots.contains_key(slot.as_str()) {
+                return Err(Refusal::new(
+                    "unknown_slot",
+                    format!(
+                        "{type_id}: facts declares {} about slot {slot}, which the type does not declare",
+                        fact.field
+                    ),
+                ));
+            }
+        }
+        if !declared.insert((fact.field.as_str(), fact.slot.as_deref())) {
+            return Err(Refusal::new(
+                "duplicate_fact",
+                format!(
+                    "{type_id}: facts declares {} about {} twice",
+                    fact.field,
+                    fact.subject()
+                ),
+            ));
+        }
+    }
+    let check = |place: &str, field: &str, slot: Option<&str>| -> Result<(), Refusal> {
+        if facts
+            .iter()
+            .any(|fact| fact.field == field && fact.slot.as_deref() == slot)
+        {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            "unknown_fact_field",
+            format!(
+                "{type_id}: {place} {field} about {}, which facts does not declare",
+                about_slot(slot)
+            ),
+        ))
+    };
+    for rule in rules {
+        let place = format!("a rule on step {} reads", rule.step);
+        for term in rule.when.iter().chain(&rule.unless).flatten() {
+            if let Term::Fact(fact) = term {
+                check(&place, &fact.field, fact.slot.as_deref())?;
+            }
+        }
+    }
+    for requirement in requirements {
+        let place = format!("requirement {} reads", requirement.name);
+        for term in &requirement.holds {
+            if let Term::Fact(fact) = term {
+                check(&place, &fact.field, fact.slot.as_deref())?;
+            }
+        }
+    }
+    for step in specs {
+        let named = match &step.pinned {
+            Some(pinned) => format!(
+                "step {} (step type {} v{})",
+                step.name, pinned.id, pinned.version
+            ),
+            None => format!("step {}", step.name),
+        };
+        for need in &step.requires {
+            check(
+                &format!("{named} requires"),
+                &need.field,
+                need.slot.as_deref(),
+            )?;
+        }
+        for made in &step.produces {
+            check(
+                &format!("{named} produces"),
+                &made.field,
+                made.slot.as_deref(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refusal> {
+    check_version_number(source, "operation_types[]")?;
+    if let Some(steps) = source.get("steps").and_then(Value::as_array) {
+        for pin in steps.iter().filter_map(|step| step.get("step_type")) {
+            check_version_number(pin, "operation_types[].steps[].step_type")?;
+        }
+    }
     let mut input: TypeInput = serde_json::from_value(source.clone())
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
     check_name("operation type id", &input.id)?;
@@ -1996,6 +2229,9 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             ));
         }
     }
+    if let Some(facts) = &input.facts {
+        check_facts(&scope, facts, &rules, &requirements, &specs)?;
+    }
 
     let order: Vec<&str> = specs.iter().map(|step| step.name.as_str()).collect();
     let mut after_edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -2141,6 +2377,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         checks: input.checks.clone(),
         requirements,
         reopens: input.reopens.clone(),
+        facts: input.facts.clone(),
     };
     let value = serde_json::to_value(&definition)
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
@@ -2287,6 +2524,61 @@ mod tests {
             &json!({"step_types": step_types, "operation_types": operation_types}),
             &Available::new(),
         )
+    }
+
+    #[test]
+    fn definition_versions_require_integer_number_forms() {
+        let mut operation = base();
+        operation["version"] = json!(1.0);
+        let mut step = sign_v1();
+        step["version"] = json!(1.0);
+        let pinned = pinning("filing", json!({"id": "sign", "version": 1.0}));
+        for (field, document) in [
+            (
+                "operation_types[].version",
+                json!({"operation_types": [operation]}),
+            ),
+            ("step_types[].version", json!({"step_types": [step]})),
+            (
+                "operation_types[].steps[].step_type.version",
+                json!({"operation_types": [pinned]}),
+            ),
+            (
+                "source_order.version",
+                json!({"source_order": {"version": 1.0, "places": ["office"]}}),
+            ),
+        ] {
+            let refusal = compile_document(&document, &Available::new()).expect_err(field);
+            assert_eq!(refusal.code, "invalid_document");
+            assert_eq!(
+                refusal.message,
+                format!("{field} must be written as a JSON integer")
+            );
+        }
+
+        let document = json!({
+            "step_types": [sign_v1()],
+            "operation_types": [pinning("filing", json!({"id": "sign", "version": 1}))],
+            "source_order": {"version": 1, "places": ["office"]},
+        });
+        compile_document(&document, &Available::new()).expect("integer versions compile");
+    }
+
+    #[test]
+    fn rule_condition_numbers_keep_their_form_in_the_definition_digest() {
+        let build = |value| {
+            let mut operation = base();
+            operation["steps"][1]["unless"] =
+                json!([[{"fact": {"field": "copies", "equals": value}}]]);
+            one(operation).expect("condition compiles").operation_type
+        };
+        let integer = build(json!(1));
+        let decimal = build(json!(1.0));
+        let bytes: Value = serde_json::from_slice(&decimal.bytes).expect("published definition");
+        let value = &bytes["rules"][0]["when"][0][0]["fact"]["equals"];
+        assert_eq!(value.to_string(), "1.0");
+        assert_eq!(decimal.digest, digest(&decimal.bytes));
+        assert_ne!(decimal.digest, integer.digest);
     }
 
     #[test]

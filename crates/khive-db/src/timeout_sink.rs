@@ -75,6 +75,10 @@
 //! can still be written. Graceful close drains the queue, then attempts to
 //! write a summary of any drops since the last summary.
 //!
+//! Attempt rows can occupy at most 768 of the 1024 FIFO slots. Other rows
+//! can use the whole queue. Each loss summary gives the total and counts
+//! by row kind in `dropped_by_kind` since the last successful summary write.
+//!
 //! Regular sink files in the same directory share a 256 MiB limit. The
 //! writer prunes the oldest rotated files first, using modification time.
 //! When the live files leave too little room, the sink drops the row and
@@ -98,10 +102,11 @@
 //! one operation) contributes best-effort rows only: a timeout event it hits
 //! right before exit may never make it to disk.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread;
@@ -128,6 +133,7 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Bounded capacity of the caller → writer-thread event channel. A caller
 /// never blocks on this: a full channel just drops the event (counted).
 const QUEUE_CAPACITY: usize = 1024;
+const ATTEMPT_QUEUE_CAPACITY: usize = QUEUE_CAPACITY * 3 / 4;
 
 const WRITER_ATTEMPT_BYTES_PER_OPEN: usize = 64 * 1024 * 1024;
 
@@ -197,9 +203,6 @@ pub(crate) fn slow_write_threshold() -> Option<Duration> {
 /// once per spawned `WriterTask` handle. Meant for load measurement: it turns
 /// the sink into a write log, so it stays off by default.
 const WRITER_ATTEMPT_LOG_ENV: &str = "KHIVE_WRITER_ATTEMPT_LOG";
-
-/// Row kind of a per-attempt record.
-pub(crate) const WRITER_ATTEMPT_KIND: &str = "writer_attempt";
 
 /// Resolve the per-attempt mode: on when [`WRITER_ATTEMPT_LOG_ENV`] parses to
 /// a non-zero integer.
@@ -359,6 +362,70 @@ impl Site {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueuedEventKind {
+    Timeout,
+    QueueSaturation,
+    WriterTaskRetirement,
+    WriterGuardDrop,
+    SqliteFull,
+    DirectRouteViolation,
+    SlowWrite,
+    WriterAttempt,
+}
+
+impl QueuedEventKind {
+    const ALL: [Self; 8] = [
+        Self::Timeout,
+        Self::QueueSaturation,
+        Self::WriterTaskRetirement,
+        Self::WriterGuardDrop,
+        Self::SqliteFull,
+        Self::DirectRouteViolation,
+        Self::SlowWrite,
+        Self::WriterAttempt,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::QueueSaturation => "queue_saturation",
+            Self::WriterTaskRetirement => "writer_task_retirement",
+            Self::WriterGuardDrop => "writer_guard_drop",
+            Self::SqliteFull => "sqlite_full",
+            Self::DirectRouteViolation => "direct_route_violation",
+            Self::SlowWrite => "slow_write",
+            Self::WriterAttempt => "writer_attempt",
+        }
+    }
+}
+
+type DropSnapshot = [u64; QueuedEventKind::ALL.len()];
+
+struct DropCounts([AtomicU64; QueuedEventKind::ALL.len()]);
+
+impl DropCounts {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; QueuedEventKind::ALL.len()])
+    }
+
+    fn increment(&self, kind: QueuedEventKind) {
+        self.0[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn transfer_to(&self, target: &Self) {
+        for (source, target) in self.0.iter().zip(&target.0) {
+            if source.load(Ordering::Relaxed) != 0 {
+                target.fetch_add(source.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> DropSnapshot {
+        std::array::from_fn(|index| self.0[index].load(Ordering::Relaxed))
+    }
+}
+
 /// A fully-formatted sink event, ready to hand off to the writer thread.
 /// Built entirely on the caller's thread (no I/O) and pushed through a
 /// bounded channel — this is the only thing a database caller path ever
@@ -380,7 +447,7 @@ impl Site {
 /// `labels` array naming the statements the writer ran).
 struct QueuedEvent {
     ts_utc: String,
-    kind: &'static str,
+    kind: QueuedEventKind,
     db: String,
     site: Option<&'static str>,
     phase: Option<&'static str>,
@@ -394,7 +461,7 @@ struct QueuedEvent {
 }
 
 impl QueuedEvent {
-    fn new(kind: &'static str, db: &str) -> Self {
+    fn new(kind: QueuedEventKind, db: &str) -> Self {
         Self {
             ts_utc: now_rfc3339(),
             kind,
@@ -411,14 +478,14 @@ impl QueuedEvent {
         }
     }
 
-    fn with_error(kind: &'static str, db: &str, error: &str) -> Self {
+    fn with_error(kind: QueuedEventKind, db: &str, error: &str) -> Self {
         let mut event = Self::new(kind, db);
         event.error = Some(truncate_error(error, MAX_ERROR_BYTES));
         event
     }
 
     fn with_writer_stages(
-        kind: &'static str,
+        kind: QueuedEventKind,
         db: &str,
         stages: &crate::writer_task::WriterStageObservation,
     ) -> Self {
@@ -461,7 +528,7 @@ impl QueuedEvent {
             writer_stages,
             labels,
             attempt,
-            ..EventRecord::new(ts_utc, kind, &db)
+            ..EventRecord::new(ts_utc, kind.as_str(), &db)
         }
         .into_line()
     }
@@ -503,19 +570,84 @@ struct WriterStageFields {
     total_micros: u64,
 }
 
+struct AttemptSlot(Arc<AtomicUsize>);
+
+impl AttemptSlot {
+    fn try_reserve(available: &Arc<AtomicUsize>) -> Option<Self> {
+        available
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |slots| {
+                slots.checked_sub(1)
+            })
+            .ok()?;
+        Some(Self(Arc::clone(available)))
+    }
+}
+
+impl Drop for AttemptSlot {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct QueueEntry {
+    event: QueuedEvent,
+    attempt_slot: Option<AttemptSlot>,
+}
+
+impl QueueEntry {
+    fn take_event(self) -> QueuedEvent {
+        drop(self.attempt_slot);
+        self.event
+    }
+}
+
 /// Handle to one resolved directory's writer-thread inbox.
 struct SinkHandle {
-    sender: SyncSender<QueuedEvent>,
-    /// Shared with the writer thread: incremented here on a full channel
-    /// (caller side) and there on a write/open failure (writer-thread side)
-    /// — one counter, reported via `sink_error_summary`.
-    dropped: Arc<AtomicU64>,
+    sender: SyncSender<QueueEntry>,
+    attempt_slots: Arc<AtomicUsize>,
+    dropped: Arc<DropCounts>,
     /// Sequence of `writer_attempt` rows offered to this sink, counted from 1
     /// after the `startup` row its writer thread writes. Taken once the row
     /// is routed here and before the enqueue, so a gap in one file's sequence
     /// is a row this sink was handed and did not write: a full channel or a
     /// failed write, both also counted in `dropped`.
     attempt_seq: AtomicU64,
+}
+
+impl SinkHandle {
+    fn new(sender: SyncSender<QueueEntry>, dropped: Arc<DropCounts>) -> Self {
+        Self {
+            sender,
+            attempt_slots: Arc::new(AtomicUsize::new(ATTEMPT_QUEUE_CAPACITY)),
+            dropped,
+            attempt_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn enqueue(&self, event: QueuedEvent) {
+        let kind = event.kind;
+        let attempt_slot = if kind == QueuedEventKind::WriterAttempt {
+            match AttemptSlot::try_reserve(&self.attempt_slots) {
+                Some(slot) => Some(slot),
+                None => {
+                    self.dropped.increment(kind);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if self
+            .sender
+            .try_send(QueueEntry {
+                event,
+                attempt_slot,
+            })
+            .is_err()
+        {
+            self.dropped.increment(kind);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -563,6 +695,8 @@ struct EventRecord<'a> {
     version: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sqlite: Option<SqliteIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dropped_by_kind: Option<BTreeMap<&'static str, u64>>,
 }
 
 impl<'a> EventRecord<'a> {
@@ -583,6 +717,7 @@ impl<'a> EventRecord<'a> {
             pid: None,
             version: None,
             sqlite: None,
+            dropped_by_kind: None,
         }
     }
 
@@ -673,16 +808,6 @@ fn truncate_error(s: &str, max_bytes: usize) -> String {
     let mut truncated = s[..end].to_string();
     truncated.push_str("...(truncated)");
     truncated
-}
-
-/// Push `event` onto `sender` without ever blocking. A full channel drops
-/// the event and increments `dropped` — the only failure mode a caller-side
-/// enqueue can have. Pulled out of [`emit_timeout`] so it is unit-testable
-/// against a bare channel, with no dependency on the routing registry.
-fn enqueue(sender: &SyncSender<QueuedEvent>, dropped: &AtomicU64, event: QueuedEvent) {
-    if sender.try_send(event).is_err() {
-        dropped.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 /// Generic append target with terminal-on-short-write semantics: a short
@@ -906,17 +1031,18 @@ fn retry_open_if_healthy(sink: &mut AppendSink<File>, dir: &Path) {
 /// they arrive (fsync'd — see module docs on why timeouts alone pay that
 /// cost), and emits a `heartbeat` row (plus, if anything has been dropped
 /// since the last one, a `sink_error_summary` row) every `heartbeat_interval`.
-fn write_event(sink: &mut AppendSink<File>, dropped: &AtomicU64, event: QueuedEvent) {
+fn write_event(sink: &mut AppendSink<File>, dropped: &DropCounts, event: QueuedEvent) {
+    let kind = event.kind;
     if !sink.is_open() {
-        dropped.fetch_add(1, Ordering::Relaxed);
+        dropped.increment(kind);
         return;
     }
-    let is_writer_attempt = event.kind == WRITER_ATTEMPT_KIND;
+    let is_writer_attempt = kind == QueuedEventKind::WriterAttempt;
     let line = event.into_line();
     if is_writer_attempt {
         if line.len() > sink.attempt_bytes_remaining {
             sink.attempt_bytes_remaining = 0;
-            dropped.fetch_add(1, Ordering::Relaxed);
+            dropped.increment(kind);
             return;
         }
         sink.attempt_bytes_remaining -= line.len();
@@ -932,7 +1058,7 @@ fn write_event(sink: &mut AppendSink<File>, dropped: &AtomicU64, event: QueuedEv
             sink.sync();
         }
     } else {
-        dropped.fetch_add(1, Ordering::Relaxed);
+        dropped.increment(kind);
     }
 }
 
@@ -947,9 +1073,9 @@ fn maybe_emit_heartbeat(
     sink: &mut AppendSink<File>,
     dir: &Path,
     db_identity: &str,
-    dropped: &AtomicU64,
+    dropped: &DropCounts,
     last_heartbeat: &mut Instant,
-    last_summary_dropped: &mut u64,
+    last_summary_dropped: &mut DropSnapshot,
     heartbeat_interval: Duration,
 ) {
     if last_heartbeat.elapsed() < heartbeat_interval {
@@ -966,19 +1092,27 @@ fn maybe_emit_heartbeat(
     write_drop_summary(sink, dropped, last_summary_dropped);
 }
 
-fn write_drop_summary(
-    sink: &mut AppendSink<File>,
-    dropped: &AtomicU64,
-    last_summary_dropped: &mut u64,
+fn write_drop_summary<W: Write>(
+    sink: &mut AppendSink<W>,
+    dropped: &DropCounts,
+    last_summary_dropped: &mut DropSnapshot,
 ) {
-    let current_dropped = dropped.load(Ordering::Relaxed);
-    if current_dropped > *last_summary_dropped {
-        let message = format!(
-            "sink drops since last summary: {}",
-            current_dropped - *last_summary_dropped
-        );
+    let current_dropped = dropped.snapshot();
+    if current_dropped != *last_summary_dropped {
+        let by_kind: BTreeMap<_, _> = QueuedEventKind::ALL
+            .into_iter()
+            .zip(current_dropped)
+            .zip(*last_summary_dropped)
+            .filter_map(|((kind, current), previous)| {
+                let delta = current.wrapping_sub(previous);
+                (delta != 0).then_some((kind.as_str(), delta))
+            })
+            .collect();
+        let total: u128 = by_kind.values().copied().map(u128::from).sum();
+        let message = format!("sink drops since last summary: {total}");
         let mut summary = EventRecord::new(now_rfc3339(), "sink_error_summary", "-");
         summary.error = Some(&message);
+        summary.dropped_by_kind = Some(by_kind);
         let summary = summary.into_line();
         if sink.write_line(&summary) {
             *last_summary_dropped = current_dropped;
@@ -988,10 +1122,10 @@ fn write_drop_summary(
 
 fn writer_thread_loop(
     go: Receiver<()>,
-    receiver: Receiver<QueuedEvent>,
+    receiver: Receiver<QueueEntry>,
     dir: PathBuf,
     db_identity: String,
-    dropped: Arc<AtomicU64>,
+    dropped: Arc<DropCounts>,
     heartbeat_interval: Duration,
 ) {
     // No filesystem effect without a published registry entry. Registration
@@ -1021,14 +1155,14 @@ fn writer_thread_loop(
 
 fn drain_writer_events(
     mut sink: AppendSink<File>,
-    receiver: Receiver<QueuedEvent>,
+    receiver: Receiver<QueueEntry>,
     dir: &Path,
     db_identity: &str,
-    dropped: &AtomicU64,
+    dropped: &DropCounts,
     heartbeat_interval: Duration,
 ) {
     let mut last_heartbeat = Instant::now();
-    let mut last_summary_dropped = 0u64;
+    let mut last_summary_dropped = DropSnapshot::default();
 
     sink.ensure_open(dir);
     if sink.is_open() {
@@ -1038,6 +1172,7 @@ fn drain_writer_events(
     loop {
         match receiver.recv_timeout(DRAIN_INTERVAL) {
             Ok(first) => {
+                let first = first.take_event();
                 retry_open_if_healthy(&mut sink, dir);
                 write_event(&mut sink, dropped, first);
                 maybe_emit_heartbeat(
@@ -1064,7 +1199,7 @@ fn drain_writer_events(
                 while drained_this_wakeup < DRAIN_BATCH_CAP {
                     match receiver.try_recv() {
                         Ok(event) => {
-                            write_event(&mut sink, dropped, event);
+                            write_event(&mut sink, dropped, event.take_event());
                             drained_this_wakeup += 1;
                             maybe_emit_heartbeat(
                                 &mut sink,
@@ -1191,13 +1326,14 @@ pub(crate) fn db_label(pool: &ConnectionPool) -> String {
 /// caller. A no-op if the sink was never initialized (no file-backed pool
 /// has booted yet in this process).
 pub(crate) fn emit_timeout(db: &str, site: Site, error: &str, timeout_ms: Option<u64>) {
-    let Some(handle) = lifecycle::route(db) else {
+    let kind = QueuedEventKind::Timeout;
+    let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
-    let mut event = QueuedEvent::with_error("timeout", db, error);
+    let mut event = QueuedEvent::with_error(kind, db, error);
     event.site = Some(site.as_str());
     event.timeout_ms = timeout_ms;
-    enqueue(&handle.sender, &handle.dropped, event);
+    handle.enqueue(event);
 }
 
 /// Record a writer timeout at the volume lease: the write waited out the guard
@@ -1205,14 +1341,15 @@ pub(crate) fn emit_timeout(db: &str, site: Site, error: &str, timeout_ms: Option
 /// the pool mutex stage, with `site` naming the lease and `phase` the capacity
 /// phase the caller received (`CapacityUnavailable { phase: LockContended }`).
 pub(crate) fn emit_lease_timeout(db: &str, error: &str, timeout_ms: u64) {
-    let Some(handle) = lifecycle::route(db) else {
+    let kind = QueuedEventKind::Timeout;
+    let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
-    let mut event = QueuedEvent::with_error("timeout", db, error);
+    let mut event = QueuedEvent::with_error(kind, db, error);
     event.site = Some(Site::VolumeLease.as_str());
     event.phase = Some(khive_storage::CapacityUnavailablePhase::LockContended.as_str());
     event.timeout_ms = Some(timeout_ms);
-    enqueue(&handle.sender, &handle.dropped, event);
+    handle.enqueue(event);
 }
 
 fn is_sqlite_full(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -1242,15 +1379,15 @@ pub(crate) fn maybe_emit_sqlite_full(db: &str, error: &(dyn std::error::Error + 
         let _ = sender.send(db.to_string());
     }
     tracing::error!(db, error = %error, "SQLite ran out of disk space during a write");
-    let Some(handle) = lifecycle::route(db) else {
+    let Some(handle) = lifecycle::route(db, QueuedEventKind::SqliteFull) else {
         return;
     };
     let event = sqlite_full_event(db, error);
-    enqueue(&handle.sender, &handle.dropped, event);
+    handle.enqueue(event);
 }
 
 fn sqlite_full_event(db: &str, error: &(dyn std::error::Error + 'static)) -> QueuedEvent {
-    let mut event = QueuedEvent::new("sqlite_full", db);
+    let mut event = QueuedEvent::new(QueuedEventKind::SqliteFull, db);
     event.error = Some(truncate_error(&error.to_string(), MAX_ERROR_BYTES));
     event
 }
@@ -1261,12 +1398,13 @@ fn sqlite_full_event(db: &str, error: &(dyn std::error::Error + 'static)) -> Que
 /// was never accepted (ADR-136 D1 gate 6a). Before this, `WriteQueueFull`
 /// reached the caller with no sink emission at all.
 pub(crate) fn emit_queue_saturation(db: &str, timeout_ms: u64) {
-    let Some(handle) = lifecycle::route(db) else {
+    let kind = QueuedEventKind::QueueSaturation;
+    let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
-    let mut event = QueuedEvent::new("queue_saturation", db);
+    let mut event = QueuedEvent::new(kind, db);
     event.timeout_ms = Some(timeout_ms);
-    enqueue(&handle.sender, &handle.dropped, event);
+    handle.enqueue(event);
 }
 
 /// Record a `writer_task_retirement` event: the `WriterTask` drain loop
@@ -1274,22 +1412,24 @@ pub(crate) fn emit_queue_saturation(db: &str, timeout_ms: u64) {
 /// permanently (ADR-136 D1 gate 6b). Before this, retirement was observable
 /// only through a `tracing::error!` line before the queue closed.
 pub(crate) fn emit_writer_task_retirement(db: &str, reason: &str) {
-    let Some(handle) = lifecycle::route(db) else {
+    let kind = QueuedEventKind::WriterTaskRetirement;
+    let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
-    let event = QueuedEvent::with_error("writer_task_retirement", db, reason);
-    enqueue(&handle.sender, &handle.dropped, event);
+    let event = QueuedEvent::with_error(kind, db, reason);
+    handle.enqueue(event);
 }
 
 /// Record a pooled writer guard released inside a transaction, which its drop
 /// then settled. `outcome` says whether the rollback restored autocommit or the
 /// writer was retired.
 pub(crate) fn emit_writer_guard_drop(db: &str, outcome: &str) {
-    let Some(handle) = lifecycle::route(db) else {
+    let kind = QueuedEventKind::WriterGuardDrop;
+    let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
-    let event = QueuedEvent::with_error("writer_guard_drop", db, outcome);
-    enqueue(&handle.sender, &handle.dropped, event);
+    let event = QueuedEvent::with_error(kind, db, outcome);
+    handle.enqueue(event);
 }
 
 #[cfg(test)]
@@ -1406,12 +1546,13 @@ pub(crate) fn emit_direct_route_violation(db: &str, site: Site) {
             events.push((db.to_owned(), site));
         }
     });
-    let Some(handle) = lifecycle::route(db) else {
+    let kind = QueuedEventKind::DirectRouteViolation;
+    let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
-    let mut event = QueuedEvent::new("direct_route_violation", db);
+    let mut event = QueuedEvent::new(kind, db);
     event.site = Some(site.as_str());
-    enqueue(&handle.sender, &handle.dropped, event);
+    handle.enqueue(event);
 }
 
 /// Record a `slow_write` event: a queued write whose whole request span met
@@ -1422,11 +1563,12 @@ pub(crate) fn emit_direct_route_violation(db: &str, site: Site) {
 pub(crate) fn emit_slow_write(db: &str, stages: &crate::writer_task::WriterStageObservation) {
     #[cfg(test)]
     record_slow_write_capture(db, slow_write_labels_from(stages));
-    let Some(handle) = lifecycle::route(db) else {
+    let kind = QueuedEventKind::SlowWrite;
+    let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
-    let event = QueuedEvent::with_writer_stages("slow_write", db, stages);
-    enqueue(&handle.sender, &handle.dropped, event);
+    let event = QueuedEvent::with_writer_stages(kind, db, stages);
+    handle.enqueue(event);
 }
 
 /// What one writer attempt did, beside its stage intervals.
@@ -1438,19 +1580,20 @@ pub(crate) struct WriterAttempt {
 }
 
 /// Record a `writer_attempt` row for one completed writer-task attempt, in
-/// per-attempt mode. Same non-blocking enqueue as every other row: a full
-/// channel drops the row and counts it, and the sequence number it already
-/// took leaves a gap. An attempt with no sink route takes no number.
+/// per-attempt mode. A drop at the attempt capacity or the overall channel
+/// capacity is counted and leaves a sequence gap. An attempt with no sink
+/// route takes no number.
 pub(crate) fn emit_writer_attempt(
     db: &str,
     stages: &crate::writer_task::WriterStageObservation,
     attempt: WriterAttempt,
 ) {
-    let Some(handle) = lifecycle::route(db) else {
+    let kind = QueuedEventKind::WriterAttempt;
+    let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
     let attempt_seq = handle.attempt_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut event = QueuedEvent::with_writer_stages(WRITER_ATTEMPT_KIND, db, stages);
+    let mut event = QueuedEvent::with_writer_stages(kind, db, stages);
     event.attempt = Some(WriterAttemptFields {
         attempt_seq,
         request_id: attempt.request_id,
@@ -1458,7 +1601,7 @@ pub(crate) fn emit_writer_attempt(
         rows_changed: attempt.rows_changed,
         top_level: attempt.top_level,
     });
-    enqueue(&handle.sender, &handle.dropped, event);
+    handle.enqueue(event);
 }
 
 /// The bounded labels the sink would write for `stages`, for tests that

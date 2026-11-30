@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use khive_types::EdgeRelation;
+use khive_types::{to_snake_case, EdgeRelation};
 
 use crate::{
     DependencyKind, EntityIntent, ExtractError, Extractor, LinkIntent, OntologySpec, OperationPlan,
@@ -99,17 +99,18 @@ fn parent_projection<'a>(
 ) -> Option<(&'a str, &'a str)> {
     let (parent, leaf) = declaration.name.rsplit_once('.')?;
     let suffix = leaf.strip_prefix("to")?;
-    if suffix.is_empty() || declaration.kind != "def" {
+    if suffix.is_empty() || to_snake_case(declaration.kind.trim()) != "def" {
         return None;
     }
     let parent_record = &declarations[*corpus.get(parent)?];
-    if parent_record.kind != "inductive" {
+    if to_snake_case(parent_record.kind.trim()) != "inductive" {
         return None;
     }
     let (head, self_heads) = type_heads(&declaration.type_expr)?;
     let target = resolve_reference(head, &declaration.refs)?;
     let target_record = &declarations[*corpus.get(target)?];
-    if target_record.kind != "inductive"
+    if target == parent
+        || to_snake_case(target_record.kind.trim()) != "inductive"
         || target.rsplit('.').next()? != suffix
         || !self_heads
             .iter()
