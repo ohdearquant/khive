@@ -834,6 +834,271 @@
       }
     },
     {
+      "row": "6894-7",
+      "setup": [
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "permit-alternative-review",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "officer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "route for review",
+                      "by": "officer",
+                      "outcome": true
+                    }
+                  ],
+                  "rules": [
+                    {
+                      "step": "route for review",
+                      "action": "activate",
+                      "citation": "Permit handbook §4",
+                      "when": [
+                        [
+                          {
+                            "fact": {
+                              "field": "zoning-notice",
+                              "present": true
+                            }
+                          }
+                        ],
+                        [
+                          {
+                            "fact": {
+                              "field": "parcel-letter",
+                              "present": true
+                            }
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "published": [
+                {
+                  "id": "permit-alternative-review"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-alternative-review",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "preparer-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "permit-alternative-review"
+              }
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "zoning-notice",
+                "field": "zoning-notice",
+                "value": true
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                {
+                  "sequence": 2
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "steps": [
+                {
+                  "step": "route for review",
+                  "activated": {
+                    "rule": "Permit handbook §4",
+                    "alternative": 0,
+                    "records": [
+                      2
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-alternative-review",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "preparer-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "permit-alternative-review"
+              }
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "parcel-letter",
+                "field": "parcel-letter",
+                "value": true
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                {
+                  "sequence": 2
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "steps": [
+                {
+                  "step": "route for review",
+                  "activated": {
+                    "rule": "Permit handbook §4",
+                    "alternative": 1,
+                    "records": [
+                      2
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-alternative-review",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "preparer-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {
+              "type": {
+                "id": "permit-alternative-review"
+              }
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "parcel-letter",
+                "field": "parcel-letter",
+                "value": true
+              },
+              {
+                "kind": "fact",
+                "key": "zoning-notice",
+                "field": "zoning-notice",
+                "value": true
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                {
+                  "sequence": 2
+                },
+                {
+                  "sequence": 3
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "steps": [
+                {
+                  "step": "route for review",
+                  "activated": {
+                    "rule": "Permit handbook §4",
+                    "alternative": 0,
+                    "records": [
+                      3
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "row": "6894-9",
       "setup": [
         {
@@ -1042,11 +1307,6 @@
       "row": "6894-6",
       "item": 5,
       "reason": "Return variant_undecided and only the common steps while the municipality is unbound."
-    },
-    {
-      "row": "6894-7",
-      "item": 5,
-      "reason": "Fire the rule for either alternative premise and report which one held."
     },
     {
       "row": "6894-8",
