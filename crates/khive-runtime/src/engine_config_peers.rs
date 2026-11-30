@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use lattice_embed::{EmbeddingModel, ModelConfig};
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
@@ -17,6 +18,44 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
+    pub(crate) fn builtin_model_config(&self) -> Result<Option<ModelConfig>, ConfigError> {
+        let Some(model) = parse_embedding_model_alias(&self.name) else {
+            if width_qualified_model(&self.name).is_some() {
+                return Err(ConfigError::EngineWidthInName {
+                    name: self.name.clone(),
+                });
+            }
+            return Ok(None);
+        };
+        let Some(width) = self.dims else {
+            return Ok(Some(ModelConfig::new(model)));
+        };
+        let requested = u32::try_from(width)
+            .ok()
+            .filter(|width| *width != 0)
+            .ok_or_else(|| ConfigError::InvalidEngineDimensions {
+                name: self.name.clone(),
+                value: width,
+            })? as usize;
+        if requested == model.native_dimensions() {
+            return Ok(Some(ModelConfig::new(model)));
+        }
+        if !model.supports_output_dim() {
+            return Err(ConfigError::EngineDimensionMismatch {
+                name: self.name.clone(),
+                expected: width,
+                actual: model.native_dimensions(),
+            });
+        }
+        ModelConfig::try_new(model, Some(requested))
+            .map(Some)
+            .map_err(|error| ConfigError::UnsupportedEngineWidth {
+                name: self.name.clone(),
+                width,
+                reason: error.to_string(),
+            })
+    }
+
     pub(crate) fn check_dimensions(&self, actual: usize) -> Result<(), ConfigError> {
         if let Some(expected) = self.dims {
             if usize::try_from(expected).ok() != Some(actual) {
@@ -31,6 +70,22 @@ impl EngineConfig {
     }
 }
 
+pub(crate) fn builtin_engine_name(config: ModelConfig) -> String {
+    match config.output_dim {
+        Some(width) => format!("{}@{width}", config.model),
+        None => config.model.to_string(),
+    }
+}
+
+/// Recognize width syntax reserved for configured built-in peers.
+pub(crate) fn width_qualified_model(name: &str) -> Option<EmbeddingModel> {
+    let (base, width) = name.rsplit_once('@')?;
+    if width.is_empty() || !width.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    parse_embedding_model_alias(base)
+}
+
 fn unit_weight() -> f64 {
     1.0
 }
@@ -42,8 +97,7 @@ pub(crate) fn canonical_engine_name(name: &str) -> String {
 }
 
 pub(crate) fn validate_peer_engines(engines: &[EngineConfig]) -> Result<(), ConfigError> {
-    let mut names = HashSet::new();
-    let mut canonical_names = HashSet::new();
+    let mut canonical_names = HashMap::new();
     let mut keys = HashMap::new();
     for engine in engines {
         if engine.name.trim().is_empty() {
@@ -51,20 +105,23 @@ pub(crate) fn validate_peer_engines(engines: &[EngineConfig]) -> Result<(), Conf
                 name: engine.name.clone(),
             });
         }
-        if !names.insert(&engine.name) {
-            return Err(ConfigError::DuplicateName {
-                name: engine.name.clone(),
-            });
-        }
-        let canonical = canonical_engine_name(&engine.name);
-        if !canonical_names.insert(canonical.clone()) {
+        let canonical = engine
+            .builtin_model_config()?
+            .map(builtin_engine_name)
+            .unwrap_or_else(|| engine.name.clone());
+        if let Some(previous) = canonical_names.insert(canonical.clone(), &engine.name) {
+            if previous == &engine.name {
+                return Err(ConfigError::DuplicateName {
+                    name: engine.name.clone(),
+                });
+            }
             return Err(ConfigError::AliasCollision {
                 name: engine.name.clone(),
                 canonical,
             });
         }
         let key = sanitize_key(&canonical);
-        if let Some(other) = keys.insert(key.clone(), canonical.clone()) {
+        if let Some(other) = keys.insert(key.to_ascii_lowercase(), canonical.clone()) {
             return Err(ConfigError::EngineKeyCollision {
                 name: canonical,
                 other,

@@ -4,6 +4,8 @@ mod ordered_peer_engines {
     const MINILM: &str = "all-minilm-l6-v2";
     const MULTILINGUAL: &str = "paraphrase-multilingual-minilm-l12-v2";
     const BGE: &str = "bge-small-en-v1.5";
+    const GEMMA: &str = "embeddinggemma-2";
+    const GEMMA_256: &str = "embeddinggemma-2@256";
 
     fn load_peers(source: &str) -> Result<KhiveConfig, ConfigError> {
         let dir = tempfile::tempdir().unwrap();
@@ -111,6 +113,60 @@ mod ordered_peer_engines {
             ),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn configured_widths_resolve_aliases_without_changing_native_names() {
+        let parsed = load_peers(&format!(
+            "[[engines]]\nname = \"google/embeddinggemma-2\"\ndims = 256\n\n\
+             [[engines]]\nname = {GEMMA:?}\ndims = 768\n"
+        ))
+        .unwrap();
+        assert_eq!(names(&parsed.engines), [GEMMA, GEMMA]);
+        let mut runtime =
+            crate::runtime_config_from_khive_config(&parsed, in_memory_runtime_config());
+        runtime.prepare_engines().unwrap();
+        runtime.prepare_engines().unwrap();
+        assert_eq!(names(&runtime.configured_engines()), [GEMMA_256, GEMMA]);
+        assert_eq!(runtime.configured_engines()[0].dims, Some(256));
+    }
+
+    #[test]
+    fn refuses_unsupported_widths_and_effective_identity_collisions() {
+        for (name, dims, expected) in [
+            (GEMMA, 31, "below minimum 32"),
+            (GEMMA, 769, "exceeds native dimension 768"),
+            (MINILM, 128, "do not match provider dimensions 384"),
+        ] {
+            let error = load_peers(&format!("[[engines]]\nname = {name:?}\ndims = {dims}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name) && error.contains(&dims.to_string()));
+            assert!(error.contains(expected), "{error}");
+        }
+        let native_alias = load_peers(&format!(
+            "[[engines]]\nname = {GEMMA:?}\n\n\
+             [[engines]]\nname = \"google/embeddinggemma-2\"\ndims = 768\n"
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            config_error_root(&native_alias),
+            ConfigError::AliasCollision { canonical, .. } if canonical == GEMMA
+        ));
+        let collision = load_peers(&format!(
+            "[[engines]]\nname = {GEMMA:?}\ndims = 256\n\n\
+             [[engines]]\nname = \"EmbeddingGemma_2_256\"\n"
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            config_error_root(&collision),
+            ConfigError::EngineKeyCollision { name, other, .. } if name == "EmbeddingGemma_2_256" && other == GEMMA_256
+        ));
+        let qualified = load_peers(&format!("[[engines]]\nname = {GEMMA_256:?}\n")).unwrap_err();
+        assert!(matches!(
+            config_error_root(&qualified),
+            ConfigError::EngineWidthInName { name } if name == GEMMA_256
+        ));
     }
 
     #[test]

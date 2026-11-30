@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `brain.auto_feedback` accepts up to 100 judgments in `items` and commits them in one transaction.
   Receipts follow input order. Batch policies authorize the envelope and each item. Member storage
   failures report their position before a write or after confirmed rollback (#6800).
+- `KhiveRuntime::vector_model_metadata` resolves a registered engine's canonical storage
+  identity and effective vector width without opening its index or loading model weights (#6680).
 - `kkernel mcp --read-only` and the `[mcp].read_only` setting restrict a stdio bridge to reviewed
   native reads. The bridge checks the entire request before forwarding it and serves standalone
   `verbs()` from its native catalog (#6708).
@@ -91,6 +93,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The secret gate scores recognized form references using all of their caller-supplied fields.
   This admits ordinary form keys beside a key label while preserving whole-value and URL
   credential checks (#6863).
+- Writable runtime assembly with reduced-width peers fails if embedding model registration fails.
+  The infallible Rust constructors `KhiveRuntime::from_backend` and
+  `KhiveRuntime::from_backend_in_domain` panic in that case. Use their fallible counterparts to
+  handle the startup error (#6680).
+
 - On a shared host, `comm.quiet` requires the authenticated operator. Renewals have a
   15-minute continuous cap and background work gets 60 seconds before a new quiet window.
   `comm.health` reports `quiet_retry_at` and `quiet_refusal_reason` when the cap blocks

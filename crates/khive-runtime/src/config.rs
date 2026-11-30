@@ -6,9 +6,9 @@ use khive_db::StorageBackend;
 pub use khive_db::WalCeilingSource;
 use khive_gate::{ActorRef, AllowAllGate, GateRef};
 use khive_types::Namespace;
-use lattice_embed::EmbeddingModel;
+use lattice_embed::{EmbeddingModel, ModelConfig};
 
-use crate::error::RuntimeResult;
+use crate::error::{RuntimeError, RuntimeResult};
 
 // ---- BackendId ----
 
@@ -769,7 +769,9 @@ impl RuntimeConfig {
                 .iter()
                 .cloned()
                 .map(|mut engine| {
-                    engine.name = crate::engine_config::canonical_engine_name(&engine.name);
+                    if let Ok(Some(model)) = engine.builtin_model_config() {
+                        engine.name = crate::engine_config::builtin_engine_name(model);
+                    }
                     engine
                 })
                 .collect(),
@@ -790,8 +792,11 @@ impl RuntimeConfig {
     /// absent. Once prepared, those fields are projections of the peer list.
     /// Hosts finalize provider binding after registering their custom providers.
     pub fn prepare_engines(&mut self) -> RuntimeResult<()> {
-        let mut engines = self.configured_engines();
-        crate::engine_config::validate_peer_engines(self.engines.as_deref().unwrap_or(&engines))
+        let mut engines = self
+            .engines
+            .clone()
+            .unwrap_or_else(|| self.configured_engines());
+        crate::engine_config::validate_peer_engines(&engines)
             .map_err(|error| crate::RuntimeError::InvalidInput(error.to_string()))?;
 
         for engine in &mut engines {
@@ -1121,11 +1126,12 @@ pub fn sanitize_key(s: &str) -> String {
 
 pub(crate) fn build_embedder_registry(
     config: &RuntimeConfig,
+    models: &[ModelConfig],
 ) -> (crate::embedder_registry::EmbedderRegistry, Arc<str>) {
     use crate::embedder_registry::{EmbedderRegistry, LatticeEmbedderProvider};
     let mut registry = EmbedderRegistry::new();
-    for model in configured_embedding_models(config) {
-        registry.register_builtin(LatticeEmbedderProvider::new(model));
+    for &model in models {
+        registry.register_builtin(LatticeEmbedderProvider::from_config(model));
     }
     let default_embedder_name = config
         .configured_engines()
@@ -1133,6 +1139,20 @@ pub(crate) fn build_embedder_registry(
         .map(|engine| Arc::<str>::from(engine.name.as_str()))
         .unwrap_or_else(|| Arc::<str>::from(""));
     (registry, default_embedder_name)
+}
+
+pub(crate) fn configured_builtin_models(config: &RuntimeConfig) -> RuntimeResult<Vec<ModelConfig>> {
+    match &config.engines {
+        Some(engines) => engines
+            .iter()
+            .filter_map(|engine| engine.builtin_model_config().transpose())
+            .map(|model| model.map_err(|error| RuntimeError::InvalidInput(error.to_string())))
+            .collect(),
+        None => Ok(configured_embedding_models(config)
+            .into_iter()
+            .map(ModelConfig::new)
+            .collect()),
+    }
 }
 
 fn configured_embedding_models(config: &RuntimeConfig) -> Vec<EmbeddingModel> {
@@ -1156,14 +1176,35 @@ fn configured_embedding_models(config: &RuntimeConfig) -> Vec<EmbeddingModel> {
 
 pub(crate) fn register_configured_embedding_models(
     backend: &StorageBackend,
-    config: &RuntimeConfig,
+    models: &[ModelConfig],
 ) -> RuntimeResult<()> {
-    for model in configured_embedding_models(config) {
+    for &model in models {
         backend.register_embedding_model(
-            &model.to_string(),
-            model.model_id(),
-            model.key_version(),
+            &crate::engine_config::builtin_engine_name(model),
+            model.model.model_id(),
+            model.model.key_version(),
             model.dimensions() as u32,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_configured_embedding_indexes(
+    backend: &StorageBackend,
+    models: &[ModelConfig],
+) -> RuntimeResult<()> {
+    for model in models
+        .iter()
+        .copied()
+        .filter(|model| model.output_dim.is_some())
+    {
+        let name = crate::engine_config::builtin_engine_name(model);
+        backend.validate_existing_vector_binding(
+            &sanitize_key(&name),
+            &name,
+            model.model.model_id(),
+            model.model.key_version(),
+            model.dimensions(),
         )?;
     }
     Ok(())
@@ -1789,6 +1830,25 @@ mod ann_fresh_tail_config_tests {
 #[cfg(test)]
 mod configured_embedding_models_order_tests {
     use super::*;
+
+    #[test]
+    fn configured_builtin_models_refuses_an_unsupported_width() {
+        let config = RuntimeConfig {
+            engines: Some(vec![crate::EngineConfig {
+                name: "embeddinggemma-2".into(),
+                dims: Some(31),
+                weight: 1.0,
+            }]),
+            ..RuntimeConfig::no_embeddings()
+        };
+        let Err(RuntimeError::InvalidInput(message)) = configured_builtin_models(&config) else {
+            panic!("an unsupported width must return a runtime input error");
+        };
+        assert!(
+            message.contains("embeddinggemma-2") && message.contains("31"),
+            "{message}"
+        );
+    }
 
     /// Issue #1115: the configured engine list must preserve declaration
     /// order (primary first, then `additional_embedding_models` in order)

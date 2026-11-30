@@ -391,7 +391,7 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
                 &default_runtime,
                 declared_backend_db_paths.clone(),
                 diagnostic_backends.clone(),
-            ),
+            )?,
         );
     }
 
