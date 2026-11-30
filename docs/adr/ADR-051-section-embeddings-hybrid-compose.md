@@ -501,11 +501,11 @@ score sections after it loads member atoms. They cannot admit a parent to the se
 
 1. **Cover the whole source.** Keep the ordinary one-vector representation for atoms whose
    rendered input fits. For a long atom, partition the stored atom content into deterministic
-   contiguous UTF-8 byte ranges covering `[0, content length)`. Prefer a verified section or
-   paragraph boundary when it fits near the end of a window. Split overlong sections and fill
-   gaps with the same windowing rule. Sectionless atoms and sections without reliable source
-   offsets use the atom content directly. Verify adjacent ranges meet and the last range reaches
-   the end. Repeated passage text at different offsets represents distinct ranges.
+   contiguous UTF-8 byte ranges covering `[0, content length)`. Every range starts and ends on a
+   UTF-8 character boundary. Prefer a verified section or paragraph boundary when it fits near the
+   end of a window. Split overlong sections and fill gaps with the same windowing rule. Sectionless
+   atoms and sections without reliable source offsets are windowed over the atom content directly.
+   Verify adjacent ranges meet and the last range reaches the end. Repeated passage text at different offsets represents distinct ranges.
 2. **Fit the actual model input.** Render each passage with the atom name and, where the source
    boundary is reliable, its section heading. Account for the document role, breadcrumb,
    separators and special tokens with the default model's tokenizer, and respect the runtime byte
