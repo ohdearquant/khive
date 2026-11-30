@@ -1957,12 +1957,17 @@ not cross deployments in this version.
 - `comm.topic_open(slug, title, participants, content, tag?, attachments?, idempotency_key?)`,
   commissive. Creates the topic and writes post 1 from the caller. The caller is a participant
   whether or not it is listed. `participants` takes at most 64 labels, and a label listed twice, or
-  the caller's own label, counts once. At least one other participant is required. A slug already
-  used in the namespace is refused with `topic_slug_taken`.
+  the caller's own label, counts once. At least one other participant is required. A call that
+  would open the topic with more than 64 current participants, such as 64 labels that do not
+  include the caller, is refused. A slug already used in the namespace is refused with
+  `topic_slug_taken`.
 - `comm.topic_members(id, add?, remove?)`, declaration. Changes the participant list. `add` and
   `remove` each take at most 64 labels, so one call writes at most 128 member statements (ADR-091
-  Amendment 24), and a label listed twice counts once. Any participant may add, and an added
-  participant reads the topic's full history, posts written before it joined included: that is what
+  Amendment 24), and a label listed twice counts once. A call whose additions would take the topic
+  past 64 current participants is refused. The count is taken from the member list read under the
+  `member_revision` compare (see Numbering), so two concurrent adds cannot pass it together. Any
+  participant may add, and an added participant reads the topic's full history, posts written
+  before it joined included: that is what
   a topic is. Adding an actor that is already a current participant (the caller included), or
   removing one that is not, writes nothing for it, and the response lists it under `unchanged`. A
   participant may remove itself. Only the opener may remove another participant. The opener cannot
@@ -1981,6 +1986,11 @@ In every topic verb `id` takes the topic's full UUID or its slug. A value that p
 resolved as a topic id and never as a slug; any other value is resolved as a slug. A short
 hexadecimal prefix is not accepted, because an eight-character slug can spell one. `comm.thread`
 takes the topic id as any thread id.
+
+Topics resolve only within the caller's namespace: a topic id or slug of another namespace is not
+found, and `comm.topics` enumerates only topics of the caller's namespace. Membership is checked
+against the actor of the caller's token: a current participant is a current member row, of a topic
+in the caller's namespace, whose `actor` is that actor.
 
 `tag` is one of `decision`, `question` or `ask` and is stored on every copy of the post. It is a label
 for readers and does not take part in the pair policy (see Policy). `cites` lists 1 to 16 numbers of
@@ -2023,7 +2033,10 @@ marked its inbound copy read. An actor that is not a current participant receive
 `not_found` as for an id that names nothing, so the read does not disclose that the topic exists. An
 actor that left keeps the inbound copies already delivered to it, which are its own mailbox rows, and
 reads nothing further through the topic. Delegated mailbox reads (ADR-143 Amendment 1) do not apply to
-topics in this version: a topic is read as the caller's own actor.
+topics in this version: a topic is read as the caller's own actor. Generic note reads (`get`,
+`list`, `search` and the graph reads) apply the ADR-057 mailbox view to message notes, which shows
+an actor only the inbound copies addressed to it and the outbound copies it sent, so a
+non-participant reads no post through them either.
 
 `comm.topics` is the sweep. Each membership row keeps one read cursor, `seen_number`, the highest
 post the caller has acknowledged. For each topic where the caller is a current participant, the
@@ -2140,6 +2153,8 @@ next post to that participant is.
 - Closing or renaming a topic.
 - A verb that retracts a post. A correction is a new post that cites the corrected number, as Posts
   do not change says.
+- Removing a post that carries a secret. No verb removes a post in this version, and a participant
+  that left keeps the copies delivered to it. A redaction path is left to a later amendment.
 - Hiding whether a slug is in use. Slugs are unique within a namespace, so `topic_slug_taken` tells
   a caller in that namespace that the slug is used. It discloses nothing else about the topic, and a
   non-participant still reads nothing through it.
@@ -2194,5 +2209,7 @@ Acceptance requires these arms, each selecting at least one test and passing:
     `unchanged`, and so does removing an actor that is not a current participant. A second current
     row for one actor is refused by the unique index on current rows.
 17. The opener's removal of itself and another participant's removal of the opener are refused with
-    `topic_opener_stays`. `add` or `remove` with 65 distinct labels is refused, and a title holding a
+    `topic_opener_stays`. `add` or `remove` with 65 distinct labels is refused,
+    `comm.topic_open` with 64 labels that do not include the caller is refused, `comm.topic_members`
+    adding one actor to a topic of 64 current participants is refused, and a title holding a
     character of category Cf, Zl or Zp is refused.
