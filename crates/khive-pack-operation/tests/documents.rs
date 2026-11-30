@@ -609,3 +609,160 @@ async fn document_types_and_issuer_classes_are_in_the_published_bytes() {
         "issuer_classes is in the bytes: {refused}"
     );
 }
+
+const SURVEY: &str = "parcel-survey";
+const SURVEY_LINE: &str = "Survey of the parcel";
+const PROOF: &str = "parcel proof";
+
+/// A second document a surveyor issues, which can stand in for the certificate.
+fn survey_form() -> Value {
+    json!({
+        "form_id": "PS-1",
+        "revision": "2030-01",
+        "title": "Parcel survey",
+        "source": {"url": "https://forms.example/PS-1.pdf", "sha256": "4".repeat(64)},
+        "document_type": {"id": SURVEY, "name": "Parcel survey", "origin": "third_party", "issuer_class": "surveyor"},
+        "subjects": [{"id": "holder", "kind": "party", "role": "holder"}],
+        "fields": fields(),
+        "items": [{"label": "Parcel", "page": 1, "order": 1, "item_kind": "text",
+            "relation": "states", "about": "holder", "field": "parcel number"}]
+    })
+}
+
+/// A requiring line of the application, with `extra` (its necessity and group) added.
+fn requiring_line(label: &str, order: u32, document_type: &str, extra: Value) -> Value {
+    let mut line = json!({"label": label, "page": 1, "order": order, "item_kind": "attachment",
+        "relation": "requires", "filled_by": "applicant", "document_type": document_type});
+    for (key, value) in extra.as_object().expect("extra fields") {
+        line[key] = value.clone();
+    }
+    line
+}
+
+/// The application with its requiring line replaced by `lines`.
+fn application_requiring(lines: Value) -> Value {
+    let mut form = application_form();
+    let items = form["items"].as_array_mut().expect("items");
+    items.truncate(1);
+    items.extend(lines.as_array().expect("lines").iter().cloned());
+    form
+}
+
+impl Store {
+    /// A store with the certificate, the survey and `application` loaded and the permit type
+    /// defined.
+    async fn with_application(application: Value) -> Self {
+        let store = Self::empty();
+        for document in [certificate_form(), survey_form(), application] {
+            let loaded = store
+                .call(author(), "forms.load", json!({"document": document}))
+                .await;
+            assert_eq!(loaded["loaded"], true, "{loaded}");
+        }
+        store
+            .define(json!({"operation_types": [permit_type()]}))
+            .await;
+        store
+    }
+}
+
+/// An optional requiring line owes no document: `forms.check` opens a line only when its
+/// necessity is required, at_least_one_row or one_of, and the frontier reads it the same way.
+#[tokio::test]
+async fn an_optional_requiring_line_owes_no_document() {
+    let store = Store::with_application(application_requiring(json!([requiring_line(
+        LINE,
+        2,
+        CERTIFICATE,
+        json!({"necessity": "optional"})
+    )])))
+    .await;
+    let operation = store.permit().await;
+    store.record(&operation, json!([act("fill-1", FILL)])).await;
+    let frontier = store.frontier(&operation).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+}
+
+/// The application takes the certificate or the survey: two one_of lines in one group.
+async fn either_proof() -> Store {
+    Store::with_application(application_requiring(json!([
+        requiring_line(
+            LINE,
+            2,
+            CERTIFICATE,
+            json!({"necessity": "one_of", "group": PROOF})
+        ),
+        requiring_line(
+            SURVEY_LINE,
+            3,
+            SURVEY,
+            json!({"necessity": "one_of", "group": PROOF})
+        )
+    ])))
+    .await
+}
+
+/// With no document of a one_of group held, each of its lines is listed, naming the group.
+#[tokio::test]
+async fn each_line_of_an_unmet_one_of_group_is_listed_with_its_group() {
+    let store = either_proof().await;
+    let open = store.permit().await;
+    store.record(&open, json!([act("fill-1", FILL)])).await;
+    let frontier = store.frontier(&open).await;
+    let listed = missing(&frontier);
+    assert_eq!(listed.len(), 2, "{frontier}");
+    for item in &listed {
+        assert_eq!(item["line"]["necessity"], "one_of", "{item}");
+        assert_eq!(item["line"]["group"], PROOF, "{item}");
+    }
+}
+
+/// A one_of group owes one document: a document for either line meets the whole group.
+#[tokio::test]
+async fn a_one_of_group_is_met_by_a_document_for_any_of_its_lines() {
+    let store = either_proof().await;
+    let met = store.permit().await;
+    store
+        .record(
+            &met,
+            json!([act("fill-1", FILL), document("zc-1", CERTIFICATE)]),
+        )
+        .await;
+    let frontier = store.frontier(&met).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+}
+
+/// A document type the frontier must read that the forms pack no longer returns is refused, as
+/// record refuses it, and is never read as a type that requires nothing.
+#[tokio::test]
+async fn the_frontier_refuses_a_document_type_the_forms_pack_no_longer_returns() {
+    let store = Store::new().await;
+    let operation = store.permit().await;
+    store.record(&operation, json!([act("fill-1", FILL)])).await;
+    let before = store.frontier(&operation).await;
+    assert_eq!(missing(&before).len(), 1, "{before}");
+
+    let node = store
+        .call(
+            author(),
+            "forms.neighbourhood",
+            json!({"node": format!("document_type:{APPLICATION}")}),
+        )
+        .await;
+    let id = node["node"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("document type id: {node}"))
+        .to_owned();
+    store
+        .call(author(), "delete", json!({"id": id, "kind": "entity"}))
+        .await;
+    let refused = store
+        .refused(
+            office(),
+            "operation.frontier",
+            json!({"operation": operation}),
+        )
+        .await;
+    assert!(refused.contains("unknown_document_type"), "{refused}");
+    assert!(refused.contains(APPLICATION), "{refused}");
+}

@@ -119,7 +119,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record holds (document_missing: the requiring line of the form revision loaded last, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step in place of its own item), grouped by supplier; each step's status with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record holds (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no line of its group met, with its group on a one_of line, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step in place of its own item), grouped by supplier; each step's status with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -1548,8 +1548,15 @@ impl OperationPack {
             .map_err(|message| {
                 RuntimeError::Internal(format!("operation {operation_id}: {message}"))
             })?;
-        let (requiring, requiring_read) =
-            read_requiring(registry, token, &loaded.type_namespace, &sought_types).await?;
+        let (requiring, requiring_read) = read_requiring(
+            &params,
+            registry,
+            token,
+            &loaded.type_namespace,
+            &loaded.definition.id,
+            &sought_types,
+        )
+        .await?;
         let evaluate_with = |places: &Places| {
             evaluate(
                 &loaded.definition,
@@ -2214,7 +2221,9 @@ pub(crate) async fn forms_read(
 }
 
 /// A document type's `forms.neighbourhood` reply, read in `namespace` when given and else in
-/// the caller's, or none when the forms pack holds no document type by that id there.
+/// the caller's, or none when the forms pack holds no document type by that id there. Every
+/// caller refuses on none, so a type it cannot read is never taken as one with no lines; a reply
+/// that is not a document type node is an error.
 async fn document_type_node(
     registry: &VerbRegistry,
     token: &NamespaceToken,
@@ -2227,7 +2236,11 @@ async fn document_type_node(
     }
     match forms_read(registry, token, "forms.neighbourhood", args).await {
         Ok(reply) if reply["node"]["type"].as_str() == Some("document_type") => Ok(Some(reply)),
-        Ok(_) | Err(RuntimeError::InvalidInput(_)) => Ok(None),
+        Ok(reply) => Err(RuntimeError::Internal(format!(
+            "forms.neighbourhood on document_type:{id} answered a node of type {}",
+            reply["node"]["type"]
+        ))),
+        Err(RuntimeError::InvalidInput(_)) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -2235,24 +2248,32 @@ async fn document_type_node(
 /// The requiring lines of each document type in `sought`, read in `namespace` where the type is
 /// published, with the issuer class of each document type those lines require and the form
 /// revisions whose lines were read (ADR-222 A8.3). Nothing is read when nothing is sought. A
-/// type the forms pack no longer holds has no lines.
+/// type the forms pack does not return there is refused (`unknown_document_type`), as record
+/// refuses it, so the frontier never reports an unreadable type as one that requires nothing.
 async fn read_requiring(
+    params: &Params,
     registry: &VerbRegistry,
     token: &NamespaceToken,
     namespace: &str,
+    type_id: &str,
     sought: &BTreeSet<String>,
 ) -> Result<(Requiring, BTreeSet<(String, String)>), RuntimeError> {
+    let unreadable = |document_type: &str| {
+        params.refused(Refusal::new(
+            "unknown_document_type",
+            format!(
+                "document type \"{document_type}\" is not loaded in the forms pack of {namespace}, where {type_id} is published, so the documents it requires cannot be listed; load it with forms.load"
+            ),
+        ))
+    };
     let mut requiring = Requiring::default();
     let mut read = BTreeSet::new();
     for document_type in sought {
-        let reply = document_type_node(registry, token, Some(namespace), document_type).await?;
+        let reply = document_type_node(registry, token, Some(namespace), document_type)
+            .await?
+            .ok_or_else(|| unreadable(document_type))?;
         let mut lines = Vec::new();
-        for row in reply
-            .as_ref()
-            .and_then(|reply| reply["node"]["requires"].as_array())
-            .into_iter()
-            .flatten()
-        {
+        for row in reply["node"]["requires"].as_array().into_iter().flatten() {
             let (Some(form), Some(revision), Some(item), Some(required)) = (
                 row["form"].as_str(),
                 row["revision"].as_str(),
@@ -2268,6 +2289,7 @@ async fn read_requiring(
                 item: item.to_owned(),
                 document_type: required.to_owned(),
                 necessity: row["necessity"].as_str().map(str::to_owned),
+                group: row["group"].as_str().map(str::to_owned),
             });
         }
         requiring.lines.insert(document_type.clone(), lines);
@@ -2279,9 +2301,10 @@ async fn read_requiring(
         .map(|line| line.document_type.clone())
         .collect();
     for document_type in required {
-        let issuer_class = document_type_node(registry, token, Some(namespace), &document_type)
+        let reply = document_type_node(registry, token, Some(namespace), &document_type)
             .await?
-            .and_then(|reply| reply["node"]["issuer_class"].as_str().map(str::to_owned));
+            .ok_or_else(|| unreadable(&document_type))?;
+        let issuer_class = reply["node"]["issuer_class"].as_str().map(str::to_owned);
         requiring.issuer_classes.insert(document_type, issuer_class);
     }
     Ok((requiring, read))
