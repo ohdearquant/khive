@@ -1730,8 +1730,9 @@ the receipt's result carry `refusal_case`, with one of these two values:
 
 Neither refusal writes a marker. Only the case joins the existing refusal data in the receipt.
 The status line is response-only, including after stripping, and stays out of receipts and logs.
-An unrecognized destination flag, a missing destination row or an unconfirmed outcome remains
-`remote_unknown` with disposition `unknown` and without either diagnostic field. A successful
+An unrecognized destination flag, a missing destination row, a `=` row with a nonzero exit, or an
+unconfirmed outcome remains `remote_unknown` with disposition `unknown` and without either
+diagnostic field. A successful
 update or creation keeps the readback and marker rules of Amendment 6. The public, exhaustive,
 `Copy` Rust type `RemoteError` and its variants stay as published.
 
