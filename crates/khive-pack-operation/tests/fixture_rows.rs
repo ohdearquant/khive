@@ -61,6 +61,9 @@ struct Case {
 struct Setup {
     verb: String,
     args: Value,
+    /// Sent by a caller that reads the type namespace and nothing else.
+    #[serde(default)]
+    types_only: bool,
     expect: Expect,
 }
 
@@ -141,6 +144,17 @@ impl Store {
                 visible_namespaces: vec![TYPES.into()],
                 ..Default::default()
             }
+        };
+        self.registry
+            .dispatch_with_identity(verb, params, Some(identity))
+            .await
+    }
+
+    async fn dispatch_types_only(&self, verb: &str, params: Value) -> Result<Value, RuntimeError> {
+        let identity = RequestIdentity {
+            namespace: TYPES.into(),
+            actor_id: Some("type-reader".into()),
+            ..Default::default()
         };
         self.registry
             .dispatch_with_identity(verb, params, Some(identity))
@@ -258,7 +272,11 @@ async fn setup_case(store: &Store, fixture: &Fixture, case: &Case) {
         let mut args = step.args.clone();
         bind_setup_values(&mut args, &previous, &fixture.document, &case.row);
         let publish = step.verb == "operation.define" || step.verb.starts_with("forms.");
-        let reply = store.dispatch(&step.verb, args, publish).await;
+        let reply = if step.types_only {
+            store.dispatch_types_only(&step.verb, args).await
+        } else {
+            store.dispatch(&step.verb, args, publish).await
+        };
         let row = &case.row;
         match (&step.expect, reply) {
             (Expect::Ok { ok: fields }, Ok(value)) => {
@@ -418,7 +436,7 @@ async fn domain_rows() {
             ),
         ],
         DOMAIN_ROWS,
-        &["6892-4.9-14"],
+        &["6892-4.9-7", "6892-4.9-13", "6892-4.9-14"],
     )
     .await;
 }

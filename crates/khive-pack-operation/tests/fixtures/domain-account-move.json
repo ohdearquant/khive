@@ -21,6 +21,14 @@
             "name": "receiving-account"
           }
         ],
+        "status_words": [
+          "rejected"
+        ],
+        "reopens": {
+          "rejected": [
+            "sign-transfer-form"
+          ]
+        },
         "steps": [
           {
             "name": "fill-transfer-form",
@@ -75,6 +83,97 @@
       "expected": {
         "records_applied": 1
       }
+    },
+    {
+      "row": "6892-4.9-7",
+      "given": {
+        "bindings": {
+          "owner": {
+            "kind": "person",
+            "key": "owner-1"
+          }
+        },
+        "records": [
+          {
+            "kind": "act",
+            "key": "owner-signs",
+            "step": "sign-transfer-form",
+            "observed_at": "2026-01-02T00:00:00Z"
+          },
+          {
+            "kind": "observation",
+            "key": "signature-missing",
+            "word": "rejected",
+            "producer": "delivering-institution",
+            "observed_at": "2026-01-03T00:00:00Z"
+          }
+        ]
+      },
+      "expected": {
+        "steps": [
+          {
+            "step": "fill-transfer-form"
+          },
+          {
+            "step": "sign-transfer-form",
+            "status": "owed",
+            "void": [
+              {
+                "sequence": 2,
+                "voided_by": 3
+              }
+            ]
+          },
+          {
+            "step": "attach-delivering-account-statement"
+          },
+          {
+            "step": "acknowledge-transfer"
+          },
+          {
+            "step": "release-account"
+          }
+        ]
+      }
+    },
+    {
+      "row": "6892-4.9-13",
+      "setup": [
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": "$document"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "account-move",
+            "bindings": {
+              "owner": {
+                "kind": "person",
+                "key": "owner-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "get",
+          "args": {
+            "id": "$prev.operation_id"
+          },
+          "types_only": true,
+          "expect": {
+            "refused": "not_found"
+          }
+        }
+      ]
     }
   ],
   "waiting": [
@@ -109,19 +208,9 @@
       "reason": "Reporting the receiving institution's outstanding outcome after the acts are complete requires an external outcome observation."
     },
     {
-      "row": "6892-4.9-7",
-      "item": 4,
-      "reason": "Reopening the signature while preserving the previous act as void requires rejected observations and step reopening."
-    },
-    {
       "row": "6892-4.9-12",
       "item": 11,
       "reason": "Reading the account move before its signature requires the historical state of its documents, accounts and outcome as well as its recorded acts."
-    },
-    {
-      "row": "6892-4.9-13",
-      "item": 1,
-      "reason": "The operation pack exposes no instance list or search view for a type-only caller to check the returned rows."
     },
     {
       "row": "6892-4.9-15",

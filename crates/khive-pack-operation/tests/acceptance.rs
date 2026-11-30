@@ -662,6 +662,49 @@ async fn a_token_for_the_type_namespace_alone_reads_no_operation() {
 }
 
 #[tokio::test]
+async fn kg_verbs_give_a_type_only_token_no_instance_row() {
+    let store = Store::new();
+    let operation = store.opened().await;
+    let listed = store
+        .call(author(), "list", json!({"kind": "entity", "limit": 100}))
+        .await;
+    let rows = listed
+        .get("items")
+        .or_else(|| listed.get("results"))
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("listed rows: {listed}"));
+    assert!(!rows.is_empty(), "the type graph is listed: {listed}");
+    let searched = store
+        .call(
+            author(),
+            "search",
+            json!({"kind": "entity", "query": "joint-filing"}),
+        )
+        .await;
+    for reply in [&listed, &searched] {
+        assert!(
+            !reply.to_string().contains(operation.as_str()),
+            "no instance row: {reply}"
+        );
+    }
+
+    // get resolves a full id in any namespace, so it would return an instance stored as a
+    // graph record. The control: the same token gets a type row by id.
+    let reader = Caller {
+        explicit: None,
+        ..author()
+    };
+    let type_row = rows[0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("listed row id: {listed}"));
+    store
+        .call(reader.clone(), "get", json!({"id": type_row}))
+        .await;
+    let refused = store.refused(reader, "get", json!({"id": operation})).await;
+    assert!(refused.contains("not found"), "{refused}");
+}
+
+#[tokio::test]
 async fn the_namespace_holding_the_type_opens_and_records_nothing() {
     let store = Store::new();
     let operation = store.opened().await;
