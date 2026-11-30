@@ -1718,3 +1718,119 @@ It lands as three pull requests after item 4, in this order.
 - `duplicate_gap_code` for one code with two parties, given once on a pinned step type and once on
   the operation type, and for two different codes on one selector.
 - One arm per other new refusal code, `conflict` included.
+
+## Amendment 6 (2026-11-30): item 5d, `hold` and `require`
+
+Serves build item 5d, which A5.4 deferred to this amendment. #6894 section 1.6 names the actions a
+rule may take, "the action is one of activate, skip, hold for a person, require", and gives no
+behaviour for the last two. Its section 4 has no acceptance row for either. This amendment states
+what a held step and a required step show (A6.1 to A6.4), and adds two acceptance rows of its own
+(A6.5). It changes no sentence of the sections above.
+
+### A6.1 The two rule shapes
+
+A `hold` rule is section 4's record with action `hold`: `{step, action: hold, owner, when,
+unless?, citation?, status}`. Its `owner` is required, because #6894 asks for the step to be held
+for a person, and the frontier must name that person. `define` refuses a `hold` rule without an
+owner (`missing_owner`). The owner is an opaque reference, as for the other actions.
+
+A `require` rule is `{step, action: require, requirement, when?, unless?, citation?, owner?,
+status}`. `requirement` names a requirement of the operation type (A3.2). A `require` rule given
+without `when` compiles to one empty conjunction, which always holds, so it fires whenever its
+`unless` does not. `define` refuses:
+
+- a `requirement` the type does not give (`unknown_requirement`);
+- a `require` rule without `requirement`, and a `requirement` on a rule of any other action
+  (`misplaced_requirement`).
+
+### A6.2 Which rule decides a unit
+
+Rules on a step are read per unit, as section 4 and A5.1 read them. When rules of several actions
+fire for one unit, they are taken in this order: skip, hold, require, activate.
+
+- A firing `skip` rule leaves the unit not asked, as today. No other rule on it is shown.
+- Otherwise activation decides whether the unit is asked, as today. `hold` and `require` never ask
+  a unit that is not asked.
+- For an asked unit with no act, a firing `hold` rule holds it (A6.3). Without one, a firing
+  `require` rule whose requirement does not hold for the unit holds it back (A6.4). Of several
+  firing rules of one action, the first declared is the one reported.
+- An `activated` record stays on the unit, whichever item it gives.
+
+A unit whose slot is unbound gives `slot_unbound`, as today, and neither action is read for it.
+
+### A6.3 Hold
+
+A held unit gives `act_blocked` in place of `act_owed`. The item gains `held_by: {rule,
+alternative, records, owner}`. `rule`, `alternative` and `records` are as section 4 gives them for
+`activated`, and `owner` is the rule's owner. When the step's predecessors are not all done, the
+item also carries `waits_on`, as today.
+
+No status word is added. A step reads `blocked` when every asked unit without an act is held, held
+back (A6.4) or waiting on a predecessor; otherwise it reads as today. A repeating step with one
+applicant held and one not gives `act_blocked` for the first and `act_owed` for the second, and its
+row reads `owed`. A held step is not done, so the steps after it wait on it, as on any step not
+done. `group_by` puts a held item under `{owner: <owner>}`, beside any `waits_on` suppliers.
+
+A hold is not a refusal. `record` keeps an act on a held unit, and the act counts: the unit is done,
+as an act on a blocked step is today. Measurement reports it: `conform` (section 12) lists such an
+act as the departure `done_while_held`, naming the rule. Until `conform` is built, the act is kept
+and counted, and nothing else reports it.
+
+### A6.4 Require
+
+A firing `require` rule reads its requirement for the unit, matched as below. When the requirement
+gives `requirement_unmet`, `requirement_unknown` or `fact_stale` for the matched unit, the step's
+unit is held back. It gives `act_blocked` in place of `act_owed`, and the item gains `required_by:
+{rule, alternative, records, requirement, level, items}`. `items` lists the requirement's items for
+the matched unit, as A3.2 gives them, `refreshed_by` included.
+
+- Every level holds a step back. `level` is returned so that a caller can sort, and `advisory` is
+  not a pass.
+- A stale fact alone holds a step back, though its value holds. The `fact_stale` item under `items`
+  names the read step that releases it under `refreshed_by`.
+- The requirement's own items are still given, as A3.2 says. `required_by` adds to them and
+  replaces none.
+
+A requirement unit is matched to a step unit as follows:
+
+- A requirement without `per` has one unit, which applies to every unit of the step.
+- A requirement whose `per` is the step's `by` slot is read for the same identity.
+- A requirement whose `per` is another repeating slot holds for the step only when it holds for
+  every identity bound there. One that does not holds back every unit of the step, and `items`
+  names each identity.
+
+### A6.5 Acceptance rows added here
+
+15. A `hold` rule on "issue the permit", with owner `planning-officer`, fires on a recorded
+    objection observation. The frontier gives `act_blocked` with `held_by` naming the rule,
+    alternative 0, the observation's sequence and the owner. The step reads `blocked`, and grouped by
+    supplier the item sits under the owner. After an observation that meets the rule's `unless`, the
+    step is owed. An act recorded while the hold fires is kept and counts.
+16. A `require` rule on "issue the permit" names the hard lien requirement, whose `max_age` is
+    `P30D`. With no lien fact, it gives `act_blocked` whose `required_by.items` holds
+    `requirement_unknown`. With a holding fact observed 31 days before the as-of time, `items` holds
+    `fact_stale` alone, with `refreshed_by` naming the read step. With a holding fact observed the
+    day before, the step is owed. With the requirement's level `advisory`, the first two reads are
+    unchanged.
+
+### A6.6 Digests, admission and landing
+
+No verb is added. `action` gains `hold` and `require`, and a rule's `requirement` is left out of the
+bytes when absent, so a type whose rules only activate or skip keeps its digest. The new refusal
+codes are `missing_owner` and `misplaced_requirement`, and `unknown_requirement` gains a second use.
+The new item fields are `held_by` and `required_by`. The working graph gains no node or edge.
+
+It lands as 5d, one pull request after 5c. Arms:
+
+- Rows 15 and 16 above.
+- Precedence. Firing `skip` and `hold` rules on one unit: not asked, with no `held_by`. Firing
+  `hold` and `require` rules: `held_by` alone. An `activate` rule that does not fire, beside a
+  firing `hold`: not asked.
+- Per unit. Two applicants, a `hold` rule premised on a fact about the applicant, recorded for one
+  of them: `act_blocked` for that one and `act_owed` for the other, and the step reads `owed`.
+- Matching. A `require` rule on a step asked per applicant, naming a requirement `per` the applicant
+  that fails for one applicant: that applicant's unit alone is held back. The same requirement
+  without `per`, failing: both units are held back.
+- An act recorded on a held unit makes the step done.
+- One arm per new refusal code, `unknown_requirement` on a rule included, and the digest arm of
+  A4.5.
