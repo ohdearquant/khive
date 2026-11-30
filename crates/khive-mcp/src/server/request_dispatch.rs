@@ -14,6 +14,29 @@ use super::{
 };
 
 impl KhiveMcpServer {
+    /// Attach this foreground caller's configured identity to a correlated local dispatch.
+    pub(super) fn local_request_identity(
+        &self,
+        request_id: Option<u64>,
+    ) -> Option<khive_runtime::RequestIdentity> {
+        request_id.map(|request_id| khive_runtime::RequestIdentity {
+            namespace: self.default_namespace.clone(),
+            actor_id: self.actor_id().map(str::to_string),
+            process_ref: khive_runtime::process_ref_from_env(),
+            visible_namespaces: self
+                .visible_namespaces()
+                .iter()
+                .map(|ns| ns.as_str().to_string())
+                .collect(),
+            owned_namespaces: self
+                .owned_namespaces()
+                .iter()
+                .map(|ns| ns.as_str().to_string())
+                .collect(),
+            request_id: Some(request_id),
+        })
+    }
+
     /// Build the daemon forward-frame for an agent-facing `request` tool call.
     ///
     /// `from_wire` is unconditionally `true`: this is the agent wire surface, so
@@ -323,25 +346,7 @@ impl KhiveMcpServer {
             max_batch_concurrency,
         } = policy;
         let save_to = p.save_to.clone();
-        let identity = identity.or_else(|| {
-            p.request_id
-                .map(|request_id| khive_runtime::RequestIdentity {
-                    namespace: self.default_namespace.clone(),
-                    actor_id: self.actor_id().map(str::to_string),
-                    process_ref: khive_runtime::process_ref_from_env(),
-                    visible_namespaces: self
-                        .visible_namespaces()
-                        .iter()
-                        .map(|ns| ns.as_str().to_string())
-                        .collect(),
-                    owned_namespaces: self
-                        .owned_namespaces()
-                        .iter()
-                        .map(|ns| ns.as_str().to_string())
-                        .collect(),
-                    request_id: Some(request_id),
-                })
-        });
+        let identity = identity.or_else(|| self.local_request_identity(p.request_id));
 
         // Parse presentation strings → PresentationMode.
         let presentation =

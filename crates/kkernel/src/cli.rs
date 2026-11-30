@@ -756,18 +756,12 @@ impl PreparedMultiBackendMcpHost {
 async fn prepare_multi_backend_mcp_command(
     a: &khive_mcp::args::Args,
 ) -> Result<Option<PreparedMultiBackendMcpHost>> {
-    // Check if multi-backend is configured (ADR-028 / ADR-029 Phase 2).
-    //
-    // Resolve the tier-3 discovery anchor with the SAME
-    // `config_discovery_db_anchor` semantics `resolve_runtime_config`
-    // below uses (explicit `--db`/`KHIVE_DB` -> that path; unset ->
-    // `None`, falling through to cwd-anchored discovery) so this early
-    // multi-backend classification sees the identical config file the
-    // per-request `config_id` path resolves further down (#689: using
-    // `resolve_db_anchor`'s materialized `$HOME/.khive/khive.db`
-    // default here anchored classification to the home directory
-    // instead of the project, silently skipping a project-local
-    // `.khive/config.toml`).
+    a.resolve_bridge_read_only(false)?;
+    // Discover the topology with the same database anchor as resolve_runtime_config
+    // (ADR-028, ADR-029). An explicit --db or KHIVE_DB supplies that anchor.
+    // With neither override, pass None so discovery starts at the working directory.
+    // Using resolve_db_anchor's default home database here would skip a project-local
+    // .khive/config.toml and misclassify a multi-backend project (#689).
     let db_path_hint = khive_mcp::serve::config_discovery_db_anchor(a.db.as_deref());
     // An explicit `--config`/`KHIVE_CONFIG` that fails to load — a
     // malformed file OR a missing one — must fail loud: silently
@@ -798,6 +792,7 @@ async fn prepare_multi_backend_mcp_command(
         .as_ref()
         .map(|(config, _)| config.clone())
         .unwrap_or_default();
+    let bridge_read_only = a.resolve_bridge_read_only(khive_cfg.mcp.read_only)?;
 
     if !khive_cfg.backends.is_empty() {
         khive_mcp::serve::reject_conflicting_db_override_with_source(
@@ -920,7 +915,7 @@ async fn prepare_multi_backend_mcp_command(
 
     Ok(Some(PreparedMultiBackendMcpHost {
         schedule_rt,
-        server,
+        server: server.with_bridge_read_only(bridge_read_only),
         #[cfg(unix)]
         store_guards,
         boot_guard,
@@ -2015,6 +2010,7 @@ mod tests {
             catalog_verbosity: khive_mcp::args::CatalogVerbosity::Full,
             config: Some(config_path.clone()),
             daemon: false,
+            read_only: false,
             lifetime: None,
             idle_timeout_secs: None,
             transport: None,

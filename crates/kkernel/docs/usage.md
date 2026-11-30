@@ -82,6 +82,9 @@ This is the production entrypoint. The deno/npm distribution invokes it:
 # stdio MCP server (default transport) — what MCP clients spawn
 kkernel mcp --db ~/.khive/khive.db
 
+# restrict this stdio client to reviewed reads, including when it shares a warm daemon
+kkernel mcp --read-only
+
 # pick packs explicitly (default loads all 14 production packs)
 kkernel mcp --pack kg --pack gtd --pack knowledge
 
@@ -93,7 +96,7 @@ kkernel mcp --db :memory: --no-embed
 ```
 
 Key flags: `--db`, `--actor`/`--namespace`, `--no-embed`, `--pack` (repeatable),
-`--config`, `--daemon`, `--transport <name>`, `--bind <addr>`.
+`--config`, `--read-only`, `--daemon`, `--transport <name>`, `--bind <addr>`.
 
 For stdio, `KHIVE_MCP_STDIO_MAX_LINE_BYTES` sets the maximum raw JSON-RPC
 line length, including its newline. It defaults to 8,454,144 bytes and accepts

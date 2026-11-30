@@ -236,6 +236,23 @@ For a throwaway database, `KHIVE_NO_DAEMON=1 kkernel exec --db /path/to/scratch.
 dispatches in-process against that file. Without `KHIVE_NO_DAEMON=1`, `kkernel exec` forwards the
 path to a warm daemon it spawns for that file (see the next section).
 
+### Read-only MCP clients
+
+Start a stdio client with `kkernel mcp --read-only`, or enable it in that client's selected TOML file.
+
+```toml
+[mcp]
+read_only = true
+```
+
+The bridge checks every operation in a request before any stage runs. It admits reviewed native reads,
+refuses file output through `save_to`, and advertises its available operations in `tools/list`.
+Use `verbs()` as a standalone request to filter or format the catalog. A denied plan includes the
+same reason the live invocation would report. Ordinary reads can use the same warm daemon, actor
+and pack configuration. The daemon ignores this client setting. The setting limits what this
+client sends and is not access control for other clients of the same daemon. A foreground
+non-stdio transport refuses an enabled setting, and `--daemon` conflicts with the explicit flag.
+
 ### `[[backends]]` declared
 
 Once one or more `[[backends]]` entries exist in the resolved config, the

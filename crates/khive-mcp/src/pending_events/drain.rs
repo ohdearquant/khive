@@ -51,6 +51,7 @@ pub async fn run_pending_events_with_config(
         catalog_verbosity: crate::args::CatalogVerbosity::Full,
         config: config.map(std::path::Path::to_path_buf),
         daemon: false,
+        read_only: false,
         lifetime: None,
         idle_timeout_secs: None,
         transport: None,

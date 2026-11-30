@@ -246,6 +246,7 @@ impl KhiveMcpServer {
             secondary_pools: Vec::new(),
             default_output_format: OutputFormat::Json,
             catalog_verbosity: crate::args::CatalogVerbosity::Full,
+            bridge_read_only: false,
             schedule_ticker_last_tick_micros: Arc::new(AtomicI64::new(0)),
             #[cfg(unix)]
             events_readiness: Arc::new(std::sync::OnceLock::new()),
@@ -302,6 +303,12 @@ impl KhiveMcpServer {
     /// Select the advertised verb catalog detail without changing dispatch or full help.
     pub fn with_catalog_verbosity(mut self, verbosity: crate::args::CatalogVerbosity) -> Self {
         self.catalog_verbosity = verbosity;
+        self
+    }
+
+    /// Set admission for the foreground MCP stdio bridge.
+    pub fn with_bridge_read_only(mut self, enabled: bool) -> Self {
+        self.bridge_read_only = enabled;
         self
     }
 
@@ -755,30 +762,58 @@ impl ServerHandler for KhiveMcpServer {
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, McpError> {
         let mut tools = Self::tool_router().list_all();
-        self.registry.mounted_verb_catalog().await.map_err(|_| {
-            McpError::internal_error(
-                "mounted catalog unavailable",
-                Some(error_with_disposition(
-                    json!({
-                        "kind": "unavailable",
-                        "message": "mounted catalog unavailable",
-                        "details": {"class": "tool_error", "reason": "catalog_drift"},
-                    }),
-                    DomainDisposition::NotCommitted,
-                )),
+        let catalog = if self.bridge_read_only {
+            self.render_verb_catalog(
+                self.registry
+                    .all_verbs_with_names()
+                    .into_iter()
+                    .filter(|(_, handler)| self.admits_native_read(handler.name))
+                    .map(|(pack, handler)| {
+                        (
+                            pack.to_owned(),
+                            handler.name.to_owned(),
+                            handler.description.to_owned(),
+                        )
+                    })
+                    .collect(),
             )
-        })?;
-        #[cfg(unix)]
-        let catalog = self.request_tool_catalog().await;
-        #[cfg(not(unix))]
-        let catalog = self.verb_catalog();
+        } else {
+            self.registry.mounted_verb_catalog().await.map_err(|_| {
+                McpError::internal_error(
+                    "mounted catalog unavailable",
+                    Some(error_with_disposition(
+                        json!({
+                            "kind": "unavailable",
+                            "message": "mounted catalog unavailable",
+                            "details": {"class": "tool_error", "reason": "catalog_drift"},
+                        }),
+                        DomainDisposition::NotCommitted,
+                    )),
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                self.request_tool_catalog().await
+            }
+            #[cfg(not(unix))]
+            {
+                self.verb_catalog()
+            }
+        };
         for t in &mut tools {
             if t.name == "request" {
-                let base = t.description.as_deref().unwrap_or("");
+                let base = if self.bridge_read_only {
+                    "Run reviewed native reads. Use verbs() as a standalone request for the available operations. \
+                     plan=true checks an invocation and reports its read-only refusal reason when denied."
+                } else {
+                    t.description.as_deref().unwrap_or("")
+                };
                 #[cfg(unix)]
                 let base = match self.share.bridge {
-                    Some(_) => format!("{base}\n\n{}", bridge_share::SHARE_DESCRIPTION),
-                    None => base.to_owned(),
+                    Some(_) if !self.bridge_read_only => {
+                        format!("{base}\n\n{}", bridge_share::SHARE_DESCRIPTION)
+                    }
+                    _ => base.to_owned(),
                 };
                 t.description = Some(std::borrow::Cow::Owned(format!(
                     "{base}\n\nVerbs registered on this server:\n{catalog}"
