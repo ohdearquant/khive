@@ -647,10 +647,16 @@ fn check_item(params: &Params, loaded: &Loaded, item: &Prepared) -> Result<(), R
             if let Some(facts) = &loaded.definition.facts {
                 let id = &loaded.definition.id;
                 if !facts.iter().any(|fact| fact.field == *field) {
-                    return Err(params.refused(Refusal::new(
-                        "unknown_fact_field",
-                        format!("{}: {id} declares no fact {field}", item.key),
-                    )));
+                    // `define` writes a declared field in its canonical spelling, so a field
+                    // given in another case or spacing is told the spelling the type holds.
+                    let reason = match facts.iter().find(|fact| fold(&fact.field) == fold(field)) {
+                        Some(declared) => format!(
+                            "{}: {id} declares no fact {field}; the declared field is {}",
+                            item.key, declared.field
+                        ),
+                        None => format!("{}: {id} declares no fact {field}", item.key),
+                    };
+                    return Err(params.refused(Refusal::new("unknown_fact_field", reason)));
                 }
                 if identity.is_none() {
                     let Some(fact) = facts
