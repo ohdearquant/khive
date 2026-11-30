@@ -38,6 +38,10 @@ fn type_of(slots: Vec<Slot>) -> OperationType {
         slots,
         steps: Vec::new(),
         rules: Vec::new(),
+        status_words: Vec::new(),
+        checks: Vec::new(),
+        requirements: Vec::new(),
+        reopens: Default::default(),
     }
 }
 

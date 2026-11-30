@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::definition::{
-    Action, OperationType, Quantifier, Requirement, RuleStatus, StepRef, StepType, Term,
+    parse_max_age, Action, OperationType, ProducedClass, Quantifier, Requirement, RuleStatus,
+    StepRef, StepType, Term, TypeRequirement,
 };
 
 /// Who or what fills a slot. Two identities are the same when kind and key are.
@@ -53,6 +54,18 @@ pub(crate) enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
     },
+    /// A dated statement by `producer` that a status word holds, about the operation or about
+    /// `identity`; with `check`, a result of that check (ADR-222 A3.1).
+    Observation {
+        word: String,
+        producer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<Identity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
 }
 
 impl Payload {
@@ -61,8 +74,18 @@ impl Payload {
             Self::Binding { .. } => "binding",
             Self::Fact { .. } => "fact",
             Self::Act { .. } => "act",
+            Self::Observation { .. } => "observation",
         }
     }
+}
+
+/// A record as the frontier reads it: its sequence, its observed time and its payload. The
+/// caller passes the records cut to the as-of time and in section 9's order under the read's
+/// basis, so a record's place in the list is its order.
+pub(crate) struct Applied {
+    pub sequence: i64,
+    pub observed_us: i64,
+    pub payload: Payload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,17 +94,58 @@ pub(crate) enum GroupBy {
     By,
 }
 
+/// The latest value of a fact, with when it was observed and the record that holds it.
+struct FactHeld {
+    value: Value,
+    observed_us: i64,
+    sequence: i64,
+}
+
+/// One act, and the observation that voided it if one did (A3.3).
+struct ActHeld {
+    identity: Option<Identity>,
+    sequence: i64,
+    voided_by: Option<i64>,
+}
+
+struct ObservationHeld {
+    word: String,
+    identity: Option<String>,
+    check: Option<String>,
+    sequence: i64,
+}
+
 #[derive(Default)]
 struct State {
     bindings: BTreeMap<String, Vec<Identity>>,
-    facts: HashMap<(String, Option<String>), Value>,
-    acts: HashMap<String, HashSet<Option<String>>>,
+    facts: HashMap<(String, Option<String>), FactHeld>,
+    acts: HashMap<String, Vec<ActHeld>>,
+    observations: Vec<ObservationHeld>,
 }
 
 impl State {
-    fn apply(records: &[Payload]) -> Self {
+    /// The identities whose acts on `step` stand: every act not voided.
+    fn live_acts(&self, step: &str) -> HashSet<Option<String>> {
+        self.acts
+            .get(step)
+            .into_iter()
+            .flatten()
+            .filter(|act| act.voided_by.is_none())
+            .map(|act| act.identity.as_ref().map(Identity::reference))
+            .collect()
+    }
+
+    /// Apply records in order. An observation whose word reopens steps voids every act of
+    /// them applied before it that is not void yet: all of them, or, when it names an
+    /// identity, that identity's and those naming none.
+    fn apply(records: &[Applied], reopens: &BTreeMap<String, Vec<String>>) -> Self {
         let mut state = Self::default();
-        for record in records {
+        for Applied {
+            sequence,
+            observed_us,
+            payload: record,
+        } in records
+        {
             match record {
                 Payload::Binding { slot, identity } => {
                     let bound = state.bindings.entry(slot.clone()).or_default();
@@ -99,19 +163,55 @@ impl State {
                 } => {
                     state.facts.insert(
                         (field.clone(), identity.as_ref().map(Identity::reference)),
-                        value.clone(),
+                        FactHeld {
+                            value: value.clone(),
+                            observed_us: *observed_us,
+                            sequence: *sequence,
+                        },
                     );
                 }
                 Payload::Act { step, identity } => {
-                    state
-                        .acts
-                        .entry(step.clone())
-                        .or_default()
-                        .insert(identity.as_ref().map(Identity::reference));
+                    state.acts.entry(step.clone()).or_default().push(ActHeld {
+                        identity: identity.clone(),
+                        sequence: *sequence,
+                        voided_by: None,
+                    });
+                }
+                Payload::Observation {
+                    word,
+                    identity,
+                    check,
+                    ..
+                } => {
+                    let about = identity.as_ref().map(Identity::reference);
+                    for step in reopens.get(word).into_iter().flatten() {
+                        for act in state.acts.get_mut(step).into_iter().flatten() {
+                            let reached = match (&about, &act.identity) {
+                                (None, _) | (_, None) => true,
+                                (Some(about), Some(acted)) => *about == acted.reference(),
+                            };
+                            if reached && act.voided_by.is_none() {
+                                act.voided_by = Some(*sequence);
+                            }
+                        }
+                    }
+                    state.observations.push(ObservationHeld {
+                        word: word.clone(),
+                        identity: about,
+                        check: check.clone(),
+                        sequence: *sequence,
+                    });
                 }
             }
         }
         state
+    }
+
+    /// The latest result of `check` about `subject`: the last applied observation naming it.
+    fn latest_result(&self, check: &str, subject: &Subject) -> Option<&ObservationHeld> {
+        self.observations.iter().rev().find(|held| {
+            held.check.as_deref() == Some(check) && subject.matches(held.identity.as_deref())
+        })
     }
 }
 
@@ -156,54 +256,123 @@ struct StepEval {
     optional_unbound: bool,
 }
 
+/// What a term is about: the operation, an identity bound in a slot, or a slot nothing is
+/// bound to.
 enum Subject {
     Operation,
-    Identity(String),
-    Unbound,
+    Identity { slot: String, identity: Identity },
+    Unbound { slot: String },
+}
+
+impl Subject {
+    /// Whether a record about `about` (an identity reference, or none for the operation) is
+    /// about this subject.
+    fn matches(&self, about: Option<&str>) -> bool {
+        match self {
+            Self::Operation => about.is_none(),
+            Self::Identity { identity, .. } => about == Some(identity.reference().as_str()),
+            Self::Unbound { .. } => false,
+        }
+    }
+
+    /// The subject as an item names it: absent for the operation.
+    fn about(&self) -> Option<Value> {
+        match self {
+            Self::Operation => None,
+            Self::Identity { slot, identity } => Some(json!({"slot": slot, "identity": identity})),
+            Self::Unbound { slot } => Some(json!({"slot": slot})),
+        }
+    }
+}
+
+/// How one term of a requirement stands (A3.2): missing, failing and too old are judged
+/// separately.
+#[derive(Default)]
+struct Judged {
+    missing: Option<Value>,
+    failing: bool,
+    cites: Vec<i64>,
+    stale: Option<Value>,
 }
 
 struct Context<'a> {
     state: &'a State,
     done: &'a HashMap<String, bool>,
+    definition: &'a OperationType,
+    step_types: &'a HashMap<String, StepType>,
 }
 
 impl Context<'_> {
-    fn holds(&self, term: &Term, by: &str, unit: Option<&Identity>) -> bool {
+    /// The subject of a term naming `slot`: the operation without one, the identity being
+    /// asked when it is the slot asked per, else the identity bound there.
+    fn subject(
+        &self,
+        slot: &Option<String>,
+        asked: Option<&str>,
+        unit: Option<&Identity>,
+    ) -> Subject {
+        let Some(slot) = slot else {
+            return Subject::Operation;
+        };
+        let identity = if asked == Some(slot.as_str()) {
+            unit
+        } else {
+            self.state
+                .bindings
+                .get(slot)
+                .and_then(|bound| bound.first())
+        };
+        match identity {
+            Some(identity) => Subject::Identity {
+                slot: slot.clone(),
+                identity: identity.clone(),
+            },
+            None => Subject::Unbound { slot: slot.clone() },
+        }
+    }
+
+    fn fact(&self, field: &str, subject: &Subject) -> Option<&FactHeld> {
+        let about = match subject {
+            Subject::Operation => None,
+            Subject::Identity { identity, .. } => Some(identity.reference()),
+            Subject::Unbound { .. } => return None,
+        };
+        self.state.facts.get(&(field.to_owned(), about))
+    }
+
+    fn fact_passes(fact: &crate::definition::FactTerm, value: Option<&Value>) -> bool {
+        if let Some(present) = fact.present {
+            value.is_some() == present
+        } else if let Some(expected) = &fact.equals {
+            value == Some(expected)
+        } else if let Some(options) = &fact.one_of {
+            value.is_some_and(|value| options.contains(value))
+        } else {
+            false
+        }
+    }
+
+    fn holds(&self, term: &Term, asked: Option<&str>, unit: Option<&Identity>) -> bool {
         match term {
             Term::Step(step) => self.done.get(&step.name).copied().unwrap_or(false) == step.done,
             Term::Fact(fact) => {
-                let subject = match &fact.slot {
-                    None => Subject::Operation,
-                    Some(slot) if slot == by => match unit {
-                        Some(identity) => Subject::Identity(identity.reference()),
-                        None => Subject::Unbound,
-                    },
-                    Some(slot) => match self
-                        .state
-                        .bindings
-                        .get(slot)
-                        .and_then(|bound| bound.first())
-                    {
-                        Some(identity) => Subject::Identity(identity.reference()),
-                        None => Subject::Unbound,
-                    },
-                };
-                let value = match subject {
-                    Subject::Operation => self.state.facts.get(&(fact.field.clone(), None)),
-                    Subject::Identity(reference) => {
-                        self.state.facts.get(&(fact.field.clone(), Some(reference)))
-                    }
-                    Subject::Unbound => None,
-                };
-                if let Some(present) = fact.present {
-                    value.is_some() == present
-                } else if let Some(expected) = &fact.equals {
-                    value == Some(expected)
-                } else if let Some(options) = &fact.one_of {
-                    value.is_some_and(|value| options.contains(value))
-                } else {
-                    false
-                }
+                let subject = self.subject(&fact.slot, asked, unit);
+                Self::fact_passes(
+                    fact,
+                    self.fact(&fact.field, &subject).map(|held| &held.value),
+                )
+            }
+            Term::Observation(observation) => {
+                let subject = self.subject(&observation.slot, asked, unit);
+                self.state.observations.iter().any(|held| {
+                    held.word == observation.word && subject.matches(held.identity.as_deref())
+                })
+            }
+            Term::Check(check) => {
+                let subject = self.subject(&check.slot, asked, unit);
+                self.state
+                    .latest_result(&check.name, &subject)
+                    .is_some_and(|held| check.accepts().contains(&held.word.as_str()))
             }
         }
     }
@@ -216,7 +385,96 @@ impl Context<'_> {
     ) -> Option<usize> {
         alternatives
             .iter()
-            .position(|terms| terms.iter().all(|term| self.holds(term, by, unit)))
+            .position(|terms| terms.iter().all(|term| self.holds(term, Some(by), unit)))
+    }
+
+    /// One term of a requirement, judged for one unit at `as_of_us`.
+    fn judge(
+        &self,
+        term: &Term,
+        requirement: &TypeRequirement,
+        unit: Option<&Identity>,
+        as_of_us: i64,
+    ) -> Judged {
+        let asked = requirement.per.as_deref();
+        let mut judged = Judged::default();
+        match term {
+            Term::Step(_) | Term::Observation(_) => {
+                judged.failing = !self.holds(term, asked, unit);
+            }
+            Term::Check(check) => {
+                let subject = self.subject(&check.slot, asked, unit);
+                match self.state.latest_result(&check.name, &subject) {
+                    None => {
+                        let mut missing = json!({"check": check.name});
+                        if let Some(about) = subject.about() {
+                            missing["about"] = about;
+                        }
+                        judged.missing = Some(missing);
+                    }
+                    Some(held) => {
+                        if !check.accepts().contains(&held.word.as_str()) {
+                            judged.failing = true;
+                            judged.cites.push(held.sequence);
+                        }
+                    }
+                }
+            }
+            Term::Fact(fact) => {
+                let subject = self.subject(&fact.slot, asked, unit);
+                let held = self.fact(&fact.field, &subject);
+                // A presence test judges presence itself, so it is never missing.
+                if held.is_none() && fact.present.is_none() {
+                    let mut missing = json!({"field": fact.field});
+                    if let Some(about) = subject.about() {
+                        missing["about"] = about;
+                    }
+                    judged.missing = Some(missing);
+                } else if !Self::fact_passes(fact, held.map(|held| &held.value)) {
+                    judged.failing = true;
+                    judged.cites.extend(held.map(|held| held.sequence));
+                }
+                let limit = requirement
+                    .max_age
+                    .get(&fact.field)
+                    .and_then(|raw| parse_max_age(raw).ok().map(|micros| (raw, micros)));
+                if let (Some(held), Some((raw, micros))) = (held, limit) {
+                    if as_of_us.saturating_sub(held.observed_us) > micros {
+                        let mut stale = json!({
+                            "field": fact.field,
+                            "observed_at": crate::pack::format_time(held.observed_us),
+                            "max_age": raw,
+                            "refreshed_by": self.refreshed_by(&fact.field, fact.slot.as_deref()),
+                        });
+                        if let Some(about) = subject.about() {
+                            stale["about"] = about;
+                        }
+                        judged.stale = Some(stale);
+                    }
+                }
+            }
+        }
+        judged
+    }
+
+    /// The steps whose step type reads `field` about `slot` (A3.2), each with its `by`.
+    fn refreshed_by(&self, field: &str, slot: Option<&str>) -> Vec<Value> {
+        self.definition
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let step_type = self.step_types.get(&step.name)?;
+                step_type
+                    .produces
+                    .iter()
+                    .any(|made| {
+                        made.field == field
+                            && made.slot.as_deref() == slot
+                            && made.class == ProducedClass::Read
+                    })
+                    .then(|| json!({"step": step.name, "by": step_type.by}))
+            })
+            .collect()
     }
 }
 
@@ -411,6 +669,83 @@ fn missing_item(
     item
 }
 
+/// Every item one requirement gives at `as_of_us`, unit by unit: `requirement_unmet` when a
+/// term fails, `requirement_unknown` when one is missing, and `fact_stale` for each fact older
+/// than its `max_age` (A3.2).
+fn requirement_items(
+    context: &Context<'_>,
+    requirement: &TypeRequirement,
+    as_of_us: i64,
+) -> Vec<Value> {
+    let bindings = &context.state.bindings;
+    let units: Vec<Option<&Identity>> = match &requirement.per {
+        Some(per) => bindings.get(per).into_iter().flatten().map(Some).collect(),
+        None => vec![None],
+    };
+    let resolver_repeats = context
+        .definition
+        .slot(&requirement.resolved_by)
+        .is_some_and(|slot| slot.repeats);
+    let bound = bindings
+        .get(&requirement.resolved_by)
+        .cloned()
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    for unit in units {
+        let base = |kind: &str| {
+            let mut item = json!({
+                "kind": kind,
+                "requirement": requirement.name,
+                "level": requirement.level.as_str(),
+            });
+            if resolver_repeats {
+                item["supplier"] = json!({"slot": requirement.resolved_by});
+                item["candidates"] = json!(bound);
+            } else {
+                item["supplier"] = unit_supplier(&requirement.resolved_by, bound.first());
+            }
+            if let Some(identity) = unit {
+                item["identity"] = json!(identity);
+            }
+            item
+        };
+        let judged: Vec<Judged> = requirement
+            .holds
+            .iter()
+            .map(|term| context.judge(term, requirement, unit, as_of_us))
+            .collect();
+        if judged.iter().any(|term| term.failing) {
+            let mut cites: Vec<i64> = judged
+                .iter()
+                .filter(|term| term.failing)
+                .flat_map(|term| term.cites.iter().copied())
+                .collect();
+            cites.sort_unstable();
+            cites.dedup();
+            let mut item = base("requirement_unmet");
+            item["cites"] = json!(cites);
+            items.push(item);
+        }
+        let looks_for: Vec<&Value> = judged
+            .iter()
+            .filter_map(|term| term.missing.as_ref())
+            .collect();
+        if !looks_for.is_empty() {
+            let mut item = base("requirement_unknown");
+            item["looks_for"] = json!(looks_for);
+            items.push(item);
+        }
+        for stale in judged.iter().filter_map(|term| term.stale.as_ref()) {
+            let mut item = base("fact_stale");
+            if let (Value::Object(item), Value::Object(stale)) = (&mut item, stale) {
+                item.extend(stale.clone());
+            }
+            items.push(item);
+        }
+    }
+    items
+}
+
 fn unit_supplier(by: &str, identity: Option<&Identity>) -> Value {
     match identity {
         Some(identity) => json!({"slot": by, "identity": identity}),
@@ -424,11 +759,12 @@ pub(crate) fn evaluate(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
     places: &Places,
-    records: &[Payload],
+    records: &[Applied],
     opened_by: &str,
     group_by: GroupBy,
+    as_of_us: i64,
 ) -> Result<Value, String> {
-    let state = State::apply(records);
+    let state = State::apply(records, &definition.reopens);
     let order = evaluation_order(definition)?;
     let mut done: HashMap<String, bool> = HashMap::new();
     let mut evals: HashMap<String, StepEval> = HashMap::new();
@@ -464,10 +800,12 @@ pub(crate) fn evaluate(
         let has_activate = rules
             .iter()
             .any(|(_, rule)| rule.action == Action::Activate);
-        let acts = state.acts.get(name);
+        let acts = state.live_acts(name);
         let context = Context {
             state: &state,
             done: &done,
+            definition,
+            step_types,
         };
         let units: Vec<Unit> = identities
             .into_iter()
@@ -497,13 +835,11 @@ pub(crate) fn evaluate(
                     Asked::Yes
                 };
                 let acted = match (&identity, slot.repeats) {
-                    (Some(identity), true) => {
-                        acts.is_some_and(|acts| acts.contains(&Some(identity.reference())))
-                    }
-                    (Some(identity), false) => acts.is_some_and(|acts| {
+                    (Some(identity), true) => acts.contains(&Some(identity.reference())),
+                    (Some(identity), false) => {
                         acts.contains(&None) || acts.contains(&Some(identity.reference()))
-                    }),
-                    (None, _) => acts.is_some_and(|acts| !acts.is_empty()),
+                    }
+                    (None, _) => !acts.is_empty(),
                 };
                 Unit {
                     identity,
@@ -607,7 +943,26 @@ pub(crate) fn evaluate(
         else {
             continue;
         };
-        steps_view.push(json!({"step": step.name, "status": eval.status.as_str()}));
+        let mut view = json!({"step": step.name, "status": eval.status.as_str()});
+        // A void act stays in the history, named with the observation that voided it (A3.3).
+        let void: Vec<Value> = state
+            .acts
+            .get(&step.name)
+            .into_iter()
+            .flatten()
+            .filter_map(|act| {
+                let voided_by = act.voided_by?;
+                let mut entry = json!({"sequence": act.sequence, "voided_by": voided_by});
+                if let Some(identity) = &act.identity {
+                    entry["identity"] = json!(identity);
+                }
+                Some(entry)
+            })
+            .collect();
+        if !void.is_empty() {
+            view["void"] = json!(void);
+        }
+        steps_view.push(view);
         if eval.optional_unbound {
             not_asked.push(json!({
                 "step": step.name,
@@ -696,6 +1051,16 @@ pub(crate) fn evaluate(
             "supplier": opener,
             "holds_steps": steps,
         }));
+    }
+    // Requirement items are given whether or not the outcome is done (A3.2).
+    let context = Context {
+        state: &state,
+        done: &done,
+        definition,
+        step_types,
+    };
+    for requirement in &definition.requirements {
+        items.extend(requirement_items(&context, requirement, as_of_us));
     }
 
     let group_key = |supplier: &Value| -> Value {
