@@ -75,6 +75,12 @@
 //! can still be written. Graceful close drains the queue, then attempts to
 //! write a summary of any drops since the last summary.
 //!
+//! Regular sink files in the same directory share a 256 MiB limit. The
+//! writer prunes the oldest rotated files first, using modification time.
+//! When the live files leave too little room, the sink drops the row and
+//! can write again once space is available. The cap applies to every row
+//! type. Special targets such as FIFOs keep their existing open behavior.
+//!
 //! EVENT LOSS AT PROCESS EXIT IS EXPECTED AND SCOPED: an event that has been
 //! enqueued but not yet drained and written by the background writer thread
 //! is lost if the process exits before the next drain — there is no
@@ -92,8 +98,8 @@
 //! one operation) contributes best-effort rows only: a timeout event it hits
 //! right before exit may never make it to disk.
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -105,8 +111,11 @@ use crate::pool::{ConnectionPool, TEST_HARNESS_ENV};
 
 #[path = "timeout_sink/lifecycle.rs"]
 mod lifecycle;
+#[path = "timeout_sink/retention.rs"]
+mod retention;
 pub(crate) use lifecycle::{Registration, WriterLease};
 pub use lifecycle::{TimeoutSinkCloseError, TimeoutSinkCloseHandle};
+use retention::{DirectoryRetention, RETENTION_MAX_BYTES};
 
 /// Default liveness cadence. A 24h-zero-timeouts claim is only valid
 /// alongside heartbeats at (at least) this cadence — see module docs.
@@ -686,6 +695,7 @@ struct AppendSink<W> {
     target: Option<W>,
     poisoned: bool,
     attempt_bytes_remaining: usize,
+    retention: Option<DirectoryRetention>,
     /// Test-only: sleep this long before every write attempt. `Duration::ZERO`
     /// (the default) means no delay — the ordinary production path.
     write_delay: Duration,
@@ -697,6 +707,7 @@ impl<W: Write> AppendSink<W> {
             target: None,
             poisoned: false,
             attempt_bytes_remaining: WRITER_ATTEMPT_BYTES_PER_OPEN,
+            retention: None,
             write_delay: Duration::ZERO,
         }
     }
@@ -743,6 +754,18 @@ impl<W: Write> AppendSink<W> {
         if !self.write_delay.is_zero() {
             thread::sleep(self.write_delay);
         }
+        let _retention_lock = match &self.retention {
+            Some(retention) => {
+                let Ok(locked) = retention.lock() else {
+                    return false;
+                };
+                if !locked.make_room(line.len() as u64).unwrap_or(false) {
+                    return false;
+                }
+                Some(locked)
+            }
+            None => None,
+        };
         match target.write(line.as_bytes()) {
             Ok(n) if n == line.len() => true,
             Ok(_) => {
@@ -770,27 +793,48 @@ impl AppendSink<File> {
     /// makes a transiently-unwritable directory recoverable rather than a
     /// one-shot permanent disable.
     fn ensure_open(&mut self, dir: &Path) {
+        self.ensure_open_with_cap(dir, RETENTION_MAX_BYTES);
+    }
+
+    fn ensure_open_with_cap(&mut self, dir: &Path, max_bytes: u64) {
         if self.poisoned || self.target.is_some() {
             return;
         }
-        let path = dir.join(ndjson_file_name());
-        // Never append to a file this process did not create in this
-        // epoch. A regular file already at this predictable path is a
-        // poisoned fragment from an earlier epoch (pid reuse, or this same
-        // process's own prior poisoned attempt) and must be rotated away
-        // first. A FIFO/symlink/device at this path is a deliberate
-        // operator or test construct (the stalled-writer FIFO fixture
-        // relies on exactly this: it is opened as-is, never rotated) and
-        // is left alone. A rotation failure is recoverable, same policy as
-        // an open failure: skip this wakeup, retry the next one — never
-        // fall through to appending the pre-existing file.
-        if rotate_if_regular_file(&path, dir).is_err() {
+        if fs::create_dir_all(dir).is_err() {
             return;
         }
-        let opened = std::fs::create_dir_all(dir)
-            .and_then(|_| OpenOptions::new().create(true).append(true).open(&path))
-            .ok();
-        if let Some(file) = opened {
+        let path = dir.join(ndjson_file_name());
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => {
+                // Preserve the deliberate FIFO, symlink and device seams.
+                if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
+                    self.retention = None;
+                    self.set_target(file);
+                }
+                return;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
+
+        let Ok(retention) = DirectoryRetention::open(dir, max_bytes) else {
+            return;
+        };
+        let opened = {
+            let Ok(locked) = retention.lock() else {
+                return;
+            };
+            // Rotate the previous epoch before pruning. Never append to its
+            // potentially incomplete terminal line.
+            if rotate_if_regular_file(&path, dir).is_err() || !locked.make_room(0).unwrap_or(false)
+            {
+                return;
+            }
+            OpenOptions::new().create_new(true).append(true).open(path)
+        };
+        if let Ok(file) = opened {
+            self.retention = Some(retention);
             self.set_target(file);
         }
     }
