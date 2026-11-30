@@ -1448,7 +1448,7 @@ async fn a_section_sorts_at_the_first_page_of_what_it_contains() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_outline_shows_a_shared_section_under_each_parent_and_refuses_a_cycle() {
+async fn an_outline_expands_a_shared_section_once_and_refuses_a_cycle() {
     let store = Store::new();
     let loaded = store
         .call(
@@ -1479,7 +1479,8 @@ async fn an_outline_shows_a_shared_section_under_each_parent_and_refuses_a_cycle
     let address = contact["contents"][1].clone();
     assert_eq!(address["section"], "Address", "{around}");
 
-    // A section under two parents is shown under each, with its contents.
+    // A section under two parents is expanded at its first appearance in printed order
+    // and named again at the later one with repeat and no contents.
     store
         .call(
             "link",
@@ -1490,15 +1491,16 @@ async fn an_outline_shows_a_shared_section_under_each_parent_and_refuses_a_cycle
         .call("forms.neighbourhood", json!({"node": "NEST-1"}))
         .await;
     let outline = around["outline"].as_array().expect("outline");
-    let shown: Vec<&Value> = outline
-        .iter()
-        .chain(outline[0]["contents"].as_array().expect("contact contents"))
-        .filter(|view| view["id"] == address["id"])
-        .collect();
-    assert_eq!(shown.len(), 2, "{around}");
-    for view in shown {
-        assert_eq!(view["contents"][0]["label"], "Postal address", "{around}");
-    }
+    assert_eq!(outline.len(), 2, "{around}");
+    let first = &outline[0]["contents"][1];
+    assert_eq!(first["id"], address["id"], "{around}");
+    assert_eq!(first["contents"][0]["label"], "Postal address", "{around}");
+    assert!(first.get("repeat").is_none(), "{around}");
+    let again = &outline[1];
+    assert_eq!(again["id"], address["id"], "{around}");
+    assert_eq!(again["section"], "Address", "{around}");
+    assert_eq!(again["repeat"], true, "{around}");
+    assert!(again.get("contents").is_none(), "{around}");
 
     // A section that contains one of its own ancestors is refused, naming it.
     store
@@ -1515,6 +1517,109 @@ async fn an_outline_shows_a_shared_section_under_each_parent_and_refuses_a_cycle
         refused.contains(&format!("revisits section {contact_id}")),
         "{refused}"
     );
+}
+
+/// A chain of sections `<prefix>1` to `<prefix><depth>`, each inside the one before.
+fn section_chain(prefix: &str, depth: u32) -> Value {
+    let mut section = json!({"label": format!("{prefix}{depth}"), "order": depth});
+    for level in (1..depth).rev() {
+        section =
+            json!({"label": format!("{prefix}{level}"), "order": level, "sections": [section]});
+    }
+    section
+}
+
+/// Every section view in an outline, nested ones included.
+fn section_views(outline: &Value) -> Vec<&Value> {
+    let mut views = Vec::new();
+    let mut pending: Vec<&Value> = outline.as_array().into_iter().flatten().collect();
+    while let Some(view) = pending.pop() {
+        if view.get("section").is_some() {
+            views.push(view);
+            pending.extend(view["contents"].as_array().into_iter().flatten());
+        }
+    }
+    views
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outline_of_shared_sections_nested_twenty_deep_stays_the_size_of_the_form() {
+    const DEPTH: u32 = 20;
+    let store = Store::new();
+    store
+        .call(
+            "forms.load",
+            json!({"document": {
+                "form_id": "DEEP-1",
+                "revision": "2026-07",
+                "title": "Deeply shared sections",
+                "source": {"url": "https://forms.example/deep-1.pdf", "sha256": "7".repeat(64)},
+                "fields": [
+                    {"name": "contact name", "definition": "Name of the person to contact.", "value_type": "text"},
+                    {"name": "postal address", "definition": "Where to send the letter.", "value_type": "text"}
+                ],
+                "sections": [section_chain("A", DEPTH), section_chain("B", DEPTH)],
+                "items": [
+                    sectioned("Contact name", 1, 1, &format!("A{DEPTH}"), "contact name"),
+                    sectioned("Postal address", 1, 2, &format!("B{DEPTH}"), "postal address")
+                ]
+            }}),
+        )
+        .await;
+    let around = store
+        .call("forms.neighbourhood", json!({"node": "DEEP-1"}))
+        .await;
+    let ids: std::collections::HashMap<String, Value> = section_views(&around["outline"])
+        .into_iter()
+        .map(|view| {
+            (
+                view["section"].as_str().expect("label").to_string(),
+                view["id"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(ids.len(), 2 * DEPTH as usize, "{around}");
+
+    // Both sections of each level contain both sections of the next, so the paths
+    // from the form to the deepest level number 2^DEPTH.
+    for level in 1..DEPTH {
+        for (from, to) in [("A", "B"), ("B", "A")] {
+            store
+                .call(
+                    "link",
+                    json!({
+                        "source_id": ids[&format!("{from}{level}")],
+                        "target_id": ids[&format!("{to}{}", level + 1)],
+                        "relation": "contains",
+                    }),
+                )
+                .await;
+        }
+    }
+    let around = store
+        .call("forms.neighbourhood", json!({"node": "DEEP-1"}))
+        .await;
+    let views = section_views(&around["outline"]);
+    // The two top sections, then each deeper section once under each of its two parents.
+    assert_eq!(
+        views.len(),
+        2 + 4 * (DEPTH as usize - 1),
+        "{} views",
+        views.len()
+    );
+    let mut expanded = std::collections::HashSet::new();
+    for view in &views {
+        if view.get("repeat").is_some() {
+            assert_eq!(view["repeat"], true, "{view}");
+            assert!(view.get("contents").is_none(), "{view}");
+        } else {
+            assert!(
+                expanded.insert(view["id"].as_str().expect("id").to_string()),
+                "a section is expanded twice: {view}"
+            );
+        }
+    }
+    assert_eq!(expanded.len(), 2 * DEPTH as usize, "{around}");
 }
 
 fn payment_form() -> Value {
