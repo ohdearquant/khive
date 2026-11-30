@@ -1,0 +1,132 @@
+{
+  "document": {
+    "operation_types": [
+      {
+        "id": "account-move",
+        "version": 1,
+        "slots": [
+          {
+            "name": "owner"
+          },
+          {
+            "name": "delivering-institution"
+          },
+          {
+            "name": "delivering-account"
+          },
+          {
+            "name": "receiving-institution"
+          },
+          {
+            "name": "receiving-account"
+          }
+        ],
+        "steps": [
+          {
+            "name": "fill-transfer-form",
+            "by": "owner",
+            "act": "fill"
+          },
+          {
+            "name": "sign-transfer-form",
+            "by": "owner",
+            "act": "sign"
+          },
+          {
+            "name": "attach-delivering-account-statement",
+            "by": "owner",
+            "act": "attach"
+          },
+          {
+            "name": "acknowledge-transfer",
+            "by": "receiving-institution",
+            "act": "acknowledge",
+            "outcome": true
+          },
+          {
+            "name": "release-account",
+            "by": "delivering-institution",
+            "act": "release"
+          }
+        ]
+      }
+    ]
+  },
+  "cases": [
+    {
+      "row": "6892-4.9-14",
+      "given": {
+        "bindings": {},
+        "records": [
+          {
+            "kind": "fact",
+            "key": "owner-name-once",
+            "field": "legal-name",
+            "value": "Example Owner"
+          },
+          {
+            "kind": "fact",
+            "key": "owner-name-once",
+            "field": "legal-name",
+            "value": "Example Owner"
+          }
+        ]
+      },
+      "expected": {
+        "records_applied": 1
+      }
+    }
+  ],
+  "waiting": [
+    {
+      "row": "6892-4.9-1",
+      "item": 11,
+      "reason": "The complete domain definitions need document requirements and cross-operation relationships before all three can publish together."
+    },
+    {
+      "row": "6892-4.9-2",
+      "item": 11,
+      "reason": "The current frontier reports unbound slots that hold steps, but checking both account slots and their form lines also requires document requirements."
+    },
+    {
+      "row": "6892-4.9-3",
+      "item": 11,
+      "reason": "An unbound receiving account needs a cross-operation precondition that names the account-opening type."
+    },
+    {
+      "row": "6892-4.9-4",
+      "item": 11,
+      "reason": "Document line facts must establish that every required value is present before the frontier can owe only the owner's signature."
+    },
+    {
+      "row": "6892-4.9-5",
+      "item": 11,
+      "reason": "Reporting a single legal-name conflict with both documents requires document provenance and value conflict detection."
+    },
+    {
+      "row": "6892-4.9-6",
+      "item": 11,
+      "reason": "Reporting the receiving institution's outstanding outcome after the acts are complete requires an external outcome observation."
+    },
+    {
+      "row": "6892-4.9-7",
+      "item": 4,
+      "reason": "Reopening the signature while preserving the previous act as void requires rejected observations and step reopening."
+    },
+    {
+      "row": "6892-4.9-12",
+      "item": 11,
+      "reason": "Reading the account move before its signature requires the historical state of its documents, accounts and outcome as well as its recorded acts."
+    },
+    {
+      "row": "6892-4.9-13",
+      "item": 1,
+      "reason": "The operation pack exposes no instance list or search view for a type-only caller to check the returned rows."
+    },
+    {
+      "row": "6892-4.9-15",
+      "item": 12,
+      "reason": "Comparing the original and replayed operations requires export and import of operation records into a fresh store."
+    }
+  ]
+}
