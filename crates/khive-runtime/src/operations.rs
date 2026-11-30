@@ -41,6 +41,7 @@ use khive_db::stores::text::insert_document_statements;
 
 mod note_search;
 mod quarantine_note_retention;
+mod supersede_scope;
 
 #[cfg(test)]
 mod batch_edge_tests;
@@ -171,7 +172,9 @@ fn restore_key_conflict(key: &str, holder: &Note) -> RuntimeError {
 use crate::atomic_plan::{
     AddEntityPlan, AffectedRowGuard, PlanStatement, PostCommitEffect, UpdatePlan,
 };
-use crate::atomic_runner::{run_atomic_unit, AtomicOpFailure, AtomicOpPlan, AtomicRunOutcome};
+use crate::atomic_runner::{
+    run_atomic_unit, AtomicOpFailure, AtomicOpPlan, AtomicRunOutcome, PreparedAtomicOutcome,
+};
 use crate::curation::{entity_fts_document, note_embedding_text_ref, note_fts_document};
 use crate::error::{GuardedWriteFailure, RuntimeError, RuntimeResult};
 use crate::runtime::{KhiveRuntime, NamespaceToken};
@@ -1665,6 +1668,8 @@ impl KhiveRuntime {
     /// A live note holding the tombstone's `(namespace, kind, key)` refuses
     /// the operation before any row changes. The same condition is repeated
     /// in the guarded restore statement for the concurrent race.
+    /// A stored memory supersedes reference is authorized against the
+    /// applying writer's target namespaces before the note becomes live.
     pub async fn restore_note(
         &self,
         token: &NamespaceToken,
@@ -1716,6 +1721,7 @@ impl KhiveRuntime {
         } else {
             String::new()
         };
+        let memory_preimage = supersede_scope::restore_memory_preimage(&note, &mut params);
         let mut restored = note.clone();
         restored.status = "active".into();
         restored.deleted_at = None;
@@ -1728,7 +1734,8 @@ impl KhiveRuntime {
             statement: SqlStatement {
                 sql: format!(
                     "UPDATE notes SET status=?1, deleted_at=NULL, updated_at=?2 \
-                     WHERE id=?3 AND namespace=?4 AND kind=?5 AND deleted_at IS NOT NULL{key_clause}"
+                     WHERE id=?3 AND namespace=?4 AND kind=?5 AND deleted_at IS NOT NULL\
+                     {key_clause}{memory_preimage}"
                 ),
                 params,
                 label: Some("note-restore".into()),
@@ -1761,8 +1768,9 @@ impl KhiveRuntime {
             note_vector_purge: None,
             note_embedding_inheritance: None,
         }));
-        match run_atomic_unit(self.sql().as_ref(), vec![plan]).await {
-            Ok(AtomicRunOutcome::Committed { .. }) => {
+        use supersede_scope::{apply_note_restore, NoteRestoreRefusal};
+        match apply_note_restore(self.sql().as_ref(), token, &note, plan).await {
+            Ok(PreparedAtomicOutcome::Committed { .. }) => {
                 #[cfg(any(test, feature = "fault-injection"))]
                 if consume_fault(&FTS_FAIL_NS, &restored.namespace) {
                     return Err(restore_reindex_failed(
@@ -1776,10 +1784,9 @@ impl KhiveRuntime {
                 let degradations = report.post_commit_degradations();
                 legacy_post_commit_result("restore_note", id, Some((restored, true)), degradations)
             }
-            Ok(AtomicRunOutcome::RolledBack {
-                failure: AtomicOpFailure::GuardFailed { .. },
-                ..
-            }) => {
+            Ok(PreparedAtomicOutcome::RolledBack(NoteRestoreRefusal::Apply(
+                AtomicOpFailure::GuardFailed { .. },
+            ))) => {
                 if let Some(key) = note.key.as_deref() {
                     if let Some(holder) = self
                         .notes(token)?
@@ -1795,10 +1802,13 @@ impl KhiveRuntime {
                     "note {id} is no longer a caller-owned tombstone"
                 )))
             }
-            Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(RuntimeError::Internal(
-                format!("note restore rolled back: {failure:?}"),
-            )),
-            Err(error) => Err(RuntimeError::Storage(error.0)),
+            Ok(PreparedAtomicOutcome::RolledBack(NoteRestoreRefusal::Apply(failure))) => Err(
+                RuntimeError::Internal(format!("note restore rolled back: {failure:?}")),
+            ),
+            Ok(PreparedAtomicOutcome::RolledBack(NoteRestoreRefusal::Supersede(error))) => {
+                Err(error)
+            }
+            Err(error) => Err(RuntimeError::Storage(error)),
         }
     }
 }
