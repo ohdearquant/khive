@@ -49,6 +49,33 @@ pub(super) fn endpoints(
     ))
 }
 
+/// Validate a relation edit using the stored edge namespace and the original
+/// caller scope for policy diagnostics.
+pub(super) fn validate_updated_relation(
+    read_scope: &NamespaceToken,
+    edge: &Edge,
+    relation: EdgeRelation,
+    source: &Record,
+    target: &Record,
+    rules: &[EdgeEndpointRule],
+) -> RuntimeResult<()> {
+    endpoints(source, target, relation, rules)?;
+    match (source, target) {
+        (Record::Note(source_note), Record::Note(target_note)) if edge.relation != relation => {
+            crate::KhiveRuntime::ensure_supersede_target_namespace(
+                read_scope,
+                "update",
+                &edge.namespace,
+                (edge.source_id, edge.target_id),
+                relation,
+                source_note,
+                target_note,
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn draft(
     op: &khive_changeset::LinkOp,
     source: &Record,

@@ -1705,6 +1705,89 @@ pub(super) mod memory_edge_namespace_restore_tests {
     }
 
     #[tokio::test]
+    async fn update_edge_refuses_relation_change_to_supersedes_onto_foreign_memory_target() {
+        let (runtime, _dir) = fixture();
+        let local_token = runtime
+            .authorize_with_visibility(Namespace::local(), vec![Namespace::parse("other").unwrap()])
+            .unwrap();
+        let other_token = runtime
+            .authorize(Namespace::parse("other").unwrap())
+            .unwrap();
+        let source = Note::new("local", "memory", "supersede update source");
+        let source_id = source.id;
+        let own_target = Note::new("local", "memory", "supersede update own target");
+        let own_target_id = own_target.id;
+        let foreign_target = Note::new("other", "memory", "supersede update foreign target");
+        let foreign_target_id = foreign_target.id;
+        for note in [source, own_target] {
+            runtime
+                .notes(&local_token)
+                .unwrap()
+                .upsert_note(note)
+                .await
+                .unwrap();
+        }
+        runtime
+            .notes(&other_token)
+            .unwrap()
+            .upsert_note(foreign_target)
+            .await
+            .unwrap();
+        let mut supports_edges = Vec::new();
+        for target_id in [own_target_id, foreign_target_id] {
+            let edge = runtime
+                .link(
+                    &local_token,
+                    source_id,
+                    target_id,
+                    EdgeRelation::Supports,
+                    1.0,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(edge.namespace, "local");
+            supports_edges.push(Uuid::from(edge.id));
+        }
+        let (own_edge, foreign_edge) = (supports_edges[0], supports_edges[1]);
+        let to_supersedes = || crate::curation::EdgePatch {
+            relation: Some(EdgeRelation::Supersedes),
+            ..Default::default()
+        };
+
+        // Control: the same relation edit onto the caller's own memory is applied.
+        let updated = runtime
+            .update_edge(&local_token, own_edge, to_supersedes())
+            .await
+            .expect("a relation edit onto an own-namespace memory should apply");
+        assert_eq!(updated.relation, EdgeRelation::Supersedes);
+
+        // The check runs under a token for the edge's stored namespace, whose visible set is
+        // that namespace alone, so the refusal does not name `other` even for this caller.
+        match runtime
+            .update_edge(&local_token, foreign_edge, to_supersedes())
+            .await
+        {
+            Err(RuntimeError::InvalidInput(message)) => assert_eq!(
+                message,
+                "link: the memory row a supersedes edge names is in a namespace the caller cannot \
+                 read; a \
+                 supersede may name only a memory row in the write namespace local, in the \
+                 shared namespace local, or in a namespace the caller owns, as memory.apply_batch \
+                 requires"
+            ),
+            Ok(_) => panic!("update_edge_supersedes_foreign_target_admitted"),
+            Err(error) => panic!("fixture did not reach the supersede target refusal: {error:?}"),
+        }
+        let after_refusal = runtime
+            .get_edge(&local_token, foreign_edge)
+            .await
+            .unwrap()
+            .expect("refused update must keep the edge");
+        assert_eq!(after_refusal.relation, EdgeRelation::Supports);
+    }
+
+    #[tokio::test]
     async fn restore_refusal_hides_unreadable_memory_source_namespace() {
         let (runtime, _dir) = fixture();
         let source_namespace = "guard-private-source";

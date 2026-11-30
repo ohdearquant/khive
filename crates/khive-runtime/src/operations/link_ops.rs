@@ -416,7 +416,7 @@ impl KhiveRuntime {
     ///
     /// This decides only whether the edge is written. Both ids were resolved
     /// without a namespace check, and no other relation or target is affected.
-    fn ensure_supersede_target_namespace(
+    pub(crate) fn ensure_supersede_target_namespace(
         read_scope: &NamespaceToken,
         operation: &str,
         write_namespace: &str,

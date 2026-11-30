@@ -1581,6 +1581,102 @@ async fn canonical_memory_link_equal_namespace_keeps_source_namespace() {
 }
 
 #[tokio::test]
+async fn canonical_relation_update_to_supersedes_preserves_same_scope_edge() {
+    use khive_types::EdgeRelation;
+
+    let f = fixture();
+    let rt = &f.runtime;
+    let token = rt.authorize(Namespace::local()).unwrap();
+    let source = Note::new("local", "memory", "newer note");
+    let target = Note::new("local", "memory", "older note");
+    let (source_id, target_id, edge_id) = (source.id, target.id, Uuid::new_v4());
+    let notes = rt.notes(&token).unwrap();
+    notes.upsert_note(source).await.unwrap();
+    notes.upsert_note(target).await.unwrap();
+    let link = Op::Link(khive_changeset::LinkOp {
+        id: id128(edge_id),
+        namespace: Namespace::local(),
+        source: id128(source_id),
+        target: id128(target_id),
+        relation: EdgeRelation::Supports,
+        weight: 0.5,
+        properties: Default::default(),
+    });
+    let update = Op::Update(
+        UpdateOp::new(
+            id128(edge_id),
+            UpdatePatch::Edge(khive_changeset::EdgePatch {
+                relation: Some(EdgeRelation::Supersedes),
+                weight: None,
+            }),
+            UpdatePreimage::Edge(khive_changeset::EdgePreimage {
+                relation: Some(EdgeRelation::Supports),
+                weight: None,
+            }),
+        )
+        .unwrap(),
+    );
+    let plans =
+        prepare_canonical_changeset(rt, &registry(), &token, &changeset(vec![link, update]))
+            .await
+            .unwrap();
+    assert!(matches!(
+        crate::run_atomic_unit(rt.sql().as_ref(), plans)
+            .await
+            .unwrap(),
+        crate::AtomicRunOutcome::Committed { .. }
+    ));
+    let edge = rt.get_edge(&token, edge_id).await.unwrap().unwrap();
+    assert_eq!(Uuid::from(edge.id), edge_id);
+    assert_eq!(edge.namespace.as_str(), "local");
+    assert_eq!(edge.relation, EdgeRelation::Supersedes);
+    assert_eq!((edge.source_id, edge.target_id), (source_id, target_id));
+    assert_eq!(edge.weight, 0.5);
+}
+
+#[test]
+fn relation_update_validation_preserves_the_abstract_target_policy_refusal() {
+    use khive_types::EdgeRelation;
+
+    let write_namespace = Namespace::parse("policy-write-fixture").unwrap();
+    let target_namespace = Namespace::parse("policy-target-fixture").unwrap();
+    let source = Note::new(write_namespace.as_str(), "memory", "source");
+    let target = Note::new(target_namespace.as_str(), "memory", "target");
+    let timestamp = chrono::DateTime::from_timestamp_micros(0).unwrap();
+    let edge = Edge {
+        id: Uuid::new_v4().into(),
+        namespace: write_namespace.as_str().into(),
+        source_id: source.id,
+        target_id: target.id,
+        relation: EdgeRelation::Supports,
+        weight: 1.0,
+        created_at: timestamp,
+        updated_at: timestamp,
+        deleted_at: None,
+        metadata: None,
+        target_backend: None,
+    };
+    let (source, target) = (Record::Note(source), Record::Note(target));
+    let validate = |scope: &NamespaceToken| {
+        links::validate_updated_relation(
+            scope,
+            &edge,
+            EdgeRelation::Supersedes,
+            &source,
+            &target,
+            &[],
+        )
+    };
+    let scope = NamespaceToken::for_namespace(write_namespace);
+    let Err(RuntimeError::InvalidInput(message)) = validate(&scope) else {
+        panic!("expected the target policy refusal");
+    };
+    assert!(message.contains("namespace the caller cannot read"));
+    assert!(!message.contains(target_namespace.as_str()));
+    assert!(validate(&scope.with_owned_namespaces(vec![target_namespace])).is_ok());
+}
+
+#[tokio::test]
 async fn canonical_memory_namespace_mismatch_refuses_before_any_write() {
     let f = fixture();
     let rt = &f.runtime;
@@ -2454,4 +2550,174 @@ async fn canonical_note_update_refuses_a_supersede_naming_a_foreign_memory() {
     ));
     let stored = store.get_note(carrier_id).await.unwrap().unwrap();
     assert_eq!(stored.properties.unwrap()["supersedes"], json!(own_id));
+}
+
+const FOREIGN_SUPERSEDE_UPDATE_REFUSAL: &str =
+    "update: the memory row a supersedes edge names is in \
+     namespace other; a supersede may name only a memory row in the write namespace local, in the \
+     shared namespace local, or in a namespace the caller owns, as memory.apply_batch requires";
+
+fn supports_to_supersedes(edge_id: Uuid) -> ChangeSet {
+    use khive_types::EdgeRelation;
+
+    changeset(vec![Op::Update(
+        UpdateOp::new(
+            id128(edge_id),
+            UpdatePatch::Edge(khive_changeset::EdgePatch {
+                relation: Some(EdgeRelation::Supersedes),
+                weight: None,
+            }),
+            UpdatePreimage::Edge(khive_changeset::EdgePreimage {
+                relation: Some(EdgeRelation::Supports),
+                weight: None,
+            }),
+        )
+        .unwrap(),
+    )])
+}
+
+async fn execute_private_write(rt: &KhiveRuntime, statement: SqlStatement) -> u64 {
+    let result = rt
+        .sql()
+        .atomic_unit(Box::new(move |writer| {
+            Box::pin(async move {
+                let affected = writer.execute(statement).await?;
+                Ok(Box::new(affected) as Box<dyn std::any::Any + Send>)
+            })
+        }))
+        .await
+        .unwrap();
+    *result.downcast::<u64>().unwrap()
+}
+
+#[tokio::test]
+async fn canonical_relation_update_to_supersedes_onto_foreign_memory_target_refuses_at_preparation()
+{
+    use khive_types::EdgeRelation;
+
+    let f = fixture();
+    let rt = &f.runtime;
+    let other = Namespace::parse("other").unwrap();
+    let other_token = rt.authorize(other.clone()).unwrap();
+    let token = rt
+        .authorize_with_visibility(Namespace::local(), vec![other])
+        .unwrap();
+    let source = Note::new("local", "memory", "newer note");
+    let own = Note::new("local", "memory", "older own note");
+    let foreign = Note::new("other", "memory", "older foreign note");
+    let (source_id, own_id, foreign_id) = (source.id, own.id, foreign.id);
+    for (tok, note) in [(&token, source), (&token, own), (&other_token, foreign)] {
+        rt.notes(tok).unwrap().upsert_note(note).await.unwrap();
+    }
+    let own_edge = rt
+        .link(&token, source_id, own_id, EdgeRelation::Supports, 0.5, None)
+        .await
+        .unwrap();
+    let foreign_edge = rt
+        .link(
+            &token,
+            source_id,
+            foreign_id,
+            EdgeRelation::Supports,
+            0.5,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign_edge.namespace.as_str(), "local");
+    let (own_edge, foreign_edge) = (Uuid::from(own_edge.id), Uuid::from(foreign_edge.id));
+
+    // Control: the same relation edit onto a memory in the stored edge's namespace commits.
+    let plans =
+        prepare_canonical_changeset(rt, &registry(), &token, &supports_to_supersedes(own_edge))
+            .await
+            .expect("control: a relation edit onto an own-namespace memory prepares");
+    assert!(matches!(
+        crate::run_atomic_unit(rt.sql().as_ref(), plans)
+            .await
+            .unwrap(),
+        crate::AtomicRunOutcome::Committed { .. }
+    ));
+    let edge = rt.get_edge(&token, own_edge).await.unwrap().unwrap();
+    assert_eq!(edge.relation, EdgeRelation::Supersedes);
+
+    let error = prepare_canonical_changeset(
+        rt,
+        &registry(),
+        &token,
+        &supports_to_supersedes(foreign_edge),
+    )
+    .await
+    .expect_err("canonical_relation_update_supersedes_foreign_target_prepared");
+    let RuntimeError::CanonicalAdmission { op_index, source } = error else {
+        panic!("a foreign supersede target must refuse as CanonicalAdmission");
+    };
+    assert_eq!(op_index, 0);
+    let RuntimeError::InvalidInput(message) = *source else {
+        panic!("a foreign supersede target must refuse as InvalidInput");
+    };
+    assert_eq!(message, FOREIGN_SUPERSEDE_UPDATE_REFUSAL);
+    let edge = rt.get_edge(&token, foreign_edge).await.unwrap().unwrap();
+    assert_eq!(edge.relation, EdgeRelation::Supports);
+}
+
+#[tokio::test]
+async fn canonical_relation_update_to_supersedes_refuses_a_target_moved_before_the_writer() {
+    use khive_types::EdgeRelation;
+
+    let f = fixture();
+    let rt = &f.runtime;
+    let token = rt
+        .authorize_with_visibility(Namespace::local(), vec![Namespace::parse("other").unwrap()])
+        .unwrap();
+    let source = Note::new("local", "memory", "newer note");
+    let target = Note::new("local", "memory", "older note");
+    let (source_id, target_id) = (source.id, target.id);
+    let notes = rt.notes(&token).unwrap();
+    notes.upsert_note(source).await.unwrap();
+    notes.upsert_note(target).await.unwrap();
+    let edge = rt
+        .link(
+            &token,
+            source_id,
+            target_id,
+            EdgeRelation::Supports,
+            0.5,
+            None,
+        )
+        .await
+        .unwrap();
+    let edge_id = Uuid::from(edge.id);
+    let plans =
+        prepare_canonical_changeset(rt, &registry(), &token, &supports_to_supersedes(edge_id))
+            .await
+            .expect("preparation reads the target in local");
+
+    // The target leaves local after preparation and before the writer runs.
+    let moved = SqlStatement::new(
+        "UPDATE notes SET namespace='other' \
+         WHERE id=?1 AND namespace='local' AND kind='memory' AND deleted_at IS NULL",
+        vec![SqlValue::Text(target_id.to_string())],
+    )
+    .labelled("test-move-supersede-target-after-preparation");
+    assert_eq!(execute_private_write(rt, moved).await, 1);
+
+    match crate::run_atomic_unit(rt.sql().as_ref(), plans)
+        .await
+        .unwrap()
+    {
+        crate::AtomicRunOutcome::RolledBack {
+            failed_op_index: 0,
+            failure: AtomicOpFailure::SqlError { message, .. },
+        } => assert_eq!(
+            message,
+            RuntimeError::InvalidInput(FOREIGN_SUPERSEDE_UPDATE_REFUSAL.into()).to_string()
+        ),
+        crate::AtomicRunOutcome::Committed { .. } => {
+            panic!("canonical_relation_update_supersedes_moved_target_committed")
+        }
+        other => panic!("the writer did not reach the supersede target refusal: {other:?}"),
+    }
+    let edge = rt.get_edge(&token, edge_id).await.unwrap().unwrap();
+    assert_eq!(edge.relation, EdgeRelation::Supports);
 }
