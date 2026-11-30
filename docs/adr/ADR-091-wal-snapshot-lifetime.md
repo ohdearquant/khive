@@ -2047,3 +2047,28 @@ widens what an operator may choose.
 **Acceptance.** A resolver test maps unset, 1, 3600, 7200 and 86400 to themselves (unset to 30),
 86401 to 86400 with a correction, and 0, a negative value and a non-integer to 30 with a correction.
 With the old range, 7200 resolves to 30 and the test fails.
+
+### 2026-11-30 amendment (Amendment 24): comm topic membership write scope
+
+This inventory entry records `khive-pack-comm::handlers::topic::commit_membership_change` under
+Amendment 11's review guard. The verb it serves, `comm.topic_members`, is specified by ADR-040's
+forum topics amendment.
+
+| Transaction owner            | Production scopes/callers                                                           | Work inside the transaction                                                                                                                                                                        | Verdict  |
+| ---------------------------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| Comm topic membership change | `khive-pack-comm::handlers::topic::commit_membership_change` (`comm.topic_members`) | One prebuilt member-revision compare-and-set UPDATE on the topic row and, only when it affects one row, at most 128 prebuilt member INSERT or leave UPDATE statements; bounded affected-row checks | SQL-only |
+
+**Comm topic membership boundary.** Parameter validation, the topic and member reads, the clock
+read and every statement's bindings precede `SqlAccess::atomic_unit`. Within
+`commit_membership_change`, the closure executes the revision compare-and-set first. A zero-row
+result returns a bounded "moved" outcome and writes nothing, and the handler re-reads and retries
+outside the transaction. A member statement that affects any number of rows other than one rolls
+the unit back. The closure performs no non-SQL await, service call, filesystem, process or network
+I/O, or unbounded computation while holding the writer. The bound of 128 member statements holds
+because `comm.topic_members` takes at most 64 labels in `add` and 64 in `remove`, and a label that
+changes nothing (an add of a current participant, a removal of an actor that is not one) writes no
+statement.
+
+`comm.topic_open` and `comm.post` add no owner. Their topic and member rows are extra statements
+of the existing runtime atomic runner unit that writes the message notes, and each is guarded to
+affect exactly one row.
