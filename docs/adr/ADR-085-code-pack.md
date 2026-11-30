@@ -1905,6 +1905,8 @@ This amendment narrows E7's present-tense implementation claim. It does not remo
 
 ## Amendment 12 (2026-09-28): native opened-handle proof for code-map databases
 
+[Amendment 18](#amendment-18-2026-11-28-quarantine-accounting-during-opened-handle-admission) clarifies post-open uncertainty and occupancy.
+
 **Amends:** Amendment 4 E7's VFS mechanism and WAL/SHM side-effect allowance, and Amendment 11's deferred implementation description. **Retains:** E7's production exclusion objective, Amendment 9's complete configured production deny set and populated-prior-map acceptance, the explicit-target existence rule, and the analysis verbs' read-only/no-migration design.
 
 E7's “thin VFS wrapper layered over the platform's default VFS” is replaced by a guarded **native** VFS for code-pack target runtimes. Its own `xOpen` opens and retains the actual OS handle for each target main database and rollback journal; its file I/O, SQLite-compatible rollback locking, sync, close, `xAccess`, and `xDelete` operate on those proved handles or a proved parent. Delegating an open or lock to the platform default VFS and re-probing a pathname is not proof. Every code-pack-created pooled writer/reader, replacement reader, standalone writer/reader, writer task, checkpoint/diagnostics handle, guarded transition handle, and future analysis connection must select this VFS; an unguarded target connection is a fence failure.
@@ -3308,3 +3310,39 @@ assertion after exact restoration. A refusal of another typed reason is not a
 passing refusal oracle. Shared affected suites run before the controls
 and after restoration. Compilation errors, fixture failures and empty selection
 do not establish any acceptance item. This amendment records no executed results.
+
+## Amendment 18 (2026-11-28): quarantine accounting during opened-handle admission
+
+**Status:** Proposed.
+
+The descriptor and occupancy rules address [#6731](https://github.com/ohdearquant/khive/issues/6731).
+
+This amendment clarifies Amendment 12's descriptor quarantine in the in-process code-map VFS. The
+guard reserves capacity before the OS open. From the moment a target descriptor opens until the
+protected-identity check has excluded an alias, a refusal retains that descriptor for the life of
+the process. Closing it could release POSIX locks on a protected file.
+
+Each of the following refusals retains the opened descriptor before SQLite uses it, even when
+neither protected sample establishes an identity match:
+
+| Evidence unavailable or inconsistent                      | Descriptor fate and charge                                          |
+| --------------------------------------------------------- | ------------------------------------------------------------------- |
+| The guard cannot read metadata from the opened handle     | Retain one descriptor against both the process cap and the map cap. |
+| The guard cannot read the second protected-member sample  | Retain one descriptor against both caps.                            |
+| The second protected-member sample differs from the first | Retain one descriptor against both caps.                            |
+
+A refusal before an OS descriptor opens releases any reservation and consumes zero occupants.
+A transiently unreadable sample still spends a slot for the life of the process. Exhausting the
+map budget refuses further opens of that map before the OS open until process restart. Exhausting
+the process budget applies that refusal across maps. After the protected-identity check excludes an alias, a later
+refusal closes the descriptor and consumes no quarantine slot. Closing it is safe for protected
+locks because the descriptor refers to a different file.
+
+### Acceptance for Amendment 18
+
+An isolated fault control for each table row starts from a known occupancy and asserts a refusal
+and one additional retained descriptor in the process and map counts. A pre-open refusal leaves
+both counts unchanged. A refusal after positive exclusion also leaves both counts unchanged and
+closes the descriptor. An ordinary run without injected post-open faults or identity swaps must
+finish with zero quarantine occupants. Intentional fault controls report their expected occupancy
+separately. Amendment 17's parent-sampling proposal keeps its existing scope.
