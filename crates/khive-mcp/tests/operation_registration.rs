@@ -40,6 +40,7 @@ fn operation_is_linked_for_explicit_selection_and_exposes_its_verbs() {
             "operation.bind",
             "operation.record",
             "operation.frontier",
+            "operation.check",
             "operation.resolve",
             "operation.decide",
         ]

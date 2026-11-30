@@ -1,0 +1,563 @@
+//! `operation.check` and the order of a fact after a step (ADR-222 Amendment 7), run against an
+//! in-memory store. The study enrolment of #6892 section 4.8 (fixture C) declares that its
+//! eligibility fact is recorded after the consent is signed.
+
+use khive_pack_operation::OperationPack;
+use khive_runtime::{
+    runtime_error_value, DomainDisposition, KhiveRuntime, PackRegistry, RequestIdentity,
+    RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+};
+use khive_types::Pack;
+use serde_json::{json, Value};
+
+use khive_pack_forms as _;
+use khive_pack_kg as _;
+
+const TYPES: &str = "study-types";
+const SITE: &str = "site-1";
+const ELIGIBLE: &str = "eligibility";
+const BY_AGE: &str = "representative-required-by-age";
+const CANNOT_READ: &str = "participant-cannot-read";
+const CONSENT: &str = "participant-signs-consent";
+const REPRESENTATIVE: &str = "representative-signs-consent";
+const WITHDRAWN: &str = "consent-withdrawn";
+
+/// The time a record is observed, one day apart.
+fn day(n: u32) -> String {
+    format!("2030-01-0{n}T09:00:00Z")
+}
+
+/// The same time as the pack writes it back.
+fn shown(n: u32) -> String {
+    format!("2030-01-0{n}T09:00:00.000000Z")
+}
+
+fn author() -> RequestIdentity {
+    RequestIdentity {
+        namespace: TYPES.to_owned(),
+        actor_id: Some("type-author".to_owned()),
+        ..Default::default()
+    }
+}
+
+fn site() -> RequestIdentity {
+    RequestIdentity {
+        namespace: "local".to_owned(),
+        actor_id: Some(SITE.to_owned()),
+        visible_namespaces: vec![TYPES.to_owned()],
+        ..Default::default()
+    }
+}
+
+struct Store {
+    registry: VerbRegistry,
+    _runtime: KhiveRuntime,
+}
+
+impl Store {
+    async fn new() -> Self {
+        let packs = vec![
+            "kg".to_owned(),
+            "forms".to_owned(),
+            OperationPack::NAME.to_owned(),
+        ];
+        let runtime = KhiveRuntime::new(RuntimeConfig {
+            db_path: None,
+            packs: packs.clone(),
+            actor_id: Some(SITE.to_owned()),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("in-memory runtime without embedding services");
+        let mut builder = VerbRegistryBuilder::new();
+        builder.with_actor_id(Some(SITE.to_owned()));
+        PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
+            .expect("the operation pack and the packs it requires are discovered");
+        let registry = builder.build().expect("registry");
+        registry
+            .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+            .expect("pack schema installation");
+        runtime.install_edge_rules(registry.all_edge_rules());
+        let store = Self {
+            registry,
+            _runtime: runtime,
+        };
+        store.load_fields().await;
+        store
+    }
+
+    async fn dispatch(
+        &self,
+        identity: RequestIdentity,
+        verb: &str,
+        mut params: Value,
+    ) -> Result<Value, Value> {
+        if identity.namespace == TYPES {
+            params["namespace"] = json!(TYPES);
+        }
+        self.registry
+            .dispatch_with_identity(verb, params, Some(identity))
+            .await
+            .map_err(|error| runtime_error_value(error, DomainDisposition::NotCommitted))
+    }
+
+    async fn call(&self, identity: RequestIdentity, verb: &str, params: Value) -> Value {
+        self.dispatch(identity, verb, params.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{verb} {params}: {error}"))
+    }
+
+    async fn refused(&self, identity: RequestIdentity, verb: &str, params: Value) -> Value {
+        match self.dispatch(identity, verb, params.clone()).await {
+            Ok(reply) => panic!("{verb} {params} was accepted: {reply}"),
+            Err(error) => error,
+        }
+    }
+
+    /// Loads the fields the types take as facts, in the type namespace.
+    async fn load_fields(&self) {
+        let fields = [ELIGIBLE, BY_AGE, CANNOT_READ];
+        let items: Vec<Value> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                json!({"label": name, "page": 1, "order": i + 1, "item_kind": "text",
+                    "filled_by": "investigator", "about": "investigator", "field": name})
+            })
+            .collect();
+        let definitions: Vec<Value> = fields
+            .iter()
+            .map(|name| {
+                json!({"name": name, "definition": format!("Whether {name} holds."), "value_type": "text"})
+            })
+            .collect();
+        let loaded = self
+            .call(
+                author(),
+                "forms.load",
+                json!({"document": {
+                    "form_id": "ENROL-1",
+                    "revision": "2030-01",
+                    "title": "Form ENROL-1",
+                    "source": {"url": "https://forms.example/ENROL-1.pdf", "sha256": "7".repeat(64)},
+                    "terms": {"kinds": ["person"], "roles": ["investigator"]},
+                    "subjects": [{"id": "investigator", "kind": "person", "role": "investigator"}],
+                    "fields": definitions,
+                    "items": items,
+                }}),
+            )
+            .await;
+        assert_eq!(loaded["loaded"], true, "{loaded}");
+    }
+
+    async fn define(&self, type_: Value) -> Value {
+        self.call(
+            author(),
+            "operation.define",
+            json!({"document": {"operation_types": [type_]}}),
+        )
+        .await
+    }
+
+    async fn open(&self, type_id: &str, bindings: Value) -> String {
+        let opened = self
+            .call(
+                site(),
+                "operation.open",
+                json!({"type": type_id, "bindings": bindings}),
+            )
+            .await;
+        opened["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_owned()
+    }
+
+    async fn enrol(&self) -> String {
+        self.open(
+            "study-enrolment",
+            json!({
+                "participant": person("p1"),
+                "investigator": person("inv-1"),
+                "site": person(SITE),
+                "study": {"kind": "study", "key": "study-1"},
+            }),
+        )
+        .await
+    }
+
+    async fn record(&self, operation: &str, items: Value) {
+        self.call(
+            site(),
+            "operation.record",
+            json!({"operation": operation, "items": items}),
+        )
+        .await;
+    }
+
+    /// The findings of `operation.check` as of a day after every record, with `extra` params.
+    async fn check(&self, operation: &str, extra: Value) -> Vec<Value> {
+        let mut params = json!({"operation": operation, "as_of": day(9)});
+        if let (Value::Object(params), Value::Object(extra)) = (&mut params, extra) {
+            params.extend(extra);
+        }
+        let reply = self.call(site(), "operation.check", params).await;
+        reply["findings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("findings: {reply}"))
+            .clone()
+    }
+
+    async fn frontier(&self, operation: &str) -> Value {
+        self.call(
+            site(),
+            "operation.frontier",
+            json!({"operation": operation, "as_of": day(9)}),
+        )
+        .await
+    }
+}
+
+fn person(key: &str) -> Value {
+    json!({"kind": "person", "key": key})
+}
+
+/// Fixture C with the facts it reads declared, the eligibility fact recorded after `after`
+/// when given, and a status word that reopens the participant's consent.
+fn study_type(after: Option<Value>) -> Value {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/domain-study-enrolment.json"))
+        .expect("fixture C");
+    let mut type_ = fixture["document"]["operation_types"][0].clone();
+    let mut eligible = json!({"field": ELIGIBLE, "json_type": "boolean"});
+    if let Some(after) = after {
+        eligible["after"] = after;
+    }
+    type_["facts"] = json!([
+        eligible,
+        {"field": BY_AGE, "json_type": "boolean"},
+        {"field": CANNOT_READ, "json_type": "boolean"},
+    ]);
+    type_["status_words"] = json!([WITHDRAWN]);
+    type_["reopens"] = json!({ "consent-withdrawn": [CONSENT] });
+    type_
+}
+
+/// The eligibility fact is recorded after either consent step.
+fn after_consent() -> Option<Value> {
+    Some(json!([CONSENT, REPRESENTATIVE]))
+}
+
+fn eligible(key: &str, at: u32) -> Value {
+    json!({"kind": "fact", "key": key, "field": ELIGIBLE, "value": true, "observed_at": day(at)})
+}
+
+fn act(key: &str, step: &str, at: u32) -> Value {
+    json!({"kind": "act", "key": key, "step": step, "observed_at": day(at)})
+}
+
+/// #6892 section 4.9 row 10, fixture C: an eligibility fact observed before the consent act
+/// gives one finding, and the frontier is the one the same history gives with the fact
+/// observed after the act.
+#[tokio::test]
+async fn an_eligibility_fact_before_consent_gives_one_finding_and_the_same_frontier() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let early = store.enrol().await;
+    store
+        .record(
+            &early,
+            json!([eligible("eligible-1", 1), act("consent-1", CONSENT, 2)]),
+        )
+        .await;
+    let late = store.enrol().await;
+    store
+        .record(
+            &late,
+            json!([act("consent-1", CONSENT, 2), eligible("eligible-1", 3)]),
+        )
+        .await;
+
+    let findings = store.check(&early, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let finding = &findings[0];
+    assert_eq!(finding["kind"], "fact_before_step", "{finding}");
+    assert_eq!(finding["field"], ELIGIBLE, "{finding}");
+    assert_eq!(finding["step"], CONSENT, "{finding}");
+    assert_eq!(finding["identity"], person("p1"), "{finding}");
+    assert_eq!(finding["fact"]["key"], "eligible-1", "{finding}");
+    assert_eq!(finding["fact"]["observed_at"], shown(1), "{finding}");
+    assert_eq!(finding["act"]["observed_at"], shown(2), "{finding}");
+    assert_eq!(finding["act"]["basis"], "observed", "{finding}");
+    assert!(
+        finding["act"]["sequence"].as_i64() > finding["fact"]["sequence"].as_i64(),
+        "{finding}"
+    );
+    assert!(store.check(&late, json!({})).await.is_empty());
+
+    let early = store.frontier(&early).await;
+    let late = store.frontier(&late).await;
+    for key in ["complete", "items", "groups", "not_asked", "steps"] {
+        assert_eq!(early[key], late[key], "{key}: {early} against {late}");
+    }
+    assert!(early.get("findings").is_none(), "{early}");
+}
+
+#[tokio::test]
+async fn a_fact_with_no_consent_act_names_no_act_until_one_is_recorded() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let operation = store.enrol().await;
+    store
+        .record(&operation, json!([eligible("eligible-1", 1)]))
+        .await;
+    let findings = store.check(&operation, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["step"], CONSENT, "{findings:?}");
+    assert!(findings[0]["act"].is_null(), "{findings:?}");
+
+    store
+        .record(&operation, json!([act("consent-1", CONSENT, 2)]))
+        .await;
+    let findings = store.check(&operation, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["act"]["observed_at"], shown(2), "{findings:?}");
+}
+
+#[tokio::test]
+async fn a_fact_and_an_act_observed_together_are_ordered_by_sequence() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let fact_first = store.enrol().await;
+    store
+        .record(
+            &fact_first,
+            json!([eligible("eligible-1", 1), act("consent-1", CONSENT, 1)]),
+        )
+        .await;
+    let act_first = store.enrol().await;
+    store
+        .record(
+            &act_first,
+            json!([act("consent-1", CONSENT, 1), eligible("eligible-1", 1)]),
+        )
+        .await;
+    let findings = store.check(&fact_first, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["act"]["observed_at"], shown(1), "{findings:?}");
+    assert!(store.check(&act_first, json!({})).await.is_empty());
+}
+
+#[tokio::test]
+async fn under_the_recorded_basis_a_fact_recorded_after_the_act_is_in_order() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let operation = store.enrol().await;
+    store
+        .record(&operation, json!([act("consent-1", CONSENT, 2)]))
+        .await;
+    store
+        .record(&operation, json!([eligible("eligible-1", 1)]))
+        .await;
+    let observed = store.check(&operation, json!({})).await;
+    assert_eq!(observed.len(), 1, "{observed:?}");
+    assert_eq!(observed[0]["act"]["basis"], "observed", "{observed:?}");
+    let recorded = store.check(&operation, json!({"basis": "recorded"})).await;
+    assert!(recorded.is_empty(), "{recorded:?}");
+}
+
+#[tokio::test]
+async fn a_consent_act_voided_after_the_fact_is_not_compared() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let operation = store.enrol().await;
+    store
+        .record(
+            &operation,
+            json!([
+                act("consent-1", CONSENT, 1),
+                eligible("eligible-1", 2),
+                {"kind": "observation", "key": "withdrawn-1", "word": WITHDRAWN,
+                 "producer": "site", "observed_at": day(3)},
+                act("consent-2", CONSENT, 4)
+            ]),
+        )
+        .await;
+    let findings = store.check(&operation, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["act"]["observed_at"], shown(4), "{findings:?}");
+
+    // Before the withdrawal the first act stands and the fact is in order.
+    let before = store.check(&operation, json!({"as_of": day(2)})).await;
+    assert!(before.is_empty(), "{before:?}");
+}
+
+/// A unit a rule skips or does not activate is not compared: with a representative required,
+/// the participant's consent is skipped and the representative's consent is the one read.
+#[tokio::test]
+async fn a_step_a_rule_skips_or_does_not_activate_gives_no_finding() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let by_age = json!({"kind": "fact", "key": "by-age-1", "field": BY_AGE, "value": true,
+        "observed_at": day(1)});
+    let represented = store.enrol().await;
+    store
+        .record(
+            &represented,
+            json!([
+                {"kind": "binding", "key": "bind-rep", "slot": "legal-representative",
+                 "identity": person("rep-1"), "observed_at": day(1)},
+                by_age,
+                act("rep-consent-1", REPRESENTATIVE, 2),
+                eligible("eligible-1", 3)
+            ]),
+        )
+        .await;
+    assert!(store.check(&represented, json!({})).await.is_empty());
+
+    // Without the representative's act, the representative's unit gives the finding, and the
+    // skipped participant still gives none.
+    let unsigned = store.enrol().await;
+    store
+        .record(
+            &unsigned,
+            json!([
+                {"kind": "binding", "key": "bind-rep", "slot": "legal-representative",
+                 "identity": person("rep-1"), "observed_at": day(1)},
+                by_age,
+                eligible("eligible-1", 3)
+            ]),
+        )
+        .await;
+    let findings = store.check(&unsigned, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["step"], REPRESENTATIVE, "{findings:?}");
+    assert!(findings[0]["act"].is_null(), "{findings:?}");
+}
+
+/// A step asked per a repeating slot: a fact about one identity is compared with that
+/// identity's unit alone, and a fact about the operation with every unit.
+#[tokio::test]
+async fn a_fact_about_one_signer_is_compared_with_that_signers_unit_alone() {
+    let store = Store::new().await;
+    store
+        .define(json!({
+            "id": "co-signing",
+            "version": 1,
+            "slots": [{"name": "signer", "repeats": true}, {"name": "office"}],
+            "steps": [
+                {"name": "sign", "by": "signer", "act": "sign"},
+                {"name": "approve", "by": "office", "after": ["sign"], "outcome": true}
+            ],
+            "facts": [
+                {"field": ELIGIBLE, "json_type": "boolean", "after": ["sign"]},
+                {"field": ELIGIBLE, "slot": "signer", "json_type": "boolean", "after": ["sign"]}
+            ]
+        }))
+        .await;
+    let operation = store
+        .open(
+            "co-signing",
+            json!({"signer": [person("s1"), person("s2")], "office": person("o1")}),
+        )
+        .await;
+    let about = |key: &str, who: &str| {
+        json!({"kind": "fact", "key": key, "field": ELIGIBLE, "value": true,
+            "identity": person(who), "observed_at": day(2)})
+    };
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "act", "key": "sign-s1", "step": "sign", "identity": person("s1"),
+                 "observed_at": day(1)},
+                about("eligible-s1", "s1"),
+                about("eligible-s2", "s2"),
+                eligible("eligible-op", 3)
+            ]),
+        )
+        .await;
+    let findings = store.check(&operation, json!({})).await;
+    let named: Vec<(&str, &Value)> = findings
+        .iter()
+        .map(|finding| {
+            (
+                finding["fact"]["key"].as_str().expect("fact key"),
+                &finding["identity"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            ("eligible-s2", &person("s2")),
+            ("eligible-op", &person("s2"))
+        ],
+        "{findings:?}"
+    );
+    assert!(findings.iter().all(|finding| finding["act"].is_null()));
+}
+
+#[tokio::test]
+async fn define_refuses_an_after_naming_an_unknown_step_none_or_one_twice() {
+    let store = Store::new().await;
+    let cases = [
+        (
+            json!(["no-such-step"]),
+            "unknown_step",
+            "after step no-such-step",
+        ),
+        (json!([]), "invalid_document", "an empty after"),
+        (json!([CONSENT, CONSENT]), "invalid_document", "twice"),
+    ];
+    for (after, code, text) in cases {
+        let refused = store
+            .refused(
+                author(),
+                "operation.define",
+                json!({"document": {"operation_types": [study_type(Some(after))]}}),
+            )
+            .await;
+        let message = refused.to_string();
+        assert!(message.contains(code), "{code}: {message}");
+        assert!(message.contains(text), "{code}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn check_over_a_type_is_refused_until_it_is_built() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let operation = store.enrol().await;
+    let refused = store
+        .refused(
+            site(),
+            "operation.check",
+            json!({"operation": operation, "type": "study-enrolment"}),
+        )
+        .await;
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("invalid input: operation.check: unknown parameter \"type\""),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_type_without_after_keeps_its_bytes_and_one_with_after_does_not_share_them() {
+    let store = Store::new().await;
+    let first = store.define(study_type(None)).await;
+    let again = store.define(study_type(None)).await;
+    assert_eq!(
+        again["already_published"][0]["digest"], first["published"][0]["digest"],
+        "{again}"
+    );
+    let mut ordered = study_type(after_consent());
+    ordered["version"] = json!(2);
+    let mut plain = study_type(None);
+    plain["version"] = json!(3);
+    let ordered = store.define(ordered).await;
+    let plain = store.define(plain).await;
+    assert_ne!(
+        ordered["published"][0]["digest"], plain["published"][0]["digest"],
+        "after is in the bytes"
+    );
+}

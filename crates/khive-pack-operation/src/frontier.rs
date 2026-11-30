@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::definition::{
-    parse_max_age, Action, OperationType, ProducedClass, Quantifier, Requirement, Rule, RuleStatus,
-    StepRef, StepType, Term, TypeRequirement,
+    parse_max_age, Action, FactField, OperationType, ProducedClass, Quantifier, Requirement, Rule,
+    RuleStatus, StepRef, StepType, Term, TypeRequirement,
 };
 
 /// Who or what fills a slot. Two identities are the same when kind and key are.
@@ -85,6 +85,8 @@ impl Payload {
 pub(crate) struct Applied {
     pub sequence: i64,
     pub observed_us: i64,
+    /// The caller key the item was recorded under.
+    pub key: String,
     pub payload: Payload,
 }
 
@@ -145,6 +147,7 @@ impl State {
             sequence,
             observed_us,
             payload: record,
+            ..
         } in records
         {
             match record {
@@ -208,6 +211,13 @@ impl State {
         state
     }
 
+    /// Whether the identity `reference` names is bound to `slot`.
+    fn is_bound(&self, slot: &str, reference: &str) -> bool {
+        self.bindings
+            .get(slot)
+            .is_some_and(|bound| bound.iter().any(|held| held.reference() == reference))
+    }
+
     /// The latest result of `check` about `subject`: the last applied observation naming it.
     fn latest_result(&self, check: &str, subject: &Subject) -> Option<&ObservationHeld> {
         self.observations.iter().rev().find(|held| {
@@ -263,6 +273,13 @@ struct StepEval {
     units: Vec<Unit>,
     effective_after: Vec<String>,
     optional_unbound: bool,
+}
+
+/// The records applied and every step evaluated: what the frontier and `operation.check` both
+/// read.
+struct Evaluated {
+    state: State,
+    evals: HashMap<String, StepEval>,
 }
 
 /// What a term is about: the operation, an identity bound in a slot, or a slot nothing is
@@ -831,17 +848,13 @@ fn unit_supplier(by: &str, identity: Option<&Identity>) -> Value {
     }
 }
 
-/// Read the frontier of one operation from its records, already cut to the as-of time and in
-/// the order they apply.
-pub(crate) fn evaluate(
+/// Apply the records and evaluate every step, each after the steps it waits on and the steps its
+/// rules test.
+fn evaluate_steps(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
-    places: &Places,
     records: &[Applied],
-    opened_by: &str,
-    group_by: GroupBy,
-    as_of_us: i64,
-) -> Result<Value, String> {
+) -> Result<Evaluated, String> {
     let state = State::apply(records, &definition.reopens);
     let order = evaluation_order(definition)?;
     let mut evals: HashMap<String, StepEval> = HashMap::new();
@@ -991,7 +1004,21 @@ pub(crate) fn evaluate(
             },
         );
     }
+    Ok(Evaluated { state, evals })
+}
 
+/// Read the frontier of one operation from its records, already cut to the as-of time and in
+/// the order they apply.
+pub(crate) fn evaluate(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    places: &Places,
+    records: &[Applied],
+    opened_by: &str,
+    group_by: GroupBy,
+    as_of_us: i64,
+) -> Result<Value, String> {
+    let Evaluated { state, evals } = evaluate_steps(definition, step_types, records)?;
     let opener = json!({"opener": opened_by});
     let suppliers_of = |name: &str| -> Vec<Value> {
         let Some(eval) = evals.get(name) else {
@@ -1204,6 +1231,116 @@ pub(crate) fn evaluate(
         "not_asked": {"count": not_asked.len(), "steps": not_asked},
         "steps": steps_view,
     }))
+}
+
+/// The findings `operation.check` reads from one operation's records, already cut to the as-of
+/// time and in the order they apply under `basis` (ADR-222 A7). One kind is built,
+/// `fact_before_step` (A7.3): a fact recorded before an act of a step its `facts` entry is
+/// recorded after, one finding per unit of the step out of order.
+pub(crate) fn check_operation(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+    basis: &str,
+) -> Result<Vec<Value>, String> {
+    let ordered: Vec<&FactField> = definition
+        .facts
+        .iter()
+        .flatten()
+        .filter(|entry| entry.after.is_some())
+        .collect();
+    if ordered.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Evaluated { state, evals } = evaluate_steps(definition, step_types, records)?;
+    let place: HashMap<i64, usize> = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| (record.sequence, index))
+        .collect();
+    let mut findings = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let Payload::Fact {
+            field, identity, ..
+        } = &record.payload
+        else {
+            continue;
+        };
+        let about = identity.as_ref().map(Identity::reference);
+        for entry in &ordered {
+            let declared = entry.field == *field
+                && match (&entry.slot, &about) {
+                    (None, None) => true,
+                    (Some(slot), Some(about)) => state.is_bound(slot, about),
+                    _ => false,
+                };
+            if !declared {
+                continue;
+            }
+            for step in entry.after.iter().flatten() {
+                let (Some(eval), Some(step_type)) = (evals.get(step), step_types.get(step)) else {
+                    return Err(format!("step {step} is missing from its type"));
+                };
+                let repeats = definition
+                    .slot(&step_type.by)
+                    .is_some_and(|slot| slot.repeats);
+                // A fact about an identity bound to the slot the step is asked per is compared
+                // with that identity's unit alone, any other fact with every asked unit. A unit
+                // a rule skips or does not activate is not compared.
+                let own = about
+                    .as_deref()
+                    .filter(|about| state.is_bound(&step_type.by, about));
+                for unit in eval.units.iter().filter(|unit| unit.asked == Asked::Yes) {
+                    let unit_ref = unit.identity.as_ref().map(Identity::reference);
+                    if own.is_some_and(|own| unit_ref.as_deref() != Some(own)) {
+                        continue;
+                    }
+                    // The unit's earliest act that no observation voided, matched to the unit
+                    // as the frontier matches it.
+                    let earliest = state
+                        .acts
+                        .get(step)
+                        .into_iter()
+                        .flatten()
+                        .filter(|act| act.voided_by.is_none())
+                        .filter(|act| match (&unit_ref, &act.identity) {
+                            (None, _) => true,
+                            (Some(unit), Some(acted)) => *unit == acted.reference(),
+                            (Some(_), None) => !repeats,
+                        })
+                        .filter_map(|act| place.get(&act.sequence).copied())
+                        .min();
+                    if earliest.is_some_and(|at| at < index) {
+                        continue;
+                    }
+                    let act = earliest.map(|at| {
+                        let act = &records[at];
+                        json!({
+                            "sequence": act.sequence,
+                            "observed_at": crate::pack::format_time(act.observed_us),
+                            "basis": basis,
+                        })
+                    });
+                    let mut finding = json!({
+                        "kind": "fact_before_step",
+                        "field": field,
+                        "fact": {
+                            "key": record.key,
+                            "sequence": record.sequence,
+                            "observed_at": crate::pack::format_time(record.observed_us),
+                        },
+                        "step": step,
+                        "act": act,
+                    });
+                    if let Some(identity) = &unit.identity {
+                        finding["identity"] = json!(identity);
+                    }
+                    findings.push(finding);
+                }
+            }
+        }
+    }
+    Ok(findings)
 }
 
 #[cfg(test)]
