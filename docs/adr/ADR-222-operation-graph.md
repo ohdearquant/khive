@@ -2675,3 +2675,221 @@ It lands as two pull requests, after this amendment and after the code of Amendm
   - Arms of earlier amendments that record a document of an issuer type give `issued_by` naming
     the bound issuer.
   - A control that compares no identity turns the first arm red.
+
+## Amendment 12 (2026-11-30): item 11, `value_missing` and the lines a form does not ask
+
+Serves #6892 section 4.5, which lists the item
+
+> | `value_missing` | A required, activated line has no fact for its (identity, field) | whoever
+> `known_to` or `filled_by` binds to |
+
+and gives, among the three properties of the frontier:
+
+> **Not asked is different from done.** A line whose subject is not activated, or whose slot is
+> optional and unbound, is absent from the frontier and reported in a separate count.
+
+It also serves #6892 section 4.9 rows 2, 4 and 8, and the second half of row 5:
+
+> | 2 | open A with only the owner bound | `slot_unbound` for the required slots; no
+> `value_missing` yet for their lines |
+> | 4 | A, every value recorded, no signature act | frontier holds exactly the `act_owed` items,
+> grouped under the owner |
+> | 5 | A, two facts for the owner's legal name from two documents, differing | one
+> `value_conflict` citing both; `value_missing` absent |
+> | 8 | B, applicant is the owner | the letter of authority is not asked and not in the frontier |
+
+A8.3 names `value_missing` and defines it nowhere, owes it to "the pull request of item 11 that
+gives `value_missing`", and until then takes every requiring line as asked. A8.3 also cites the
+property above as "not asked is different from missing"; the issue's words are "different from
+done". This amendment reads both: a line that is not asked is neither met nor missing.
+
+It evaluates a form line's activation once, for asking and requiring lines alike (A12.1, A12.2),
+defines the item (A12.3), says which lines are left out of the items and where they are counted
+(A12.4), and states what A8.4, A9.2, A9.8 and A11.3 do for a requiring line that is not asked
+(A12.5). It replaces the last paragraph of A8.3 (A12.6). Amendments 1 to 11 come before it, and
+no other sentence of them changes.
+
+### A12.1 One evaluation, in the forms pack
+
+The operation pack does not evaluate a form's rules itself. For each form revision that A8.3 reads
+(the revision loaded last of each form of a document type that an asked unit without a done act
+names), the frontier calls `forms.check` once, with that revision alone and the answers of A12.2,
+and reads two parts of the reply:
+
+- the `missing` findings, each of which gives one `value_missing` (A12.3);
+- `requiring`, which this amendment adds to the reply of `forms.check`: one entry per requiring
+  line of the checked forms, `{form, revision, item, document_type, necessity, group?, asked}`.
+  `asked` is decided by the rule gates and the walk (the item, each section holding it, its
+  subject) that decide whether an asking line is asked.
+
+So one function decides both kinds of line, and `forms.check` called alone with the same answers
+names the same lines as asked or not asked by the form's rules. It does not give the frontier's
+answer for the slot cases of A12.4: there `forms.check` answers `missing`, and the frontier leaves
+the line out. ADR-223 section 3 still holds for findings: `requiring` is a listing,
+it gives no finding, and `consistent` does not read it. Whether an asked requiring line is met
+stays the operation pack's, by A8.3 and A11.3. `lines_not_asked` in the reply of `forms.check`
+keeps counting asking lines only.
+
+A form's lines are read while a unit that leads to its form has no done act, as A8.3 reads
+requiring lines. Once every step that names the document type is done, its lines give no item.
+
+### A12.2 The answers, from the operation's facts
+
+The answers are the operation's facts as of the read, the latest for each identity and field by
+section 9's rule. For each subject that the revision declares:
+
+- Resolve (A1.3) gives the subject's slot, its own or that of the subject carrying it. A fact
+  about an identity bound to that slot as of the read gives one answer `{subject, form, field,
+  row, value}`. `row` is the identity's place in the slot's binding order, and 1 for a slot that
+  does not repeat. A fact about an identity bound past the last row the line prints is not sent
+  as an answer. A line that repeats on a slot that does not repeat is answered for row 1 only,
+  and its other rows give items that no fact answers (A12.3).
+- A subject that resolves to no slot, or is undecided, gets no answer.
+
+A fact with no identity, about the operation, gives one answer `{field, value}` that names no
+subject, so it fills the lines about no subject. A value that is a value of a choice field chooses
+it, as an answer's value does.
+
+A fact answers a line in its current state only. A fact carries no state (A4.1), so a line printed
+in a former state, or as a name also known by, is answered by no fact, and gives `value_missing`
+when it is required.
+
+### A12.3 `value_missing`
+
+Each `missing` finding of A12.1 gives one item for the operation:
+
+`{kind: "value_missing", field, line: {form, revision, items, necessity, row?, group?, state?},
+subject, slot, identity?, steps, supplier}`
+
+- `field`, `subject`, `row` and `state` are the finding's, and `items` its printed lines.
+- The finding for a `one_of` group carries its form, `group` and printed lines only. The item
+  gives `group`, and reads `field`, `subject` and `state` from the item of the group's first
+  printed line.
+- The finding for an `at_least_one_row` line gives one item with no `row` and no `identity`. A
+  fact about any identity bound to the slot clears it.
+- A finding for a row at which no identity is bound gives no item (A12.4, `row_unbound`).
+- `slot` and `identity` are the subject's slot, and the identity bound there for that row when
+  one is.
+- `steps` names every step whose unit led the frontier to the revision, as in A8.3.
+- `supplier` is `{slot, identity?}` for the slot that the line's `known_to` subject resolves to.
+  With no `known_to`, it is the slot that the `filled_by` subject resolves to. When neither
+  resolves, it is `{subject}`, naming the `filled_by` subject, or null. A line about what the
+  receiving party keeps, marked known to it, is therefore grouped under that party and never under
+  the applicant side (#6892 section 4.5, the third property).
+- `group_by="supplier"` groups the item under its supplier.
+
+A fact gives a line its value. A `document` record meets a requiring line and fills no asking line,
+and an act fills neither.
+
+`input_missing` (A2.4) is unchanged, and is still given for a step's required input. Where a
+form's line asks the same field of the same identity, both items are given, each citing its own
+source: one is a step's input and the other a form's line, and replay counts each under its kind.
+
+For a type that gives `facts` (A4.1), a line whose field the type does not declare for that slot
+cannot be answered, because `record` refuses the fact. Its item is still given, with
+`fact_declared: false`. `define` does not check form lines against `facts`, because a form loaded
+after the type adds lines (A1.4).
+
+Two kinds of item no fact can answer: a line printed in a state other than the current one
+(A12.2), and a row past 1 of a line that repeats on a slot that does not repeat. The item's `line`
+carries `state` when the line has one, as the finding does, so a caller can tell a value nobody
+recorded from one no fact can carry. Such an item clears only when every step that names the
+document type is done (A12.1).
+
+### A12.4 Lines left out of the items
+
+A line, asking or requiring, gives no item in five cases. It is counted once, under the first case
+that applies, in this order.
+
+Not asked, counted in the frontier's `lines_not_asked`, with one count per reason:
+
+- `rule`: the form's rules do not ask it (A12.1);
+- `optional_slot_unbound`: its subject resolves to a slot that the type marks optional, and the
+  slot is unbound as of the read.
+
+Asked, but not yet anyone's, counted in the frontier's `lines_waiting`:
+
+- `slot_unbound`: its subject resolves to a required slot that is unbound. The slot gives
+  `slot_unbound`, or `needs_operation`, which is row 2's "no `value_missing` yet for their lines".
+- `subject_unresolved`: its subject resolves to no slot, or is undecided. Resolve already lists
+  the subject, and `operation.decide` settles it.
+- `line_without_field`: a required line bound to no field, for which `forms.check` gives the
+  finding `line_without_field`, not `missing`. `forms.same` or `forms.split` clears it, and no
+  fact does.
+
+A line about no subject meets only the `rule` and `line_without_field` cases. A repeating line is
+counted once, not once per row.
+
+A required line that repeats gives one finding per printed row that no answer fills, and a row at
+which its slot has no identity bound is one that no fact can fill. Such a row gives no item. The
+line is counted once in `lines_waiting.row_unbound`, however many of its rows are unbound, and its
+other rows still give items.
+
+### A12.5 A requiring line that is not asked
+
+A requiring line that A12.4 leaves out gives no `document_missing`, so:
+
+- A8.4: there is no item to fold an `act_owed` into.
+- A9.2: it holds no unit back and gives no entry of `documents_unmet`. A9.2's first bullet reads
+  "an `optional` line, a `one_of` line whose group is met, and a line that A12.4 leaves out".
+- A9.8: it is not a member of its `one_of` group, as `forms.check` builds groups from asked lines
+  only. A record of its type meets none of the group's asked lines, and a group whose lines are
+  all left out owes nothing.
+- A11.3: no `unattested` is listed for it, since it has no item.
+
+A line becomes asked at the first read at which a rule asking it holds. From then it is met or
+missing as before, by the records already held; nothing is recorded again.
+
+### A12.6 What changes in Amendment 8
+
+The last paragraph of A8.3, from "Not asked is different from missing" to "is taken as asked.",
+is replaced by A12.4 and A12.5. Its sentence "Until it lands, every requiring line of a revision
+the frontier reads is taken as asked" is retired.
+
+### A12.7 Fixtures and acceptance
+
+Fixture B: the application gains a choice line about the applicant, `applicant is the property
+owner`, with the values `yes` and `no`, and a section enabled by a rule whose premise is `no`. The
+section holds the property owner's lines and a requiring line for `letter-of-authority`. The type
+declares the fact about the applicant. Fixture A: the transfer form's lines about the owner and the
+two accounts are required and filled by the owner.
+
+Arms:
+
+- Row 2, on fixture A with only the owner bound: `slot_unbound` for each required slot, no
+  `value_missing` for a line about one of them, and `lines_waiting.slot_unbound` counts those
+  lines; the owner's lines with no fact give `value_missing` under the owner.
+- Row 4, on fixture A with a fact for every line and no sign act: no `value_missing`, and the
+  items are exactly the `act_owed` items, under the owner.
+- Row 5, second half: a line with two live facts that differ gives no `value_missing`.
+- Row 8, on fixture B with the fact `yes`: no item for the letter's requiring line or the owner's
+  lines, `lines_not_asked.rule` counts them, and no `documents_unmet` entry names the letter. With
+  `no`: `document_missing` for `letter-of-authority`, and `value_missing` for the owner's lines
+  with no fact. With no fact: not asked, as a rule whose premise is not given asks nothing.
+- An optional slot unbound: its lines are counted in `optional_slot_unbound` and give no item;
+  once bound, its required lines with no fact give `value_missing`.
+- A line with `known_to` naming the receiving institution's subject: `group_by="supplier"` puts
+  its item under that slot.
+- A repeating slot bound to two identities, with a fact for the first only: one `value_missing`,
+  for row 2.
+- Three printed rows on a slot bound to two identities, with a fact for each: no
+  `value_missing`, and `lines_waiting.row_unbound` counts the line once.
+- An `at_least_one_row` line with a fact for one of two bound identities: no `value_missing`.
+- A required line bound to no field: no `value_missing`, and `lines_waiting.line_without_field`
+  counts it.
+- A type whose `facts` does not declare a line's field: the item carries `fact_declared: false`.
+- `forms.check` on fixture B's application alone: with `no`, `requiring` lists the letter's line
+  with `asked: true`; with `yes`, `asked: false`; `consistent` is the same with the listing as
+  without it.
+- A control that reads every requiring line as asked turns the row 8 arm red.
+
+### A12.8 Digests, admission and landing
+
+No definition's bytes change, so no digest moves. No verb is added, so no admission list changes.
+The reply of `forms.check` gains `requiring`, and the frontier gains the item `value_missing` and
+the counts `lines_not_asked` and `lines_waiting`. Each changes a published read, so each carries a
+CHANGELOG line and an update to the verb's description. Replay (section 12) counts item kinds, so
+a type whose steps name document types with forms now gives `value_missing` rows, and replay
+counts them.
+
+It lands as one pull request in item 11, after the code of Amendment 11 and before 0.25.0.
