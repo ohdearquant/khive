@@ -51,7 +51,8 @@ Key design decisions from ADR-040:
   `comm_suppression_mirror`, `comm_topic` and `comm_topic_member`, the unique index that
   keeps one current membership row per actor and topic. The plan puts nothing on `notes`: a
   reader's `seen_number` moves when `comm.read` or `comm.mark_read` marks a post's inbound copy
-  read, in the same atomic unit as the mark. The partial indexes use
+  read, in the same atomic unit as the mark. The cursor is a high-water mark, so a lower post
+  left unread stays unread in the inbox but is no longer swept. The partial indexes use
   `WHERE deleted_at IS NULL` rather than `WHERE kind = 'message'` so that the SQLite query planner
   can match them when queries use a parameterized `kind = ?N` predicate.
 - **`read()` is a recipient-only action**: marking an outbound (sent) message as read is rejected.

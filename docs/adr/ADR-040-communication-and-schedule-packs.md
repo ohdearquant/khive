@@ -1951,7 +1951,9 @@ subject of a post. The outbound note is the post's canonical copy. `comm.deliver
 the inbound copies as usual.
 
 Slugs match `^[a-z0-9][a-z0-9-]{0,63}$`, and a slug that parses as a UUID is refused, so a slug and
-a topic id cannot be confused. A title is 1 to 200 characters, none of them of Unicode general
+a topic id cannot be confused. A slug of 8 or more hex digits alone is refused at open, because that
+shape is a message id prefix, which `comm.thread` resolves to a conversation. A title is 1 to 200
+characters, none of them of Unicode general
 category Cc, Cf, Zl or Zp. A post's `content` takes the same size limit as `comm.send`. Participants
 are local actor labels, validated as a `comm.send` recipient is, and a topic holds at most 64
 current participants, the opener and the caller included. A label that names a transport (an
@@ -2213,7 +2215,9 @@ Acceptance requires these arms, each selecting at least one test and passing:
 11. A replay with the same `idempotency_key` returns the original number and writes nothing.
 12. A transport-addressed participant is refused with `topic_participant_not_local`, and a short
     hexadecimal prefix of a topic id is not accepted as `id`. A slug that parses as a UUID is refused
-    at `comm.topic_open`, and an `id` that parses as a UUID is resolved only as a topic id.
+    at `comm.topic_open`, and an `id` that parses as a UUID is resolved only as a topic id. A slug of
+    8 or more hex digits alone is refused at `comm.topic_open`, because that shape is a message id
+    prefix, and the caller's `comm.thread` on such a prefix still reads its conversation.
 13. A participant that never posts sweeps and receives posts 1 to n, sweeps with `ack=true`, and the
     next sweep returns only posts written after the acknowledgement. With `limit` below the number of
     new posts, `ack=true` acknowledges only the returned posts. A control that sets `seen_number` to

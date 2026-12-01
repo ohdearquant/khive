@@ -823,3 +823,101 @@ async fn an_actor_added_after_post_three_that_marks_post_four_sweeps_nothing_up_
         vec![1, 2, 3, 4]
     );
 }
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn marking_a_later_post_read_drops_a_lower_unread_post_from_the_sweep_only() {
+    let [alice, bob, _carol, _dave] = forum();
+    let topic_id = id_of(&open(&alice, "release", &["actor:bob"]).await);
+    for number in 2..=5 {
+        assert_eq!(post(&alice, &topic_id, "next").await, number);
+    }
+    assert_eq!(
+        swept(&sweep(&bob, json!({})).await, &topic_id),
+        vec![1, 2, 3, 4, 5]
+    );
+
+    bob.call(
+        "comm.read",
+        json!({"id": copy_of(&bob, &topic_id, 5).await}),
+    )
+    .await
+    .unwrap();
+
+    // The cursor is a high-water mark: post 3 was never marked, and the sweep no longer returns it.
+    assert_eq!(seen(&bob, &topic_id, "actor:bob").await, 5);
+    assert!(swept(&sweep(&bob, json!({})).await, &topic_id).is_empty());
+    // Its copy stays unread in the inbox, and the topic thread still returns it.
+    let copy_three = copy_of(&bob, &topic_id, 3).await;
+    let inbox = inbox(&bob).await;
+    let unread = inbox["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["full_id"] == copy_three.as_str())
+        .unwrap_or_else(|| panic!("no copy of post 3: {inbox}"));
+    assert_eq!(unread["read"], false, "{unread}");
+    assert_eq!(
+        thread_numbers(&bob, json!({"id": topic_id})).await,
+        vec![1, 2, 3, 4, 5]
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_slug_of_hex_digits_alone_is_refused_so_a_message_prefix_reads_its_conversation() {
+    let [alice, bob, _carol, _dave] = forum();
+    alice
+        .call(
+            "comm.send",
+            json!({"to": "actor:bob", "subject": "s", "content": "plain"}),
+        )
+        .await
+        .unwrap();
+    let copy = inbox(&bob).await["messages"][0]["full_id"]
+        .as_str()
+        .expect("full_id")
+        .to_owned();
+    let prefix = copy[..8].to_owned();
+    let conversation = bob
+        .call("comm.thread", json!({"id": prefix}))
+        .await
+        .expect("the prefix reads the conversation");
+    let thread_id = conversation["thread_id"].clone();
+    assert!(thread_id.is_string(), "{conversation}");
+
+    // A topic named by that prefix, which bob does not take part in, would answer bob's read of the
+    // prefix with not_found, and one bob takes part in would answer it with the topic.
+    let before = messages(&alice.runtime).await;
+    let opened = alice
+        .call(
+            "comm.topic_open",
+            json!({"slug": prefix, "title": "Release plan", "participants": ["actor:carol"],
+                   "content": "first post"}),
+        )
+        .await;
+    let after = bob
+        .call("comm.thread", json!({"id": prefix}))
+        .await
+        .expect("the prefix still reads the conversation");
+    assert_eq!(after["thread_id"], thread_id, "{after}");
+    assert_invalid(opened.unwrap_err(), "message id prefix");
+    assert_eq!(messages(&alice.runtime).await, before);
+
+    for slug in ["0123456789abcdef", "deadbeef"] {
+        let refused = alice
+            .call(
+                "comm.topic_open",
+                json!({"slug": slug, "title": "Release plan", "participants": ["actor:bob"],
+                       "content": "first post"}),
+            )
+            .await
+            .unwrap_err();
+        assert_invalid(refused, "message id prefix");
+    }
+    // Shorter than a prefix, or not hex digits alone, is still a slug.
+    for slug in ["abcdef0", "deadbeef-2", "release8"] {
+        let opened = open(&alice, slug, &["actor:bob"]).await;
+        assert_eq!(opened["number"], 1, "{slug}");
+    }
+}

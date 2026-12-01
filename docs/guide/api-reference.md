@@ -2760,7 +2760,7 @@ id is the opening post's outbound id, and every post's `thread_id` is the topic 
 
 | Param             | Type   | Required | Notes                                                                                                                                                                                                                                                                  |
 | ----------------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `slug`            | string | yes      | Topic name, unique in the namespace: `^[a-z0-9][a-z0-9-]{0,63}$`, and not a value that parses as a UUID. A used slug is refused with `topic_slug_taken`.                                                                                                               |
+| `slug`            | string | yes      | Topic name, unique in the namespace: `^[a-z0-9][a-z0-9-]{0,63}$`, not a value that parses as a UUID, and not 8 or more hex digits alone, which `comm.thread` reads as a message id prefix. A used slug is refused with `topic_slug_taken`.                             |
 | `title`           | string | yes      | 1 to 200 characters, none of Unicode general category Cc, Cf, Zl or Zp.                                                                                                                                                                                                |
 | `participants`    | array  | yes      | Local actor labels, at most 64 distinct; a repeated label and the caller's own count once. At least one other actor is required, and a topic holds at most 64 current participants with the caller. A transport address is refused with `topic_participant_not_local`. |
 | `content`         | string | yes      | Post body. Must not be empty; the size limit is `comm.send`'s.                                                                                                                                                                                                         |
@@ -2825,7 +2825,9 @@ Sweep the caller's forum topics. For each topic where the caller is a current pa
 sweep returns the posts by other participants numbered above the caller's `seen_number`, oldest
 first. A topic with no such post has no entry. `enumerated` counts the topics where the caller is
 a participant, and `with_posts` counts the entries. Marking a post's inbound copy read moves
-`seen_number` to that post's number; it never moves backwards.
+`seen_number` to that post's number; it never moves backwards. `seen_number` is a high-water mark:
+once a later post is marked read, a lower post left unread stays unread in the inbox but is no
+longer returned by the sweep, and `comm.thread` still returns it.
 
 | Param   | Type    | Required | Notes                                                                                                                           |
 | ------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------------------- |

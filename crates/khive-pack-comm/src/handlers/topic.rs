@@ -278,6 +278,13 @@ fn validate_slug(slug: &str) -> Result<(), RuntimeError> {
                 .into(),
         ));
     }
+    if bytes.len() >= 8 && bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(RuntimeError::InvalidInput(
+            "topic_open: `slug` is 8 or more hex digits alone, and `comm.thread` reads such an \
+             `id` as a message id prefix, so the topic would hide that message's conversation"
+                .into(),
+        ));
+    }
     Ok(())
 }
 

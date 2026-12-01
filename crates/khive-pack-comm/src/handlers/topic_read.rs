@@ -35,8 +35,9 @@ fn filter(json_path: &str, op: FilterOp, value: SqlValue) -> PropertyFilter {
     }
 }
 
-/// Whether the topic tables exist. A store where no topic was ever opened, and whose comm schema
-/// plan was not applied, has none, and so has no topic to read.
+/// Whether the `comm_topic_member` table exists; only that table is checked. A store where no topic
+/// was ever opened, and whose comm schema plan was not applied, has none, and so has no topic to
+/// read.
 async fn topic_tables_present(runtime: &KhiveRuntime) -> Result<bool, RuntimeError> {
     let mut reader = runtime
         .sql()

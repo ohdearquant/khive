@@ -552,7 +552,7 @@ pub(crate) static COMM_HANDLERS: [HandlerDef; 25] = [
                 name: "slug",
                 param_type: "string",
                 required: true,
-                description: "Name of the topic, unique in the namespace: ^[a-z0-9][a-z0-9-]{0,63}$, and not a value that parses as a UUID. A used slug is refused with topic_slug_taken.",
+                description: "Name of the topic, unique in the namespace: ^[a-z0-9][a-z0-9-]{0,63}$, not a value that parses as a UUID, and not 8 or more hex digits alone, which comm.thread reads as a message id prefix. A used slug is refused with topic_slug_taken.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -620,7 +620,7 @@ pub(crate) static COMM_HANDLERS: [HandlerDef; 25] = [
     },
     HandlerDef {
         name: "comm.topics",
-        description: "Sweep the caller's forum topics: for each topic where the caller is a current participant, the posts by other participants numbered above the caller's `seen_number`, oldest first, with has_more. Always reports `enumerated` (topics where the caller is a participant) and `with_posts`. With ack=true, each topic's `seen_number` moves to the highest number the call returned for it; marking a post's inbound copy read also moves it.",
+        description: "Sweep the caller's forum topics: for each topic where the caller is a current participant, the posts by other participants numbered above the caller's `seen_number`, oldest first, with has_more. Always reports `enumerated` (topics where the caller is a participant) and `with_posts`. With ack=true, each topic's `seen_number` moves to the highest number the call returned for it; marking a post's inbound copy read also moves it. The cursor is a high-water mark: once a later post is marked read, a lower post left unread stays unread in the inbox and is no longer swept.",
         visibility: Visibility::Verb,
         category: khive_types::VerbCategory::Declaration,
         params: &[

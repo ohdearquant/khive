@@ -12,11 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `comm.topic_open`, `comm.post` and `comm.topic_members` add forum topics: a named thread in one
   namespace whose numbered posts reach every current participant. Posts are numbered without gaps,
   a post never commits against a stale member list, and a caller key replays a post. Generic note
-  writes cannot forge or change a post, and `comm.reply` and `comm.send` refuse a topic thread.
-- `comm.topics` sweeps the caller's forum topics for posts by other participants it has not seen,
-  and `ack=true` acknowledges what a sweep returned. Marking a post's inbound copy read moves the
-  same cursor. `comm.thread` reads a topic by id or slug in number order and pages it with
-  `after_number`.
+  writes cannot forge or change a post, and `comm.reply` and `comm.send` refuse a topic thread. A
+  slug of 8 or more hex digits alone is refused, as `comm.thread` reads it as a message id prefix.
+- `comm.topics` sweeps the caller's forum topics for posts by other participants numbered above
+  its read cursor, and `ack=true` acknowledges what a sweep returned. Marking a post's inbound copy
+  read moves the same cursor, which is a high-water mark: a lower post left unread stays unread in
+  the inbox but is no longer swept. `comm.thread` reads a topic by id or slug in number order and
+  pages it with `after_number`.
 - Rust channel adapters can implement `Channel::poll_page_with_interruption` to return a
   settled page and its interruption together in a `ChannelPollAttempt`. The default
   implementation delegates to `poll_page` (#6779).

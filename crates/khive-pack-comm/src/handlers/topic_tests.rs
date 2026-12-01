@@ -792,7 +792,7 @@ async fn slug_and_title_shapes() {
     }
     assert_eq!(messages(&alice.runtime).await, 0);
     open_with("a".to_string(), "t".repeat(200)).await.unwrap();
-    open_with("b".repeat(64), "\u{4e2d}\u{6587} e\u{301}".to_string())
+    open_with("g".repeat(64), "\u{4e2d}\u{6587} e\u{301}".to_string())
         .await
         .unwrap();
     assert_eq!(topic_rows(&alice.runtime).await, 2);
