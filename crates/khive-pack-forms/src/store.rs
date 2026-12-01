@@ -12,7 +12,9 @@ use khive_runtime::{
     VerbRegistry, ENTITY_KEY_ADD_HELD_LABEL,
 };
 use khive_storage::Entity;
-use khive_types::{EdgeRelation, EntityKind, Id128, Namespace, PropertyValue, Timestamp};
+use khive_types::{
+    Details, EdgeRelation, EntityKind, Id128, KhiveError, Namespace, PropertyValue, Timestamp,
+};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -185,6 +187,17 @@ pub(crate) fn is_stating(item: &Entity) -> bool {
 /// (ADR-222 A2.5). The forms pack writes these keys; other packs read them.
 pub(crate) fn field_name_key(vocabulary: &str, name: &str) -> String {
     format!("forms/{}/field/{}", normalize(vocabulary), normalize(name))
+}
+
+/// The prefix of a wording's claim.
+pub(crate) const WORDING_KEY_PREFIX: &str = "forms/wording/";
+
+/// The ADR-221 claim a field holds on a wording it was given, as its name or
+/// as an alias, so that two writes that read the namespace at once cannot
+/// give one wording to two fields. The claim stays with the field when the
+/// wording later leaves it.
+pub(crate) fn wording_key(wording: &str) -> String {
+    format!("{WORDING_KEY_PREFIX}{}", normalize(wording))
 }
 
 /// The (vocabulary, name) pairs a field is known by, as its properties hold
@@ -690,6 +703,32 @@ impl From<RuntimeError> for CommitFailure {
     }
 }
 
+/// The reason of a write that a concurrent write beat: another entity took a
+/// key it claims, or a row it updates changed after it read the namespace.
+/// Nothing was written, and the verb reads the namespace again.
+pub(crate) const WRITE_LOST: &str = "forms_write_lost";
+
+pub(crate) fn lost_error(lost_on: &str, failure: &str) -> RuntimeError {
+    KhiveError::conflict(format!(
+        "{WRITE_LOST}: a concurrent write changed {lost_on} after this write read the namespace, and nothing was written: {failure}"
+    ))
+    .with_details(Details::new_owned([
+        ("reason", WRITE_LOST.to_owned()),
+        ("lost_on", lost_on.to_owned()),
+    ]))
+    .into()
+}
+
+/// What a write lost to a concurrent write, when `error` says it lost.
+pub(crate) fn lost_on(error: &RuntimeError) -> Option<String> {
+    let RuntimeError::Khive(error) = error else {
+        return None;
+    };
+    let details = error.details()?;
+    (details.get("reason") == Some(WRITE_LOST))
+        .then(|| details.get("lost_on").unwrap_or_default().to_owned())
+}
+
 /// The staged operations of one forms write, committed together or not at all.
 pub(crate) struct Writes {
     namespace: Namespace,
@@ -881,6 +920,7 @@ impl Writes {
         };
         let at = chrono::Utc::now().timestamp_micros();
         let mut tracked_guard = None;
+        let mut key_guards = Vec::new();
         for (id, key) in &self.keys {
             plans.extend(khive_runtime::entity_key_add_plans(
                 self.namespace.as_str(),
@@ -889,27 +929,50 @@ impl Writes {
                 key,
                 at,
             )?);
+            // The final plan checks that this entity holds its claimed key.
+            let guard = plans.len() - 1;
             if tracked_key == Some((*id, key.as_str())) {
-                // The final plan checks that this entity holds its claimed key.
-                tracked_guard = Some(plans.len() - 1);
+                tracked_guard = Some(guard);
             }
+            key_guards.push((guard, key.clone()));
         }
         match khive_runtime::run_atomic_unit(runtime.sql().as_ref(), plans).await {
             Err(error) => Err(RuntimeError::Storage(error.0).into()),
             Ok(AtomicRunOutcome::RolledBack {
                 failed_op_index,
                 failure,
-            }) => Err(CommitFailure {
-                tracked_key_held: tracked_guard == Some(failed_op_index)
-                    && matches!(&failure, AtomicOpFailure::GuardFailed {
-                        statement_label: Some(label),
-                        observed: 0,
-                        ..
-                    } if label.as_str() == ENTITY_KEY_ADD_HELD_LABEL),
-                error: invalid(format!(
-                    "the forms write rolled back at operation {failed_op_index} and wrote nothing: {failure}"
-                )),
-            }),
+            }) => {
+                let held = matches!(&failure, AtomicOpFailure::GuardFailed {
+                    statement_label: Some(label),
+                    observed: 0,
+                    ..
+                } if label.as_str() == ENTITY_KEY_ADD_HELD_LABEL);
+                let tracked_key_held = held && tracked_guard == Some(failed_op_index);
+                let lost = if tracked_key_held {
+                    None
+                } else if held {
+                    key_guards
+                        .iter()
+                        .find(|(guard, _)| *guard == failed_op_index)
+                        .map(|(_, key)| key.clone())
+                } else {
+                    match &failure {
+                        AtomicOpFailure::PreimageMismatch { target_id, .. } => {
+                            Some(format!("entity {target_id}"))
+                        }
+                        _ => None,
+                    }
+                };
+                Err(CommitFailure {
+                    tracked_key_held,
+                    error: match lost {
+                        Some(lost_on) => lost_error(&lost_on, &failure.to_string()),
+                        None => invalid(format!(
+                            "the forms write rolled back at operation {failed_op_index} and wrote nothing: {failure}"
+                        )),
+                    },
+                })
+            }
             Ok(AtomicRunOutcome::Committed { post_commit }) => {
                 let index_warning =
                     khive_runtime::atomic_prepare::apply_post_commit_effects_with_report(

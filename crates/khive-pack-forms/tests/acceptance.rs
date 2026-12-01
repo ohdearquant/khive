@@ -2277,6 +2277,66 @@ async fn a_load_giving_one_new_alias_to_two_reused_fields_is_refused_whole() {
     assert_eq!(resolved["total"], 0, "{resolved}");
 }
 
+/// Two new fields of one document that share a wording are refused before
+/// anything is written, by name, and never reach the wording claims.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_giving_one_wording_to_two_new_fields_is_refused_before_writing() {
+    let field = |name: &str, aliases: Value| {
+        json!({
+            "name": name,
+            "definition": format!("The {name} as printed on the form."),
+            "value_type": "text",
+            "aliases": aliases,
+        })
+    };
+    let cases = [
+        (
+            [
+                field("payer name", json!(["party name"])),
+                field("payee name", json!(["party name"])),
+            ],
+            "the document gives \"party name\" to more than one field",
+        ),
+        (
+            [
+                field("payer name", json!([])),
+                field("payee name", json!(["payer name"])),
+            ],
+            "the document gives \"payer name\" to more than one field",
+        ),
+        (
+            [
+                field("payer name", json!(["party name"])),
+                field("party name", json!([])),
+            ],
+            "the document lists field \"party name\" twice, or as another field's alias",
+        ),
+    ];
+    for (fields, refusal) in cases {
+        let store = Store::new();
+        let document = json!({
+            "form_id": "PAY-1",
+            "revision": "2026-01",
+            "title": "Payment order",
+            "source": {"url": "https://forms.example/pay-1.pdf", "sha256": "9".repeat(64)},
+            "fields": fields,
+            "items": [
+                item("Payer name", 1, 1, "text", "payer name"),
+                item("Payee name", 1, 2, "text", "payee name")
+            ]
+        });
+        let message = store
+            .refused("forms.load", json!({"document": document}))
+            .await;
+        assert!(message.contains(refusal), "{message}");
+        assert!(!message.contains("forms_write_contended"), "{message}");
+        for wording in ["payer name", "payee name", "party name"] {
+            let resolved = store.call("forms.resolve", json!({"text": wording})).await;
+            assert_eq!(resolved["total"], 0, "{wording}: {resolved}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_revision_keeps_the_short_aliases_of_a_field_it_reuses() {
     let store = Store::new();

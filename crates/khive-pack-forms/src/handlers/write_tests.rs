@@ -1,7 +1,9 @@
 //! Forms writes that read the namespace before a concurrent write committed.
 
 use khive_pack_kg as _;
-use khive_runtime::{PackRegistry, RuntimeConfig, VerbRegistry, VerbRegistryBuilder};
+use khive_runtime::{
+    NamespaceToken, PackRegistry, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+};
 use khive_types::{Namespace, Pack};
 
 use super::*;
@@ -31,6 +33,60 @@ impl Harness {
         runtime.install_edge_rules(registry.all_edge_rules());
         Self { runtime, registry }
     }
+
+    fn token(&self) -> NamespaceToken {
+        self.runtime
+            .authorize(Namespace::local())
+            .expect("namespace")
+    }
+
+    fn ctx<'a>(&'a self, token: &'a NamespaceToken) -> Ctx<'a> {
+        Ctx {
+            runtime: &self.runtime,
+            registry: &self.registry,
+            token,
+        }
+    }
+}
+
+async fn seeded(ctx: &Ctx<'_>) {
+    load(ctx, json!({"document": document()}))
+        .await
+        .expect("the form loads");
+}
+
+/// An item on RACE-1 printed as `label`, added without a field because the
+/// proposed wording already names a field.
+async fn unbound_item(ctx: &Ctx<'_>, label: &str, order: u32, proposed: &str) -> String {
+    let added = add_item(
+        ctx,
+        json!({
+            "form": "RACE-1",
+            "item": {"label": label, "page": 1, "order": order, "item_kind": "text", "filled_by": "customer"},
+            "field": {"name": proposed, "definition": "Name of the account holder.", "value_type": "text"}
+        }),
+    )
+    .await
+    .expect("the item is added");
+    assert_eq!(added["status"], "match", "{added}");
+    added["item"]["id"].as_str().expect("item id").to_owned()
+}
+
+fn new_field(name: &str) -> Value {
+    json!({"name": name, "definition": format!("The {name} on the form."), "value_type": "text"})
+}
+
+async fn holder_of(ctx: &Ctx<'_>, wording: &str) -> Option<String> {
+    ctx.runtime
+        .get_entity_by_key(ctx.token, "concept", &wording_key(wording))
+        .await
+        .expect("key read")
+        .map(|holder| holder.id.to_string())
+}
+
+async fn fields_answering(ctx: &Ctx<'_>, wording: &str) -> usize {
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    latest.owners(wording, None).len()
 }
 
 fn document() -> Value {
@@ -50,19 +106,20 @@ fn document() -> Value {
 
 /// The second load reads the namespace before the first commits, so its
 /// snapshot holds no form and its write reaches the revision claim, which the
-/// first load already holds.
+/// first load already holds. The field is in the namespace before either
+/// load reads it, so both reuse it and claim no wording.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_load_that_loses_the_revision_claim_answers_already_loaded() {
     let harness = Harness::new();
-    let token = harness
-        .runtime
-        .authorize(Namespace::local())
-        .expect("namespace");
-    let ctx = Ctx {
-        runtime: &harness.runtime,
-        registry: &harness.registry,
-        token: &token,
-    };
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut earlier = document();
+    earlier["form_id"] = json!("RACE-0");
+    earlier["source"] =
+        json!({"url": "https://forms.example/race-0.pdf", "sha256": "1".repeat(64)});
+    load(&ctx, json!({"document": earlier}))
+        .await
+        .expect("the earlier form loads");
     let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
     assert!(stale.form_by_key("form:RACE-1@1").is_none());
 
@@ -83,7 +140,393 @@ async fn a_load_that_loses_the_revision_claim_answers_already_loaded() {
     );
 
     let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
-    assert_eq!(latest.of_type(FORM).len(), 1);
-    assert_eq!(latest.of_type(FORM_ITEM).len(), 1);
+    assert_eq!(latest.of_type(FORM).len(), 2);
+    assert_eq!(latest.of_type(FORM_ITEM).len(), 2);
     assert_eq!(latest.of_type(FIELD).len(), 1);
+}
+
+const BENEFICIARY: &str = "beneficiary name";
+
+/// Two `forms.same` calls give one wording to two new fields. The one that
+/// read the namespace first loses the wording's claim and writes nothing;
+/// run again, it sees the field the first made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_field_that_loses_its_wording_to_another_writes_nothing() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let first_item = unbound_item(&ctx, "Beneficiary name", 2, "holder name").await;
+    let second_item = unbound_item(&ctx, "Payee name", 3, "holder name").await;
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+
+    let first = same(
+        &ctx,
+        json!({"item": first_item, "new_field": new_field(BENEFICIARY)}),
+    )
+    .await
+    .expect("the first writer makes the field");
+    let lost = same_from(
+        &ctx,
+        json!({"item": second_item, "new_field": new_field(BENEFICIARY)}),
+        stale,
+    )
+    .await
+    .expect_err("the second writer read before the first committed");
+    assert_eq!(
+        lost_on(&lost).as_deref(),
+        Some(wording_key(BENEFICIARY).as_str()),
+        "{lost}"
+    );
+
+    let again = same(
+        &ctx,
+        json!({"item": second_item, "new_field": new_field(BENEFICIARY)}),
+    )
+    .await
+    .expect_err("run again, the call sees the first field");
+    assert!(
+        again
+            .to_string()
+            .contains("field_name_taken: \"beneficiary name\" already names"),
+        "{again}"
+    );
+    assert_eq!(fields_answering(&ctx, BENEFICIARY).await, 1);
+    assert_eq!(
+        holder_of(&ctx, BENEFICIARY).await.as_deref(),
+        first["field"]["id"].as_str()
+    );
+}
+
+/// The same race run concurrently: whichever commits first keeps the
+/// wording, and the other answers as a later call would.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_concurrent_new_fields_on_one_wording_leave_one_field() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let first_item = unbound_item(&ctx, "Beneficiary name", 2, "holder name").await;
+    let second_item = unbound_item(&ctx, "Payee name", 3, "holder name").await;
+
+    let (first, second) = tokio::join!(
+        same(
+            &ctx,
+            json!({"item": first_item, "new_field": new_field(BENEFICIARY)})
+        ),
+        same(
+            &ctx,
+            json!({"item": second_item, "new_field": new_field(BENEFICIARY)})
+        ),
+    );
+    let (made, refused) = match (first, second) {
+        (Ok(made), Err(refused)) | (Err(refused), Ok(made)) => (made, refused),
+        other => panic!("exactly one writer makes the field: {other:?}"),
+    };
+    assert!(
+        refused
+            .to_string()
+            .contains("field_name_taken: \"beneficiary name\""),
+        "{refused}"
+    );
+    assert_eq!(fields_answering(&ctx, BENEFICIARY).await, 1);
+    assert_eq!(
+        holder_of(&ctx, BENEFICIARY).await.as_deref(),
+        made["field"]["id"].as_str()
+    );
+}
+
+/// A key claim another entity holds rolls the whole write back and names the
+/// key, which is what a writer that passed its read and then lost sees.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_another_field_holds_names_the_wording_it_lost_on() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let item = unbound_item(&ctx, "Account holder", 2, "holder name").await;
+    let item = Uuid::parse_str(&item).expect("item id");
+
+    let mut writes = Writes::new(ctx.token);
+    writes.add_key(item, wording_key("holder name"));
+    let Err(lost) = writes.commit(ctx.runtime, ctx.registry, ctx.token).await else {
+        panic!("the loaded field holds the wording");
+    };
+    assert_eq!(
+        lost_on(&lost).as_deref(),
+        Some(wording_key("holder name").as_str()),
+        "{lost}"
+    );
+}
+
+/// Two `forms.same` calls bind one item. The item write carries what the
+/// item held when read, so the call that read first loses on the item,
+/// whether it names the same field or another.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_bound_by_another_writer_is_not_bound_twice() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let payee = unbound_item(&ctx, "Payee name", 2, "holder name").await;
+    same(
+        &ctx,
+        json!({"item": payee, "new_field": new_field(BENEFICIARY)}),
+    )
+    .await
+    .expect("a second field");
+    // The label is a wording of "holder name", so binding the item to
+    // either field changes neither field and only the item write can lose.
+    let item = unbound_item(&ctx, "Holder name", 3, "holder name").await;
+    let stale_same_field = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let stale_other_field = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+
+    same(&ctx, json!({"item": item, "field": "holder name"}))
+        .await
+        .expect("the first writer binds the item");
+    for (field, stale) in [
+        (BENEFICIARY, stale_other_field),
+        ("holder name", stale_same_field),
+    ] {
+        let lost = same_from(&ctx, json!({"item": item, "field": field}), stale)
+            .await
+            .expect_err("the second writer read the item unbound");
+        assert_eq!(
+            lost_on(&lost).as_deref(),
+            Some(format!("entity {item}").as_str()),
+            "{field}: {lost}"
+        );
+    }
+
+    let again = same(&ctx, json!({"item": item, "field": BENEFICIARY}))
+        .await
+        .expect_err("run again, the call sees the item bound");
+    assert!(again.to_string().contains("item_already_bound"), "{again}");
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let item = Uuid::parse_str(&item).expect("item id");
+    assert_eq!(latest.out(item, EdgeRelation::VariantOf).len(), 1);
+}
+
+/// `forms.split` gives the narrow field a wording another writer gave a new
+/// field after the split read the namespace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_that_loses_its_new_name_writes_nothing() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let split_item = unbound_item(&ctx, "Beneficiary name", 2, "holder name").await;
+    let other_item = unbound_item(&ctx, "Payee name", 3, "holder name").await;
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let split_params = json!({
+        "field": "holder name", "item": split_item, "existing_name": "account holder name",
+        "new_name": BENEFICIARY, "new_definition": "Name of the person the account pays."
+    });
+
+    same(
+        &ctx,
+        json!({"item": other_item, "new_field": new_field(BENEFICIARY)}),
+    )
+    .await
+    .expect("the first writer makes the field");
+    let lost = split_from(&ctx, split_params.clone(), stale)
+        .await
+        .expect_err("the split read before the field existed");
+    assert_eq!(
+        lost_on(&lost).as_deref(),
+        Some(wording_key(BENEFICIARY).as_str()),
+        "{lost}"
+    );
+
+    let again = split(&ctx, split_params)
+        .await
+        .expect_err("run again, the split sees the field");
+    assert!(
+        again
+            .to_string()
+            .contains("field_name_taken: \"beneficiary name\" already names"),
+        "{again}"
+    );
+    assert_eq!(fields_answering(&ctx, BENEFICIARY).await, 1);
+    assert_eq!(fields_answering(&ctx, "account holder name").await, 0);
+}
+
+/// `forms.load` makes a field whose name another writer gave a new field
+/// after the load read the namespace; run again, the load reuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_loses_a_field_name_reuses_the_field_when_run_again() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let item = unbound_item(&ctx, "Payee name", 2, "holder name").await;
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let second_form = json!({
+        "form_id": "RACE-2",
+        "revision": "1",
+        "title": "A second form",
+        "source": {"url": "https://forms.example/race-2.pdf", "sha256": "3".repeat(64)},
+        "fields": [new_field(BENEFICIARY)],
+        "items": [
+            {"label": "Beneficiary", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "field": BENEFICIARY}
+        ]
+    });
+
+    same(
+        &ctx,
+        json!({"item": item, "new_field": new_field(BENEFICIARY)}),
+    )
+    .await
+    .expect("the first writer makes the field");
+    let lost = load_from(&ctx, json!({"document": second_form}), stale)
+        .await
+        .expect_err("the load read before the field existed");
+    assert_eq!(
+        lost_on(&lost).as_deref(),
+        Some(wording_key(BENEFICIARY).as_str()),
+        "{lost}"
+    );
+
+    let loaded = load(&ctx, json!({"document": second_form}))
+        .await
+        .expect("run again, the load reuses the field");
+    assert_eq!(loaded["counts"]["fields_reused"], 1, "{loaded}");
+    assert_eq!(fields_answering(&ctx, BENEFICIARY).await, 1);
+}
+
+/// A field keeps the claim on a wording it no longer answers to, so the
+/// wording is not given to another field. No forms verb takes a wording off
+/// a field (a split hands the shared wording to the general field, which
+/// answers to it); the field here is edited outside the verbs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_name_is_not_given_to_another_field() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let first = unbound_item(&ctx, "Alpha line", 2, "holder name").await;
+    let made = same(
+        &ctx,
+        json!({"item": first, "new_field": {"name": "alpha", "definition": "The alpha value.", "value_type": "text", "aliases": ["a wording"]}}),
+    )
+    .await
+    .expect("alpha is made");
+    let alpha = made["field"]["id"].as_str().expect("alpha id").to_owned();
+    let graph = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let field = graph
+        .get(Uuid::parse_str(&alpha).expect("alpha id"))
+        .expect("alpha");
+    let mut properties = props(field);
+    properties.insert("aliases".to_owned(), json!(["alpha"]));
+    let mut writes = Writes::new(ctx.token);
+    writes
+        .update_entity(field, None, None, Some(properties))
+        .expect("update");
+    let Ok(_) = writes.commit(ctx.runtime, ctx.registry, ctx.token).await else {
+        panic!("alpha no longer answers to \"a wording\"");
+    };
+    assert_eq!(fields_answering(&ctx, "a wording").await, 0);
+    assert_eq!(holder_of(&ctx, "a wording").await, Some(alpha));
+
+    let second = unbound_item(&ctx, "Second line", 3, "holder name").await;
+    let refused = same(
+        &ctx,
+        json!({"item": second, "new_field": new_field("a wording")}),
+    )
+    .await
+    .expect_err("a former name of alpha");
+    assert!(
+        refused.to_string().contains(
+            "field_name_taken: \"a wording\" was a name of field \"alpha\", which keeps it"
+        ),
+        "{refused}"
+    );
+
+    let made = same(
+        &ctx,
+        json!({"item": second, "new_field": {"name": "delta", "definition": "The delta value.", "value_type": "text", "aliases": ["a wording"]}}),
+    )
+    .await
+    .expect("delta is made without the former name");
+    assert_eq!(
+        made["warnings"],
+        json!([
+            "\"a wording\" was a name of field \"alpha\", so it was not added as an alias of \"delta\""
+        ]),
+        "{made}"
+    );
+    assert_eq!(fields_answering(&ctx, "a wording").await, 0);
+}
+
+/// A field made before wordings were claimed holds no key; the check on the
+/// namespace as read still refuses its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_with_no_claim_still_keeps_its_name() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let mut writes = Writes::new(ctx.token);
+    writes
+        .create_entity(
+            FIELD,
+            "legacy name",
+            None,
+            map([
+                (
+                    "definition",
+                    json!("A field made before wordings were claimed."),
+                ),
+                ("value_type", json!("text")),
+            ]),
+        )
+        .expect("field");
+    writes
+        .commit(ctx.runtime, ctx.registry, ctx.token)
+        .await
+        .expect("the field is written with no claim");
+    assert_eq!(holder_of(&ctx, "legacy name").await, None);
+
+    let item = unbound_item(&ctx, "Legacy line", 2, "holder name").await;
+    let refused = same(
+        &ctx,
+        json!({"item": item, "new_field": new_field("legacy name")}),
+    )
+    .await
+    .expect_err("the field answers to its name");
+    assert!(
+        refused
+            .to_string()
+            .contains("field_name_taken: \"legacy name\" already names"),
+        "{refused}"
+    );
+    assert_eq!(fields_answering(&ctx, "legacy name").await, 1);
+}
+
+/// Long, non-Latin, slashed and punctuated wordings are claimed as written.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_kind_of_wording_is_claimed_by_its_field() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let long = format!("{}long end", "wording ".repeat(24));
+    assert_eq!(long.chars().count(), 200);
+    let wordings = [
+        long.as_str(),
+        "\u{59d3}\u{540d}",
+        "date/place of birth",
+        "BRANCH-48@exclusive",
+    ];
+    for (order, wording) in (2..).zip(wordings) {
+        let item = unbound_item(&ctx, &format!("Line {order}"), order, "holder name").await;
+        let made = same(&ctx, json!({"item": item, "new_field": new_field(wording)}))
+            .await
+            .unwrap_or_else(|error| panic!("{wording}: {error}"));
+        assert_eq!(
+            holder_of(&ctx, wording).await.as_deref(),
+            made["field"]["id"].as_str(),
+            "{wording}"
+        );
+    }
 }
