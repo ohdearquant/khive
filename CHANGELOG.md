@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not a loaded document type or system (ADR-222 Amendments 1 and 2).
 - `operation.frontier` reports which rule and alternative activated a step, with the record
   sequences that support it. The evidence appears on the step row and its owed acts (#6894).
+- Operation types can define named conditions that rules, requirements and other conditions
+  reference. The frontier lists which conditions hold, including the held and unheld identities
+  of a repeating slot. Activation evidence includes the records read through a condition
+  (ADR-222 Amendment 5, #6894).
 - `operation.check` reports, as of a time, each fact recorded before an act of a step that the
   type's facts entry names in `after` (`fact_before_step`), compared per asked unit of the step,
   and per identity when the fact is about one. `operation.define` takes `after` on a facts entry

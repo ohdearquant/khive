@@ -497,7 +497,9 @@ impl TypeGraph {
             );
             let mut fields: BTreeSet<&str> = BTreeSet::new();
             let mut words: BTreeMap<&str, (BTreeSet<&str>, bool)> = BTreeMap::new();
-            for term in &requirement.holds {
+            // A term read through a named condition links as it would written inline: the
+            // condition is a name for its terms, not a node of its own in this graph.
+            for term in type_.condition_leaves(&requirement.holds) {
                 match term {
                     Term::Fact(fact) => {
                         fields.insert(fact.field.as_str());
@@ -510,7 +512,7 @@ impl TypeGraph {
                             words.entry(word).or_default().0.insert(check.name.as_str());
                         }
                     }
-                    Term::Step(_) => {}
+                    Term::Step(_) | Term::Condition { .. } => {}
                 }
             }
             for field in fields {
