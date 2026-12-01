@@ -112,6 +112,9 @@ pub(crate) struct Applied {
 pub(crate) struct RequiringLine {
     pub form: String,
     pub revision: String,
+    /// The line's id in the forms pack, which tells apart two lines of one revision that share
+    /// a label and a document type.
+    pub line: String,
     pub item: String,
     pub document_type: String,
     pub necessity: Option<String>,
@@ -1749,7 +1752,7 @@ fn asked_requiring(
     requiring: &Requiring,
     left_out: &mut LeftOut,
 ) -> Requiring {
-    let mut dropped: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut dropped: HashSet<(String, String, String)> = HashSet::new();
     for check in &requiring.checks {
         let steps = check_steps(definition, step_types, evals, check);
         if steps.is_empty() {
@@ -1763,19 +1766,11 @@ fn asked_requiring(
             ) {
                 continue;
             }
-            let (item, document_type) = (text("item"), text("document_type"));
+            let line = text("line");
             let reason = if entry["asked"].as_bool() == Some(false) {
                 Some(LeftOutBy::Rule)
             } else {
-                let about = check
-                    .items
-                    .values()
-                    .find(|view| {
-                        view["relation"].as_str() == Some("requires")
-                            && view["label"].as_str() == Some(item.as_str())
-                            && view["document_type"].as_str() == Some(document_type.as_str())
-                    })
-                    .and_then(|view| view["about"].as_str());
+                let about = entry["about"].as_str();
                 let reason = line_slot(definition, state, check, about).err();
                 if reason == Some(LeftOutBy::SlotUnbound) {
                     if let Some(Some(slot)) = about.and_then(|about| check.slot_of(about)) {
@@ -1785,13 +1780,8 @@ fn asked_requiring(
                 reason
             };
             if let Some(reason) = reason {
-                left_out.count(check, &format!("requires:{item}:{document_type}"), reason);
-                dropped.insert((
-                    check.form.clone(),
-                    check.revision.clone(),
-                    item,
-                    document_type,
-                ));
+                left_out.count(check, &format!("requires:{line}"), reason);
+                dropped.insert((check.form.clone(), check.revision.clone(), line));
             }
         }
     }
@@ -1805,8 +1795,7 @@ fn asked_requiring(
                     !dropped.contains(&(
                         line.form.clone(),
                         line.revision.clone(),
-                        line.item.clone(),
-                        line.document_type.clone(),
+                        line.line.clone(),
                     ))
                 })
                 .cloned()

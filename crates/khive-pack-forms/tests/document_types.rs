@@ -958,8 +958,9 @@ async fn a_document_type_lists_the_requiring_lines_of_its_last_loaded_revision()
             json!({"node": "document_type:application"}),
         )
         .await;
+    let first = application["node"]["requires"][0]["line"].clone();
     assert_eq!(
-        application["node"]["requires"],
+        without_line(&application["node"]["requires"]),
         json!([{
             "form": APPLICATION, "revision": "2026-01", "item": "Copy of your identity document",
             "document_type": IDENTITY_TYPE, "necessity": "required"
@@ -972,7 +973,11 @@ async fn a_document_type_lists_the_requiring_lines_of_its_last_loaded_revision()
             json!({"node": format!("document_type:{IDENTITY_TYPE}")}),
         )
         .await;
-    assert_eq!(identity["node"]["requires"], json!([]), "{identity}");
+    assert_eq!(
+        without_line(&identity["node"]["requires"]),
+        json!([]),
+        "{identity}"
+    );
 
     let mut revised = application_form();
     revised["revision"] = json!("2026-02");
@@ -985,12 +990,31 @@ async fn a_document_type_lists_the_requiring_lines_of_its_last_loaded_revision()
             json!({"node": "document_type:application"}),
         )
         .await;
+    assert_ne!(
+        application["node"]["requires"][0]["line"], first,
+        "a line of the new revision is its own line: {application}"
+    );
     assert_eq!(
-        application["node"]["requires"],
+        without_line(&application["node"]["requires"]),
         json!([{
             "form": APPLICATION, "revision": "2026-02", "item": "Copy of a current identity document",
             "document_type": IDENTITY_TYPE, "necessity": "required"
         }]),
         "{application}"
     );
+}
+
+/// The requires rows without their `line`, once each row is seen to name its line by id.
+fn without_line(rows: &Value) -> Value {
+    let mut rows = rows.clone();
+    for row in rows.as_array_mut().into_iter().flatten() {
+        let line = row.as_object_mut().and_then(|row| row.remove("line"));
+        assert!(
+            line.as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty()),
+            "a requires row names its line: {row}"
+        );
+    }
+    rows
 }

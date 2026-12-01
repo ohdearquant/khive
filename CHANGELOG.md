@@ -68,8 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `issuer_classes` on a slot. It refuses a document type the forms pack has not loaded
   (`unknown_document_type`) and a class given twice (`duplicate_issuer_class`).
   `forms.neighbourhood` lists, under `requires` on a document type, the requiring lines of the
-  revision of each of its forms loaded last, with the group of a `one_of` line (ADR-222
-  Amendment 8, #6892).
+  revision of each of its forms loaded last, each with its id (`line`), its subject (`about`) when
+  it has one, and the group of a `one_of` line (ADR-222 Amendments 8 and 12, #6892).
 - `operation.define` takes `documents_required: true` on a step or step type that gives
   `document_type`, and refuses it without one (`invalid_document`). A unit of such a step with no
   act is held back while a requiring line of its document type gives `document_missing`: the
@@ -91,9 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by a line met this way. A document type with no issuer class, or a class no slot holds, is
   met by any record of the type as before (ADR-222 Amendment 11).
 - `forms.check` lists each line of the checked forms that requires a document attached in
-  `requiring`, each `{form, revision, item, document_type, necessity, group?, asked}`, where
-  `asked` is decided by the same rules that ask the other lines. It is a listing: it gives no
-  finding and `consistent` does not read it (ADR-222 Amendment 12).
+  `requiring`, each `{form, revision, line, item, document_type, necessity, about?, group?,
+  asked}`: `line` is the line's id, `about` its subject, and `asked` is decided by the same rules
+  that ask the other lines. It is a listing: it gives no finding and `consistent` does not read
+  it (ADR-222 Amendment 12).
 - `operation.frontier` reports `value_missing` for each required form line that no fact of the
   operation answers. Each form revision the frontier reads is checked once with `forms.check`,
   answered by the operation's latest facts: a fact about an identity bound to a subject's slot

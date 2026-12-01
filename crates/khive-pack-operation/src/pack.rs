@@ -1826,6 +1826,17 @@ impl OperationPack {
                 .cloned()
                 .collect();
             check.requiring = reply["requiring"].as_array().cloned().unwrap_or_default();
+            // The frontier keys each requiring line on its id: an entry without one could not
+            // be left out (A12.4), so it is refused rather than read as some other line.
+            if check
+                .requiring
+                .iter()
+                .any(|entry| entry["line"].as_str().is_none())
+            {
+                return Err(RuntimeError::Internal(format!(
+                    "forms.check of {form_id} revision {revision} listed a requiring line with no line id"
+                )));
+            }
             check.not_asked = reply["lines_not_asked"].as_u64().unwrap_or(0);
             read.insert((form_id.to_owned(), revision.to_owned()));
             checks.push(check);
@@ -2437,18 +2448,23 @@ async fn read_requiring(
         );
         let mut lines = Vec::new();
         for row in reply["node"]["requires"].as_array().into_iter().flatten() {
-            let (Some(form), Some(revision), Some(item), Some(required)) = (
+            let (Some(form), Some(revision), Some(line), Some(item), Some(required)) = (
                 row["form"].as_str(),
                 row["revision"].as_str(),
+                row["line"].as_str(),
                 row["item"].as_str(),
                 row["document_type"].as_str(),
             ) else {
-                continue;
+                // A row the frontier cannot key would drop a requiring line unseen.
+                return Err(RuntimeError::Internal(format!(
+                    "document type {document_type} listed a requiring line without its form, revision, line, item or document type: {row}"
+                )));
             };
             read.insert((form.to_owned(), revision.to_owned()));
             lines.push(RequiringLine {
                 form: form.to_owned(),
                 revision: revision.to_owned(),
+                line: line.to_owned(),
                 item: item.to_owned(),
                 document_type: required.to_owned(),
                 necessity: row["necessity"].as_str().map(str::to_owned),

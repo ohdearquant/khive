@@ -787,3 +787,147 @@ async fn forms_check_lists_the_letter_as_asked_only_on_no() {
         assert_eq!(reply["consistent"], consistent, "{answer}: {reply}");
     }
 }
+
+const LETTER_LABEL: &str = "Letter of authority from the owner";
+
+/// Puts the letter of authority about `about` and adds a second line of the same label and
+/// document type about `twin`.
+fn twin_letters(value: &mut Value, about: &str, twin: &str) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Array(items)) = map.get_mut("items") {
+                if let Some(at) = items.iter().position(|item| item["label"] == LETTER_LABEL) {
+                    items[at]["about"] = json!(about);
+                    let mut copy = items[at].clone();
+                    copy["order"] = json!(6);
+                    copy["about"] = json!(twin);
+                    items.push(copy);
+                    return;
+                }
+            }
+            for value in map.values_mut() {
+                twin_letters(value, about, twin);
+            }
+        }
+        Value::Array(list) => {
+            for value in list {
+                twin_letters(value, about, twin);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fixture B with two letter lines of one label, one about the property owner and one about
+/// the applicant, loaded and defined. With `undecided`, the form's property owner takes a role
+/// no slot of the type takes, so that subject resolves to no slot.
+async fn twin_letter_store(undecided: bool) -> (Store, Value) {
+    let fixture: Value = serde_json::from_str(PERMIT).expect("fixture B");
+    let case = &fixture["cases"][0];
+    let store = Store::new();
+    for step in case["setup"].as_array().expect("setup") {
+        let mut document = step["args"]["document"].clone();
+        twin_letters(&mut document, "property-owner", "applicant");
+        if undecided && document["form_id"] == "BP-1" {
+            for subject in document["subjects"].as_array_mut().expect("subjects") {
+                if subject["id"] == "property-owner" {
+                    subject["role"] = json!("holder");
+                }
+            }
+        }
+        store.load(document).await;
+    }
+    store
+        .define(fixture["document"]["operation_types"][0].clone())
+        .await;
+    (store, case["given"].clone())
+}
+
+/// The twin-letter permit read for an applicant who does not own the property.
+async fn twin_letter_frontier(undecided: bool) -> Value {
+    let (store, given) = twin_letter_store(undecided).await;
+    let mut records: Vec<Value> = given["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter(|record| record["field"] != OWNS)
+        .cloned()
+        .collect();
+    records.push(fact(
+        "owns",
+        OWNS,
+        json!("no"),
+        Some(who("person", "applicant-1")),
+    ));
+    store
+        .frontier("building-permit", given["bindings"].clone(), records, None)
+        .await
+}
+
+/// How many `document_missing` items name the letter, and whether the submission waits on it.
+fn letter_owed(view: &Value) -> (usize, bool) {
+    let owed = of_kind(view, "document_missing")
+        .iter()
+        .filter(|item| item["document_type"] == LETTER)
+        .count();
+    let held = of_kind(view, "act_blocked")
+        .iter()
+        .any(|item| item["step"] == "submit-application" && names_letter(&item["documents_unmet"]));
+    (owed, held)
+}
+
+#[tokio::test]
+async fn forms_check_names_each_requiring_line_and_its_subject() {
+    let (store, _) = twin_letter_store(false).await;
+    let reply = store
+        .call(
+            "forms.check",
+            json!({"forms": ["BP-1"], "answers": [{"subject": "applicant", "field": OWNS, "value": "no"}]}),
+            true,
+        )
+        .await;
+    let letters: Vec<&Value> = reply["requiring"]
+        .as_array()
+        .expect("requiring")
+        .iter()
+        .filter(|row| row["document_type"] == LETTER)
+        .collect();
+    assert_eq!(letters.len(), 2, "{reply}");
+    assert!(
+        letters.iter().all(|row| row["item"] == LETTER_LABEL),
+        "{reply}"
+    );
+    assert_ne!(letters[0]["line"], letters[1]["line"], "{reply}");
+    assert!(letters.iter().all(|row| row["line"].is_string()), "{reply}");
+    let mut subjects: Vec<&Value> = letters.iter().map(|row| &row["about"]).collect();
+    subjects.sort_by_key(|subject| subject.to_string());
+    assert_eq!(
+        subjects,
+        [&json!("applicant"), &json!("property-owner")],
+        "{reply}"
+    );
+}
+
+/// Two requiring lines of one revision share a label and a document type and differ by
+/// subject. With both subjects resolved and bound, each line gives its own `document_missing`
+/// (A8.3).
+#[tokio::test]
+async fn lines_sharing_a_label_each_give_their_own_document_missing() {
+    let view = twin_letter_frontier(false).await;
+    assert_eq!(letter_owed(&view), (2, true), "{view}");
+    assert_eq!(view["lines_waiting"]["subject_unresolved"], 0, "{view}");
+}
+
+/// Leaving out the line whose subject resolves to no slot (A12.4) leaves the line that shares
+/// its label owed, and the left-out line is counted on its own.
+#[tokio::test]
+async fn a_line_sharing_a_label_with_a_left_out_line_is_still_owed() {
+    // Read several times: the lines' order on the way through the frontier must not decide
+    // which one is left out.
+    for _ in 0..8 {
+        let view = twin_letter_frontier(true).await;
+        assert_eq!(letter_owed(&view), (1, true), "{view}");
+        // The property owner's letter and its legal name line.
+        assert_eq!(view["lines_waiting"]["subject_unresolved"], 2, "{view}");
+    }
+}

@@ -1165,14 +1165,20 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 continue;
             }
             let about = prop_text(item, "about").map(|s| normalize(&s));
+            // `line` names the line itself: two lines of one revision may share a label and
+            // a document type, and differ by subject.
             let mut row = json!({
                 "form": prop_text(form, "form_id"),
                 "revision": prop_text(form, "revision"),
+                "line": item.id.to_string(),
                 "item": label(item),
                 "document_type": prop_text(item, "document_type"),
                 "necessity": prop_text(item, "necessity"),
                 "asked": asked_item(&graph, form.id, item.id, about.as_ref(), &gates, &subjects),
             });
+            if let Some(subject) = prop_text(item, "about") {
+                row["about"] = json!(subject);
+            }
             if let Some(group) = prop_text(item, "group") {
                 row["group"] = json!(group);
             }
@@ -1180,7 +1186,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
     }
     requiring.sort_by_key(|row| {
-        ["form", "revision", "item", "document_type"]
+        ["form", "revision", "item", "document_type", "line"]
             .map(|key| row[key].as_str().unwrap_or_default().to_owned())
     });
 

@@ -2718,9 +2718,13 @@ and reads two parts of the reply:
 
 - the `missing` findings, each of which gives one `value_missing` (A12.3);
 - `requiring`, which this amendment adds to the reply of `forms.check`: one entry per requiring
-  line of the checked forms, `{form, revision, item, document_type, necessity, group?, asked}`.
-  `asked` is decided by the rule gates and the walk (the item, each section holding it, its
-  subject) that decide whether an asking line is asked.
+  line of the checked forms, `{form, revision, line, item, document_type, necessity, about?,
+  group?, asked}`. `asked` is decided by the rule gates and the walk (the item, each section
+  holding it, its subject) that decide whether an asking line is asked. `line` is the item's id
+  and `about` its subject: two requiring lines of one revision may share a label and a document type and differ
+  by subject, so the frontier keys each requiring line on `line` and reads its subject from
+  `about`, never by matching the label. The `requires` rows of a `document_type:<id>` node (A8.6)
+  carry the same `line` and `about?`.
 
 So one function decides both kinds of line, and `forms.check` called alone with the same answers
 names the same lines as asked or not asked by the form's rules. It does not give the frontier's

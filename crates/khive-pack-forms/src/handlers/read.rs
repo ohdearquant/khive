@@ -588,13 +588,19 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
                     {
                         continue;
                     }
+                    // `line` names the line itself: two lines of one revision may share a
+                    // label and a document type, and differ by subject.
                     let mut row = json!({
                         "form": prop_text(form, "form_id"),
                         "revision": prop_text(form, "revision"),
+                        "line": item.id.to_string(),
                         "item": label(item),
                         "document_type": prop_text(item, "document_type"),
                         "necessity": prop_text(item, "necessity"),
                     });
+                    if let Some(subject) = prop_text(item, "about") {
+                        row["about"] = json!(subject);
+                    }
                     // A one_of line names its group: a document for any line of it is enough.
                     if let Some(group) = prop_text(item, "group") {
                         row["group"] = json!(group);
@@ -603,7 +609,7 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
                 }
             }
             requires.sort_by_key(|row| {
-                ["form", "revision", "item", "document_type"]
+                ["form", "revision", "item", "document_type", "line"]
                     .map(|key| row[key].as_str().unwrap_or_default().to_owned())
             });
             reply["node"]["requires"] = Value::Array(requires);
