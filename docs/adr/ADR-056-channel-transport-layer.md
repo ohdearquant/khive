@@ -183,15 +183,21 @@ topic.
      of that row, with that row's `thread_id` passed to `comm.ingest` so the note joins the
      thread it answers (an outbound note carries no `external_id`, so §5b's lookup cannot find
      it);
-   - else `message_thread_id` names a bound topic (decision 8): the actor that bound it, with
-     `thread_id` the comm topic id;
+   - else `message_thread_id` names a bound topic (decision 8) and either the actor that bound it
+     is a current participant of the comm topic of that slug in the ingest namespace, giving that
+     actor with `thread_id` the comm topic id, or no comm topic of that slug exists, giving that
+     actor with no `thread_id`;
    - else `default_actor`, uncorrelated, as today.
 
    The recipient is always an actor named in the configuration or in a sent row written by the
    daemon itself, never a value taken from message text. A reply to a message that has no sent
    row (no bot sent it, its row was never written, or its row was removed) falls through to the
    next rule, and a message in a Telegram topic with no binding, such as one opened by hand in the
-   client, goes to `default_actor`.
+   client, goes to `default_actor`. So does a message in a topic whose binding actor is not a
+   current participant of the comm topic of its slug: one that bound the slug before that comm
+   topic was opened, or has left it since. Participation is checked for each message routed,
+   because `comm.ingest` does not itself check that the recipient is a participant of the
+   `thread_id` it is given; this check is the only guard.
 
 8. **Topics.** An outbound address may name a topic: `telegram:<slug>/<topic-slug>`, where
    `<topic-slug>` follows the ADR-040 topic slug rule. `comm_channel_topic` binds one comm topic
@@ -204,12 +210,17 @@ topic.
    the first send to an unbound
    topic slug the outbox, inside that note's delivery, has the poller instance's client call
    `createForumTopic` in process (named by the comm topic's title when a comm topic of that slug
-   exists and its title fits Telegram's 128-character limit, else by the slug), records the
-   binding, and the sending instance then sends with `message_thread_id`; the note stays pending
-   while this is in flight. A refusal from `createForumTopic` fails that delivery with a log line
-   and leaves the note pending; it never sends the message to the group's General topic instead.
-   A crash after the topic is created and before the binding is written can create a second
-   Telegram topic on retry, and two first sends racing on one slug can each create one; the
+   exists and its title is not blank and fits Telegram's 128-character limit, else by the slug,
+   which the slug rule keeps non-empty), records the binding, and the sending instance then sends
+   with `message_thread_id`; the note stays pending while this is in flight. A permanent refusal
+   from `createForumTopic` (an HTTP 4xx other than 408 and 429, such as a bot without the right to
+   manage topics) marks the note failed with the refusal text, and it is not retried; a transient
+   failure (a timeout, a connection failure, 408, 429 or a 5xx) leaves the note pending for a
+   later pass. Neither sends the message to the group's General topic instead. When the binding
+   of a created topic cannot be written for a transient reason, the note stays pending and its
+   retry binds the topic this process already created instead of creating another. A crash or
+   restart after the topic is created and before the binding is written can still create a
+   second Telegram topic on retry, and two first sends racing on one slug can each create one; the
    binding's uniqueness keeps the first binding written, and every send, the racing one included,
    goes to the recorded thread. Inbound
    envelopes gain an optional `transport_thread` (the decimal `message_thread_id`), stored in the
@@ -237,8 +248,8 @@ topic.
   topic, so the sender chooses what reaches the maintainer's phone.
 - A maintainer message in a bound topic is not a post of that comm topic. ADR-040 refuses a topic
   participant that names a transport, and that refusal stands; the message is delivered as an
-  inbound message to the actor that bound the topic, with the comm topic id as its `thread_id`
-  (decision 7), so it is not numbered and the topic's other participants do not receive it. An
+  inbound message to the actor that bound the topic, with the comm topic id as its `thread_id`,
+  while that actor is a current participant of the comm topic (decision 7), so it is not numbered and the topic's other participants do not receive it. An
   answer to it is sent with `comm.send` to `telegram:<slug>/<topic-slug>`, since ADR-040 refuses
   `comm.reply` on a topic's thread.
 
@@ -261,10 +272,14 @@ live Telegram service:
 - a reply to a sent message reaches that message's sender actor on its thread; a reply to an
   unknown message or to a message whose sent row was never written, a message in a bound topic,
   a message in an unbound topic and a message in General reach the topic's actor and the default
-  actor as decision 7 orders;
+  actor as decision 7 orders, and a message in a topic bound before its comm topic was opened by
+  an actor that is not a participant of it reaches the default actor with no `thread_id`;
 - the first send to an unbound topic creates one topic through the poller instance and one
-  binding, a second send reuses them, and a refused creation leaves the note pending with nothing
-  sent to General;
+  binding, a second send reuses them, a refused creation marks the note failed with the refusal
+  and a later pass neither creates a topic nor sends, with nothing sent to General, and a blank
+  comm topic title names the topic by its slug;
+- a send whose binding write fails transiently stays pending, and its retry binds the topic
+  already created and creates no second one;
 - a first send to the slug of an existing comm topic from an actor that is not its participant
   is refused with the named error and creates no topic and no binding, and a participant's first
   send binds it;
