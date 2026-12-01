@@ -62,6 +62,15 @@ of a step that issues the missing type, owed by the same supplier, is carried in
 `issued_by_step` and is not listed again. Once the outcome step is done, no document item is
 reported.
 
+When a slot holds the issuer class of the required type, a document record meets the line only
+when its `issued_by` is an identity bound to that slot as of the time asked; while the slot is
+unbound nothing meets it, and a record already held meets it from the first read at which the slot
+is bound to the identity it names. Records of the type that do not meet the line are listed on its
+`document_missing` item as `unattested`, one `{sequence, issued_by, recorded_by}` each in sequence
+order, and the field is absent when there is none; the item is otherwise unchanged, so a step held back for the line stays held back. A
+`one_of` line is met through its group only by a line met this way. `issued_by` is still the
+caller's statement: the pack does not link an actor to the identity bound to a slot.
+
 A step or step type that names a document type may also give `documents_required: true`;
 `operation.define` refuses it without `document_type` (`invalid_document`), and a pinned step
 gives neither (`pinned_step_shape`). A unit of such a step with no act is held back while any

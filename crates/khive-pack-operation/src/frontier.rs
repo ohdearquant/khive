@@ -155,14 +155,23 @@ struct ObservationHeld {
     sequence: i64,
 }
 
+/// A `document` record that applies (A8.2): its type, who the caller says issued it, and the
+/// actor whose call recorded it (A11.1).
+struct DocumentHeld {
+    document_type: String,
+    sequence: i64,
+    issued_by: Option<Identity>,
+    recorded_by: Option<String>,
+}
+
 #[derive(Default)]
 struct State {
     bindings: BTreeMap<String, Vec<Identity>>,
     facts: HashMap<(String, Option<String>), FactHeld>,
     acts: HashMap<String, Vec<ActHeld>>,
     observations: Vec<ObservationHeld>,
-    /// The document types of which a `document` record applies (A8.3).
-    documents: HashSet<String>,
+    /// The `document` records that apply, in the order they apply (A8.3).
+    documents: Vec<DocumentHeld>,
 }
 
 impl State {
@@ -186,6 +195,7 @@ impl State {
         for Applied {
             sequence,
             observed_us,
+            recorded_by,
             payload: record,
             ..
         } in records
@@ -246,8 +256,17 @@ impl State {
                         sequence: *sequence,
                     });
                 }
-                Payload::Document { document_type, .. } => {
-                    state.documents.insert(document_type.clone());
+                Payload::Document {
+                    document_type,
+                    issued_by,
+                    ..
+                } => {
+                    state.documents.push(DocumentHeld {
+                        document_type: document_type.clone(),
+                        sequence: *sequence,
+                        issued_by: issued_by.clone(),
+                        recorded_by: recorded_by.clone(),
+                    });
                 }
             }
         }
@@ -1226,9 +1245,64 @@ fn line_opens(line: &RequiringLine) -> bool {
     )
 }
 
-/// Whether a `one_of` line is met through its group: a document of another line of the same
-/// group, on the same form revision, is held.
-fn one_of_met(lines: &[RequiringLine], line: &RequiringLine, state: &State) -> bool {
+/// The name of the slot whose `issuer_classes` hold the issuer class of `document_type`, when
+/// the type has a class and a slot of the type holds it (A8.3).
+fn issuer_slot<'a>(
+    definition: &'a OperationType,
+    requiring: &Requiring,
+    document_type: &str,
+) -> Option<&'a str> {
+    let class = requiring.issuer_classes.get(document_type)?.as_deref()?;
+    definition
+        .slots
+        .iter()
+        .find(|slot| {
+            slot.issuer_classes
+                .as_ref()
+                .is_some_and(|classes| classes.iter().any(|held| held == class))
+        })
+        .map(|slot| slot.name.as_str())
+}
+
+/// Whether a `document` record meets a requiring line of its type (A11.3): when a slot holds
+/// the type's issuer class, only through an `issued_by` bound to that slot as of the read, so
+/// nothing meets it while the slot is unbound; otherwise any record of the type meets it.
+fn document_meets(
+    definition: &OperationType,
+    requiring: &Requiring,
+    state: &State,
+    held: &DocumentHeld,
+) -> bool {
+    match issuer_slot(definition, requiring, &held.document_type) {
+        None => true,
+        Some(slot) => held
+            .issued_by
+            .as_ref()
+            .is_some_and(|issuer| state.is_bound(slot, &issuer.reference())),
+    }
+}
+
+/// Whether a `document` record of `document_type` that meets its requiring lines applies.
+fn type_met(
+    definition: &OperationType,
+    requiring: &Requiring,
+    state: &State,
+    document_type: &str,
+) -> bool {
+    state.documents.iter().any(|held| {
+        held.document_type == document_type && document_meets(definition, requiring, state, held)
+    })
+}
+
+/// Whether a `one_of` line is met through its group: another line of the same group, on the
+/// same form revision, is met (A9.8, A11.3).
+fn one_of_met(
+    definition: &OperationType,
+    requiring: &Requiring,
+    lines: &[RequiringLine],
+    line: &RequiringLine,
+    state: &State,
+) -> bool {
     line.necessity.as_deref() == Some("one_of")
         && line.group.is_some()
         && lines.iter().any(|other| {
@@ -1236,14 +1310,15 @@ fn one_of_met(lines: &[RequiringLine], line: &RequiringLine, state: &State) -> b
                 && other.group == line.group
                 && other.form == line.form
                 && other.revision == line.revision
-                && state.documents.contains(&other.document_type)
+                && type_met(definition, requiring, state, &other.document_type)
         })
 }
 
-/// The requiring lines of `document_type` that give `document_missing` (A8.3, A9.8): each owes
-/// a document as [`line_opens`] reads its necessity, is not met through its `one_of` group, and
-/// no `document` record meets it.
+/// The requiring lines of `document_type` that give `document_missing` (A8.3, A9.8, A11.3):
+/// each owes a document as [`line_opens`] reads its necessity, is not met through its `one_of`
+/// group, and no `document` record meets it.
 fn unmet_lines<'a>(
+    definition: &'a OperationType,
     requiring: &'a Requiring,
     document_type: &str,
     state: &'a State,
@@ -1255,9 +1330,36 @@ fn unmet_lines<'a>(
         .unwrap_or_default();
     lines.iter().filter(move |line| {
         line_opens(line)
-            && !state.documents.contains(&line.document_type)
-            && !one_of_met(lines, line, state)
+            && !type_met(definition, requiring, state, &line.document_type)
+            && !one_of_met(definition, requiring, lines, line, state)
     })
+}
+
+/// The `document` records of the line's type that do not meet it, in sequence order (A11.3).
+fn unattested(
+    definition: &OperationType,
+    requiring: &Requiring,
+    state: &State,
+    line: &RequiringLine,
+) -> Vec<Value> {
+    let mut held: Vec<&DocumentHeld> = state
+        .documents
+        .iter()
+        .filter(|held| {
+            held.document_type == line.document_type
+                && !document_meets(definition, requiring, state, held)
+        })
+        .collect();
+    held.sort_by_key(|held| held.sequence);
+    held.into_iter()
+        .map(|held| {
+            json!({
+                "sequence": held.sequence,
+                "issued_by": held.issued_by,
+                "recorded_by": held.recorded_by,
+            })
+        })
+        .collect()
 }
 
 /// The line as a `document_missing` item gives it, with `group` for a `one_of` line.
@@ -1282,27 +1384,14 @@ fn line_supplier(
     requiring: &Requiring,
     line: &RequiringLine,
 ) -> Value {
-    let issuer_class = requiring
-        .issuer_classes
-        .get(&line.document_type)
-        .cloned()
-        .flatten();
-    let issuer_slot = issuer_class.as_deref().and_then(|class| {
-        definition.slots.iter().find(|slot| {
-            slot.issuer_classes
-                .as_ref()
-                .is_some_and(|classes| classes.iter().any(|held| held == class))
-        })
-    });
-    match issuer_slot {
+    match issuer_slot(definition, requiring, &line.document_type) {
         Some(slot) => unit_supplier(
-            &slot.name,
-            state
-                .bindings
-                .get(&slot.name)
-                .and_then(|bound| bound.first()),
+            slot,
+            state.bindings.get(slot).and_then(|bound| bound.first()),
         ),
-        None => json!({"issuer_class": issuer_class}),
+        None => json!({
+            "issuer_class": requiring.issuer_classes.get(&line.document_type).cloned().flatten()
+        }),
     }
 }
 
@@ -1324,7 +1413,7 @@ fn document_holds(
         {
             continue;
         }
-        let entries: Vec<Value> = unmet_lines(requiring, document_type, state)
+        let entries: Vec<Value> = unmet_lines(definition, requiring, document_type, state)
             .map(|line| {
                 json!({
                     "document_type": line.document_type,
@@ -1355,7 +1444,7 @@ fn document_items(
 ) -> Vec<Value> {
     let mut missing: Vec<(&RequiringLine, Vec<&str>)> = Vec::new();
     for (step, document_type) in document_steps(definition, step_types, evals) {
-        for line in unmet_lines(requiring, document_type, state) {
+        for line in unmet_lines(definition, requiring, document_type, state) {
             match missing.iter_mut().find(|(held, _)| *held == line) {
                 Some((_, steps)) => {
                     if !steps.contains(&step) {
@@ -1376,6 +1465,10 @@ fn document_items(
             "steps": steps,
             "supplier": supplier,
         });
+        let others = unattested(definition, requiring, state, line);
+        if !others.is_empty() {
+            item["unattested"] = json!(others);
+        }
         if supplier.get("identity").is_some() {
             let issues = |owed: &Value| {
                 owed["kind"] == "act_owed"

@@ -251,9 +251,21 @@ fn act(key: &str, step: &str) -> Value {
     json!({"kind": "act", "key": key, "step": step})
 }
 
+/// A document record. A certificate names the municipality the permit binds as its issuer, so
+/// it meets the certificate's requiring line (ADR-222 A11.3).
 fn document(key: &str, document_type: &str) -> Value {
-    json!({"kind": "document", "key": key, "document_type": document_type,
-        "reference": "ZC-2030-17", "digest": format!("sha256:{}", "3".repeat(64))})
+    let issuer = (document_type == CERTIFICATE).then(city);
+    issued(key, document_type, issuer)
+}
+
+/// A document record naming `issuer` as `issued_by`, or no issuer.
+fn issued(key: &str, document_type: &str, issuer: Option<Value>) -> Value {
+    let mut record = json!({"kind": "document", "key": key, "document_type": document_type,
+        "reference": "ZC-2030-17", "digest": format!("sha256:{}", "3".repeat(64))});
+    if let Some(issuer) = issuer {
+        record["issued_by"] = issuer;
+    }
+    record
 }
 
 fn items(frontier: &Value) -> Vec<Value> {
@@ -1035,4 +1047,250 @@ async fn the_frontier_refuses_a_document_type_the_forms_pack_no_longer_returns()
         .await;
     assert!(refused.contains("unknown_document_type"), "{refused}");
     assert!(refused.contains(APPLICATION), "{refused}");
+}
+
+fn applicant() -> Value {
+    json!({"kind": "person", "key": "a1"})
+}
+
+/// The `unattested` entry of a record at `sequence` naming `issuer`, recorded by the office.
+fn unattested(sequence: i64, issuer: Value) -> Value {
+    json!({"sequence": sequence, "issued_by": issuer, "recorded_by": OFFICE})
+}
+
+/// A certificate that names the applicant as its issuer does not meet the line: the line stays
+/// missing with the record listed as unattested, and the submission stays held back. One that
+/// names the bound municipality meets it (ADR-222 A11.3).
+#[tokio::test]
+async fn a_certificate_issued_by_the_applicant_leaves_the_line_missing_and_unattested() {
+    let store = Store::new().await;
+    let operation = store.permit().await;
+    store
+        .record(
+            &operation,
+            json!([
+                act("fill-1", FILL),
+                act("certificate-1", ISSUE_CERTIFICATE),
+                issued("zc-1", CERTIFICATE, Some(applicant()))
+            ]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    let listed = missing(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    assert_eq!(
+        listed[0]["unattested"],
+        json!([unattested(5, applicant())]),
+        "{frontier}"
+    );
+    let blocked = of_step(&frontier, "act_blocked", SUBMIT);
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    assert_eq!(
+        blocked[0]["documents_unmet"][0]["document_type"], CERTIFICATE,
+        "{frontier}"
+    );
+    assert!(
+        blocked[0]["documents_unmet"][0].get("unattested").is_none(),
+        "{frontier}"
+    );
+
+    store
+        .record(
+            &operation,
+            json!([issued("zc-2", CERTIFICATE, Some(city()))]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+    assert!(
+        of_step(&frontier, "act_blocked", SUBMIT).is_empty(),
+        "{frontier}"
+    );
+    assert_eq!(
+        of_step(&frontier, "act_owed", SUBMIT).len(),
+        1,
+        "{frontier}"
+    );
+}
+
+#[tokio::test]
+async fn a_certificate_naming_no_issuer_is_unattested_with_issued_by_null() {
+    let store = Store::new().await;
+    let operation = store.permit().await;
+    store
+        .record(
+            &operation,
+            json!([act("fill-1", FILL), issued("zc-1", CERTIFICATE, None)]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    let listed = missing(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    assert_eq!(
+        listed[0]["unattested"],
+        json!([unattested(4, Value::Null)]),
+        "{frontier}"
+    );
+}
+
+/// While the municipality slot is unbound, a certificate naming the city meets nothing; binding
+/// the slot to the city then meets the line with no further record.
+#[tokio::test]
+async fn a_certificate_meets_the_line_once_its_issuer_is_bound_to_the_slot() {
+    let store = Store::new().await;
+    let operation = store
+        .open("permit", json!({"applicant": applicant()}))
+        .await;
+    store
+        .record(
+            &operation,
+            json!([
+                act("fill-1", FILL),
+                issued("zc-1", CERTIFICATE, Some(city()))
+            ]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    let listed = missing(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    assert_eq!(
+        listed[0]["supplier"],
+        json!({"slot": "municipality"}),
+        "{frontier}"
+    );
+    assert_eq!(
+        listed[0]["unattested"],
+        json!([unattested(3, city())]),
+        "{frontier}"
+    );
+
+    store
+        .call(
+            office(),
+            "operation.bind",
+            json!({"operation": operation, "slot": "municipality", "identity": city()}),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+}
+
+/// A repeating issuer slot: a certificate naming any identity bound to it meets the line.
+#[tokio::test]
+async fn a_certificate_from_the_second_of_two_bound_issuers_meets_the_line() {
+    let store = Store::new().await;
+    let mut shared = permit_type();
+    shared["id"] = json!("permit-shared");
+    shared["slots"][1] =
+        json!({"name": "municipality", "issuer_classes": ["municipality"], "repeats": true});
+    store.define(json!({"operation_types": [shared]})).await;
+    let county = json!({"kind": "office", "key": "county"});
+    let operation = store
+        .open(
+            "permit-shared",
+            json!({"applicant": applicant(), "municipality": [city(), county.clone()]}),
+        )
+        .await;
+    store.record(&operation, json!([act("fill-1", FILL)])).await;
+    let frontier = store.frontier(&operation).await;
+    assert_eq!(missing(&frontier).len(), 1, "{frontier}");
+
+    store
+        .record(
+            &operation,
+            json!([issued("zc-1", CERTIFICATE, Some(county))]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+}
+
+/// A document type with no issuer class, and a class no slot of the type holds: any record of
+/// the type meets the line, whoever it names.
+#[tokio::test]
+async fn without_an_issuer_slot_any_record_of_the_type_meets_the_line() {
+    let site_plan = json!({
+        "form_id": "SP-1",
+        "revision": "2030-01",
+        "title": "Site plan",
+        "source": {"url": "https://forms.example/SP-1.pdf", "sha256": "5".repeat(64)},
+        "document_type": {"id": "site-plan", "name": "Site plan", "origin": "applicant"},
+        "subjects": [{"id": "holder", "kind": "party", "role": "holder"}],
+        "terms": {"kinds": ["party"], "roles": ["holder"]},
+        "fields": fields(),
+        "items": [{"label": "Parcel", "page": 1, "order": 1, "item_kind": "text",
+            "relation": "states", "about": "holder", "field": "parcel number"}]
+    });
+    let store = Store::empty();
+    let application = application_requiring(json!([
+        requiring_line(
+            "Site plan",
+            2,
+            "site-plan",
+            json!({"necessity": "required"})
+        ),
+        requiring_line(SURVEY_LINE, 3, SURVEY, json!({"necessity": "required"}))
+    ]));
+    for form in [certificate_form(), survey_form(), site_plan, application] {
+        let loaded = store
+            .call(author(), "forms.load", json!({"document": form}))
+            .await;
+        assert_eq!(loaded["loaded"], true, "{loaded}");
+    }
+    store
+        .define(json!({"operation_types": [permit_type()]}))
+        .await;
+    let operation = store.permit().await;
+    store
+        .record(
+            &operation,
+            json!([
+                act("fill-1", FILL),
+                issued("plan-1", "site-plan", Some(applicant())),
+                issued("survey-1", SURVEY, None)
+            ]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+}
+
+/// A one_of group is met through another of its lines only when that line is met: a
+/// certificate naming the applicant leaves both lines of the group missing.
+#[tokio::test]
+async fn a_one_of_group_is_not_met_through_an_unattested_record() {
+    let store = either_proof().await;
+    let operation = store.permit().await;
+    store
+        .record(
+            &operation,
+            json!([
+                act("fill-1", FILL),
+                issued("zc-1", CERTIFICATE, Some(applicant()))
+            ]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    let listed = missing(&frontier);
+    assert_eq!(listed.len(), 2, "{frontier}");
+    let certificate = listed
+        .iter()
+        .find(|item| item["document_type"] == CERTIFICATE)
+        .unwrap_or_else(|| panic!("certificate line: {frontier}"));
+    assert_eq!(
+        certificate["unattested"],
+        json!([unattested(4, applicant())]),
+        "{frontier}"
+    );
+    let survey = listed
+        .iter()
+        .find(|item| item["document_type"] == SURVEY)
+        .unwrap_or_else(|| panic!("survey line: {frontier}"));
+    assert!(survey.get("unattested").is_none(), "{frontier}");
+
+    store
+        .record(&operation, json!([document("survey-1", SURVEY)]))
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
 }

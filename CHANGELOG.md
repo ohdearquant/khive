@@ -83,6 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `operation.bind`, names it as `recorded_by`; a replay names the actor of the first write, or
   null for a record written before actors were kept. A `fact_before_step` finding of
   `operation.check` names `recorded_by` in `fact` and in `act` (ADR-222 Amendment 11).
+- A requiring line whose document type has an issuer class that a slot of the operation type
+  holds is met only by a `document` record whose `issued_by` is an identity bound to that slot
+  as of the read; while the slot is unbound no record meets it. Records of the type that do not
+  meet the line are listed on its `document_missing` item as `unattested`, each `{sequence,
+  issued_by, recorded_by}` in sequence order, and a `one_of` line is met through its group only
+  by a line met this way. A document type with no issuer class, or a class no slot holds, is
+  met by any record of the type as before (ADR-222 Amendment 11).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision
