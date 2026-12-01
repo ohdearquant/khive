@@ -2049,8 +2049,9 @@ topics in this version: a topic is read as the caller's own actor. Generic note 
 an actor only the inbound copies addressed to it and the outbound copies it sent, so a
 non-participant reads no post through them either.
 
-`comm.topics` is the sweep. Each membership row keeps one read cursor, `seen_number`, the highest
-post the caller has acknowledged. For each topic where the caller is a current participant, the
+`comm.topics` is the sweep. Each membership row keeps one read cursor, `seen_number`: a high-water
+mark per participant and topic, the highest post the caller has acknowledged or marked read.
+For each topic where the caller is a current participant, the
 sweep returns the posts not written by the caller numbered above `seen_number`, posts by actors that
 have since left included, oldest first, up to
 `limit` per topic (default 20, at most 200) with `has_more`, and the topic's slug, title and
@@ -2069,7 +2070,8 @@ at.
   beyond `limit` is not acknowledged, so it is returned by the next sweep.
 - Marking a post's inbound copy read (`comm.read`, `comm.mark_read`) sets it to that post's number if
   that is higher, in the same transaction as the mark. A lower post left unread stays unread in the
-  inbox, while the sweep no longer returns it. The mark moves the reader's current membership row
+  inbox and is not swept again. The inbox copy is the per-message record and the sweep is the
+  catch-up view, so such a post is not lost. The mark moves the reader's current membership row
   only: a copy delivered in an earlier span moves the current row like any other copy, and an actor
   with no current row moves nothing.
 

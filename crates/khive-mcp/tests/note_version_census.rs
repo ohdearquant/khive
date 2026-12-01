@@ -48,6 +48,7 @@ const MESSAGE: &str = "khive-runtime/src/keyed_message.rs";
 const FAULT: &str = "khive-runtime/src/atomic_message.rs";
 const COMM_HEARTBEAT: &str = "khive-pack-comm/src/handlers/quarantine_heartbeat.rs";
 const GUARDED_PATCH: &str = "khive-db/src/stores/note/guarded_patch.rs";
+const PROPERTY_PATCH: &str = "khive-db/src/stores/note/property_patch.rs";
 const ID: &str = "00000000-0000-4000-8000-000000000001";
 
 fn words(sql: &str) -> Vec<String> {
@@ -1044,7 +1045,9 @@ fn census() -> BTreeMap<(String, String), String> {
         (DB, "note_update_properties_statement"),
         (DB, "note_set_property_statement"),
         (DB, "note_soft_delete_statement"),
-        (DB, "execute_filtered_note_property_patch"),
+        // The filtered property patch builds its statement in its own module and the
+        // store executes it.
+        (PROPERTY_PATCH, "filtered_note_property_patch_statement"),
         // Key assignment sets only the key of a live keyless note; the version
         // trigger advances it once.
         (DB, "note_assign_key_statement"),
@@ -1163,7 +1166,7 @@ fn version(conn: &Connection) -> i64 {
 fn note_version_production_writers_never_assign_version() {
     let conn = fixture("memory", "{}");
     for ((file, owner), sql) in census() {
-        let concrete = if owner == "execute_filtered_note_property_patch" {
+        let concrete = if owner == "filtered_note_property_patch_statement" {
             sql.replace("{{}}", "{}")
                 .replace("{p1}", "1")
                 .replace("{p2}", "2")
@@ -1252,6 +1255,12 @@ fn note_version_one_real_writer_per_file_advances_exactly_once() {
             GUARDED_PATCH,
             "note_patch_properties_statement",
             "message",
+            "{}",
+        ),
+        (
+            PROPERTY_PATCH,
+            "filtered_note_property_patch_statement",
+            "memory",
             "{}",
         ),
         (FAULT, "injected_failure_statement", "memory", "{}"),
@@ -1357,6 +1366,26 @@ fn note_version_one_real_writer_per_file_advances_exactly_once() {
                     rusqlite::params_from_iter(guarded_patch_probe_params(&statement)),
                 )
             }
+            PROPERTY_PATCH => conn.execute(
+                &sql.replace("{{}}", "{}")
+                    .replace("{p1}", "1")
+                    .replace("{p2}", "2")
+                    .replace("{p3}", "3")
+                    .replace("{p4}", "4")
+                    .replace("{p5}", "5")
+                    .replace("{p6}", "6")
+                    .replace("{p7}", "7")
+                    .replace("{where_clause}", "WHERE namespace='local'"),
+                params![
+                    "$.checked",
+                    "true",
+                    200_i64,
+                    ID,
+                    0_i64,
+                    rusqlite::types::Null,
+                    rusqlite::types::Null
+                ],
+            ),
             FAULT => conn.execute(sql, []),
             _ => unreachable!(),
         }

@@ -38,7 +38,7 @@ fn filter(json_path: &str, op: FilterOp, value: SqlValue) -> PropertyFilter {
 /// Whether the `comm_topic_member` table exists; only that table is checked. A store where no topic
 /// was ever opened, and whose comm schema plan was not applied, has none, and so has no topic to
 /// read.
-async fn topic_tables_present(runtime: &KhiveRuntime) -> Result<bool, RuntimeError> {
+async fn topic_table_present(runtime: &KhiveRuntime) -> Result<bool, RuntimeError> {
     let mut reader = runtime
         .sql()
         .reader()
@@ -74,7 +74,7 @@ async fn topic_named(
                 .await?
                 .then_some(canonical))
         }
-        Err(_) if topic_tables_present(runtime).await? => {
+        Err(_) if topic_table_present(runtime).await? => {
             Ok(load_topic(runtime, token, id).await?.map(|topic| topic.id))
         }
         Err(_) => Ok(None),
@@ -332,7 +332,7 @@ pub(crate) async fn handle_topics(
             "topic_ack_with_tag",
         ));
     }
-    if !topic_tables_present(runtime).await? {
+    if !topic_table_present(runtime).await? {
         return Ok(json!({"enumerated": 0, "with_posts": 0, "topics": []}));
     }
     let caller = token.actor().id.clone();

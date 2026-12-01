@@ -824,6 +824,9 @@ async fn an_actor_added_after_post_three_that_marks_post_four_sweeps_nothing_up_
     );
 }
 
+// ADR-040, forum topics amendment: `seen_number` is a high-water mark per participant and topic;
+// marking a post's inbound copy read advances it, and a lower post left unread stays unread in the
+// inbox and is not swept again.
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn marking_a_later_post_read_drops_a_lower_unread_post_from_the_sweep_only() {

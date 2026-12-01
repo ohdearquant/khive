@@ -792,6 +792,8 @@ async fn slug_and_title_shapes() {
     }
     assert_eq!(messages(&alice.runtime).await, 0);
     open_with("a".to_string(), "t".repeat(200)).await.unwrap();
+    // `g` is not a hex digit, so a 64-character slug of it is accepted; an all-hex slug of 8 or more
+    // characters is refused as a message id prefix.
     open_with("g".repeat(64), "\u{4e2d}\u{6587} e\u{301}".to_string())
         .await
         .unwrap();
