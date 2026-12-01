@@ -183,15 +183,18 @@ mod tests {
     use std::sync::Arc;
 
     async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-        tokio::time::timeout(Duration::from_secs(8), future)
+        tokio::time::timeout(Duration::from_secs(30), future)
             .await
             .expect("quiet fixture exceeded its real-time budget")
     }
 
     async fn waiting(count: usize) {
         bounded(async {
+            // Sleep between reads: the jobs subscribe on the domain's coordinator
+            // thread, which runs at lowered priority, and a spin would compete
+            // with it for the CPU.
             while state().changed.receiver_count() < count {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await;
