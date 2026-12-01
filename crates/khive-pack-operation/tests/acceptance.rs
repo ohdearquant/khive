@@ -696,7 +696,7 @@ async fn skip_and_activation_gate_hold_while_hold_precedes_require() {
 }
 
 #[tokio::test]
-async fn an_unbound_required_singleton_is_reported_before_activation_and_hold() {
+async fn an_unbound_required_singleton_reads_skip_and_activation_and_never_hold() {
     let store = Store::new();
     let operation = open_rule_case(&store, json!({
         "id": "unbound-review", "version": 1, "slots": [{"name": "clerk", "required": true}],
@@ -704,9 +704,35 @@ async fn an_unbound_required_singleton_is_reported_before_activation_and_hold() 
         "rules": [
             {"step": "review", "action": "activate", "when": [[{"fact": {"field": "opened", "present": true}}]]},
             {"step": "review", "action": "hold", "owner": "reviewer",
-             "when": [[{"fact": {"field": "released", "present": false}}]]}
+             "when": [[{"fact": {"field": "released", "present": false}}]]},
+            {"step": "review", "action": "skip",
+             "when": [[{"fact": {"field": "withdrawn", "present": true}}]]}
         ]
     }), json!({})).await;
+    let assert_unasked = |frontier: &Value, reason: &str| {
+        assert_eq!(status(frontier, "review"), "bypassed", "{frontier}");
+        let rows = frontier["not_asked"]["steps"]
+            .as_array()
+            .expect("not asked steps");
+        assert_eq!(rows.len(), 1, "{frontier}");
+        assert_eq!(rows[0]["step"], "review");
+        assert_eq!(rows[0]["reason"], reason);
+        assert!(rows[0].get("held_by").is_none());
+        assert_eq!(frontier["items"], json!([]), "{frontier}");
+    };
+    assert_unasked(
+        &store.frontier(&operation, json!({})).await,
+        "not_activated",
+    );
+
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "opened", "field": "opened", "value": true}
+            ]),
+        )
+        .await;
     let frontier = store.frontier(&operation, json!({})).await;
     assert_eq!(status(&frontier, "review"), "held", "{frontier}");
     assert_eq!(
@@ -716,6 +742,16 @@ async fn an_unbound_required_singleton_is_reported_before_activation_and_hold() 
     );
     assert_eq!(frontier["not_asked"], json!({"count": 0, "steps": []}));
     assert!(frontier["steps"][0].get("held_by").is_none());
+
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "withdrawn", "field": "withdrawn", "value": true}
+            ]),
+        )
+        .await;
+    assert_unasked(&store.frontier(&operation, json!({})).await, "skipped");
 }
 
 #[tokio::test]

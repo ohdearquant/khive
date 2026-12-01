@@ -1043,11 +1043,6 @@ fn evaluate_steps<'a>(
         let has_activate = rules
             .iter()
             .any(|(_, rule)| rule.action == Action::Activate);
-        let waits_for_binding = unbound
-            && slot.required
-            && rules
-                .iter()
-                .any(|(_, rule)| matches!(rule.action, Action::Hold | Action::Require));
         let acts = state.live_acts(name);
         let context = Context {
             state: &state,
@@ -1063,11 +1058,11 @@ fn evaluate_steps<'a>(
                 };
                 let skipped = rules
                     .iter()
-                    .filter(|(_, rule)| !waits_for_binding && rule.action == Action::Skip)
+                    .filter(|(_, rule)| rule.action == Action::Skip)
                     .find_map(|(index, rule)| fires(rule).map(|alternative| (*index, alternative)));
                 let (asked, activation) = if let Some((rule, alternative)) = skipped {
                     (Asked::Skipped { rule, alternative }, None)
-                } else if waits_for_binding || !has_activate {
+                } else if !has_activate {
                     (Asked::Yes, None)
                 } else if let Some((rule, alternative)) = rules
                     .iter()
