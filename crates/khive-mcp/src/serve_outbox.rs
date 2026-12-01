@@ -186,8 +186,21 @@ impl OutboxPolicy<'_> {
                 else {
                     return Ok(None);
                 };
+                let mut envelope = ChannelEnvelope::new("telegram:bot", to, note.content.clone());
+                // The sender actor binds a forum topic the send creates.
+                if let Some(sender) = note
+                    .properties
+                    .as_ref()
+                    .and_then(|p| p.get("from_actor"))
+                    .and_then(|v| v.as_str())
+                {
+                    envelope.metadata.insert(
+                        khive_channel_telegram::SENDER_ACTOR_METADATA.to_string(),
+                        sender.to_string(),
+                    );
+                }
                 Ok(Some(Prepared {
-                    envelope: ChannelEnvelope::new("telegram:bot", to, note.content.clone()),
+                    envelope,
                     external_id: None,
                 }))
             }

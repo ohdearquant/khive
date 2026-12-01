@@ -127,6 +127,14 @@ const COMM_TOPIC_DDL: &str = "CREATE TABLE IF NOT EXISTS comm_topic (\
     member_revision INTEGER NOT NULL CHECK (member_revision >= 1), \
     UNIQUE (namespace, slug))";
 
+/// Copied from the comm pack's `channel_topic_create.sql`, checks left out.
+const COMM_CHANNEL_TOPIC_DDL: &str = "CREATE TABLE IF NOT EXISTS comm_channel_topic (\
+    namespace TEXT NOT NULL, channel_kind TEXT NOT NULL, chat_id INTEGER NOT NULL, \
+    topic_slug TEXT NOT NULL, message_thread_id INTEGER NOT NULL, bound_by TEXT NOT NULL, \
+    bound_at INTEGER NOT NULL, \
+    PRIMARY KEY (namespace, channel_kind, chat_id, topic_slug), \
+    UNIQUE (namespace, channel_kind, chat_id, message_thread_id))";
+
 fn topic(conn: &Connection, id: &str, namespace: &str, slug: &str) {
     conn.execute(
         "INSERT INTO comm_topic (id, namespace, slug, title, opened_by, opened_at, \
@@ -392,6 +400,7 @@ fn pack_created_tables_are_classified_by_the_move() {
         TOOL_POLICY_DDL,
         TOOL_GRANTS_DDL,
         COMM_TOPIC_DDL,
+        COMM_CHANNEL_TOPIC_DDL,
     ]);
     let census = namespace_census::census(&conn).expect("census");
     for (name, expected) in [
@@ -417,6 +426,10 @@ fn pack_created_tables_are_classified_by_the_move() {
         ("tool_policy", TableDisposition::LeaveBehind),
         ("tool_grants", TableDisposition::LeaveBehind),
         ("comm_topic", TableDisposition::NamespaceScopedAggregate),
+        (
+            "comm_channel_topic",
+            TableDisposition::NamespaceScopedAggregate,
+        ),
     ] {
         let table = census
             .tables
@@ -565,6 +578,37 @@ fn topics_move_with_a_total_single_target_request() {
     assert!(!counts.left_behind.contains_key("comm_topic"));
     assert_eq!(ns(&conn, "comm_topic", "topic-1"), "target");
     assert_eq!(ns(&conn, "comm_topic", "topic-2"), "elsewhere");
+}
+
+#[test]
+fn channel_topic_bindings_go_where_the_topics_go() {
+    let conn = store(&[COMM_TOPIC_DDL, COMM_CHANNEL_TOPIC_DDL]);
+    seed_note(&conn, "n1", "source", "observation");
+    topic(&conn, "topic-1", "source", "release");
+    conn.execute(
+        "INSERT INTO comm_channel_topic VALUES \
+         ('source', 'telegram', -1, 'release', 7, 'actor:a', 1)",
+        [],
+    )
+    .expect("binding row");
+    let binding_namespace = |conn: &Connection| -> String {
+        conn.query_row(
+            "SELECT namespace FROM comm_channel_topic WHERE topic_slug = 'release'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("binding row")
+    };
+
+    let counts = move_namespace(&conn, &partitioning_request()).expect("a partitioning move");
+    assert_eq!(counts.left_behind.get("comm_channel_topic"), Some(&1));
+    assert_eq!(binding_namespace(&conn), "source");
+    assert_eq!(ns(&conn, "comm_topic", "topic-1"), "source");
+
+    let counts = move_namespace(&conn, &observation_request()).expect("a total single-target move");
+    assert_eq!(counts.rows.get("comm_channel_topic"), Some(&1));
+    assert_eq!(binding_namespace(&conn), "target");
+    assert_eq!(ns(&conn, "comm_topic", "topic-1"), "target");
 }
 
 #[test]
