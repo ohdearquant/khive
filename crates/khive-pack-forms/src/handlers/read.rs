@@ -95,6 +95,7 @@ fn item_view(graph: &Graph, item: &Entity) -> Value {
         "relation",
         "document_type",
         "about",
+        "filled_by",
         "known_to",
         "known_to_via",
         "state",

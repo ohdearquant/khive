@@ -2772,10 +2772,11 @@ subject, slot, identity?, steps, supplier}`
   one is.
 - `steps` names every step whose unit led the frontier to the revision, as in A8.3.
 - `supplier` is `{slot, identity?}` for the slot that the line's `known_to` subject resolves to.
-  With no `known_to`, it is the slot that the `filled_by` subject resolves to. When neither
-  resolves, it is `{subject}`, naming the `filled_by` subject, or null. A line about what the
-  receiving party keeps, marked known to it, is therefore grouped under that party and never under
-  the applicant side (#6892 section 4.5, the third property).
+  With no `known_to`, it is the slot that the `filled_by` subject resolves to. When the subject
+  so chosen resolves to no slot, it is `{subject}`, naming that subject; a line with neither
+  gives null. A line about what the receiving party keeps, marked known to it, is therefore
+  grouped under that party and never under the applicant side (#6892 section 4.5, the third
+  property).
 - `group_by="supplier"` groups the item under its supplier.
 
 A fact gives a line its value. A `document` record meets a requiring line and fills no asking line,

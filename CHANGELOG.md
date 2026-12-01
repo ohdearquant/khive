@@ -90,6 +90,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   issued_by, recorded_by}` in sequence order, and a `one_of` line is met through its group only
   by a line met this way. A document type with no issuer class, or a class no slot holds, is
   met by any record of the type as before (ADR-222 Amendment 11).
+- `forms.check` lists each line of the checked forms that requires a document attached in
+  `requiring`, each `{form, revision, item, document_type, necessity, group?, asked}`, where
+  `asked` is decided by the same rules that ask the other lines. It is a listing: it gives no
+  finding and `consistent` does not read it (ADR-222 Amendment 12).
+- `operation.frontier` reports `value_missing` for each required form line that no fact of the
+  operation answers. Each form revision the frontier reads is checked once with `forms.check`,
+  answered by the operation's latest facts: a fact about an identity bound to a subject's slot
+  answers that subject at the identity's row. The item names the field, the line, the subject,
+  its slot and identity, the steps that lead to the form, and the supplier: the slot the line's
+  `known_to` subject fills or, for a line with no `known_to`, its `filled_by` subject's; a
+  subject that fills no slot is named as `{subject}`. It carries `fact_declared: false`
+  when the type's `facts` do not take the field for that slot (ADR-222 Amendment 12).
+- A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved,
+  gives no `value_missing` and no `document_missing`, holds no step back and is no member of
+  its `one_of` group. `operation.frontier` counts each such line once in `lines_not_asked`
+  (`rule`, `optional_slot_unbound`) or `lines_waiting` (`slot_unbound`, `subject_unresolved`,
+  `line_without_field`, `row_unbound`). A required slot left unbound that such a line waits on
+  gives one `slot_unbound` item, holding the steps that lead to the form. A requiring line is
+  no longer taken as asked whatever the form's rules say (ADR-222 Amendment 12).
+- `forms.neighbourhood` shows an item's `filled_by` in a form's outline.
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision

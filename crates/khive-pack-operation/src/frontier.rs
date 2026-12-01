@@ -126,6 +126,85 @@ pub(crate) struct RequiringLine {
 pub(crate) struct Requiring {
     pub lines: HashMap<String, Vec<RequiringLine>>,
     pub issuer_classes: HashMap<String, Option<String>>,
+    /// One `forms.check` reply per form revision of those document types (ADR-222 A12.1).
+    pub checks: Vec<FormCheck>,
+}
+
+/// One form revision the frontier checks (ADR-222 A12.1), as the operation pack read it: the
+/// document types of the steps that lead to it, the slot each subject it declares resolves to
+/// (none for a subject that resolves to no slot or is undecided), how many rows each subject
+/// repeats, its printed items by id, and the parts of its `forms.check` reply the frontier
+/// reads: the `missing` and `line_without_field` findings, the `requiring` listing, and the
+/// count of asking lines its rules do not ask.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FormCheck {
+    pub form: String,
+    pub revision: String,
+    pub document_types: BTreeSet<String>,
+    pub slots: Vec<(String, Option<String>)>,
+    pub repeats: HashMap<String, u64>,
+    pub items: HashMap<String, Value>,
+    pub findings: Vec<Value>,
+    pub requiring: Vec<Value>,
+    pub not_asked: u64,
+}
+
+impl FormCheck {
+    /// The slot a subject of the revision resolves to: none when the revision does not declare
+    /// it, `Some(None)` when it resolves to no slot or is undecided.
+    fn slot_of(&self, subject: &str) -> Option<&Option<String>> {
+        let folded = crate::definition::fold(subject);
+        self.slots
+            .iter()
+            .find(|(held, _)| crate::definition::fold(held) == folded)
+            .map(|(_, slot)| slot)
+    }
+
+    /// How many rows the revision prints for `field` of `subject` in the current state: the
+    /// most of any line about the subject asking the field, a line repeating as its own
+    /// `repeats` says or else as its subject does. A subject with no line asking the field by
+    /// name is read through its lines that print a choice value, and one with neither prints
+    /// none.
+    pub(crate) fn printed_rows(&self, subject: &str, field: &str) -> u64 {
+        let fold = crate::definition::fold;
+        let subject_rows = self
+            .repeats
+            .iter()
+            .find(|(held, _)| fold(held) == fold(subject))
+            .map(|(_, rows)| *rows);
+        let about: Vec<&Value> = self
+            .items
+            .values()
+            .filter(|item| {
+                item["about"].as_str().map(fold) == Some(fold(subject))
+                    && item["state"].is_null()
+                    && item["relation"].as_str() != Some("requires")
+            })
+            .collect();
+        let by_field: Vec<&&Value> = about
+            .iter()
+            .filter(|item| item["field"].as_str().map(fold) == Some(fold(field)))
+            .collect();
+        let lines: Vec<&&Value> = if by_field.is_empty() {
+            about
+                .iter()
+                .filter(|item| item.get("value").is_some())
+                .collect()
+        } else {
+            by_field
+        };
+        lines
+            .iter()
+            .map(|item| {
+                item["repeats"]
+                    .as_u64()
+                    .or(subject_rows)
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1492,6 +1571,445 @@ fn document_items(
     out
 }
 
+/// The answers the frontier gives `forms.check` for one form revision (ADR-222 A12.2), from the
+/// operation's facts as of the read, the latest for each identity and field. A fact about an
+/// identity bound to the slot a declared subject resolves to answers that subject at the
+/// identity's row, its place in the slot's binding order, or row 1 for a slot that does not
+/// repeat; one past the rows the revision prints is not sent. A fact about the operation names
+/// no subject. A fact carries no state, so it answers lines in the current state only.
+pub(crate) fn form_answers(
+    definition: &OperationType,
+    records: &[Applied],
+    check: &FormCheck,
+    form: &str,
+) -> Vec<Value> {
+    let state = State::apply(records, &definition.reopens);
+    let mut facts: Vec<(&(String, Option<String>), &FactHeld)> = state.facts.iter().collect();
+    facts.sort_by_key(|(key, _)| *key);
+    let mut answers = Vec::new();
+    for ((field, about), held) in facts {
+        let Some(reference) = about else {
+            answers.push(json!({"field": field, "value": held.value}));
+            continue;
+        };
+        for (subject, slot) in &check.slots {
+            let Some(slot) = slot else {
+                continue;
+            };
+            let Some(place) = state
+                .bindings
+                .get(slot)
+                .and_then(|bound| bound.iter().position(|held| held.reference() == *reference))
+            else {
+                continue;
+            };
+            let repeats = definition
+                .slots
+                .iter()
+                .any(|held| held.name == *slot && held.repeats);
+            let row = if repeats { place as u64 + 1 } else { 1 };
+            if row > check.printed_rows(subject, field) {
+                continue;
+            }
+            answers.push(json!({
+                "subject": subject,
+                "form": form,
+                "field": field,
+                "row": row,
+                "value": held.value,
+            }));
+        }
+    }
+    answers
+}
+
+/// Why A12.4 leaves a line out of the items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftOutBy {
+    Rule,
+    OptionalSlotUnbound,
+    SlotUnbound,
+    SubjectUnresolved,
+    LineWithoutField,
+    RowUnbound,
+}
+
+/// The lines A12.4 leaves out of the items, each counted once under the first reason that
+/// applies, however many rows it prints.
+#[derive(Default)]
+struct LeftOut {
+    counts: HashMap<&'static str, u64>,
+    seen: HashSet<(String, String, String)>,
+    /// Each required slot left unbound that a line of a checked revision waits on, with the
+    /// steps that lead to that revision, in the order met.
+    waiting: Vec<(String, Vec<String>)>,
+}
+
+impl LeftOut {
+    /// A required slot that is unbound and that a line waits on gives `slot_unbound`, its steps
+    /// being the steps that lead to the line's form (A12.4).
+    fn wait_on(&mut self, slot: &str, steps: &[&str]) {
+        let at = match self.waiting.iter().position(|(held, _)| held == slot) {
+            Some(at) => at,
+            None => {
+                self.waiting.push((slot.to_owned(), Vec::new()));
+                self.waiting.len() - 1
+            }
+        };
+        let held = &mut self.waiting[at].1;
+        for step in steps {
+            if !held.iter().any(|known| known == step) {
+                held.push((*step).to_owned());
+            }
+        }
+    }
+
+    fn count(&mut self, check: &FormCheck, line: &str, by: LeftOutBy) {
+        if !self
+            .seen
+            .insert((check.form.clone(), check.revision.clone(), line.to_owned()))
+        {
+            return;
+        }
+        let key = match by {
+            LeftOutBy::Rule => "rule",
+            LeftOutBy::OptionalSlotUnbound => "optional_slot_unbound",
+            LeftOutBy::SlotUnbound => "slot_unbound",
+            LeftOutBy::SubjectUnresolved => "subject_unresolved",
+            LeftOutBy::LineWithoutField => "line_without_field",
+            LeftOutBy::RowUnbound => "row_unbound",
+        };
+        *self.counts.entry(key).or_default() += 1;
+    }
+
+    fn view(&self, keys: &[&str]) -> Value {
+        Value::Object(
+            keys.iter()
+                .map(|key| {
+                    (
+                        (*key).to_owned(),
+                        json!(self.counts.get(key).copied().unwrap_or(0)),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The slot a line's subject resolves to and the identities bound there, none for a line about
+/// no subject, or why the line gives no item (A12.4): the subject resolves to no slot or is
+/// undecided, or its slot is unbound.
+fn line_slot<'a>(
+    definition: &'a OperationType,
+    state: &'a State,
+    check: &FormCheck,
+    subject: Option<&str>,
+) -> Result<Option<(&'a crate::definition::Slot, &'a [Identity])>, LeftOutBy> {
+    let Some(subject) = subject else {
+        return Ok(None);
+    };
+    let Some(Some(name)) = check.slot_of(subject) else {
+        return Err(LeftOutBy::SubjectUnresolved);
+    };
+    let Some(slot) = definition.slots.iter().find(|slot| slot.name == *name) else {
+        return Err(LeftOutBy::SubjectUnresolved);
+    };
+    match state.bindings.get(name).map(Vec::as_slice) {
+        Some(bound) if !bound.is_empty() => Ok(Some((slot, bound))),
+        _ if slot.required => Err(LeftOutBy::SlotUnbound),
+        _ => Err(LeftOutBy::OptionalSlotUnbound),
+    }
+}
+
+/// The steps whose units lead the frontier to a checked revision (A12.1), each once, in the
+/// type's order; none once every step naming one of its document types is done.
+fn check_steps<'a>(
+    definition: &'a OperationType,
+    step_types: &'a HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    check: &FormCheck,
+) -> Vec<&'a str> {
+    let mut steps: Vec<&str> = Vec::new();
+    for (step, document_type) in document_steps(definition, step_types, evals) {
+        if check.document_types.contains(document_type) && !steps.contains(&step) {
+            steps.push(step);
+        }
+    }
+    steps
+}
+
+/// The requiring lines that A12.4 does not leave out (A12.5): a line the form's rules do not
+/// ask, or whose subject's slot is unbound or unresolved, gives no `document_missing`, holds no
+/// unit back, and is no member of its `one_of` group. Each line left out is counted.
+fn asked_requiring(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    state: &State,
+    requiring: &Requiring,
+    left_out: &mut LeftOut,
+) -> Requiring {
+    let mut dropped: HashSet<(String, String, String, String)> = HashSet::new();
+    for check in &requiring.checks {
+        let steps = check_steps(definition, step_types, evals, check);
+        if steps.is_empty() {
+            continue;
+        }
+        for entry in &check.requiring {
+            let text = |key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+            if !matches!(
+                entry["necessity"].as_str(),
+                Some("required" | "at_least_one_row" | "one_of")
+            ) {
+                continue;
+            }
+            let (item, document_type) = (text("item"), text("document_type"));
+            let reason = if entry["asked"].as_bool() == Some(false) {
+                Some(LeftOutBy::Rule)
+            } else {
+                let about = check
+                    .items
+                    .values()
+                    .find(|view| {
+                        view["relation"].as_str() == Some("requires")
+                            && view["label"].as_str() == Some(item.as_str())
+                            && view["document_type"].as_str() == Some(document_type.as_str())
+                    })
+                    .and_then(|view| view["about"].as_str());
+                let reason = line_slot(definition, state, check, about).err();
+                if reason == Some(LeftOutBy::SlotUnbound) {
+                    if let Some(Some(slot)) = about.and_then(|about| check.slot_of(about)) {
+                        left_out.wait_on(slot, &steps);
+                    }
+                }
+                reason
+            };
+            if let Some(reason) = reason {
+                left_out.count(check, &format!("requires:{item}:{document_type}"), reason);
+                dropped.insert((
+                    check.form.clone(),
+                    check.revision.clone(),
+                    item,
+                    document_type,
+                ));
+            }
+        }
+    }
+    let lines = requiring
+        .lines
+        .iter()
+        .map(|(document_type, lines)| {
+            let kept = lines
+                .iter()
+                .filter(|line| {
+                    !dropped.contains(&(
+                        line.form.clone(),
+                        line.revision.clone(),
+                        line.item.clone(),
+                        line.document_type.clone(),
+                    ))
+                })
+                .cloned()
+                .collect();
+            (document_type.clone(), kept)
+        })
+        .collect();
+    Requiring {
+        lines,
+        issuer_classes: requiring.issuer_classes.clone(),
+        checks: Vec::new(),
+    }
+}
+
+/// Who supplies a missing value (A12.3): the slot the line's `known_to` subject resolves to,
+/// or, for a line with no `known_to`, the slot its `filled_by` subject resolves to, with the
+/// identity bound there for the item's row when it is the line's own slot, or the one bound to
+/// a slot that does not repeat. A line with `known_to` never reads `filled_by`. When the subject
+/// so chosen resolves to no slot, it is `{subject}`, naming that subject; a line with neither
+/// gives null.
+fn value_supplier(
+    definition: &OperationType,
+    state: &State,
+    check: &FormCheck,
+    view: &Value,
+    own: Option<(&str, Option<&Identity>)>,
+) -> Value {
+    let Some(subject) = view["known_to"]
+        .as_str()
+        .or_else(|| view["filled_by"].as_str())
+    else {
+        return Value::Null;
+    };
+    let Some(Some(slot)) = check.slot_of(subject) else {
+        return json!({"subject": subject});
+    };
+    let identity = match own {
+        Some((name, identity)) if name == slot => identity,
+        _ if definition
+            .slots
+            .iter()
+            .any(|held| held.name == *slot && !held.repeats) =>
+        {
+            state.bindings.get(slot).and_then(|bound| bound.first())
+        }
+        _ => None,
+    };
+    unit_supplier(slot, identity)
+}
+
+/// The `value_missing` items (A12.3): one per `missing` finding of each checked revision that
+/// an open step leads to, except the findings A12.4 leaves out, which are counted.
+fn value_items(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    state: &State,
+    checks: &[FormCheck],
+    left_out: &mut LeftOut,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for check in checks {
+        let steps = check_steps(definition, step_types, evals, check);
+        if steps.is_empty() {
+            continue;
+        }
+        *left_out.counts.entry("rule").or_default() += check.not_asked;
+        for finding in &check.findings {
+            let printed: Vec<&Value> = match finding["kind"].as_str() {
+                Some("missing") => finding["lines"].as_array().into_iter().flatten().collect(),
+                Some("line_without_field") => vec![&finding["line"]],
+                _ => continue,
+            };
+            let ids: Vec<&str> = printed
+                .iter()
+                .filter_map(|line| line["id"].as_str())
+                .collect();
+            let Some(first) = ids.first().and_then(|id| check.items.get(*id)) else {
+                continue;
+            };
+            let group = finding["group"].as_str();
+            let subject = finding["subject"].as_str().or(first["about"].as_str());
+            let placed = match line_slot(definition, state, check, subject) {
+                Ok(placed) => placed,
+                Err(reason) => {
+                    if reason == LeftOutBy::SlotUnbound {
+                        if let Some(Some(slot)) = subject.and_then(|subject| check.slot_of(subject))
+                        {
+                            left_out.wait_on(slot, &steps);
+                        }
+                    }
+                    for id in &ids {
+                        left_out.count(check, id, reason);
+                    }
+                    continue;
+                }
+            };
+            if finding["kind"] == "line_without_field" {
+                for id in &ids {
+                    left_out.count(check, id, LeftOutBy::LineWithoutField);
+                }
+                continue;
+            }
+            let necessity = if group.is_some() {
+                "one_of"
+            } else if ids
+                .iter()
+                .filter_map(|id| check.items.get(*id))
+                .any(|view| view["necessity"] == "required")
+            {
+                "required"
+            } else {
+                "at_least_one_row"
+            };
+            let row = finding["row"].as_u64();
+            let identity: Option<&Identity> = match placed {
+                None => None,
+                Some((slot, bound)) => {
+                    if group.is_some() {
+                        (!slot.repeats).then(|| bound.first()).flatten()
+                    } else if necessity == "at_least_one_row" {
+                        None
+                    } else {
+                        match row {
+                            Some(row) if slot.repeats => {
+                                match bound.get(row.saturating_sub(1) as usize) {
+                                    Some(identity) => Some(identity),
+                                    None => {
+                                        for id in &ids {
+                                            left_out.count(check, id, LeftOutBy::RowUnbound);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            Some(row) => (row == 1).then(|| bound.first()).flatten(),
+                            None => bound.first(),
+                        }
+                    }
+                }
+            };
+            let slot = placed.map(|(slot, _)| slot.name.as_str());
+            let field = if finding["field"].is_string() {
+                finding["field"].clone()
+            } else {
+                first["field"].clone()
+            };
+            let line_state = if group.is_some() {
+                first["state"].clone()
+            } else {
+                finding["state"].clone()
+            };
+            let mut line = json!({
+                "form": check.form,
+                "revision": check.revision,
+                "items": printed,
+                "necessity": necessity,
+            });
+            if let Some(row) = row {
+                line["row"] = json!(row);
+            }
+            if let Some(group) = group {
+                line["group"] = json!(group);
+            }
+            if !line_state.is_null() {
+                line["state"] = line_state;
+            }
+            let supplier = value_supplier(
+                definition,
+                state,
+                check,
+                first,
+                slot.map(|name| (name, identity)),
+            );
+            let mut item = json!({
+                "kind": "value_missing",
+                "field": field,
+                "line": line,
+                "subject": subject,
+                "slot": slot,
+                "steps": steps,
+                "supplier": supplier,
+            });
+            if let Some(identity) = identity {
+                item["identity"] = json!(identity);
+            }
+            // A type that declares its facts refuses a fact it does not declare, so a line
+            // asking one is never answered (A12.3).
+            if let (Some(facts), Some(field)) = (&definition.facts, field.as_str()) {
+                let fold = crate::definition::fold;
+                let declared = facts
+                    .iter()
+                    .any(|fact| fold(&fact.field) == fold(field) && fact.slot.as_deref() == slot);
+                if !declared {
+                    item["fact_declared"] = json!(false);
+                }
+            }
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// Read the frontier of one operation from its records, already cut to the as-of time and in
 /// the order they apply.
 #[allow(clippy::too_many_arguments)]
@@ -1510,6 +2028,18 @@ pub(crate) fn evaluate(
         evals,
         rules_by_step,
     } = evaluate_steps(definition, step_types, records)?;
+    // A requiring line that A12.4 leaves out is neither met nor missing (A12.5): every read of
+    // requiring lines below sees only the lines asked.
+    let mut left_out = LeftOut::default();
+    let checks = &requiring.checks;
+    let requiring = &asked_requiring(
+        definition,
+        step_types,
+        &evals,
+        &state,
+        requiring,
+        &mut left_out,
+    );
     let opener = json!({"opener": opened_by});
     let suppliers_of = |name: &str| -> Vec<Value> {
         let Some(eval) = evals.get(name) else {
@@ -1717,6 +2247,28 @@ pub(crate) fn evaluate(
         definition, step_types, &evals, &state, requiring, &mut items,
     );
     items.extend(documents);
+    items.extend(value_items(
+        definition,
+        step_types,
+        &evals,
+        &state,
+        checks,
+        &mut left_out,
+    ));
+    // A required slot a checked line waits on gives one item, merged with the item a held step
+    // already gives (A12.4).
+    for (slot, steps) in std::mem::take(&mut left_out.waiting) {
+        match held.iter_mut().find(|(held, _)| *held == slot) {
+            Some((_, held_steps)) => {
+                for step in steps {
+                    if !held_steps.contains(&step) {
+                        held_steps.push(step);
+                    }
+                }
+            }
+            None => held.push((slot, steps)),
+        }
+    }
     for (slot, steps) in held {
         items.push(json!({
             "kind": "slot_unbound",
@@ -1779,6 +2331,13 @@ pub(crate) fn evaluate(
             .map(|(supplier, items)| json!({"supplier": supplier, "items": items}))
             .collect::<Vec<_>>(),
         "not_asked": {"count": not_asked.len(), "steps": not_asked},
+        "lines_not_asked": left_out.view(&["rule", "optional_slot_unbound"]),
+        "lines_waiting": left_out.view(&[
+            "slot_unbound",
+            "subject_unresolved",
+            "line_without_field",
+            "row_unbound",
+        ]),
         "steps": steps_view,
     });
     if !definition.conditions.is_empty() {

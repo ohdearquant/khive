@@ -6,31 +6,43 @@
         "version": 1,
         "slots": [
           {
-            "name": "owner"
+            "name": "owner",
+            "kind": "party",
+            "role": "owner"
           },
           {
-            "name": "delivering-institution"
+            "name": "delivering-institution",
+            "kind": "institution",
+            "role": "delivering-institution"
           },
           {
-            "name": "delivering-account"
+            "name": "delivering-account",
+            "kind": "account",
+            "role": "delivering-account"
           },
           {
-            "name": "receiving-institution"
+            "name": "receiving-institution",
+            "kind": "institution",
+            "role": "receiving-institution"
           },
           {
-            "name": "receiving-account"
+            "name": "receiving-account",
+            "kind": "account",
+            "role": "receiving-account"
           }
         ],
         "steps": [
           {
             "name": "fill-transfer-form",
             "by": "owner",
-            "act": "fill"
+            "act": "fill",
+            "document_type": "account-transfer-form"
           },
           {
             "name": "sign-transfer-form",
             "by": "owner",
-            "act": "sign"
+            "act": "sign",
+            "document_type": "account-transfer-form"
           },
           {
             "name": "attach-delivering-account-statement",
@@ -55,6 +67,117 @@
   "cases": [
     {
       "row": "6892-4.9-14",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "TR-1",
+              "revision": "2030-01",
+              "title": "Account transfer form",
+              "source": {
+                "url": "https://forms.example/TR-1.pdf",
+                "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "document_type": {
+                "id": "account-transfer-form",
+                "name": "Account transfer form",
+                "origin": "applicant"
+              },
+              "terms": {
+                "kinds": [
+                  "party",
+                  "account",
+                  "institution"
+                ],
+                "roles": [
+                  "owner",
+                  "delivering-account",
+                  "receiving-account",
+                  "delivering-institution",
+                  "receiving-institution"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "owner",
+                  "kind": "party",
+                  "role": "owner"
+                },
+                {
+                  "id": "delivering-account",
+                  "kind": "account",
+                  "role": "delivering-account"
+                },
+                {
+                  "id": "receiving-account",
+                  "kind": "account",
+                  "role": "receiving-account"
+                },
+                {
+                  "id": "delivering-institution",
+                  "kind": "institution",
+                  "role": "delivering-institution"
+                },
+                {
+                  "id": "receiving-institution",
+                  "kind": "institution",
+                  "role": "receiving-institution"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "legal-name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                },
+                {
+                  "name": "account-number",
+                  "definition": "The number an account is held under.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Owner legal name",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "about": "owner",
+                  "field": "legal-name",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Delivering account number",
+                  "page": 1,
+                  "order": 2,
+                  "item_kind": "text",
+                  "about": "delivering-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Receiving account number",
+                  "page": 1,
+                  "order": 3,
+                  "item_kind": "text",
+                  "about": "receiving-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        }
+      ],
       "given": {
         "bindings": {},
         "records": [
@@ -75,6 +198,379 @@
       "expected": {
         "records_applied": 1
       }
+    },
+    {
+      "row": "6892-4.9-2",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "TR-1",
+              "revision": "2030-01",
+              "title": "Account transfer form",
+              "source": {
+                "url": "https://forms.example/TR-1.pdf",
+                "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "document_type": {
+                "id": "account-transfer-form",
+                "name": "Account transfer form",
+                "origin": "applicant"
+              },
+              "terms": {
+                "kinds": [
+                  "party",
+                  "account",
+                  "institution"
+                ],
+                "roles": [
+                  "owner",
+                  "delivering-account",
+                  "receiving-account",
+                  "delivering-institution",
+                  "receiving-institution"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "owner",
+                  "kind": "party",
+                  "role": "owner"
+                },
+                {
+                  "id": "delivering-account",
+                  "kind": "account",
+                  "role": "delivering-account"
+                },
+                {
+                  "id": "receiving-account",
+                  "kind": "account",
+                  "role": "receiving-account"
+                },
+                {
+                  "id": "delivering-institution",
+                  "kind": "institution",
+                  "role": "delivering-institution"
+                },
+                {
+                  "id": "receiving-institution",
+                  "kind": "institution",
+                  "role": "receiving-institution"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "legal-name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                },
+                {
+                  "name": "account-number",
+                  "definition": "The number an account is held under.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Owner legal name",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "about": "owner",
+                  "field": "legal-name",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Delivering account number",
+                  "page": 1,
+                  "order": 2,
+                  "item_kind": "text",
+                  "about": "delivering-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Receiving account number",
+                  "page": 1,
+                  "order": 3,
+                  "item_kind": "text",
+                  "about": "receiving-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        }
+      ],
+      "given": {
+        "bindings": {
+          "owner": {
+            "kind": "person",
+            "key": "owner-1"
+          }
+        },
+        "records": []
+      },
+      "expected": {
+        "items": [
+          {
+            "kind": "act_owed",
+            "step": "fill-transfer-form"
+          },
+          {
+            "kind": "act_owed",
+            "step": "sign-transfer-form"
+          },
+          {
+            "kind": "act_owed",
+            "step": "attach-delivering-account-statement"
+          },
+          {
+            "kind": "value_missing",
+            "field": "legal-name",
+            "subject": "owner",
+            "slot": "owner",
+            "supplier": {
+              "slot": "owner",
+              "identity": {
+                "kind": "person",
+                "key": "owner-1"
+              }
+            }
+          },
+          {
+            "kind": "slot_unbound",
+            "slot": "receiving-institution"
+          },
+          {
+            "kind": "slot_unbound",
+            "slot": "delivering-institution"
+          },
+          {
+            "kind": "slot_unbound",
+            "slot": "delivering-account",
+            "holds_steps": [
+              "fill-transfer-form",
+              "sign-transfer-form"
+            ]
+          },
+          {
+            "kind": "slot_unbound",
+            "slot": "receiving-account",
+            "holds_steps": [
+              "fill-transfer-form",
+              "sign-transfer-form"
+            ]
+          }
+        ],
+        "lines_waiting": {
+          "slot_unbound": 2
+        }
+      }
+    },
+    {
+      "row": "6892-4.9-4",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "TR-1",
+              "revision": "2030-01",
+              "title": "Account transfer form",
+              "source": {
+                "url": "https://forms.example/TR-1.pdf",
+                "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "document_type": {
+                "id": "account-transfer-form",
+                "name": "Account transfer form",
+                "origin": "applicant"
+              },
+              "terms": {
+                "kinds": [
+                  "party",
+                  "account",
+                  "institution"
+                ],
+                "roles": [
+                  "owner",
+                  "delivering-account",
+                  "receiving-account",
+                  "delivering-institution",
+                  "receiving-institution"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "owner",
+                  "kind": "party",
+                  "role": "owner"
+                },
+                {
+                  "id": "delivering-account",
+                  "kind": "account",
+                  "role": "delivering-account"
+                },
+                {
+                  "id": "receiving-account",
+                  "kind": "account",
+                  "role": "receiving-account"
+                },
+                {
+                  "id": "delivering-institution",
+                  "kind": "institution",
+                  "role": "delivering-institution"
+                },
+                {
+                  "id": "receiving-institution",
+                  "kind": "institution",
+                  "role": "receiving-institution"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "legal-name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                },
+                {
+                  "name": "account-number",
+                  "definition": "The number an account is held under.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Owner legal name",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "about": "owner",
+                  "field": "legal-name",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Delivering account number",
+                  "page": 1,
+                  "order": 2,
+                  "item_kind": "text",
+                  "about": "delivering-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Receiving account number",
+                  "page": 1,
+                  "order": 3,
+                  "item_kind": "text",
+                  "about": "receiving-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        }
+      ],
+      "given": {
+        "bindings": {
+          "owner": {
+            "kind": "person",
+            "key": "owner-1"
+          },
+          "delivering-institution": {
+            "kind": "institution",
+            "key": "bank-a"
+          },
+          "delivering-account": {
+            "kind": "account",
+            "key": "a-1"
+          },
+          "receiving-institution": {
+            "kind": "institution",
+            "key": "bank-b"
+          },
+          "receiving-account": {
+            "kind": "account",
+            "key": "b-1"
+          }
+        },
+        "records": [
+          {
+            "kind": "fact",
+            "key": "owner-name",
+            "field": "legal-name",
+            "value": "Example Owner",
+            "identity": {
+              "kind": "person",
+              "key": "owner-1"
+            }
+          },
+          {
+            "kind": "fact",
+            "key": "delivering-number",
+            "field": "account-number",
+            "value": "A-1",
+            "identity": {
+              "kind": "account",
+              "key": "a-1"
+            }
+          },
+          {
+            "kind": "fact",
+            "key": "receiving-number",
+            "field": "account-number",
+            "value": "B-1",
+            "identity": {
+              "kind": "account",
+              "key": "b-1"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "items": [
+          {
+            "kind": "act_owed",
+            "step": "fill-transfer-form"
+          },
+          {
+            "kind": "act_owed",
+            "step": "sign-transfer-form"
+          },
+          {
+            "kind": "act_owed",
+            "step": "attach-delivering-account-statement"
+          },
+          {
+            "kind": "act_owed",
+            "step": "acknowledge-transfer"
+          },
+          {
+            "kind": "act_owed",
+            "step": "release-account"
+          }
+        ]
+      }
     }
   ],
   "waiting": [
@@ -84,19 +580,9 @@
       "reason": "The complete domain definitions need document requirements and cross-operation relationships before all three can publish together."
     },
     {
-      "row": "6892-4.9-2",
-      "item": 11,
-      "reason": "The current frontier reports unbound slots that hold steps, but checking both account slots and their form lines also requires document requirements."
-    },
-    {
       "row": "6892-4.9-3",
       "item": 11,
       "reason": "An unbound receiving account needs a cross-operation precondition that names the account-opening type."
-    },
-    {
-      "row": "6892-4.9-4",
-      "item": 11,
-      "reason": "Document line facts must establish that every required value is present before the frontier can owe only the owner's signature."
     },
     {
       "row": "6892-4.9-5",
