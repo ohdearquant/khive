@@ -263,8 +263,8 @@ def main():
             f"pack_counts must sum to total: {verbs_result['pack_counts']} vs "
             f"{verbs_result['total']}"
         )
-        assert verbs_result["pack_counts"].get("comm") == 16, (
-            f"expected 16 public comm verbs: {verbs_result['pack_counts']}"
+        assert verbs_result["pack_counts"].get("comm") == 19, (
+            f"expected 19 public comm verbs: {verbs_result['pack_counts']}"
         )
         quiet_verbs = [v for v in verbs_result["verbs"] if v["verb"] == "comm.quiet"]
         assert len(quiet_verbs) == 1, (

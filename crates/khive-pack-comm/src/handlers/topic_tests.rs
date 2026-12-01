@@ -844,6 +844,17 @@ async fn membership_changes_report_no_ops_and_keep_one_current_row() {
         .unwrap_err();
     assert_invalid(denied, "only the opener");
 
+    // A non-participant gets the not_found of an unknown id, adding or removing, and writes
+    // nothing.
+    for params in [
+        json!({"id": topic_id, "add": ["actor:dave"]}),
+        json!({"id": topic_id, "remove": ["actor:bob"]}),
+    ] {
+        let outsider = dave.call("comm.topic_members", params).await.unwrap_err();
+        assert!(matches!(outsider, RuntimeError::NotFound(_)), "{outsider}");
+    }
+    assert_eq!(member_rows(&alice.runtime, &topic_id).await, rows);
+
     let left = bob
         .call(
             "comm.topic_members",

@@ -23,7 +23,7 @@ An always-machine-readable copy of this page is at
 | `gtd`       | 8     | `KHIVE_PACKS=kg,gtd`                       | Yes                 |
 | `memory`    | 6     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
 | `brain`     | 17    | `KHIVE_PACKS=kg,brain`                     | Yes                 |
-| `comm`      | 16    | `KHIVE_PACKS=kg,comm`                      | Yes                 |
+| `comm`      | 19    | `KHIVE_PACKS=kg,comm`                      | Yes                 |
 | `schedule`  | 4     | `KHIVE_PACKS=kg,schedule`                  | Yes                 |
 | `knowledge` | 21    | `KHIVE_PACKS=kg,knowledge`                 | Yes                 |
 | `session`   | 7     | `KHIVE_PACKS=kg,session`                   | Yes                 |
