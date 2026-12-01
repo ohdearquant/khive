@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use khive_channel::ChannelRegistry;
 use khive_channel_telegram::test_support::{TelegramPollStep, TelegramScriptedFixture};
-use khive_channel_telegram::TopicBindings;
+use khive_channel_telegram::{TopicBindings, TopicRoute};
 use khive_runtime::{KhiveRuntime, Namespace, VerbRegistry};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -172,7 +172,7 @@ async fn a_first_topic_send_creates_and_binds_the_topic_and_later_sends_reuse_it
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-async fn a_refused_topic_creation_sends_nothing_and_keeps_the_note_pending() {
+async fn a_refused_topic_creation_sends_nothing_and_fails_the_note() {
     let (runtime, registry) = registry("lambda:a");
     let id = send(&registry, "held back").await;
     let fixture =
@@ -194,7 +194,43 @@ async fn a_refused_topic_creation_sends_nothing_and_keeps_the_note_pending() {
         None
     );
     let rows = notes(&runtime).await;
-    assert_ne!(note(&rows, &id)["properties"]["delivery"], "delivered");
+    let properties = &note(&rows, &id)["properties"];
+    assert_eq!(properties["delivery"], "failed", "{properties}");
+    assert!(
+        properties["last_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("not enough rights to create a topic")),
+        "{properties}"
+    );
+
+    // A failed note is not scanned again, so the refusal is not retried on every pass.
+    deliver(&fixture, &runtime).await;
+    assert!(fixture.sent_in_threads().is_empty());
+    assert!(fixture.created_topics().is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_topic_bound_by_an_actor_outside_its_comm_topic_routes_as_unbound() {
+    let (runtime, registry) = registry("lambda:a");
+    let store = bindings(&runtime);
+    // Bound while no comm topic of the slug existed, by an actor that is not among those who
+    // later open one.
+    assert_eq!(
+        store.bind(CHAT, "release", 41, "lambda:c").await.unwrap(),
+        41
+    );
+    assert_eq!(
+        store.route_for_thread(CHAT, 41).await.unwrap(),
+        Some(TopicRoute {
+            bound_by: "lambda:c".into(),
+            thread_id: None,
+        })
+    );
+
+    open_topic(&registry).await;
+
+    assert_eq!(store.route_for_thread(CHAT, 41).await.unwrap(), None);
 }
 
 #[tokio::test]

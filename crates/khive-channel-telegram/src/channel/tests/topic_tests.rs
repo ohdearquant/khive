@@ -12,6 +12,8 @@ struct MemoryBindings {
     topics: StdMutex<std::collections::HashMap<String, CommTopic>>,
     /// A thread a concurrent send binds just before this one writes its own.
     race_winner: StdMutex<Option<i64>>,
+    /// The next bind fails as a store that cannot answer fails.
+    fail_next_bind: StdMutex<bool>,
 }
 
 impl MemoryBindings {
@@ -70,6 +72,11 @@ impl TopicBindings for MemoryBindings {
         message_thread_id: i64,
         bound_by: &str,
     ) -> Result<i64, ChannelError> {
+        if std::mem::take(&mut *self.fail_next_bind.lock().unwrap()) {
+            return Err(ChannelError::Transport(
+                "telegram topic bindings: store unavailable".into(),
+            ));
+        }
         let mut rows = self.rows.lock().unwrap();
         if let Some(winner) = self.race_winner.lock().unwrap().take() {
             rows.push((chat_id, topic_slug.to_string(), winner, "agent:racer".into()));
@@ -265,18 +272,20 @@ async fn only_a_participant_of_the_comm_topic_causes_the_binding() {
 }
 
 #[tokio::test]
-async fn topic_is_named_by_the_slug_without_a_comm_topic_or_with_an_overlong_title() {
+async fn topic_is_named_by_the_slug_without_a_comm_topic_or_with_a_blank_or_overlong_title() {
     let at_limit = "t".repeat(128);
     let over_limit = "t".repeat(129);
     let connector = std::sync::Arc::new(TopicConnector::creating_from(Some(10)));
     let bindings = std::sync::Arc::new(
         MemoryBindings::default()
             .with_topic("fits", &at_limit, &["agent:build"])
-            .with_topic("too-long", &over_limit, &["agent:build"]),
+            .with_topic("too-long", &over_limit, &["agent:build"])
+            .with_topic("empty", "", &["agent:build"])
+            .with_topic("blank", " \t ", &["agent:build"]),
     );
     let channel = topic_channel(&connector, &bindings);
 
-    for slug in ["release", "fits", "too-long"] {
+    for slug in ["release", "fits", "too-long", "empty", "blank"] {
         channel
             .send(topic_note(
                 &format!("telegram:maintainer/{slug}"),
@@ -292,12 +301,14 @@ async fn topic_is_named_by_the_slug_without_a_comm_topic_or_with_an_overlong_tit
             (555, "release".to_string()),
             (555, at_limit),
             (555, "too-long".to_string()),
+            (555, "empty".to_string()),
+            (555, "blank".to_string()),
         ]
     );
 }
 
 #[tokio::test]
-async fn refused_topic_creation_keeps_the_note_pending_and_sends_nothing() {
+async fn refused_topic_creation_fails_the_note_permanently_and_sends_nothing() {
     let connector = std::sync::Arc::new(TopicConnector::creating_from(None));
     let bindings = std::sync::Arc::new(MemoryBindings::default());
     let channel = topic_channel(&connector, &bindings);
@@ -307,13 +318,52 @@ async fn refused_topic_creation_keeps_the_note_pending_and_sends_nothing() {
         .await
         .expect_err("a refused creation fails the delivery");
 
-    assert!(matches!(error, ChannelError::Transport(_)), "{error:?}");
+    match &error {
+        ChannelError::PermanentTransport(message) => {
+            assert!(message.contains("not enough rights"), "{message}")
+        }
+        other => panic!("expected a permanent refusal, got {other:?}"),
+    }
+    assert_eq!(
+        error.delivery_failure_class(),
+        khive_channel::DeliveryFailureClass::Permanent
+    );
+    assert!(connector.sent().is_empty(), "nothing goes to General");
+    assert!(bindings.rows().is_empty());
+}
+
+#[tokio::test]
+async fn a_topic_whose_binding_failed_is_bound_on_the_retry_and_not_created_again() {
+    let connector = std::sync::Arc::new(TopicConnector::creating_from(Some(41)));
+    let bindings = std::sync::Arc::new(MemoryBindings::default());
+    *bindings.fail_next_bind.lock().unwrap() = true;
+    let channel = topic_channel(&connector, &bindings);
+
+    let error = channel
+        .send(topic_note("telegram:maintainer/build-log", Some("agent:build")))
+        .await
+        .expect_err("the binding store did not answer");
     assert_eq!(
         error.delivery_failure_class(),
         khive_channel::DeliveryFailureClass::Transient
     );
-    assert!(connector.sent().is_empty(), "nothing goes to General");
+    assert!(connector.sent().is_empty());
     assert!(bindings.rows().is_empty());
+
+    channel
+        .send(topic_note("telegram:maintainer/build-log", Some("agent:build")))
+        .await
+        .unwrap();
+
+    assert_eq!(connector.created(), vec![(555, "build-log".to_string())]);
+    assert_eq!(
+        bindings.rows(),
+        vec![(555, "build-log".to_string(), 41, "agent:build".to_string())]
+    );
+    assert_eq!(
+        connector.sent(),
+        vec![(555, Some(41), "build finished".to_string())]
+    );
 }
 
 #[tokio::test]

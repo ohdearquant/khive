@@ -61,7 +61,8 @@ pub trait TopicBindings: Send + Sync {
     ) -> Result<i64, ChannelError>;
 
     /// The route of a message posted in the Telegram topic `message_thread_id`,
-    /// when that topic is bound.
+    /// when that topic is bound. `None` as well when a comm topic of the bound
+    /// slug exists and the binding actor is not one of its current participants.
     async fn route_for_thread(
         &self,
         chat_id: i64,

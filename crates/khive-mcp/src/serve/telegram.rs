@@ -384,7 +384,8 @@ pub(super) async fn telegram_poll_loop_registered(
                 let mut quarantined_after_hold = 0;
                 for env in envelopes {
                     // A message posted in a bound forum topic goes to the actor that bound it,
-                    // in the thread of the comm topic of that slug when one exists. A store that
+                    // in the thread of the comm topic of that slug when one exists; a binder that
+                    // is not a current participant of it routes as unbound. A store that
                     // cannot answer holds the batch, so the message is not delivered to the
                     // default actor by mistake.
                     let route = match telegram_channel.topic_route(&env).await {

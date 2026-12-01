@@ -107,12 +107,28 @@ impl TopicBindings for CommTopicBindings {
         else {
             return Ok(None);
         };
-        let topic = comm_topic_by_slug(&self.runtime, &self.namespace, &binding.topic_slug)
+        let Some(topic) = comm_topic_by_slug(&self.runtime, &self.namespace, &binding.topic_slug)
             .await
-            .map_err(store_error)?;
+            .map_err(store_error)?
+        else {
+            return Ok(Some(TopicRoute {
+                bound_by: binding.bound_by,
+                thread_id: None,
+            }));
+        };
+        // The binder may have bound the slug before this comm topic was opened, or have left it
+        // since: a message in the topic reaches it only while it is a current participant.
+        if !comm_topic_has_participant(&self.runtime, &topic.id, &binding.bound_by)
+            .await
+            .map_err(store_error)?
+        {
+            tracing::warn!(target: "khive_mcp::serve", topic_slug = %binding.topic_slug,
+                "telegram topic bound by an actor outside its comm topic; routing as unbound");
+            return Ok(None);
+        }
         Ok(Some(TopicRoute {
             bound_by: binding.bound_by,
-            thread_id: topic.map(|topic| topic.id),
+            thread_id: Some(topic.id),
         }))
     }
 }

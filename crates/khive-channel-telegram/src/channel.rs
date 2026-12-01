@@ -1,11 +1,12 @@
 //! `TelegramChannel` — implements the `Channel` trait for the Telegram Bot API
 //! (ADR-056 Amendment 2026-07-05).
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
-use khive_channel::{Channel, ChannelEnvelope, ChannelError};
+use khive_channel::{Channel, ChannelEnvelope, ChannelError, DeliveryFailureClass};
 
 use crate::config::TelegramChannelConfig;
 use crate::connector::{LiveTelegramConnector, TelegramConnector, TelegramUpdate};
@@ -43,6 +44,10 @@ pub struct TelegramChannel {
     /// `telegram:<slug>/<topic-slug>` stays pending and an inbound topic
     /// message routes as if its topic were unbound.
     topics: Option<Arc<dyn TopicBindings>>,
+    /// Telegram topics this process created whose binding has not been written
+    /// yet, by chat and topic slug. A send retried after a failed bind binds the
+    /// topic created for it instead of creating another.
+    created_unbound: Mutex<HashMap<(i64, String), i64>>,
 }
 
 impl TelegramChannel {
@@ -65,6 +70,7 @@ impl TelegramChannel {
             offset: Mutex::new(None),
             pending_offset: Mutex::new(None),
             topics: None,
+            created_unbound: Mutex::new(HashMap::new()),
         }
     }
 
@@ -99,12 +105,14 @@ impl TelegramChannel {
 
     /// The Telegram topic a send to `topic_slug` goes to. On the first send the
     /// topic is created, named by the comm topic's title when one of that slug
-    /// exists and fits Telegram's name limit, else by the slug, and bound to the
-    /// note's sender actor. When a comm topic of that slug exists, only one of its
-    /// current participants may cause that: any other sender is refused
-    /// permanently and nothing is created or bound. A refused creation is
-    /// returned as a transient error, so the note stays pending and nothing is
-    /// sent to the General topic.
+    /// exists and its title is not blank and fits Telegram's name limit, else by
+    /// the slug, and bound to the note's sender actor. When a comm topic of that
+    /// slug exists, only one of its current participants may cause that: any
+    /// other sender is refused permanently and nothing is created or bound. A
+    /// refused creation is permanent too: the note fails with Telegram's refusal
+    /// and nothing is sent to the General topic. When the binding of a created
+    /// topic fails transiently, the retry binds that same topic rather than
+    /// creating another.
     async fn topic_thread(
         &self,
         topic_slug: &str,
@@ -122,7 +130,9 @@ impl TelegramChannel {
             ));
         };
         let chat = self.config.maintainer_chat_id;
+        let key = (chat, topic_slug.to_string());
         if let Some(thread) = topics.thread_for(chat, topic_slug).await? {
+            self.created_unbound().remove(&key);
             return Ok(thread);
         }
         let Some(bound_by) = envelope
@@ -143,26 +153,44 @@ impl TelegramChannel {
                 "telegram topic {topic_slug}: the sender is not a participant of the comm topic"
             )));
         }
-        let name = comm_topic
-            .map(|topic| topic.title)
-            .filter(|title| title.chars().count() <= TOPIC_NAME_MAX_CHARS)
-            .unwrap_or_else(|| topic_slug.to_string());
-        let created = self
-            .connector
-            .create_forum_topic(chat, &name)
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    topic_slug,
-                    error = %error,
-                    "telegram: createForumTopic failed; the note stays pending"
-                );
-                match error {
-                    ChannelError::PermanentTransport(message) => ChannelError::Transport(message),
-                    other => other,
-                }
-            })?;
-        topics.bind(chat, topic_slug, created, bound_by).await
+        let pending = self.created_unbound().get(&key).copied();
+        let created = match pending {
+            Some(thread) => thread,
+            None => {
+                // The slug rule keeps the slug non-empty, so the name is never blank.
+                let name = comm_topic
+                    .map(|topic| topic.title)
+                    .filter(|title| {
+                        !title.trim().is_empty() && title.chars().count() <= TOPIC_NAME_MAX_CHARS
+                    })
+                    .unwrap_or_else(|| topic_slug.to_string());
+                let thread = self
+                    .connector
+                    .create_forum_topic(chat, &name)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::warn!(topic_slug, error = %error, "telegram: createForumTopic failed");
+                    })?;
+                self.created_unbound().insert(key.clone(), thread);
+                thread
+            }
+        };
+        let bound = topics.bind(chat, topic_slug, created, bound_by).await;
+        let retried = bound
+            .as_ref()
+            .err()
+            .map(ChannelError::delivery_failure_class)
+            == Some(DeliveryFailureClass::Transient);
+        if !retried {
+            self.created_unbound().remove(&key);
+        }
+        bound
+    }
+
+    fn created_unbound(&self) -> MutexGuard<'_, HashMap<(i64, String), i64>> {
+        self.created_unbound
+            .lock()
+            .expect("created_unbound mutex is never poisoned")
     }
 
     /// The slug this channel routes outbound `telegram:<slug>` sends to.
