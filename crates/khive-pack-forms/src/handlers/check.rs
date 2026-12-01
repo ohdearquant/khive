@@ -1185,7 +1185,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             requiring.push(row);
         }
     }
-    requiring.sort_by_key(|row| {
+    requiring.sort_by_cached_key(|row| {
         ["form", "revision", "item", "document_type", "line"]
             .map(|key| row[key].as_str().unwrap_or_default().to_owned())
     });

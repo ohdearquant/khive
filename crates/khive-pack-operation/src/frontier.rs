@@ -1846,8 +1846,67 @@ fn value_supplier(
     unit_supplier(slot, identity)
 }
 
+/// The form id and revision a `forms.subjects` reply names. A reply that names either one not
+/// cannot be checked, and it is refused rather than passed over: a form left unchecked would
+/// read as a form with no finding.
+pub(crate) fn subjects_revision<'a>(
+    form_id: &str,
+    declared: &'a Value,
+) -> Result<(&'a str, &'a str), String> {
+    let id = declared["form"]["id"]
+        .as_str()
+        .ok_or_else(|| format!("forms.subjects of {form_id} named no form_id"))?;
+    let revision = declared["form"]["revision"]
+        .as_str()
+        .ok_or_else(|| format!("forms.subjects of {form_id} named no revision"))?;
+    Ok((id, revision))
+}
+
+/// Refuses a `forms.check` reply the frontier cannot read whole (A12.3, A12.4): a kept finding
+/// that names no printed line, a printed line with no id, a line the revision's outline does
+/// not print, or a requiring line with no line id. Each would otherwise be passed over, and a
+/// check that did not run would read as no finding.
+pub(crate) fn check_findings(check: &FormCheck) -> Result<(), String> {
+    let of = format!("forms.check of {} revision {}", check.form, check.revision);
+    for finding in &check.findings {
+        let kind = finding["kind"].as_str().unwrap_or_default();
+        let printed: Vec<&Value> = match kind {
+            "missing" => finding["lines"].as_array().into_iter().flatten().collect(),
+            "line_without_field" => [&finding["line"]]
+                .into_iter()
+                .filter(|line| !line.is_null())
+                .collect(),
+            _ => continue,
+        };
+        if printed.is_empty() {
+            return Err(format!("{of} listed a {kind} finding with no printed line"));
+        }
+        for line in printed {
+            let Some(id) = line["id"].as_str() else {
+                return Err(format!("{of} listed a {kind} line with no id"));
+            };
+            if !check.items.contains_key(id) {
+                return Err(format!(
+                    "{of} listed line {id}, which the revision's outline does not print"
+                ));
+            }
+        }
+    }
+    // The frontier keys each requiring line on its id: an entry without one could not be left
+    // out (A12.4), so it is refused rather than read as some other line.
+    if check
+        .requiring
+        .iter()
+        .any(|entry| entry["line"].as_str().is_none())
+    {
+        return Err(format!("{of} listed a requiring line with no line id"));
+    }
+    Ok(())
+}
+
 /// The `value_missing` items (A12.3): one per `missing` finding of each checked revision that
-/// an open step leads to, except the findings A12.4 leaves out, which are counted.
+/// an open step leads to, except the findings A12.4 leaves out, which are counted. The
+/// findings have passed [`check_findings`], so each names at least one line the outline prints.
 fn value_items(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
@@ -2476,6 +2535,114 @@ mod missing_sought_tests {
                 ("channel".to_owned(), None),
                 ("income".to_owned(), Some("applicant".to_owned())),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod reply_shape_tests {
+    use super::*;
+
+    const OF: &str = "forms.check of form-a revision r1";
+
+    fn check(findings: Vec<Value>, requiring: Vec<Value>) -> FormCheck {
+        let mut items = HashMap::new();
+        items.insert(
+            "line-1".to_owned(),
+            json!({"id": "line-1", "necessity": "required"}),
+        );
+        FormCheck {
+            form: "form-a".to_owned(),
+            revision: "r1".to_owned(),
+            items,
+            findings,
+            requiring,
+            ..FormCheck::default()
+        }
+    }
+
+    #[test]
+    fn a_reply_naming_its_printed_lines_passes() {
+        let findings = vec![
+            json!({"kind": "missing", "lines": [{"id": "line-1"}]}),
+            json!({"kind": "line_without_field", "line": {"id": "line-1"}}),
+        ];
+        let requiring = vec![json!({"line": "line-1"})];
+        assert_eq!(check_findings(&check(findings, requiring)), Ok(()));
+        let declared = json!({"form": {"id": "form-a", "revision": "r1"}});
+        assert_eq!(subjects_revision("form-a", &declared), Ok(("form-a", "r1")));
+    }
+
+    #[test]
+    fn a_subjects_reply_with_no_form_id_is_refused() {
+        let declared = json!({"form": {"revision": "r1"}});
+        assert_eq!(
+            subjects_revision("form-a", &declared),
+            Err("forms.subjects of form-a named no form_id".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_subjects_reply_with_no_revision_is_refused() {
+        let declared = json!({"form": {"id": "form-a"}});
+        assert_eq!(
+            subjects_revision("form-a", &declared),
+            Err("forms.subjects of form-a named no revision".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_missing_finding_with_no_lines_is_refused() {
+        for finding in [
+            json!({"kind": "missing"}),
+            json!({"kind": "missing", "lines": []}),
+        ] {
+            assert_eq!(
+                check_findings(&check(vec![finding], vec![])),
+                Err(format!(
+                    "{OF} listed a missing finding with no printed line"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_without_field_finding_with_no_line_is_refused() {
+        let finding = json!({"kind": "line_without_field"});
+        assert_eq!(
+            check_findings(&check(vec![finding], vec![])),
+            Err(format!(
+                "{OF} listed a line_without_field finding with no printed line"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_printed_line_with_no_id_is_refused() {
+        let finding = json!({"kind": "missing", "lines": [{"label": "Owner"}]});
+        assert_eq!(
+            check_findings(&check(vec![finding], vec![])),
+            Err(format!("{OF} listed a missing line with no id"))
+        );
+    }
+
+    #[test]
+    fn a_line_the_outline_does_not_print_is_refused() {
+        let finding = json!({"kind": "missing", "lines": [{"id": "line-1"}, {"id": "line-9"}]});
+        assert_eq!(
+            check_findings(&check(vec![finding], vec![])),
+            Err(format!(
+                "{OF} listed line line-9, which the revision's outline does not print"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_requiring_line_with_no_line_id_is_refused() {
+        let requiring = vec![json!({"about": "applicant"})];
+        assert_eq!(
+            check_findings(&check(vec![], requiring)),
+            Err(format!("{OF} listed a requiring line with no line id"))
         );
     }
 }

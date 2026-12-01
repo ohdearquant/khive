@@ -23,8 +23,9 @@ use crate::definition::{
     OperationType, Refusal, SourceOrder, StepType, Stored,
 };
 use crate::frontier::{
-    check_operation, document_types_sought, evaluate, form_answers, missing_sought, Applied,
-    FormCheck, Found, GroupBy, Identity, Payload, Places, Requiring, RequiringLine,
+    check_findings, check_operation, document_types_sought, evaluate, form_answers, missing_sought,
+    subjects_revision, Applied, FormCheck, Found, GroupBy, Identity, Payload, Places, Requiring,
+    RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -1761,12 +1762,8 @@ impl OperationPack {
                 json!({ "form": form_id, "namespace": namespace }),
             )
             .await?;
-            let (Some(id), Some(revision)) = (
-                declared["form"]["id"].as_str(),
-                declared["form"]["revision"].as_str(),
-            ) else {
-                continue;
-            };
+            let (id, revision) =
+                subjects_revision(form_id, &declared).map_err(RuntimeError::Internal)?;
             let views: Vec<Value> = declared["subjects"].as_array().cloned().unwrap_or_default();
             let subjects: Vec<Subject> = views.iter().filter_map(Subject::from_view).collect();
             let decisions = self
@@ -1826,17 +1823,7 @@ impl OperationPack {
                 .cloned()
                 .collect();
             check.requiring = reply["requiring"].as_array().cloned().unwrap_or_default();
-            // The frontier keys each requiring line on its id: an entry without one could not
-            // be left out (A12.4), so it is refused rather than read as some other line.
-            if check
-                .requiring
-                .iter()
-                .any(|entry| entry["line"].as_str().is_none())
-            {
-                return Err(RuntimeError::Internal(format!(
-                    "forms.check of {form_id} revision {revision} listed a requiring line with no line id"
-                )));
-            }
+            check_findings(&check).map_err(RuntimeError::Internal)?;
             check.not_asked = reply["lines_not_asked"].as_u64().unwrap_or(0);
             read.insert((form_id.to_owned(), revision.to_owned()));
             checks.push(check);

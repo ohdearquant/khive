@@ -788,6 +788,47 @@ async fn forms_check_lists_the_letter_as_asked_only_on_no() {
     }
 }
 
+/// An answer outside the field's values fills no line: forms.check reports it beside a
+/// `missing` finding on the line it was asked on, and the frontier still owes the value.
+#[tokio::test]
+async fn an_answer_outside_the_fields_values_leaves_its_line_owed() {
+    let (store, _) = permit_store().await;
+    let reply = store
+        .call(
+            "forms.check",
+            json!({"forms": ["BP-1"], "answers": [{"subject": "applicant", "field": OWNS, "value": "maybe"}]}),
+            true,
+        )
+        .await;
+    let findings = reply["findings"].as_array().expect("findings");
+    let outside: Vec<&Value> = findings
+        .iter()
+        .filter(|finding| finding["kind"] == "value_outside_domain")
+        .collect();
+    assert_eq!(outside.len(), 1, "{reply}");
+    assert_eq!(outside[0]["field"], OWNS, "{reply}");
+    assert_eq!(outside[0]["allowed"], json!(["yes", "no"]), "{reply}");
+    let line = &outside[0]["asked_on"][0]["item_id"];
+    assert!(
+        findings.iter().any(|finding| finding["kind"] == "missing"
+            && finding["field"] == OWNS
+            && finding["lines"]
+                .as_array()
+                .is_some_and(|lines| lines.iter().any(|printed| printed["id"] == *line))),
+        "{reply}"
+    );
+    assert_eq!(reply["consistent"], false, "{reply}");
+
+    let view = permit_frontier(Some("maybe")).await;
+    assert!(!names_letter(&view["items"]), "{view}");
+    assert_eq!(
+        fields_missing(&view),
+        [(OWNS.to_owned(), Value::Null)],
+        "{view}"
+    );
+    assert_eq!(view["lines_not_asked"]["rule"], 2, "{view}");
+}
+
 const LETTER_LABEL: &str = "Letter of authority from the owner";
 
 /// Puts the letter of authority about `about` and adds a second line of the same label and
