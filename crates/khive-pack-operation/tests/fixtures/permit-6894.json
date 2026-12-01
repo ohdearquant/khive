@@ -1781,6 +1781,612 @@
           }
         }
       ]
+    },
+    {
+      "row": "6894-15",
+      "setup": [
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "permit-objection",
+                  "version": 1,
+                  "slots": [{ "name": "officer" }],
+                  "status_words": ["objection", "waived"],
+                  "steps": [{ "name": "issue the permit", "by": "officer", "outcome": true }],
+                  "rules": [
+                    {
+                      "step": "issue the permit",
+                      "action": "hold",
+                      "owner": "planning-officer",
+                      "when": [[{ "observation": { "word": "objection" } }]],
+                      "unless": [[{ "observation": { "word": "waived" } }]],
+                      "citation": "Permit handbook §15"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": { "ok": { "published": [{ "id": "permit-objection", "version": 1 }] } }
+        },
+        {
+          "verb": "operation.open",
+          "args": { "type": "permit-objection", "version": 1 },
+          "expect": { "ok": { "type": { "id": "permit-objection", "version": 1 } } }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "assign-officer",
+                "slot": "officer",
+                "identity": { "kind": "person", "key": "clerk-1" },
+                "observed_at": "2029-12-30T09:00:00Z"
+              },
+              {
+                "kind": "observation",
+                "key": "objection",
+                "word": "objection",
+                "producer": "permit-desk",
+                "observed_at": "2030-01-01T09:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                { "key": "assign-officer", "sequence": 1 },
+                { "key": "objection", "sequence": 2 }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-01T09:00:00Z",
+            "group_by": "supplier"
+          },
+          "expect": {
+            "ok": {
+              "steps": [{ "step": "issue the permit", "status": "blocked" }],
+              "items": [
+                {
+                  "kind": "act_blocked",
+                  "step": "issue the permit",
+                  "held_by": {
+                    "rule": "Permit handbook §15",
+                    "alternative": 0,
+                    "records": [2],
+                    "owner": "planning-officer"
+                  }
+                }
+              ],
+              "groups": [
+                {
+                  "supplier": { "owner": "planning-officer" },
+                  "items": [{ "kind": "act_blocked", "step": "issue the permit" }]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "observation",
+                "key": "waived",
+                "word": "waived",
+                "producer": "permit-desk",
+                "observed_at": "2030-01-02T09:00:00Z"
+              }
+            ]
+          },
+          "expect": { "ok": { "recorded": [{ "key": "waived", "sequence": 3 }] } }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": { "operation": "$prev.operation_id", "as_of": "2030-01-02T09:00:00Z" },
+          "expect": {
+            "ok": {
+              "steps": [{ "step": "issue the permit", "status": "owed" }],
+              "items": [{ "kind": "act_owed", "step": "issue the permit" }]
+            }
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": { "type": "permit-objection", "version": 1 },
+          "expect": { "ok": { "type": { "id": "permit-objection", "version": 1 } } }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "assign-officer",
+                "slot": "officer",
+                "identity": { "kind": "person", "key": "clerk-1" },
+                "observed_at": "2029-12-30T09:00:00Z"
+              },
+              {
+                "kind": "observation",
+                "key": "objection",
+                "word": "objection",
+                "producer": "permit-desk",
+                "observed_at": "2030-01-01T09:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                { "key": "assign-officer", "sequence": 1 },
+                { "key": "objection", "sequence": 2 }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": { "operation": "$prev.operation_id", "as_of": "2030-01-01T09:00:00Z" },
+          "expect": {
+            "ok": {
+              "steps": [{ "step": "issue the permit", "status": "blocked" }],
+              "items": [
+                {
+                  "kind": "act_blocked",
+                  "step": "issue the permit",
+                  "held_by": {
+                    "rule": "Permit handbook §15",
+                    "alternative": 0,
+                    "records": [2],
+                    "owner": "planning-officer"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "act",
+                "key": "issued-under-hold",
+                "step": "issue the permit",
+                "observed_at": "2030-01-02T09:00:00Z"
+              }
+            ]
+          },
+          "expect": { "ok": { "recorded": [{ "key": "issued-under-hold", "sequence": 3 }] } }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": { "operation": "$prev.operation_id", "as_of": "2030-01-02T09:00:00Z" },
+          "expect": {
+            "ok": {
+              "complete": true,
+              "steps": [{ "step": "issue the permit", "status": "done" }],
+              "items": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "row": "6894-16",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "LIEN-REGISTER",
+              "revision": "1",
+              "title": "Lien register",
+              "source": {
+                "url": "https://forms.example/LIEN-REGISTER.pdf",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "terms": { "kinds": ["person"], "roles": ["officer"] },
+              "subjects": [{ "id": "officer", "kind": "person", "role": "officer" }],
+              "fields": [
+                {
+                  "name": "lien status",
+                  "definition": "The registered lien status of a permit.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "lien status",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "filled_by": "officer",
+                  "about": "officer",
+                  "field": "lien status"
+                }
+              ]
+            }
+          },
+          "expect": { "ok": { "loaded": true } }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "permit-lien-review",
+                  "version": 1,
+                  "slots": [{ "name": "officer" }],
+                  "facts": [{ "field": "lien status", "json_type": "string" }],
+                  "steps": [
+                    {
+                      "name": "read the lien register",
+                      "by": "officer",
+                      "produces": [{ "field": "lien status", "class": "read" }]
+                    },
+                    { "name": "issue the permit", "by": "officer", "outcome": true }
+                  ],
+                  "requirements": [
+                    {
+                      "name": "lien-clear",
+                      "level": "hard",
+                      "resolved_by": "officer",
+                      "holds": [{ "fact": { "field": "lien status", "equals": "clear" } }],
+                      "max_age": { "lien status": "P30D" }
+                    }
+                  ],
+                  "rules": [
+                    {
+                      "step": "issue the permit",
+                      "action": "require",
+                      "requirement": "lien-clear",
+                      "citation": "Permit handbook §16"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": { "ok": { "published": [{ "id": "permit-lien-review", "version": 1 }] } }
+        },
+        {
+          "verb": "operation.open",
+          "args": { "type": "permit-lien-review", "version": 1 },
+          "expect": { "ok": { "type": { "id": "permit-lien-review", "version": 1 } } }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "assign-officer",
+                "slot": "officer",
+                "identity": { "kind": "person", "key": "clerk-1" },
+                "observed_at": "2029-12-30T09:00:00Z"
+              }
+            ]
+          },
+          "expect": { "ok": { "recorded": [{ "key": "assign-officer", "sequence": 1 }] } }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": { "operation": "$prev.operation_id", "as_of": "2030-02-01T09:00:00Z" },
+          "expect": {
+            "ok": {
+              "steps": [
+                { "step": "read the lien register", "status": "owed" },
+                { "step": "issue the permit", "status": "blocked" }
+              ],
+              "items": [
+                { "kind": "act_owed", "step": "read the lien register" },
+                {
+                  "kind": "act_blocked",
+                  "step": "issue the permit",
+                  "required_by": {
+                    "rule": "Permit handbook §16",
+                    "alternative": 0,
+                    "records": [],
+                    "requirement": "lien-clear",
+                    "level": "hard",
+                    "items": [
+                      {
+                        "kind": "requirement_unknown",
+                        "looks_for": [{ "field": "lien status" }],
+                        "requirement": "lien-clear",
+                        "level": "hard"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "kind": "requirement_unknown",
+                  "looks_for": [{ "field": "lien status" }],
+                  "requirement": "lien-clear",
+                  "level": "hard"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "lien-read",
+                "field": "lien status",
+                "value": "clear",
+                "observed_at": "2030-01-01T09:00:00Z"
+              }
+            ]
+          },
+          "expect": { "ok": { "recorded": [{ "key": "lien-read", "sequence": 2 }] } }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": { "operation": "$prev.operation_id", "as_of": "2030-02-01T09:00:00Z" },
+          "expect": {
+            "ok": {
+              "steps": [
+                { "step": "read the lien register", "status": "owed" },
+                { "step": "issue the permit", "status": "blocked" }
+              ],
+              "items": [
+                { "kind": "act_owed", "step": "read the lien register" },
+                {
+                  "kind": "act_blocked",
+                  "step": "issue the permit",
+                  "required_by": {
+                    "rule": "Permit handbook §16",
+                    "alternative": 0,
+                    "records": [],
+                    "requirement": "lien-clear",
+                    "level": "hard",
+                    "items": [
+                      {
+                        "kind": "fact_stale",
+                        "field": "lien status",
+                        "max_age": "P30D",
+                        "observed_at": "2030-01-01T09:00:00.000000Z",
+                        "refreshed_by": [{ "step": "read the lien register", "by": "officer" }],
+                        "requirement": "lien-clear",
+                        "level": "hard"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "kind": "fact_stale",
+                  "field": "lien status",
+                  "max_age": "P30D",
+                  "observed_at": "2030-01-01T09:00:00.000000Z",
+                  "refreshed_by": [{ "step": "read the lien register", "by": "officer" }],
+                  "requirement": "lien-clear",
+                  "level": "hard"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "lien-refreshed",
+                "field": "lien status",
+                "value": "clear",
+                "observed_at": "2030-01-31T09:00:00Z"
+              }
+            ]
+          },
+          "expect": { "ok": { "recorded": [{ "key": "lien-refreshed", "sequence": 3 }] } }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": { "operation": "$prev.operation_id", "as_of": "2030-02-01T09:00:00Z" },
+          "expect": {
+            "ok": {
+              "steps": [
+                { "step": "read the lien register", "status": "owed" },
+                { "step": "issue the permit", "status": "owed" }
+              ],
+              "items": [
+                { "kind": "act_owed", "step": "read the lien register" },
+                { "kind": "act_owed", "step": "issue the permit" }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "permit-lien-review",
+                  "version": 2,
+                  "slots": [{ "name": "officer" }],
+                  "facts": [{ "field": "lien status", "json_type": "string" }],
+                  "steps": [
+                    {
+                      "name": "read the lien register",
+                      "by": "officer",
+                      "produces": [{ "field": "lien status", "class": "read" }]
+                    },
+                    { "name": "issue the permit", "by": "officer", "outcome": true }
+                  ],
+                  "requirements": [
+                    {
+                      "name": "lien-clear",
+                      "level": "advisory",
+                      "resolved_by": "officer",
+                      "holds": [{ "fact": { "field": "lien status", "equals": "clear" } }],
+                      "max_age": { "lien status": "P30D" }
+                    }
+                  ],
+                  "rules": [
+                    {
+                      "step": "issue the permit",
+                      "action": "require",
+                      "requirement": "lien-clear",
+                      "citation": "Permit handbook §16"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": { "ok": { "published": [{ "id": "permit-lien-review", "version": 2 }] } }
+        },
+        {
+          "verb": "operation.open",
+          "args": { "type": "permit-lien-review", "version": 2 },
+          "expect": { "ok": { "type": { "id": "permit-lien-review", "version": 2 } } }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "assign-officer",
+                "slot": "officer",
+                "identity": { "kind": "person", "key": "clerk-1" },
+                "observed_at": "2029-12-30T09:00:00Z"
+              }
+            ]
+          },
+          "expect": { "ok": { "recorded": [{ "key": "assign-officer", "sequence": 1 }] } }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": { "operation": "$prev.operation_id", "as_of": "2030-02-01T09:00:00Z" },
+          "expect": {
+            "ok": {
+              "steps": [
+                { "step": "read the lien register", "status": "owed" },
+                { "step": "issue the permit", "status": "blocked" }
+              ],
+              "items": [
+                { "kind": "act_owed", "step": "read the lien register" },
+                {
+                  "kind": "act_blocked",
+                  "step": "issue the permit",
+                  "required_by": {
+                    "rule": "Permit handbook §16",
+                    "alternative": 0,
+                    "records": [],
+                    "requirement": "lien-clear",
+                    "level": "advisory",
+                    "items": [
+                      {
+                        "kind": "requirement_unknown",
+                        "looks_for": [{ "field": "lien status" }],
+                        "requirement": "lien-clear",
+                        "level": "advisory"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "kind": "requirement_unknown",
+                  "looks_for": [{ "field": "lien status" }],
+                  "requirement": "lien-clear",
+                  "level": "advisory"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "lien-read",
+                "field": "lien status",
+                "value": "clear",
+                "observed_at": "2030-01-01T09:00:00Z"
+              }
+            ]
+          },
+          "expect": { "ok": { "recorded": [{ "key": "lien-read", "sequence": 2 }] } }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": { "operation": "$prev.operation_id", "as_of": "2030-02-01T09:00:00Z" },
+          "expect": {
+            "ok": {
+              "steps": [
+                { "step": "read the lien register", "status": "owed" },
+                { "step": "issue the permit", "status": "blocked" }
+              ],
+              "items": [
+                { "kind": "act_owed", "step": "read the lien register" },
+                {
+                  "kind": "act_blocked",
+                  "step": "issue the permit",
+                  "required_by": {
+                    "rule": "Permit handbook §16",
+                    "alternative": 0,
+                    "records": [],
+                    "requirement": "lien-clear",
+                    "level": "advisory",
+                    "items": [
+                      {
+                        "kind": "fact_stale",
+                        "field": "lien status",
+                        "max_age": "P30D",
+                        "observed_at": "2030-01-01T09:00:00.000000Z",
+                        "refreshed_by": [{ "step": "read the lien register", "by": "officer" }],
+                        "requirement": "lien-clear",
+                        "level": "advisory"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "kind": "fact_stale",
+                  "field": "lien status",
+                  "max_age": "P30D",
+                  "observed_at": "2030-01-01T09:00:00.000000Z",
+                  "refreshed_by": [{ "step": "read the lien register", "by": "officer" }],
+                  "requirement": "lien-clear",
+                  "level": "advisory"
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ],
   "waiting": [
