@@ -2549,3 +2549,129 @@ order moves item 12 ahead of items 6 to 11:
     on the record path while the import path passes it.
   - A control on a copy of one fixture with one expected frontier changed fails its case, and a
     copy missing `cases.json` fails as incomplete.
+
+## Amendment 11 (2026-11-30): who recorded a record, and a document met through its issuer
+
+Serves #7086 and #7087. It amends section 9 (what a record keeps), A6.3 (what reports an act on a
+held unit), A8.3 (when a `document` record meets a requiring line) and A10.5 (the records
+document). Amendments 6 to 10 come before it.
+
+Section 9 lists what `operation_records` keeps, and the actor whose token wrote a row is not among
+it. An operation keeps `opened_by` and a slot decision keeps `decided_by`, each the id of the
+calling actor, but a record names nobody. So an act on a held unit (A6.3), the records that stop a
+rule firing, and a `document` record name no one who stated them. A8.3 meets a requiring line with
+any applying `document` record of its type, and `issued_by` is the caller's statement (A8.2), so a
+writer of the namespace meets the municipality's line with a record that names itself, or names no
+issuer.
+
+### A11.1 `recorded_by`
+
+Every row written to `operation_records`, by `open`, `bind` or `record`, keeps `recorded_by`: the
+id of the actor whose token made the call, as `open` keeps `opened_by`. No item gives it.
+
+It is kept in a table of its own, `operation_record_actors`: namespace, operation id, sequence and
+`recorded_by`, one row per record, keyed by operation id and sequence and referencing the record.
+The pack applies each table's statement with `CREATE ... IF NOT EXISTS` at every start and never
+versions it, so a column added to `operation_records` would never reach a store that already holds
+that table; A2.6 kept the source order beside the definitions for the same reason. The row is
+written in the unit that writes the record. The table refuses an update, a delete and a second row
+for one record by trigger, as every operation table does. A record written before this amendment
+has no row, and every read gives its `recorded_by` as null.
+
+`recorded_by` is outside the payload and its digest. Recording the same caller key with the same
+item again, by any actor, writes nothing and keeps the first actor, so section 9's replay is
+unchanged. The second call leaves the audit event every dispatch leaves (`khive_gate::AuditEvent`,
+whose `actor` is the caller).
+
+Who may record is unchanged: any actor whose token writes the operation's namespace, a held unit
+included (A6.3). `recorded_by` makes such an act attributable; it does not refuse it. Whether an
+act on a held unit should need the authority of the rule's owner is not decided here.
+
+### A11.2 Where `recorded_by` is read
+
+- `record` and `bind`: each entry of `recorded` in the reply of `record`, and the reply of `bind`,
+  gains `recorded_by`. A new row gives the caller's actor. A replay gives the actor of the first
+  write, or null when that row has none, so a caller replaying a key another actor wrote first
+  sees who did.
+- `operation.check`: `fact_before_step` gives `recorded_by` in `fact`, and in `act` when `act` is
+  not null.
+- `frontier`: the `unattested` entries of A11.3. No other item changes; the `records` lists that
+  name evidence stay lists of sequences.
+- The records document (A10.5): each record gains `recorded_by`, null for a row with none.
+  `import_records` writes it as the document gives it and stamps nothing, as it writes
+  `opened_by`; the importing actor is named by the call's audit event. The format keeps its name,
+  since keys are only added (A10.7). Whichever of 12b and this amendment's first pull request lands
+  second adds the key.
+- `conform` (section 12), when built, names `recorded_by` on `done_while_held`. Until then, an act
+  on a held unit is attributed through the reads above.
+
+### A11.3 A document is met through its issuer
+
+This replaces A8.3's sentence "A requiring line is met when a `document` record of the line's
+document type applies."
+
+When a slot of the type holds the issuer class of the line's document type (A8.1), a requiring line
+is met by an applying `document` record of that type whose `issued_by` is an identity bound to that
+slot as of the read, the same identity by section 9's rule (same kind and key). When the document
+type has no issuer class, or no slot holds it, any applying record of the type meets the line, as
+before.
+
+- While the slot is unbound, no record meets the line, and `document_missing` names the slot
+  without an identity, as A8.3 gives it. A record already held meets the line from the first read
+  at which the slot is bound to the identity it names; nothing is recorded again.
+- A repeating slot: any identity bound to it.
+- A line of a `one_of` group is met through its group (A9.8) only by another line of the group
+  that is met under this section.
+- An applying record of the type that does not meet a line is listed on that line's
+  `document_missing` item as `unattested`, one `{sequence, issued_by, recorded_by}` per record in
+  sequence order, with `issued_by` null when the record gives none. The item and its kind are
+  otherwise unchanged, so a unit held back for the line (A9.2) stays held back, and A8.4's fold is
+  unchanged.
+
+An unbound slot meets nothing because there is no identity to compare it with. Meeting the line
+with any record until the slot is bound would let an early record naming anyone meet it for as long
+as the slot stays unbound, and `document_missing` already names the slot to bind. `unattested` is a
+field and not an item of its own because the line is still missing: a second item for one line
+would be grouped and counted twice, by `group_by` and by A9.2.
+
+What this does not do. `issued_by` is still the caller's statement. A writer of the namespace can
+record a document that names the bound municipality, and the pack cannot tell it from the
+municipality's own record, because the actor of a token and the identity bound to a slot are not
+linked anywhere in the pack. `recorded_by` names who stated it. Checking a document's digest
+against the issuer's own copy is left to the caller.
+
+### A11.4 Digests, admission and landing
+
+No definition's bytes change, so no digest moves, and the new table is outside every digest. No
+verb is added, so no admission list changes. The replies of `record` and `bind` gain
+`recorded_by`, `check`'s finding gains it, and `document_missing` gains `unattested`. Each changes
+a published read, so each carries a CHANGELOG line and an update to the verb's description.
+
+It lands as two pull requests, after this amendment and after the code of Amendment 9:
+
+- 11a: A11.1 and A11.2. Arms:
+  - A `record` call by actor X writes one actor row per new record naming X, and the reply names X
+    for each.
+  - Actor Y records X's key with the same item: one record row and one actor row, Y's reply names
+    X, and Y's call leaves one audit event naming Y.
+  - A record row with no actor row, as a store from before this amendment holds: a replay of it and
+    `check` give `recorded_by` null.
+  - An update and a delete on `operation_record_actors`, and a second row for one record, are
+    refused by its triggers.
+  - `fact_before_step` with the fact recorded by X and the act by Y names X in `fact` and Y in
+    `act`.
+  - An act on a held unit recorded by Y counts, as A6.3 says, and the reply names Y.
+- 11b: A11.3. Arms, on fixture B with the municipality bound:
+  - A `zoning-certificate` record naming the applicant as `issued_by`: `document_missing` stays,
+    with one `unattested` entry naming the applicant, and `submit-application` stays
+    `act_blocked` with `documents_unmet`. A record naming the municipality: both go.
+  - A record with no `issued_by`: one `unattested` entry with `issued_by` null.
+  - The municipality slot unbound: a record naming the municipality's identity does not meet the
+    line; binding the slot to that identity then meets it with no further record.
+  - A repeating issuer slot bound to two identities: a record naming the second meets the line.
+  - A document type with no issuer class, and a class no slot holds: any applying record meets the
+    line.
+  - A `one_of` group whose other line has only an `unattested` record is not met through it.
+  - Arms of earlier amendments that record a document of an issuer type give `issued_by` naming
+    the bound issuer.
+  - A control that compares no identity turns the first arm red.
