@@ -12,7 +12,7 @@ use khive_runtime::{
     EmbedderProvider, EngineConfig, KhiveRuntime, PackRegistry, RuntimeConfig, RuntimeError,
     VerbRegistry, VerbRegistryBuilder,
 };
-use khive_types::Pack;
+use khive_types::{ErrorKind, Pack};
 use lattice_embed::{EmbedError, EmbeddingModel, EmbeddingService};
 use serde_json::{json, Value};
 
@@ -377,10 +377,25 @@ async fn case_1_loading_a_into_an_empty_namespace() {
         .call("forms.load", json!({"document": form_a()}))
         .await;
     assert_eq!(
-        again["loaded"], false,
-        "loading the same revision twice changes nothing: {again}"
+        again,
+        json!({
+            "loaded": false, "form": {"id": reply["form"]["id"], "key": A_KEY},
+            "counts": {
+                "forms": 0, "document_types": 0, "issuers": 0, "sections": 0, "items": 0,
+                "fields": 0, "fields_reused": 0, "aliases_added": 0, "values": 0, "rules": 0,
+                "relations": 0, "relations_pending": 0, "relations_completed": 0, "subjects": 0, "terms": 0
+            },
+            "items": [], "warnings": [format!("{A_KEY} is already loaded; nothing changed")]
+        })
     );
-    assert_eq!(again["form"]["id"], reply["form"]["id"]);
+    let holder = store
+        .call(
+            "get",
+            json!({"kind": "concept", "key": "forms/form/WIRE-1@2026-01"}),
+        )
+        .await;
+    assert_eq!(holder["id"], reply["form"]["id"]);
+    assert_eq!(holder["entity_type"], "form");
     assert_eq!(
         reply["document_type"]["minted"], true,
         "a form that declares no document type gets one minted from its own id: {reply}"
@@ -391,6 +406,67 @@ async fn case_1_loading_a_into_an_empty_namespace() {
         1 + 1 + 1 + 7 + 7 + 3,
         "one issuer, one document type, one form, seven items, seven fields, three values: {export}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn occupied_form_revision_key_refuses_the_load_without_writing() {
+    let store = Store::new();
+    let key = "forms/form/X@1";
+    let holder = store.call("create", json!({
+        "kind": "concept", "name": "Revision key holder", "key": key, "skip_dedup_check": true
+    })).await;
+    let holder_id = holder["id"].as_str().expect("keyed concept id");
+    let before = store.call("forms.export", json!({})).await;
+    assert_eq!(before["nodes"], json!([]));
+
+    let mut document = form_a();
+    document["form_id"] = json!("X");
+    document["revision"] = json!("1");
+    let error = store
+        .registry
+        .dispatch("forms.load", json!({"document": document}))
+        .await
+        .expect_err("a plain concept already holds the revision key");
+    let RuntimeError::Khive(error) = error else {
+        panic!("typed conflict expected, got {error:?}");
+    };
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    let details = error.details().expect("key conflict details");
+    assert_eq!(details.get("reason"), Some("key_conflict"));
+    assert_eq!(details.get("key"), Some(key));
+    assert_eq!(details.get("existing_id"), Some(holder_id));
+
+    // The export contains all form, item and field nodes, together with their edges.
+    let after = store.call("forms.export", json!({})).await;
+    assert_eq!(after, before);
+    let still_held = store
+        .call("get", json!({"kind": "concept", "key": key}))
+        .await;
+    assert_eq!(still_held["id"], holder["id"]);
+    assert_eq!(still_held["name"], "Revision key holder");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_loads_of_one_document_started_together_load_it_once() {
+    let store = Store::new();
+    let (one, two) = tokio::join!(
+        store.call("forms.load", json!({"document": form_a()})),
+        store.call("forms.load", json!({"document": form_a()})),
+    );
+    let loaded = [&one, &two]
+        .iter()
+        .filter(|reply| reply["loaded"] == true)
+        .count();
+    assert_eq!(loaded, 1, "exactly one load writes: {one} {two}");
+    assert_eq!(one["form"]["id"], two["form"]["id"], "{one} {two}");
+    let export = store.call("forms.export", json!({})).await;
+    let forms = export["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter(|node| node["type"] == "form")
+        .count();
+    assert_eq!(forms, 1, "{export}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -754,6 +830,15 @@ async fn case_8_export_then_replay_into_an_empty_namespace_is_identical() {
         .call("forms.replay", json!({"document": exported.clone()}))
         .await;
     assert_eq!(replayed["replayed"], true, "{replayed}");
+    let holder = empty
+        .call(
+            "get",
+            json!({"kind": "concept", "key": "forms/form/WIRE-1@2026-01"}),
+        )
+        .await;
+    assert_eq!(holder["entity_type"], "form");
+    assert_eq!(holder["properties"]["form_id"], A);
+    assert_eq!(holder["properties"]["revision"], "2026-01");
     let again = empty.call("forms.export", json!({})).await;
     assert_eq!(
         again["nodes"], exported["nodes"],
