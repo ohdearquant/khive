@@ -2244,7 +2244,9 @@ pub(crate) async fn forms_read(
 /// A document type's `forms.neighbourhood` reply, read in `namespace` when given and else in
 /// the caller's, or none when the forms pack holds no document type by that id there. Every
 /// caller refuses on none, so a type it cannot read is never taken as one with no lines; a reply
-/// that is not a document type node is an error.
+/// that is not a document type node is an error. Only the forms pack's own answer for a type it
+/// holds no node of means none: any other refusal of the read (a malformed namespace, a namespace
+/// the caller may not read) is returned as an error naming it, never reported as not loaded.
 async fn document_type_node(
     registry: &VerbRegistry,
     token: &NamespaceToken,
@@ -2261,9 +2263,21 @@ async fn document_type_node(
             "forms.neighbourhood on document_type:{id} answered a node of type {}",
             reply["node"]["type"]
         ))),
-        Err(RuntimeError::InvalidInput(_)) => Ok(None),
+        Err(RuntimeError::InvalidInput(message)) if message == not_loaded(id) => Ok(None),
+        Err(RuntimeError::InvalidInput(message)) => Err(RuntimeError::Internal(format!(
+            "forms.neighbourhood refused the read of document_type:{id}{}: {message}",
+            namespace
+                .map(|namespace| format!(" in {namespace}"))
+                .unwrap_or_default()
+        ))),
         Err(error) => Err(error),
     }
+}
+
+/// The refusal `forms.neighbourhood` gives when it holds no document type node by `id` in the
+/// namespace read (khive-pack-forms `find_node`).
+fn not_loaded(id: &str) -> String {
+    format!("no document type \"{id}\" is loaded")
 }
 
 /// The requiring lines of each document type in `sought`, read in `namespace` where the type is
@@ -2775,3 +2789,7 @@ async fn insert_record(
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "pack_tests.rs"]
+mod tests;
