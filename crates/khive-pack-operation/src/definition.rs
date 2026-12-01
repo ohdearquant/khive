@@ -79,6 +79,8 @@ impl Quantifier {
 pub(crate) enum Action {
     Activate,
     Skip,
+    Hold,
+    Require,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -599,7 +601,9 @@ struct RuleInput {
     step: String,
     action: Action,
     #[serde(default)]
-    when: Vec<Vec<Term>>,
+    requirement: Option<String>,
+    #[serde(default, deserialize_with = "given_rule_when")]
+    when: Option<Vec<Vec<Term>>>,
     #[serde(default)]
     unless: Vec<Vec<Term>>,
     #[serde(default)]
@@ -608,6 +612,14 @@ struct RuleInput {
     owner: Option<String>,
     #[serde(default)]
     citation: Option<String>,
+}
+
+// A missing premise can be unconditional; an explicitly supplied premise must be an array.
+fn given_rule_when<'de, D>(deserializer: D) -> Result<Option<Vec<Vec<Term>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::deserialize(deserializer).map(Some)
 }
 
 /// The stored operation type.
@@ -722,13 +734,15 @@ pub(crate) struct StepType {
     pub document_type: Option<String>,
 }
 
-/// A rule asks (`activate`) or skips a step when one of its `when` alternatives holds in full
-/// and none of its `unless` alternatives does. Only an `active` rule is read by the frontier.
+/// An active rule fires when one conjunction in `when` holds and none in `unless` does.
+/// A require rule names the operation-type requirement it reads for the unit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Rule {
     pub step: String,
     pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<String>,
     pub when: Vec<Vec<Term>>,
     pub unless: Vec<Vec<Term>>,
     pub status: RuleStatus,
@@ -2320,6 +2334,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 status: RuleStatus::Active,
                 owner: None,
                 citation: None,
+                requirement: None,
             });
         }
         if !step.unless.is_empty() {
@@ -2331,6 +2346,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 status: RuleStatus::Active,
                 owner: None,
                 citation: None,
+                requirement: None,
             });
         }
     }
@@ -2344,18 +2360,60 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 ),
             ));
         };
-        if rule.when.is_empty() {
+        if rule.action == Action::Hold
+            && rule
+                .owner
+                .as_deref()
+                .is_none_or(|owner| owner.trim().is_empty())
+        {
             return Err(Refusal::new(
-                "empty_premise",
-                format!("{}: a rule on step {} has no when", input.id, rule.step),
+                "missing_owner",
+                format!(
+                    "{}: a hold rule on step {} names no owner",
+                    input.id, rule.step
+                ),
             ));
         }
-        scope.check_alternatives(governing, "when", &rule.when)?;
+        match (rule.action, &rule.requirement) {
+            (Action::Require, None) => {
+                return Err(Refusal::new(
+                    "misplaced_requirement",
+                    format!(
+                        "{}: a require rule on step {} must name a requirement",
+                        input.id, rule.step
+                    ),
+                ));
+            }
+            (Action::Activate | Action::Skip | Action::Hold, Some(name)) => {
+                return Err(Refusal::new(
+                    "misplaced_requirement",
+                    format!(
+                        "{}: only a require rule on step {} may name requirement {name}",
+                        input.id, rule.step
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        let when = match &rule.when {
+            None if rule.action == Action::Require => vec![Vec::new()],
+            Some(when) if !when.is_empty() => {
+                scope.check_alternatives(governing, "when", when)?;
+                when.clone()
+            }
+            _ => {
+                return Err(Refusal::new(
+                    "empty_premise",
+                    format!("{}: a rule on step {} has no when", input.id, rule.step),
+                ))
+            }
+        };
         scope.check_alternatives(governing, "unless", &rule.unless)?;
         rules.push(Rule {
             step: rule.step.clone(),
             action: rule.action,
-            when: rule.when.clone(),
+            when,
+            requirement: rule.requirement.clone(),
             unless: rule.unless.clone(),
             status: rule.status,
             owner: rule.owner.clone(),
@@ -2377,6 +2435,16 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                     input.id, requirement.name
                 ),
             ));
+        }
+    }
+    for rule in &rules {
+        if let Some(name) = &rule.requirement {
+            if !requirement_names.contains(name.as_str()) {
+                return Err(Refusal::new(
+                    "unknown_requirement",
+                    format!("{}: a require rule on step {} names requirement {name}, which the type does not declare", input.id, rule.step),
+                ));
+            }
         }
     }
     for (word, steps) in &input.reopens {

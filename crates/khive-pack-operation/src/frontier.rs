@@ -2,8 +2,9 @@
 //!
 //! A step is asked of each identity in its `by` slot when that slot repeats, and once
 //! otherwise. Rules decide per identity: a skip rule that holds skips it, and when a step has
-//! activate rules, an identity none of them holds for is not asked. A step nobody is asked
-//! is bypassed, and a step after it waits on what the bypassed step waited on. A step is done
+//! activate rules, an identity none of them holds for is not asked. Hold and require rules can
+//! block an asked unit that has not acted. A step nobody is asked is bypassed, and a step after
+//! it waits on what the bypassed step waited on. A step is done
 //! when every asked identity acted (`all_of`), when one did (`at_least_one`), or, for a slot
 //! of one identity, when an act naming no identity or the identity bound there is recorded.
 
@@ -286,6 +287,11 @@ struct Unit {
     activation: Option<Activation>,
 }
 
+enum UnitBlock {
+    Hold(Value),
+    Require(Value),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Done,
@@ -316,9 +322,10 @@ struct StepEval {
 
 /// The records applied and every step evaluated: what the frontier and `operation.check` both
 /// read.
-struct Evaluated {
+struct Evaluated<'a> {
     state: State,
     evals: HashMap<String, StepEval>,
+    rules_by_step: HashMap<&'a str, Vec<(usize, &'a Rule)>>,
 }
 
 /// What a term is about: the operation, an identity bound in a slot, or a slot nothing is
@@ -506,7 +513,14 @@ impl Context<'_> {
         })
     }
 
-    fn activation(
+    fn firing_alternative(&self, rule: &Rule, by: &str, unit: Option<&Identity>) -> Option<usize> {
+        let alternative = self.first_holding(&rule.when, by, unit)?;
+        self.first_holding(&rule.unless, by, unit)
+            .is_none()
+            .then_some(alternative)
+    }
+
+    fn rule_evidence(
         &self,
         rule: &Rule,
         alternative: usize,
@@ -839,6 +853,9 @@ fn missing_item(
     if let Some(slot) = &need.slot {
         item["slot"] = json!(slot);
     }
+    if let Some(activation) = &unit.activation {
+        item["activated"] = json!(activation);
+    }
     item
 }
 
@@ -919,6 +936,57 @@ fn requirement_items(
     items
 }
 
+fn rule_block(
+    context: &Context<'_>,
+    rules: &[(usize, &Rule)],
+    requirements: &[(&TypeRequirement, Vec<Value>)],
+    by: &str,
+    unit: &Unit,
+) -> Option<UnitBlock> {
+    let identity = unit.identity.as_ref();
+    for (_, rule) in rules.iter().filter(|(_, rule)| rule.action == Action::Hold) {
+        if let Some((alternative, owner)) = context
+            .firing_alternative(rule, by, identity)
+            .zip(rule.owner.as_deref())
+        {
+            let mut evidence = json!(context.rule_evidence(rule, alternative, by, identity));
+            evidence["owner"] = json!(owner);
+            return Some(UnitBlock::Hold(evidence));
+        }
+    }
+    for (_, rule) in rules
+        .iter()
+        .filter(|(_, rule)| rule.action == Action::Require)
+    {
+        let Some(alternative) = context.firing_alternative(rule, by, identity) else {
+            continue;
+        };
+        let Some((requirement, items)) = requirements.iter().find(|(requirement, _)| {
+            rule.requirement.as_deref() == Some(requirement.name.as_str())
+        }) else {
+            continue;
+        };
+        let same_slot = requirement.per.as_deref() == Some(by);
+        let matched_identity = same_slot.then(|| json!(identity));
+        let matching: Vec<_> = items
+            .iter()
+            .filter(|item| {
+                matched_identity
+                    .as_ref()
+                    .is_none_or(|identity| item.get("identity") == Some(identity))
+            })
+            .collect();
+        if !matching.is_empty() {
+            let mut evidence = json!(context.rule_evidence(rule, alternative, by, identity));
+            evidence["requirement"] = json!(requirement.name);
+            evidence["level"] = json!(requirement.level.as_str());
+            evidence["items"] = json!(matching);
+            return Some(UnitBlock::Require(evidence));
+        }
+    }
+    None
+}
+
 fn unit_supplier(by: &str, identity: Option<&Identity>) -> Value {
     match identity {
         Some(identity) => json!({"slot": by, "identity": identity}),
@@ -928,13 +996,22 @@ fn unit_supplier(by: &str, identity: Option<&Identity>) -> Value {
 
 /// Apply the records and evaluate every step, each after the steps it waits on and the steps its
 /// rules test.
-fn evaluate_steps(
-    definition: &OperationType,
+fn evaluate_steps<'a>(
+    definition: &'a OperationType,
     step_types: &HashMap<String, StepType>,
     records: &[Applied],
-) -> Result<Evaluated, String> {
+) -> Result<Evaluated<'a>, String> {
     let state = State::apply(records, &definition.reopens);
     let order = evaluation_order(definition)?;
+    let mut rules_by_step: HashMap<&str, Vec<(usize, &Rule)>> = HashMap::new();
+    for (index, rule) in definition.rules.iter().enumerate() {
+        if rule.status == RuleStatus::Active {
+            rules_by_step
+                .entry(&rule.step)
+                .or_default()
+                .push((index, rule));
+        }
+    }
     let mut evals: HashMap<String, StepEval> = HashMap::new();
     for name in &order {
         let step = definition
@@ -959,12 +1036,10 @@ fn evaluate_steps(
         } else {
             vec![bound.into_iter().next()]
         };
-        let rules: Vec<(usize, &crate::definition::Rule)> = definition
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule.step == *name && rule.status == RuleStatus::Active)
-            .collect();
+        let rules = rules_by_step
+            .get(name.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let has_activate = rules
             .iter()
             .any(|(_, rule)| rule.action == Action::Activate);
@@ -979,12 +1054,7 @@ fn evaluate_steps(
             .into_iter()
             .map(|identity| {
                 let fires = |rule: &Rule| {
-                    let alternative =
-                        context.first_holding(&rule.when, &step_type.by, identity.as_ref())?;
-                    context
-                        .first_holding(&rule.unless, &step_type.by, identity.as_ref())
-                        .is_none()
-                        .then_some(alternative)
+                    context.firing_alternative(rule, &step_type.by, identity.as_ref())
                 };
                 let skipped = rules
                     .iter()
@@ -1001,7 +1071,7 @@ fn evaluate_steps(
                 {
                     (
                         Asked::Yes,
-                        Some(context.activation(
+                        Some(context.rule_evidence(
                             rule,
                             alternative,
                             &step_type.by,
@@ -1082,7 +1152,11 @@ fn evaluate_steps(
             },
         );
     }
-    Ok(Evaluated { state, evals })
+    Ok(Evaluated {
+        state,
+        evals,
+        rules_by_step,
+    })
 }
 
 /// Whether the type's outcome step is done.
@@ -1277,7 +1351,11 @@ pub(crate) fn evaluate(
     group_by: GroupBy,
     as_of_us: i64,
 ) -> Result<Value, String> {
-    let Evaluated { state, evals } = evaluate_steps(definition, step_types, records)?;
+    let Evaluated {
+        state,
+        evals,
+        rules_by_step,
+    } = evaluate_steps(definition, step_types, records)?;
     let opener = json!({"opener": opened_by});
     let suppliers_of = |name: &str| -> Vec<Value> {
         let Some(eval) = evals.get(name) else {
@@ -1304,6 +1382,24 @@ pub(crate) fn evaluate(
         .map(|step| step.name.clone());
     let complete = outcome_done(definition, &evals);
 
+    // A hold or requirement does not change which recorded acts count. With completion
+    // settled, a requirement can read any step's done state, including a later step.
+    let context = Context {
+        state: &state,
+        evals: &evals,
+        definition,
+        step_types,
+    };
+    let requirements: Vec<_> = definition
+        .requirements
+        .iter()
+        .map(|requirement| {
+            (
+                requirement,
+                requirement_items(&context, requirement, as_of_us),
+            )
+        })
+        .collect();
     let mut items: Vec<Value> = Vec::new();
     let mut held: Vec<(String, Vec<String>)> = Vec::new();
     let mut not_asked: Vec<Value> = Vec::new();
@@ -1313,8 +1409,34 @@ pub(crate) fn evaluate(
         else {
             continue;
         };
-        let mut view = json!({"step": step.name, "status": eval.status.as_str()});
-        // Each owed act has its unit's evidence. The shared step row uses the first activated unit.
+        let rules = rules_by_step
+            .get(step.name.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pending: Vec<_> = if matches!(eval.status, Status::Owed | Status::Blocked) {
+            eval.units
+                .iter()
+                .filter(|unit| unit.asked == Asked::Yes && unit.act.is_none())
+                .map(|unit| {
+                    (
+                        unit,
+                        rule_block(&context, rules, &requirements, &step_type.by, unit),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let status = if eval.status == Status::Owed
+            && !pending.is_empty()
+            && pending.iter().all(|(_, block)| block.is_some())
+        {
+            Status::Blocked
+        } else {
+            eval.status
+        };
+        let mut view = json!({"step": step.name, "status": status.as_str()});
+        // Items have their unit's evidence. The shared step row uses the first activated unit.
         if let Some(activation) = eval.units.iter().find_map(|unit| unit.activation.as_ref()) {
             view["activated"] = json!(activation);
         }
@@ -1379,12 +1501,8 @@ pub(crate) fn evaluate(
                     })
                     .map(|after| json!({"step": after, "suppliers": suppliers_of(after)}))
                     .collect();
-                for unit in eval
-                    .units
-                    .iter()
-                    .filter(|unit| unit.asked == Asked::Yes && unit.act.is_none())
-                {
-                    let owed = eval.status == Status::Owed;
+                for (unit, block) in pending {
+                    let owed = eval.status == Status::Owed && block.is_none();
                     if owed {
                         // A step whose predecessors are done is owed only once every input it
                         // requires is recorded (ADR-222 A2.4).
@@ -1409,12 +1527,16 @@ pub(crate) fn evaluate(
                     if let Some(quantifier) = step_type.quantifier {
                         item["quantifier"] = json!(quantifier.as_str());
                     }
-                    if owed {
-                        if let Some(activation) = &unit.activation {
-                            item["activated"] = json!(activation);
-                        }
-                    } else {
+                    if let Some(activation) = &unit.activation {
+                        item["activated"] = json!(activation);
+                    }
+                    if !waits_on.is_empty() {
                         item["waits_on"] = json!(waits_on);
+                    }
+                    match block {
+                        Some(UnitBlock::Hold(evidence)) => item["held_by"] = evidence,
+                        Some(UnitBlock::Require(evidence)) => item["required_by"] = evidence,
+                        None => {}
                     }
                     items.push(item);
                 }
@@ -1435,15 +1557,7 @@ pub(crate) fn evaluate(
         }));
     }
     // Requirement items are given whether or not the outcome is done (A3.2).
-    let context = Context {
-        state: &state,
-        evals: &evals,
-        definition,
-        step_types,
-    };
-    for requirement in &definition.requirements {
-        items.extend(requirement_items(&context, requirement, as_of_us));
-    }
+    items.extend(requirements.into_iter().flat_map(|(_, items)| items));
 
     let group_key = |supplier: &Value| -> Value {
         match group_by {
@@ -1462,6 +1576,11 @@ pub(crate) fn evaluate(
                 for supplier in wait["suppliers"].as_array().into_iter().flatten() {
                     keys.push(group_key(supplier));
                 }
+            }
+            if let Some(owner) = item["held_by"].get("owner") {
+                keys.push(json!({"owner": owner}));
+            } else if keys.is_empty() {
+                keys.push(group_key(&item["supplier"]));
             }
         } else {
             keys.push(group_key(&item["supplier"]));
@@ -1519,7 +1638,7 @@ pub(crate) fn check_operation(
     if ordered.is_empty() {
         return Ok(Vec::new());
     }
-    let Evaluated { state, evals } = evaluate_steps(definition, step_types, records)?;
+    let Evaluated { state, evals, .. } = evaluate_steps(definition, step_types, records)?;
     let place: HashMap<i64, usize> = records
         .iter()
         .enumerate()

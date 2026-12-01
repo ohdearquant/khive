@@ -250,6 +250,148 @@ fn requirements_resolve_only_the_fields_they_read_through_named_conditions() {
     );
 }
 
+fn type_with_rule(rule: Value) -> Value {
+    let mut source = base();
+    source["requirements"] = json!([{
+        "name":"lien clear", "level":"hard","resolved_by":"office",
+        "holds":[{"fact":{"field":"lien","equals":"clear"}}]
+    }]);
+    source["rules"] = json!([rule]);
+    source
+}
+
+#[test]
+fn hold_and_require_store_owner_requirement_and_explicit_alternatives() {
+    let when = json!([[{"fact":{"field":"objection","present":true}}]]);
+    let unless = json!([[{"fact":{"field":"released","present":true}}]]);
+    let mut source = type_with_rule(json!({
+        "step":"issue","action":"hold","when":when,"unless":unless,"owner":"office/team A",
+        "citation":"manual/4","status":"proposed"
+    }));
+    source["rules"].as_array_mut().unwrap().push(json!({
+        "step":"issue","action":"require","requirement":"lien clear","when":when,"owner":"desk","unless":unless
+    }));
+    let compiled = one(source).unwrap();
+    let stored: Value = serde_json::from_slice(&compiled.operation_type.bytes).unwrap();
+    assert_eq!(
+        stored["rules"][0],
+        json!({
+            "step":"issue","action":"hold","when":when,"unless":unless,"owner":"office/team A",
+            "citation":"manual/4","status":"proposed"
+        })
+    );
+    assert_eq!(
+        stored["rules"][1],
+        json!({
+            "step":"issue","action":"require","requirement":"lien clear","when":when,"unless":unless,
+            "owner":"desk","status":"active"
+        })
+    );
+}
+
+#[test]
+fn only_require_with_an_omitted_when_compiles_to_an_empty_conjunction() {
+    let guard = json!([[{"fact":{"field":"exempt","present":true}}]]);
+    let source = type_with_rule(json!({
+        "step":"issue","action":"require","requirement":"lien clear","unless":guard
+    }));
+    let compiled = one(source.clone()).unwrap();
+    let stored: Value = serde_json::from_slice(&compiled.operation_type.bytes).unwrap();
+    assert_eq!(
+        stored["rules"][0],
+        json!({
+            "step":"issue","action":"require","requirement":"lien clear","when":[[]],
+            "unless":guard,"status":"active"
+        })
+    );
+    for (when, expected) in [
+        (json!([]), "empty_premise"),
+        (json!([[]]), "empty_premise"),
+        (Value::Null, "invalid_document"),
+    ] {
+        let mut malformed = source.clone();
+        malformed["rules"][0]["when"] = when;
+        assert_eq!(one(malformed).unwrap_err().code, expected);
+    }
+    let mut malformed = source;
+    malformed["rules"][0]["unless"] = json!([[]]);
+    assert_eq!(one(malformed).unwrap_err().code, "empty_premise");
+    for action in ["activate", "skip", "hold"] {
+        let without_when = type_with_rule(json!({"step":"issue","action":action,"owner":"office"}));
+        assert_eq!(
+            one(without_when).unwrap_err().code,
+            "empty_premise",
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn rule_actions_refuse_missing_owner_misplaced_requirement_and_unknown_requirement() {
+    let when = json!([[{"fact":{"field":"ready","present":true}}]]);
+    let cases = [
+        (
+            json!({"step":"issue","action":"hold","when":when}),
+            "missing_owner",
+        ),
+        (
+            json!({"step":"issue","action":"hold","owner":"  ","when":when}),
+            "missing_owner",
+        ),
+        (
+            json!({"step":"issue","action":"require"}),
+            "misplaced_requirement",
+        ),
+        (
+            json!({"step":"issue","action":"require","requirement":"Lien Clear"}),
+            "unknown_requirement",
+        ),
+        (
+            json!({"step":"issue","action":"activate","requirement":"lien clear","when":when}),
+            "misplaced_requirement",
+        ),
+        (
+            json!({"step":"issue","action":"skip","requirement":"lien clear","when":when}),
+            "misplaced_requirement",
+        ),
+        (
+            json!({"step":"issue","action":"hold","owner":"office","requirement":"lien clear","when":when}),
+            "misplaced_requirement",
+        ),
+    ];
+    for (rule, code) in cases {
+        let refused = one(type_with_rule(rule)).unwrap_err();
+        assert_eq!(refused.code, code, "{refused}");
+        assert!(refused.message.contains("issue"), "{refused}");
+    }
+}
+
+#[test]
+fn published_activate_and_skip_rules_keep_their_pre_amendment_6_digest() {
+    let source = json!({
+        "id":"filing","version":1,"slots":[{"name":"office"}],
+        "steps":[{"name":"issue","by":"office","outcome":true,"activated_by":[[{"fact":{"field":"ready","present":true}}]]}],
+        "rules":[{"step":"issue","action":"skip","when":[[{"fact":{"field":"paused","equals":true}}]],"owner":"intake","citation":"guide/7"}]
+    });
+    let compiled = one(source).unwrap();
+    assert_eq!(
+        compiled.operation_type.digest,
+        "blake3:a9ddcc1aed789bbc94dc59d81df812fbf2a93486ee85229aa6199427a3e5a817"
+    );
+    assert_eq!(
+        compiled.step_types[0].digest,
+        "blake3:297d45cffcc534b6546bd6f6e6e4a1ddb95446bf3db839de3da0a467f10403c3"
+    );
+    let old: Value = serde_json::from_slice(&compiled.operation_type.bytes).unwrap();
+    assert!(old["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|rule| rule.get("requirement").is_none()));
+    let loaded: OperationType = serde_json::from_value(old).unwrap();
+    assert!(loaded.rules.iter().all(|rule| rule.requirement.is_none()));
+}
+
 #[test]
 fn the_checks_refuse_by_code() {
     let cases: Vec<(&str, Value)> = vec![

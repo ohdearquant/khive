@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference. The frontier lists which conditions hold, including the held and unheld identities
   of a repeating slot. Activation evidence includes the records read through a condition
   (ADR-222 Amendment 5, #6894).
+- Operation rules can hold an asked act for a named owner or block it until a requirement holds.
+  The frontier shows the deciding rule, its record evidence and the matched requirement items.
+  An act recorded while held still counts (ADR-222 Amendment 6, #6894).
 - `operation.check` reports, as of a time, each fact recorded before an act of a step that the
   type's facts entry names in `after` (`fact_before_step`), compared per asked unit of the step,
   and per identity when the fact is about one. `operation.define` takes `after` on a facts entry

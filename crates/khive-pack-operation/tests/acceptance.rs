@@ -563,6 +563,339 @@ async fn nested_requirement_condition_reports_missing_and_stale_source_facts() {
     assert_eq!(items_of(&filed, "fact_stale"), stale);
 }
 
+async fn open_rule_case(store: &Store, operation_type: Value, bindings: Value) -> String {
+    let id = &operation_type["id"];
+    store
+        .call(
+            author(),
+            "operation.define",
+            json!({"document": {"operation_types": [operation_type]}}),
+        )
+        .await;
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            json!({"type": id, "bindings": bindings}),
+        )
+        .await;
+    opened["operation_id"]
+        .as_str()
+        .expect("operation id")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn skip_and_activation_gate_hold_while_hold_precedes_require() {
+    let store = Store::new();
+    store.load_fields("APPROVAL", &[("approval", "text")]).await;
+    let operation = open_rule_case(&store, json!({
+        "id": "priority-review", "version": 1, "slots": [{"name": "clerk"}],
+        "steps": [{"name": "intake", "by": "clerk"},
+                  {"name": "issue", "by": "clerk", "after": ["intake"], "outcome": true}],
+        "requirements": [{"name": "approved", "level": "hard", "resolved_by": "clerk",
+            "holds": [{"fact": {"field": "approval", "equals": "yes"}}]}],
+        "rules": [
+            {"step": "issue", "action": "require", "requirement": "approved", "citation": "approval needed"},
+            {"step": "issue", "action": "hold", "owner": "reviewer", "citation": "review objection",
+             "when": [[{"fact": {"field": "objection", "present": true}}]]},
+            {"step": "issue", "action": "hold", "owner": "deputy", "citation": "later hold",
+             "when": [[{"fact": {"field": "objection", "present": true}}]]},
+            {"step": "issue", "action": "activate", "citation": "review opened",
+             "when": [[{"fact": {"field": "opened", "present": true}}]]},
+            {"step": "issue", "action": "skip",
+             "when": [[{"fact": {"field": "withdrawn", "present": true}}]]}
+        ]
+    }), json!({"clerk": person(PREPARER)})).await;
+    let objection = store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "objection", "field": "objection", "value": true}
+            ]),
+        )
+        .await;
+    let assert_unasked = |frontier: &Value, reason: &str| {
+        assert_eq!(status(frontier, "issue"), "bypassed", "{frontier}");
+        let rows = frontier["not_asked"]["steps"]
+            .as_array()
+            .expect("not asked steps");
+        assert_eq!(rows.len(), 1, "{frontier}");
+        assert_eq!(rows[0]["step"], "issue");
+        assert_eq!(rows[0]["reason"], reason);
+        assert!(rows[0].get("held_by").is_none());
+        assert!(frontier["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["step"] != "issue"));
+    };
+    assert_unasked(
+        &store.frontier(&operation, json!({})).await,
+        "not_activated",
+    );
+
+    let opened = store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "opened", "field": "opened", "value": true}
+            ]),
+        )
+        .await;
+    let frontier = store
+        .frontier(&operation, json!({"group_by": "supplier"}))
+        .await;
+    let blocked = items_of(&frontier, "act_blocked");
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    let issue = blocked[0];
+    assert_eq!(issue["step"], "issue");
+    assert_eq!(status(&frontier, "issue"), "blocked");
+    assert_eq!(
+        issue["held_by"],
+        json!({"rule": "review objection", "alternative": 0,
+        "records": [objection["recorded"][0]["sequence"].as_i64().unwrap()], "owner": "reviewer"})
+    );
+    assert!(issue.get("required_by").is_none(), "{issue}");
+    assert_eq!(
+        items_of(&frontier, "requirement_unknown").len(),
+        1,
+        "{frontier}"
+    );
+    assert_eq!(
+        issue["activated"],
+        json!({"rule": "review opened", "alternative": 0,
+        "records": [opened["recorded"][0]["sequence"].as_i64().unwrap()]})
+    );
+    let clerk = json!({"slot": "clerk", "identity": person(PREPARER)});
+    assert_eq!(
+        issue["waits_on"],
+        json!([{"step": "intake", "suppliers": [clerk]}])
+    );
+    for supplier in [clerk, json!({"owner": "reviewer"})] {
+        assert!(
+            frontier["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|group| group["supplier"] == supplier
+                    && group["items"].as_array().unwrap().contains(issue)),
+            "{supplier}: {frontier}"
+        );
+    }
+
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "withdrawn", "field": "withdrawn", "value": true}
+            ]),
+        )
+        .await;
+    assert_unasked(&store.frontier(&operation, json!({})).await, "skipped");
+}
+
+#[tokio::test]
+async fn an_unbound_required_singleton_reads_skip_and_activation_and_never_hold() {
+    let store = Store::new();
+    let operation = open_rule_case(&store, json!({
+        "id": "unbound-review", "version": 1, "slots": [{"name": "clerk", "required": true}],
+        "steps": [{"name": "review", "by": "clerk", "outcome": true}],
+        "rules": [
+            {"step": "review", "action": "activate", "when": [[{"fact": {"field": "opened", "present": true}}]]},
+            {"step": "review", "action": "hold", "owner": "reviewer",
+             "when": [[{"fact": {"field": "released", "present": false}}]]},
+            {"step": "review", "action": "skip",
+             "when": [[{"fact": {"field": "withdrawn", "present": true}}]]}
+        ]
+    }), json!({})).await;
+    let assert_unasked = |frontier: &Value, reason: &str| {
+        assert_eq!(status(frontier, "review"), "bypassed", "{frontier}");
+        let rows = frontier["not_asked"]["steps"]
+            .as_array()
+            .expect("not asked steps");
+        assert_eq!(rows.len(), 1, "{frontier}");
+        assert_eq!(rows[0]["step"], "review");
+        assert_eq!(rows[0]["reason"], reason);
+        assert!(rows[0].get("held_by").is_none());
+        assert_eq!(frontier["items"], json!([]), "{frontier}");
+    };
+    assert_unasked(
+        &store.frontier(&operation, json!({})).await,
+        "not_activated",
+    );
+
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "opened", "field": "opened", "value": true}
+            ]),
+        )
+        .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(status(&frontier, "review"), "held", "{frontier}");
+    assert_eq!(
+        frontier["items"],
+        json!([{"kind": "slot_unbound", "slot": "clerk",
+        "supplier": {"opener": PREPARER}, "holds_steps": ["review"]}])
+    );
+    assert_eq!(frontier["not_asked"], json!({"count": 0, "steps": []}));
+    assert!(frontier["steps"][0].get("held_by").is_none());
+
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "withdrawn", "field": "withdrawn", "value": true}
+            ]),
+        )
+        .await;
+    assert_unasked(&store.frontier(&operation, json!({})).await, "skipped");
+}
+
+#[tokio::test]
+async fn a_require_rule_reads_completion_of_a_later_declared_step() {
+    let store = Store::new();
+    let operation = open_rule_case(&store, json!({
+        "id": "receipt-check", "version": 1, "slots": [{"name": "clerk"}],
+        "steps": [{"name": "issue", "by": "clerk", "outcome": true}, {"name": "verify", "by": "clerk"}],
+        "requirements": [{"name": "verified", "level": "hard", "resolved_by": "clerk",
+            "holds": [{"step": {"name": "verify", "done": true}}]}],
+        "rules": [{"step": "issue", "action": "require", "requirement": "verified"}]
+    }), json!({"clerk": person(PREPARER)})).await;
+    let before = store.frontier(&operation, json!({})).await;
+    let blocked = items_of(&before, "act_blocked");
+    assert_eq!(blocked.len(), 1, "{before}");
+    assert_eq!(blocked[0]["step"], "issue");
+    assert_eq!(blocked[0]["required_by"]["requirement"], "verified");
+    assert_eq!(
+        blocked[0]["required_by"]["items"][0]["kind"],
+        "requirement_unmet"
+    );
+    assert_eq!(status(&before, "verify"), "owed");
+
+    store
+        .record(&operation, json!([act("verify-1", "verify", None)]))
+        .await;
+    let after = store.frontier(&operation, json!({})).await;
+    assert_eq!(status(&after, "verify"), "done");
+    assert_eq!(status(&after, "issue"), "owed");
+    let owed = items_of(&after, "act_owed");
+    assert_eq!(owed.len(), 1, "{after}");
+    assert_eq!(owed[0]["step"], "issue");
+    assert!(owed[0].get("required_by").is_none());
+    assert!(items_of(&after, "requirement_unmet").is_empty());
+}
+
+#[tokio::test]
+async fn a_hold_applies_only_to_the_applicant_its_fact_names() {
+    let store = Store::new();
+    let operation = open_rule_case(&store, json!({
+        "id": "applicant-hold", "version": 1, "slots": [{"name": "applicant", "repeats": true}],
+        "steps": [{"name": "sign", "by": "applicant", "quantifier": "all_of", "outcome": true}],
+        "rules": [{"step": "sign", "action": "hold", "owner": "reviewer", "citation": "pause signature",
+            "when": [[{"fact": {"field": "paused", "slot": "applicant", "equals": true}}]]}]
+    }), json!({"applicant": [person("a1"), person("a2")]})).await;
+    let receipt = store.record(&operation, json!([
+        {"kind": "fact", "key": "pause-a2", "field": "paused", "identity": person("a2"), "value": true}
+    ])).await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(status(&frontier, "sign"), "owed");
+    let blocked = items_of(&frontier, "act_blocked");
+    let owed = items_of(&frontier, "act_owed");
+    assert_eq!((blocked.len(), owed.len()), (1, 1), "{frontier}");
+    assert_eq!(blocked[0]["identity"], person("a2"));
+    assert_eq!(
+        blocked[0]["held_by"],
+        json!({"rule": "pause signature", "alternative": 0,
+        "records": [receipt["recorded"][0]["sequence"].as_i64().unwrap()], "owner": "reviewer"})
+    );
+    assert_eq!(owed[0]["identity"], person("a1"));
+    assert!(owed[0].get("held_by").is_none());
+}
+
+#[tokio::test]
+async fn require_matches_the_same_applicant_the_whole_operation_or_all_other_identities() {
+    let store = Store::new();
+    store
+        .load_fields("CLEARANCE", &[("clearance", "text")])
+        .await;
+    for (id, per, failing) in [
+        ("applicant-clearance", Some("applicant"), vec![Some("a2")]),
+        ("case-clearance", None, vec![None]),
+        (
+            "witness-clearance",
+            Some("witness"),
+            vec![Some("w2"), Some("w3")],
+        ),
+    ] {
+        let mut term = json!({"field": "clearance", "equals": "clear"});
+        let mut requirement = json!({"name": "cleared", "level": "soft", "resolved_by": "clerk"});
+        if let Some(per) = per {
+            term["slot"] = json!(per);
+            requirement["per"] = json!(per);
+        }
+        requirement["holds"] = json!([{"fact": term}]);
+        let operation = open_rule_case(&store, json!({
+            "id": id, "version": 1, "slots": [{"name": "applicant", "repeats": true},
+                {"name": "witness", "repeats": true}, {"name": "clerk"}],
+            "steps": [{"name": "sign", "by": "applicant", "quantifier": "all_of", "outcome": true}],
+            "requirements": [requirement],
+            "rules": [{"step": "sign", "action": "require", "requirement": "cleared", "citation": "signing rule"}]
+        }), json!({"applicant": [person("a1"), person("a2")], "clerk": person(PREPARER),
+                   "witness": [person("w1"), person("w2"), person("w3")]})).await;
+        let mut facts = vec![];
+        for key in ["a1", "a2", "w1", "w2", "w3"] {
+            let value = if failing.contains(&Some(key)) {
+                "denied"
+            } else {
+                "clear"
+            };
+            facts.push(json!({"kind": "fact", "key": key, "field": "clearance", "identity": person(key), "value": value}));
+        }
+        facts.push(json!({"kind": "fact", "key": "case", "field": "clearance", "value": "denied"}));
+        store.record(&operation, json!(facts)).await;
+        let frontier = store.frontier(&operation, json!({})).await;
+        let unmet = items_of(&frontier, "requirement_unmet");
+        assert_eq!(unmet.len(), failing.len(), "{id}: {frontier}");
+        for who in failing {
+            assert!(
+                unmet
+                    .iter()
+                    .any(|item| item.get("identity") == who.map(person).as_ref()),
+                "{id}: {frontier}"
+            );
+        }
+        let blocked = items_of(&frontier, "act_blocked");
+        let owed = items_of(&frontier, "act_owed");
+        if per == Some("applicant") {
+            assert_eq!(status(&frontier, "sign"), "owed");
+            assert_eq!((blocked.len(), owed.len()), (1, 1), "{id}: {frontier}");
+            assert_eq!(blocked[0]["identity"], person("a2"));
+            assert_eq!(owed[0]["identity"], person("a1"));
+            assert!(owed[0].get("required_by").is_none());
+        } else {
+            assert_eq!(status(&frontier, "sign"), "blocked");
+            assert_eq!((blocked.len(), owed.len()), (2, 0), "{id}: {frontier}");
+            for key in ["a1", "a2"] {
+                assert!(
+                    blocked.iter().any(|item| item["identity"] == person(key)),
+                    "{id}: {frontier}"
+                );
+            }
+        }
+        for item in blocked {
+            assert_eq!(
+                item["required_by"],
+                json!({"rule": "signing rule", "alternative": 0, "records": [],
+                "requirement": "cleared", "level": "soft", "items": unmet}),
+                "{id}: {item}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn inline_activation_cites_only_the_live_records_that_support_its_terms() {
     let store = Store::new();
