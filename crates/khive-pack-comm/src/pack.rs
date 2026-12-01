@@ -14,7 +14,7 @@ use crate::handlers;
 use crate::inbox_signal::InboxSignal;
 use crate::vocab::{COMM_HANDLERS, COMM_SCHEMA_PLAN_STMTS};
 
-/// Communication pack providing sixteen public `comm.*` verbs.
+/// Communication pack providing nineteen public `comm.*` verbs.
 ///
 /// Stores and queries `message` notes in the standard notes table; message
 /// metadata lives in the `properties` JSON column.
@@ -249,6 +249,18 @@ fn refuse_transport_owned_message_property(key: &str) -> RuntimeError {
     ))
 }
 
+/// A forum post is written only by `comm.topic_open` and `comm.post`, and no verb changes it
+/// afterwards (ADR-040, forum topics amendment). The guard sits in this hook, not in the note-write
+/// validator, because the validator also runs inside the atomic writer that stores the posts.
+fn refuse_topic_post_mutation(message: &str) -> RuntimeError {
+    khive_types::KhiveError::invalid_input(message.to_string())
+        .with_details(khive_types::Details::new_owned([(
+            "reason",
+            "topic_post".to_string(),
+        )]))
+        .into()
+}
+
 #[derive(Debug, Default)]
 struct MessageHook;
 
@@ -259,12 +271,14 @@ impl KindHook for MessageHook {
         _runtime: &KhiveRuntime,
         args: &mut Value,
     ) -> Result<(), RuntimeError> {
-        if let Some(key) = args
-            .get("properties")
-            .and_then(Value::as_object)
-            .and_then(transport_owned_message_property_named_in)
-        {
+        let properties = args.get("properties").and_then(Value::as_object);
+        if let Some(key) = properties.and_then(transport_owned_message_property_named_in) {
             return Err(refuse_transport_owned_message_property(key));
+        }
+        if properties.is_some_and(|properties| properties.contains_key("topic")) {
+            return Err(refuse_topic_post_mutation(
+                "`topic` is set on a `message` note only by comm.topic_open and comm.post",
+            ));
         }
         Ok(())
     }
@@ -273,7 +287,7 @@ impl KindHook for MessageHook {
         &self,
         _runtime: &KhiveRuntime,
         _token: &NamespaceToken,
-        _note: &khive_storage::Note,
+        note: &khive_storage::Note,
         properties: Option<&Value>,
     ) -> Result<(), RuntimeError> {
         if let Some(key) = properties
@@ -281,6 +295,44 @@ impl KindHook for MessageHook {
             .and_then(transport_owned_message_property_named_in)
         {
             return Err(refuse_transport_owned_message_property(key));
+        }
+        if note
+            .properties
+            .as_ref()
+            .is_some_and(|stored| stored.get("topic").is_some())
+        {
+            return Err(refuse_topic_post_mutation(
+                "a forum post does not change; write a correction with comm.post and list the \
+                 corrected number in `cites`",
+            ));
+        }
+        if properties
+            .and_then(Value::as_object)
+            .is_some_and(|properties| properties.contains_key("topic"))
+        {
+            return Err(refuse_topic_post_mutation(
+                "`topic` is set on a `message` note only by comm.topic_open and comm.post",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn validate_note_delete(
+        &self,
+        _runtime: &KhiveRuntime,
+        _token: &NamespaceToken,
+        note: &khive_storage::Note,
+        _hard: bool,
+    ) -> Result<(), RuntimeError> {
+        if note
+            .properties
+            .as_ref()
+            .is_some_and(|stored| stored.get("topic").is_some())
+        {
+            return Err(refuse_topic_post_mutation(
+                "a forum post is not deleted: its topic numbers posts without gaps; write a \
+                 correction with comm.post and list the corrected number in `cites`",
+            ));
         }
         Ok(())
     }
@@ -484,6 +536,15 @@ impl PackRuntime for CommPack {
                 .await
             }
             "comm.thread" => handlers::handle_thread(self.runtime(), token, params).await,
+            "comm.topic_open" => {
+                handlers::handle_topic_open(self.runtime(), &self.inbox_signal, token, params).await
+            }
+            "comm.post" => {
+                handlers::handle_post(self.runtime(), &self.inbox_signal, token, params).await
+            }
+            "comm.topic_members" => {
+                handlers::handle_topic_members(self.runtime(), token, params).await
+            }
             "comm.ingest" => {
                 handlers::handle_ingest(
                     self.runtime(),

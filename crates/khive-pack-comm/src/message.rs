@@ -708,7 +708,7 @@ pub(crate) async fn dual_write_message_with_transport(
     let (mut notes, embedding_truncation) = if let Some(identity) = identity {
         match khive_runtime::keyed_message::create_keyed_message_pair_with_extra_statements(
             runtime,
-            specs,
+            specs.into(),
             &identity.physical_key(caller_token),
             attachments,
             extra_statements,

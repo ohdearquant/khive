@@ -22,8 +22,9 @@ pub enum KeyedMessageWrite {
     Existing(Uuid),
 }
 
-/// Create exactly two caller-namespaced message notes or return the outbound
-/// holder after rolling back a competing pair. The comm layer verifies payload
+/// Create two caller-namespaced message notes, an outbound copy and its
+/// recipient copy, or return the outbound holder after rolling back a competing
+/// pair. The comm layer verifies payload
 /// and sibling integrity before treating `Existing` as a successful replay.
 pub async fn create_keyed_message_pair(
     runtime: &KhiveRuntime,
@@ -42,7 +43,7 @@ pub async fn create_keyed_message_pair_with_attachments(
 ) -> RuntimeResult<KeyedMessageWrite> {
     create_keyed_message_pair_with_extra_statements(
         runtime,
-        specs,
+        specs.into(),
         physical_key,
         attachments,
         Vec::new(),
@@ -52,32 +53,41 @@ pub async fn create_keyed_message_pair_with_attachments(
 
 /// Like [`create_keyed_message_pair_with_attachments`], and also commit `extra_statements` in the
 /// same unit, after the attachments and after the key claim. The claim is the only statement that
-/// decides a duplicate-key race: a competing pair loses there, before any extra row is written,
-/// and the existing holder is returned. A winning pair commits the claim, the notes, the
+/// decides a duplicate-key race: a competing write loses there, before any extra row is written,
+/// and the existing holder is returned. A winning write commits the claim, the notes, the
 /// attachments and the extra rows together.
+///
+/// `specs` is the outbound copy first, then its recipient copies: a pairwise message has one, a
+/// forum topic post has one per other participant and none when the poster is the topic's only
+/// participant. Only the outbound copy holds the key.
 pub async fn create_keyed_message_pair_with_extra_statements(
     runtime: &KhiveRuntime,
-    specs: [AtomicNoteSpec<'_>; 2],
+    specs: Vec<AtomicNoteSpec<'_>>,
     physical_key: &str,
     attachments: &[khive_storage::NewAttachment],
     extra_statements: Vec<SqlStatement>,
 ) -> RuntimeResult<KeyedMessageWrite> {
     crate::atomic_message::validate_note_attachments(runtime, attachments)?;
     crate::secret_gate::check_at(physical_key, "note", "key")?;
-    let namespace = specs[0].token.namespace().as_str().to_owned();
-    if specs.iter().any(|spec| spec.kind != "message")
-        || specs[1].token.namespace().as_str() != namespace
-        || specs[0].token.actor().id != specs[1].token.actor().id
-        || specs[0].id.is_none()
-        || specs[1].id.is_none()
-        || specs[0].id == specs[1].id
-    {
+    let Some(first) = specs.first() else {
         return Err(RuntimeError::InvalidInput(
-            "a keyed message pair requires distinct IDs in one actor namespace".into(),
+            "a keyed message write requires an outbound copy".into(),
+        ));
+    };
+    let namespace = first.token.namespace().as_str().to_owned();
+    let actor = first.token.actor().id.clone();
+    let mut ids = std::collections::HashSet::new();
+    if specs.iter().any(|spec| {
+        spec.kind != "message"
+            || spec.token.namespace().as_str() != namespace
+            || spec.token.actor().id != actor
+            || !spec.id.is_some_and(|id| ids.insert(id))
+    }) {
+        return Err(RuntimeError::InvalidInput(
+            "a keyed message write requires distinct IDs in one actor namespace".into(),
         ));
     }
-    let mut prepared =
-        prepare_atomic_notes(runtime, specs.into(), AtomicNoteOptions::default()).await?;
+    let mut prepared = prepare_atomic_notes(runtime, specs, AtomicNoteOptions::default()).await?;
     crate::atomic_message::append_note_attachments(&mut prepared, attachments)?;
     for note in &prepared.notes {
         crate::secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())?;

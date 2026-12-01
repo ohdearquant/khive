@@ -1,6 +1,6 @@
 //! Verb handler implementations for the comm pack.
 //!
-//! Sixteen public comm verbs query or change communication and process-control state.
+//! Nineteen public comm verbs query or change communication and process-control state.
 //! Message-specific metadata lives
 //! in the `properties` JSON column; `content` is the message body.
 
@@ -56,12 +56,14 @@ mod read_marking;
 mod reply;
 mod suppression;
 mod thread;
+mod topic;
 mod validation;
 mod withheld_body;
 #[doc(hidden)]
 pub use probe_cursor::PROBE_SQL;
 pub(crate) use probe_cursor::{handle_cursor_commit, handle_cursor_get, handle_probe};
 pub(crate) use thread::handle_thread;
+pub(crate) use topic::{handle_post, handle_topic_members, handle_topic_open};
 
 #[cfg(test)]
 use health::channel_stalled;
@@ -173,6 +175,10 @@ pub(crate) async fn handle_send_with_route(
         .map(|raw| canonicalize_thread_id("send", raw))
         .transpose()?;
     if let Some(ref tid) = thread_id {
+        // A pairwise message in a topic's thread would never reach the other participants.
+        if topic::thread_is_topic(runtime, token, tid).await? {
+            return Err(topic::topic_post_refusal("send"));
+        }
         require_existing_thread_root(runtime, token, "send", tid).await?;
     }
 

@@ -89,6 +89,10 @@ pub(crate) async fn handle_reply(
         .as_ref()
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // A copy of a forum post: a reply would reach the post's author alone, in the topic's thread.
+    if orig_props.get("topic").is_some() {
+        return Err(super::topic::topic_post_refusal("reply"));
+    }
 
     // Every nonempty outbound external_id would become a parent mail header
     // below, including a legacy row with no channel metadata at all.

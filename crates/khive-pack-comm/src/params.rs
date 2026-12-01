@@ -145,6 +145,49 @@ pub(crate) struct ReplyParams {
     pub tags: Option<Vec<String>>,
 }
 
+/// Parameters for `comm.topic_open`. A post's subject is derived, so none is accepted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TopicOpenParams {
+    pub slug: String,
+    pub title: String,
+    pub participants: Vec<String>,
+    pub content: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// Parameters for `comm.post`. `id` is the topic's full UUID or its slug.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PostParams {
+    pub id: String,
+    pub content: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub cites: Option<Vec<i64>>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// Parameters for `comm.topic_members`. `id` is the topic's full UUID or its slug.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TopicMembersParams {
+    pub id: String,
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThreadParams {

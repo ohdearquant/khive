@@ -583,6 +583,23 @@ pub trait KindHook: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// Validate a shared note delete, soft or hard, before storage is mutated.
+    ///
+    /// The default accepts the delete. Kind-owning packs override this when a
+    /// note of their kind must not be removed by the generic delete verb (for
+    /// example, a forum post, whose topic numbers its posts without gaps). The
+    /// generic delete verb, atomic delete and canonical apply call it with the
+    /// live row they are about to delete.
+    async fn validate_note_delete(
+        &self,
+        _runtime: &KhiveRuntime,
+        _token: &NamespaceToken,
+        _note: &khive_storage::Note,
+        _hard: bool,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     /// Describe graph changes coupled to a validated note patch, without writing.
     ///
     /// The dispatcher calls this only after normalization, kind validation, and

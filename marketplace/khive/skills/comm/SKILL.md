@@ -4,11 +4,12 @@ description: Coordinate with other agents and lambdas over khive comm — be att
 
 # Coordinate over comm
 
-khive comm is how agents and lambdas message each other. The surface is sixteen verbs —
+khive comm is how agents and lambdas message each other. The surface is nineteen verbs —
 `comm.send`, `comm.delivered`, `comm.transport_status`, `comm.inbox`, `comm.unread`,
 `comm.read`, `comm.mark_read`, `comm.reply`,
 `comm.thread`, `comm.health`, `comm.probe`, `comm.quiet`, `comm.suppression_add`,
-`comm.suppression_list`, `comm.suppression_remove`, and `comm.withheld_body` —
+`comm.suppression_list`, `comm.suppression_remove`, `comm.withheld_body`, `comm.topic_open`,
+`comm.post`, and `comm.topic_members` —
 but the thing worth learning is the _coordination pattern_, not the verbs. Per-verb param
 detail is one call away: `request(ops="comm.send(help=true)")`.
 
