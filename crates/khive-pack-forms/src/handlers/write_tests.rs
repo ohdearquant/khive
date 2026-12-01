@@ -183,21 +183,30 @@ async fn a_loaded_revision_refuses_another_document_and_answers_the_same_one() {
     let token = harness.token();
     let ctx = harness.ctx(&token);
     seeded(&ctx).await;
-    let (id, digest, forms) = loaded_race_form(&ctx).await;
 
-    // Control: the same document, digest spelled in capitals, keeps today's answer.
-    let mut same = document();
-    same["source"]["sha256"] = json!("2".repeat(64).to_uppercase());
+    // Control: a document whose digest has hex letters, given again with those letters in
+    // capitals, keeps today's answer.
+    let mut lower = document();
+    lower["form_id"] = json!("RACE-2");
+    lower["source"] = json!({"url": "https://forms.example/race-2.pdf", "sha256": "ab".repeat(32)});
+    let first = load(&ctx, json!({"document": lower.clone()}))
+        .await
+        .expect("the form loads");
+    assert!(first["form"]["id"].is_string(), "{first}");
+    let mut same = lower;
+    same["source"]["sha256"] = json!("AB".repeat(32));
     let again = load(&ctx, json!({"document": same}))
         .await
         .expect("the same document answers");
     assert_eq!(again["loaded"], false, "{again}");
-    assert_eq!(again["form"]["id"], json!(id), "{again}");
+    assert_eq!(again["form"]["id"], first["form"]["id"], "{again}");
     assert_eq!(
         again["warnings"],
-        json!(["form:RACE-1@1 is already loaded; nothing changed"]),
+        json!(["form:RACE-2@1 is already loaded; nothing changed"]),
         "{again}"
     );
+
+    let (id, digest, forms) = loaded_race_form(&ctx).await;
 
     let error = load(&ctx, json!({"document": changed_document()}))
         .await
