@@ -590,10 +590,13 @@ class HarnessTests(unittest.TestCase):
 
         class Paced(unittest.TestCase):
             def test_first(self):
-                time.sleep(0.9)
+                time.sleep(0.6)
 
             def test_second(self):
-                time.sleep(0.9)
+                time.sleep(0.6)
+
+            def test_third(self):
+                time.sleep(0.6)
 
         class Parked(unittest.TestCase):
             def test_parked(self):
@@ -605,7 +608,7 @@ class HarnessTests(unittest.TestCase):
         with mock.patch(__name__ + ".WORKER_CHILDREN", owned), \
                 mock.patch(__name__ + ".TEST_BUDGET", 1.5), \
                 redirect_stderr(io.StringIO()) as stderr:
-            # Together the two tests outlast one budget; each finishes inside its own.
+            # Together the three tests outlast one budget; each finishes inside its own.
             result = BoundedTestRunner(stream=io.StringIO()).run(load(Paced))
             self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
             self.assertFalse(owned.expired)
