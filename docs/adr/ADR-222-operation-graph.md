@@ -2718,9 +2718,13 @@ and reads two parts of the reply:
 
 - the `missing` findings, each of which gives one `value_missing` (A12.3);
 - `requiring`, which this amendment adds to the reply of `forms.check`: one entry per requiring
-  line of the checked forms, `{form, revision, item, document_type, necessity, group?, asked}`.
-  `asked` is decided by the rule gates and the walk (the item, each section holding it, its
-  subject) that decide whether an asking line is asked.
+  line of the checked forms, `{form, revision, line, item, document_type, necessity, about?,
+  group?, asked}`. `asked` is decided by the rule gates and the walk (the item, each section
+  holding it, its subject) that decide whether an asking line is asked. `line` is the item's id
+  and `about` its subject: two requiring lines of one revision may share a label and a document type and differ
+  by subject, so the frontier keys each requiring line on `line` and reads its subject from
+  `about`, never by matching the label. The `requires` rows of a `document_type:<id>` node (A8.6)
+  carry the same `line` and `about?`.
 
 So one function decides both kinds of line, and `forms.check` called alone with the same answers
 names the same lines as asked or not asked by the form's rules. It does not give the frontier's
@@ -2772,10 +2776,11 @@ subject, slot, identity?, steps, supplier}`
   one is.
 - `steps` names every step whose unit led the frontier to the revision, as in A8.3.
 - `supplier` is `{slot, identity?}` for the slot that the line's `known_to` subject resolves to.
-  With no `known_to`, it is the slot that the `filled_by` subject resolves to. When neither
-  resolves, it is `{subject}`, naming the `filled_by` subject, or null. A line about what the
-  receiving party keeps, marked known to it, is therefore grouped under that party and never under
-  the applicant side (#6892 section 4.5, the third property).
+  With no `known_to`, it is the slot that the `filled_by` subject resolves to. When the subject
+  so chosen resolves to no slot, it is `{subject}`, naming that subject; a line with neither
+  gives null. A line about what the receiving party keeps, marked known to it, is therefore
+  grouped under that party and never under the applicant side (#6892 section 4.5, the third
+  property).
 - `group_by="supplier"` groups the item under its supplier.
 
 A fact gives a line its value. A `document` record meets a requiring line and fills no asking line,

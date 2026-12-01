@@ -23,8 +23,9 @@ use crate::definition::{
     OperationType, Refusal, SourceOrder, StepType, Stored,
 };
 use crate::frontier::{
-    check_operation, document_types_sought, evaluate, missing_sought, Applied, Found, GroupBy,
-    Identity, Payload, Places, Requiring, RequiringLine,
+    check_operation, document_types_sought, evaluate, form_answers, missing_sought,
+    read_check_reply, subjects_revision, Applied, FormCheck, Found, GroupBy, Identity, Payload,
+    Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -119,7 +120,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no line of its group met, with its group on a one_of line, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step in place of its own item; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), grouped by supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no line of its group met, with its group on a one_of line, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step in place of its own item; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them. A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -1568,7 +1569,7 @@ impl OperationPack {
             .map_err(|message| {
                 RuntimeError::Internal(format!("operation {operation_id}: {message}"))
             })?;
-        let (requiring, requiring_read) = read_requiring(
+        let (mut requiring, mut requiring_read, forms_of) = read_requiring(
             &params,
             registry,
             token,
@@ -1577,6 +1578,13 @@ impl OperationPack {
             &sought_types,
         )
         .await?;
+        // Each form of those document types is checked once with the operation's facts, and
+        // its reply decides which of its lines are asked (ADR-222 A12.1).
+        let (checks, checked) = self
+            .check_forms(&loaded, &applied, &forms_of, registry, token)
+            .await?;
+        requiring.checks = checks;
+        requiring_read.extend(checked);
         let evaluate_with = |places: &Places| {
             evaluate(
                 &loaded.definition,
@@ -1707,6 +1715,106 @@ impl OperationPack {
             }
         });
         Ok(records.into_iter().map(|(_, record)| record).collect())
+    }
+
+    /// One `forms.check` per form of the document types the frontier reads (ADR-222 A12.1): the
+    /// revision of each form loaded last, checked alone with the answers of A12.2, in the
+    /// namespace that publishes the type. Returns what the frontier reads of each reply, with
+    /// the slot each subject of the revision resolves to by A1.3 and its printed items, and the
+    /// revisions checked.
+    async fn check_forms(
+        &self,
+        loaded: &Loaded,
+        applied: &[Applied],
+        forms_of: &BTreeMap<String, BTreeSet<String>>,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<(Vec<FormCheck>, BTreeSet<(String, String)>), RuntimeError> {
+        let mut types_of: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for (document_type, forms) in forms_of {
+            for form in forms {
+                types_of
+                    .entry(form.as_str())
+                    .or_default()
+                    .insert(document_type.clone());
+            }
+        }
+        let mut checks = Vec::new();
+        let mut read = BTreeSet::new();
+        if types_of.is_empty() {
+            return Ok((checks, read));
+        }
+        let namespace = loaded.type_namespace.as_str();
+        let terms = Terms::from_reply(
+            &forms_read(
+                registry,
+                token,
+                "forms.terms",
+                json!({ "namespace": namespace }),
+            )
+            .await?,
+        );
+        for (form_id, document_types) in types_of {
+            let declared = forms_read(
+                registry,
+                token,
+                "forms.subjects",
+                json!({ "form": form_id, "namespace": namespace }),
+            )
+            .await?;
+            let (id, revision) =
+                subjects_revision(form_id, &declared).map_err(RuntimeError::Internal)?;
+            let views: Vec<Value> = declared["subjects"].as_array().cloned().unwrap_or_default();
+            let subjects: Vec<Subject> = views.iter().filter_map(Subject::from_view).collect();
+            let decisions = self
+                .decisions_for(namespace, &loaded.definition.id, form_id)
+                .await?;
+            let resolution = resolve(&loaded.definition, &terms, &subjects, &decisions);
+            let node = forms_read(
+                registry,
+                token,
+                "forms.neighbourhood",
+                json!({ "node": id, "namespace": namespace }),
+            )
+            .await?;
+            let mut items = HashMap::new();
+            outline_items(&node["outline"], &mut items);
+            let mut check = FormCheck {
+                form: form_id.to_owned(),
+                revision: revision.to_owned(),
+                document_types,
+                slots: resolution
+                    .subjects
+                    .iter()
+                    .filter_map(|view| {
+                        Some((
+                            view["subject"].as_str()?.to_owned(),
+                            view["slot"].as_str().map(str::to_owned),
+                        ))
+                    })
+                    .collect(),
+                repeats: views
+                    .iter()
+                    .filter_map(|view| {
+                        Some((view["id"].as_str()?.to_owned(), view["repeats"].as_u64()?))
+                    })
+                    .collect(),
+                items,
+                ..FormCheck::default()
+            };
+            let answers = form_answers(&loaded.definition, applied, &check, id);
+            let reply = forms_read(
+                registry,
+                token,
+                "forms.check",
+                json!({ "forms": [id], "answers": answers, "namespace": namespace }),
+            )
+            .await?;
+            read_check_reply(&mut check, &reply).map_err(RuntimeError::Internal)?;
+            read.insert((form_id.to_owned(), revision.to_owned()));
+            checks.push(check);
+        }
+        Ok((checks, read))
     }
 
     /// The slot decisions kept beside a type for one form, oldest first.
@@ -2282,7 +2390,8 @@ fn not_loaded(id: &str) -> String {
 
 /// The requiring lines of each document type in `sought`, read in `namespace` where the type is
 /// published, with the issuer class of each document type those lines require and the form
-/// revisions whose lines were read (ADR-222 A8.3). Nothing is read when nothing is sought. A
+/// revisions whose lines were read (ADR-222 A8.3), and the forms of each sought type, which
+/// the frontier checks (A12.1). Nothing is read when nothing is sought. A
 /// type the forms pack does not return there is refused (`unknown_document_type`), as record
 /// refuses it, so the frontier never reports an unreadable type as one that requires nothing.
 async fn read_requiring(
@@ -2292,7 +2401,14 @@ async fn read_requiring(
     namespace: &str,
     type_id: &str,
     sought: &BTreeSet<String>,
-) -> Result<(Requiring, BTreeSet<(String, String)>), RuntimeError> {
+) -> Result<
+    (
+        Requiring,
+        BTreeSet<(String, String)>,
+        BTreeMap<String, BTreeSet<String>>,
+    ),
+    RuntimeError,
+> {
     let unreadable = |document_type: &str| {
         params.refused(Refusal::new(
             "unknown_document_type",
@@ -2303,24 +2419,39 @@ async fn read_requiring(
     };
     let mut requiring = Requiring::default();
     let mut read = BTreeSet::new();
+    let mut forms_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for document_type in sought {
         let reply = document_type_node(registry, token, Some(namespace), document_type)
             .await?
             .ok_or_else(|| unreadable(document_type))?;
+        forms_of.insert(
+            document_type.clone(),
+            reply["node"]["forms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|form| form["form_id"].as_str().map(str::to_owned))
+                .collect(),
+        );
         let mut lines = Vec::new();
         for row in reply["node"]["requires"].as_array().into_iter().flatten() {
-            let (Some(form), Some(revision), Some(item), Some(required)) = (
+            let (Some(form), Some(revision), Some(line), Some(item), Some(required)) = (
                 row["form"].as_str(),
                 row["revision"].as_str(),
+                row["line"].as_str(),
                 row["item"].as_str(),
                 row["document_type"].as_str(),
             ) else {
-                continue;
+                // A row the frontier cannot key would drop a requiring line unseen.
+                return Err(RuntimeError::Internal(format!(
+                    "document type {document_type} listed a requiring line without its form, revision, line, item or document type: {row}"
+                )));
             };
             read.insert((form.to_owned(), revision.to_owned()));
             lines.push(RequiringLine {
                 form: form.to_owned(),
                 revision: revision.to_owned(),
+                line: line.to_owned(),
                 item: item.to_owned(),
                 document_type: required.to_owned(),
                 necessity: row["necessity"].as_str().map(str::to_owned),
@@ -2342,7 +2473,18 @@ async fn read_requiring(
         let issuer_class = reply["node"]["issuer_class"].as_str().map(str::to_owned);
         requiring.issuer_classes.insert(document_type, issuer_class);
     }
-    Ok((requiring, read))
+    Ok((requiring, read, forms_of))
+}
+
+/// Every printed item of a form's outline by id, however deep its sections nest.
+fn outline_items(outline: &Value, items: &mut HashMap<String, Value>) {
+    for entry in outline.as_array().into_iter().flatten() {
+        if entry.get("section").is_some() {
+            outline_items(&entry["contents"], items);
+        } else if let Some(id) = entry["id"].as_str() {
+            items.insert(id.to_owned(), entry.clone());
+        }
+    }
 }
 
 /// A field's `forms.neighbourhood` reply, or null when the forms pack holds no field by that
