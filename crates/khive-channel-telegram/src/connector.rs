@@ -35,6 +35,14 @@ pub(crate) struct TelegramMessage {
     /// for v1, ADR-056 "Out of scope (v1)").
     #[serde(default)]
     pub text: Option<String>,
+    /// The forum topic the message was posted in. Telegram also sets it on some
+    /// messages outside a topic, so it is read only when `is_topic_message` is
+    /// true.
+    #[serde(default)]
+    pub message_thread_id: Option<i64>,
+    /// True when the message was posted in a forum topic other than General.
+    #[serde(default)]
+    pub is_topic_message: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +53,12 @@ pub(crate) struct TelegramChat {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct TelegramUser {
     pub id: i64,
+}
+
+/// The `createForumTopic` result; only the topic's thread id is read.
+#[derive(Debug, Default, Deserialize)]
+struct TelegramForumTopic {
+    message_thread_id: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,11 +141,21 @@ async fn telegram_response_body(
     Ok((status, body))
 }
 
-/// Injectable seam for the two Bot API methods this adapter uses.
+/// Injectable seam for the Bot API methods this adapter uses.
 #[async_trait]
 pub(crate) trait TelegramConnector: Send + Sync {
-    async fn send_message(&self, chat_id: i64, text: &str) -> Result<(), ChannelError>;
+    /// Send `text` to the chat, inside the forum topic `message_thread_id` when
+    /// one is given.
+    async fn send_message(
+        &self,
+        chat_id: i64,
+        message_thread_id: Option<i64>,
+        text: &str,
+    ) -> Result<(), ChannelError>;
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>, ChannelError>;
+    /// Create a forum topic named `name` in the chat and return its
+    /// `message_thread_id`.
+    async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i64, ChannelError>;
 }
 
 /// A [`TelegramConnector`] implementation shared through an `Arc`, so tests
@@ -140,12 +164,23 @@ pub(crate) trait TelegramConnector: Send + Sync {
 /// TelegramConnector>`).
 #[async_trait]
 impl<T: TelegramConnector + ?Sized> TelegramConnector for std::sync::Arc<T> {
-    async fn send_message(&self, chat_id: i64, text: &str) -> Result<(), ChannelError> {
-        (**self).send_message(chat_id, text).await
+    async fn send_message(
+        &self,
+        chat_id: i64,
+        message_thread_id: Option<i64>,
+        text: &str,
+    ) -> Result<(), ChannelError> {
+        (**self)
+            .send_message(chat_id, message_thread_id, text)
+            .await
     }
 
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>, ChannelError> {
         (**self).get_updates(offset).await
+    }
+
+    async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i64, ChannelError> {
+        (**self).create_forum_topic(chat_id, name).await
     }
 }
 
@@ -209,11 +244,20 @@ impl LiveTelegramConnector {
 
 #[async_trait]
 impl TelegramConnector for LiveTelegramConnector {
-    async fn send_message(&self, chat_id: i64, text: &str) -> Result<(), ChannelError> {
+    async fn send_message(
+        &self,
+        chat_id: i64,
+        message_thread_id: Option<i64>,
+        text: &str,
+    ) -> Result<(), ChannelError> {
+        let mut body = json!({ "chat_id": chat_id, "text": text });
+        if let Some(thread) = message_thread_id {
+            body["message_thread_id"] = json!(thread);
+        }
         let resp = self
             .http
             .post(self.api_url("sendMessage"))
-            .json(&json!({ "chat_id": chat_id, "text": text }))
+            .json(&body)
             .send()
             .await
             .map_err(|e| {
@@ -258,6 +302,42 @@ impl TelegramConnector for LiveTelegramConnector {
             return Err(telegram_api_error("getUpdates", status, Some(&parsed)));
         }
         Ok(parsed.result.unwrap_or_default())
+    }
+
+    async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i64, ChannelError> {
+        let resp = self
+            .http
+            .post(self.api_url("createForumTopic"))
+            .json(&json!({ "chat_id": chat_id, "name": name }))
+            .send()
+            .await
+            .map_err(|e| {
+                ChannelError::Transport(format!(
+                    "createForumTopic request failed: {}",
+                    e.without_url()
+                ))
+            })?;
+
+        let (status, body) = telegram_response_body("createForumTopic", resp).await?;
+
+        let parsed: TelegramApiResponse<TelegramForumTopic> =
+            serde_json::from_str(&body).map_err(|e| {
+                ChannelError::Transport(format!("createForumTopic: malformed response: {e}"))
+            })?;
+
+        if !parsed.ok {
+            return Err(telegram_api_error(
+                "createForumTopic",
+                status,
+                Some(&parsed),
+            ));
+        }
+        parsed
+            .result
+            .map(|topic| topic.message_thread_id)
+            .ok_or_else(|| {
+                ChannelError::Transport("createForumTopic: the response names no topic".into())
+            })
     }
 }
 

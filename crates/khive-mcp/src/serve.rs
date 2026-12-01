@@ -38,6 +38,12 @@ mod telegram;
 pub(crate) use telegram::telegram_outbox_loop_registered;
 #[cfg(feature = "channel-telegram")]
 use telegram::*;
+#[cfg(feature = "channel-telegram")]
+#[path = "serve/telegram_topics.rs"]
+mod telegram_topics;
+#[cfg(all(test, feature = "test-channel-timing"))]
+#[path = "serve/telegram_topics_tests.rs"]
+mod telegram_topics_tests;
 
 #[path = "serve/storage_topology.rs"]
 mod storage_topology;

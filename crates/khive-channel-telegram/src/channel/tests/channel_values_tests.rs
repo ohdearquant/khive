@@ -8,6 +8,8 @@ async fn poll_message_without_text_is_dropped() {
             chat: TelegramChat { id: 555 },
             from: Some(TelegramUser { id: 555 }),
             text: None,
+            message_thread_id: None,
+            is_topic_message: false,
         }),
     };
     let ch = TelegramChannel::with_connector(

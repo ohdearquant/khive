@@ -517,7 +517,7 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
             subject_column: "note_id",
         },
 
-        // The next nine are created by a pack, not by a migration, so a store
+        // The next ten are created by a pack, not by a migration, so a store
         // may not have them. Their rules live in `namespace_move_pack_tables.rs`.
         //
         // Readers of a task's audit rows key on `note_id` alone, so a transition
@@ -541,6 +541,10 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
         // single-target move carries it beside the messages and a partitioning
         // move leaves it and reports it.
         "comm_topic" => NamespaceScopedAggregate,
+        // One row per binding of a topic slug to a transport's own thread in a
+        // chat. It names no routed subject either and goes where the namespace's
+        // topics go, so a binding and the topic it names never part.
+        "comm_channel_topic" => NamespaceScopedAggregate,
         // Authorization state. A row carried into a target would grant, or deny,
         // there what the target never decided, so no move carries either table.
         // The rows stay in the source and the move reports them.

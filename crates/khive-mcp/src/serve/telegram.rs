@@ -270,14 +270,32 @@ async fn record_telegram_heartbeat(
 
 // Keep offset acknowledgement coupled to the polled channel.
 #[cfg(feature = "channel-telegram")]
+#[async_trait::async_trait]
 pub(super) trait TelegramPollChannel: khive_channel::Channel {
     fn commit_offset(&self);
+
+    /// Where an inbound envelope posted in a bound forum topic is delivered. `None` keeps the
+    /// loop's default route.
+    async fn topic_route(
+        &self,
+        _envelope: &khive_channel::ChannelEnvelope,
+    ) -> Result<Option<khive_channel_telegram::TopicRoute>, khive_channel::ChannelError> {
+        Ok(None)
+    }
 }
 
 #[cfg(feature = "channel-telegram")]
+#[async_trait::async_trait]
 impl TelegramPollChannel for khive_channel_telegram::TelegramChannel {
     fn commit_offset(&self) {
         khive_channel_telegram::TelegramChannel::commit_offset(self);
+    }
+
+    async fn topic_route(
+        &self,
+        envelope: &khive_channel::ChannelEnvelope,
+    ) -> Result<Option<khive_channel_telegram::TopicRoute>, khive_channel::ChannelError> {
+        khive_channel_telegram::TelegramChannel::topic_route(self, envelope).await
     }
 }
 
@@ -365,7 +383,27 @@ pub(super) async fn telegram_poll_loop_registered(
                 let mut held_messages = 0;
                 let mut quarantined_after_hold = 0;
                 for env in envelopes {
-                    let params = json!({
+                    // A message posted in a bound forum topic goes to the actor that bound it,
+                    // in the thread of the comm topic of that slug when one exists. A store that
+                    // cannot answer holds the batch, so the message is not delivered to the
+                    // default actor by mistake.
+                    let route = match telegram_channel.topic_route(&env).await {
+                        Ok(route) => route,
+                        Err(error) => {
+                            tracing::warn!(target: "khive_mcp::serve", channel = kind, slug,
+                                error = %error,
+                                "telegram topic route could not be read; holding the batch");
+                            all_ingested = false;
+                            held_messages += 1;
+                            continue;
+                        }
+                    };
+                    let inbound_actor = route
+                        .as_ref()
+                        .map_or(default_inbound_actor.as_str(), |route| {
+                            route.bound_by.as_str()
+                        });
+                    let mut params = json!({
                         "namespace": ingest_namespace,
                         "from": env.from.clone(),
                         "to": env.to.clone(),
@@ -374,14 +412,22 @@ pub(super) async fn telegram_poll_loop_registered(
                         "channel_slug": &slug,
                         "external_id": env.external_id.clone(),
                         "sent_at": env.sent_at.as_ref().map(|ts| ts.to_rfc3339()),
-                        "default_inbound_actor": default_inbound_actor,
+                        "default_inbound_actor": inbound_actor,
                     });
+                    if let Some(thread) = env.transport_thread.as_deref() {
+                        params["metadata"] = json!({ "transport_thread": thread });
+                    }
+                    if let Some(thread_id) =
+                        route.as_ref().and_then(|route| route.thread_id.as_deref())
+                    {
+                        params["thread_id"] = json!(thread_id);
+                    }
                     if let Err(error) = registry.dispatch("comm.ingest", params).await {
                         let outcome = handle_channel_ingest_failure(
                             &registry,
                             &ingest_namespace,
                             (kind, &slug),
-                            Some(&default_inbound_actor),
+                            Some(inbound_actor),
                             &env,
                             &error,
                             &mut failed_polls,
@@ -526,7 +572,18 @@ pub(super) fn prepare_telegram_channel(
         return None;
     }
     match khive_channel_telegram::TelegramChannel::from_env() {
-        Ok(channel) => Some(Arc::new(channel)),
+        // Forum topic bindings live in the comm runtime, in the namespace inbound messages are
+        // written to. Without that runtime no binding can be kept, and a send to a topic address
+        // stays pending.
+        Ok(channel) => Some(Arc::new(match server.channel_outbox_runtime_clone() {
+            Some(runtime) => channel.with_topic_bindings(Arc::new(
+                super::telegram_topics::CommTopicBindings::new(
+                    runtime,
+                    telegram_ingest_namespace_from_env(),
+                ),
+            )),
+            None => channel,
+        })),
         Err(error) => {
             tracing::warn!(target: "khive_mcp::serve", %error,
                 "channel-telegram feature is enabled but configuration is incomplete; telegram polling is disabled");

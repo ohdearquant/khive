@@ -132,6 +132,11 @@ pub struct ChannelEnvelope {
     /// `<mailto:...>` form). `None` when the message carries no unsubscribe header.
     #[serde(default)]
     pub list_unsubscribe: Option<String>,
+    /// The transport's own thread an inbound message was posted in, as text:
+    /// for Telegram the decimal `message_thread_id` of a forum topic. `None`
+    /// when the message is in no such thread.
+    #[serde(default)]
+    pub transport_thread: Option<String>,
 }
 
 impl ChannelEnvelope {
@@ -155,6 +160,7 @@ impl ChannelEnvelope {
             in_reply_to: None,
             references: None,
             list_unsubscribe: None,
+            transport_thread: None,
         }
     }
 
@@ -236,6 +242,12 @@ impl ChannelEnvelope {
     /// Attach the `List-Unsubscribe` header value for an outbound email.
     pub fn with_list_unsubscribe(mut self, list_unsubscribe: impl Into<String>) -> Self {
         self.list_unsubscribe = Some(list_unsubscribe.into());
+        self
+    }
+
+    /// Attach the transport thread an inbound message was posted in.
+    pub fn with_transport_thread(mut self, thread: impl Into<String>) -> Self {
+        self.transport_thread = Some(thread.into());
         self
     }
 }
