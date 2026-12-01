@@ -2893,3 +2893,93 @@ a type whose steps name document types with forms now gives `value_missing` rows
 counts them.
 
 It lands as one pull request in item 11, after the code of Amendment 11 and before 0.25.0.
+
+## Amendment 14 (2026-12-01): an issuing step on every missing line of its type, and why a unit is not activated
+
+Serves #7081 item 3 and #7042. It changes the fold sentence of A8.4 (A14.1) and adds to the
+frontier's `not_asked` entry for a unit that is not activated (A14.2). No other sentence of the
+amendments before it changes.
+
+### A14.1 A8.4: the fold is per item
+
+In A8.4, the two sentences from "When the missing document's type" to "not listed a second time."
+are replaced by:
+
+When the missing document's type is the document type of a step of the operation whose unit gives
+`act_owed`, every `document_missing` item of that type whose supplier is that unit's identity gives
+`issued_by_step: {step, identity}`. An item of the same type whose supplier is another identity,
+or names no identity, does not. The `act_owed` item is folded once: it is not listed while at least
+one item carries it. When more than one owed unit issues the type for the same supplier, the first
+in the frontier's item order is folded and named, and the others stay listed as `act_owed`.
+
+The rest of A8.4 is unchanged. Under A8.3 a `document_missing` item's supplier is read from its
+document type's issuer class, so every item of one type has the same supplier, and the condition
+decides for all of them together. It is stated per item so that the fold follows the item if a
+line ever gives its own supplier. Before this amendment the act was folded into the first item of
+the type only, and a second line requiring the same type gave its item without `issued_by_step`.
+
+Arms, on fixture B with the municipality bound and `issue-zoning-certificate` owed:
+
+- The application and the site plan each give a requiring line for `zoning-certificate`: two
+  `document_missing` items, each with `issued_by_step` naming `issue-zoning-certificate` and the
+  municipality, and no `act_owed` for the issue step. A control that folds into the first item
+  only turns this arm red.
+- The same, with the site plan also requiring a `survey-plan` whose issuer class is held by the
+  surveyor slot: that item names the surveyor as supplier and gives no `issued_by_step`, the two
+  `zoning-certificate` items give it, and the issue step's `act_owed` is not listed.
+- The issue step's `by` is a slot other than the one holding the issuer class: no item gives
+  `issued_by_step`, and the issue step's `act_owed` is listed.
+- After a `zoning-certificate` record issued by the municipality applies: neither line gives an
+  item, and the issue step's `act_owed` is listed until its act.
+
+### A14.2 Why a unit is not activated
+
+The frontier lists each unit that is not asked in `not_asked`, one entry `{step, reason,
+identity?}` per unit. The reason is `skipped`, with the skipping rule's `rule` (its index in the
+type's rules) and `alternative`; `not_activated`; or `optional_slot_unbound`, with the slot. A unit
+is `not_activated` only when its step has at least one active `activate` rule and none fires for
+that unit. This amendment adds to that entry:
+
+`rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}]`
+
+- One entry of `rules` per active `activate` rule of the step, in the type's rule order. `rule` is
+  the rule's index in the type's rules, as a `skipped` entry gives it.
+- One entry of `alternatives` per alternative of the rule's `when`, in its order. `index` is
+  zero-based, as `activated.alternative` counts.
+- `absent` lists the alternative's fact terms that do not hold because no fact is held for them as
+  of the read, evaluated for the unit's identity. Each gives `field`, and `slot` for a term about a
+  slot; a term about the operation gives no `slot`. A term that holds when its fact is absent is
+  never listed.
+- An alternative with `absent: []` is missing no fact: a held fact fails its test, a step term or
+  a named condition term does not hold, or the alternative holds and the rule's `unless` holds. It
+  stays in the list and is never dropped, so each rule gives one entry per alternative.
+
+Since a unit is `not_activated` only when its step has an `activate` rule, every such entry gives
+`rules` with at least one element. The `skipped` and `optional_slot_unbound` entries are unchanged,
+and an entry stays one per unit, with `identity` as before.
+
+Worked example: step `representative-signs-consent`, one activate rule (index 3) with alternatives
+`participant.age_band = minor` and `participant.cannot_consent = true`, and neither fact recorded
+for participant `p1`:
+
+`{step: "representative-signs-consent", reason: "not_activated", identity: "p1", rules: [{rule: 3,
+alternatives: [{index: 0, absent: [{field: "age_band", slot: "participant"}]}, {index: 1, absent:
+[{field: "cannot_consent", slot: "participant"}]}]}]}`
+
+Arms:
+
+- The example above. Recording `cannot_consent = true` for `p1` activates the step, and the entry
+  is gone.
+- Recording `age_band = adult` and `cannot_consent = false`: the entry stays, with both
+  alternatives given and each `absent: []`. A control that drops an alternative with nothing absent
+  turns this arm red.
+- A step with two activate rules: `rules` has two entries, in the type's rule order.
+- A repeating slot with two identities, one activated: one entry, for the other identity, whose
+  `absent` names that identity's missing facts.
+
+### A14.3 Digests, admission and landing
+
+No definition's bytes change, so no digest moves. No verb is added. The frontier's
+`document_missing` items and `not_asked` entries change a published read, so each carries a
+CHANGELOG line and an update to the verb's description. Replay counts item kinds, and A14.1 removes
+no kind and adds none. Each section lands as its own pull request before 0.25.0.
