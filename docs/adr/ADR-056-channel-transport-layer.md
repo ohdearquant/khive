@@ -1,6 +1,7 @@
 # ADR-056: Channel Transport Layer -- `khive-channel` and External Messaging Adapters
 
-**Status**: Accepted (amendment 2026-10-15 proposed -- topmost trust with a shared authserv-id; amendment
+**Status**: Accepted (amendment 2026-12-01 proposed -- Telegram bot instances per actor and forum topics;
+amendment 2026-10-15 proposed -- topmost trust with a shared authserv-id; amendment
 2026-10-15 proposed -- operator notices for messages and originals the channel could not keep; amended 2026-10-14 -- every inbound page hold is bounded; amended 2026-09-27 -- channel-scoped external-ID deduplication;
 amended 2026-09-25 -- Telegram outbound delivery is at-least-once without deduplication;
 amended 2026-09-25 -- `external_id` on a message note is transport-owned at creation; amended 2026-09-25 --
@@ -9,6 +10,7 @@ inbound email has a per-message byte cap; amended 2026-08-09 -- quarantine healt
 implementation and two-way chat; amended 2026-07-09 -- durable IMAP UID cursor; amended
 2026-07-17 -- iMessage channel over an SSH bridge; amended 2026-08-04 -- non-canonical thread
 identifiers in dedup acknowledgements; see
+[§Amendment 2026-12-01, Telegram bot instances and forum topics](#amendment-2026-12-01----telegram-bot-instances-per-actor-and-forum-topics),
 [§Amendment 2026-10-15, topmost trust with a shared authserv-id](#amendment-2026-10-15----topmost-trust-with-a-shared-authserv-id),
 [§Amendment 2026-10-15, operator notices](#amendment-2026-10-15----operator-notices-for-messages-and-originals-the-channel-could-not-keep),
 [§Amendment 2026-10-14, bounded page holds](#amendment-2026-10-14----every-inbound-page-hold-is-bounded),
@@ -24,7 +26,7 @@ identifiers in dedup acknowledgements; see
 [§Amendment 2026-07-09](#amendment-2026-07-09----durable-imap-uid-cursor),
 [§Amendment 2026-07-17](#amendment-2026-07-17----imessage-channel-over-an-ssh-bridge),
 [§Amendment 2026-08-04](#amendment-2026-08-04----non-canonical-thread-identifiers-in-dedup-acknowledgements))\
-**Date**: 2026-06-14 (amended 2026-07-02, 2026-07-03, 2026-07-05, 2026-07-09, 2026-07-17, 2026-08-01, 2026-08-04, 2026-08-09, 2026-09-25, 2026-09-27, 2026-10-14, 2026-10-15 proposed)\
+**Date**: 2026-06-14 (amended 2026-07-02, 2026-07-03, 2026-07-05, 2026-07-09, 2026-07-17, 2026-08-01, 2026-08-04, 2026-08-09, 2026-09-25, 2026-09-27, 2026-10-14, 2026-10-15 proposed, 2026-12-01 proposed)\
 **Authors**: khive maintainers
 **Amended by**: [ADR-122](ADR-122-email-outbound-delivery.md) (email outbound
 delivery now runs as an externally linked supervised component)\
@@ -41,6 +43,276 @@ by the 2026-07-09 amendment), #1499 (inbox long poll -- resolved by the 2026-08-
 page holds -- resolved by the 2026-10-14 amendment), #5364 and #5404 (operator notices -- addressed by the
 2026-10-15 operator-notices amendment), #5407 (Exchange Online stamps two shapes -- resolved by the 2026-10-15
 topmost-trust amendment)
+
+## Amendment 2026-12-01 -- Telegram bot instances per actor and forum topics
+
+**Status**: Proposed 2026-12-01.
+
+**Context.** The 2026-07-05 amendment ships one bot, configured from environment variables, that
+sends to and reads from one maintainer chat. Two needs go past it. First, a maintainer who follows
+several agents from one group wants to see which agent wrote each message, and a bot's name is the
+only sender a Telegram client shows. Second, a busy group needs threads: Telegram groups with topics
+enabled (forum supergroups) carry a `message_thread_id` on every message posted in a topic, and the
+adapter reads none of it. Inbound correlation is also absent: `send_message` discards the
+`message_id` that `sendMessage` returns, so a reply to a bot's message cannot be traced to the note
+it answers, and every inbound message reaches `KHIVE_TELEGRAM_DEFAULT_ACTOR` uncorrelated.
+
+This amendment keeps one maintainer, one group, one authorized sender and long polling. It adds
+several bot identities inside one daemon, a file configuration that names them, reply and topic
+routing, and a binding between a comm topic (ADR-040, forum topics amendment) and a Telegram
+topic.
+
+**Decision.**
+
+1. **Configuration file.** `KHIVE_TELEGRAM_CONFIG` names a TOML file. When it is unset, the
+   2026-07-05 environment variables configure one instance exactly as today. When it is set, the
+   file is the whole Telegram configuration, and a `KHIVE_TELEGRAM_BOT_TOKEN` also present is a
+   configuration error that disables the adapter with a log line naming both variables; neither
+   source silently wins. The file holds no token. It names the chat, the authorized sender and the
+   programs the daemon runs, so it must be a regular file owned by the daemon's user with no group
+   or other write permission; otherwise the adapter is disabled with a log line naming the file and
+   the reason. Read permission is not restricted:
+
+   ```toml
+   [telegram]
+   chat_id = -1000000000001        # the maintainer group
+   authorized_sender_id = 1000001  # message.from.id of the maintainer
+   slug = "maintainer"             # recipient in telegram:<slug>
+   ingest_namespace = "local"
+   default_actor = "agent:ops"     # uncorrelated inbound
+   poller = "ops"                  # the one instance that calls getUpdates
+
+   [[telegram.instance]]
+   name = "ops"                    # [a-z0-9-]{1,32}, unique
+   actor = "agent:ops"             # the local actor this bot speaks for, unique
+   token_file = "/absolute/path/ops.token"
+
+   [[telegram.instance]]
+   name = "build"
+   actor = "agent:build"
+   token_command = ["/absolute/path/print-token", "build"]
+   ```
+
+   The `[telegram]` keys keep the meaning and the validation of their 2026-07-05 variables,
+   including the sender id rule for a group chat. `poller` must name an instance. Every value is
+   read once at start; a change takes a daemon restart.
+
+2. **Token sources.** Each instance names exactly one source, read once at start:
+   - `token_file`: an absolute path to a regular file owned by the daemon's user, with no group
+     or other permission bits, checked on the opened file; a symbolic link is refused. One
+     trailing newline is trimmed.
+   - `token_command`: an argument list whose first element is an absolute program path, run once
+     without a shell, with no input, an environment of `PATH` and `HOME` only, its standard error
+     discarded and a 10-second limit at which the process is killed; its standard output, with
+     one trailing newline trimmed, is the token. Output over 4 KiB is refused and disables the
+     instance; it is never truncated. The program must be a regular file owned by the daemon's
+     user or by root, with no group or other write permission, checked before it runs as the
+     token file is; a symbolic link is refused. Instances are read one at a time, in file order.
+     This is how a token kept in an operating system keychain is read, for example
+     `["/usr/bin/security", "find-generic-password", "-s", "<service>", "-a", "<account>", "-w"]`.
+
+   An instance with both sources or neither, a file that is missing, unreadable, empty, of
+   another owner or readable by group or others, or a command whose program fails its check or
+   that fails, times out, prints nothing or prints more than 4 KiB disables that instance only,
+   with a log line naming the instance and the reason. The
+   log never carries file content or command output; for a failed command it carries the exit
+   status. The token is masked as before (`{first6}...[N chars]`) and never enters a store. In
+   this mode no token passes through a launch definition, an argument of the daemon or its
+   environment. No log line, error string or stored value carries the request URL of a Bot API
+   call, which holds the token: a failed call is recorded by its method, the error kind and the
+   HTTP status, with the Bot API's own error code and description when it returns them.
+   Every Bot API request has a 35-second limit, the 25-second `getUpdates` long-poll timeout
+   plus a 10-second margin. A `sendMessage` or `createForumTopic` past it fails that delivery and
+   the note stays pending; a `getUpdates` past it fails that poll, which is retried as any failed
+   poll is.
+
+3. **Instances.** Each enabled instance is one adapter registered in the channel registry under
+   `(telegram, <name>)`, so `comm.health` shows one row per instance. In environment mode the one
+   instance's name is the maintainer slug, which keeps the 2026-11-15 rows; the name pattern of
+   decision 1 applies in file mode only. Adding an instance is a
+   new `[[telegram.instance]]` block, a token file and a restart; the group changes only by adding
+   the new bot as a member.
+
+4. **Outbound instance selection.** A note addressed to `telegram:<slug>` goes out through the
+   instance whose `actor` is the note's sender, and through the poller instance when no instance
+   names that actor. In file mode a note the poller sends for an actor no instance names starts
+   with the line `[from <actor>]`, `<actor>` being the note's sender actor, followed by the note's
+   text, so the group never shows it as the poller's own words; a note an instance sends for its
+   own actor carries no such line, and environment mode, whose one instance names no actor, adds
+   none, as today. A disabled instance does not fall back: its notes stay pending and its
+   outbound heartbeat reports the configuration failure, so a message is never shown under
+   another bot's name without the operator choosing that.
+
+5. **One poller.** Only the `poller` instance calls `getUpdates`. It must be a group administrator
+   (or have privacy mode off) to receive every human message. Other instances never poll; Telegram
+   discards their unread updates after a day, which costs nothing. Bots do not receive messages
+   sent by other bots in a group, so routing never depends on the poller seeing another bot's
+   message; it depends on the sent record below. The poller is also the instance that creates
+   Telegram topics (decision 8), which needs the administrator right to manage topics.
+   If the poller instance is disabled at start (decision 2), the whole Telegram adapter is
+   disabled, with one log line naming the poller and the reason, and `comm.health` shows it.
+   There is no failover: nothing is received, no topic is created and every Telegram note stays
+   pending.
+   Authorization is unchanged: chat id and sender id, both required.
+
+6. **Sent record.** On a successful `sendMessage` the outbox records the returned `message_id`
+   in a comm table `comm_channel_sent` keyed by `(channel_kind, chat_id, message_id)`, with the
+   instance name, the outbound note id, its sender actor, its `thread_id` and the time. That
+   `thread_id` is always the comm thread id of the outbound note; a Telegram `message_thread_id`
+   is never stored in it, and lives only in `comm_channel_topic` (decision 8) and in an inbound
+   note's `transport_thread`. A note's
+   sender actor is the authenticated actor of the call that wrote it: `comm.send` and every
+   generic or proposal write of a `message` note set `from_actor` from the caller's token, never
+   from a field the caller supplies. The row is written after the send and before the note is
+   marked delivered. A crash between the two, or a
+   failed row insert after a successful send, leaves the note pending (a failed insert is
+   logged), and its resend (at-least-once, amendment 2026-09-25) writes a row for the second
+   message. A failed insert is recorded as a transient failure of the note, so the resend follows
+   the outbox's retry schedule: the n-th consecutive failure sets the next attempt 5 seconds times
+   2^(n-1) later, capped at 30 minutes, with no limit on the number of attempts. While the insert
+   keeps failing, every resend can show the message again in the chat, at most once every 30
+   minutes after the tenth failure, and `comm.health` counts the note among its backoff rows. The
+   first message then has no row: it is not correlatable, and a reply to it falls
+   through decision 7 to the topic rule and then `default_actor`. Rows older than 90 days are
+   removed by the poller's existing cleanup pass, and a reply to a message whose row was removed
+   falls through the same way. Routing never reads note properties through a JSON path.
+
+   **Throttling.** On HTTP 429 the instance that received it sends nothing before the returned
+   `retry_after` has passed, and the note stays pending with its next attempt no sooner than
+   that. Each instance runs its own outbox loop, so no other instance is held.
+
+7. **Inbound routing.** For an authorized message the poller picks one recipient, in this order:
+   - `reply_to_message` names a `(chat_id, message_id)` in `comm_channel_sent`: the sender actor
+     of that row, with that row's `thread_id` passed to `comm.ingest` so the note joins the
+     thread it answers (an outbound note carries no `external_id`, so §5b's lookup cannot find
+     it), except that when that `thread_id` is a comm topic id and the row's sender actor is no
+     longer a current participant of that comm topic, the reply falls through to the next rule;
+   - else `message_thread_id` names a bound topic (decision 8) and either the actor that bound it
+     is a current participant of the comm topic of that slug in the ingest namespace, giving that
+     actor with `thread_id` the comm topic id, or no comm topic of that slug exists, giving that
+     actor with no `thread_id`;
+   - else `default_actor`, uncorrelated, as today.
+
+   The recipient is always an actor named in the configuration, or in a sent row or a topic
+   binding written by the daemon itself, never a value taken from message text. A reply to a
+   message that has no sent row (no bot sent it, its row was never written, or its row was
+   removed) falls through to the
+   next rule, and a message in a Telegram topic with no binding, such as one opened by hand in the
+   client, goes to `default_actor`. So does a message in a topic whose binding actor is not a
+   current participant of the comm topic of its slug: one that bound the slug before that comm
+   topic was opened, or has left it since. On the topic rule, participation is checked for each
+   message routed, because `comm.ingest` does not itself check that the recipient is a
+   participant of the `thread_id` it is given; on that rule this check is the only guard. On the
+   reply rule, the sent row's `thread_id` is the comm thread of the note the bot sent (decision
+   6), and its sender actor can have left since: an actor that sent into a comm topic's thread
+   can leave that comm topic before the reply arrives, so a reply on a comm topic id is checked
+   the same way and falls through when the sender is no longer a participant, while a thread
+   that is not a comm topic's has no participants to leave.
+
+8. **Topics.** An outbound address may name a topic: `telegram:<slug>/<topic-slug>`, where
+   `<topic-slug>` follows the ADR-040 topic slug rule. `comm_channel_topic` binds one comm topic
+   slug in the ingest namespace to one `message_thread_id` of the chat, unique both ways, with the
+   actor that bound it. When a comm topic of that slug exists in the ingest namespace, only a
+   current participant of it can cause the binding: a first send from any other actor is refused,
+   the note is marked failed with the error `telegram topic <topic-slug>: the sender is not a
+   participant of the comm topic`, and no Telegram topic or binding is created. With no comm
+   topic of that slug, the first sender binds it. Every local actor that can send to
+   `telegram:` is trusted by the one maintainer the adapter serves, so topic creation has no
+   per-actor cap or allowlist. Every instance runs in the one daemon, so on
+   the first send to an unbound
+   topic slug the outbox, inside that note's delivery, has the poller instance's client call
+   `createForumTopic` in process (named by the comm topic's title when a comm topic of that slug
+   exists and its title is not blank and fits Telegram's 128-character limit, else by the slug,
+   which the slug rule keeps non-empty), records the binding, and the sending instance then sends
+   with `message_thread_id`; the note stays pending while this is in flight. A permanent refusal
+   from `createForumTopic` (an HTTP 4xx other than 408 and 429, such as a bot without the right to
+   manage topics) marks the note failed with the refusal text, and it is not retried; a transient
+   failure (a timeout, a connection failure, 408, 429 or a 5xx) leaves the note pending for a
+   later pass. Neither sends the message to the group's General topic instead. When the binding
+   of a created topic cannot be written for a transient reason, the note stays pending and its
+   retry binds the topic this process already created instead of creating another. A crash or
+   restart after the topic is created and before the binding is written can still create a
+   second Telegram topic on retry, and two first sends racing on one slug can each create one; the
+   binding's uniqueness keeps the first binding written, and every send, the racing one included,
+   goes to the recorded thread. Inbound
+   envelopes gain an optional `transport_thread` (the decimal `message_thread_id`), stored in the
+   note's `properties.transport_thread`. A message in the General topic carries none.
+
+9. **What does not change.** Long polling, the in-memory offset, the inbound `external_id`, the
+   dedup index, the quarantine path, the heartbeat rules of 2026-11-15 and the comm verbs. Topic
+   posts are not copied to Telegram on their own: only a note addressed to `telegram:` is sent.
+
+**Rejected alternatives.**
+
+- One bot with a Telegram topic per actor: the sender name shown is always the one bot, so the
+  maintainer reads attribution from the topic, and an actor that writes in several topics loses
+  it.
+- Every instance polls with privacy mode off: each message arrives N times, the offsets drift
+  apart, and only the dedup index stands between that and N notes.
+- Routing by a JSON property of the outbound note: a reply lookup becomes a scan of message notes
+  through `json_extract`, the cost already flagged for comm reads.
+- Token values in the configuration file: one file mode then guards every bot, and the file
+  cannot be shown or diffed safely.
+
+**Settled questions.**
+
+- A bound comm topic is not mirrored. Only a note addressed to `telegram:` is sent to its Telegram
+  topic, so the sender chooses what reaches the maintainer's phone.
+- A maintainer message in a bound topic is not a post of that comm topic. ADR-040 refuses a topic
+  participant that names a transport, and that refusal stands; the message is delivered as an
+  inbound message to the actor that bound the topic, with the comm topic id as its `thread_id`,
+  while that actor is a current participant of the comm topic (decision 7), so it is not numbered and the topic's other participants do not receive it. An
+  answer to it is sent with `comm.send` to `telegram:<slug>/<topic-slug>`, since ADR-040 refuses
+  `comm.reply` on a topic's thread.
+
+**Acceptance.** Recorded fake transport through the actual adapter and real comm storage, with no
+live Telegram service:
+
+- environment mode behaves as today, and a config file beside a token variable disables the
+  adapter with both names in the log;
+- a config file of another owner or writable by group or others disables the adapter;
+- a token file that is group-readable, of another owner, a symbolic link, missing or empty
+  disables only its instance;
+- a `token_command` that prints more than 4 KiB, or whose program is writable by group or
+  others, disables only its instance, and no token is truncated;
+- a disabled poller disables the adapter with one log line naming it, and every Telegram note
+  stays pending;
+- a note from an instance's actor is sent by that instance with no `[from ...]` line; a note from
+  any other actor is sent by the poller and starts with `[from <actor>]`; a note from a disabled
+  instance's actor stays pending;
+- only the poller calls `getUpdates`;
+- a reply to a sent message reaches that message's sender actor on its thread; a reply to an
+  unknown message or to a message whose sent row was never written, a message in a bound topic,
+  a message in an unbound topic and a message in General reach the topic's actor and the default
+  actor as decision 7 orders, and a message in a topic bound before its comm topic was opened by
+  an actor that is not a participant of it reaches the default actor with no `thread_id`;
+- a reply to a message whose sent row's `thread_id` is a comm topic id, after the row's sender
+  actor has left that comm topic, does not reach that actor on that thread and falls through to
+  the topic rule and then the default actor;
+- the first send to an unbound topic creates one topic through the poller instance and one
+  binding, a second send reuses them, a refused creation marks the note failed with the refusal
+  and a later pass neither creates a topic nor sends, with nothing sent to General, and a blank
+  comm topic title names the topic by its slug;
+- a send whose binding write fails transiently stays pending, and its retry binds the topic
+  already created and creates no second one;
+- a first send to the slug of an existing comm topic from an actor that is not its participant
+  is refused with the named error and creates no topic and no binding, and a participant's first
+  send binds it;
+- a crash between send and sent record, or a failed record insert, leaves the note pending and
+  its resend writes the record;
+- a timeout, a connection failure and an HTTP error status (401, 429 and a 5xx) of a Bot API
+  call made with a marker token, driven through the live client against a local endpoint, leave
+  no captured log line or error string carrying the marker.
+
+**Consequences.**
+
+- Two comm tables (`comm_channel_sent`, `comm_channel_topic`) on the comm backend, and one
+  optional envelope field.
+- `comm.health` rows key on the instance name in file mode.
+- Work lands in this order: topics both ways (decision 8 and the topic rule of decision 7),
+  which works in environment mode, where the one instance is the poller; then the
+  configuration file with token sources and the instance registry; then outbound selection with
+  the sent record; then reply routing through the poller.
 
 ## Amendment 2026-11-15 -- Telegram inbound poll heartbeat
 
