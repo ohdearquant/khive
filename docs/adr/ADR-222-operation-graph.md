@@ -2933,6 +2933,8 @@ Asked, owed by nobody, counted in the frontier's `lines_not_owed`, with one coun
 The two are counted apart because they mean different things: an `optional` line is the form's own
 choice, and a line with no necessity is most often a form whose author left the field out. The
 count tells that author where to look; reloading the form with a necessity changes the line.
+The `lines_not_owed.no_necessity` count is the only signal this amendment gives for such a line; a
+warning from `forms.load` when it keeps one is outside this amendment.
 
 So a line that the form's rules do not ask is counted under `rule` whatever its necessity, and an
 asked line of either case whose subject sits on an unbound required slot is counted under
@@ -2951,10 +2953,10 @@ item, and its members give none of their own:
 `{kind: "document_missing", document_type, line: {form, revision, item, necessity: "one_of",
 group, members}, steps, supplier}`
 
-- `members` lists every member in printed order as `{item, document_type, supplier}`, with
-  `supplier` read for the member's type as A8.3 reads it.
-- `document_type`, `line.item` and `supplier` are those of the group's first printed member, as
-  A12.3 reads a `one_of` group's `value_missing` from its first printed line.
+- `members` lists, in printed order, the asked members the item covers, which are those A12.4
+  does not count in `lines_waiting`, each as `{item, document_type, supplier}`, with `supplier`
+  read for the member's type as A8.3 reads it.
+- `document_type`, `line.item` and `supplier` are those of the first entry of `members`.
 - `unattested` (A11.3) lists the records of any member's type that meet no member because of who
   issued them, one entry per record.
 - `group_by="supplier"` puts the item under the supplier of each member, once per distinct
@@ -2968,13 +2970,12 @@ A group with one asked member is still a group of one, and gives the item above.
 asked member owes nothing (A12.5).
 
 A member that A12.4 counts in `lines_waiting` (`slot_unbound`, `subject_unresolved`,
-`line_without_field` or `row_unbound`) gives no item of its own and does not give the group's. The
-group's item is given by its other members, and `members` names those alone, as it names no line
-that the form's rules leave out. Each waiting member is still counted once in `lines_waiting` under
-its own reason, so it is never missing from both the item and the counts. When every asked member
-waits, the group gives no item and no entry of `documents_unmet`, holds no unit back (A12.5), and is
-counted once in `lines_waiting`, under the reason of its first printed member, because it owes one
-document and not one per member.
+`line_without_field` or `row_unbound`) gives no item of its own. When every asked member waits, the
+group gives no item and no entry of `documents_unmet`, holds no unit back (A12.5), and is counted
+once in `lines_waiting`, under the reason of its first printed member, because it owes one document
+and not one per member. When at least one asked member does not wait, the group's item is the one
+above, and each waiting member is counted once in `lines_waiting` under its own reason, so it is
+never missing from both the item and the counts.
 
 A `document` record whose type is that of a line the form's rules leave out meets no member
 (A12.5). The group's item stays, and the record is not listed in `unattested`, which lists records
@@ -3043,11 +3044,16 @@ Arms:
   and `lines_waiting.slot_unbound` counts 1.
 - One member on an unbound required slot and the other asked with its slot bound: one item whose
   `line.members` names the bound member alone, and `lines_waiting.slot_unbound` counts 1.
+- `title-deed`, the first printed member, on an unbound required slot and `lease-agreement` asked
+  with its slot bound, with no document: the item's `document_type` and `line.item` are those of
+  `lease-agreement`.
 - A step giving `documents_required`: the group's item names that step once in `steps`.
 - A control that gives one item per member turns the group arm red; a control that reads
   `optional` as owed turns the first arm red; a control that counts a fully waiting group once per
   member makes `lines_waiting.slot_unbound` read 2; a control that counts a line with no necessity
-  under `optional` turns the `site-plan` arm red.
+  under `optional` turns the `site-plan` arm red; a control that takes the item's `document_type`
+  and `line.item` from the group's first printed line whether or not it waits turns the
+  `title-deed` waiting arm red.
 
 ### A13.5 Digests, admission and landing
 
