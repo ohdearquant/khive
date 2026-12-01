@@ -18,7 +18,7 @@ use khive_runtime::retrieval::EmbeddingTruncationReport;
 use khive_runtime::{AtomicNoteSpec, KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::note::{FilterOp, NoteFilter, PropertyFilter};
 use khive_storage::types::{PageRequest, SqlColumnError, SqlRow, SqlStatement, SqlValue};
-use khive_storage::{NewAttachment, StorageCapability, StorageError};
+use khive_storage::{NewAttachment, SqlAccess, StorageCapability, StorageError};
 use khive_types::{Details, KhiveError};
 
 use crate::idempotency::MessageIdentity;
@@ -149,9 +149,28 @@ fn over_cap(verb: &str) -> RuntimeError {
 }
 
 /// The topic tables are created by the comm schema plan; creating them here as well keeps a
-/// composition that has not applied the plan from failing on the first topic verb.
+/// composition that has not applied the plan from failing on the first topic verb. A reader
+/// answers whether the two tables and the index are there, so a store that has them never waits
+/// for the writer here.
 async fn ensure_topic_schema(runtime: &KhiveRuntime) -> Result<(), RuntimeError> {
-    let sql = runtime.sql();
+    ensure_topic_tables(runtime.sql().as_ref()).await
+}
+
+async fn ensure_topic_tables(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
+    let present = sql
+        .reader()
+        .await
+        .map_err(RuntimeError::Storage)?
+        .query_scalar(statement(
+            khive_runtime::sql!("topic_schema_present"),
+            "comm_topic_schema_present",
+            vec![],
+        ))
+        .await
+        .map_err(RuntimeError::Storage)?;
+    if matches!(present, Some(SqlValue::Integer(3))) {
+        return Ok(());
+    }
     let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
     for create in [
         crate::vocab::COMM_TOPIC_SCHEMA_STMT,

@@ -2774,8 +2774,8 @@ Write the next numbered post to a forum topic. The caller must be a current part
 caller receives the same `not_found` as an id that names no topic. The post reaches every other
 current participant as an inbound message whose subject is `<slug> #<number>`. Numbers are gapless
 from 1. A post that loses a race to another post or to a membership change is retried, then refused
-with `topic_busy`. `comm.reply` on a post and `comm.send` into a topic's thread are refused with
-`topic_post`.
+with `topic_busy`. `comm.reply` on a post or on any other message in a topic's thread, and
+`comm.send` into a topic's thread, are refused with `topic_post`.
 
 | Param             | Type   | Required | Notes                                                                                                                                                                                                    |
 | ----------------- | ------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

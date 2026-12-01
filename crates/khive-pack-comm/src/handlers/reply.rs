@@ -126,6 +126,11 @@ pub(crate) async fn handle_reply(
         .and_then(|s| s.parse::<Uuid>().ok())
         .map(|u| u.as_hyphenated().to_string())
         .unwrap_or_else(|| original.id.as_hyphenated().to_string());
+    // A message filed in a topic's thread that is not a post (generic `create` can name any
+    // thread): the reply would inherit that thread, which `comm.send` refuses outright.
+    if super::topic::thread_is_topic(runtime, token, &thread_id).await? {
+        return Err(super::topic::topic_post_refusal("reply"));
+    }
 
     // ADR-057: prefer from_actor/to_actor; fall back to from/to for legacy messages.
     let original_from_actor = orig_props

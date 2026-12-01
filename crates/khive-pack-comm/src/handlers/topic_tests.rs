@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use khive_runtime::{
@@ -412,6 +413,29 @@ async fn generic_create_and_update_cannot_forge_or_change_a_post() {
     assert_reason(changed, "topic_post");
     assert_eq!(copies(&alice.runtime, &topic_id).await, 2);
 
+    // A content or a name patch carries no properties and is refused the same way, on the
+    // opener's copy and on a recipient's.
+    let received = inbox(&bob).await["messages"][0]["full_id"].clone();
+    for (holder, copy) in [(&alice, opened["full_id"].clone()), (&bob, received)] {
+        for patch in [json!({"content": "rewritten"}), json!({"name": "renamed"})] {
+            let mut params = patch;
+            params["id"] = copy.clone();
+            let refused = holder.call("update", params).await.unwrap_err();
+            assert_reason(refused, "topic_post");
+        }
+    }
+    assert_eq!(
+        scalar(
+            &alice.runtime,
+            format!(
+                "SELECT count(*) FROM notes WHERE json_extract(properties, '$.topic.id') = \
+                 '{topic_id}' AND content = 'first post' AND coalesce(name, '') <> 'renamed'"
+            ),
+        )
+        .await,
+        2
+    );
+
     let plain = alice
         .call(
             "comm.send",
@@ -507,6 +531,97 @@ async fn reply_and_send_refuse_a_topic_thread() {
     assert_reason(sent, "topic_post");
     assert_eq!(copies(&alice.runtime, &topic_id).await, 2);
     assert_eq!(inbox(&bob).await["count"], 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_message_filed_in_a_topic_thread_is_not_a_post_and_takes_no_reply() {
+    let [alice, bob, _carol, _dave] = forum();
+    let topic_id = id_of(&open(&alice, "release", &["actor:bob"]).await);
+    let filed = |thread_id: &str| {
+        json!({"kind": "message", "content": "filed",
+               "properties": {"thread_id": thread_id, "direction": "outbound",
+                              "from_actor": "actor:alice", "to_actor": "actor:bob"}})
+    };
+
+    // Generic create may name the topic's thread; the note is no post and takes no number.
+    let forged = alice.call("create", filed(&topic_id)).await.unwrap();
+    assert_eq!(copies(&alice.runtime, &topic_id).await, 2);
+    let replied = alice
+        .call(
+            "comm.reply",
+            json!({"id": forged["id"], "content": "pairwise"}),
+        )
+        .await
+        .unwrap_err();
+    assert_reason(replied, "topic_post");
+    assert_eq!(inbox(&bob).await["count"], 1);
+    let next = bob
+        .call("comm.post", json!({"id": topic_id, "content": "second"}))
+        .await
+        .unwrap();
+    assert_eq!(next["number"], 2);
+
+    // The same note in an ordinary thread takes a reply.
+    let ordinary = alice
+        .call("create", filed(&Uuid::new_v4().to_string()))
+        .await
+        .unwrap();
+    alice
+        .call(
+            "comm.reply",
+            json!({"id": ordinary["id"], "content": "pairwise"}),
+        )
+        .await
+        .expect("a message in an ordinary thread takes a reply");
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn ensuring_the_topic_tables_takes_no_writer_once_they_exist() {
+    let [alice, _bob, _carol, _dave] = forum();
+    let counted = CountWriters {
+        inner: alice.runtime.sql(),
+        writers: AtomicUsize::new(0),
+    };
+    ensure_topic_tables(&counted).await.unwrap();
+    assert_eq!(
+        counted.writers.load(Ordering::SeqCst),
+        1,
+        "a store without the topic tables creates them"
+    );
+    ensure_topic_tables(&counted).await.unwrap();
+    assert_eq!(
+        counted.writers.load(Ordering::SeqCst),
+        1,
+        "a store that has the topic tables takes no writer"
+    );
+    assert_eq!(topic_rows(&alice.runtime).await, 0);
+}
+
+/// Counts writer checkouts and passes every call through.
+struct CountWriters {
+    inner: Arc<dyn SqlAccess>,
+    writers: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl SqlAccess for CountWriters {
+    async fn reader(&self) -> khive_storage::StorageResult<Box<dyn khive_storage::SqlReader>> {
+        self.inner.reader().await
+    }
+
+    async fn writer(&self) -> khive_storage::StorageResult<Box<dyn khive_storage::SqlWriter>> {
+        self.writers.fetch_add(1, Ordering::SeqCst);
+        self.inner.writer().await
+    }
+
+    async fn atomic_unit(
+        &self,
+        op: khive_storage::AtomicUnitOp,
+    ) -> khive_storage::StorageResult<Box<dyn Any + Send>> {
+        self.inner.atomic_unit(op).await
+    }
 }
 
 #[tokio::test]
