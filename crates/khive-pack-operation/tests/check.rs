@@ -25,12 +25,12 @@ const WITHDRAWN: &str = "consent-withdrawn";
 
 /// The time a record is observed, one day apart.
 fn day(n: u32) -> String {
-    format!("2030-01-0{n}T09:00:00Z")
+    format!("2030-01-{n:02}T09:00:00Z")
 }
 
 /// The same time as the pack writes it back.
 fn shown(n: u32) -> String {
-    format!("2030-01-0{n}T09:00:00.000000Z")
+    format!("2030-01-{n:02}T09:00:00.000000Z")
 }
 
 fn author() -> RequestIdentity {
@@ -612,6 +612,50 @@ async fn check_over_a_type_is_refused_until_it_is_built() {
         message.starts_with("invalid input: operation.check: unknown parameter \"type\""),
         "{refused}"
     );
+}
+
+/// A caller scoped to a namespace that does not hold the operation (an explicit `namespace=`
+/// reads that one namespace alone) is refused as not found and reads no finding; the site that
+/// recorded it reads one, past the ninth day.
+#[tokio::test]
+async fn check_by_a_caller_who_cannot_see_the_operation_is_refused() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let operation = store.enrol().await;
+    store
+        .record(
+            &operation,
+            json!([eligible("eligible-1", 10), act("consent-1", CONSENT, 11)]),
+        )
+        .await;
+    let outsider = RequestIdentity {
+        namespace: "elsewhere".to_owned(),
+        actor_id: Some("outsider".to_owned()),
+        visible_namespaces: vec![TYPES.to_owned()],
+        ..Default::default()
+    };
+    let refused = store
+        .refused(
+            outsider,
+            "operation.check",
+            json!({"operation": operation, "as_of": day(12), "namespace": "elsewhere"}),
+        )
+        .await;
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(message.contains("not found"), "{refused}");
+    assert!(refused.get("findings").is_none(), "{refused}");
+    assert!(!refused.to_string().contains("eligible-1"), "{refused}");
+
+    let reply = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation": operation, "as_of": day(12)}),
+        )
+        .await;
+    let findings = reply["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 1, "{reply}");
+    assert_eq!(findings[0]["fact"]["observed_at"], shown(10), "{reply}");
 }
 
 /// A call that names neither the operation nor a type is refused (ADR-222 A9.7).

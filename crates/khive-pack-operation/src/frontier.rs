@@ -175,16 +175,22 @@ struct State {
 }
 
 impl State {
-    /// The first live act in evaluation order for each identity, or for the step itself.
-    fn live_acts(&self, step: &str) -> HashMap<Option<String>, i64> {
-        let mut live = HashMap::new();
-        for act in self.acts.get(step).into_iter().flatten() {
-            if act.voided_by.is_none() {
-                live.entry(act.identity.as_ref().map(Identity::reference))
-                    .or_insert(act.sequence);
-            }
-        }
-        live
+    /// The act of `step` that a unit holds: the first in the order records apply that no
+    /// observation voided and that belongs to the unit. A unit of a repeating slot takes an act
+    /// naming its identity; a unit of a slot that does not repeat takes an act naming its
+    /// identity or none; a unit with no identity takes any act. The frontier and
+    /// `operation.check` both match a unit to its act here.
+    fn unit_act(&self, step: &str, unit: Option<&str>, repeats: bool) -> Option<&ActHeld> {
+        self.acts
+            .get(step)
+            .into_iter()
+            .flatten()
+            .filter(|act| act.voided_by.is_none())
+            .find(|act| match (unit, &act.identity) {
+                (None, _) => true,
+                (Some(unit), Some(acted)) => unit == acted.reference(),
+                (Some(_), None) => !repeats,
+            })
     }
 
     /// Apply records in order. An observation whose word reopens steps voids every act of
@@ -1065,7 +1071,6 @@ fn evaluate_steps<'a>(
         let has_activate = rules
             .iter()
             .any(|(_, rule)| rule.action == Action::Activate);
-        let acts = state.live_acts(name);
         let context = Context {
             state: &state,
             evals: &evals,
@@ -1103,14 +1108,10 @@ fn evaluate_steps<'a>(
                 } else {
                     (Asked::NotActivated, None)
                 };
-                let act = match (&identity, slot.repeats) {
-                    (Some(identity), true) => acts.get(&Some(identity.reference())).copied(),
-                    (Some(identity), false) => acts
-                        .get(&None)
-                        .or_else(|| acts.get(&Some(identity.reference())))
-                        .copied(),
-                    (None, _) => acts.values().copied().min(),
-                };
+                let reference = identity.as_ref().map(Identity::reference);
+                let act = state
+                    .unit_act(name, reference.as_deref(), slot.repeats)
+                    .map(|act| act.sequence);
                 Unit {
                     identity,
                     asked,
@@ -1853,21 +1854,10 @@ pub(crate) fn check_operation(
                     if own.is_some_and(|own| unit_ref.as_deref() != Some(own)) {
                         continue;
                     }
-                    // The unit's earliest act that no observation voided, matched to the unit
-                    // as the frontier matches it.
+                    // The unit's act, matched to the unit as the frontier matches it.
                     let earliest = state
-                        .acts
-                        .get(step)
-                        .into_iter()
-                        .flatten()
-                        .filter(|act| act.voided_by.is_none())
-                        .filter(|act| match (&unit_ref, &act.identity) {
-                            (None, _) => true,
-                            (Some(unit), Some(acted)) => *unit == acted.reference(),
-                            (Some(_), None) => !repeats,
-                        })
-                        .filter_map(|act| place.get(&act.sequence).copied())
-                        .min();
+                        .unit_act(step, unit_ref.as_deref(), repeats)
+                        .and_then(|act| place.get(&act.sequence).copied());
                     if earliest.is_some_and(|at| at < index) {
                         continue;
                     }
@@ -1901,6 +1891,90 @@ pub(crate) fn check_operation(
         }
     }
     Ok(findings)
+}
+
+#[cfg(test)]
+mod unit_act_tests {
+    use super::*;
+
+    fn person(key: &str) -> Identity {
+        Identity {
+            kind: "person".to_owned(),
+            key: key.to_owned(),
+            label: None,
+            entity_id: None,
+        }
+    }
+
+    /// A state holding acts of one step `sign`, in the order given, each `(identity key,
+    /// sequence, voided)`.
+    fn signed(held: &[(Option<&str>, i64, bool)]) -> State {
+        let mut state = State::default();
+        state.acts.insert(
+            "sign".to_owned(),
+            held.iter()
+                .map(|(key, sequence, voided)| ActHeld {
+                    identity: key.map(person),
+                    sequence: *sequence,
+                    voided_by: voided.then_some(99),
+                })
+                .collect(),
+        );
+        state
+    }
+
+    fn matched(state: &State, unit: Option<&str>, repeats: bool) -> Option<i64> {
+        let unit = unit.map(|key| person(key).reference());
+        state
+            .unit_act("sign", unit.as_deref(), repeats)
+            .map(|act| act.sequence)
+    }
+
+    #[test]
+    fn a_repeating_slot_takes_only_an_act_naming_its_identity() {
+        let state = signed(&[
+            (None, 1, false),
+            (Some("b"), 2, false),
+            (Some("a"), 3, false),
+        ]);
+        assert_eq!(matched(&state, Some("a"), true), Some(3));
+        assert_eq!(matched(&state, Some("c"), true), None);
+    }
+
+    #[test]
+    fn a_slot_that_does_not_repeat_takes_the_first_act_naming_its_identity_or_none() {
+        let state = signed(&[
+            (Some("b"), 1, false),
+            (Some("a"), 2, false),
+            (None, 3, false),
+        ]);
+        assert_eq!(matched(&state, Some("a"), false), Some(2));
+        let state = signed(&[
+            (Some("b"), 1, false),
+            (None, 2, false),
+            (Some("a"), 3, false),
+        ]);
+        assert_eq!(matched(&state, Some("a"), false), Some(2));
+        let state = signed(&[(Some("b"), 1, false)]);
+        assert_eq!(matched(&state, Some("a"), false), None);
+    }
+
+    #[test]
+    fn a_unit_with_no_identity_takes_the_first_act_in_the_order_records_apply() {
+        // Under the observed basis records apply in observed order, so a later sequence can
+        // apply first.
+        let state = signed(&[(Some("b"), 7, false), (None, 4, false)]);
+        assert_eq!(matched(&state, None, false), Some(7));
+        assert_eq!(matched(&state, None, true), Some(7));
+    }
+
+    #[test]
+    fn a_voided_act_is_never_taken() {
+        let state = signed(&[(Some("a"), 1, true), (None, 2, true), (Some("a"), 3, false)]);
+        assert_eq!(matched(&state, Some("a"), true), Some(3));
+        assert_eq!(matched(&state, Some("a"), false), Some(3));
+        assert_eq!(matched(&state, None, false), Some(3));
+    }
 }
 
 #[cfg(test)]
