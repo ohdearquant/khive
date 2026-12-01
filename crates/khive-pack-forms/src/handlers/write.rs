@@ -1015,6 +1015,15 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;
     let source_sha256 = params::text(source, "sha256")?;
+    // `@` joins a form id to its revision in a form key and in every `form_id@revision` a
+    // caller writes, so an id or a revision holding one would read as another pair.
+    for (name, value) in [("form_id", &form_id), ("revision", &revision)] {
+        if value.contains('@') {
+            return Err(invalid(format!(
+                "form_key_separator: {name} \"{value}\" contains '@', which joins a form id to its revision"
+            )));
+        }
+    }
     let key = form_key(&form_id, &revision);
 
     if let Some(existing) = graph.form_by_key(&key) {
