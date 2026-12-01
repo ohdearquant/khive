@@ -2257,3 +2257,295 @@ code of Amendment 8. Arms:
 A9.4 to A9.6 are built by 5d. Its arms gain `missing_requirement` for a `require` rule without
 `requirement`, `misplaced_requirement` for a `requirement` on a `hold` rule, and the supplier
 grouping of an item held back by a `require` rule, once with an owner and once without.
+
+## Amendment 10 (2026-11-30): item 12, bundles, `export`, shipped fixtures and the records document
+
+Serves build item 12: #6894 rows 13 and 14 and #6892 section 4.9 row 15. It amends section 13, the
+reading of #6894 row 13 under Acceptance, and the build order. Amendments 6 to 9 come before it and
+land before it.
+
+Section 13 was written before `define` existed. As built by items 1 to 5, `define` takes one
+`document` object, and a published row's `source_bytes` holds the definition's source as compact JSON
+with sorted keys, after field names are written in their canonical spelling (A2.5). A caller's file
+bytes never reach the pack, so "a published row keeps each file's source bytes" does not hold today.
+This amendment makes it hold. It says what a bundle is, where a file's text is kept, what `export`
+returns, what a shipped fixture is, and how the records document carries what later items add.
+
+### A10.1 A bundle
+
+`operation.define` takes `document`, as now, or `bundle`, and refuses a call that gives both or
+neither. A bundle is a list of 1 to 1000 files, each `{path, text}`, where `text` is the file's whole
+content. Each file holds one definition as a JSON object, and its path says which kind:
+
+- `step_types/<id>/<version>.json`: a step type published on its own.
+- `operation_types/<id>/<version>.json`: an operation type, with the step types given inside it.
+- `source_order/<version>.json`: one version of the namespace's source order.
+- `slot_decisions/<decision_id>.json`: one slot decision, kept beside the type it names (A10.2).
+
+`<id>` is the definition's id with every byte outside `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` written as
+`%XX` in upper-case hexadecimal, and `<version>` is the version in decimal with no leading zero. A
+path of any other form, a path given twice, and a file whose `id`, `version` or `decision_id`
+differs from its path are refused with `bundle_path` naming the path. A text that is not one JSON
+object is refused with `invalid_document` naming the path. A text over 4 MiB is refused with
+`bundle_too_large` naming the path, so that every kept text can be exported on its own (A10.4). Each
+refusal writes nothing.
+
+The bundle publishes as one document, in one unit, as `define` publishes a document today: its step
+types in byte order of path, then its operation types in byte order of path, then its source-order
+versions in increasing version, then its slot decisions in order of `decided_at` and then id. A
+type may therefore pin a step type the same bundle gives, wherever its file sorts. A document gives
+at most one source order today; a bundle may give several versions, and each is checked as one is
+now.
+
+### A10.2 Kept file text
+
+The files are the source of truth and the store is an index of them (#6894 section 3.2), so a
+file's text is kept as given, beside the definition and outside its digest. It is kept in a table of
+its own, `operation_definition_files`, one row per write: namespace, path, text, and the time
+`define` wrote it. Rows are only added; the table refuses an update and a delete by trigger, as every
+operation table does. A published definition's row in `operation_definitions` is not written again,
+so its `no_update` trigger stands.
+
+When `define` publishes a definition from a bundle file, it adds that file's text. When a bundle
+gives a definition already published with the same digest, which `define` reports as
+`already_published` as it does for a document today, `define` adds the file's text if it differs
+from the newest text kept for that path or if none is kept. The newest text kept for a path is the
+one `export` writes. So a file that is reindented and committed again in the repository replaces
+what `export` writes, and the definition, its digest and every operation pinned to it are unchanged.
+A file that gives a published id and version with another definition is refused with
+`version_conflict`, as a document is today, and adds nothing. A `document` define adds no text and
+leaves any kept text as it is.
+
+Slot decisions are type-side rows: `decide` writes one in the namespace that publishes the type, and
+`frontier` reads it there. A bundle therefore carries them, and the records document does not
+(A10.5). A decision file holds every column of its row but the namespace. `define` checks it as
+`decide` checks a decision, against the type it names in the same bundle or in the store, and
+writes it with the `decision_id`, `decided_by`, `decided_at` and `supersedes` the file gives;
+nothing is stamped again. A decision already present with the same row is reported
+`already_published` and adds only its text, as a definition does. One present with a different row
+is refused with `decision_conflict`, naming it, and the bundle writes nothing. Kept text is keyed by
+path, so a decision file's text is kept as a definition file's is.
+
+A decision defined from a bundle is attributed to the actor that defines it. The call leaves the
+audit event every dispatch leaves (`khive_gate::AuditEvent`, whose `actor` is the defining actor),
+and that event is the record of who wrote the row. `decided_by` is the file's and is not stamped
+again.
+
+### A10.3 Canonical text
+
+The canonical text of a definition is its stored source written with object keys sorted at every
+depth, every object member and array item on its own line, two-space indentation, `": "` between a
+key and its value, `{}` and `[]` for an empty object and array, LF line ends and one final newline.
+
+`define` with a bundle reports `canonical: true` for a file whose text equals the canonical text of
+the definition it stored, and `canonical: false` with the path for any other. This is information
+only. A file is not canonical when its layout differs, and also when `define` changed what it
+stores: a field written in other than its canonical spelling is stored in that spelling (A2.5),
+while the file's text is kept as given.
+
+### A10.4 `operation.export`
+
+`operation.export(ids?)`, assertive. Returns `files` (each `{path, text}`, in byte order of path) and
+`count`. Without `ids` it writes every version of every definition published in the caller's
+namespace, and every slot decision kept there. With `ids` it writes every version of each named
+definition and every decision naming a named type; an id that names no definition is refused with
+`not_found`. Each path is formed as A10.1 forms it. Each text is the newest text kept for that path,
+or, when none is kept because the definition was published from a `document` or the decision was
+written by `decide`, the canonical text of its stored source or of its row.
+
+A step type whose id holds `/` was given inside an operation type (it is `<type>/<step>`) and is not
+written as a file of its own: it is inside its type's file. An id published on its own cannot hold
+`/` (`check_name`), so this rule takes nothing else.
+
+So for any bundle, `define` then `export` returns the same paths and the same bytes. That is #6894
+row 13, and it replaces the reading under Acceptance that limited row 13 to a bundle in canonical
+form.
+
+A file is never cut. When the files' text would total more than 4 MiB the call is refused with
+`export_too_large`, naming the total and the number of definitions, and the caller names fewer
+`ids`. With `ids`, a type that pins a step type published on its own is exported without that step
+type, and a bundle built from that export defines only where the step type is already published.
+
+### A10.5 The records document
+
+This replaces section 13's last paragraph.
+
+`operation.export_records(ids?, type?)`, assertive. `ids` names operations; `type` names an
+operation type id, every version; with neither, every operation in the caller's namespace. An
+operation id that names nothing is refused with `not_found`. It returns one document:
+
+- `format`: `khive.operation.records.v1`.
+- `operations`: one entry per operation, ordered by open time and then id, with `operation_id`,
+  `definition` (`namespace`, `id`, `version` and `digest` of the pinned type, or null for an untyped
+  operation), `parent_operation_id`, `opened_by` and `opened_at_us`, and its `records` by
+  sequence. A record carries `sequence`, `kind`, `caller_key`, `payload`, `payload_digest`,
+  `observed_at_us`, `recorded_at_us` and `supersedes_sequence`. `payload` is the stored payload,
+  written with the field names `record` takes for an item of that kind, so a record becomes an item
+  again by adding its `kind`, its `caller_key` as `key`, and its observed time as `observed_at`
+  (A10.6). A value given by reference is stored as its reference and digest only, so that is what is
+  exported. No verb writes `supersedes_sequence` today; it is carried so that a later item that
+  writes it needs no change to the format.
+
+Slot decisions are not in the document. They are kept beside the type and travel in the bundle
+(A10.2).
+
+The call is refused with `export_too_large`, naming the counts, when the document would hold more
+than 10,000 records or more than 4 MiB of payload, and the caller narrows `ids` or `type`.
+
+`operation.import_records(document)`, commissive. Writes the document into the caller's namespace
+in one unit, returns the ids of the operations it wrote, and writes nothing when it refuses:
+
+- an unknown `format`, or a key the format does not have (`invalid_document`), so a build that
+  predates a key refuses a document carrying it instead of dropping its rows;
+- an operation already present (`operation_present`, naming it), which is section 13's rule;
+- a pinned type the store does not publish (`definition_missing`), or publishes under another
+  digest (`definition_mismatch`);
+- a parent that is neither earlier in the document nor present in the store (`unknown_parent`);
+- a record whose `payload_digest` is not the digest `record` computes from that payload and its
+  `observed_at_us`, sequences that are not 1, 2, 3 and so on, or a `supersedes_sequence` not lower
+  than its own (`record_integrity`, naming the operation and sequence).
+
+Import does not run `record`'s checks against the pinned type again. A record was admitted when it
+was written, and the forms pack those checks read may have changed since. Times are written as
+exported and nothing is stamped again, so a read as of any time gives the same answer before and
+after.
+
+A type-only token (#6892 section 4.7 point 1 and section 4.9 row 13) reaches no instance row
+through either verb. The pack enforces the part it can see, as it does for `open` and `record`
+(Acceptance, the reading of section 4.7 point 1). `import_records` is refused with
+`instance_in_type_namespace`, writing nothing, when an operation in the document pins a definition
+published in the caller's write namespace. `export_records` is refused with
+`instance_in_type_namespace` when `type` names a type published in the caller's write namespace, and
+when neither `ids` nor `type` is given and the caller's write namespace publishes any definition; a
+namespace that publishes types exports them with `export` and names its operations, if it holds any,
+by `ids` or `type`. An operation named in `ids` that the caller's token does not read is refused with
+`not_found` and named by nothing but the id given, as `frontier` refuses it (section 10).
+
+An import is attributed to the actor that makes it. The call leaves the audit event every dispatch
+leaves (`khive_gate::AuditEvent`, whose `actor` is the importing actor), and that event is the record
+of who imported. `opened_by` and every time in the written rows are the document's and are not
+stamped again.
+
+Importing a document into a store that publishes the same definitions and decisions (a bundle that
+`export` wrote, then `define`) and holds none of its operations, then exporting the same
+operations, gives an equal document, and every operation's frontier as of any time is equal in both
+stores. That is #6892 section 4.9 row 15.
+
+### A10.6 Shipped fixtures
+
+This serves #6894 row 14, "the shipped fixtures pass against the pack", and replaces section 13's
+second paragraph.
+
+A shipped fixture is a directory `crates/khive-pack-operation/fixtures/<name>/` holding three things:
+
+- `bundle/`: the fixture's definitions, one file each, at the paths A10.1 names;
+- `records.json`: one records document (A10.5) holding the fixture's operations;
+- `cases.json`: a list of cases, each an operation id from `records.json`, an as-of time, and the
+  frontier expected as of that time, read on observed time, which is `frontier`'s default basis.
+
+A caller runs a fixture against a stand-in of its own through the calls #6894 section 3.2 names.
+Load is `define` with the bundle. Record is `open` for each operation of `records.json`, in document
+order, with its type, version and parent, then `record` with that operation's records in sequence
+order, each as an item (A10.5) carrying its observed time; the caller keeps a map from the
+document's operation ids to the ids `open` returns. Frontier is `frontier` for each case, as of its
+time. A case gives the same frontier this way as after `import_records`: on the observed basis
+`frontier` reads each record's observed time, which the item carries, and no recorded time.
+`record` stamps `recorded_at` at the call, so a case read on the recorded basis could not be
+reproduced this way, and no shipped case is read on it.
+
+The fourth call, replay against expected cases, is withdrawn by Amendment 1 (A1.7), and #6894 row 12
+is not built. `cases.json` is read by `frontier` alone. `replay` over histories is build item 8 and
+waits on the token change of section 10; 12c does not depend on it. A stand-in therefore implements
+`define`, `open`, `record` and `frontier`. One that also implements `import_records` and
+`export_records` can run the shorter path: `define`, `import_records`, `frontier` for each case,
+and `export_records` of the same operations, which returns a document equal to `records.json`.
+
+The pack ships five: the #6893
+section 4 fixture, the three domains of #6892 section 4.8, and the permit example of #6894. A case
+that checks a refusal, or a verb other than `frontier`, stays in the pack's own tests under
+`tests/fixtures/` and is not shipped.
+
+The directory sits in the crate, and the crate's published package carries every file under its
+directory (it names no `include` or `exclude`), so the fixtures ship in the published crate and in
+the source tree of every release tag. A test in the pack runs every directory under `fixtures/`
+both ways, each on a fresh store: through `define`, `open`, `record` and `frontier`, and through
+`define`, `import_records`, `frontier` and `export_records`. It fails on any case whose frontier
+differs on either path, on a record that `record` refuses, on a records document that does not
+come back equal, on a directory missing one of its three parts, and when `fixtures/` holds fewer
+than the five fixtures named here. Because every record also passes through `record`, a
+`records.json` cannot hold a record `record` would refuse, which `import_records` alone does not
+check (A10.5).
+
+### A10.7 What later items add
+
+Item 12 lands before items 6 to 11. A record kind a later item adds is a row of `operation_records`,
+so the document carries it with no change. A later item that adds a table the frontier reads
+(sources in item 6, approvals in item 7, and so on) adds that table to the document under a key of
+its own, in its own pull request, and its acceptance includes A10.5's round trip with a row of that
+table. The format keeps its name while keys are only added; import refuses a key it does not know.
+
+### A10.8 Admission, digests and landing
+
+`operation.export` and `operation.export_records` are reads and join
+`VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS` and ADR-103 Amendment 3's list.
+`operation.import_records` writes and joins neither. `define` gains `bundle`, and the new table
+`operation_definition_files` is outside every digest, so no digest moves. The published verb totals
+grow by three.
+
+It lands as three pull requests, after item 5 and after the text of Amendments 6 to 9, and the build
+order moves item 12 ahead of items 6 to 11:
+
+- 12a: A10.1 to A10.4. Arms:
+  - #6894 row 13. The permit example's definitions as a bundle that is not canonical, with one file
+    reindented and one field written in another case: `define` reports those two files
+    `canonical: false`, and `export` returns the same paths and the same bytes.
+  - The same bundle again with the reindented file in canonical layout: `already_published`, and
+    `export` now writes the new bytes for that path and the old bytes for every other. A
+    `document` define of the same definitions changes nothing `export` writes. A definition
+    published from a `document` exports its canonical text.
+  - A file giving a published id and version with another definition is refused with
+    `version_conflict`, adds no text, and `export` is unchanged.
+  - An update and a delete on `operation_definition_files` are refused by its triggers.
+  - A type that pins a step type the bundle gives in a file that sorts after it publishes.
+  - Two source-order versions in one bundle publish both.
+  - A bundle with a slot decision file publishes the decision beside its type with the
+    `decided_by` and `decided_at` the file gives; `frontier` of an operation pinned to that type
+    reads it; `export` writes the file back with the same bytes. The same file again is
+    `already_published`; a file with the same `decision_id` and another row is refused with
+    `decision_conflict` and the bundle writes nothing.
+  - A bundle defined by an actor other than its decision file's `decided_by` leaves one audit event
+    for `operation.define` naming the defining actor, and the row keeps the file's `decided_by`.
+  - A type with two steps given inside it exports one file. An id holding a space and a `%`
+    exports under its escaped path, and that path defines again.
+  - Refused: a path of another form, a path given twice, a file whose `id` differs from its path
+    (`bundle_path`); a file over 4 MiB (`bundle_too_large`); `document` and `bundle` together; an
+    unknown id in `ids` (`not_found`); an export over the bound (`export_too_large`), with a control
+    that raises the bound and passes.
+- 12b: A10.5 and A10.7. Arms:
+  - #6892 section 4.9 row 15. The #6893 fixture's operations, with a `document` record and a slot
+    decision on their type, exported with `export` and `export_records`; a second store defines
+    the exported bundle, imports the document, and exports again: equal documents, and equal
+    frontiers as of three times.
+  - Every record of that document, turned into an item as A10.5 says, is admitted by `record` in a
+    third store holding only the bundle, and gives the same frontiers on the observed basis.
+  - A second import of the same document is refused with `operation_present` and writes nothing.
+  - Refused, each writing nothing: `definition_missing`, `definition_mismatch`, `unknown_parent`, a
+    changed payload under its old digest and a sequence gap (`record_integrity`), and an unknown
+    key, including a `decisions` key. A control that skips the digest check must let the changed
+    payload import and fail its arm.
+  - A token for the type namespace alone: `export_records` with neither argument and with `type`
+    is refused with `instance_in_type_namespace`; with an operation's id it is refused with
+    `not_found` and the refusal names nothing of the operation; `import_records` of a document
+    pinning that namespace's type is refused with `instance_in_type_namespace` and writes nothing.
+    The control: the office's token exports the same operations, and a second office namespace
+    imports them.
+  - An import by an actor other than the document's `opened_by` leaves one audit event for
+    `operation.import_records` naming the importing actor, and the imported operation keeps the
+    document's `opened_by`.
+- 12c: A10.6. Arms:
+  - #6894 row 14. Every shipped fixture passes both ways: through `define`, `open`, `record` and
+    `frontier`, and through `define`, `import_records`, `frontier` and `export_records`.
+  - A control on a copy of one fixture whose `records.json` holds a record `record` refuses fails
+    on the record path while the import path passes it.
+  - A control on a copy of one fixture with one expected frontier changed fails its case, and a
+    copy missing `cases.json` fails as incomplete.
