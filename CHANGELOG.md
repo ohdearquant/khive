@@ -70,6 +70,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `forms.neighbourhood` lists, under `requires` on a document type, the requiring lines of the
   revision of each of its forms loaded last, with the group of a `one_of` line (ADR-222
   Amendment 8, #6892).
+- `operation.define` takes `documents_required: true` on a step or step type that gives
+  `document_type`, and refuses it without one (`invalid_document`). A unit of such a step with no
+  act is held back while a requiring line of its document type gives `document_missing`: the
+  frontier lists it as `act_blocked` with `documents_unmet` (`document_type`, `line`, `supplier`
+  per line), groups it under those suppliers, and reads the step as `blocked` when every asked
+  unit without an act is held back. An act recorded on a held unit still counts (ADR-222
+  Amendment 9).
+- The operation pack keeps, for every record written by `operation.open`, `operation.bind` or
+  `operation.record`, the actor whose call wrote it, in a table of its own outside the payload and
+  its digest. Each entry of `recorded` in the reply of `operation.record`, and the reply of
+  `operation.bind`, names it as `recorded_by`; a replay names the actor of the first write, or
+  null for a record written before actors were kept. A `fact_before_step` finding of
+  `operation.check` names `recorded_by` in `fact` and in `act` (ADR-222 Amendment 11).
+- A requiring line whose document type has an issuer class that a slot of the operation type
+  holds is met only by a `document` record whose `issued_by` is an identity bound to that slot
+  as of the read; while the slot is unbound no record meets it. Records of the type that do not
+  meet the line are listed on its `document_missing` item as `unattested`, each `{sequence,
+  issued_by, recorded_by}` in sequence order, and a `one_of` line is met through its group only
+  by a line met this way. A document type with no issuer class, or a class no slot holds, is
+  met by any record of the type as before (ADR-222 Amendment 11).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision

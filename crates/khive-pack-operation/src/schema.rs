@@ -1,5 +1,5 @@
-//! Operation storage. Definitions, operations, records, slot decisions and source orders are
-//! append-only: every table refuses
+//! Operation storage. Definitions, operations, records, the actors that recorded them, slot
+//! decisions and source orders are append-only: every table refuses
 //! an update, a delete and an insert over an existing key, so a pinned definition and a recorded
 //! fact read the same forever. An operation never lives in the namespace that holds its type.
 
@@ -18,4 +18,7 @@ pub(crate) const OPERATION_SCHEMA_STATEMENTS: &[&str] = &[
     include_str!("../sql/003-operation-records.sql"),
     include_str!("../sql/004-operation-slot-decisions.sql"),
     include_str!("../sql/005-operation-source-orders.sql"),
+    // The actor that wrote each record (ADR-222 A11.1). It is a table of its own because
+    // `operation_records` keeps the columns it was created with.
+    include_str!("../sql/006-operation-record-actors.sql"),
 ];

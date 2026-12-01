@@ -62,6 +62,32 @@ of a step that issues the missing type, owed by the same supplier, is carried in
 `issued_by_step` and is not listed again. Once the outcome step is done, no document item is
 reported.
 
+When a slot holds the issuer class of the required type, a document record meets the line only
+when its `issued_by` is an identity bound to that slot as of the time asked; while the slot is
+unbound nothing meets it, and a record already held meets it from the first read at which the slot
+is bound to the identity it names. Records of the type that do not meet the line are listed on its
+`document_missing` item as `unattested`, one `{sequence, issued_by, recorded_by}` each in sequence
+order, and the field is absent when there is none; the item is otherwise unchanged, so a step held back for the line stays held back. A
+`one_of` line is met through its group only by a line met this way. `issued_by` is still the
+caller's statement: the pack does not link an actor to the identity bound to a slot.
+
+A step or step type that names a document type may also give `documents_required: true`;
+`operation.define` refuses it without `document_type` (`invalid_document`), and a pinned step
+gives neither (`pinned_step_shape`). A unit of such a step with no act is held back while any
+requiring line of its type gives `document_missing`: the frontier lists it as `act_blocked` with
+`documents_unmet`, one `{document_type, line, supplier}` per such line, and groups it under each of
+those suppliers as well as under the suppliers of the steps it waits on. The step's status is
+`blocked` when every asked unit without an act is held back. The hold refuses nothing: an act
+recorded on a held unit counts.
+
+Every record keeps `recorded_by`, the actor whose call wrote it, in `operation_record_actors`, a
+table beside `operation_records` that refuses an update, a delete and a second row for one record.
+It is outside the payload and its digest, so a replay of a caller key by another actor writes
+nothing and names the first actor. The reply of `operation.bind` and each entry of `recorded` in
+the reply of `operation.record` give it, and a `fact_before_step` finding gives it in `fact` and in
+`act`. A record written before the pack kept actors has none, and every read gives it as `null`.
+Who may record is unchanged: `recorded_by` attributes a record and refuses nothing.
+
 A slot may name the kind and role of what fills it, with an optional qualifier, or be defined by
 a relation to another slot (`defined_by: {relation, slot}`), such as the party that owns what is
 in slot `parcel`. Kinds, roles and relations are the forms pack's terms: the operation pack is

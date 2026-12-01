@@ -1133,8 +1133,8 @@ async fn one_caller_key_records_one_row() {
     assert_eq!(
         mixed["recorded"],
         json!([
-            {"key": "request-1", "sequence": 5, "replayed": true},
-            {"key": "channel", "sequence": 6, "replayed": false}
+            {"key": "request-1", "sequence": 5, "replayed": true, "recorded_by": PREPARER},
+            {"key": "channel", "sequence": 6, "replayed": false, "recorded_by": PREPARER}
         ])
     );
 }

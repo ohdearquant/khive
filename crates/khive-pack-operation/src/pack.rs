@@ -66,14 +66,14 @@ const BASIS: ParamDef = param(
 pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. A pinned step gives none (pinned_step_shape). A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
             "document",
             "object",
             true,
-            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, document_type?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, issuer_classes?: [class, ...], known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, document_type?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
+            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, document_type?, documents_required?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, issuer_classes?: [class, ...], known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, document_type?, documents_required?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
         )],
     },
     HandlerDef {
@@ -91,7 +91,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.bind",
-        description: "Record that an identity fills a slot of an operation. A slot of one identity takes one; binding the same identity again is a replay.",
+        description: "Record that an identity fills a slot of an operation. A slot of one identity takes one; binding the same identity again is a replay. The reply names recorded_by, the actor whose call first wrote the binding, or null for a binding written before the pack kept it.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -104,7 +104,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -119,7 +119,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record holds (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no line of its group met, with its group on a one_of line, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step in place of its own item), grouped by supplier; each step's status with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no line of its group met, with its group on a one_of line, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step in place of its own item; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), grouped by supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them. Names the source order version and the form revisions it read. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -131,7 +131,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.check",
-        description: "What is out of order in an operation's records as of a time, as a list of findings told apart by kind. One kind is built: fact_before_step, for a fact recorded before an act of a step that the type's facts entry for that field names in after. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
+        description: "What is out of order in an operation's records as of a time, as a list of findings told apart by kind. One kind is built: fact_before_step, for a fact recorded before an act of a step that the type's facts entry for that field names in after. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The finding's fact, and its act when it has one, name recorded_by, the actor whose call recorded it, or null for a record written before the pack kept it. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[OPERATION, AS_OF, BASIS],
@@ -1099,6 +1099,7 @@ impl OperationPack {
                         index as i64 + 1,
                         record,
                         now,
+                        &unit_opened_by,
                     )
                     .await?;
                 }
@@ -1165,6 +1166,7 @@ impl OperationPack {
             "key": recorded["key"],
             "sequence": recorded["sequence"],
             "replayed": recorded["replayed"],
+            "recorded_by": recorded["recorded_by"],
         }))
     }
 
@@ -1361,6 +1363,7 @@ impl OperationPack {
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
         let unit_id = loaded.operation_id.clone();
+        let recorded_by = token.actor().id.clone();
         let now = now_us();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
@@ -1406,10 +1409,13 @@ impl OperationPack {
                                 ),
                             ));
                         }
+                        // A replay keeps the actor of the first write, null for a row written
+                        // before actors were kept (A11.1).
                         recorded.push(json!({
                             "key": item.key,
                             "sequence": col_i64(&row, "sequence")?,
                             "replayed": true,
+                            "recorded_by": col_opt_text(&row, "recorded_by")?,
                         }));
                         continue;
                     }
@@ -1508,8 +1514,22 @@ impl OperationPack {
                         | Payload::Observation { .. }
                         | Payload::Document { .. } => {}
                     }
-                    insert_record(&mut *writer, &unit_id, &namespace, next, item, now).await?;
-                    recorded.push(json!({"key": item.key, "sequence": next, "replayed": false}));
+                    insert_record(
+                        &mut *writer,
+                        &unit_id,
+                        &namespace,
+                        next,
+                        item,
+                        now,
+                        &recorded_by,
+                    )
+                    .await?;
+                    recorded.push(json!({
+                        "key": item.key,
+                        "sequence": next,
+                        "replayed": false,
+                        "recorded_by": recorded_by,
+                    }));
                     next += 1;
                 }
                 Ok(boxed(
@@ -1674,6 +1694,7 @@ impl OperationPack {
                     sequence: col_i64(row, "sequence")?,
                     observed_us: observed,
                     key: col_text(row, "caller_key")?,
+                    recorded_by: col_opt_text(row, "recorded_by")?,
                     payload,
                 },
             ));
@@ -2715,6 +2736,7 @@ fn source_names(kind: &str, source: &str) -> Vec<crate::graph::NameSpec> {
         .unwrap_or_default()
 }
 
+/// Writes a record and the actor whose call wrote it (ADR-222 A11.1), in the caller's unit.
 async fn insert_record(
     writer: &mut dyn SqlWriter,
     operation_id: &str,
@@ -2722,6 +2744,7 @@ async fn insert_record(
     sequence: i64,
     record: &Prepared,
     now: i64,
+    recorded_by: &str,
 ) -> StorageResult<()> {
     writer
         .execute(stmt(
@@ -2736,6 +2759,17 @@ async fn insert_record(
                 SqlValue::Blob(record.bytes.clone()),
                 SqlValue::Integer(record.observed_at_us.unwrap_or(now)),
                 SqlValue::Integer(now),
+            ],
+        ))
+        .await?;
+    writer
+        .execute(stmt(
+            include_str!("../sql/record-actor-insert.sql"),
+            vec![
+                text(operation_id),
+                SqlValue::Integer(sequence),
+                text(namespace),
+                text(recorded_by),
             ],
         ))
         .await?;
