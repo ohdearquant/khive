@@ -333,17 +333,17 @@ impl<'ast, 'modules> Visit<'ast> for SourceCollector<'modules> {
                         None
                     };
                     if let Some(target) = target {
-                        let class = if name == "note_set_property_statement" {
-                            expr.args
-                                .iter()
-                                .nth(1)
-                                .and_then(literal_string)
-                                .filter(|path| bare_top_level_path(path))
-                                .map(DetectedClass::SingleKey)
-                                .unwrap_or(DetectedClass::WholeObject)
-                        } else {
-                            DetectedClass::WholeObject
+                        let path_index = match name.as_str() {
+                            "note_set_property_statement" => Some(1),
+                            "note_property_patch_statement" => Some(3),
+                            _ => None,
                         };
+                        let class = path_index
+                            .and_then(|index| expr.args.iter().nth(index))
+                            .and_then(literal_string)
+                            .filter(|path| bare_top_level_path(path))
+                            .map(DetectedClass::SingleKey)
+                            .unwrap_or(DetectedClass::WholeObject);
                         self.record(target, class, format!("builder.{name}"), 1);
                     }
                 }

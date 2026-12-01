@@ -141,12 +141,12 @@ async fn pack_registered_message_notes_are_queryable_through_gql() {
 }
 
 #[test]
-fn comm_pack_declares_twenty_four_handlers() {
+fn comm_pack_declares_twenty_five_handlers() {
     assert_eq!(
         CommPack::HANDLERS.len(),
-        24,
-        "comm pack must declare 24 handlers: send, delivered, transport_status, inbox, read, \
-         mark_read, unread, reply, topic_open, post, topic_members, \
+        25,
+        "comm pack must declare 25 handlers: send, delivered, transport_status, inbox, read, \
+         mark_read, unread, reply, topic_open, post, topic_members, topics, \
          thread, ingest, cleanup_expired_quarantine, heartbeat, health, quiet, probe, cursor_get, cursor_commit, \
          suppression_add, suppression_list, suppression_remove, withheld_body \
          (khive #1387, #1447, #449, #66)"
@@ -157,9 +157,14 @@ fn comm_pack_declares_twenty_four_handlers() {
             .iter()
             .filter(|handler| handler.visibility == Visibility::Verb)
             .count(),
-        19
+        20
     );
-    for topic_verb in ["comm.topic_open", "comm.post", "comm.topic_members"] {
+    for topic_verb in [
+        "comm.topic_open",
+        "comm.post",
+        "comm.topic_members",
+        "comm.topics",
+    ] {
         let handler = CommPack::HANDLERS
             .iter()
             .find(|handler| handler.name == topic_verb)

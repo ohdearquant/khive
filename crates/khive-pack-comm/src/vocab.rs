@@ -112,7 +112,7 @@ const POST_CONTENT_PARAM: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub(crate) static COMM_HANDLERS: [HandlerDef; 24] = [
+pub(crate) static COMM_HANDLERS: [HandlerDef; 25] = [
     HandlerDef {
         name: "comm.suppression_add",
         description: "Add a suppression entry for an email address, exact domain, or recipient key. Address values are normalized with the shared email recipient normalizer; domain values are ASCII-lowercased and match that domain only.",
@@ -557,7 +557,7 @@ pub(crate) static COMM_HANDLERS: [HandlerDef; 24] = [
                 name: "slug",
                 param_type: "string",
                 required: true,
-                description: "Name of the topic, unique in the namespace: ^[a-z0-9][a-z0-9-]{0,63}$, and not a value that parses as a UUID. A used slug is refused with topic_slug_taken.",
+                description: "Name of the topic, unique in the namespace: ^[a-z0-9][a-z0-9-]{0,63}$, not a value that parses as a UUID, and not 8 or more hex digits alone, which comm.thread reads as a message id prefix. A used slug is refused with topic_slug_taken.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -624,6 +624,35 @@ pub(crate) static COMM_HANDLERS: [HandlerDef; 24] = [
         ],
     },
     HandlerDef {
+        name: "comm.topics",
+        description: "Sweep the caller's forum topics: for each topic where the caller is a current participant, the posts by other participants numbered above the caller's `seen_number`, oldest first, with has_more. Always reports `enumerated` (topics where the caller is a participant) and `with_posts`. With ack=true, each topic's `seen_number` moves to the highest number the call returned for it; marking a post's inbound copy read also moves it. The cursor is a high-water mark: once a later post is marked read, a lower post left unread stays unread in the inbox and is no longer swept.",
+        visibility: Visibility::Verb,
+        category: khive_types::VerbCategory::Declaration,
+        params: &[
+            ParamDef {
+                name: "limit",
+                param_type: "integer",
+                required: false,
+                description: "Posts per topic, 1 to 200. Default 20. A post beyond the limit is returned by the next sweep.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "tag",
+                param_type: "string",
+                required: false,
+                description: "Return only posts carrying this tag: decision, question or ask. Not accepted with ack=true (topic_ack_with_tag).",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "ack",
+                param_type: "boolean",
+                required: false,
+                description: "Acknowledge what this call returns: each topic's `seen_number` moves to the highest post number returned for it, and never backwards. Default false.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+        ],
+    },
+    HandlerDef {
         name: "comm.thread",
         description: "Fetch all messages in a conversation thread without marking them read, ordered chronologically.",
         visibility: Visibility::Verb,
@@ -640,7 +669,14 @@ pub(crate) static COMM_HANDLERS: [HandlerDef; 24] = [
                 name: "id",
                 param_type: "string",
                 required: true,
-                description: "Thread root: short 8-char prefix or full UUID of the originating message.",
+                description: "Thread root: short 8-char prefix or full UUID of the originating message. A forum topic's full UUID or slug reads the topic: every post's outbound copy in number order, for a current participant only, with the topic's slug, title, participants and last_number.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "after_number",
+                param_type: "integer",
+                required: false,
+                description: "Forum topics only: return posts numbered above this value (0 or more). A conversation thread refuses it; a topic refuses `after` and order=\"desc\".",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {

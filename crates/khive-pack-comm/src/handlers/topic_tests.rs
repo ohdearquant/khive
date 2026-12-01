@@ -792,7 +792,9 @@ async fn slug_and_title_shapes() {
     }
     assert_eq!(messages(&alice.runtime).await, 0);
     open_with("a".to_string(), "t".repeat(200)).await.unwrap();
-    open_with("b".repeat(64), "\u{4e2d}\u{6587} e\u{301}".to_string())
+    // `g` is not a hex digit, so a 64-character slug of it is accepted; an all-hex slug of 8 or more
+    // characters is refused as a message id prefix.
+    open_with("g".repeat(64), "\u{4e2d}\u{6587} e\u{301}".to_string())
         .await
         .unwrap();
     assert_eq!(topic_rows(&alice.runtime).await, 2);
@@ -930,8 +932,8 @@ async fn a_re_added_actor_starts_a_new_row_at_zero() {
         scalar(&alice.runtime, row("last_post_number", true)).await,
         2
     );
-    // No verb in this unit advances seen_number, so the earlier span's acknowledgement is written
-    // directly.
+    // The earlier span's acknowledgement is written directly, so this test reads the member rows
+    // alone.
     alice
         .runtime
         .sql()
@@ -1062,3 +1064,6 @@ async fn the_opener_stays_and_the_participant_cap_holds() {
         "`remove` takes at most 64 distinct labels",
     );
 }
+
+#[path = "topic_read_tests.rs"]
+mod read_tests;

@@ -400,6 +400,7 @@ finally:
 # Related fragments share a database only within their own directory. A pack's
 # sorted table/index fragments see prior DDL; unrelated packs never see each other.
 # The tool-pack trigger requires core entities; its own fragments create grants.
+# The comm fragments load on the core chain too; none of them declares anything on a core table.
 fragment_groups = {}
 for path in ddl_files:
     fragment_groups.setdefault(os.path.dirname(path), []).append(path)
@@ -408,7 +409,7 @@ for directory in sorted(fragment_groups):
     try:
         fixtures = []
         if directory.replace(os.sep, "/").endswith(
-            ("/khive-pack-tool/sql", "/khive-pack-git/sql")
+            ("/khive-pack-tool/sql", "/khive-pack-git/sql", "/khive-pack-comm/sql")
         ):
             fixtures = chain
         for path in fixtures + sorted(fragment_groups[directory]):

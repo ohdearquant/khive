@@ -121,7 +121,7 @@ fn quiet_dispatch_reports_shared_state_and_preserves_it_on_refusal() {
             .dispatch("verbs", json!({"pack": "comm"}))
             .await
             .unwrap();
-        assert_eq!(catalog["total"], 19);
+        assert_eq!(catalog["total"], 20);
         let quiet = catalog["verbs"]
             .as_array()
             .unwrap()

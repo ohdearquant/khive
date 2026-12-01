@@ -83,6 +83,7 @@ mod live_until;
 mod mailbox_view;
 mod note_create;
 mod note_index;
+mod note_patch;
 mod note_read;
 pub mod note_search_ann;
 mod note_store_guard;
@@ -237,6 +238,7 @@ pub use mailbox_view::MailboxView;
 #[cfg(feature = "native-rerank")]
 pub use native_reranker::RuntimeRerankDocumentResolver;
 pub use note_create::{effective_create_tags, EffectiveCreateTags};
+pub use note_patch::NotePatchOutcome;
 pub use objectives::{
     AmplifiedDecayAwareSalienceObjective, DecayAwareSalienceObjective, GraphProximityObjective,
     MemoryRecallPipeline, NoteCandidate, RerankerObjective, RetrievalCandidate, RrfFusionObjective,

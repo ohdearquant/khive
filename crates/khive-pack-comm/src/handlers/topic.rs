@@ -150,8 +150,8 @@ fn over_cap(verb: &str) -> RuntimeError {
 
 /// The topic tables are created by the comm schema plan; creating them here as well keeps a
 /// composition that has not applied the plan from failing on the first topic verb. A reader
-/// answers whether the two tables and the index are there, so a store that has them never waits
-/// for the writer here.
+/// answers whether the two tables and the index are all there, so a store that has them never
+/// waits for the writer here.
 async fn ensure_topic_schema(runtime: &KhiveRuntime) -> Result<(), RuntimeError> {
     ensure_topic_tables(runtime.sql().as_ref()).await
 }
@@ -317,6 +317,13 @@ fn validate_slug(slug: &str) -> Result<(), RuntimeError> {
         return Err(RuntimeError::InvalidInput(
             "topic_open: `slug` parses as a UUID, and an `id` that parses as a UUID is read as a \
              topic id, so the topic could not be named by this slug"
+                .into(),
+        ));
+    }
+    if bytes.len() >= 8 && bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(RuntimeError::InvalidInput(
+            "topic_open: `slug` is 8 or more hex digits alone, and `comm.thread` reads such an \
+             `id` as a message id prefix, so the topic would hide that message's conversation"
                 .into(),
         ));
     }
@@ -1198,6 +1205,10 @@ pub(crate) async fn handle_topic_members(
     }
     Err(topic_busy(VERB))
 }
+
+#[path = "topic_read.rs"]
+mod read;
+pub(crate) use read::{handle_topics, topic_thread};
 
 #[cfg(test)]
 #[path = "topic_tests.rs"]

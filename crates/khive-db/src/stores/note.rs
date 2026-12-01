@@ -2,10 +2,13 @@
 
 mod guarded_patch;
 pub mod node_pins;
+mod property_patch;
 pub mod recipient;
 pub mod transport;
 
 use guarded_patch::note_patch_properties_statement;
+use property_patch::execute_filtered_note_property_patch;
+pub use property_patch::note_property_patch_statement;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1732,62 +1735,6 @@ fn fetch_notes_after(
     }
 
     Ok(items)
-}
-
-fn execute_filtered_note_property_patch(
-    conn: &rusqlite::Connection,
-    id: Uuid,
-    namespace: &str,
-    filter: &NoteFilter,
-    json_path: &str,
-    value_json: &str,
-    updated_at: i64,
-) -> Result<usize, rusqlite::Error> {
-    let (mut where_clause, mut params) = build_note_filter_where(namespace, filter)?;
-    // A read selector cannot relax either property-patch method's live-row guard.
-    if filter.include_deleted {
-        where_clause.push_str(" AND deleted_at IS NULL");
-    }
-    let updating_due = json_path == "$.next_attempt_at";
-    let due_source = if updating_due {
-        serde_json::from_str::<serde_json::Value>(value_json)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-    } else {
-        None
-    };
-    let due_key = due_source
-        .as_deref()
-        .and_then(crate::pool::strict_rfc3339_key);
-
-    let base = params.len();
-    let sql = format!(
-        "UPDATE notes SET properties = json_set(COALESCE(properties, '{{}}'), ?{p1}, json(?{p2})), \
-         updated_at = ?{p3}, \
-         strict_due_key = CASE WHEN ?{p5} = 1 THEN ?{p6} ELSE strict_due_key END, \
-         due_source = CASE WHEN ?{p5} = 1 THEN ?{p7} ELSE due_source END \
-         {where_clause} \
-         AND (properties IS NULL OR json_type(properties) = 'object') AND id = ?{p4}",
-        p1 = base + 1,
-        p2 = base + 2,
-        p3 = base + 3,
-        p4 = base + 4,
-        p5 = base + 5,
-        p6 = base + 6,
-        p7 = base + 7,
-    );
-    params.push(Box::new(json_path.to_string()));
-    params.push(Box::new(value_json.to_string()));
-    params.push(Box::new(updated_at));
-    params.push(Box::new(id.to_string()));
-    params.push(Box::new(i64::from(updating_due)));
-    params.push(Box::new(due_key));
-    params.push(Box::new(due_source));
-
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-        params.iter().map(|param| param.as_ref()).collect();
-    stmt.execute(param_refs.as_slice())
 }
 
 // =============================================================================

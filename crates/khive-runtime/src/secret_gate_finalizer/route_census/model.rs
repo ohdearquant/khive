@@ -69,6 +69,7 @@ pub(super) const NOTE_BUILDERS: &[&str] = &[
     "note_replace_if_unchanged_statement",
     "note_update_properties_statement",
     "note_set_property_statement",
+    "note_property_patch_statement",
 ];
 
 // External references to these khive-db statements bypass the builder and

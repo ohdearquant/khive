@@ -1951,7 +1951,9 @@ subject of a post. The outbound note is the post's canonical copy. `comm.deliver
 the inbound copies as usual.
 
 Slugs match `^[a-z0-9][a-z0-9-]{0,63}$`, and a slug that parses as a UUID is refused, so a slug and
-a topic id cannot be confused. A title is 1 to 200 characters, none of them of Unicode general
+a topic id cannot be confused. A slug of 8 or more hex digits alone is refused at open, because that
+shape is a message id prefix, which `comm.thread` resolves to a conversation. A title is 1 to 200
+characters, none of them of Unicode general
 category Cc, Cf, Zl or Zp. A post's `content` takes the same size limit as `comm.send`. Participants
 are local actor labels, validated as a `comm.send` recipient is, and a topic holds at most 64
 current participants, the opener and the caller included. A label that names a transport (an
@@ -2047,8 +2049,9 @@ topics in this version: a topic is read as the caller's own actor. Generic note 
 an actor only the inbound copies addressed to it and the outbound copies it sent, so a
 non-participant reads no post through them either.
 
-`comm.topics` is the sweep. Each membership row keeps one read cursor, `seen_number`, the highest
-post the caller has acknowledged. For each topic where the caller is a current participant, the
+`comm.topics` is the sweep. Each membership row keeps one read cursor, `seen_number`: a high-water
+mark per participant and topic, the highest post the caller has acknowledged or marked read.
+For each topic where the caller is a current participant, the
 sweep returns the posts not written by the caller numbered above `seen_number`, posts by actors that
 have since left included, oldest first, up to
 `limit` per topic (default 20, at most 200) with `has_more`, and the topic's slug, title and
@@ -2067,7 +2070,8 @@ at.
   beyond `limit` is not acknowledged, so it is returned by the next sweep.
 - Marking a post's inbound copy read (`comm.read`, `comm.mark_read`) sets it to that post's number if
   that is higher, in the same transaction as the mark. A lower post left unread stays unread in the
-  inbox, while the sweep no longer returns it. The mark moves the reader's current membership row
+  inbox and is not swept again. The inbox copy is the per-message record and the sweep is the
+  catch-up view, so such a post is not lost. The mark moves the reader's current membership row
   only: a copy delivered in an earlier span moves the current row like any other copy, and an actor
   with no current row moves nothing.
 
@@ -2213,7 +2217,9 @@ Acceptance requires these arms, each selecting at least one test and passing:
 11. A replay with the same `idempotency_key` returns the original number and writes nothing.
 12. A transport-addressed participant is refused with `topic_participant_not_local`, and a short
     hexadecimal prefix of a topic id is not accepted as `id`. A slug that parses as a UUID is refused
-    at `comm.topic_open`, and an `id` that parses as a UUID is resolved only as a topic id.
+    at `comm.topic_open`, and an `id` that parses as a UUID is resolved only as a topic id. A slug of
+    8 or more hex digits alone is refused at `comm.topic_open`, because that shape is a message id
+    prefix, and the caller's `comm.thread` on such a prefix still reads its conversation.
 13. A participant that never posts sweeps and receives posts 1 to n, sweeps with `ack=true`, and the
     next sweep returns only posts written after the acknowledgement. With `limit` below the number of
     new posts, `ack=true` acknowledges only the returned posts. A control that sets `seen_number` to
