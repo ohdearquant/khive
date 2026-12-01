@@ -997,6 +997,34 @@ fn already_loaded(form: &Entity, key: &str) -> Value {
     })
 }
 
+/// The answer to a load of a revision that is already loaded. The same
+/// document, by its source digest, answers [`already_loaded`]. A document
+/// whose digest differs is another document under the same form id and
+/// revision, and is refused as `form_revision_source_mismatch`: the loaded
+/// revision is kept as it is and nothing is written. Digests are compared
+/// without regard to the case of their hex digits, and a loaded revision that
+/// records no digest answers as before.
+fn loaded_revision(form: &Entity, key: &str, source_sha256: &str) -> Result<Value, RuntimeError> {
+    match prop_text(form, "source_sha256") {
+        Some(loaded) if !loaded.eq_ignore_ascii_case(source_sha256) => Err(KhiveError::conflict(
+            format!(
+                "form_revision_source_mismatch: {key} is loaded from a source with sha256 {loaded}, \
+                 and this document gives {source_sha256}; nothing was written. A changed document \
+                 is loaded under a new revision"
+            ),
+        )
+        .with_details(Details::new_owned(vec![
+            ("reason", "form_revision_source_mismatch".to_owned()),
+            ("form", key.to_owned()),
+            ("form_entity_id", form.id.to_string()),
+            ("loaded_sha256", loaded),
+            ("given_sha256", source_sha256.to_owned()),
+        ]))
+        .into()),
+        _ => Ok(already_loaded(form, key)),
+    }
+}
+
 /// forms.load: one form revision from one document, all or nothing.
 pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
     attempts(ctx, |graph| load_from(ctx, params.clone(), graph)).await
@@ -1018,7 +1046,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     let key = form_key(&form_id, &revision);
 
     if let Some(existing) = graph.form_by_key(&key) {
-        return Ok(already_loaded(existing, &key));
+        return loaded_revision(existing, &key, &source_sha256);
     }
 
     let mut writes = Writes::new(ctx.token);
@@ -1869,7 +1897,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                 prop_text(form, "form_id").as_deref() == Some(form_id.as_str())
                     && prop_text(form, "revision").as_deref() == Some(revision.as_str())
             }) {
-                return Ok(already_loaded(winner, &key));
+                return loaded_revision(winner, &key, &source_sha256);
             }
             let existing_id = if ctx
                 .registry
