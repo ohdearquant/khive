@@ -2101,3 +2101,795 @@ It lands as one pull request in item 11, after this amendment. Arms:
 - `define` refuses a step type, and a step given inside a type, whose `document_type` the forms
   pack has not loaded (`unknown_document_type`), and writes nothing; a step type published before
   this item keeps its digest.
+
+## Amendment 9 (2026-11-30): a missing document holds back its step, and six clarifications
+
+Serves #7085, and states six points of Amendments 6 to 8 that were unsaid, ambiguous or, in one
+case, not what the pack does.
+
+#7085: on fixture B, the issue act recorded with no `document` record of `zoning-certificate` makes
+the issue step done, and the frontier then owes `submit-application` while `document_missing` for
+the certificate stays. The issue's fixture asks for `act_blocked` on submission "until the
+certificate exists" (#6892 section 4.8), and A8.4 read that as the issue step being done. This
+amendment reads it as the certificate's `document` record applying as well (A9.1 to A9.3), and
+states which requiring lines give `document_missing` (A9.8).
+
+Where this amendment changes a sentence of Amendments 6 to 8, it names the sentence, and that
+sentence is read as this amendment gives it. It changes no sentence of sections 1 to 12.
+
+### A9.1 A step whose act needs its documents
+
+A step type, and a step given inside a type, that gives `document_type` (A8.1a) may also give
+`documents_required: true`. It states that the step's act hands in the document together with the
+documents its requiring lines name, as a submission hands in the application with its certificate.
+
+It is declared on the step and not read from the document type, because two steps may name one
+document type and need different things of it. In fixture B, `fill-application` and
+`submit-application` both name `building-permit-application`, and the application is filled before
+the certificate exists (A8.6, the row 9 arm). Holding back every step that names the type would hold
+`fill-application` back for the certificate, and a type whose issue step comes after its filling
+step would then wait on itself.
+
+`define` refuses `documents_required` on a step without `document_type` (`invalid_document`), and
+on a step that pins a step type, which takes it from the step type as it takes `document_type`
+(`pinned_step_shape`). `false` is the default, and the field is left out of the bytes unless it is
+`true`, so a step type published before this amendment keeps its digest.
+
+### A9.2 Held back for a document
+
+For an asked unit with no act, of a step that gives `documents_required`, each requiring line of the
+step's document type that gives `document_missing` (A8.3, with the lines A9.8 states) holds the
+unit back. The unit gives `act_blocked` in place of `act_owed`, and the item gains
+`documents_unmet`, with one entry per such line: `{document_type, line, supplier}`, where `line`
+and `supplier` are as that line's `document_missing` gives them.
+
+- A line that gives no `document_missing` holds nothing back: an `optional` line, and a `one_of`
+  line whose group is met (A9.8).
+- The `document_missing` item for each line is still given, and its `steps` names the held-back
+  step. `documents_unmet` adds to it and replaces nothing, as `required_by` adds to a requirement's
+  items (A6.4).
+- When the step's predecessors are not all done, the item also carries `waits_on`, as today. A unit
+  that is both waiting and held back for a document gives one `act_blocked` carrying both.
+- A unit that a firing `skip` rule leaves not asked, or that activation does not ask, is never held
+  back for a document (A6.2). A unit held by a `hold` rule or held back by a `require` rule carries
+  `documents_unmet` beside `held_by` or `required_by` when a line also holds it back.
+- A6.3's sentence on the status word is read with this case added: a step reads `blocked` when
+  every asked unit without an act is held, held back by a requirement, held back for a document or
+  waiting on a predecessor.
+- `group_by="supplier"` puts the item under the supplier of each entry of `documents_unmet`, beside
+  any `waits_on` suppliers.
+
+As for a hold (A6.3), this is not a refusal. `record` keeps an act on a unit held back for a
+document, and the act counts: the unit is done. This amendment gives `conform` no departure for it.
+
+### A9.3 What changes in Amendment 8
+
+The last paragraph of A8.4 is replaced by this one. Submission is blocked by section 4's
+precondition `after` and by A9.2. While the issue step is not done, the submit step gives
+`act_blocked` with `waits_on` naming the issue step and its supplier, the municipality. While no
+`document` record of `zoning-certificate` applies, it gives `act_blocked` with `documents_unmet`
+naming the certificate's requiring line and the municipality. The issue's "until the certificate
+exists" is read as both: the issue step done, and a record of the certificate applying. On the
+ordinary path both arrive in one `record` call (A8.4), which releases the submit step.
+
+A8.5 gains one sentence: `submit-application` gives `documents_required: true`, and
+`fill-application` does not.
+
+In A8.6, the arm "The issue act recorded with no document: the step is done, `document_missing`
+stays without `issued_by_step`, and `submit-application` is owed" is replaced by row 17 (A9.9). In
+the row 9 arm, the `act_blocked` on `submit-application` also carries `documents_unmet` naming the
+certificate's line; nothing else in that arm changes, and the other arms of A8.6 are unchanged.
+
+### A9.4 The two uses of `unknown_requirement`
+
+A5.3 gives `unknown_requirement` for a gap code whose `requirement` the operation type does not
+give. A6.6's "`unknown_requirement` gains a second use" is the same code given for a `require` rule
+whose `requirement` the type does not give (A6.1's first refusal). Both uses refuse the whole
+`define`, and nothing is written.
+
+### A9.5 `missing_requirement`
+
+A6.1's second refusal puts two mistakes under one code. They are split. A `require` rule without
+`requirement` is refused `missing_requirement`, as a `hold` rule without an owner is refused
+`missing_owner`. A `requirement` on a rule of any other action keeps `misplaced_requirement`. A6.6's
+list of new refusal codes reads `missing_owner`, `missing_requirement` and `misplaced_requirement`,
+and its arm "one arm per new refusal code" covers all three. None of the three is built yet (5d),
+so no published reply changes.
+
+### A9.6 Grouping an item held back by a `require` rule
+
+A6.3 gives the group of a held item, and A6.4 gives none for an item held back by a `require` rule.
+`group_by="supplier"` puts such an item under `{owner: <owner>}` when the firing rule gives an
+owner, as A6.3 does for a hold. When the rule gives none, it puts the item under the supplier that
+each entry of `required_by.items` carries (A3.2), so a unit held back for a missing lien fact sits
+under the slot that supplies the fact. Either way, the item also sits under any `waits_on`
+suppliers. `group_by="by"` and `group_by="via"` are unchanged.
+
+### A9.7 `operation.check` calls that name neither form or both
+
+A7.2 says that until item 6 a call that gives `type` is refused, and that "a call that gives both is
+refused the same way after it". In full: until item 6 lands, `operation` is required and `type` is
+not a parameter, so a call that gives neither, a call that gives `type` alone and a call that gives
+both are each refused `invalid_params`. From item 6 on, a call gives exactly one of `operation` and
+`type`, and a call that gives neither or both is refused `invalid_params`.
+
+### A9.8 Which requiring lines give `document_missing`
+
+A8.3 says that every requiring line gives the item. The pack reads a line's necessity as
+`forms.check` reads it, and this section states what it does. A line whose necessity is `required`,
+`at_least_one_row` or `one_of` owes a document, and an `optional` line owes none and gives no item.
+A `one_of` line is met when a `document` record applies of its own type, or of the type of another
+`one_of` line of the same group on the same form revision, so a group owes one document. While none
+applies, each line of the group gives an item, and the item's `line` also carries `group`.
+
+### A9.9 Acceptance row, digests, admission and landing
+
+17. On fixture B, with `submit-application` giving `documents_required: true`, the application
+    filled and the drawings and the letter done, the issue act is recorded with no document. The
+    issue step is done, `document_missing` for `zoning-certificate` stays without `issued_by_step`,
+    and `submit-application` gives `act_blocked` with `documents_unmet` naming the certificate's
+    line and the municipality as supplier, and no `waits_on`. After a `document` record of
+    `zoning-certificate`, `submit-application` is owed.
+
+No verb is added. A step type and an in-type step gain `documents_required`, and a frontier item
+gains `documents_unmet`. `invalid_document` gains a use in `define`, and 5d's new codes gain
+`missing_requirement`. The working graph gains no node or edge. The frontier's reply changes for a
+type that gives `documents_required`, so the pull request carries a CHANGELOG line.
+
+A9.1 to A9.3 and A9.7's arm land as one pull request after this amendment, changing the item 11
+code of Amendment 8. Arms:
+
+- Row 17.
+- The row 9 arm of A8.6, with `documents_unmet` on the `act_blocked` of `submit-application`.
+- `fill-application`, which does not give `documents_required`, with no act while the certificate
+  is missing: `act_owed`.
+- An `optional` requiring line with no document: no `document_missing`, and the unit is not held
+  back.
+- A `one_of` group of two lines with no document: two entries in `documents_unmet`. A document for
+  either line releases the unit.
+- Two required lines not met, with different suppliers: two entries in `documents_unmet`, and with
+  `group_by="supplier"` the item sits under both suppliers.
+- An act recorded on a unit held back for a document is kept, and the step is done.
+- `define` refuses `documents_required` on a step without `document_type` (`invalid_document`) and
+  writes nothing; a step type published before this amendment keeps its digest.
+- `operation.check` given neither `operation` nor `type`: `invalid_params`.
+
+A9.4 to A9.6 are built by 5d. Its arms gain `missing_requirement` for a `require` rule without
+`requirement`, `misplaced_requirement` for a `requirement` on a `hold` rule, and the supplier
+grouping of an item held back by a `require` rule, once with an owner and once without.
+
+## Amendment 10 (2026-11-30): item 12, bundles, `export`, shipped fixtures and the records document
+
+Serves build item 12: #6894 rows 13 and 14 and #6892 section 4.9 row 15. It amends section 13, the
+reading of #6894 row 13 under Acceptance, and the build order. Amendments 6 to 9 come before it and
+land before it.
+
+Section 13 was written before `define` existed. As built by items 1 to 5, `define` takes one
+`document` object, and a published row's `source_bytes` holds the definition's source as compact JSON
+with sorted keys, after field names are written in their canonical spelling (A2.5). A caller's file
+bytes never reach the pack, so "a published row keeps each file's source bytes" does not hold today.
+This amendment makes it hold. It says what a bundle is, where a file's text is kept, what `export`
+returns, what a shipped fixture is, and how the records document carries what later items add.
+
+### A10.1 A bundle
+
+`operation.define` takes `document`, as now, or `bundle`, and refuses a call that gives both or
+neither. A bundle is a list of 1 to 1000 files, each `{path, text}`, where `text` is the file's whole
+content. Each file holds one definition as a JSON object, and its path says which kind:
+
+- `step_types/<id>/<version>.json`: a step type published on its own.
+- `operation_types/<id>/<version>.json`: an operation type, with the step types given inside it.
+- `source_order/<version>.json`: one version of the namespace's source order.
+- `slot_decisions/<decision_id>.json`: one slot decision, kept beside the type it names (A10.2).
+
+`<id>` is the definition's id with every byte outside `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` written as
+`%XX` in upper-case hexadecimal, and `<version>` is the version in decimal with no leading zero. A
+path of any other form, a path given twice, and a file whose `id`, `version` or `decision_id`
+differs from its path are refused with `bundle_path` naming the path. A text that is not one JSON
+object is refused with `invalid_document` naming the path. A text over 4 MiB is refused with
+`bundle_too_large` naming the path, so that every kept text can be exported on its own (A10.4). Each
+refusal writes nothing.
+
+The bundle publishes as one document, in one unit, as `define` publishes a document today: its step
+types in byte order of path, then its operation types in byte order of path, then its source-order
+versions in increasing version, then its slot decisions in order of `decided_at` and then id. A
+type may therefore pin a step type the same bundle gives, wherever its file sorts. A document gives
+at most one source order today; a bundle may give several versions, and each is checked as one is
+now.
+
+### A10.2 Kept file text
+
+The files are the source of truth and the store is an index of them (#6894 section 3.2), so a
+file's text is kept as given, beside the definition and outside its digest. It is kept in a table of
+its own, `operation_definition_files`, one row per write: namespace, path, text, and the time
+`define` wrote it. Rows are only added; the table refuses an update and a delete by trigger, as every
+operation table does. A published definition's row in `operation_definitions` is not written again,
+so its `no_update` trigger stands.
+
+When `define` publishes a definition from a bundle file, it adds that file's text. When a bundle
+gives a definition already published with the same digest, which `define` reports as
+`already_published` as it does for a document today, `define` adds the file's text if it differs
+from the newest text kept for that path or if none is kept. The newest text kept for a path is the
+one `export` writes. So a file that is reindented and committed again in the repository replaces
+what `export` writes, and the definition, its digest and every operation pinned to it are unchanged.
+A file that gives a published id and version with another definition is refused with
+`version_conflict`, as a document is today, and adds nothing. A `document` define adds no text and
+leaves any kept text as it is.
+
+Slot decisions are type-side rows: `decide` writes one in the namespace that publishes the type, and
+`frontier` reads it there. A bundle therefore carries them, and the records document does not
+(A10.5). A decision file holds every column of its row but the namespace. `define` checks it as
+`decide` checks a decision, against the type it names in the same bundle or in the store, and
+writes it with the `decision_id`, `decided_by`, `decided_at` and `supersedes` the file gives;
+nothing is stamped again. A decision already present with the same row is reported
+`already_published` and adds only its text, as a definition does. One present with a different row
+is refused with `decision_conflict`, naming it, and the bundle writes nothing. Kept text is keyed by
+path, so a decision file's text is kept as a definition file's is.
+
+A decision defined from a bundle is attributed to the actor that defines it. The call leaves the
+audit event every dispatch leaves (`khive_gate::AuditEvent`, whose `actor` is the defining actor),
+and that event is the record of who wrote the row. `decided_by` is the file's and is not stamped
+again.
+
+### A10.3 Canonical text
+
+The canonical text of a definition is its stored source written with object keys sorted at every
+depth, every object member and array item on its own line, two-space indentation, `": "` between a
+key and its value, `{}` and `[]` for an empty object and array, LF line ends and one final newline.
+
+`define` with a bundle reports `canonical: true` for a file whose text equals the canonical text of
+the definition it stored, and `canonical: false` with the path for any other. This is information
+only. A file is not canonical when its layout differs, and also when `define` changed what it
+stores: a field written in other than its canonical spelling is stored in that spelling (A2.5),
+while the file's text is kept as given.
+
+### A10.4 `operation.export`
+
+`operation.export(ids?)`, assertive. Returns `files` (each `{path, text}`, in byte order of path) and
+`count`. Without `ids` it writes every version of every definition published in the caller's
+namespace, and every slot decision kept there. With `ids` it writes every version of each named
+definition and every decision naming a named type; an id that names no definition is refused with
+`not_found`. Each path is formed as A10.1 forms it. Each text is the newest text kept for that path,
+or, when none is kept because the definition was published from a `document` or the decision was
+written by `decide`, the canonical text of its stored source or of its row.
+
+A step type whose id holds `/` was given inside an operation type (it is `<type>/<step>`) and is not
+written as a file of its own: it is inside its type's file. An id published on its own cannot hold
+`/` (`check_name`), so this rule takes nothing else.
+
+So for any bundle, `define` then `export` returns the same paths and the same bytes. That is #6894
+row 13, and it replaces the reading under Acceptance that limited row 13 to a bundle in canonical
+form.
+
+A file is never cut. When the files' text would total more than 4 MiB the call is refused with
+`export_too_large`, naming the total and the number of definitions, and the caller names fewer
+`ids`. With `ids`, a type that pins a step type published on its own is exported without that step
+type, and a bundle built from that export defines only where the step type is already published.
+
+### A10.5 The records document
+
+This replaces section 13's last paragraph.
+
+`operation.export_records(ids?, type?)`, assertive. `ids` names operations; `type` names an
+operation type id, every version; with neither, every operation in the caller's namespace. An
+operation id that names nothing is refused with `not_found`. It returns one document:
+
+- `format`: `khive.operation.records.v1`.
+- `operations`: one entry per operation, ordered by open time and then id, with `operation_id`,
+  `definition` (`namespace`, `id`, `version` and `digest` of the pinned type, or null for an untyped
+  operation), `parent_operation_id`, `opened_by` and `opened_at_us`, and its `records` by
+  sequence. A record carries `sequence`, `kind`, `caller_key`, `payload`, `payload_digest`,
+  `observed_at_us`, `recorded_at_us` and `supersedes_sequence`. `payload` is the stored payload,
+  written with the field names `record` takes for an item of that kind, so a record becomes an item
+  again by adding its `kind`, its `caller_key` as `key`, and its observed time as `observed_at`
+  (A10.6). A value given by reference is stored as its reference and digest only, so that is what is
+  exported. No verb writes `supersedes_sequence` today; it is carried so that a later item that
+  writes it needs no change to the format.
+
+Slot decisions are not in the document. They are kept beside the type and travel in the bundle
+(A10.2).
+
+The call is refused with `export_too_large`, naming the counts, when the document would hold more
+than 10,000 records or more than 4 MiB of payload, and the caller narrows `ids` or `type`.
+
+`operation.import_records(document)`, commissive. Writes the document into the caller's namespace
+in one unit, returns the ids of the operations it wrote, and writes nothing when it refuses:
+
+- an unknown `format`, or a key the format does not have (`invalid_document`), so a build that
+  predates a key refuses a document carrying it instead of dropping its rows;
+- an operation already present (`operation_present`, naming it), which is section 13's rule;
+- a pinned type the store does not publish (`definition_missing`), or publishes under another
+  digest (`definition_mismatch`);
+- a parent that is neither earlier in the document nor present in the store (`unknown_parent`);
+- a record whose `payload_digest` is not the digest `record` computes from that payload and its
+  `observed_at_us`, sequences that are not 1, 2, 3 and so on, or a `supersedes_sequence` not lower
+  than its own (`record_integrity`, naming the operation and sequence).
+
+Import does not run `record`'s checks against the pinned type again. A record was admitted when it
+was written, and the forms pack those checks read may have changed since. Times are written as
+exported and nothing is stamped again, so a read as of any time gives the same answer before and
+after.
+
+A type-only token (#6892 section 4.7 point 1 and section 4.9 row 13) reaches no instance row
+through either verb. The pack enforces the part it can see, as it does for `open` and `record`
+(Acceptance, the reading of section 4.7 point 1). `import_records` is refused with
+`instance_in_type_namespace`, writing nothing, when an operation in the document pins a definition
+published in the caller's write namespace. `export_records` is refused with
+`instance_in_type_namespace` when `type` names a type published in the caller's write namespace, and
+when neither `ids` nor `type` is given and the caller's write namespace publishes any definition; a
+namespace that publishes types exports them with `export` and names its operations, if it holds any,
+by `ids` or `type`. An operation named in `ids` that the caller's token does not read is refused with
+`not_found` and named by nothing but the id given, as `frontier` refuses it (section 10).
+
+An import is attributed to the actor that makes it. The call leaves the audit event every dispatch
+leaves (`khive_gate::AuditEvent`, whose `actor` is the importing actor), and that event is the record
+of who imported. `opened_by` and every time in the written rows are the document's and are not
+stamped again.
+
+Importing a document into a store that publishes the same definitions and decisions (a bundle that
+`export` wrote, then `define`) and holds none of its operations, then exporting the same
+operations, gives an equal document, and every operation's frontier as of any time is equal in both
+stores. That is #6892 section 4.9 row 15.
+
+### A10.6 Shipped fixtures
+
+This serves #6894 row 14, "the shipped fixtures pass against the pack", and replaces section 13's
+second paragraph.
+
+A shipped fixture is a directory `crates/khive-pack-operation/fixtures/<name>/` holding three things:
+
+- `bundle/`: the fixture's definitions, one file each, at the paths A10.1 names;
+- `records.json`: one records document (A10.5) holding the fixture's operations;
+- `cases.json`: a list of cases, each an operation id from `records.json`, an as-of time, and the
+  frontier expected as of that time, read on observed time, which is `frontier`'s default basis.
+
+A caller runs a fixture against a stand-in of its own through the calls #6894 section 3.2 names.
+Load is `define` with the bundle. Record is `open` for each operation of `records.json`, in document
+order, with its type, version and parent, then `record` with that operation's records in sequence
+order, each as an item (A10.5) carrying its observed time; the caller keeps a map from the
+document's operation ids to the ids `open` returns. Frontier is `frontier` for each case, as of its
+time. A case gives the same frontier this way as after `import_records`: on the observed basis
+`frontier` reads each record's observed time, which the item carries, and no recorded time.
+`record` stamps `recorded_at` at the call, so a case read on the recorded basis could not be
+reproduced this way, and no shipped case is read on it.
+
+The fourth call, replay against expected cases, is withdrawn by Amendment 1 (A1.7), and #6894 row 12
+is not built. `cases.json` is read by `frontier` alone. `replay` over histories is build item 8 and
+waits on the token change of section 10; 12c does not depend on it. A stand-in therefore implements
+`define`, `open`, `record` and `frontier`. One that also implements `import_records` and
+`export_records` can run the shorter path: `define`, `import_records`, `frontier` for each case,
+and `export_records` of the same operations, which returns a document equal to `records.json`.
+
+The pack ships five: the #6893
+section 4 fixture, the three domains of #6892 section 4.8, and the permit example of #6894. A case
+that checks a refusal, or a verb other than `frontier`, stays in the pack's own tests under
+`tests/fixtures/` and is not shipped.
+
+The directory sits in the crate, and the crate's published package carries every file under its
+directory (it names no `include` or `exclude`), so the fixtures ship in the published crate and in
+the source tree of every release tag. A test in the pack runs every directory under `fixtures/`
+both ways, each on a fresh store: through `define`, `open`, `record` and `frontier`, and through
+`define`, `import_records`, `frontier` and `export_records`. It fails on any case whose frontier
+differs on either path, on a record that `record` refuses, on a records document that does not
+come back equal, on a directory missing one of its three parts, and when `fixtures/` holds fewer
+than the five fixtures named here. Because every record also passes through `record`, a
+`records.json` cannot hold a record `record` would refuse, which `import_records` alone does not
+check (A10.5).
+
+### A10.7 What later items add
+
+Item 12 lands before items 6 to 11. A record kind a later item adds is a row of `operation_records`,
+so the document carries it with no change. A later item that adds a table the frontier reads
+(sources in item 6, approvals in item 7, and so on) adds that table to the document under a key of
+its own, in its own pull request, and its acceptance includes A10.5's round trip with a row of that
+table. The format keeps its name while keys are only added; import refuses a key it does not know.
+
+### A10.8 Admission, digests and landing
+
+`operation.export` and `operation.export_records` are reads and join
+`VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS` and ADR-103 Amendment 3's list.
+`operation.import_records` writes and joins neither. `define` gains `bundle`, and the new table
+`operation_definition_files` is outside every digest, so no digest moves. The published verb totals
+grow by three.
+
+It lands as three pull requests, after item 5 and after the text of Amendments 6 to 9, and the build
+order moves item 12 ahead of items 6 to 11:
+
+- 12a: A10.1 to A10.4. Arms:
+  - #6894 row 13. The permit example's definitions as a bundle that is not canonical, with one file
+    reindented and one field written in another case: `define` reports those two files
+    `canonical: false`, and `export` returns the same paths and the same bytes.
+  - The same bundle again with the reindented file in canonical layout: `already_published`, and
+    `export` now writes the new bytes for that path and the old bytes for every other. A
+    `document` define of the same definitions changes nothing `export` writes. A definition
+    published from a `document` exports its canonical text.
+  - A file giving a published id and version with another definition is refused with
+    `version_conflict`, adds no text, and `export` is unchanged.
+  - An update and a delete on `operation_definition_files` are refused by its triggers.
+  - A type that pins a step type the bundle gives in a file that sorts after it publishes.
+  - Two source-order versions in one bundle publish both.
+  - A bundle with a slot decision file publishes the decision beside its type with the
+    `decided_by` and `decided_at` the file gives; `frontier` of an operation pinned to that type
+    reads it; `export` writes the file back with the same bytes. The same file again is
+    `already_published`; a file with the same `decision_id` and another row is refused with
+    `decision_conflict` and the bundle writes nothing.
+  - A bundle defined by an actor other than its decision file's `decided_by` leaves one audit event
+    for `operation.define` naming the defining actor, and the row keeps the file's `decided_by`.
+  - A type with two steps given inside it exports one file. An id holding a space and a `%`
+    exports under its escaped path, and that path defines again.
+  - Refused: a path of another form, a path given twice, a file whose `id` differs from its path
+    (`bundle_path`); a file over 4 MiB (`bundle_too_large`); `document` and `bundle` together; an
+    unknown id in `ids` (`not_found`); an export over the bound (`export_too_large`), with a control
+    that raises the bound and passes.
+- 12b: A10.5 and A10.7. Arms:
+  - #6892 section 4.9 row 15. The #6893 fixture's operations, with a `document` record and a slot
+    decision on their type, exported with `export` and `export_records`; a second store defines
+    the exported bundle, imports the document, and exports again: equal documents, and equal
+    frontiers as of three times.
+  - Every record of that document, turned into an item as A10.5 says, is admitted by `record` in a
+    third store holding only the bundle, and gives the same frontiers on the observed basis.
+  - A second import of the same document is refused with `operation_present` and writes nothing.
+  - Refused, each writing nothing: `definition_missing`, `definition_mismatch`, `unknown_parent`, a
+    changed payload under its old digest and a sequence gap (`record_integrity`), and an unknown
+    key, including a `decisions` key. A control that skips the digest check must let the changed
+    payload import and fail its arm.
+  - A token for the type namespace alone: `export_records` with neither argument and with `type`
+    is refused with `instance_in_type_namespace`; with an operation's id it is refused with
+    `not_found` and the refusal names nothing of the operation; `import_records` of a document
+    pinning that namespace's type is refused with `instance_in_type_namespace` and writes nothing.
+    The control: the office's token exports the same operations, and a second office namespace
+    imports them.
+  - An import by an actor other than the document's `opened_by` leaves one audit event for
+    `operation.import_records` naming the importing actor, and the imported operation keeps the
+    document's `opened_by`.
+- 12c: A10.6. Arms:
+  - #6894 row 14. Every shipped fixture passes both ways: through `define`, `open`, `record` and
+    `frontier`, and through `define`, `import_records`, `frontier` and `export_records`.
+  - A control on a copy of one fixture whose `records.json` holds a record `record` refuses fails
+    on the record path while the import path passes it.
+  - A control on a copy of one fixture with one expected frontier changed fails its case, and a
+    copy missing `cases.json` fails as incomplete.
+
+## Amendment 11 (2026-11-30): who recorded a record, and a document met through its issuer
+
+Serves #7086 and #7087. It amends section 9 (what a record keeps), A6.3 (what reports an act on a
+held unit), A8.3 (when a `document` record meets a requiring line) and A10.5 (the records
+document). Amendments 6 to 10 come before it.
+
+Section 9 lists what `operation_records` keeps, and the actor whose token wrote a row is not among
+it. An operation keeps `opened_by` and a slot decision keeps `decided_by`, each the id of the
+calling actor, but a record names nobody. So an act on a held unit (A6.3), the records that stop a
+rule firing, and a `document` record name no one who stated them. A8.3 meets a requiring line with
+any applying `document` record of its type, and `issued_by` is the caller's statement (A8.2), so a
+writer of the namespace meets the municipality's line with a record that names itself, or names no
+issuer.
+
+### A11.1 `recorded_by`
+
+Every row written to `operation_records`, by `open`, `bind` or `record`, keeps `recorded_by`: the
+id of the actor whose token made the call, as `open` keeps `opened_by`. No item gives it.
+
+It is kept in a table of its own, `operation_record_actors`: namespace, operation id, sequence and
+`recorded_by`, one row per record, keyed by operation id and sequence and referencing the record.
+The pack applies each table's statement with `CREATE ... IF NOT EXISTS` at every start and never
+versions it, so a column added to `operation_records` would never reach a store that already holds
+that table; A2.6 kept the source order beside the definitions for the same reason. The row is
+written in the unit that writes the record. The table refuses an update, a delete and a second row
+for one record by trigger, as every operation table does. A record written before this amendment
+has no row, and every read gives its `recorded_by` as null.
+
+`recorded_by` is outside the payload and its digest. Recording the same caller key with the same
+item again, by any actor, writes nothing and keeps the first actor, so section 9's replay is
+unchanged. The second call leaves the audit event every dispatch leaves (`khive_gate::AuditEvent`,
+whose `actor` is the caller).
+
+Who may record is unchanged: any actor whose token writes the operation's namespace, a held unit
+included (A6.3). `recorded_by` makes such an act attributable; it does not refuse it. Whether an
+act on a held unit should need the authority of the rule's owner is not decided here.
+
+### A11.2 Where `recorded_by` is read
+
+- `record` and `bind`: each entry of `recorded` in the reply of `record`, and the reply of `bind`,
+  gains `recorded_by`. A new row gives the caller's actor. A replay gives the actor of the first
+  write, or null when that row has none, so a caller replaying a key another actor wrote first
+  sees who did.
+- `operation.check`: `fact_before_step` gives `recorded_by` in `fact`, and in `act` when `act` is
+  not null.
+- `frontier`: the `unattested` entries of A11.3. No other item changes; the `records` lists that
+  name evidence stay lists of sequences.
+- The records document (A10.5): each record gains `recorded_by`, null for a row with none.
+  `import_records` writes it as the document gives it and stamps nothing, as it writes
+  `opened_by`; the importing actor is named by the call's audit event. The format keeps its name,
+  since keys are only added (A10.7). Whichever of 12b and this amendment's first pull request lands
+  second adds the key.
+- `conform` (section 12), when built, names `recorded_by` on `done_while_held`. Until then, an act
+  on a held unit is attributed through the reads above.
+
+### A11.3 A document is met through its issuer
+
+This replaces A8.3's sentence "A requiring line is met when a `document` record of the line's
+document type applies."
+
+When a slot of the type holds the issuer class of the line's document type (A8.1), a requiring line
+is met by an applying `document` record of that type whose `issued_by` is an identity bound to that
+slot as of the read, the same identity by section 9's rule (same kind and key). When the document
+type has no issuer class, or no slot holds it, any applying record of the type meets the line, as
+before.
+
+- While the slot is unbound, no record meets the line, and `document_missing` names the slot
+  without an identity, as A8.3 gives it. A record already held meets the line from the first read
+  at which the slot is bound to the identity it names; nothing is recorded again.
+- A repeating slot: any identity bound to it.
+- A line of a `one_of` group is met through its group (A9.8) only by another line of the group
+  that is met under this section.
+- An applying record of the type that does not meet a line is listed on that line's
+  `document_missing` item as `unattested`, one `{sequence, issued_by, recorded_by}` per record in
+  sequence order, with `issued_by` null when the record gives none. The item and its kind are
+  otherwise unchanged, so a unit held back for the line (A9.2) stays held back, and A8.4's fold is
+  unchanged.
+
+An unbound slot meets nothing because there is no identity to compare it with. Meeting the line
+with any record until the slot is bound would let an early record naming anyone meet it for as long
+as the slot stays unbound, and `document_missing` already names the slot to bind. `unattested` is a
+field and not an item of its own because the line is still missing: a second item for one line
+would be grouped and counted twice, by `group_by` and by A9.2.
+
+What this does not do. `issued_by` is still the caller's statement. A writer of the namespace can
+record a document that names the bound municipality, and the pack cannot tell it from the
+municipality's own record, because the actor of a token and the identity bound to a slot are not
+linked anywhere in the pack. `recorded_by` names who stated it. Checking a document's digest
+against the issuer's own copy is left to the caller.
+
+### A11.4 Digests, admission and landing
+
+No definition's bytes change, so no digest moves, and the new table is outside every digest. No
+verb is added, so no admission list changes. The replies of `record` and `bind` gain
+`recorded_by`, `check`'s finding gains it, and `document_missing` gains `unattested`. Each changes
+a published read, so each carries a CHANGELOG line and an update to the verb's description.
+
+It lands as two pull requests, after this amendment and after the code of Amendment 9:
+
+- 11a: A11.1 and A11.2. Arms:
+  - A `record` call by actor X writes one actor row per new record naming X, and the reply names X
+    for each.
+  - Actor Y records X's key with the same item: one record row and one actor row, Y's reply names
+    X, and Y's call leaves one audit event naming Y.
+  - A record row with no actor row, as a store from before this amendment holds: a replay of it and
+    `check` give `recorded_by` null.
+  - An update and a delete on `operation_record_actors`, and a second row for one record, are
+    refused by its triggers.
+  - `fact_before_step` with the fact recorded by X and the act by Y names X in `fact` and Y in
+    `act`.
+  - An act on a held unit recorded by Y counts, as A6.3 says, and the reply names Y.
+- 11b: A11.3. Arms, on fixture B with the municipality bound:
+  - A `zoning-certificate` record naming the applicant as `issued_by`: `document_missing` stays,
+    with one `unattested` entry naming the applicant, and `submit-application` stays
+    `act_blocked` with `documents_unmet`. A record naming the municipality: both go.
+  - A record with no `issued_by`: one `unattested` entry with `issued_by` null.
+  - The municipality slot unbound: a record naming the municipality's identity does not meet the
+    line; binding the slot to that identity then meets it with no further record.
+  - A repeating issuer slot bound to two identities: a record naming the second meets the line.
+  - A document type with no issuer class, and a class no slot holds: any applying record meets the
+    line.
+  - A `one_of` group whose other line has only an `unattested` record is not met through it.
+  - Arms of earlier amendments that record a document of an issuer type give `issued_by` naming
+    the bound issuer.
+  - A control that compares no identity turns the first arm red.
+
+## Amendment 12 (2026-11-30): item 11, `value_missing` and the lines a form does not ask
+
+Serves #6892 section 4.5, which lists the item
+
+> | `value_missing` | A required, activated line has no fact for its (identity, field) | whoever
+> `known_to` or `filled_by` binds to |
+
+and gives, among the three properties of the frontier:
+
+> **Not asked is different from done.** A line whose subject is not activated, or whose slot is
+> optional and unbound, is absent from the frontier and reported in a separate count.
+
+It also serves #6892 section 4.9 rows 2, 4 and 8, and the second half of row 5:
+
+> | 2 | open A with only the owner bound | `slot_unbound` for the required slots; no
+> `value_missing` yet for their lines |
+> | 4 | A, every value recorded, no signature act | frontier holds exactly the `act_owed` items,
+> grouped under the owner |
+> | 5 | A, two facts for the owner's legal name from two documents, differing | one
+> `value_conflict` citing both; `value_missing` absent |
+> | 8 | B, applicant is the owner | the letter of authority is not asked and not in the frontier |
+
+A8.3 names `value_missing` and defines it nowhere, owes it to "the pull request of item 11 that
+gives `value_missing`", and until then takes every requiring line as asked. A8.3 also cites the
+property above as "not asked is different from missing"; the issue's words are "different from
+done". This amendment reads both: a line that is not asked is neither met nor missing.
+
+It evaluates a form line's activation once, for asking and requiring lines alike (A12.1, A12.2),
+defines the item (A12.3), says which lines are left out of the items and where they are counted
+(A12.4), and states what A8.4, A9.2, A9.8 and A11.3 do for a requiring line that is not asked
+(A12.5). It replaces the last paragraph of A8.3 (A12.6). Amendments 1 to 11 come before it, and
+no other sentence of them changes.
+
+### A12.1 One evaluation, in the forms pack
+
+The operation pack does not evaluate a form's rules itself. For each form revision that A8.3 reads
+(the revision loaded last of each form of a document type that an asked unit without a done act
+names), the frontier calls `forms.check` once, with that revision alone and the answers of A12.2,
+and reads two parts of the reply:
+
+- the `missing` findings, each of which gives one `value_missing` (A12.3);
+- `requiring`, which this amendment adds to the reply of `forms.check`: one entry per requiring
+  line of the checked forms, `{form, revision, item, document_type, necessity, group?, asked}`.
+  `asked` is decided by the rule gates and the walk (the item, each section holding it, its
+  subject) that decide whether an asking line is asked.
+
+So one function decides both kinds of line, and `forms.check` called alone with the same answers
+names the same lines as asked or not asked by the form's rules. It does not give the frontier's
+answer for the slot cases of A12.4: there `forms.check` answers `missing`, and the frontier leaves
+the line out. ADR-223 section 3 still holds for findings: `requiring` is a listing,
+it gives no finding, and `consistent` does not read it. Whether an asked requiring line is met
+stays the operation pack's, by A8.3 and A11.3. `lines_not_asked` in the reply of `forms.check`
+keeps counting asking lines only.
+
+A form's lines are read while a unit that leads to its form has no done act, as A8.3 reads
+requiring lines. Once every step that names the document type is done, its lines give no item.
+
+### A12.2 The answers, from the operation's facts
+
+The answers are the operation's facts as of the read, the latest for each identity and field by
+section 9's rule. For each subject that the revision declares:
+
+- Resolve (A1.3) gives the subject's slot, its own or that of the subject carrying it. A fact
+  about an identity bound to that slot as of the read gives one answer `{subject, form, field,
+  row, value}`. `row` is the identity's place in the slot's binding order, and 1 for a slot that
+  does not repeat. A fact about an identity bound past the last row the line prints is not sent
+  as an answer. A line that repeats on a slot that does not repeat is answered for row 1 only,
+  and its other rows give items that no fact answers (A12.3).
+- A subject that resolves to no slot, or is undecided, gets no answer.
+
+A fact with no identity, about the operation, gives one answer `{field, value}` that names no
+subject, so it fills the lines about no subject. A value that is a value of a choice field chooses
+it, as an answer's value does.
+
+A fact answers a line in its current state only. A fact carries no state (A4.1), so a line printed
+in a former state, or as a name also known by, is answered by no fact, and gives `value_missing`
+when it is required.
+
+### A12.3 `value_missing`
+
+Each `missing` finding of A12.1 gives one item for the operation:
+
+`{kind: "value_missing", field, line: {form, revision, items, necessity, row?, group?, state?},
+subject, slot, identity?, steps, supplier}`
+
+- `field`, `subject`, `row` and `state` are the finding's, and `items` its printed lines.
+- The finding for a `one_of` group carries its form, `group` and printed lines only. The item
+  gives `group`, and reads `field`, `subject` and `state` from the item of the group's first
+  printed line.
+- The finding for an `at_least_one_row` line gives one item with no `row` and no `identity`. A
+  fact about any identity bound to the slot clears it.
+- A finding for a row at which no identity is bound gives no item (A12.4, `row_unbound`).
+- `slot` and `identity` are the subject's slot, and the identity bound there for that row when
+  one is.
+- `steps` names every step whose unit led the frontier to the revision, as in A8.3.
+- `supplier` is `{slot, identity?}` for the slot that the line's `known_to` subject resolves to.
+  With no `known_to`, it is the slot that the `filled_by` subject resolves to. When neither
+  resolves, it is `{subject}`, naming the `filled_by` subject, or null. A line about what the
+  receiving party keeps, marked known to it, is therefore grouped under that party and never under
+  the applicant side (#6892 section 4.5, the third property).
+- `group_by="supplier"` groups the item under its supplier.
+
+A fact gives a line its value. A `document` record meets a requiring line and fills no asking line,
+and an act fills neither.
+
+`input_missing` (A2.4) is unchanged, and is still given for a step's required input. Where a
+form's line asks the same field of the same identity, both items are given, each citing its own
+source: one is a step's input and the other a form's line, and replay counts each under its kind.
+
+For a type that gives `facts` (A4.1), a line whose field the type does not declare for that slot
+cannot be answered, because `record` refuses the fact. Its item is still given, with
+`fact_declared: false`. `define` does not check form lines against `facts`, because a form loaded
+after the type adds lines (A1.4).
+
+Two kinds of item no fact can answer: a line printed in a state other than the current one
+(A12.2), and a row past 1 of a line that repeats on a slot that does not repeat. The item's `line`
+carries `state` when the line has one, as the finding does, so a caller can tell a value nobody
+recorded from one no fact can carry. Such an item clears only when every step that names the
+document type is done (A12.1).
+
+### A12.4 Lines left out of the items
+
+A line, asking or requiring, gives no item in five cases. It is counted once, under the first case
+that applies, in this order.
+
+Not asked, counted in the frontier's `lines_not_asked`, with one count per reason:
+
+- `rule`: the form's rules do not ask it (A12.1);
+- `optional_slot_unbound`: its subject resolves to a slot that the type marks optional, and the
+  slot is unbound as of the read.
+
+Asked, but not yet anyone's, counted in the frontier's `lines_waiting`:
+
+- `slot_unbound`: its subject resolves to a required slot that is unbound. The slot gives
+  `slot_unbound`, or `needs_operation`, which is row 2's "no `value_missing` yet for their lines".
+- `subject_unresolved`: its subject resolves to no slot, or is undecided. Resolve already lists
+  the subject, and `operation.decide` settles it.
+- `line_without_field`: a required line bound to no field, for which `forms.check` gives the
+  finding `line_without_field`, not `missing`. `forms.same` or `forms.split` clears it, and no
+  fact does.
+
+A line about no subject meets only the `rule` and `line_without_field` cases. A repeating line is
+counted once, not once per row.
+
+A required line that repeats gives one finding per printed row that no answer fills, and a row at
+which its slot has no identity bound is one that no fact can fill. Such a row gives no item. The
+line is counted once in `lines_waiting.row_unbound`, however many of its rows are unbound, and its
+other rows still give items.
+
+### A12.5 A requiring line that is not asked
+
+A requiring line that A12.4 leaves out gives no `document_missing`, so:
+
+- A8.4: there is no item to fold an `act_owed` into.
+- A9.2: it holds no unit back and gives no entry of `documents_unmet`. A9.2's first bullet reads
+  "an `optional` line, a `one_of` line whose group is met, and a line that A12.4 leaves out".
+- A9.8: it is not a member of its `one_of` group, as `forms.check` builds groups from asked lines
+  only. A record of its type meets none of the group's asked lines, and a group whose lines are
+  all left out owes nothing.
+- A11.3: no `unattested` is listed for it, since it has no item.
+
+A line becomes asked at the first read at which a rule asking it holds. From then it is met or
+missing as before, by the records already held; nothing is recorded again.
+
+### A12.6 What changes in Amendment 8
+
+The last paragraph of A8.3, from "Not asked is different from missing" to "is taken as asked.",
+is replaced by A12.4 and A12.5. Its sentence "Until it lands, every requiring line of a revision
+the frontier reads is taken as asked" is retired.
+
+### A12.7 Fixtures and acceptance
+
+Fixture B: the application gains a choice line about the applicant, `applicant is the property
+owner`, with the values `yes` and `no`, and a section enabled by a rule whose premise is `no`. The
+section holds the property owner's lines and a requiring line for `letter-of-authority`. The type
+declares the fact about the applicant. Fixture A: the transfer form's lines about the owner and the
+two accounts are required and filled by the owner.
+
+Arms:
+
+- Row 2, on fixture A with only the owner bound: `slot_unbound` for each required slot, no
+  `value_missing` for a line about one of them, and `lines_waiting.slot_unbound` counts those
+  lines; the owner's lines with no fact give `value_missing` under the owner.
+- Row 4, on fixture A with a fact for every line and no sign act: no `value_missing`, and the
+  items are exactly the `act_owed` items, under the owner.
+- Row 5, second half: a line with two live facts that differ gives no `value_missing`.
+- Row 8, on fixture B with the fact `yes`: no item for the letter's requiring line or the owner's
+  lines, `lines_not_asked.rule` counts them, and no `documents_unmet` entry names the letter. With
+  `no`: `document_missing` for `letter-of-authority`, and `value_missing` for the owner's lines
+  with no fact. With no fact: not asked, as a rule whose premise is not given asks nothing.
+- An optional slot unbound: its lines are counted in `optional_slot_unbound` and give no item;
+  once bound, its required lines with no fact give `value_missing`.
+- A line with `known_to` naming the receiving institution's subject: `group_by="supplier"` puts
+  its item under that slot.
+- A repeating slot bound to two identities, with a fact for the first only: one `value_missing`,
+  for row 2.
+- Three printed rows on a slot bound to two identities, with a fact for each: no
+  `value_missing`, and `lines_waiting.row_unbound` counts the line once.
+- An `at_least_one_row` line with a fact for one of two bound identities: no `value_missing`.
+- A required line bound to no field: no `value_missing`, and `lines_waiting.line_without_field`
+  counts it.
+- A type whose `facts` does not declare a line's field: the item carries `fact_declared: false`.
+- `forms.check` on fixture B's application alone: with `no`, `requiring` lists the letter's line
+  with `asked: true`; with `yes`, `asked: false`; `consistent` is the same with the listing as
+  without it.
+- A control that reads every requiring line as asked turns the row 8 arm red.
+
+### A12.8 Digests, admission and landing
+
+No definition's bytes change, so no digest moves. No verb is added, so no admission list changes.
+The reply of `forms.check` gains `requiring`, and the frontier gains the item `value_missing` and
+the counts `lines_not_asked` and `lines_waiting`. Each changes a published read, so each carries a
+CHANGELOG line and an update to the verb's description. Replay (section 12) counts item kinds, so
+a type whose steps name document types with forms now gives `value_missing` rows, and replay
+counts them.
+
+It lands as one pull request in item 11, after the code of Amendment 11 and before 0.25.0.
