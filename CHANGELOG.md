@@ -163,6 +163,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `forms.load` of a form revision already loaded in the namespace from a document with another
+  source digest refuses as `form_revision_source_mismatch`, naming both digests, and writes
+  nothing; it answered "already loaded" before. The same document, its digest compared without
+  regard to case, still answers "already loaded". A changed document loads under a new revision.
 - The default Agent JSON display of `memory.recall` shows each hit as `id`, `full_id`, `content`,
   `name` and `score`, with `source_id`, `breakdown`, `degraded`, `degraded_reason` and `truncated`
   when present. The other row keys, such as `rank_score`, stay in the value a chain reads through

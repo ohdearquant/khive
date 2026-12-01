@@ -145,6 +145,121 @@ async fn a_load_that_loses_the_revision_claim_answers_already_loaded() {
     assert_eq!(latest.of_type(FIELD).len(), 1);
 }
 
+/// The `reason` a forms refusal names, when it names one.
+fn refusal_reason(error: &RuntimeError) -> Option<String> {
+    let RuntimeError::Khive(error) = error else {
+        return None;
+    };
+    error.details()?.get("reason").map(str::to_owned)
+}
+
+/// `document()` under the same form id and revision, from another source.
+fn changed_document() -> Value {
+    let mut changed = document();
+    changed["source"] =
+        json!({"url": "https://forms.example/race-1.pdf", "sha256": "3".repeat(64)});
+    changed
+}
+
+/// The one loaded RACE-1 form, its digest, and how many forms are loaded.
+async fn loaded_race_form(ctx: &Ctx<'_>) -> (String, Option<String>, usize) {
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let form = latest
+        .form_by_key("form:RACE-1@1")
+        .expect("RACE-1@1 is loaded");
+    (
+        form.id.to_string(),
+        prop_text(form, "source_sha256"),
+        latest.of_type(FORM).len(),
+    )
+}
+
+/// A load of a revision already in the namespace, read before the write: the
+/// same document answers already loaded, and another document under that
+/// revision is refused and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_revision_refuses_another_document_and_answers_the_same_one() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+
+    // Control: a document whose digest has hex letters, given again with those letters in
+    // capitals, keeps today's answer.
+    let mut lower = document();
+    lower["form_id"] = json!("RACE-2");
+    lower["source"] = json!({"url": "https://forms.example/race-2.pdf", "sha256": "ab".repeat(32)});
+    let first = load(&ctx, json!({"document": lower.clone()}))
+        .await
+        .expect("the form loads");
+    assert!(first["form"]["id"].is_string(), "{first}");
+    let mut same = lower;
+    same["source"]["sha256"] = json!("AB".repeat(32));
+    let again = load(&ctx, json!({"document": same}))
+        .await
+        .expect("the same document answers");
+    assert_eq!(again["loaded"], false, "{again}");
+    assert_eq!(again["form"]["id"], first["form"]["id"], "{again}");
+    assert_eq!(
+        again["warnings"],
+        json!(["form:RACE-2@1 is already loaded; nothing changed"]),
+        "{again}"
+    );
+
+    let (id, digest, forms) = loaded_race_form(&ctx).await;
+
+    let error = load(&ctx, json!({"document": changed_document()}))
+        .await
+        .expect_err("another document under a loaded revision is refused");
+    assert_eq!(
+        refusal_reason(&error).as_deref(),
+        Some("form_revision_source_mismatch"),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains(&"2".repeat(64)), "{message}");
+    assert!(message.contains(&"3".repeat(64)), "{message}");
+    assert_eq!(loaded_race_form(&ctx).await, (id, digest, forms));
+}
+
+/// The same refusal where the load read the namespace before another load of
+/// the revision committed, so it reaches the revision claim and loses it. Its
+/// control, the same document on that path, is
+/// `a_load_that_loses_the_revision_claim_answers_already_loaded`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_loses_the_revision_claim_to_another_document_is_refused() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    // As in the control, the field is in the namespace before the stale read,
+    // so the load reaches the revision claim and no wording claim.
+    let mut earlier = document();
+    earlier["form_id"] = json!("RACE-0");
+    earlier["source"] =
+        json!({"url": "https://forms.example/race-0.pdf", "sha256": "1".repeat(64)});
+    load(&ctx, json!({"document": earlier}))
+        .await
+        .expect("the earlier form loads");
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert!(stale.form_by_key("form:RACE-1@1").is_none());
+    seeded(&ctx).await;
+    let before = loaded_race_form(&ctx).await;
+
+    let error = load_from(&ctx, json!({"document": changed_document()}), stale)
+        .await
+        .expect_err("the load that lost the claim to another document is refused");
+    assert_eq!(
+        refusal_reason(&error).as_deref(),
+        Some("form_revision_source_mismatch"),
+        "{error:?}"
+    );
+    assert_eq!(loaded_race_form(&ctx).await, before);
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert_eq!(latest.of_type(FORM).len(), 2);
+    assert_eq!(latest.of_type(FORM_ITEM).len(), 2);
+    assert_eq!(latest.of_type(FIELD).len(), 1);
+}
+
 const BENEFICIARY: &str = "beneficiary name";
 
 /// Two `forms.same` calls give one wording to two new fields. The one that
