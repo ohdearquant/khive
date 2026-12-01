@@ -157,7 +157,10 @@ topic.
 
 6. **Sent record.** On a successful `sendMessage` the outbox records the returned `message_id`
    in a comm table `comm_channel_sent` keyed by `(channel_kind, chat_id, message_id)`, with the
-   instance name, the outbound note id, its sender actor, its `thread_id` and the time. A note's
+   instance name, the outbound note id, its sender actor, its `thread_id` and the time. That
+   `thread_id` is always the comm thread id of the outbound note; a Telegram `message_thread_id`
+   is never stored in it, and lives only in `comm_channel_topic` (decision 8) and in an inbound
+   note's `transport_thread`. A note's
    sender actor is the authenticated actor of the call that wrote it: `comm.send` and every
    generic or proposal write of a `message` note set `from_actor` from the caller's token, never
    from a field the caller supplies. The row is written after the send and before the note is
@@ -182,22 +185,29 @@ topic.
    - `reply_to_message` names a `(chat_id, message_id)` in `comm_channel_sent`: the sender actor
      of that row, with that row's `thread_id` passed to `comm.ingest` so the note joins the
      thread it answers (an outbound note carries no `external_id`, so §5b's lookup cannot find
-     it);
+     it), except that when that `thread_id` is a comm topic id and the row's sender actor is no
+     longer a current participant of that comm topic, the reply falls through to the next rule;
    - else `message_thread_id` names a bound topic (decision 8) and either the actor that bound it
      is a current participant of the comm topic of that slug in the ingest namespace, giving that
      actor with `thread_id` the comm topic id, or no comm topic of that slug exists, giving that
      actor with no `thread_id`;
    - else `default_actor`, uncorrelated, as today.
 
-   The recipient is always an actor named in the configuration or in a sent row written by the
-   daemon itself, never a value taken from message text. A reply to a message that has no sent
-   row (no bot sent it, its row was never written, or its row was removed) falls through to the
+   The recipient is always an actor named in the configuration, or in a sent row or a topic
+   binding written by the daemon itself, never a value taken from message text. A reply to a
+   message that has no sent row (no bot sent it, its row was never written, or its row was
+   removed) falls through to the
    next rule, and a message in a Telegram topic with no binding, such as one opened by hand in the
    client, goes to `default_actor`. So does a message in a topic whose binding actor is not a
    current participant of the comm topic of its slug: one that bound the slug before that comm
-   topic was opened, or has left it since. Participation is checked for each message routed,
-   because `comm.ingest` does not itself check that the recipient is a participant of the
-   `thread_id` it is given; this check is the only guard.
+   topic was opened, or has left it since. On the topic rule, participation is checked for each
+   message routed, because `comm.ingest` does not itself check that the recipient is a
+   participant of the `thread_id` it is given; on that rule this check is the only guard. On the
+   reply rule, the sent row's `thread_id` is the comm thread of the note the bot sent (decision
+   6), and its sender actor can have left since: an actor that sent into a comm topic's thread
+   can leave that comm topic before the reply arrives, so a reply on a comm topic id is checked
+   the same way and falls through when the sender is no longer a participant, while a thread
+   that is not a comm topic's has no participants to leave.
 
 8. **Topics.** An outbound address may name a topic: `telegram:<slug>/<topic-slug>`, where
    `<topic-slug>` follows the ADR-040 topic slug rule. `comm_channel_topic` binds one comm topic
@@ -206,7 +216,9 @@ topic.
    current participant of it can cause the binding: a first send from any other actor is refused,
    the note is marked failed with the error `telegram topic <topic-slug>: the sender is not a
    participant of the comm topic`, and no Telegram topic or binding is created. With no comm
-   topic of that slug, the first sender binds it. Every instance runs in the one daemon, so on
+   topic of that slug, the first sender binds it. Every local actor that can send to
+   `telegram:` is trusted by the one maintainer the adapter serves, so topic creation has no
+   per-actor cap or allowlist. Every instance runs in the one daemon, so on
    the first send to an unbound
    topic slug the outbox, inside that note's delivery, has the poller instance's client call
    `createForumTopic` in process (named by the comm topic's title when a comm topic of that slug
@@ -274,6 +286,9 @@ live Telegram service:
   a message in an unbound topic and a message in General reach the topic's actor and the default
   actor as decision 7 orders, and a message in a topic bound before its comm topic was opened by
   an actor that is not a participant of it reaches the default actor with no `thread_id`;
+- a reply to a message whose sent row's `thread_id` is a comm topic id, after the row's sender
+  actor has left that comm topic, does not reach that actor on that thread and falls through to
+  the topic rule and then the default actor;
 - the first send to an unbound topic creates one topic through the poller instance and one
   binding, a second send reuses them, a refused creation marks the note failed with the refusal
   and a later pass neither creates a topic nor sends, with nothing sent to General, and a blank
