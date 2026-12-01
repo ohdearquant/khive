@@ -3,11 +3,25 @@
 use khive_types::{HandlerDef, IdResolutionMode, ParamDef, Visibility};
 
 /// The cursor is pack-owned; indexes on notes belong to core migration V52.
-pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 3] = [
+pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 6] = [
     COMM_CHANNEL_CURSOR_SCHEMA_STMT,
     COMM_SUPPRESSION_SCHEMA_STMT,
     COMM_SUPPRESSION_MIRROR_SCHEMA_STMT,
+    COMM_TOPIC_SCHEMA_STMT,
+    COMM_TOPIC_MEMBER_SCHEMA_STMT,
+    COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
 ];
+
+/// One row per forum topic: its slug, title, opener, the number of its latest post and the
+/// revision of its member list (ADR-040, forum topics amendment).
+pub(crate) const COMM_TOPIC_SCHEMA_STMT: &str = khive_runtime::sql!("topic_create");
+
+/// One row per membership of an actor in a topic; a row whose `left_at` is null is current.
+pub(crate) const COMM_TOPIC_MEMBER_SCHEMA_STMT: &str = khive_runtime::sql!("topic_member_create");
+
+/// At most one current membership row per actor and topic.
+pub(crate) const COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT: &str =
+    khive_runtime::sql!("topic_member_current_index");
 
 /// Pack-owned auxiliary cursor table for durable channel poll progress (issue
 /// #449), idempotent (`CREATE TABLE IF NOT EXISTS`). See
@@ -61,7 +75,39 @@ const CHANNEL_SLUG_PARAM: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub(crate) static COMM_HANDLERS: [HandlerDef; 21] = [
+const TOPIC_ID_PARAM: ParamDef = ParamDef {
+    name: "id",
+    param_type: "string",
+    required: true,
+    description: "The topic's full UUID or its slug. A value that parses as a UUID is read as a topic id only; a short hexadecimal prefix is not accepted.",
+    resolution_mode: IdResolutionMode::NotApplicable,
+};
+
+const TOPIC_TAG_PARAM: ParamDef = ParamDef {
+    name: "tag",
+    param_type: "string",
+    required: false,
+    description: "One of decision, question or ask, stored on every copy of the post and shown in its subject.",
+    resolution_mode: IdResolutionMode::NotApplicable,
+};
+
+const TOPIC_IDEMPOTENCY_KEY_PARAM: ParamDef = ParamDef {
+    name: "idempotency_key",
+    param_type: "string",
+    required: false,
+    description: "Optional caller key, at most 512 UTF-8 bytes and no U+0000, scoped to the calling actor. A replay of the same request returns the original post and its number and writes nothing; a different request under the key returns key_conflict.",
+    resolution_mode: IdResolutionMode::NotApplicable,
+};
+
+const POST_CONTENT_PARAM: ParamDef = ParamDef {
+    name: "content",
+    param_type: "string",
+    required: true,
+    description: "Post body. Must not be empty; the size limit is comm.send's.",
+    resolution_mode: IdResolutionMode::NotApplicable,
+};
+
+pub(crate) static COMM_HANDLERS: [HandlerDef; 24] = [
     HandlerDef {
         name: "comm.suppression_add",
         description: "Add a suppression entry for an email address, exact domain, or recipient key. Address values are normalized with the shared email recipient normalizer; domain values are ASCII-lowercased and match that domain only.",
@@ -492,6 +538,82 @@ pub(crate) static COMM_HANDLERS: [HandlerDef; 21] = [
                 param_type: "array of string",
                 required: false,
                 description: "Structured provenance tags, persisted verbatim to `properties[\"tags\"]` on both the outbound and inbound copies of the reply.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+        ],
+    },
+    HandlerDef {
+        name: "comm.topic_open",
+        description: "Open a forum topic in the caller's namespace and write its post 1. The caller is a participant whether or not it is listed. Every other participant receives the post as an inbound message whose subject is `<slug> #1`. Returns the post's outbound id, the topic id, the participants and the actors the post was delivered to.",
+        visibility: Visibility::Verb,
+        category: khive_types::VerbCategory::Commissive,
+        params: &[
+            ParamDef {
+                name: "slug",
+                param_type: "string",
+                required: true,
+                description: "Name of the topic, unique in the namespace: ^[a-z0-9][a-z0-9-]{0,63}$, and not a value that parses as a UUID. A used slug is refused with topic_slug_taken.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "title",
+                param_type: "string",
+                required: true,
+                description: "1 to 200 characters, none of Unicode general category Cc, Cf, Zl or Zp.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "participants",
+                param_type: "array of string",
+                required: true,
+                description: "Local actor labels, at most 64 distinct; a label listed twice, or the caller's own, counts once. At least one other actor is required, and a topic holds at most 64 current participants with the caller. A transport address is refused with topic_participant_not_local.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            POST_CONTENT_PARAM,
+            TOPIC_TAG_PARAM,
+            ATTACHMENTS_PARAM,
+            TOPIC_IDEMPOTENCY_KEY_PARAM,
+        ],
+    },
+    HandlerDef {
+        name: "comm.post",
+        description: "Write the next numbered post to a forum topic. The post reaches every current participant other than the caller as an inbound message whose subject is `<slug> #<number>`. Numbers are gapless from 1; a post that loses a race to another post or a membership change is retried, then refused with topic_busy. Returns the post's outbound id, the topic id, its number and the actors it was delivered to.",
+        visibility: Visibility::Verb,
+        category: khive_types::VerbCategory::Commissive,
+        params: &[
+            TOPIC_ID_PARAM,
+            POST_CONTENT_PARAM,
+            TOPIC_TAG_PARAM,
+            ParamDef {
+                name: "cites",
+                param_type: "array of integer",
+                required: false,
+                description: "1 to 16 numbers of earlier posts in the topic, each at least 1 and lower than the new post's number.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ATTACHMENTS_PARAM,
+            TOPIC_IDEMPOTENCY_KEY_PARAM,
+        ],
+    },
+    HandlerDef {
+        name: "comm.topic_members",
+        description: "Change a forum topic's participants. Any participant may add; a participant may remove itself, and only the opener may remove another. The opener cannot be removed (topic_opener_stays). Adding a current participant or removing an actor that is not one writes nothing for it and lists it under `unchanged`. Returns the current participants, added, removed, unchanged and member_revision.",
+        visibility: Visibility::Verb,
+        category: khive_types::VerbCategory::Declaration,
+        params: &[
+            TOPIC_ID_PARAM,
+            ParamDef {
+                name: "add",
+                param_type: "array of string",
+                required: false,
+                description: "Local actor labels to add, at most 64 distinct.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "remove",
+                param_type: "array of string",
+                required: false,
+                description: "Actor labels to remove, at most 64 distinct.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
         ],

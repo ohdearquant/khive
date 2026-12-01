@@ -33,7 +33,7 @@ impl MessageIdentity {
         )
     }
 
-    fn conflict(&self, holder: Uuid) -> RuntimeError {
+    pub(crate) fn conflict(&self, holder: Uuid) -> RuntimeError {
         KhiveError::conflict("message key is held by a different request or an incomplete pair")
             .with_details(Details::new_owned([
                 ("reason", "key_conflict".into()),

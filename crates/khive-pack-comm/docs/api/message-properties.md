@@ -6,8 +6,9 @@ read these fields directly, but must branch on `comm_schema_version` before inte
 
 ## Version negotiation
 
-Every successfully completed message write by `comm.send`, `comm.reply`, or `comm.ingest` carries
-the integer `comm_schema_version`. The current value is `1`.
+Every successfully completed message write by `comm.send`, `comm.reply`, `comm.ingest`,
+`comm.topic_open`, or `comm.post` carries the integer `comm_schema_version`. The current value is
+`1`.
 
 - A missing marker identifies a row written before this schema existed (the pre-versioning
   layout); it must not be assumed to use v1.
@@ -66,6 +67,12 @@ V1 messages may carry additional properties such as `tags`, `external_id`, `wire
 adapter-supplied metadata. These do not weaken the stable-field invariants. Stable field names are
 reserved during ingest even when an optional field is absent, so adapter metadata cannot override
 or fabricate one.
+
+Forum posts written by `comm.topic_open` and `comm.post` add `topic` as `{id, slug, number}`, and
+`tag` and `cites` when the post names them. Their `thread_id` is the topic id, which is the opening
+post's outbound id. The outbound copy's `to_actor` is `topic:<topic id>`, and it lists its
+recipient copies in `inbound_refs`. Only those two verbs set `topic` on a `message` note; generic
+create and update cannot set, change or remove it.
 
 Every channel poller is required to pass both its `Channel::kind()` as `channel_kind` and its exact
 `Channel::slug()` as `channel_slug` to `comm.ingest`. Together they identify the transport account

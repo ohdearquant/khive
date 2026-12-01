@@ -27,6 +27,7 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+unicode-general-category = { workspace = true }
 
 [dev-dependencies]
 khive-storage = { version = "0.24.0", path = "../khive-storage", features = ["test-support"] }

@@ -2477,6 +2477,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "unicode-general-category",
  "uuid",
 ]
 

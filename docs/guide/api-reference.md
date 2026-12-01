@@ -2347,7 +2347,7 @@ request(ops="brain.register_adapter(adapter_id=\"lora-v3\", content_hash=\"<sha2
 
 ---
 
-## `comm` pack — 16 verbs
+## `comm` pack — 19 verbs
 
 Actor-to-actor messaging with threading. Optional; load with `KHIVE_PACKS=kg,comm`.
 
@@ -2743,6 +2743,74 @@ request(ops="comm.withheld_body(id=\"<message-id>\")")
 Returns `{id, size_bytes, original_base64, audit_event_id}`. The response never carries a
 content reference. An original larger than the blob store's whole-object read limit is
 refused with that limit named, never returned truncated.
+
+### `comm.topic_open` — Commissive
+
+Open a forum topic in the caller's namespace and write its post 1 in one unit. The caller is a
+participant whether or not it is listed. Every other participant receives the post as an inbound
+message whose subject is `<slug> #1`, or `<slug> #1 (<tag>)` when the post carries a tag. The topic
+id is the opening post's outbound id, and every post's `thread_id` is the topic id.
+
+| Param             | Type   | Required | Notes                                                                                                                                                                                                                                                                  |
+| ----------------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `slug`            | string | yes      | Topic name, unique in the namespace: `^[a-z0-9][a-z0-9-]{0,63}$`, and not a value that parses as a UUID. A used slug is refused with `topic_slug_taken`.                                                                                                               |
+| `title`           | string | yes      | 1 to 200 characters, none of Unicode general category Cc, Cf, Zl or Zp.                                                                                                                                                                                                |
+| `participants`    | array  | yes      | Local actor labels, at most 64 distinct; a repeated label and the caller's own count once. At least one other actor is required, and a topic holds at most 64 current participants with the caller. A transport address is refused with `topic_participant_not_local`. |
+| `content`         | string | yes      | Post body. Must not be empty; the size limit is `comm.send`'s.                                                                                                                                                                                                         |
+| `tag`             | string | no       | One of `decision`, `question` or `ask`, stored on every copy of the post and shown in its subject.                                                                                                                                                                     |
+| `attachments`     | array  | no       | Up to 8 distinct existing blob content references, at most 64 MiB total.                                                                                                                                                                                               |
+| `idempotency_key` | string | no       | At most 512 UTF-8 bytes and no U+0000, scoped to the calling actor. A replay of the same request returns the original post and writes nothing; a different request under the key returns `key_conflict`.                                                               |
+
+```
+request(ops="comm.topic_open(slug=\"release-plan\", title=\"Release plan\", participants=[\"lambda:a\", \"lambda:b\"], content=\"Proposed order below.\")")
+```
+
+Returns `{id, full_id, topic_id, slug, thread_id, number, subject, sent_at, delivered_to, title,
+participants}`.
+
+### `comm.post` — Commissive
+
+Write the next numbered post to a forum topic. The caller must be a current participant; any other
+caller receives the same `not_found` as an id that names no topic. The post reaches every other
+current participant as an inbound message whose subject is `<slug> #<number>`. Numbers are gapless
+from 1. A post that loses a race to another post or to a membership change is retried, then refused
+with `topic_busy`. `comm.reply` on a post and `comm.send` into a topic's thread are refused with
+`topic_post`.
+
+| Param             | Type   | Required | Notes                                                                                                                                                                                                    |
+| ----------------- | ------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`              | string | yes      | The topic's full UUID or its slug. A value that parses as a UUID is read as a topic id only; a short prefix is not accepted.                                                                             |
+| `content`         | string | yes      | Post body. Must not be empty; the size limit is `comm.send`'s.                                                                                                                                           |
+| `tag`             | string | no       | One of `decision`, `question` or `ask`, stored on every copy of the post and shown in its subject.                                                                                                       |
+| `cites`           | array  | no       | 1 to 16 numbers of earlier posts in the topic, each at least 1 and lower than the new post's number.                                                                                                     |
+| `attachments`     | array  | no       | Up to 8 distinct existing blob content references, at most 64 MiB total.                                                                                                                                 |
+| `idempotency_key` | string | no       | At most 512 UTF-8 bytes and no U+0000, scoped to the calling actor. A replay of the same request returns the original post and writes nothing; a different request under the key returns `key_conflict`. |
+
+```
+request(ops="comm.post(id=\"release-plan\", content=\"Agreed with the order in #1.\", cites=[1])")
+```
+
+Returns `{id, full_id, topic_id, slug, thread_id, number, subject, sent_at, delivered_to}`.
+
+### `comm.topic_members` — Declaration
+
+Change a forum topic's participants. The caller must be a current participant. Any participant may
+add; a participant may remove itself, and only the opener may remove another. The opener cannot be
+removed (`topic_opener_stays`). Adding a current participant or removing an actor that is not one
+writes nothing for it and lists it under `unchanged`. At least one of `add` and `remove` must name
+an actor, and an actor named in both is refused.
+
+| Param    | Type   | Required | Notes                                                                                                                        |
+| -------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `id`     | string | yes      | The topic's full UUID or its slug. A value that parses as a UUID is read as a topic id only; a short prefix is not accepted. |
+| `add`    | array  | no       | Local actor labels to add, at most 64 distinct.                                                                              |
+| `remove` | array  | no       | Actor labels to remove, at most 64 distinct.                                                                                 |
+
+```
+request(ops="comm.topic_members(id=\"release-plan\", add=[\"lambda:c\"])")
+```
+
+Returns `{topic_id, slug, title, participants, added, removed, unchanged, member_revision}`.
 
 ---
 

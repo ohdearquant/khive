@@ -639,6 +639,9 @@ impl KgPack {
                         )));
                     }
                 }
+                registry
+                    .validate_note_delete_hook(&target.runtime, token, &note, hard)
+                    .await?;
                 let resolved_kind = note.kind.clone();
                 let (deleted, degradations) = target
                     .runtime
