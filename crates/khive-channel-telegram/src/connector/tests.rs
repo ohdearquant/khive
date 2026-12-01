@@ -52,7 +52,7 @@ async fn send_message_carries_retry_after_from_rate_limit() {
     );
     let connector = LiveTelegramConnector::with_base_url("token".to_string(), base_url);
 
-    let error = connector.send_message(555, "hi").await.unwrap_err();
+    let error = connector.send_message(555, None, "hi").await.unwrap_err();
     assert!(matches!(
         &error,
         ChannelError::RateLimited { retry_after, .. }
@@ -72,7 +72,7 @@ async fn send_message_rate_limit_without_retry_after_stays_transient() {
     );
     let connector = LiveTelegramConnector::with_base_url("token".to_string(), base_url);
 
-    let error = connector.send_message(555, "hi").await.unwrap_err();
+    let error = connector.send_message(555, None, "hi").await.unwrap_err();
     assert!(matches!(error, ChannelError::Transport(_)));
 }
 
@@ -82,7 +82,7 @@ async fn send_message_classifies_api_client_error_as_permanent() {
         spawn_one_shot_server(r#"{"ok":false,"error_code":400,"description":"Bad Request"}"#);
     let connector = LiveTelegramConnector::with_base_url("token".to_string(), base_url);
 
-    let error = connector.send_message(555, "hi").await.unwrap_err();
+    let error = connector.send_message(555, None, "hi").await.unwrap_err();
     assert!(matches!(error, ChannelError::PermanentTransport(_)));
     assert_eq!(
         error.delivery_failure_class(),
@@ -102,7 +102,7 @@ async fn send_message_classifies_client_error_with_unparseable_body_as_permanent
     );
     let connector = LiveTelegramConnector::with_base_url("token".to_string(), base_url);
 
-    let error = connector.send_message(555, "hi").await.unwrap_err();
+    let error = connector.send_message(555, None, "hi").await.unwrap_err();
     assert!(matches!(error, ChannelError::PermanentTransport(_)));
     assert_eq!(
         error.delivery_failure_class(),
@@ -146,7 +146,7 @@ fn spawn_capturing_server(
 async fn send_message_request_failure_does_not_leak_token() {
     let connector =
         LiveTelegramConnector::with_base_url(SENTINEL_TOKEN.to_string(), refused_port_base_url());
-    let err = connector.send_message(555, "hi").await.unwrap_err();
+    let err = connector.send_message(555, None, "hi").await.unwrap_err();
     let msg = err.to_string();
     assert!(
         !msg.contains(SENTINEL_TOKEN),
@@ -158,7 +158,7 @@ async fn send_message_request_failure_does_not_leak_token() {
 async fn send_message_decode_failure_does_not_leak_token() {
     let base_url = spawn_one_shot_server("not valid json");
     let connector = LiveTelegramConnector::with_base_url(SENTINEL_TOKEN.to_string(), base_url);
-    let err = connector.send_message(555, "hi").await.unwrap_err();
+    let err = connector.send_message(555, None, "hi").await.unwrap_err();
     let msg = err.to_string();
     assert!(
         !msg.contains(SENTINEL_TOKEN),
@@ -209,5 +209,80 @@ async fn get_updates_sends_positive_long_poll_timeout_and_offset() {
     assert!(
         timeout > 0,
         "getUpdates must use long polling, not timeout=0"
+    );
+}
+
+#[tokio::test]
+async fn send_message_names_the_topic_thread_only_when_given() {
+    let (base_url, request_rx) = spawn_capturing_server(r#"{"ok":true,"result":{}}"#);
+    let connector = LiveTelegramConnector::with_base_url("token".to_string(), base_url);
+    connector.send_message(555, Some(77), "hi").await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(
+        &request_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server must capture a request body"),
+    )
+    .unwrap();
+    assert_eq!(body["chat_id"], 555);
+    assert_eq!(body["message_thread_id"], 77);
+
+    let (base_url, request_rx) = spawn_capturing_server(r#"{"ok":true,"result":{}}"#);
+    let connector = LiveTelegramConnector::with_base_url("token".to_string(), base_url);
+    connector.send_message(555, None, "hi").await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(
+        &request_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server must capture a request body"),
+    )
+    .unwrap();
+    assert!(body.get("message_thread_id").is_none());
+}
+
+#[tokio::test]
+async fn create_forum_topic_returns_the_new_thread() {
+    let (base_url, request_rx) = spawn_capturing_server(
+        r#"{"ok":true,"result":{"message_thread_id":91,"name":"build-log","icon_color":7322096}}"#,
+    );
+    let connector = LiveTelegramConnector::with_base_url("token".to_string(), base_url);
+    let thread = connector
+        .create_forum_topic(-100123, "build-log")
+        .await
+        .unwrap();
+    assert_eq!(thread, 91);
+    let body: serde_json::Value = serde_json::from_str(
+        &request_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("server must capture a request body"),
+    )
+    .unwrap();
+    assert_eq!(body["chat_id"], -100123);
+    assert_eq!(body["name"], "build-log");
+}
+
+#[tokio::test]
+async fn create_forum_topic_refusal_is_permanent_at_the_connector() {
+    let base_url = spawn_one_shot_server(
+        r#"{"ok":false,"error_code":400,"description":"Bad Request: not enough rights to create a topic"}"#,
+    );
+    let connector = LiveTelegramConnector::with_base_url("token".to_string(), base_url);
+    let error = connector
+        .create_forum_topic(555, "build-log")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ChannelError::PermanentTransport(_)));
+}
+
+#[tokio::test]
+async fn create_forum_topic_request_failure_does_not_leak_token() {
+    let connector =
+        LiveTelegramConnector::with_base_url(SENTINEL_TOKEN.to_string(), refused_port_base_url());
+    let err = connector
+        .create_forum_topic(555, "build-log")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        !msg.contains(SENTINEL_TOKEN),
+        "error must not leak the bot token: {msg}"
     );
 }

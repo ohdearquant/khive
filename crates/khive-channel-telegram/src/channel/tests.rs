@@ -43,12 +43,21 @@ impl MockConnector {
 
 #[async_trait]
 impl TelegramConnector for MockConnector {
-    async fn send_message(&self, chat_id: i64, text: &str) -> Result<(), ChannelError> {
+    async fn send_message(
+        &self,
+        chat_id: i64,
+        _message_thread_id: Option<i64>,
+        text: &str,
+    ) -> Result<(), ChannelError> {
         if self.fail_send {
             return Err(ChannelError::Transport("mock send failure".to_string()));
         }
         self.sent.lock().unwrap().push((chat_id, text.to_string()));
         Ok(())
+    }
+
+    async fn create_forum_topic(&self, _: i64, _: &str) -> Result<i64, ChannelError> {
+        panic!("this fixture sends no topic message");
     }
 
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>, ChannelError> {
@@ -71,6 +80,8 @@ fn text_update(update_id: i64, chat_id: i64, text: &str, date: i64) -> TelegramU
             chat: TelegramChat { id: chat_id },
             from: Some(TelegramUser { id: chat_id }),
             text: Some(text.to_string()),
+            message_thread_id: None,
+            is_topic_message: false,
         }),
     }
 }
@@ -89,8 +100,11 @@ async fn dropping_inflight_poll_preserves_confirmed_and_pending_offsets() {
     }
     #[async_trait]
     impl TelegramConnector for ParkFirst {
-        async fn send_message(&self, _: i64, _: &str) -> Result<(), ChannelError> {
+        async fn send_message(&self, _: i64, _: Option<i64>, _: &str) -> Result<(), ChannelError> {
             panic!("poll fixture never sends");
+        }
+        async fn create_forum_topic(&self, _: i64, _: &str) -> Result<i64, ChannelError> {
+            panic!("poll fixture never creates a topic");
         }
         async fn get_updates(
             &self,
@@ -346,3 +360,4 @@ async fn send_propagates_connector_error() {
 }
 
 include!("tests/channel_values_tests.rs");
+include!("tests/topic_tests.rs");

@@ -14,7 +14,9 @@ const TASK_AUDIT: &str = "gtd_lifecycle_audit";
 /// Per-namespace rows that name no subject, like the brain aggregates: they move
 /// only when the request is total and single-target. The evaluation runs are
 /// summaries, the next three are receipts of work done in the namespace, and
-/// `comm_topic` holds the namespace's forum topics, written by the comm pack.
+/// `comm_topic` holds the namespace's forum topics, written by the comm pack, and
+/// `comm_channel_topic` the bindings of those topics' slugs to a transport's own
+/// threads, which move with the topics.
 /// `exec_events` rows belong to an `exec_runs` row of the same namespace and the
 /// step below treats every table here alike, so those two always move or stay
 /// together. A topic's member rows key on its id and carry no namespace, so
@@ -25,6 +27,7 @@ const NAMESPACE_SCOPED_PACK_TABLES: &[&str] = &[
     "exec_events",
     "git_receipts",
     "comm_topic",
+    "comm_channel_topic",
 ];
 
 /// Authorization state written by the tool pack. A row carried into a target
