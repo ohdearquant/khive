@@ -1027,6 +1027,26 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     let key = form_key(&form_id, &revision);
 
     if let Some(existing) = graph.form_by_key(&key) {
+        // A revision loaded before forms claimed its key holds no claim, so a
+        // concurrent load could still write it twice. This load stakes the
+        // claim on it; a claim the form already holds writes nothing, and one
+        // another form holds leaves the answer as it is.
+        let revision_key = form_revision_entity_key(&key)?;
+        let mut writes = Writes::new(ctx.token);
+        writes.add_key(existing.id, revision_key.clone());
+        match writes
+            .commit_tracking_key(
+                ctx.runtime,
+                ctx.registry,
+                ctx.token,
+                Some((existing.id, revision_key.as_str())),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(failure) if failure.tracked_key_held => {}
+            Err(failure) => return Err(failure.error),
+        }
         return Ok(already_loaded(existing, &key));
     }
 
