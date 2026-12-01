@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 import io
 import json
 import os
@@ -26,6 +26,13 @@ from contract_harness import OwnedContractStore
 
 REAL_POPEN = subprocess.Popen
 
+# Each test, with its setUp and cleanups, has this many seconds before the
+# watchdog closes child admission and kills what it started. The slowest test,
+# test_stalled_initialize_is_bounded_and_reaped, waits out a 2.0 s initialize
+# budget in each of six arms (about 12 s measured), and its own completion
+# envelopes allow 4.5 s per arm, 27 s in all.
+TEST_BUDGET = 30
+
 
 def timing_instrumented():
     """Match the Rust timing helper: presence, including an empty value."""
@@ -41,6 +48,7 @@ class OwnedChildren:
         self.children = []
         self.groups = set()
         self.result = None
+        self.timer = None
 
     def spawn(self, *args, **kwargs):
         with self.lock:
@@ -57,6 +65,27 @@ class OwnedChildren:
             self.result = result
             if self.expired:
                 result.stop()
+
+    def arm(self, budget, label):
+        """Start a fresh watchdog for one test, replacing any earlier one."""
+        def fire():
+            print(f"contract watchdog: {label} exceeded its {budget:g}s budget",
+                  file=sys.stderr, flush=True)
+            self.expire()
+
+        timer = threading.Timer(budget, fire)
+        timer.daemon = True
+        with self.lock:
+            previous, self.timer = self.timer, timer
+        if previous is not None:
+            previous.cancel()
+        timer.start()
+
+    def disarm(self):
+        with self.lock:
+            timer, self.timer = self.timer, None
+        if timer is not None:
+            timer.cancel()
 
     def expire(self):
         with self.lock:
@@ -82,7 +111,21 @@ class OwnedChildren:
 WORKER_CHILDREN = OwnedChildren()
 
 
+class BoundedTestResult(unittest.TextTestResult):
+    """Bound each test, its setUp and its cleanups by a watchdog of its own."""
+
+    def startTest(self, test):
+        WORKER_CHILDREN.arm(TEST_BUDGET, test.id())
+        super().startTest(test)
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        WORKER_CHILDREN.disarm()
+
+
 class BoundedTestRunner(unittest.TextTestRunner):
+    resultclass = BoundedTestResult
+
     def _makeResult(self):
         result = super()._makeResult()
         WORKER_CHILDREN.bind_result(result)
@@ -429,7 +472,7 @@ class HarnessTests(unittest.TestCase):
             self.assertIsNotNone(proc.returncode, "independent close must reap its child")
             self.assert_reaped()
         finally:
-            # This suite runs under a 20-second watchdog, so an arm that leaves a
+            # Each test runs under its own watchdog budget, so an arm that leaves a
             # 30-second sleeper behind spends the budget the later arms need.
             if proc.returncode is None:
                 proc.kill()
@@ -541,6 +584,42 @@ class HarnessTests(unittest.TestCase):
         owned.expire()  # Cleanup remains idempotent.
         self.assert_reaped()
 
+    def test_watchdog_budget_belongs_to_each_test(self):
+        owned = OwnedChildren()
+        parked = []
+
+        class Paced(unittest.TestCase):
+            def test_first(self):
+                time.sleep(0.9)
+
+            def test_second(self):
+                time.sleep(0.9)
+
+        class Parked(unittest.TestCase):
+            def test_parked(self):
+                child = owned.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
+                parked.append(child)
+                child.wait(timeout=10)
+
+        load = unittest.defaultTestLoader.loadTestsFromTestCase
+        with mock.patch(__name__ + ".WORKER_CHILDREN", owned), \
+                mock.patch(__name__ + ".TEST_BUDGET", 1.5), \
+                redirect_stderr(io.StringIO()) as stderr:
+            # Together the two tests outlast one budget; each finishes inside its own.
+            result = BoundedTestRunner(stream=io.StringIO()).run(load(Paced))
+            self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+            self.assertFalse(owned.expired)
+            self.assertIsNone(owned.timer, "a finished test must cancel its watchdog")
+            start = time.monotonic()
+            BoundedTestRunner(stream=io.StringIO()).run(load(Parked))
+            elapsed = time.monotonic() - start
+        self.children.extend(parked)
+        self.assertTrue(owned.expired)
+        self.assertLess(parked[0].returncode, 0)
+        self.assertIn("test_parked exceeded its 1.5s budget", stderr.getvalue())
+        self.assert_completion_envelope(elapsed, phase="parked test", worker=1.5, reap=2.0)
+        self.assert_reaped()
+
     def test_outer_timeout_stops_owned_worker_group(self):
         worker_budget = 0.5
         reap_budget = worker_budget
@@ -649,14 +728,14 @@ if mode == 'ignore_eof':
 
 if __name__ == "__main__":
     if "--worker" not in sys.argv:
-        sys.exit(run_worker([sys.executable, __file__, "--worker", *sys.argv[1:]]))
+        # The worker's bound covers every test's budget plus one for import and teardown.
+        count = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]).countTestCases()
+        sys.exit(run_worker([sys.executable, __file__, "--worker", *sys.argv[1:]],
+                            timeout=(count + 1) * TEST_BUDGET))
     sys.argv.remove("--worker")
-    watchdog = threading.Timer(20, WORKER_CHILDREN.expire)
-    watchdog.daemon = True
-    watchdog.start()
     try:
         program = unittest.main(exit=False, testRunner=BoundedTestRunner)
         sys.exit(0 if program.result.wasSuccessful() and not WORKER_CHILDREN.expired else 1)
     finally:
-        watchdog.cancel()
+        WORKER_CHILDREN.disarm()
         WORKER_CHILDREN.expire()
