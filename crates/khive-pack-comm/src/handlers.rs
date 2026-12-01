@@ -63,7 +63,10 @@ mod withheld_body;
 pub use probe_cursor::PROBE_SQL;
 pub(crate) use probe_cursor::{handle_cursor_commit, handle_cursor_get, handle_probe};
 pub(crate) use thread::handle_thread;
-pub(crate) use topic::{handle_post, handle_topic_members, handle_topic_open, handle_topics};
+pub(crate) use topic::{
+    handle_post, handle_topic_members, handle_topic_open, handle_topics, topic_has_participant,
+    topic_ref_by_slug,
+};
 
 #[cfg(test)]
 use health::channel_stalled;

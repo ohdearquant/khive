@@ -3,8 +3,9 @@
 use khive_types::{HandlerDef, IdResolutionMode, ParamDef, Visibility};
 
 /// The cursor is pack-owned; indexes on notes belong to core migration V52.
-pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 6] = [
+pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 7] = [
     COMM_CHANNEL_CURSOR_SCHEMA_STMT,
+    COMM_CHANNEL_TOPIC_SCHEMA_STMT,
     COMM_SUPPRESSION_SCHEMA_STMT,
     COMM_SUPPRESSION_MIRROR_SCHEMA_STMT,
     COMM_TOPIC_SCHEMA_STMT,
@@ -28,6 +29,10 @@ pub(crate) const COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT: &str =
 /// crates/khive-pack-comm/docs/api/probe-cursor.md#vocabrscomm_channel_cursor_schema_stmt
 pub(crate) const COMM_CHANNEL_CURSOR_SCHEMA_STMT: &str =
     khive_runtime::sql!("channel_cursor_create");
+
+/// One row per binding of a comm topic slug to a transport's own thread in one chat (ADR-056,
+/// forum topics): unique by slug and by thread within the chat.
+pub(crate) const COMM_CHANNEL_TOPIC_SCHEMA_STMT: &str = khive_runtime::sql!("channel_topic_create");
 
 pub(crate) const COMM_SUPPRESSION_SCHEMA_STMT: &str =
     khive_runtime::sql!("comm_suppression_create");

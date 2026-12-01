@@ -1,5 +1,6 @@
 //! pack-comm — Communication pack providing twenty public `comm.*` verbs.
 
+pub mod channel_topic;
 mod file_attachments;
 pub mod handlers;
 pub(crate) mod idempotency;

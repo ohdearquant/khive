@@ -2,6 +2,7 @@
 
 use super::{TelegramChannel, TelegramChannelConfig, TelegramConnector, TelegramUpdate};
 use crate::connector::{TelegramChat, TelegramMessage, TelegramUser};
+use crate::topics::TopicBindings;
 use async_trait::async_trait;
 use khive_channel::ChannelError;
 use std::collections::VecDeque;
@@ -14,8 +15,12 @@ struct ReadyConnector {
 
 #[async_trait]
 impl TelegramConnector for ReadyConnector {
-    async fn send_message(&self, _: i64, _: &str) -> Result<(), ChannelError> {
+    async fn send_message(&self, _: i64, _: Option<i64>, _: &str) -> Result<(), ChannelError> {
         panic!("inbound timing fixture must not send");
+    }
+
+    async fn create_forum_topic(&self, _: i64, _: &str) -> Result<i64, ChannelError> {
+        panic!("inbound timing fixture must not create a topic");
     }
 
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>, ChannelError> {
@@ -48,6 +53,8 @@ impl TelegramTimingFixture {
                         chat: TelegramChat { id: 555 },
                         from: Some(TelegramUser { id: 555 }),
                         text: Some(format!("timing fixture update {update_id}")),
+                        message_thread_id: None,
+                        is_topic_message: false,
                     }),
                 }]
             })
@@ -126,7 +133,11 @@ struct ScriptedState {
     dropped_pending: usize,
     waker: Option<std::task::Waker>,
     allow_outbound: bool,
-    sent: Vec<(i64, String)>,
+    sent: Vec<(i64, Option<i64>, String)>,
+    /// The thread the next `createForumTopic` returns; `None` refuses it as a
+    /// bot without the right to manage topics would be refused.
+    next_topic: Option<i64>,
+    created_topics: Vec<(i64, String)>,
 }
 
 struct ScriptedConnector {
@@ -148,14 +159,39 @@ impl Drop for PendingPoll<'_> {
 
 #[async_trait]
 impl TelegramConnector for ScriptedConnector {
-    async fn send_message(&self, chat_id: i64, text: &str) -> Result<(), ChannelError> {
+    async fn send_message(
+        &self,
+        chat_id: i64,
+        message_thread_id: Option<i64>,
+        text: &str,
+    ) -> Result<(), ChannelError> {
         let mut state = self.state.lock().unwrap();
         assert!(
             state.allow_outbound,
             "inbound protocol fixture must not send"
         );
-        state.sent.push((chat_id, text.to_string()));
+        state
+            .sent
+            .push((chat_id, message_thread_id, text.to_string()));
         Ok(())
+    }
+
+    async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i64, ChannelError> {
+        let mut state = self.state.lock().unwrap();
+        assert!(
+            state.allow_outbound,
+            "inbound protocol fixture must not create a topic"
+        );
+        let Some(thread) = state.next_topic else {
+            return Err(ChannelError::PermanentTransport(
+                "createForumTopic failed: status=400 Bad Request, error_code=Some(400), \
+                 description=Some(\"Bad Request: not enough rights to create a topic\")"
+                    .into(),
+            ));
+        };
+        state.next_topic = Some(thread + 1);
+        state.created_topics.push((chat_id, name.to_string()));
+        Ok(thread)
     }
 
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>, ChannelError> {
@@ -199,6 +235,23 @@ pub struct TelegramScriptedFixture {
 
 impl TelegramScriptedFixture {
     pub fn new(slug: &str, steps: Vec<TelegramPollStep>) -> Self {
+        Self::build(slug, steps, None)
+    }
+
+    /// The same fixture with a forum topic binding store attached.
+    pub fn with_topics(
+        slug: &str,
+        steps: Vec<TelegramPollStep>,
+        topics: Arc<dyn TopicBindings>,
+    ) -> Self {
+        Self::build(slug, steps, Some(topics))
+    }
+
+    fn build(
+        slug: &str,
+        steps: Vec<TelegramPollStep>,
+        topics: Option<Arc<dyn TopicBindings>>,
+    ) -> Self {
         let connector = Arc::new(ScriptedConnector {
             state: Mutex::new(ScriptedState {
                 steps: steps.into(),
@@ -208,6 +261,8 @@ impl TelegramScriptedFixture {
                 waker: None,
                 allow_outbound: false,
                 sent: Vec::new(),
+                next_topic: None,
+                created_topics: Vec::new(),
             }),
         });
         let config = TelegramChannelConfig {
@@ -217,11 +272,14 @@ impl TelegramScriptedFixture {
             maintainer_slug: slug.into(),
             ingest_namespace: "local".into(),
         };
-        let channel = Arc::new(TelegramChannel::with_connector(
-            config,
-            Box::new(connector.clone()),
-        ));
-        Self { channel, connector }
+        let mut channel = TelegramChannel::with_connector(config, Box::new(connector.clone()));
+        if let Some(topics) = topics {
+            channel = channel.with_topic_bindings(topics);
+        }
+        Self {
+            channel: Arc::new(channel),
+            connector,
+        }
     }
 
     pub fn channel(&self) -> Arc<TelegramChannel> {
@@ -253,7 +311,26 @@ impl TelegramScriptedFixture {
     }
 
     pub fn sent_messages(&self) -> Vec<(i64, String)> {
+        self.sent_in_threads()
+            .into_iter()
+            .map(|(chat, _, text)| (chat, text))
+            .collect()
+    }
+
+    /// Every sent message as `(chat_id, message_thread_id, text)`.
+    pub fn sent_in_threads(&self) -> Vec<(i64, Option<i64>, String)> {
         self.connector.state.lock().unwrap().sent.clone()
+    }
+
+    /// Let `createForumTopic` succeed, returning `first` and then the threads
+    /// after it. Until this is called every creation is refused.
+    pub fn create_topics_from(&self, first: i64) {
+        self.connector.state.lock().unwrap().next_topic = Some(first);
+    }
+
+    /// Every topic created, as `(chat_id, name)`.
+    pub fn created_topics(&self) -> Vec<(i64, String)> {
+        self.connector.state.lock().unwrap().created_topics.clone()
     }
 
     pub fn offsets(&self) -> (Option<i64>, Option<i64>) {

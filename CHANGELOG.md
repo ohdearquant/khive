@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read moves the same cursor, which is a high-water mark: a lower post left unread stays unread in
   the inbox but is no longer swept. `comm.thread` reads a topic by id or slug in number order and
   pages it with `after_number`.
+  writes cannot forge or change a post, and `comm.reply` and `comm.send` refuse a topic thread.
+- A Telegram send to `telegram:<chat>/<topic-slug>` goes to a forum topic of that chat. The first
+  send creates the topic, named by the title of the comm topic of that slug when one exists, and
+  binds it to the sending actor; later sends reuse it. When a comm topic of that slug exists, only
+  one of its current participants can cause that, and another sender's note fails with that
+  reason. A refused creation fails the note with Telegram's refusal and sends nothing, and a blank
+  title names the topic by its slug. A send retried after a failed binding binds the topic already
+  created for it. A message posted in a bound topic reaches the actor that bound it: in the thread
+  of the comm topic of that slug while that actor is one of its current participants, and with no
+  thread when no comm topic of that slug exists. When the comm topic exists and the binding actor
+  is not a participant, and in unbound topics and General, the default inbound actor receives it.
 - Rust channel adapters can implement `Channel::poll_page_with_interruption` to return a
   settled page and its interruption together in a `ChannelPollAttempt`. The default
   implementation delegates to `poll_page` (#6779).

@@ -218,6 +218,48 @@ async fn load_topic(
     row.as_ref().map(Topic::from_row).transpose()
 }
 
+/// The id and title of the topic `slug` names in `namespace`, for a channel that addresses a
+/// topic by slug rather than as a participant. `None` when no topic of that slug was opened there.
+pub(crate) async fn topic_ref_by_slug(
+    runtime: &KhiveRuntime,
+    namespace: &str,
+    slug: &str,
+) -> Result<Option<(String, String)>, RuntimeError> {
+    ensure_topic_schema(runtime).await?;
+    let mut reader = runtime
+        .sql()
+        .reader()
+        .await
+        .map_err(RuntimeError::Storage)?;
+    let row = reader
+        .query_row(statement(
+            khive_runtime::sql!("topic_select_by_slug"),
+            "comm_topic_select_by_slug",
+            vec![text(namespace), text(slug)],
+        ))
+        .await
+        .map_err(RuntimeError::Storage)?;
+    Ok(row
+        .as_ref()
+        .map(Topic::from_row)
+        .transpose()?
+        .map(|topic| (topic.id, topic.title)))
+}
+
+/// Whether `actor` is a current participant of the topic `topic_id`. A participant who left is
+/// not, and an id that names no topic has none.
+pub(crate) async fn topic_has_participant(
+    runtime: &KhiveRuntime,
+    topic_id: &str,
+    actor: &str,
+) -> Result<bool, RuntimeError> {
+    ensure_topic_schema(runtime).await?;
+    Ok(load_members(runtime, topic_id)
+        .await?
+        .iter()
+        .any(|member| member == actor))
+}
+
 async fn load_members(runtime: &KhiveRuntime, topic_id: &str) -> Result<Vec<String>, RuntimeError> {
     let mut reader = runtime
         .sql()
