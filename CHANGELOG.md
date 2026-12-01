@@ -252,6 +252,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A read-only stdio bridge refuses a plan request it cannot annotate, with the same read-only
   reason, where it would have panicked on a plan that is not a JSON object (#7058).
 - Concurrent `forms.load` calls create at most one form entity per revision in a namespace (#6863).
+- `forms.load` of a revision that is already loaded stakes the revision's claim when the form
+  holds none, as a revision loaded by 0.24.0 does, and still answers that it is already loaded
+  (#7093). A revision that 0.24.0 loaded and that is not loaded again keeps no claim: no read
+  stakes it.
 - Concurrent `forms.load`, `forms.add_item`, `forms.same` and `forms.split` calls give a wording to
   at most one field in a namespace. A field claims the key `forms/wording/<folded wording>` for its
   name and each alias when a forms write gives it that wording; a general field claims none. A

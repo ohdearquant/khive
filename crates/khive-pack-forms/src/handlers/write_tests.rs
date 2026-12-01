@@ -260,6 +260,115 @@ async fn a_load_that_loses_the_revision_claim_to_another_document_is_refused() {
     assert_eq!(latest.of_type(FIELD).len(), 1);
 }
 
+async fn revision_holder(ctx: &Ctx<'_>, key: &str) -> Option<String> {
+    ctx.runtime
+        .get_entity_by_key(
+            ctx.token,
+            "concept",
+            &form_revision_entity_key(key).expect("revision key"),
+        )
+        .await
+        .expect("key read")
+        .map(|holder| holder.id.to_string())
+}
+
+/// A revision written before forms claimed revision keys holds no claim.
+/// Loading it again answers already loaded and stakes the claim, so a load
+/// that read the namespace before the revision existed loses to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn loading_a_revision_that_holds_no_claim_stakes_it() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let empty = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+
+    let mut writes = Writes::new(ctx.token);
+    let unclaimed = writes
+        .create_entity(
+            FORM,
+            "Two loads at once",
+            None,
+            map([
+                ("form_id", json!("RACE-1")),
+                ("revision", json!("1")),
+                ("title", json!("Two loads at once")),
+                ("source_url", json!("https://forms.example/race-1.pdf")),
+                ("source_sha256", json!("2".repeat(64))),
+            ]),
+        )
+        .expect("form entity");
+    writes
+        .commit(ctx.runtime, ctx.registry, ctx.token)
+        .await
+        .expect("a revision without its claim");
+    assert_eq!(revision_holder(&ctx, "form:RACE-1@1").await, None);
+
+    let again = load(&ctx, json!({"document": document()}))
+        .await
+        .expect("the load answers");
+    assert_eq!(again["loaded"], false, "{again}");
+    assert_eq!(again["form"]["id"], json!(unclaimed.to_string()), "{again}");
+    assert_eq!(
+        revision_holder(&ctx, "form:RACE-1@1").await,
+        Some(unclaimed.to_string())
+    );
+
+    let raced = load_from(&ctx, json!({"document": document()}), empty)
+        .await
+        .expect("a load that read before the revision existed answers");
+    assert_eq!(raced["loaded"], false, "{raced}");
+    assert_eq!(raced["form"]["id"], json!(unclaimed.to_string()), "{raced}");
+
+    let twice = load(&ctx, json!({"document": document()}))
+        .await
+        .expect("a claimed revision loads as already loaded");
+    assert_eq!(twice["loaded"], false, "{twice}");
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert_eq!(latest.of_type(FORM).len(), 1);
+    assert_eq!(
+        revision_holder(&ctx, "form:RACE-1@1").await,
+        Some(unclaimed.to_string())
+    );
+}
+
+/// A revision with no claim loaded from another document is refused, and
+/// the refusal stakes no claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_document_under_an_unclaimed_revision_stakes_no_claim() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let mut writes = Writes::new(ctx.token);
+    writes
+        .create_entity(
+            FORM,
+            "Two loads at once",
+            None,
+            map([
+                ("form_id", json!("RACE-1")),
+                ("revision", json!("1")),
+                ("title", json!("Two loads at once")),
+                ("source_url", json!("https://forms.example/race-1.pdf")),
+                ("source_sha256", json!("2".repeat(64))),
+            ]),
+        )
+        .expect("form entity");
+    writes
+        .commit(ctx.runtime, ctx.registry, ctx.token)
+        .await
+        .expect("a revision without its claim");
+
+    let refused = load(&ctx, json!({"document": changed_document()}))
+        .await
+        .expect_err("another document under the revision");
+    assert_eq!(
+        refusal_reason(&refused).as_deref(),
+        Some("form_revision_source_mismatch"),
+        "{refused}"
+    );
+    assert_eq!(revision_holder(&ctx, "form:RACE-1@1").await, None);
+}
+
 const BENEFICIARY: &str = "beneficiary name";
 
 /// Two `forms.same` calls give one wording to two new fields. The one that

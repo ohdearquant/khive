@@ -1043,10 +1043,41 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;
     let source_sha256 = params::text(source, "sha256")?;
+    // `@` joins a form id to its revision in a form key and in every `form_id@revision` a
+    // caller writes, so an id or a revision holding one would read as another pair.
+    for (name, value) in [("form_id", &form_id), ("revision", &revision)] {
+        if value.contains('@') {
+            return Err(invalid(format!(
+                "form_key_separator: {name} \"{value}\" contains '@', which joins a form id to its revision"
+            )));
+        }
+    }
     let key = form_key(&form_id, &revision);
 
     if let Some(existing) = graph.form_by_key(&key) {
-        return loaded_revision(existing, &key, &source_sha256);
+        // Another document under a loaded revision is refused before anything is written.
+        let answer = loaded_revision(existing, &key, &source_sha256)?;
+        // A revision loaded before forms claimed its key holds no claim, so a
+        // concurrent load could still write it twice. This load stakes the
+        // claim on it; a claim the form already holds writes nothing, and one
+        // another form holds leaves the answer as it is.
+        let revision_key = form_revision_entity_key(&key)?;
+        let mut writes = Writes::new(ctx.token);
+        writes.add_key(existing.id, revision_key.clone());
+        match writes
+            .commit_tracking_key(
+                ctx.runtime,
+                ctx.registry,
+                ctx.token,
+                Some((existing.id, revision_key.as_str())),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(failure) if failure.tracked_key_held => {}
+            Err(failure) => return Err(failure.error),
+        }
+        return Ok(answer);
     }
 
     let mut writes = Writes::new(ctx.token);
