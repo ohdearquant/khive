@@ -834,6 +834,281 @@
       }
     },
     {
+      "row": "6894-4",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "LIEN-REGISTER",
+              "revision": "1",
+              "title": "Lien register",
+              "source": {
+                "url": "https://forms.example/LIEN-REGISTER.pdf",
+                "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+              },
+              "terms": {
+                "kinds": [
+                  "person"
+                ],
+                "roles": [
+                  "officer"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "officer",
+                  "kind": "person",
+                  "role": "officer"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "lien status",
+                  "definition": "The status of the parcel in the lien register.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Lien status",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "filled_by": "officer",
+                  "about": "officer",
+                  "field": "lien status"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "permit-lien-check",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "officer"
+                    }
+                  ],
+                  "requirements": [
+                    {
+                      "name": "lien-clear",
+                      "level": "soft",
+                      "resolved_by": "officer",
+                      "holds": [
+                        {
+                          "fact": {
+                            "field": "lien status",
+                            "equals": "clear"
+                          }
+                        }
+                      ],
+                      "max_age": {
+                        "lien status": "P30D"
+                      }
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "search the lien register",
+                      "by": "officer",
+                      "outcome": true,
+                      "produces": [
+                        {
+                          "field": "lien status",
+                          "class": "read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-lien-check"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "assign-officer",
+                "slot": "officer",
+                "identity": {
+                  "kind": "person",
+                  "key": "officer-1"
+                },
+                "observed_at": "2029-12-31T09:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "read-register",
+                "step": "search the lien register",
+                "observed_at": "2030-01-01T09:00:00Z"
+              },
+              {
+                "kind": "fact",
+                "key": "lien-clear-read",
+                "field": "lien status",
+                "value": "clear",
+                "observed_at": "2030-01-01T09:00:00Z"
+              },
+              {
+                "kind": "fact",
+                "key": "lien-encumbered-read",
+                "field": "lien status",
+                "value": "encumbered",
+                "observed_at": "2030-02-03T09:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                {
+                  "key": "assign-officer",
+                  "sequence": 1
+                },
+                {
+                  "key": "read-register",
+                  "sequence": 2
+                },
+                {
+                  "key": "lien-clear-read",
+                  "sequence": 3
+                },
+                {
+                  "key": "lien-encumbered-read",
+                  "sequence": 4
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2029-12-31T10:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "kind": "act_owed",
+                  "step": "search the lien register"
+                },
+                {
+                  "kind": "requirement_unknown",
+                  "requirement": "lien-clear",
+                  "looks_for": [
+                    {
+                      "field": "lien status"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-02T09:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "items": []
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-02-01T09:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "kind": "fact_stale",
+                  "requirement": "lien-clear",
+                  "field": "lien status",
+                  "observed_at": "2030-01-01T09:00:00.000000Z",
+                  "max_age": "P30D",
+                  "refreshed_by": [
+                    {
+                      "step": "search the lien register",
+                      "by": "officer"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-03-06T09:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "items": [
+                {
+                  "kind": "requirement_unmet",
+                  "requirement": "lien-clear",
+                  "cites": [
+                    4
+                  ]
+                },
+                {
+                  "kind": "fact_stale",
+                  "requirement": "lien-clear",
+                  "field": "lien status",
+                  "observed_at": "2030-02-03T09:00:00.000000Z",
+                  "max_age": "P30D",
+                  "refreshed_by": [
+                    {
+                      "step": "search the lien register",
+                      "by": "officer"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "row": "6894-8",
       "setup": [
         {
@@ -2390,11 +2665,6 @@
     }
   ],
   "waiting": [
-    {
-      "row": "6894-4",
-      "item": 4,
-      "reason": "Distinguish an old observed fact from an unknown requirement at the two requested as-of times."
-    },
     {
       "row": "6894-5",
       "item": 5,
