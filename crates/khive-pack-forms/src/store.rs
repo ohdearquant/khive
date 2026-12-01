@@ -8,7 +8,8 @@ use khive_changeset::{
     LinkOp, NoteCreateFields, Op, UpdateOp, UpdatePatch, UpdatePreimage,
 };
 use khive_runtime::{
-    AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError, VerbRegistry,
+    AtomicOpFailure, AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError,
+    VerbRegistry, ENTITY_KEY_ADD_HELD_LABEL,
 };
 use khive_storage::Entity;
 use khive_types::{EdgeRelation, EntityKind, Id128, Namespace, PropertyValue, Timestamp};
@@ -154,6 +155,14 @@ pub(crate) fn pending_premise(field: &str, value: Option<&str>) -> Value {
 /// The content key of one form revision.
 pub(crate) fn form_key(form_id: &str, revision: &str) -> String {
     format!("form:{form_id}@{revision}")
+}
+
+/// The ADR-221 claim for a form's checked content key.
+pub(crate) fn form_revision_entity_key(key: &str) -> Result<String, RuntimeError> {
+    let revision = key
+        .strip_prefix("form:")
+        .ok_or_else(|| invalid(format!("{key:?} is not a form revision key")))?;
+    Ok(format!("forms/form/{revision}"))
 }
 
 /// The content key of one document type.
@@ -667,6 +676,20 @@ pub(crate) struct Committed {
     pub(crate) index_warning: Option<String>,
 }
 
+pub(crate) struct CommitFailure {
+    pub(crate) error: RuntimeError,
+    pub(crate) tracked_key_held: bool,
+}
+
+impl From<RuntimeError> for CommitFailure {
+    fn from(error: RuntimeError) -> Self {
+        Self {
+            error,
+            tracked_key_held: false,
+        }
+    }
+}
+
 /// The staged operations of one forms write, committed together or not at all.
 pub(crate) struct Writes {
     namespace: Namespace,
@@ -823,6 +846,19 @@ impl Writes {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Committed, RuntimeError> {
+        self.commit_tracking_key(runtime, registry, token, None)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Keep the rollback reason for one caller-selected key claim.
+    pub(crate) async fn commit_tracking_key(
+        self,
+        runtime: &KhiveRuntime,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        tracked_key: Option<(Uuid, &str)>,
+    ) -> Result<Committed, CommitFailure> {
         if self.ops.is_empty() && self.keys.is_empty() {
             return Ok(Committed {
                 index_warning: None,
@@ -844,6 +880,7 @@ impl Writes {
                 })?
         };
         let at = chrono::Utc::now().timestamp_micros();
+        let mut tracked_guard = None;
         for (id, key) in &self.keys {
             plans.extend(khive_runtime::entity_key_add_plans(
                 self.namespace.as_str(),
@@ -852,15 +889,27 @@ impl Writes {
                 key,
                 at,
             )?);
+            if tracked_key == Some((*id, key.as_str())) {
+                // The final plan checks that this entity holds its claimed key.
+                tracked_guard = Some(plans.len() - 1);
+            }
         }
         match khive_runtime::run_atomic_unit(runtime.sql().as_ref(), plans).await {
-            Err(error) => Err(RuntimeError::Storage(error.0)),
+            Err(error) => Err(RuntimeError::Storage(error.0).into()),
             Ok(AtomicRunOutcome::RolledBack {
                 failed_op_index,
                 failure,
-            }) => Err(invalid(format!(
-                "the forms write rolled back at operation {failed_op_index} and wrote nothing: {failure}"
-            ))),
+            }) => Err(CommitFailure {
+                tracked_key_held: tracked_guard == Some(failed_op_index)
+                    && matches!(&failure, AtomicOpFailure::GuardFailed {
+                        statement_label: Some(label),
+                        observed: 0,
+                        ..
+                    } if label.as_str() == ENTITY_KEY_ADD_HELD_LABEL),
+                error: invalid(format!(
+                    "the forms write rolled back at operation {failed_op_index} and wrote nothing: {failure}"
+                )),
+            }),
             Ok(AtomicRunOutcome::Committed { post_commit }) => {
                 let index_warning =
                     khive_runtime::atomic_prepare::apply_post_commit_effects_with_report(
