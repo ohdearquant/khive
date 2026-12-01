@@ -1,4 +1,9 @@
-SELECT sequence, kind, caller_key, payload_digest, payload_bytes, observed_at_us, recorded_at_us
-FROM operation_records
-WHERE operation_id = ?1
-ORDER BY sequence
+SELECT r.sequence AS sequence, r.kind AS kind, r.caller_key AS caller_key,
+    r.payload_digest AS payload_digest, r.payload_bytes AS payload_bytes,
+    r.observed_at_us AS observed_at_us, r.recorded_at_us AS recorded_at_us,
+    a.recorded_by AS recorded_by
+FROM operation_records r
+LEFT JOIN operation_record_actors a
+    ON a.operation_id = r.operation_id AND a.sequence = r.sequence
+WHERE r.operation_id = ?1
+ORDER BY r.sequence

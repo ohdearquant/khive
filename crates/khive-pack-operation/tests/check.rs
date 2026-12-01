@@ -7,6 +7,7 @@ use khive_runtime::{
     runtime_error_value, DomainDisposition, KhiveRuntime, PackRegistry, RequestIdentity,
     RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
 };
+use khive_storage::{SqlStatement, SqlValue};
 use khive_types::Pack;
 use serde_json::{json, Value};
 
@@ -186,12 +187,31 @@ impl Store {
     }
 
     async fn record(&self, operation: &str, items: Value) {
+        self.record_as(site(), operation, items).await;
+    }
+
+    async fn record_as(&self, identity: RequestIdentity, operation: &str, items: Value) {
         self.call(
-            site(),
+            identity,
             "operation.record",
             json!({"operation": operation, "items": items}),
         )
         .await;
+    }
+
+    /// Removes the operation's actor rows, as a store from before ADR-222 Amendment 11 holds
+    /// none.
+    async fn forget_actors(&self, operation: &str) {
+        let mut writer = self._runtime.sql().writer().await.expect("sql writer");
+        for statement in [
+            SqlStatement::new("DROP TRIGGER operation_record_actors_no_delete", vec![]),
+            SqlStatement::new(
+                "DELETE FROM operation_record_actors WHERE operation_id = ?1",
+                vec![SqlValue::Text(operation.to_owned())],
+            ),
+        ] {
+            writer.execute(statement).await.expect("forget actor rows");
+        }
     }
 
     /// The findings of `operation.check` as of a day after every record, with `extra` params.
@@ -299,6 +319,59 @@ async fn an_eligibility_fact_before_consent_gives_one_finding_and_the_same_front
         assert_eq!(early[key], late[key], "{key}: {early} against {late}");
     }
     assert!(early.get("findings").is_none(), "{early}");
+}
+
+/// A finding names who recorded the fact and who recorded the act (ADR-222 A11.2).
+#[tokio::test]
+async fn a_finding_names_who_recorded_the_fact_and_who_recorded_the_act() {
+    let clerk = |actor: &str| RequestIdentity {
+        actor_id: Some(actor.to_owned()),
+        ..site()
+    };
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let operation = store.enrol().await;
+    store
+        .record_as(
+            clerk("clerk-x"),
+            &operation,
+            json!([eligible("eligible-1", 1)]),
+        )
+        .await;
+    store
+        .record_as(
+            clerk("clerk-y"),
+            &operation,
+            json!([act("consent-1", CONSENT, 2)]),
+        )
+        .await;
+    let findings = store.check(&operation, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(
+        findings[0]["fact"]["recorded_by"], "clerk-x",
+        "{findings:?}"
+    );
+    assert_eq!(findings[0]["act"]["recorded_by"], "clerk-y", "{findings:?}");
+}
+
+/// Records from before ADR-222 Amendment 11 have no actor row and are named by no one.
+#[tokio::test]
+async fn a_finding_over_records_with_no_actor_row_names_no_one() {
+    let store = Store::new().await;
+    store.define(study_type(after_consent())).await;
+    let operation = store.enrol().await;
+    store
+        .record(
+            &operation,
+            json!([eligible("eligible-1", 1), act("consent-1", CONSENT, 2)]),
+        )
+        .await;
+    store.forget_actors(&operation).await;
+    let findings = store.check(&operation, json!({})).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0]["fact"]["recorded_by"].is_null(), "{findings:?}");
+    assert!(findings[0]["act"]["recorded_by"].is_null(), "{findings:?}");
+    assert!(findings[0]["act"].is_object(), "{findings:?}");
 }
 
 #[tokio::test]
@@ -539,6 +612,16 @@ async fn check_over_a_type_is_refused_until_it_is_built() {
         message.starts_with("invalid input: operation.check: unknown parameter \"type\""),
         "{refused}"
     );
+}
+
+/// A call that names neither the operation nor a type is refused (ADR-222 A9.7).
+#[tokio::test]
+async fn check_naming_neither_operation_nor_type_is_refused() {
+    let store = Store::new().await;
+    let refused = store.refused(site(), "operation.check", json!({})).await;
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(message.starts_with("invalid input: "), "{refused}");
+    assert!(message.contains("operation"), "{refused}");
 }
 
 #[tokio::test]

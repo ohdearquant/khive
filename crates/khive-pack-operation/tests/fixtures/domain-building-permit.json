@@ -72,7 +72,8 @@
             "after": [
               "issue-zoning-certificate"
             ],
-            "document_type": "building-permit-application"
+            "document_type": "building-permit-application",
+            "documents_required": true
           },
           {
             "name": "issue-permit",
@@ -262,7 +263,15 @@
         "items": [
           {
             "kind": "act_blocked",
-            "step": "submit-application"
+            "step": "submit-application",
+            "documents_unmet": [
+              {
+                "document_type": "zoning-certificate",
+                "supplier": {
+                  "slot": "municipality"
+                }
+              }
+            ]
           },
           {
             "kind": "act_owed",
