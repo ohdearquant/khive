@@ -23,9 +23,9 @@ use crate::definition::{
     OperationType, Refusal, SourceOrder, StepType, Stored,
 };
 use crate::frontier::{
-    check_findings, check_operation, document_types_sought, evaluate, form_answers, missing_sought,
-    subjects_revision, Applied, FormCheck, Found, GroupBy, Identity, Payload, Places, Requiring,
-    RequiringLine,
+    check_operation, document_types_sought, evaluate, form_answers, missing_sought,
+    read_check_reply, subjects_revision, Applied, FormCheck, Found, GroupBy, Identity, Payload,
+    Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -1810,21 +1810,7 @@ impl OperationPack {
                 json!({ "forms": [id], "answers": answers, "namespace": namespace }),
             )
             .await?;
-            check.findings = reply["findings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|finding| {
-                    matches!(
-                        finding["kind"].as_str(),
-                        Some("missing" | "line_without_field")
-                    )
-                })
-                .cloned()
-                .collect();
-            check.requiring = reply["requiring"].as_array().cloned().unwrap_or_default();
-            check_findings(&check).map_err(RuntimeError::Internal)?;
-            check.not_asked = reply["lines_not_asked"].as_u64().unwrap_or(0);
+            read_check_reply(&mut check, &reply).map_err(RuntimeError::Internal)?;
             read.insert((form_id.to_owned(), revision.to_owned()));
             checks.push(check);
         }

@@ -1862,6 +1862,46 @@ pub(crate) fn subjects_revision<'a>(
     Ok((id, revision))
 }
 
+/// Reads the parts of a `forms.check` reply the frontier uses into `check` (A12.1, A12.4):
+/// the `missing` and `line_without_field` findings, the `requiring` listing and the
+/// `lines_not_asked` count. A reply whose `findings` or `requiring` is absent or not a list,
+/// whose `lines_not_asked` is absent or not a count, or with a `requiring` entry that does not
+/// say whether it is `asked`, is refused naming the key: read as empty, zero or asked, a check
+/// that did not run would read as one that found nothing. The kept findings then pass
+/// [`check_findings`].
+pub(crate) fn read_check_reply(check: &mut FormCheck, reply: &Value) -> Result<(), String> {
+    let of = format!("forms.check of {} revision {}", check.form, check.revision);
+    let list = |key: &str| {
+        reply[key]
+            .as_array()
+            .ok_or_else(|| format!("{of} gave no `{key}` list"))
+    };
+    let findings = list("findings")?;
+    let requiring = list("requiring")?;
+    let not_asked = reply["lines_not_asked"]
+        .as_u64()
+        .ok_or_else(|| format!("{of} gave no `lines_not_asked` count"))?;
+    if requiring
+        .iter()
+        .any(|entry| entry["asked"].as_bool().is_none())
+    {
+        return Err(format!("{of} listed a requiring line with no `asked` flag"));
+    }
+    check.findings = findings
+        .iter()
+        .filter(|finding| {
+            matches!(
+                finding["kind"].as_str(),
+                Some("missing" | "line_without_field")
+            )
+        })
+        .cloned()
+        .collect();
+    check.requiring = requiring.clone();
+    check.not_asked = not_asked;
+    check_findings(check)
+}
+
 /// Refuses a `forms.check` reply the frontier cannot read whole (A12.3, A12.4): a kept finding
 /// that names no printed line, a printed line with no id, a line the revision's outline does
 /// not print, or a requiring line with no line id. Each would otherwise be passed over, and a
@@ -2644,5 +2684,105 @@ mod reply_shape_tests {
             check_findings(&check(vec![], requiring)),
             Err(format!("{OF} listed a requiring line with no line id"))
         );
+    }
+
+    /// A `forms.check` reply with every part the frontier reads.
+    fn whole_reply() -> Value {
+        json!({
+            "findings": [
+                {"kind": "missing", "lines": [{"id": "line-1"}]},
+                {"kind": "rule_unmet", "form": "form-a"}
+            ],
+            "requiring": [{"line": "line-1", "asked": false}],
+            "lines_not_asked": 2
+        })
+    }
+
+    /// A whole reply with `key` given as `value`, or without `key` when `value` is none.
+    fn with(key: &str, value: Option<Value>) -> Value {
+        let mut reply = whole_reply();
+        let parts = reply.as_object_mut().expect("the reply is an object");
+        match value {
+            Some(value) => parts.insert(key.to_owned(), value),
+            None => parts.remove(key),
+        };
+        reply
+    }
+
+    /// `reply` read into a fresh check of form-a revision r1.
+    fn read(reply: &Value) -> Result<FormCheck, String> {
+        let mut read = check(vec![], vec![]);
+        read_check_reply(&mut read, reply).map(|()| read)
+    }
+
+    /// The control: a whole reply is read, its other findings passed over.
+    #[test]
+    fn a_whole_check_reply_is_read() {
+        let got = read(&whole_reply()).expect("a whole reply is read");
+        assert_eq!(
+            got.findings,
+            vec![json!({"kind": "missing", "lines": [{"id": "line-1"}]})]
+        );
+        assert_eq!(
+            got.requiring,
+            vec![json!({"line": "line-1", "asked": false})]
+        );
+        assert_eq!(got.not_asked, 2);
+        let mut empty = whole_reply();
+        empty["findings"] = json!([]);
+        empty["requiring"] = json!([]);
+        empty["lines_not_asked"] = json!(0);
+        assert!(
+            read(&empty).is_ok(),
+            "empty parts that are present are read"
+        );
+    }
+
+    #[test]
+    fn a_check_reply_with_no_findings_list_is_refused() {
+        for findings in [None, Some(json!({})), Some(json!("none"))] {
+            assert_eq!(
+                read(&with("findings", findings)).map(|_| ()),
+                Err(format!("{OF} gave no `findings` list"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_reply_with_no_requiring_list_is_refused() {
+        for requiring in [None, Some(json!({"line": "line-1"})), Some(json!(null))] {
+            assert_eq!(
+                read(&with("requiring", requiring)).map(|_| ()),
+                Err(format!("{OF} gave no `requiring` list"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_reply_with_no_lines_not_asked_count_is_refused() {
+        for count in [None, Some(json!("2")), Some(json!(-1)), Some(json!(1.5))] {
+            assert_eq!(
+                read(&with("lines_not_asked", count)).map(|_| ()),
+                Err(format!("{OF} gave no `lines_not_asked` count"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_requiring_entry_with_no_asked_flag_is_refused() {
+        for entry in [
+            json!({"line": "line-1"}),
+            json!({"line": "line-1", "asked": "yes"}),
+            json!({"line": "line-1", "asked": null}),
+        ] {
+            let reply = with(
+                "requiring",
+                Some(json!([{"line": "line-1", "asked": true}, entry])),
+            );
+            assert_eq!(
+                read(&reply).map(|_| ()),
+                Err(format!("{OF} listed a requiring line with no `asked` flag"))
+            );
+        }
     }
 }
