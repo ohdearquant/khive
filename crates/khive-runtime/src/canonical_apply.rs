@@ -491,16 +491,21 @@ pub async fn prepare_canonical_changeset(
                             )
                             .await?,
                         ),
-                        Some(Record::Note(row)) => Some(
-                            crate::atomic_prepare::prepare_delete_from_snapshot(
-                                runtime,
-                                &op_token,
-                                &args,
-                                None,
-                                Some(Resolved::Note(row)),
+                        Some(Record::Note(row)) => {
+                            registry
+                                .validate_note_delete_hook(runtime, &op_token, &row, delete.hard)
+                                .await?;
+                            Some(
+                                crate::atomic_prepare::prepare_delete_from_snapshot(
+                                    runtime,
+                                    &op_token,
+                                    &args,
+                                    None,
+                                    Some(Resolved::Note(row)),
+                                )
+                                .await?,
                             )
-                            .await?,
-                        ),
+                        }
                         Some(Record::Edge(row)) => Some(
                             crate::atomic_prepare::prepare_delete_edge(
                                 &op_token,

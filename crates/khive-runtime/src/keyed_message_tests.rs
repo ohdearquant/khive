@@ -41,7 +41,7 @@ async fn keyed_message_claim_refuses_its_physical_key_before_unkeyed_preparation
     );
     let result = create_keyed_message_pair_with_extra_statements(
         &runtime,
-        specs(&token),
+        specs(&token).into(),
         &physical,
         &[],
         vec![],

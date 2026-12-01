@@ -517,7 +517,7 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
             subject_column: "note_id",
         },
 
-        // The next eight are created by a pack, not by a migration, so a store
+        // The next nine are created by a pack, not by a migration, so a store
         // may not have them. Their rules live in `namespace_move_pack_tables.rs`.
         //
         // Readers of a task's audit rows key on `note_id` alone, so a transition
@@ -535,6 +535,12 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
         // to an `exec_runs` row of the same namespace and both take the same
         // branch, so the two tables always move or stay together.
         "exec_runs" | "exec_events" | "git_receipts" => NamespaceScopedAggregate,
+        // One row per forum topic, in the namespace it was opened in. Its posts
+        // are message notes and its member rows key on the topic id with no
+        // namespace of their own, so the row names no routed subject: a total
+        // single-target move carries it beside the messages and a partitioning
+        // move leaves it and reports it.
+        "comm_topic" => NamespaceScopedAggregate,
         // Authorization state. A row carried into a target would grant, or deny,
         // there what the target never decided, so no move carries either table.
         // The rows stay in the source and the move reports them.

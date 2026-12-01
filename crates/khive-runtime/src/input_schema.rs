@@ -63,6 +63,9 @@ pub fn json_schema_type(param_type: &str) -> Option<Value> {
         "array of string" => {
             json!({"type": "array", "items": {"type": "string"}})
         }
+        "array of integer" => {
+            json!({"type": "array", "items": {"type": "integer"}})
+        }
         "array of object" => {
             json!({"type": "array", "items": {"type": "object"}})
         }

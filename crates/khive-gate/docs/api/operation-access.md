@@ -148,6 +148,11 @@ transaction.
 Revision `domain-effects-v38` classifies `operation.check` as `Read`: it reads
 an operation's records and its pinned type and writes nothing.
 
+Revision `domain-effects-v39` classifies the three forum topic writers as
+`Write`. `comm.topic_open` creates a topic and writes its opening post,
+`comm.post` writes a numbered post to every current participant, and
+`comm.topic_members` changes a topic's participant list.
+
 | Exact name                        | Access | Surface    | Registration                                                                                            |
 | --------------------------------- | ------ | ---------- | ------------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs#L101)                              |
@@ -213,6 +218,7 @@ an operation's records and its pinned type and writes nothing.
 | `comm.inbox`                      | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L122)                              |
 | `comm.ingest`                     | Write  | Subhandler | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L379)                              |
 | `comm.mark_read`                  | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L271)                              |
+| `comm.post`                       | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs)                                   |
 | `comm.probe`                      | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L609)                              |
 | `comm.quiet`                      | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs)                                   |
 | `comm.read`                       | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L249)                              |
@@ -222,6 +228,8 @@ an operation's records and its pinned type and writes nothing.
 | `comm.suppression_list`           | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L65)                               |
 | `comm.suppression_remove`         | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L101)                              |
 | `comm.thread`                     | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L336)                              |
+| `comm.topic_members`              | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs)                                   |
+| `comm.topic_open`                 | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs)                                   |
 | `comm.transport_status`           | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L139)                              |
 | `comm.unread`                     | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L293)                              |
 | `comm.withheld_body`              | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L130)                              |

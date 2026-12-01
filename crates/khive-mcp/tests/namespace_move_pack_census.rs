@@ -44,6 +44,7 @@ async fn every_built_in_pack_table_has_a_move_disposition_or_an_exclusion() {
         "tool_grants",
         "gtd_lifecycle_audit",
         "knowledge_eval_runs",
+        "comm_topic",
     ] {
         assert!(
             inventory.tables.iter().any(|table| table.name == name),

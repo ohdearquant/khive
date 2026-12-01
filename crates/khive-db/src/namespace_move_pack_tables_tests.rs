@@ -118,6 +118,24 @@ const TOOL_GRANTS_DDL: &str = "CREATE TABLE tool_grants (\
     expires_at INTEGER, decision_note TEXT, registry_id TEXT, \
     definition_digest TEXT, invalidated_by_registry_id TEXT, invalidated_at INTEGER)";
 
+/// Copied from the comm pack's `topic_create.sql`. The member table keys on the
+/// topic id and has no namespace column, so the census never lists it.
+const COMM_TOPIC_DDL: &str = "CREATE TABLE IF NOT EXISTS comm_topic (\
+    id TEXT PRIMARY KEY NOT NULL, namespace TEXT NOT NULL, slug TEXT NOT NULL, \
+    title TEXT NOT NULL, opened_by TEXT NOT NULL, opened_at INTEGER NOT NULL, \
+    last_number INTEGER NOT NULL CHECK (last_number >= 1), \
+    member_revision INTEGER NOT NULL CHECK (member_revision >= 1), \
+    UNIQUE (namespace, slug))";
+
+fn topic(conn: &Connection, id: &str, namespace: &str, slug: &str) {
+    conn.execute(
+        "INSERT INTO comm_topic (id, namespace, slug, title, opened_by, opened_at, \
+         last_number, member_revision) VALUES (?1, ?2, ?3, 'Release', 'actor:a', 1, 1, 1)",
+        rusqlite::params![id, namespace, slug],
+    )
+    .expect("topic row");
+}
+
 const PACK_TABLES_DDL: [&str; 6] = [
     EXEC_RUNS_DDL,
     EXEC_RUNS_SESSION_SEQ_DDL,
@@ -373,6 +391,7 @@ fn pack_created_tables_are_classified_by_the_move() {
         GIT_RECEIPTS_DDL,
         TOOL_POLICY_DDL,
         TOOL_GRANTS_DDL,
+        COMM_TOPIC_DDL,
     ]);
     let census = namespace_census::census(&conn).expect("census");
     for (name, expected) in [
@@ -397,6 +416,7 @@ fn pack_created_tables_are_classified_by_the_move() {
         ("git_receipts", TableDisposition::NamespaceScopedAggregate),
         ("tool_policy", TableDisposition::LeaveBehind),
         ("tool_grants", TableDisposition::LeaveBehind),
+        ("comm_topic", TableDisposition::NamespaceScopedAggregate),
     ] {
         let table = census
             .tables
@@ -530,6 +550,71 @@ fn eval_runs_of_a_partitioning_move_stay_and_are_reported() {
     assert_eq!(counts.left_behind.get("knowledge_eval_runs"), Some(&1));
     assert!(!counts.rows.contains_key("knowledge_eval_runs"));
     assert_eq!(eval_namespace(&conn, "run-1"), "source");
+}
+
+#[test]
+fn topics_move_with_a_total_single_target_request() {
+    let conn = store(&[COMM_TOPIC_DDL]);
+    seed_note(&conn, "n1", "source", "observation");
+    topic(&conn, "topic-1", "source", "release");
+    topic(&conn, "topic-2", "elsewhere", "release");
+
+    let counts = move_namespace(&conn, &observation_request()).expect("a total single-target move");
+
+    assert_eq!(counts.rows.get("comm_topic"), Some(&1));
+    assert!(!counts.left_behind.contains_key("comm_topic"));
+    assert_eq!(ns(&conn, "comm_topic", "topic-1"), "target");
+    assert_eq!(ns(&conn, "comm_topic", "topic-2"), "elsewhere");
+}
+
+#[test]
+fn topics_of_a_partitioning_move_stay_and_are_reported() {
+    let conn = store(&[COMM_TOPIC_DDL]);
+    seed_note(&conn, "n1", "source", "observation");
+    seed_note(&conn, "n2", "source", "decision");
+    topic(&conn, "topic-1", "source", "release");
+
+    let counts = move_namespace(&conn, &partitioning_request()).expect("a partitioning move");
+
+    assert_eq!(counts.left_behind.get("comm_topic"), Some(&1));
+    assert!(!counts.rows.contains_key("comm_topic"));
+    assert_eq!(ns(&conn, "comm_topic", "topic-1"), "source");
+}
+
+/// A topic slug is unique per namespace, so a total move into a namespace that
+/// already has the slug is refused, and nothing moves.
+#[test]
+fn a_topic_whose_slug_is_taken_in_the_target_refuses_the_move() {
+    let conn = store(&[COMM_TOPIC_DDL]);
+    seed_note(&conn, "n1", "source", "observation");
+    topic(&conn, "topic-source", "source", "release");
+    topic(&conn, "topic-target", "target", "release");
+    let notes_before = image(&conn, "notes", "n1");
+
+    conn.execute_batch("SAVEPOINT move").expect("savepoint");
+    let outcome = move_namespace(&conn, &observation_request());
+    conn.execute_batch("ROLLBACK TO move").expect("rollback");
+    conn.execute_batch("RELEASE move").expect("release");
+
+    match outcome {
+        Err(MoveError::Collisions { collisions }) => {
+            assert!(
+                collisions.iter().any(|c| c.table == "comm_topic"),
+                "the pre-flight names the topic: {collisions:?}"
+            );
+        }
+        Err(MoveError::Sqlite(error)) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("comm_topic.namespace, comm_topic.slug"),
+                "the constraint raised it: {message}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(image(&conn, "notes", "n1"), notes_before);
+    assert_eq!(ns(&conn, "comm_topic", "topic-source"), "source");
+    assert_eq!(ns(&conn, "comm_topic", "topic-target"), "target");
 }
 
 #[test]

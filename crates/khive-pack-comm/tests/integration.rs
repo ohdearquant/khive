@@ -141,12 +141,12 @@ async fn pack_registered_message_notes_are_queryable_through_gql() {
 }
 
 #[test]
-fn comm_pack_declares_twenty_one_handlers() {
+fn comm_pack_declares_twenty_four_handlers() {
     assert_eq!(
         CommPack::HANDLERS.len(),
-        21,
-        "comm pack must declare 21 handlers: send, delivered, transport_status, inbox, read, \
-         mark_read, unread, reply, \
+        24,
+        "comm pack must declare 24 handlers: send, delivered, transport_status, inbox, read, \
+         mark_read, unread, reply, topic_open, post, topic_members, \
          thread, ingest, cleanup_expired_quarantine, heartbeat, health, quiet, probe, cursor_get, cursor_commit, \
          suppression_add, suppression_list, suppression_remove, withheld_body \
          (khive #1387, #1447, #449, #66)"
@@ -157,8 +157,15 @@ fn comm_pack_declares_twenty_one_handlers() {
             .iter()
             .filter(|handler| handler.visibility == Visibility::Verb)
             .count(),
-        16
+        19
     );
+    for topic_verb in ["comm.topic_open", "comm.post", "comm.topic_members"] {
+        let handler = CommPack::HANDLERS
+            .iter()
+            .find(|handler| handler.name == topic_verb)
+            .unwrap_or_else(|| panic!("{topic_verb} must be registered"));
+        assert_eq!(handler.visibility, Visibility::Verb, "{topic_verb}");
+    }
     let quiet = CommPack::HANDLERS
         .iter()
         .find(|handler| handler.name == "comm.quiet")
@@ -3631,7 +3638,31 @@ async fn comm_pack_exposes_non_empty_schema_plan() {
     refreshed_at INTEGER NOT NULL,
     remote_as_of TEXT NOT NULL CHECK (length(remote_as_of) > 0),
     remote_count INTEGER NOT NULL CHECK (remote_count >= 0)
-)"
+)",
+            "CREATE TABLE IF NOT EXISTS comm_topic (
+    id TEXT PRIMARY KEY NOT NULL,
+    namespace TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    opened_by TEXT NOT NULL,
+    opened_at INTEGER NOT NULL,
+    last_number INTEGER NOT NULL CHECK (last_number >= 1),
+    member_revision INTEGER NOT NULL CHECK (member_revision >= 1),
+    UNIQUE (namespace, slug)
+)",
+            "CREATE TABLE IF NOT EXISTS comm_topic_member (
+    topic_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    joined_at INTEGER NOT NULL,
+    joined_by TEXT NOT NULL,
+    left_at INTEGER,
+    left_by TEXT,
+    last_post_number INTEGER NOT NULL DEFAULT 0 CHECK (last_post_number >= 0),
+    seen_number INTEGER NOT NULL DEFAULT 0 CHECK (seen_number >= 0),
+    CHECK ((left_at IS NULL) = (left_by IS NULL))
+)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS comm_topic_member_current
+    ON comm_topic_member(topic_id, actor) WHERE left_at IS NULL"
         ]
     );
 }
@@ -3650,7 +3681,7 @@ async fn verb_registry_aggregates_comm_schema_plan() {
         .find(|p| p.pack == "comm")
         .expect("comm plan present");
     assert!(!comm_plan.is_empty(), "auxiliary schema stays pack-owned");
-    assert_eq!(comm_plan.statements.len(), 3);
+    assert_eq!(comm_plan.statements.len(), 6);
     let pack = CommPack::new(_rt);
     assert_eq!(
         comm_plan.statements,

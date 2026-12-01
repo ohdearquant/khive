@@ -189,6 +189,21 @@ impl VerbRegistry {
         Ok(())
     }
 
+    /// Run the owning kind's shared-note-delete validator, if it declares one.
+    pub async fn validate_note_delete_hook(
+        &self,
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        note: &khive_storage::Note,
+        hard: bool,
+    ) -> Result<(), RuntimeError> {
+        if let Some(hook) = self.find_kind_hook(&note.kind) {
+            hook.validate_note_delete(runtime, token, note, hard)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Run shared-link validators grouped by the owning source-note kind.
     ///
     /// Supplying the whole proposed batch lets a kind hook reject an invariant

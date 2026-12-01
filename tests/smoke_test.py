@@ -263,8 +263,8 @@ def main():
             f"pack_counts must sum to total: {verbs_result['pack_counts']} vs "
             f"{verbs_result['total']}"
         )
-        assert verbs_result["pack_counts"].get("comm") == 16, (
-            f"expected 16 public comm verbs: {verbs_result['pack_counts']}"
+        assert verbs_result["pack_counts"].get("comm") == 19, (
+            f"expected 19 public comm verbs: {verbs_result['pack_counts']}"
         )
         quiet_verbs = [v for v in verbs_result["verbs"] if v["verb"] == "comm.quiet"]
         assert len(quiet_verbs) == 1, (
@@ -342,10 +342,12 @@ def main():
         # task counts by status without task bodies; memory contributes
         # memory.apply_batch, checked and resumable memory rewrites (ADR-021).
         # comm.quiet requests bounded cooperative background deferral (ADR-103).
+        # comm contributes comm.topic_open, comm.post and comm.topic_members, the
+        # forum topic writers (ADR-040, forum topics amendment).
         # Update this number when the pack set or verb surface changes; a
         # silent drift here is the bug this assertion exists to catch.
-        assert verbs_result["total"] == 173, (
-            f"expected 173 user-facing verbs from the 14 default packs "
+        assert verbs_result["total"] == 176, (
+            f"expected 176 user-facing verbs from the 14 default packs "
             f"(session contributes 4 T1 verbs promoted to Visibility::Verb per "
             f"ADR-083 plus dependency-gated transcript search, stats and vacuum; "
             f"context is the 17th kg-substrate bare verb per ADR-089; "
@@ -377,6 +379,7 @@ def main():
             f"gtd contributes gtd.counts; "
             f"memory contributes memory.apply_batch; "
             f"comm.quiet is bounded cooperative background deferral; "
+            f"comm.topic_open, comm.post and comm.topic_members write forum topics; "
             f"got {verbs_result['total']}: {verbs_result}"
         )
         verb_names = [v["verb"] for v in verbs_result["verbs"]]

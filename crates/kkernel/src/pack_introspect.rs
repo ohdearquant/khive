@@ -295,6 +295,7 @@ mod tests {
         const DECLARED: &[&str] = &[
             "JSON value",
             "array",
+            "array of integer",
             "array of object",
             "array of string",
             "array of uuid",

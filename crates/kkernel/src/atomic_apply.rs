@@ -852,6 +852,28 @@ async fn prepare_one(
             )
             .await
             .map_err(anyhow::Error::new)?;
+            // The plan has resolved the target and checked its kind; the note's
+            // owning pack may still refuse the delete before anything is written.
+            let id = resolved
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw).ok());
+            if let Some(id) = id {
+                let target = runtime
+                    .resolve_by_id(token, id)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                if let Some(Resolved::Note(note)) = target {
+                    let hard = resolved
+                        .get("hard")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    registry
+                        .validate_note_delete_hook(runtime, token, &note, hard)
+                        .await
+                        .map_err(anyhow::Error::new)?;
+                }
+            }
             Ok((plan, resolved))
         }
         _ => {
