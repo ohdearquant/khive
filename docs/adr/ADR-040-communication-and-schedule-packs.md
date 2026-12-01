@@ -2099,6 +2099,9 @@ accepted.
 
 - `comm.reply` on any copy of a post is refused with `topic_post`, naming `comm.post`. A reply would
   otherwise write a pairwise message into the topic's thread that the other participants never see.
+  The same holds for a reply to any other message whose `thread_id` names a topic (generic `create`
+  can file a note in a topic's thread, though never as a post), because a reply keeps its parent's
+  thread.
 - `comm.send` with a `thread_id` that names a topic is refused the same way.
 - Forwarding (ADR-123, proposed) of a post copy, once it exists, creates a pairwise message outside
   the topic.
@@ -2205,8 +2208,8 @@ Acceptance requires these arms, each selecting at least one test and passing:
 8. A post with two attachments leaves two attachment rows on each copy.
 9. Generic update of any post copy, generic create with a `topic` property and generic delete of a
    post are refused. Each control that removes the corresponding hook check must fail its arm.
-10. `comm.reply` on a post copy and `comm.send` with a topic's `thread_id` are refused with
-    `topic_post`.
+10. `comm.reply` on a post copy or on any other message in a topic's thread, and `comm.send` with a
+    topic's `thread_id`, are refused with `topic_post`.
 11. A replay with the same `idempotency_key` returns the original number and writes nothing.
 12. A transport-addressed participant is refused with `topic_participant_not_local`, and a short
     hexadecimal prefix of a topic id is not accepted as `id`. A slug that parses as a UUID is refused
