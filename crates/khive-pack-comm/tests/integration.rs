@@ -141,12 +141,12 @@ async fn pack_registered_message_notes_are_queryable_through_gql() {
 }
 
 #[test]
-fn comm_pack_declares_twenty_four_handlers() {
+fn comm_pack_declares_twenty_five_handlers() {
     assert_eq!(
         CommPack::HANDLERS.len(),
-        24,
-        "comm pack must declare 24 handlers: send, delivered, transport_status, inbox, read, \
-         mark_read, unread, reply, topic_open, post, topic_members, \
+        25,
+        "comm pack must declare 25 handlers: send, delivered, transport_status, inbox, read, \
+         mark_read, unread, reply, topic_open, post, topic_members, topics, \
          thread, ingest, cleanup_expired_quarantine, heartbeat, health, quiet, probe, cursor_get, cursor_commit, \
          suppression_add, suppression_list, suppression_remove, withheld_body \
          (khive #1387, #1447, #449, #66)"
@@ -157,9 +157,14 @@ fn comm_pack_declares_twenty_four_handlers() {
             .iter()
             .filter(|handler| handler.visibility == Visibility::Verb)
             .count(),
-        19
+        20
     );
-    for topic_verb in ["comm.topic_open", "comm.post", "comm.topic_members"] {
+    for topic_verb in [
+        "comm.topic_open",
+        "comm.post",
+        "comm.topic_members",
+        "comm.topics",
+    ] {
         let handler = CommPack::HANDLERS
             .iter()
             .find(|handler| handler.name == topic_verb)
@@ -3662,7 +3667,27 @@ async fn comm_pack_exposes_non_empty_schema_plan() {
     CHECK ((left_at IS NULL) = (left_by IS NULL))
 )",
             "CREATE UNIQUE INDEX IF NOT EXISTS comm_topic_member_current
-    ON comm_topic_member(topic_id, actor) WHERE left_at IS NULL"
+    ON comm_topic_member(topic_id, actor) WHERE left_at IS NULL",
+            "-- Marking a forum post's inbound copy read moves the reader's current membership row to that
+-- post's number, in the statement that writes the mark. The trigger writes comm_topic_member and
+-- nothing else; it never writes notes.
+CREATE TRIGGER IF NOT EXISTS comm_topic_seen_on_mark
+AFTER UPDATE OF properties ON notes
+WHEN NEW.kind = 'message'
+    AND json_valid(OLD.properties)
+    AND json_valid(NEW.properties)
+    AND COALESCE(json_type(OLD.properties, '$.read'), '') <> 'true'
+    AND json_type(NEW.properties, '$.read') = 'true'
+    AND json_type(NEW.properties, '$.topic.id') = 'text'
+    AND json_extract(NEW.properties, '$.direction') = 'inbound'
+    AND json_type(NEW.properties, '$.topic.number') = 'integer'
+BEGIN
+    UPDATE comm_topic_member
+    SET seen_number = MAX(seen_number, json_extract(NEW.properties, '$.topic.number'))
+    WHERE topic_id = json_extract(NEW.properties, '$.topic.id')
+      AND actor = json_extract(NEW.properties, '$.to_actor')
+      AND left_at IS NULL;
+END"
         ]
     );
 }
@@ -3681,7 +3706,7 @@ async fn verb_registry_aggregates_comm_schema_plan() {
         .find(|p| p.pack == "comm")
         .expect("comm plan present");
     assert!(!comm_plan.is_empty(), "auxiliary schema stays pack-owned");
-    assert_eq!(comm_plan.statements.len(), 6);
+    assert_eq!(comm_plan.statements.len(), 7);
     let pack = CommPack::new(_rt);
     assert_eq!(
         comm_plan.statements,

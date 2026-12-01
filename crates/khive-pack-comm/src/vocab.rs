@@ -3,14 +3,26 @@
 use khive_types::{HandlerDef, IdResolutionMode, ParamDef, Visibility};
 
 /// The cursor is pack-owned; indexes on notes belong to core migration V52.
-pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 6] = [
+///
+/// A pack trigger on `notes` writes only the pack's own tables and never `notes`, so a store that
+/// does not load the pack has neither the trigger nor the tables it writes, and an update of
+/// `notes` there is unchanged. `comm_topic_seen_on_mark` is the one such trigger: it moves
+/// `comm_topic_member.seen_number` when a post's inbound copy is marked read.
+pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 7] = [
     COMM_CHANNEL_CURSOR_SCHEMA_STMT,
     COMM_SUPPRESSION_SCHEMA_STMT,
     COMM_SUPPRESSION_MIRROR_SCHEMA_STMT,
     COMM_TOPIC_SCHEMA_STMT,
     COMM_TOPIC_MEMBER_SCHEMA_STMT,
     COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
+    COMM_TOPIC_SEEN_ON_MARK_TRIGGER_STMT,
 ];
+
+/// Marking a forum post's inbound copy read moves the reader's current membership row to the
+/// post's number when that is higher, in the statement that writes the mark (ADR-040, forum topics
+/// amendment).
+pub(crate) const COMM_TOPIC_SEEN_ON_MARK_TRIGGER_STMT: &str =
+    khive_runtime::sql!("topic_seen_on_mark_trigger");
 
 /// One row per forum topic: its slug, title, opener, the number of its latest post and the
 /// revision of its member list (ADR-040, forum topics amendment).
@@ -107,7 +119,7 @@ const POST_CONTENT_PARAM: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub(crate) static COMM_HANDLERS: [HandlerDef; 24] = [
+pub(crate) static COMM_HANDLERS: [HandlerDef; 25] = [
     HandlerDef {
         name: "comm.suppression_add",
         description: "Add a suppression entry for an email address, exact domain, or recipient key. Address values are normalized with the shared email recipient normalizer; domain values are ASCII-lowercased and match that domain only.",
@@ -619,6 +631,35 @@ pub(crate) static COMM_HANDLERS: [HandlerDef; 24] = [
         ],
     },
     HandlerDef {
+        name: "comm.topics",
+        description: "Sweep the caller's forum topics: for each topic where the caller is a current participant, the posts by other participants numbered above the caller's `seen_number`, oldest first, with has_more. Always reports `enumerated` (topics where the caller is a participant) and `with_posts`. With ack=true, each topic's `seen_number` moves to the highest number the call returned for it; marking a post's inbound copy read also moves it.",
+        visibility: Visibility::Verb,
+        category: khive_types::VerbCategory::Declaration,
+        params: &[
+            ParamDef {
+                name: "limit",
+                param_type: "integer",
+                required: false,
+                description: "Posts per topic, 1 to 200. Default 20. A post beyond the limit is returned by the next sweep.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "tag",
+                param_type: "string",
+                required: false,
+                description: "Return only posts carrying this tag: decision, question or ask. Not accepted with ack=true (topic_ack_with_tag).",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "ack",
+                param_type: "boolean",
+                required: false,
+                description: "Acknowledge what this call returns: each topic's `seen_number` moves to the highest post number returned for it, and never backwards. Default false.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+        ],
+    },
+    HandlerDef {
         name: "comm.thread",
         description: "Fetch all messages in a conversation thread without marking them read, ordered chronologically.",
         visibility: Visibility::Verb,
@@ -635,7 +676,14 @@ pub(crate) static COMM_HANDLERS: [HandlerDef; 24] = [
                 name: "id",
                 param_type: "string",
                 required: true,
-                description: "Thread root: short 8-char prefix or full UUID of the originating message.",
+                description: "Thread root: short 8-char prefix or full UUID of the originating message. A forum topic's full UUID or slug reads the topic: every post's outbound copy in number order, for a current participant only, with the topic's slug, title, participants and last_number.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "after_number",
+                param_type: "integer",
+                required: false,
+                description: "Forum topics only: return posts numbered above this value (0 or more). A conversation thread refuses it; a topic refuses `after` and order=\"desc\".",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {

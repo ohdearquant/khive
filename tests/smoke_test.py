@@ -343,11 +343,12 @@ def main():
         # memory.apply_batch, checked and resumable memory rewrites (ADR-021).
         # comm.quiet requests bounded cooperative background deferral (ADR-103).
         # comm contributes comm.topic_open, comm.post and comm.topic_members, the
-        # forum topic writers (ADR-040, forum topics amendment).
+        # forum topic writers, and comm.topics, the sweep over a caller's topics
+        # (ADR-040, forum topics amendment).
         # Update this number when the pack set or verb surface changes; a
         # silent drift here is the bug this assertion exists to catch.
-        assert verbs_result["total"] == 176, (
-            f"expected 176 user-facing verbs from the 14 default packs "
+        assert verbs_result["total"] == 177, (
+            f"expected 177 user-facing verbs from the 14 default packs "
             f"(session contributes 4 T1 verbs promoted to Visibility::Verb per "
             f"ADR-083 plus dependency-gated transcript search, stats and vacuum; "
             f"context is the 17th kg-substrate bare verb per ADR-089; "

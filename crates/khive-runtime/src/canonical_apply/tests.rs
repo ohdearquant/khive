@@ -2721,3 +2721,155 @@ async fn canonical_relation_update_to_supersedes_refuses_a_target_moved_before_t
     let edge = rt.get_edge(&token, edge_id).await.unwrap().unwrap();
     assert_eq!(edge.relation, EdgeRelation::Supports);
 }
+
+mod note_delete_hook {
+    use super::*;
+    use async_trait::async_trait;
+    use khive_types::{HandlerDef, Pack};
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    /// Refuses the delete of a `frozen_note` whose properties hold `frozen: true`.
+    #[derive(Debug, Default)]
+    struct FrozenHook;
+
+    #[async_trait]
+    impl crate::KindHook for FrozenHook {
+        async fn prepare_create(
+            &self,
+            _runtime: &KhiveRuntime,
+            _args: &mut Value,
+        ) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+
+        async fn validate_note_delete(
+            &self,
+            _runtime: &KhiveRuntime,
+            _token: &NamespaceToken,
+            note: &khive_storage::Note,
+            _hard: bool,
+        ) -> Result<(), RuntimeError> {
+            if note
+                .properties
+                .as_ref()
+                .and_then(|stored| stored.get("frozen"))
+                == Some(&Value::Bool(true))
+            {
+                return Err(RuntimeError::InvalidInput(
+                    "frozen notes are not deleted".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    struct FrozenPack;
+
+    impl Pack for FrozenPack {
+        const NAME: &'static str = "frozen-probe";
+        const NOTE_KINDS: &'static [&'static str] = &["frozen_note"];
+        const ENTITY_KINDS: &'static [&'static str] = &[];
+        const HANDLERS: &'static [HandlerDef] = &[];
+    }
+
+    #[async_trait]
+    impl crate::pack::PackRuntime for FrozenPack {
+        fn name(&self) -> &str {
+            Self::NAME
+        }
+        fn note_kinds(&self) -> &'static [&'static str] {
+            Self::NOTE_KINDS
+        }
+        fn entity_kinds(&self) -> &'static [&'static str] {
+            Self::ENTITY_KINDS
+        }
+        fn handlers(&self) -> &'static [HandlerDef] {
+            Self::HANDLERS
+        }
+        fn kind_hook(&self, kind: &str) -> Option<Arc<dyn crate::KindHook>> {
+            (kind == "frozen_note").then(|| Arc::new(FrozenHook) as Arc<dyn crate::KindHook>)
+        }
+        async fn dispatch(
+            &self,
+            verb: &str,
+            _params: Value,
+            _registry: &VerbRegistry,
+            _token: &NamespaceToken,
+        ) -> Result<Value, RuntimeError> {
+            Err(RuntimeError::InvalidInput(format!(
+                "FrozenPack has no verbs: {verb}"
+            )))
+        }
+    }
+
+    async fn seed(rt: &KhiveRuntime, token: &NamespaceToken, frozen: bool) -> Note {
+        let mut note = Note::new("local", "frozen_note", "body");
+        note.properties = Some(serde_json::json!({ "frozen": frozen }));
+        rt.notes(token)
+            .unwrap()
+            .upsert_note(note.clone())
+            .await
+            .unwrap();
+        note
+    }
+
+    fn delete(note: &Note, hard: bool) -> Op {
+        Op::Delete(DeleteOp {
+            target_id: id128(note.id),
+            hard,
+            preimage: DeletePreimage::Note(Box::new(projection::note(note).unwrap())),
+        })
+    }
+
+    /// A canonical note delete asks the note's owning kind before it plans: the hook refuses a
+    /// frozen note, soft or hard, and accepts another, whose plan then commits.
+    #[tokio::test]
+    async fn a_note_delete_runs_the_owning_kind_hook() {
+        let f = fixture();
+        let rt = &f.runtime;
+        let token = rt.authorize(Namespace::local()).unwrap();
+        let mut builder = crate::VerbRegistryBuilder::new();
+        builder.register(FrozenPack);
+        let registry = builder.build().unwrap();
+        for hard in [false, true] {
+            let frozen = seed(rt, &token, true).await;
+            let refused = prepare_canonical_changeset(
+                rt,
+                &registry,
+                &token,
+                &changeset(vec![delete(&frozen, hard)]),
+            )
+            .await
+            .expect_err("the hook refuses a frozen note");
+            assert!(
+                format!("{refused:?}").contains("frozen notes are not deleted"),
+                "{refused:?}"
+            );
+            let kept = rt
+                .notes(&token)
+                .unwrap()
+                .get_note(frozen.id)
+                .await
+                .unwrap()
+                .expect("the frozen note stays");
+            assert!(kept.deleted_at.is_none());
+
+            let open = seed(rt, &token, false).await;
+            let plans = prepare_canonical_changeset(
+                rt,
+                &registry,
+                &token,
+                &changeset(vec![delete(&open, hard)]),
+            )
+            .await
+            .expect("the hook accepts a note that is not frozen");
+            assert!(matches!(
+                crate::run_atomic_unit(rt.sql().as_ref(), plans)
+                    .await
+                    .unwrap(),
+                crate::AtomicRunOutcome::Committed { .. }
+            ));
+        }
+    }
+}

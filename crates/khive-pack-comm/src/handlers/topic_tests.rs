@@ -804,8 +804,8 @@ async fn a_re_added_actor_starts_a_new_row_at_zero() {
         scalar(&alice.runtime, row("last_post_number", true)).await,
         2
     );
-    // No verb in this unit advances seen_number, so the earlier span's acknowledgement is written
-    // directly.
+    // The earlier span's acknowledgement is written directly, so this test reads the member rows
+    // alone.
     alice
         .runtime
         .sql()
@@ -936,3 +936,6 @@ async fn the_opener_stays_and_the_participant_cap_holds() {
         "`remove` takes at most 64 distinct labels",
     );
 }
+
+#[path = "topic_read_tests.rs"]
+mod read_tests;

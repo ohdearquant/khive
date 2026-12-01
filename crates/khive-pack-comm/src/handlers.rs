@@ -1,6 +1,6 @@
 //! Verb handler implementations for the comm pack.
 //!
-//! Nineteen public comm verbs query or change communication and process-control state.
+//! Twenty public comm verbs query or change communication and process-control state.
 //! Message-specific metadata lives
 //! in the `properties` JSON column; `content` is the message body.
 
@@ -63,7 +63,7 @@ mod withheld_body;
 pub use probe_cursor::PROBE_SQL;
 pub(crate) use probe_cursor::{handle_cursor_commit, handle_cursor_get, handle_probe};
 pub(crate) use thread::handle_thread;
-pub(crate) use topic::{handle_post, handle_topic_members, handle_topic_open};
+pub(crate) use topic::{handle_post, handle_topic_members, handle_topic_open, handle_topics};
 
 #[cfg(test)]
 use health::channel_stalled;

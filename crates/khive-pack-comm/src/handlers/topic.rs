@@ -148,8 +148,8 @@ fn over_cap(verb: &str) -> RuntimeError {
     ))
 }
 
-/// The topic tables are created by the comm schema plan; creating them here as well keeps a
-/// composition that has not applied the plan from failing on the first topic verb.
+/// The topic tables and the mark trigger are created by the comm schema plan; creating them here
+/// as well keeps a composition that has not applied the plan from failing on the first topic verb.
 async fn ensure_topic_schema(runtime: &KhiveRuntime) -> Result<(), RuntimeError> {
     let sql = runtime.sql();
     let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
@@ -157,6 +157,7 @@ async fn ensure_topic_schema(runtime: &KhiveRuntime) -> Result<(), RuntimeError>
         crate::vocab::COMM_TOPIC_SCHEMA_STMT,
         crate::vocab::COMM_TOPIC_MEMBER_SCHEMA_STMT,
         crate::vocab::COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
+        crate::vocab::COMM_TOPIC_SEEN_ON_MARK_TRIGGER_STMT,
     ] {
         writer
             .execute_script(create.to_string())
@@ -1137,6 +1138,10 @@ pub(crate) async fn handle_topic_members(
     }
     Err(topic_busy(VERB))
 }
+
+#[path = "topic_read.rs"]
+mod read;
+pub(crate) use read::{handle_topics, topic_thread};
 
 #[cfg(test)]
 #[path = "topic_tests.rs"]
