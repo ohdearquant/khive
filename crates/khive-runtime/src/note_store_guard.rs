@@ -215,6 +215,59 @@ fn reject_existing_secret_gate_property(
     Ok(())
 }
 
+/// The checks a property patch of existing notes makes before anything is written: the target
+/// path, then web receipt provenance and an existing secret-gate property on each target in `ids`.
+/// Each target is read once, and a web receipt refusal outranks a secret-gate refusal anywhere in
+/// `ids`.
+pub(crate) async fn check_property_patch_targets(
+    store: &dyn NoteStore,
+    ids: &[Uuid],
+    json_path: &str,
+    operation: &'static str,
+) -> StorageResult<()> {
+    reject_reserved_patch_target(json_path, operation)?;
+    // Policy checks include tombstones and keep input order. Hold a secret
+    // refusal until every window has been checked for web provenance.
+    let mut secret_gate_refusal = None;
+    for window in ids.chunks(128) {
+        match store.get_notes_batch_including_deleted(window).await {
+            Ok(notes) => {
+                let notes: HashMap<Uuid, Note> =
+                    notes.into_iter().map(|note| (note.id, note)).collect();
+                for id in window {
+                    let existing = notes.get(id);
+                    if existing.is_some_and(has_web_receipt_provenance) {
+                        return Err(web_receipt_write_refused(operation));
+                    }
+                    if secret_gate_refusal.is_none() {
+                        secret_gate_refusal =
+                            reject_existing_secret_gate_property(existing, operation).err();
+                    }
+                }
+            }
+            Err(_) => {
+                // A later malformed row can fail batch decoding before an
+                // earlier policy refusal. Replay this window in input order.
+                for id in window {
+                    let existing = store.get_note_including_deleted(*id).await?;
+                    let existing = existing.as_ref();
+                    if existing.is_some_and(has_web_receipt_provenance) {
+                        return Err(web_receipt_write_refused(operation));
+                    }
+                    if secret_gate_refusal.is_none() {
+                        secret_gate_refusal =
+                            reject_existing_secret_gate_property(existing, operation).err();
+                    }
+                }
+            }
+        }
+    }
+    match secret_gate_refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 fn reject_changed_identity_properties(
     existing: &Note,
     properties: Option<&Value>,
@@ -524,52 +577,13 @@ impl NoteStore for PolicyEnforcingNoteStore {
         value: Value,
         updated_at: i64,
     ) -> StorageResult<()> {
-        reject_reserved_patch_target(json_path, "patch_note_property_atomic")?;
-        // Policy checks include tombstones and keep input order. Hold a secret
-        // refusal until every window has been checked for web provenance.
-        let mut secret_gate_refusal = None;
-        for window in ids.chunks(128) {
-            match self.inner.get_notes_batch_including_deleted(window).await {
-                Ok(notes) => {
-                    let notes: HashMap<Uuid, Note> =
-                        notes.into_iter().map(|note| (note.id, note)).collect();
-                    for id in window {
-                        let existing = notes.get(id);
-                        if existing.is_some_and(has_web_receipt_provenance) {
-                            return Err(web_receipt_write_refused("patch_note_property_atomic"));
-                        }
-                        if secret_gate_refusal.is_none() {
-                            secret_gate_refusal = reject_existing_secret_gate_property(
-                                existing,
-                                "patch_note_property_atomic",
-                            )
-                            .err();
-                        }
-                    }
-                }
-                Err(_) => {
-                    // A later malformed row can fail batch decoding before an
-                    // earlier policy refusal. Replay this window in input order.
-                    for id in window {
-                        let existing = self.inner.get_note_including_deleted(*id).await?;
-                        let existing = existing.as_ref();
-                        if existing.is_some_and(has_web_receipt_provenance) {
-                            return Err(web_receipt_write_refused("patch_note_property_atomic"));
-                        }
-                        if secret_gate_refusal.is_none() {
-                            secret_gate_refusal = reject_existing_secret_gate_property(
-                                existing,
-                                "patch_note_property_atomic",
-                            )
-                            .err();
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(refusal) = secret_gate_refusal {
-            return Err(refusal);
-        }
+        check_property_patch_targets(
+            self.inner.as_ref(),
+            &ids,
+            json_path,
+            "patch_note_property_atomic",
+        )
+        .await?;
         self.inner
             .patch_note_property_atomic(ids, namespace, filter, json_path, value, updated_at)
             .await

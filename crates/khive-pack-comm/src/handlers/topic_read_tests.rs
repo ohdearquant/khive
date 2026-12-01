@@ -1,5 +1,5 @@
-//! The forum topic reads: `comm.thread` on a topic, the `comm.topics` sweep, and the mark trigger
-//! that moves a reader's `seen_number` when it marks a post's inbound copy read.
+//! The forum topic reads: `comm.thread` on a topic, the `comm.topics` sweep, and the mark that moves
+//! a reader's `seen_number` when it marks a post's inbound copy read.
 
 use super::*;
 
@@ -89,16 +89,6 @@ async fn execute(runtime: &KhiveRuntime, sql: String) {
         })
         .await
         .unwrap();
-}
-
-async fn trigger_rows(runtime: &KhiveRuntime) -> i64 {
-    scalar(
-        runtime,
-        "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' \
-         AND name = 'comm_topic_seen_on_mark'"
-            .to_string(),
-    )
-    .await
 }
 
 #[tokio::test]
@@ -487,33 +477,130 @@ async fn a_mark_by_an_actor_that_left_changes_no_membership_row() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-async fn without_the_mark_trigger_a_mark_leaves_seen_number() {
+async fn a_read_patch_outside_the_mark_moves_no_seen_number() {
     let [alice, bob, _carol, _dave] = forum();
     let topic_id = id_of(&open(&alice, "release", &["actor:bob"]).await);
     assert_eq!(post(&alice, &topic_id, "two").await, 2);
-    assert_eq!(trigger_rows(&alice.runtime).await, 1);
+    let copy: Uuid = copy_of(&bob, &topic_id, 2).await.parse().unwrap();
 
-    // Control: with the trigger dropped, the mark that moves seen_number to 2 moves nothing, and
-    // the sweep still returns the posts the mark covered.
-    execute(
-        &alice.runtime,
-        "DROP TRIGGER comm_topic_seen_on_mark".to_string(),
-    )
-    .await;
-    assert_eq!(trigger_rows(&alice.runtime).await, 0);
-    bob.call(
-        "comm.read",
-        json!({"id": copy_of(&bob, &topic_id, 2).await}),
-    )
-    .await
-    .unwrap();
+    // Control: the store's own patch of the read flag is not the mark, and nothing on `notes`
+    // turns it into one, so seen_number stays and the sweep still returns the post.
+    let token = bob.token();
+    let patched = bob
+        .runtime
+        .notes(&token)
+        .unwrap()
+        .try_patch_note_property(
+            copy,
+            "local",
+            &crate::handlers::read_marking::read_recheck_filter(&token),
+            "$.read",
+            json!(true),
+            Utc::now().timestamp_micros(),
+        )
+        .await
+        .unwrap();
+    assert!(patched);
     assert_eq!(seen(&bob, &topic_id, "actor:bob").await, 0);
     assert_eq!(swept(&sweep(&bob, json!({})).await, &topic_id), vec![1, 2]);
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-async fn a_store_that_never_loaded_comm_has_no_topic_trigger() {
+async fn a_mark_whose_patch_changes_no_row_keeps_seen_number() {
+    let [alice, bob, _carol, _dave] = forum();
+    let topic_id = id_of(&open(&alice, "release", &["actor:bob"]).await);
+    assert_eq!(post(&alice, &topic_id, "two").await, 2);
+    let copy: Uuid = copy_of(&bob, &topic_id, 2).await.parse().unwrap();
+    let token = bob.token();
+    let note = bob
+        .runtime
+        .notes(&token)
+        .unwrap()
+        .get_note(copy)
+        .await
+        .unwrap()
+        .expect("the copy");
+    let seen_statement = crate::handlers::read_marking::topic_seen_statement(&token, copy, &note)
+        .expect("a post's inbound copy");
+
+    // The seen statement would change one row here; the patch changes none, so the unit rolls
+    // back and seen_number reads as before.
+    let outcome = bob
+        .runtime
+        .patch_note_property_with_statements(
+            &token,
+            vec![copy],
+            &NoteFilter {
+                kind: Some("task".to_string()),
+                ..Default::default()
+            },
+            "$.read",
+            json!(true),
+            Utc::now().timestamp_micros(),
+            vec![seen_statement.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        khive_runtime::NotePatchOutcome::NotApplied { id: copy, rows: 0 }
+    );
+    assert_eq!(seen(&bob, &topic_id, "actor:bob").await, 0);
+    assert_eq!(swept(&sweep(&bob, json!({})).await, &topic_id), vec![1, 2]);
+
+    // Control: the same statement on its own changes that one row.
+    let rows = bob
+        .runtime
+        .sql()
+        .writer()
+        .await
+        .unwrap()
+        .execute(seen_statement)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(seen(&bob, &topic_id, "actor:bob").await, 2);
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_copy_numbered_past_the_topic_moves_no_seen_number() {
+    let [alice, bob, _carol, _dave] = forum();
+    let topic_id = id_of(&open(&alice, "release", &["actor:bob"]).await);
+    assert_eq!(post(&alice, &topic_id, "two").await, 2);
+    let copy = copy_of(&bob, &topic_id, 2).await;
+    execute(
+        &bob.runtime,
+        format!(
+            "UPDATE notes SET properties = json_set(properties, '$.topic.number', 9) \
+             WHERE id = '{copy}'"
+        ),
+    )
+    .await;
+
+    // The topic has reached post 2, so a copy that names post 9 is marked read and moves nothing.
+    bob.call("comm.read", json!({"id": copy})).await.unwrap();
+    let marked = inbox(&bob).await;
+    let row = marked["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["full_id"] == copy.as_str())
+        .expect("the marked copy");
+    assert_eq!(row["read"], true, "{row}");
+    assert_eq!(seen(&bob, &topic_id, "actor:bob").await, 0);
+
+    // Control: a post the topic has reached still moves it.
+    assert_eq!(post(&alice, &topic_id, "three").await, 3);
+    let three = copy_of(&bob, &topic_id, 3).await;
+    bob.call("comm.read", json!({"id": three})).await.unwrap();
+    assert_eq!(seen(&bob, &topic_id, "actor:bob").await, 3);
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_store_that_never_loaded_comm_has_no_topic_tables() {
     let backend = khive_db::StorageBackend::memory().expect("in-memory backend");
     backend.pool().run_migrations().expect("migrations");
     let runtime = KhiveRuntime::from_backend(
@@ -535,7 +622,7 @@ async fn a_store_that_never_loaded_comm_has_no_topic_trigger() {
         scalar(
             &runtime,
             "SELECT count(*) FROM sqlite_master WHERE name IN \
-             ('comm_topic', 'comm_topic_member', 'comm_topic_seen_on_mark')"
+             ('comm_topic', 'comm_topic_member', 'comm_topic_member_current')"
                 .to_string(),
         )
         .await,
@@ -600,13 +687,12 @@ async fn a_store_that_never_loaded_comm_has_no_topic_trigger() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-async fn the_comm_schema_plan_applies_twice_and_keeps_one_trigger() {
+async fn the_comm_schema_plan_applies_twice() {
     let [alice, bob, _carol, _dave] = forum();
     ensure_topic_schema(&alice.runtime).await.expect("first");
     ensure_topic_schema(&alice.runtime).await.expect("second");
     alice.registry.apply_schema_plans(alice.runtime.backend());
     alice.registry.apply_schema_plans(alice.runtime.backend());
-    assert_eq!(trigger_rows(&alice.runtime).await, 1);
 
     let topic_id = id_of(&open(&alice, "release", &["actor:bob"]).await);
     bob.call(
@@ -616,22 +702,6 @@ async fn the_comm_schema_plan_applies_twice_and_keeps_one_trigger() {
     .await
     .unwrap();
     assert_eq!(seen(&bob, &topic_id, "actor:bob").await, 1);
-}
-
-#[tokio::test]
-#[serial_test::serial(config_ledger)]
-async fn a_store_with_the_topic_tables_and_no_trigger_gets_the_trigger() {
-    let [alice, _bob, _carol, _dave] = forum();
-    for create in [
-        crate::vocab::COMM_TOPIC_SCHEMA_STMT,
-        crate::vocab::COMM_TOPIC_MEMBER_SCHEMA_STMT,
-        crate::vocab::COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
-    ] {
-        execute(&alice.runtime, create.to_string()).await;
-    }
-    assert_eq!(trigger_rows(&alice.runtime).await, 0);
-    ensure_topic_schema(&alice.runtime).await.unwrap();
-    assert_eq!(trigger_rows(&alice.runtime).await, 1);
 }
 
 #[tokio::test]

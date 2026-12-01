@@ -49,9 +49,9 @@ Key design decisions from ADR-040:
   `idx_comm_message_outbound_ref`, independently of pack loading. The pack's `schema_plan()`
   holds only its pack-owned tables, `comm_channel_cursor`, `comm_suppression`,
   `comm_suppression_mirror`, `comm_topic` and `comm_topic_member`, the unique index that
-  keeps one current membership row per actor and topic, and the `comm_topic_seen_on_mark`
-  trigger on `notes`. The trigger moves a reader's `seen_number` when it marks a post's inbound
-  copy read, and it writes `comm_topic_member` only. The partial indexes use
+  keeps one current membership row per actor and topic. The plan puts nothing on `notes`: a
+  reader's `seen_number` moves when `comm.read` or `comm.mark_read` marks a post's inbound copy
+  read, in the same atomic unit as the mark. The partial indexes use
   `WHERE deleted_at IS NULL` rather than `WHERE kind = 'message'` so that the SQLite query planner
   can match them when queries use a parameterized `kind = ?N` predicate.
 - **`read()` is a recipient-only action**: marking an outbound (sent) message as read is rejected.

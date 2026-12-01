@@ -148,11 +148,10 @@ fn over_cap(verb: &str) -> RuntimeError {
     ))
 }
 
-/// The topic tables and the mark trigger are created by the comm schema plan; creating them here
-/// as well keeps a composition that has not applied the plan from failing on the first topic verb.
-/// A reader answers whether the two tables, the index and the trigger are all there, so a store
-/// that has them never waits for the writer here, and a store that has the tables without the
-/// trigger still gets it.
+/// The topic tables are created by the comm schema plan; creating them here as well keeps a
+/// composition that has not applied the plan from failing on the first topic verb. A reader
+/// answers whether the two tables and the index are all there, so a store that has them never
+/// waits for the writer here.
 async fn ensure_topic_schema(runtime: &KhiveRuntime) -> Result<(), RuntimeError> {
     ensure_topic_tables(runtime.sql().as_ref()).await
 }
@@ -169,7 +168,7 @@ async fn ensure_topic_tables(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
         ))
         .await
         .map_err(RuntimeError::Storage)?;
-    if matches!(present, Some(SqlValue::Integer(4))) {
+    if matches!(present, Some(SqlValue::Integer(3))) {
         return Ok(());
     }
     let mut writer = sql.writer().await.map_err(RuntimeError::Storage)?;
@@ -177,7 +176,6 @@ async fn ensure_topic_tables(sql: &dyn SqlAccess) -> Result<(), RuntimeError> {
         crate::vocab::COMM_TOPIC_SCHEMA_STMT,
         crate::vocab::COMM_TOPIC_MEMBER_SCHEMA_STMT,
         crate::vocab::COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
-        crate::vocab::COMM_TOPIC_SEEN_ON_MARK_TRIGGER_STMT,
     ] {
         writer
             .execute_script(create.to_string())

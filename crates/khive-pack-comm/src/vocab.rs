@@ -3,26 +3,14 @@
 use khive_types::{HandlerDef, IdResolutionMode, ParamDef, Visibility};
 
 /// The cursor is pack-owned; indexes on notes belong to core migration V52.
-///
-/// A pack trigger on `notes` writes only the pack's own tables and never `notes`, so a store that
-/// does not load the pack has neither the trigger nor the tables it writes, and an update of
-/// `notes` there is unchanged. `comm_topic_seen_on_mark` is the one such trigger: it moves
-/// `comm_topic_member.seen_number` when a post's inbound copy is marked read.
-pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 7] = [
+pub(crate) static COMM_SCHEMA_PLAN_STMTS: [&str; 6] = [
     COMM_CHANNEL_CURSOR_SCHEMA_STMT,
     COMM_SUPPRESSION_SCHEMA_STMT,
     COMM_SUPPRESSION_MIRROR_SCHEMA_STMT,
     COMM_TOPIC_SCHEMA_STMT,
     COMM_TOPIC_MEMBER_SCHEMA_STMT,
     COMM_TOPIC_MEMBER_CURRENT_INDEX_STMT,
-    COMM_TOPIC_SEEN_ON_MARK_TRIGGER_STMT,
 ];
-
-/// Marking a forum post's inbound copy read moves the reader's current membership row to the
-/// post's number when that is higher, in the statement that writes the mark (ADR-040, forum topics
-/// amendment).
-pub(crate) const COMM_TOPIC_SEEN_ON_MARK_TRIGGER_STMT: &str =
-    khive_runtime::sql!("topic_seen_on_mark_trigger");
 
 /// One row per forum topic: its slug, title, opener, the number of its latest post and the
 /// revision of its member list (ADR-040, forum topics amendment).

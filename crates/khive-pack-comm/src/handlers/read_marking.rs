@@ -5,10 +5,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use khive_runtime::{
-    runtime_error_value, DomainDisposition, KhiveRuntime, NamespaceToken, RuntimeError,
+    runtime_error_value, DomainDisposition, KhiveRuntime, NamespaceToken, NotePatchOutcome,
+    RuntimeError,
 };
 use khive_storage::note::{FilterOp, Note, NoteFilter, PropertyFilter};
-use khive_storage::types::SqlValue;
+use khive_storage::types::{SqlStatement, SqlValue};
+use khive_storage::{StorageCapability, StorageError};
 
 #[cfg(test)]
 use super::read_cluster_tests;
@@ -208,17 +210,45 @@ pub(super) async fn mark_read_targets_atomic(
     // Fixed dotted-path patch (`$.read`) — no caller input reaches the
     // top-level properties object, so the reserved key is unreachable here.
     let store = runtime.notes(token)?;
-    let ids = targets.iter().map(|(id, _)| *id).collect();
-    store
-        .patch_note_property_atomic(
+    let ids: Vec<Uuid> = targets.iter().map(|(id, _)| *id).collect();
+    let filter = read_recheck_filter(token);
+    let updated_at = Utc::now().timestamp_micros();
+    let seen: Vec<SqlStatement> = targets
+        .iter()
+        .filter_map(|(id, note)| topic_seen_statement(token, *id, note))
+        .collect();
+    if seen.is_empty() {
+        store
+            .patch_note_property_atomic(
+                ids,
+                token.namespace().as_str(),
+                &filter,
+                "$.read",
+                json!(true),
+                updated_at,
+            )
+            .await?;
+    } else if let NotePatchOutcome::NotApplied { id, rows } = runtime
+        .patch_note_property_with_statements(
+            token,
             ids,
-            token.namespace().as_str(),
-            &read_recheck_filter(token),
+            &filter,
             "$.read",
             json!(true),
-            Utc::now().timestamp_micros(),
+            updated_at,
+            seen,
         )
-        .await?;
+        .await?
+    {
+        // The refusal the store's atomic patch gives when a target no longer matches.
+        return Err(RuntimeError::Storage(StorageError::Conflict {
+            capability: StorageCapability::Notes,
+            operation: "patch_note_property_atomic".into(),
+            message: format!(
+                "precondition failed for note {id}: guarded update changed {rows} rows; expected 1"
+            ),
+        }));
+    }
 
     #[cfg(test)]
     read_cluster_tests::observe_phase(read_cluster_tests::Phase::AtomicCommitted).await;
@@ -395,6 +425,35 @@ pub(super) fn read_recheck_filter(token: &NamespaceToken) -> NoteFilter {
     }
 }
 
+/// The statement that moves the reader's `seen_number` to a forum post's number when the mark of
+/// that post's inbound copy commits. It runs in the mark's atomic unit, ahead of the mark, and
+/// changes a row only while the copy is still the caller's unread inbound copy of that post, a
+/// condition the mark's own row guard covers. `None` for any other message.
+pub(super) fn topic_seen_statement(
+    token: &NamespaceToken,
+    id: Uuid,
+    note: &Note,
+) -> Option<SqlStatement> {
+    let properties = note.properties.as_ref()?;
+    if properties.get("direction").and_then(Value::as_str) != Some("inbound") {
+        return None;
+    }
+    let topic = properties.get("topic")?;
+    let topic_id = topic.get("id").and_then(Value::as_str)?;
+    let number = topic.get("number").and_then(Value::as_i64)?;
+    Some(SqlStatement {
+        sql: khive_runtime::sql!("topic_seen_on_mark").to_string(),
+        params: vec![
+            SqlValue::Text(id.to_string()),
+            SqlValue::Text(topic_id.to_string()),
+            SqlValue::Integer(number),
+            SqlValue::Text(token.actor().id.clone()),
+            SqlValue::Text(token.namespace().as_str().to_string()),
+        ],
+        label: Some("comm_topic_seen_on_mark".to_string()),
+    })
+}
+
 /// Whether a mark-read write error means the patch definitely did not apply,
 /// or whether the writer seam terminated after accepting the request with no
 /// way to tell whether it landed.
@@ -473,16 +532,39 @@ pub(super) async fn mark_read_target(
     // unread and can re-issue `read` — self-healing, no retry loop needed here.
     // Fixed dotted-path patch (`$.read`) — no caller input reaches the
     // top-level properties object, so the reserved key is unreachable here.
-    let patch_result = store
-        .try_patch_note_property(
-            id,
-            token.namespace().as_str(),
-            &recheck_filter,
-            "$.read",
-            json!(true),
-            updated_at,
-        )
-        .await;
+    //
+    // A forum post's inbound copy moves the reader's `seen_number` in the same atomic unit as
+    // the mark (ADR-040, forum topics amendment); every other message is marked alone.
+    let patch_result = match topic_seen_statement(token, id, &note) {
+        Some(seen) => match runtime
+            .patch_note_property_with_statements(
+                token,
+                vec![id],
+                &recheck_filter,
+                "$.read",
+                json!(true),
+                updated_at,
+                vec![seen],
+            )
+            .await
+        {
+            Ok(outcome) => Ok(outcome == NotePatchOutcome::Applied),
+            Err(RuntimeError::Storage(error)) => Err(error),
+            Err(error) => return Err(error),
+        },
+        None => {
+            store
+                .try_patch_note_property(
+                    id,
+                    token.namespace().as_str(),
+                    &recheck_filter,
+                    "$.read",
+                    json!(true),
+                    updated_at,
+                )
+                .await
+        }
+    };
 
     // Only a successful patch needs the fresh row: `read_response`'s
     // `Ok(false)`/`Err` arms report `orig_props` (what is still stored), not
