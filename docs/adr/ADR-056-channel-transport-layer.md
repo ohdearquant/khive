@@ -103,21 +103,28 @@ topic.
      trailing newline is trimmed.
    - `token_command`: an argument list whose first element is an absolute program path, run once
      without a shell, with no input, an environment of `PATH` and `HOME` only, its standard error
-     discarded and a 10-second limit at which the process is killed; its standard output, at most
-     4 KiB with one trailing newline trimmed, is the token. Instances are read one at a time, in
-     file order. This is how a token kept in an operating system keychain is
-     read, for example `["/usr/bin/security", "find-generic-password", "-s", "<service>", "-a",
-     "<account>", "-w"]`.
+     discarded and a 10-second limit at which the process is killed; its standard output, with
+     one trailing newline trimmed, is the token. Output over 4 KiB is refused and disables the
+     instance; it is never truncated. The program must be a regular file owned by the daemon's
+     user or by root, with no group or other write permission, checked before it runs as the
+     token file is; a symbolic link is refused. Instances are read one at a time, in file order.
+     This is how a token kept in an operating system keychain is read, for example
+     `["/usr/bin/security", "find-generic-password", "-s", "<service>", "-a", "<account>", "-w"]`.
 
    An instance with both sources or neither, a file that is missing, unreadable, empty, of
-   another owner or readable by group or others, or a command that fails, times out or prints
-   nothing disables that instance only, with a log line naming the instance and the reason. The
+   another owner or readable by group or others, or a command whose program fails its check or
+   that fails, times out, prints nothing or prints more than 4 KiB disables that instance only,
+   with a log line naming the instance and the reason. The
    log never carries file content or command output; for a failed command it carries the exit
    status. The token is masked as before (`{first6}...[N chars]`) and never enters a store. In
    this mode no token passes through a launch definition, an argument of the daemon or its
    environment. No log line, error string or stored value carries the request URL of a Bot API
    call, which holds the token: a failed call is recorded by its method, the error kind and the
    HTTP status, with the Bot API's own error code and description when it returns them.
+   Every Bot API request has a 35-second limit, the 25-second `getUpdates` long-poll timeout
+   plus a 10-second margin. A `sendMessage` or `createForumTopic` past it fails that delivery and
+   the note stays pending; a `getUpdates` past it fails that poll, which is retried as any failed
+   poll is.
 
 3. **Instances.** Each enabled instance is one adapter registered in the channel registry under
    `(telegram, <name>)`, so `comm.health` shows one row per instance. In environment mode the one
@@ -150,14 +157,26 @@ topic.
 
 6. **Sent record.** On a successful `sendMessage` the outbox records the returned `message_id`
    in a comm table `comm_channel_sent` keyed by `(channel_kind, chat_id, message_id)`, with the
-   instance name, the outbound note id, its sender actor, its `thread_id` and the time. The row is
-   written after the send and before the note is marked delivered. A crash between the two, or a
+   instance name, the outbound note id, its sender actor, its `thread_id` and the time. A note's
+   sender actor is the authenticated actor of the call that wrote it: `comm.send` and every
+   generic or proposal write of a `message` note set `from_actor` from the caller's token, never
+   from a field the caller supplies. The row is written after the send and before the note is
+   marked delivered. A crash between the two, or a
    failed row insert after a successful send, leaves the note pending (a failed insert is
    logged), and its resend (at-least-once, amendment 2026-09-25) writes a row for the second
-   message. The first message then has no row: it is not correlatable, and a reply to it falls
+   message. A failed insert is recorded as a transient failure of the note, so the resend follows
+   the outbox's retry schedule: the n-th consecutive failure sets the next attempt 5 seconds times
+   2^(n-1) later, capped at 30 minutes, with no limit on the number of attempts. While the insert
+   keeps failing, every resend can show the message again in the chat, at most once every 30
+   minutes after the tenth failure, and `comm.health` counts the note among its backoff rows. The
+   first message then has no row: it is not correlatable, and a reply to it falls
    through decision 7 to the topic rule and then `default_actor`. Rows older than 90 days are
    removed by the poller's existing cleanup pass, and a reply to a message whose row was removed
    falls through the same way. Routing never reads note properties through a JSON path.
+
+   **Throttling.** On HTTP 429 the instance that received it sends nothing before the returned
+   `retry_after` has passed, and the note stays pending with its next attempt no sooner than
+   that. Each instance runs its own outbox loop, so no other instance is held.
 
 7. **Inbound routing.** For an authorized message the poller picks one recipient, in this order:
    - `reply_to_message` names a `(chat_id, message_id)` in `comm_channel_sent`: the sender actor
@@ -177,7 +196,12 @@ topic.
 8. **Topics.** An outbound address may name a topic: `telegram:<slug>/<topic-slug>`, where
    `<topic-slug>` follows the ADR-040 topic slug rule. `comm_channel_topic` binds one comm topic
    slug in the ingest namespace to one `message_thread_id` of the chat, unique both ways, with the
-   actor that bound it. Every instance runs in the one daemon, so on the first send to an unbound
+   actor that bound it. When a comm topic of that slug exists in the ingest namespace, only a
+   current participant of it can cause the binding: a first send from any other actor is refused,
+   the note is marked failed with the error `telegram topic <topic-slug>: the sender is not a
+   participant of the comm topic`, and no Telegram topic or binding is created. With no comm
+   topic of that slug, the first sender binds it. Every instance runs in the one daemon, so on
+   the first send to an unbound
    topic slug the outbox, inside that note's delivery, has the poller instance's client call
    `createForumTopic` in process (named by the comm topic's title when a comm topic of that slug
    exists and its title fits Telegram's 128-character limit, else by the slug), records the
@@ -226,6 +250,8 @@ live Telegram service:
 - a config file of another owner or writable by group or others disables the adapter;
 - a token file that is group-readable, of another owner, a symbolic link, missing or empty
   disables only its instance;
+- a `token_command` that prints more than 4 KiB, or whose program is writable by group or
+  others, disables only its instance, and no token is truncated;
 - a disabled poller disables the adapter with one log line naming it, and every Telegram note
   stays pending;
 - a note from an instance's actor is sent by that instance with no `[from ...]` line; a note from
@@ -239,11 +265,14 @@ live Telegram service:
 - the first send to an unbound topic creates one topic through the poller instance and one
   binding, a second send reuses them, and a refused creation leaves the note pending with nothing
   sent to General;
+- a first send to the slug of an existing comm topic from an actor that is not its participant
+  is refused with the named error and creates no topic and no binding, and a participant's first
+  send binds it;
 - a crash between send and sent record, or a failed record insert, leaves the note pending and
   its resend writes the record;
-- a timeout and a connection failure of a Bot API call made with a marker token, driven through
-  the live client against a local endpoint, leave no captured log line or error string carrying
-  the marker.
+- a timeout, a connection failure and an HTTP error status (401, 429 and a 5xx) of a Bot API
+  call made with a marker token, driven through the live client against a local endpoint, leave
+  no captured log line or error string carrying the marker.
 
 **Consequences.**
 
