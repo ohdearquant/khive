@@ -2101,3 +2101,159 @@ It lands as one pull request in item 11, after this amendment. Arms:
 - `define` refuses a step type, and a step given inside a type, whose `document_type` the forms
   pack has not loaded (`unknown_document_type`), and writes nothing; a step type published before
   this item keeps its digest.
+
+## Amendment 9 (2026-11-30): a missing document holds back its step, and six clarifications
+
+Serves #7085, and states six points of Amendments 6 to 8 that were unsaid, ambiguous or, in one
+case, not what the pack does.
+
+#7085: on fixture B, the issue act recorded with no `document` record of `zoning-certificate` makes
+the issue step done, and the frontier then owes `submit-application` while `document_missing` for
+the certificate stays. The issue's fixture asks for `act_blocked` on submission "until the
+certificate exists" (#6892 section 4.8), and A8.4 read that as the issue step being done. This
+amendment reads it as the certificate's `document` record applying as well (A9.1 to A9.3), and
+states which requiring lines give `document_missing` (A9.8).
+
+Where this amendment changes a sentence of Amendments 6 to 8, it names the sentence, and that
+sentence is read as this amendment gives it. It changes no sentence of sections 1 to 12.
+
+### A9.1 A step whose act needs its documents
+
+A step type, and a step given inside a type, that gives `document_type` (A8.1a) may also give
+`documents_required: true`. It states that the step's act hands in the document together with the
+documents its requiring lines name, as a submission hands in the application with its certificate.
+
+It is declared on the step and not read from the document type, because two steps may name one
+document type and need different things of it. In fixture B, `fill-application` and
+`submit-application` both name `building-permit-application`, and the application is filled before
+the certificate exists (A8.6, the row 9 arm). Holding back every step that names the type would hold
+`fill-application` back for the certificate, and a type whose issue step comes after its filling
+step would then wait on itself.
+
+`define` refuses `documents_required` on a step without `document_type` (`invalid_document`), and
+on a step that pins a step type, which takes it from the step type as it takes `document_type`
+(`pinned_step_shape`). `false` is the default, and the field is left out of the bytes unless it is
+`true`, so a step type published before this amendment keeps its digest.
+
+### A9.2 Held back for a document
+
+For an asked unit with no act, of a step that gives `documents_required`, each requiring line of the
+step's document type that gives `document_missing` (A8.3, with the lines A9.8 states) holds the
+unit back. The unit gives `act_blocked` in place of `act_owed`, and the item gains
+`documents_unmet`, with one entry per such line: `{document_type, line, supplier}`, where `line`
+and `supplier` are as that line's `document_missing` gives them.
+
+- A line that gives no `document_missing` holds nothing back: an `optional` line, and a `one_of`
+  line whose group is met (A9.8).
+- The `document_missing` item for each line is still given, and its `steps` names the held-back
+  step. `documents_unmet` adds to it and replaces nothing, as `required_by` adds to a requirement's
+  items (A6.4).
+- When the step's predecessors are not all done, the item also carries `waits_on`, as today. A unit
+  that is both waiting and held back for a document gives one `act_blocked` carrying both.
+- A unit that a firing `skip` rule leaves not asked, or that activation does not ask, is never held
+  back for a document (A6.2). A unit held by a `hold` rule or held back by a `require` rule carries
+  `documents_unmet` beside `held_by` or `required_by` when a line also holds it back.
+- A6.3's sentence on the status word is read with this case added: a step reads `blocked` when
+  every asked unit without an act is held, held back by a requirement, held back for a document or
+  waiting on a predecessor.
+- `group_by="supplier"` puts the item under the supplier of each entry of `documents_unmet`, beside
+  any `waits_on` suppliers.
+
+As for a hold (A6.3), this is not a refusal. `record` keeps an act on a unit held back for a
+document, and the act counts: the unit is done. This amendment gives `conform` no departure for it.
+
+### A9.3 What changes in Amendment 8
+
+The last paragraph of A8.4 is replaced by this one. Submission is blocked by section 4's
+precondition `after` and by A9.2. While the issue step is not done, the submit step gives
+`act_blocked` with `waits_on` naming the issue step and its supplier, the municipality. While no
+`document` record of `zoning-certificate` applies, it gives `act_blocked` with `documents_unmet`
+naming the certificate's requiring line and the municipality. The issue's "until the certificate
+exists" is read as both: the issue step done, and a record of the certificate applying. On the
+ordinary path both arrive in one `record` call (A8.4), which releases the submit step.
+
+A8.5 gains one sentence: `submit-application` gives `documents_required: true`, and
+`fill-application` does not.
+
+In A8.6, the arm "The issue act recorded with no document: the step is done, `document_missing`
+stays without `issued_by_step`, and `submit-application` is owed" is replaced by row 17 (A9.9). In
+the row 9 arm, the `act_blocked` on `submit-application` also carries `documents_unmet` naming the
+certificate's line; nothing else in that arm changes, and the other arms of A8.6 are unchanged.
+
+### A9.4 The two uses of `unknown_requirement`
+
+A5.3 gives `unknown_requirement` for a gap code whose `requirement` the operation type does not
+give. A6.6's "`unknown_requirement` gains a second use" is the same code given for a `require` rule
+whose `requirement` the type does not give (A6.1's first refusal). Both uses refuse the whole
+`define`, and nothing is written.
+
+### A9.5 `missing_requirement`
+
+A6.1's second refusal puts two mistakes under one code. They are split. A `require` rule without
+`requirement` is refused `missing_requirement`, as a `hold` rule without an owner is refused
+`missing_owner`. A `requirement` on a rule of any other action keeps `misplaced_requirement`. A6.6's
+list of new refusal codes reads `missing_owner`, `missing_requirement` and `misplaced_requirement`,
+and its arm "one arm per new refusal code" covers all three. None of the three is built yet (5d),
+so no published reply changes.
+
+### A9.6 Grouping an item held back by a `require` rule
+
+A6.3 gives the group of a held item, and A6.4 gives none for an item held back by a `require` rule.
+`group_by="supplier"` puts such an item under `{owner: <owner>}` when the firing rule gives an
+owner, as A6.3 does for a hold. When the rule gives none, it puts the item under the supplier that
+each entry of `required_by.items` carries (A3.2), so a unit held back for a missing lien fact sits
+under the slot that supplies the fact. Either way, the item also sits under any `waits_on`
+suppliers. `group_by="by"` and `group_by="via"` are unchanged.
+
+### A9.7 `operation.check` calls that name neither form or both
+
+A7.2 says that until item 6 a call that gives `type` is refused, and that "a call that gives both is
+refused the same way after it". In full: until item 6 lands, `operation` is required and `type` is
+not a parameter, so a call that gives neither, a call that gives `type` alone and a call that gives
+both are each refused `invalid_params`. From item 6 on, a call gives exactly one of `operation` and
+`type`, and a call that gives neither or both is refused `invalid_params`.
+
+### A9.8 Which requiring lines give `document_missing`
+
+A8.3 says that every requiring line gives the item. The pack reads a line's necessity as
+`forms.check` reads it, and this section states what it does. A line whose necessity is `required`,
+`at_least_one_row` or `one_of` owes a document, and an `optional` line owes none and gives no item.
+A `one_of` line is met when a `document` record applies of its own type, or of the type of another
+`one_of` line of the same group on the same form revision, so a group owes one document. While none
+applies, each line of the group gives an item, and the item's `line` also carries `group`.
+
+### A9.9 Acceptance row, digests, admission and landing
+
+17. On fixture B, with `submit-application` giving `documents_required: true`, the application
+    filled and the drawings and the letter done, the issue act is recorded with no document. The
+    issue step is done, `document_missing` for `zoning-certificate` stays without `issued_by_step`,
+    and `submit-application` gives `act_blocked` with `documents_unmet` naming the certificate's
+    line and the municipality as supplier, and no `waits_on`. After a `document` record of
+    `zoning-certificate`, `submit-application` is owed.
+
+No verb is added. A step type and an in-type step gain `documents_required`, and a frontier item
+gains `documents_unmet`. `invalid_document` gains a use in `define`, and 5d's new codes gain
+`missing_requirement`. The working graph gains no node or edge. The frontier's reply changes for a
+type that gives `documents_required`, so the pull request carries a CHANGELOG line.
+
+A9.1 to A9.3 and A9.7's arm land as one pull request after this amendment, changing the item 11
+code of Amendment 8. Arms:
+
+- Row 17.
+- The row 9 arm of A8.6, with `documents_unmet` on the `act_blocked` of `submit-application`.
+- `fill-application`, which does not give `documents_required`, with no act while the certificate
+  is missing: `act_owed`.
+- An `optional` requiring line with no document: no `document_missing`, and the unit is not held
+  back.
+- A `one_of` group of two lines with no document: two entries in `documents_unmet`. A document for
+  either line releases the unit.
+- Two required lines not met, with different suppliers: two entries in `documents_unmet`, and with
+  `group_by="supplier"` the item sits under both suppliers.
+- An act recorded on a unit held back for a document is kept, and the step is done.
+- `define` refuses `documents_required` on a step without `document_type` (`invalid_document`) and
+  writes nothing; a step type published before this amendment keeps its digest.
+- `operation.check` given neither `operation` nor `type`: `invalid_params`.
+
+A9.4 to A9.6 are built by 5d. Its arms gain `missing_requirement` for a `require` rule without
+`requirement`, `misplaced_requirement` for a `requirement` on a `hold` rule, and the supplier
+grouping of an item held back by a `require` rule, once with an owner and once without.
