@@ -71,6 +71,14 @@ those suppliers as well as under the suppliers of the steps it waits on. The ste
 `blocked` when every asked unit without an act is held back. The hold refuses nothing: an act
 recorded on a held unit counts.
 
+Every record keeps `recorded_by`, the actor whose call wrote it, in `operation_record_actors`, a
+table beside `operation_records` that refuses an update, a delete and a second row for one record.
+It is outside the payload and its digest, so a replay of a caller key by another actor writes
+nothing and names the first actor. The reply of `operation.bind` and each entry of `recorded` in
+the reply of `operation.record` give it, and a `fact_before_step` finding gives it in `fact` and in
+`act`. A record written before the pack kept actors has none, and every read gives it as `null`.
+Who may record is unchanged: `recorded_by` attributes a record and refuses nothing.
+
 A slot may name the kind and role of what fills it, with an optional qualifier, or be defined by
 a relation to another slot (`defined_by: {relation, slot}`), such as the party that owns what is
 in slot `parcel`. Kinds, roles and relations are the forms pack's terms: the operation pack is

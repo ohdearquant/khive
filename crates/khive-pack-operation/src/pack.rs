@@ -91,7 +91,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.bind",
-        description: "Record that an identity fills a slot of an operation. A slot of one identity takes one; binding the same identity again is a replay.",
+        description: "Record that an identity fills a slot of an operation. A slot of one identity takes one; binding the same identity again is a replay. The reply names recorded_by, the actor whose call first wrote the binding, or null for a binding written before the pack kept it.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -104,7 +104,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -131,7 +131,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.check",
-        description: "What is out of order in an operation's records as of a time, as a list of findings told apart by kind. One kind is built: fact_before_step, for a fact recorded before an act of a step that the type's facts entry for that field names in after. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
+        description: "What is out of order in an operation's records as of a time, as a list of findings told apart by kind. One kind is built: fact_before_step, for a fact recorded before an act of a step that the type's facts entry for that field names in after. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The finding's fact, and its act when it has one, name recorded_by, the actor whose call recorded it, or null for a record written before the pack kept it. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[OPERATION, AS_OF, BASIS],
@@ -1099,6 +1099,7 @@ impl OperationPack {
                         index as i64 + 1,
                         record,
                         now,
+                        &unit_opened_by,
                     )
                     .await?;
                 }
@@ -1165,6 +1166,7 @@ impl OperationPack {
             "key": recorded["key"],
             "sequence": recorded["sequence"],
             "replayed": recorded["replayed"],
+            "recorded_by": recorded["recorded_by"],
         }))
     }
 
@@ -1361,6 +1363,7 @@ impl OperationPack {
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
         let unit_id = loaded.operation_id.clone();
+        let recorded_by = token.actor().id.clone();
         let now = now_us();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
@@ -1406,10 +1409,13 @@ impl OperationPack {
                                 ),
                             ));
                         }
+                        // A replay keeps the actor of the first write, null for a row written
+                        // before actors were kept (A11.1).
                         recorded.push(json!({
                             "key": item.key,
                             "sequence": col_i64(&row, "sequence")?,
                             "replayed": true,
+                            "recorded_by": col_opt_text(&row, "recorded_by")?,
                         }));
                         continue;
                     }
@@ -1508,8 +1514,22 @@ impl OperationPack {
                         | Payload::Observation { .. }
                         | Payload::Document { .. } => {}
                     }
-                    insert_record(&mut *writer, &unit_id, &namespace, next, item, now).await?;
-                    recorded.push(json!({"key": item.key, "sequence": next, "replayed": false}));
+                    insert_record(
+                        &mut *writer,
+                        &unit_id,
+                        &namespace,
+                        next,
+                        item,
+                        now,
+                        &recorded_by,
+                    )
+                    .await?;
+                    recorded.push(json!({
+                        "key": item.key,
+                        "sequence": next,
+                        "replayed": false,
+                        "recorded_by": recorded_by,
+                    }));
                     next += 1;
                 }
                 Ok(boxed(
@@ -1674,6 +1694,7 @@ impl OperationPack {
                     sequence: col_i64(row, "sequence")?,
                     observed_us: observed,
                     key: col_text(row, "caller_key")?,
+                    recorded_by: col_opt_text(row, "recorded_by")?,
                     payload,
                 },
             ));
@@ -2715,6 +2736,7 @@ fn source_names(kind: &str, source: &str) -> Vec<crate::graph::NameSpec> {
         .unwrap_or_default()
 }
 
+/// Writes a record and the actor whose call wrote it (ADR-222 A11.1), in the caller's unit.
 async fn insert_record(
     writer: &mut dyn SqlWriter,
     operation_id: &str,
@@ -2722,6 +2744,7 @@ async fn insert_record(
     sequence: i64,
     record: &Prepared,
     now: i64,
+    recorded_by: &str,
 ) -> StorageResult<()> {
     writer
         .execute(stmt(
@@ -2736,6 +2759,17 @@ async fn insert_record(
                 SqlValue::Blob(record.bytes.clone()),
                 SqlValue::Integer(record.observed_at_us.unwrap_or(now)),
                 SqlValue::Integer(now),
+            ],
+        ))
+        .await?;
+    writer
+        .execute(stmt(
+            include_str!("../sql/record-actor-insert.sql"),
+            vec![
+                text(operation_id),
+                SqlValue::Integer(sequence),
+                text(namespace),
+                text(recorded_by),
             ],
         ))
         .await?;

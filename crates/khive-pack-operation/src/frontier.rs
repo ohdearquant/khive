@@ -100,6 +100,9 @@ pub(crate) struct Applied {
     pub observed_us: i64,
     /// The caller key the item was recorded under.
     pub key: String,
+    /// The actor whose call wrote the record, or none for a record written before actors were
+    /// kept (ADR-222 A11.1).
+    pub recorded_by: Option<String>,
     pub payload: Payload,
 }
 
@@ -1781,6 +1784,7 @@ pub(crate) fn check_operation(
                             "sequence": act.sequence,
                             "observed_at": crate::pack::format_time(act.observed_us),
                             "basis": basis,
+                            "recorded_by": act.recorded_by,
                         })
                     });
                     let mut finding = json!({
@@ -1790,6 +1794,7 @@ pub(crate) fn check_operation(
                             "key": record.key,
                             "sequence": record.sequence,
                             "observed_at": crate::pack::format_time(record.observed_us),
+                            "recorded_by": record.recorded_by,
                         },
                         "step": step,
                         "act": act,

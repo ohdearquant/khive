@@ -77,6 +77,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per line), groups it under those suppliers, and reads the step as `blocked` when every asked
   unit without an act is held back. An act recorded on a held unit still counts (ADR-222
   Amendment 9).
+- The operation pack keeps, for every record written by `operation.open`, `operation.bind` or
+  `operation.record`, the actor whose call wrote it, in a table of its own outside the payload and
+  its digest. Each entry of `recorded` in the reply of `operation.record`, and the reply of
+  `operation.bind`, names it as `recorded_by`; a replay names the actor of the first write, or
+  null for a record written before actors were kept. A `fact_before_step` finding of
+  `operation.check` names `recorded_by` in `fact` and in `act` (ADR-222 Amendment 11).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision
