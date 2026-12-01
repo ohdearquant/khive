@@ -577,17 +577,23 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
                     }
                 }
             }
+            // One scan of the namespace's items: the requiring lines, by the form key
+            // they are printed on.
+            let mut requiring: HashMap<String, Vec<&Entity>> = HashMap::new();
+            for item in graph.of_type(FORM_ITEM) {
+                if line_relation(item) != "requires" {
+                    continue;
+                }
+                if let Some(form_key) = prop_text(item, "form_key") {
+                    requiring.entry(form_key).or_default().push(item);
+                }
+            }
             let mut requires: Vec<Value> = Vec::new();
             for form in last.values() {
                 let Some(key) = graph.key(form.id) else {
                     continue;
                 };
-                for item in graph.of_type(FORM_ITEM) {
-                    if prop_text(item, "form_key").as_deref() != Some(key.as_str())
-                        || line_relation(item) != "requires"
-                    {
-                        continue;
-                    }
+                for &item in requiring.get(&key).into_iter().flatten() {
                     // `line` names the line itself: two lines of one revision may share a
                     // label and a document type, and differ by subject.
                     let mut row = json!({
