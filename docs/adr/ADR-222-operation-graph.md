@@ -2893,3 +2893,168 @@ a type whose steps name document types with forms now gives `value_missing` rows
 counts them.
 
 It lands as one pull request in item 11, after the code of Amendment 11 and before 0.25.0.
+
+## Amendment 13 (2026-12-01): an optional requiring line, and a `one_of` group reported once
+
+Serves #7081 item 4. Two readings of Amendments 8, 9 and 12 leave a caller without an answer:
+
+- A9.8 says an `optional` requiring line "owes none and gives no item", and A12.4 counts the lines
+  it leaves out, but an `optional` line is in none of A12.4's cases. A requiring line that the
+  form asks and nobody owes is therefore neither an item nor a count, and a caller cannot tell it
+  from a line the frontier never read.
+- A9.8 says that while no document of a `one_of` group applies, "each line of the group gives an
+  item". A group owes one document, so a group of three lines gives three `document_missing`
+  items and three entries of `documents_unmet` for one thing owed, and replay (section 12) counts
+  three.
+
+This amendment counts an `optional` requiring line, and one with no necessity, where A12.4 counts
+lines left out, each under its own reason (A13.1), and reports a `one_of` group as one item (A13.2). It states what changes in
+Amendments 9, 11 and 12 (A13.3). Amendments 1 to 12 come before it, and no other sentence of them
+changes.
+
+### A13.1 An `optional` requiring line
+
+A requiring line owes a document only when its necessity is `required`, `at_least_one_row` or
+`one_of` (A9.8, as `forms.check` reads necessity). Two other requiring lines owe none: a line whose
+necessity is `optional`, and a line with no necessity. `forms.load` keeps a line with no necessity
+only on a form that declares no subjects; on a form that declares subjects, a requiring line that
+states none is loaded as `required`. Neither line gives `document_missing`, holds a unit back
+(A9.2) or lists `unattested` (A11.3).
+
+A12.4 gains two cases, read after its two not-asked cases and before its three waiting cases:
+
+Asked, owed by nobody, counted in the frontier's `lines_not_owed`, with one count per reason:
+
+- `optional`: a requiring line that the form asks, whose necessity is `optional`, and that no
+  `document` record of its type meets as of the read;
+- `no_necessity`: a requiring line that the form asks, that has no necessity, and that no
+  `document` record of its type meets as of the read.
+
+The two are counted apart because they mean different things: an `optional` line is the form's own
+choice, and a line with no necessity is most often a form whose author left the field out. The
+count tells that author where to look; reloading the form with a necessity changes the line.
+
+So a line that the form's rules do not ask is counted under `rule` whatever its necessity, and an
+asked line of either case whose subject sits on an unbound required slot is counted under
+`optional` or `no_necessity`, not `slot_unbound`, because binding the slot would not make it owed. A line that a record meets is
+neither an item nor a count, as a met required line is not. The case applies to requiring lines
+only: an asking line that is not required gives no `missing` finding from `forms.check` (A12.1),
+and this amendment does not count it.
+
+### A13.2 A `one_of` group gives one item
+
+The members of a `one_of` group are its asked lines on one form revision, as `forms.check` builds
+the group (A12.5). The group is met when a `document` record of a member's type applies and meets
+that member as A11.3 meets a line. While the group is not met, it gives one `document_missing`
+item, and its members give none of their own:
+
+`{kind: "document_missing", document_type, line: {form, revision, item, necessity: "one_of",
+group, members}, steps, supplier}`
+
+- `members` lists every member in printed order as `{item, document_type, supplier}`, with
+  `supplier` read for the member's type as A8.3 reads it.
+- `document_type`, `line.item` and `supplier` are those of the group's first printed member, as
+  A12.3 reads a `one_of` group's `value_missing` from its first printed line.
+- `unattested` (A11.3) lists the records of any member's type that meet no member because of who
+  issued them, one entry per record.
+- `group_by="supplier"` puts the item under the supplier of each member, once per distinct
+  supplier.
+
+A unit held back for the group (A9.2) gets one entry of `documents_unmet` for it, `{document_type,
+line, supplier}` as the item gives them, with `line.members`. A record that meets any member
+meets the group, so the item goes and the entry goes with it.
+
+A group with one asked member is still a group of one, and gives the item above. A group with no
+asked member owes nothing (A12.5).
+
+A member that A12.4 counts in `lines_waiting` (`slot_unbound`, `subject_unresolved`,
+`line_without_field` or `row_unbound`) gives no item of its own and does not give the group's. The
+group's item is given by its other members, and `members` names those alone, as it names no line
+that the form's rules leave out. Each waiting member is still counted once in `lines_waiting` under
+its own reason, so it is never missing from both the item and the counts. When every asked member
+waits, the group gives no item and no entry of `documents_unmet`, holds no unit back (A12.5), and is
+counted once in `lines_waiting`, under the reason of its first printed member, because it owes one
+document and not one per member.
+
+A `document` record whose type is that of a line the form's rules leave out meets no member
+(A12.5). The group's item stays, and the record is not listed in `unattested`, which lists records
+of a member's type only. From the first read at which that line is asked, it is a member and the
+record meets the group.
+
+`steps` on the group's item is the union of its members' `steps` (A8.3). A8.3 reaches a revision's
+lines through the steps that name its form's document type, and every member is a line of one
+revision, so the members' `steps` are one set and the union adds no step. A9.2 holds back for the
+group each asked unit without an act of a step in that set that gives `documents_required`, with
+the one entry of `documents_unmet` above.
+
+`issued_by_step` (A8.4) is read per member. When a member's document type is that of a step whose
+unit gives `act_owed` under the member's supplier, that member's entry in `members` carries
+`issued_by_step`, and the unit's `act_owed` is folded into the group's item as A8.4 folds it.
+
+The group's item is one item of the frontier. `group_by="supplier"` lists that one item under
+each distinct member supplier, as A9.2 lists a held-back item under each `waits_on` supplier.
+Wherever the frontier counts its items or its `document_missing` items, the group counts once, and
+a caller counts owed documents from the items, never by adding up the groups.
+
+### A13.3 What changes in Amendments 9, 11 and 12
+
+- A9.8: the sentence "While none applies, each line of the group gives an item, and the item's
+  `line` also carries `group`." is replaced by A13.2.
+- A9.9: the arm "A `one_of` group of two lines with no document: two entries in
+  `documents_unmet`." now reads "one entry in `documents_unmet`, whose `line.members` names both
+  lines".
+- A11.3: its bullet "A line of a `one_of` group is met through its group (A9.8) only by another
+  line of the group that is met under this section" is read as "a `one_of` group is met only by a
+  member that is met under this section", and its `unattested` bullet lists on the group's item
+  the records that meet no member.
+- A12.4: "A line, asking or requiring, gives no item in five cases" now reads "in seven cases",
+  and `lines_not_owed` is a third count beside `lines_not_asked` and `lines_waiting`, with the
+  reasons `optional` and `no_necessity`. A member of a `one_of` group is not counted by A12.4 for
+  being covered by its group's item; a waiting member is counted as A13.2 states.
+
+### A13.4 Fixtures and acceptance
+
+Fixture B's application gains an `optional` requiring line for `site-photograph` and a `one_of`
+group of two requiring lines, `title-deed` and `lease-agreement`. A second form of the application's
+type, loaded without subjects, gives one requiring line for `site-plan` that states no necessity.
+Arms:
+
+- The `site-plan` line with no document: no item, and `lines_not_owed.no_necessity` counts it once;
+  `lines_not_owed.optional` does not.
+
+- The optional line with no document: no `document_missing` for `site-photograph`, no
+  `documents_unmet` entry for it, and `lines_not_owed.optional` counts it once.
+- The optional line with a `document` record of its type: no item and no count.
+- The optional line on an unbound required slot: counted under `optional`, not `slot_unbound`.
+- The group with no document: exactly one `document_missing` whose `line.group` is the group and
+  whose `line.members` names both lines in printed order; a step giving `documents_required` gets
+  one `documents_unmet` entry for it.
+- A record of `lease-agreement`: the group's item and its `documents_unmet` entry go, and no item
+  is given for `title-deed`.
+- A record of `lease-agreement` naming an issuer that A11.3 does not accept: the group's item
+  stays and lists the record in `unattested`.
+- The group's members with different suppliers: with `group_by="supplier"` the item sits under
+  both, once each, and the frontier's `document_missing` items number one for the group.
+- One member left out by the form's rules (A12.4 `rule`): the other member alone gives the item,
+  with `line.members` naming it alone.
+- With that member left out, a record of its type: the item stays, `line.members` is unchanged,
+  and `unattested` is empty.
+- Both members on an unbound required slot: no item and no `documents_unmet` entry for the group,
+  and `lines_waiting.slot_unbound` counts 1.
+- One member on an unbound required slot and the other asked with its slot bound: one item whose
+  `line.members` names the bound member alone, and `lines_waiting.slot_unbound` counts 1.
+- A step giving `documents_required`: the group's item names that step once in `steps`.
+- A control that gives one item per member turns the group arm red; a control that reads
+  `optional` as owed turns the first arm red; a control that counts a fully waiting group once per
+  member makes `lines_waiting.slot_unbound` read 2; a control that counts a line with no necessity
+  under `optional` turns the `site-plan` arm red.
+
+### A13.5 Digests, admission and landing
+
+No definition's bytes change, so no digest moves. No verb is added, so no admission list changes.
+The frontier gains the count `lines_not_owed`, and a `one_of` group's `document_missing` gains
+`line.members` and stops repeating per member. Each changes a published read, so each carries a
+CHANGELOG line and an update to the frontier's description. Replay counts one `document_missing`
+row per unmet group where it counted one per member.
+
+It lands as one pull request in item 11, after the code of Amendment 12 and before 0.25.0.
