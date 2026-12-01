@@ -62,6 +62,15 @@ of a step that issues the missing type, owed by the same supplier, is carried in
 `issued_by_step` and is not listed again. Once the outcome step is done, no document item is
 reported.
 
+A step or step type that names a document type may also give `documents_required: true`;
+`operation.define` refuses it without `document_type` (`invalid_document`), and a pinned step
+gives neither (`pinned_step_shape`). A unit of such a step with no act is held back while any
+requiring line of its type gives `document_missing`: the frontier lists it as `act_blocked` with
+`documents_unmet`, one `{document_type, line, supplier}` per such line, and groups it under each of
+those suppliers as well as under the suppliers of the steps it waits on. The step's status is
+`blocked` when every asked unit without an act is held back. The hold refuses nothing: an act
+recorded on a held unit counts.
+
 A slot may name the kind and role of what fills it, with an optional qualifier, or be defined by
 a relation to another slot (`defined_by: {relation, slot}`), such as the party that owns what is
 in slot `parcel`. Kinds, roles and relations are the forms pack's terms: the operation pack is

@@ -486,6 +486,8 @@ struct StepTypeInput {
     produces: Vec<Product>,
     #[serde(default)]
     document_type: Option<String>,
+    #[serde(default)]
+    documents_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -593,6 +595,8 @@ struct StepInput {
     supplies: Vec<Supply>,
     #[serde(default)]
     document_type: Option<String>,
+    #[serde(default)]
+    documents_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -732,6 +736,11 @@ pub(crate) struct StepType {
     /// keeps its digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_type: Option<String>,
+    /// Whether the step's act hands in its document with the documents that document type's
+    /// requiring lines name, so an unmet line holds the step back (ADR-222 A9.1). Absent from
+    /// the stored bytes unless true, so a step type published before it keeps its digest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub documents_required: bool,
 }
 
 /// An active rule fires when one conjunction in `when` holds and none in `unless` does.
@@ -978,6 +987,15 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
     if let Some(document_type) = &input.document_type {
         check_document_type_name(&format!("step type {}", input.id), document_type)?;
     }
+    if input.documents_required && input.document_type.is_none() {
+        return Err(Refusal::new(
+            "invalid_document",
+            format!(
+                "step type {}: documents_required needs the document_type whose requiring lines it reads",
+                input.id
+            ),
+        ));
+    }
     let step_type = StepType {
         kind: "step_type".to_owned(),
         id: input.id,
@@ -989,6 +1007,7 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         requires: input.requires,
         produces: input.produces,
         document_type: input.document_type,
+        documents_required: input.documents_required,
     };
     let value = serde_json::to_value(&step_type)
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
@@ -1078,6 +1097,7 @@ struct StepSpec {
     produces: Vec<Product>,
     supplies: Vec<Supply>,
     document_type: Option<String>,
+    documents_required: bool,
     pinned: Option<DefinitionRef>,
 }
 
@@ -1108,6 +1128,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
         produces: step.produces,
         supplies: step.supplies,
         document_type: step.document_type,
+        documents_required: step.documents_required,
         pinned: None,
     };
     if let Some(document_type) = &spec.document_type {
@@ -1121,11 +1142,12 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                 || !spec.requires.is_empty()
                 || !spec.produces.is_empty()
                 || spec.document_type.is_some()
+                || spec.documents_required
             {
                 return Err(Refusal::new(
                     "pinned_step_shape",
                     format!(
-                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, act, quantifier, requires, produces and document_type",
+                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, act, quantifier, requires, produces, document_type and documents_required",
                         spec.name, pin.id, pin.version
                     ),
                 ));
@@ -1146,6 +1168,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
             spec.requires = step_type.requires.clone();
             spec.produces = step_type.produces.clone();
             spec.document_type = step_type.document_type.clone();
+            spec.documents_required = step_type.documents_required;
             spec.pinned = Some(DefinitionRef {
                 id: pin.id,
                 version: pin.version,
@@ -1162,6 +1185,15 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                 ),
             ))
         }
+    }
+    if spec.documents_required && spec.document_type.is_none() {
+        return Err(Refusal::new(
+            "invalid_document",
+            format!(
+                "{type_id}: step {}: documents_required needs the document_type whose requiring lines it reads",
+                spec.name
+            ),
+        ));
     }
     Ok(spec)
 }
@@ -2576,6 +2608,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                     requires: step.requires.clone(),
                     produces: step.produces.clone(),
                     document_type: step.document_type.clone(),
+                    documents_required: step.documents_required,
                 };
                 let value = serde_json::to_value(&step_type)
                     .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;

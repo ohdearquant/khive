@@ -1237,9 +1237,107 @@ fn one_of_met(lines: &[RequiringLine], line: &RequiringLine, state: &State) -> b
         })
 }
 
-/// The `document_missing` items (A8.3): one per requiring line that owes a document as
-/// [`line_opens`] reads its necessity, is not met through its `one_of` group, and no `document`
-/// record meets,
+/// The requiring lines of `document_type` that give `document_missing` (A8.3, A9.8): each owes
+/// a document as [`line_opens`] reads its necessity, is not met through its `one_of` group, and
+/// no `document` record meets it.
+fn unmet_lines<'a>(
+    requiring: &'a Requiring,
+    document_type: &str,
+    state: &'a State,
+) -> impl Iterator<Item = &'a RequiringLine> + 'a {
+    let lines = requiring
+        .lines
+        .get(document_type)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    lines.iter().filter(move |line| {
+        line_opens(line)
+            && !state.documents.contains(&line.document_type)
+            && !one_of_met(lines, line, state)
+    })
+}
+
+/// The line as a `document_missing` item gives it, with `group` for a `one_of` line.
+fn line_view(line: &RequiringLine) -> Value {
+    let mut view = json!({
+        "form": line.form,
+        "revision": line.revision,
+        "item": line.item,
+        "necessity": line.necessity,
+    });
+    if let Some(group) = &line.group {
+        view["group"] = json!(group);
+    }
+    view
+}
+
+/// Who supplies a missing document (A8.3): the slot whose `issuer_classes` holds the required
+/// type's issuer class, with its bound identity, else that class.
+fn line_supplier(
+    definition: &OperationType,
+    state: &State,
+    requiring: &Requiring,
+    line: &RequiringLine,
+) -> Value {
+    let issuer_class = requiring
+        .issuer_classes
+        .get(&line.document_type)
+        .cloned()
+        .flatten();
+    let issuer_slot = issuer_class.as_deref().and_then(|class| {
+        definition.slots.iter().find(|slot| {
+            slot.issuer_classes
+                .as_ref()
+                .is_some_and(|classes| classes.iter().any(|held| held == class))
+        })
+    });
+    match issuer_slot {
+        Some(slot) => unit_supplier(
+            &slot.name,
+            state
+                .bindings
+                .get(&slot.name)
+                .and_then(|bound| bound.first()),
+        ),
+        None => json!({"issuer_class": issuer_class}),
+    }
+}
+
+/// The entries of `documents_unmet` for each open step that gives `documents_required`, keyed
+/// by step: one per requiring line of the step's document type that gives `document_missing`
+/// (A9.2). A step with none is absent.
+fn document_holds(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    state: &State,
+    requiring: &Requiring,
+) -> HashMap<String, Vec<Value>> {
+    let mut holds = HashMap::new();
+    for (step, document_type) in document_steps(definition, step_types, evals) {
+        if !step_types
+            .get(step)
+            .is_some_and(|step_type| step_type.documents_required)
+        {
+            continue;
+        }
+        let entries: Vec<Value> = unmet_lines(requiring, document_type, state)
+            .map(|line| {
+                json!({
+                    "document_type": line.document_type,
+                    "line": line_view(line),
+                    "supplier": line_supplier(definition, state, requiring, line),
+                })
+            })
+            .collect();
+        if !entries.is_empty() {
+            holds.insert(step.to_owned(), entries);
+        }
+    }
+    holds
+}
+
+/// The `document_missing` items (A8.3): one per requiring line that [`unmet_lines`] gives,
 /// naming every step that led to it, under the slot whose `issuer_classes` holds the required
 /// type's issuer class, else under that class. An `act_owed` item of a step that issues the
 /// missing type, owed by the same supplier, is folded into the item as `issued_by_step` and
@@ -1254,18 +1352,7 @@ fn document_items(
 ) -> Vec<Value> {
     let mut missing: Vec<(&RequiringLine, Vec<&str>)> = Vec::new();
     for (step, document_type) in document_steps(definition, step_types, evals) {
-        let lines = requiring
-            .lines
-            .get(document_type)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        for line in lines {
-            if !line_opens(line)
-                || state.documents.contains(&line.document_type)
-                || one_of_met(lines, line, state)
-            {
-                continue;
-            }
+        for line in unmet_lines(requiring, document_type, state) {
             match missing.iter_mut().find(|(held, _)| *held == line) {
                 Some((_, steps)) => {
                     if !steps.contains(&step) {
@@ -1278,43 +1365,14 @@ fn document_items(
     }
     let mut out = Vec::with_capacity(missing.len());
     for (line, steps) in missing {
-        let issuer_class = requiring
-            .issuer_classes
-            .get(&line.document_type)
-            .cloned()
-            .flatten();
-        let issuer_slot = issuer_class.as_deref().and_then(|class| {
-            definition.slots.iter().find(|slot| {
-                slot.issuer_classes
-                    .as_ref()
-                    .is_some_and(|classes| classes.iter().any(|held| held == class))
-            })
-        });
-        let supplier = match issuer_slot {
-            Some(slot) => unit_supplier(
-                &slot.name,
-                state
-                    .bindings
-                    .get(&slot.name)
-                    .and_then(|bound| bound.first()),
-            ),
-            None => json!({"issuer_class": issuer_class}),
-        };
+        let supplier = line_supplier(definition, state, requiring, line);
         let mut item = json!({
             "kind": "document_missing",
             "document_type": line.document_type,
-            "line": {
-                "form": line.form,
-                "revision": line.revision,
-                "item": line.item,
-                "necessity": line.necessity,
-            },
+            "line": line_view(line),
             "steps": steps,
             "supplier": supplier,
         });
-        if let Some(group) = &line.group {
-            item["line"]["group"] = json!(group);
-        }
         if supplier.get("identity").is_some() {
             let issues = |owed: &Value| {
                 owed["kind"] == "act_owed"
@@ -1381,6 +1439,9 @@ pub(crate) fn evaluate(
         .find(|step| step.outcome)
         .map(|step| step.name.clone());
     let complete = outcome_done(definition, &evals);
+    // Units of a step that hands in its documents are held back while a requiring line of its
+    // document type is not met (A9.2).
+    let document_holds = document_holds(definition, step_types, &evals, &state, requiring);
 
     // A hold or requirement does not change which recorded acts count. With completion
     // settled, a requirement can read any step's done state, including a later step.
@@ -1459,6 +1520,7 @@ pub(crate) fn evaluate(
             view["void"] = json!(void);
         }
         steps_view.push(view);
+        let view_index = steps_view.len() - 1;
         if eval.optional_unbound {
             not_asked.push(json!({
                 "step": step.name,
@@ -1501,6 +1563,8 @@ pub(crate) fn evaluate(
                     })
                     .map(|after| json!({"step": after, "suppliers": suppliers_of(after)}))
                     .collect();
+                let unmet = document_holds.get(&step.name);
+                let mut inputs_missing = false;
                 for (unit, block) in pending {
                     let owed = eval.status == Status::Owed && block.is_none();
                     if owed {
@@ -1511,11 +1575,12 @@ pub(crate) fn evaluate(
                         );
                         if !missing.is_empty() {
                             items.extend(missing);
+                            inputs_missing = true;
                             continue;
                         }
                     }
                     let mut item = json!({
-                        "kind": if owed { "act_owed" } else { "act_blocked" },
+                        "kind": if owed && unmet.is_none() { "act_owed" } else { "act_blocked" },
                         "step": step.name,
                         "act": step_type.act,
                         "by": step_type.by,
@@ -1538,7 +1603,15 @@ pub(crate) fn evaluate(
                         Some(UnitBlock::Require(evidence)) => item["required_by"] = evidence,
                         None => {}
                     }
+                    if let Some(unmet) = unmet {
+                        item["documents_unmet"] = json!(unmet);
+                    }
                     items.push(item);
+                }
+                // A step reads blocked when every asked unit without an act is held back or
+                // waiting (A9.2); a unit with an input missing is neither.
+                if eval.status == Status::Owed && unmet.is_some() && !inputs_missing {
+                    steps_view[view_index]["status"] = json!(Status::Blocked.as_str());
                 }
             }
             Status::Done | Status::Bypassed => {}
@@ -1581,6 +1654,9 @@ pub(crate) fn evaluate(
                 keys.push(json!({"owner": owner}));
             } else if keys.is_empty() {
                 keys.push(group_key(&item["supplier"]));
+            }
+            for entry in item["documents_unmet"].as_array().into_iter().flatten() {
+                keys.push(group_key(&entry["supplier"]));
             }
         } else {
             keys.push(group_key(&item["supplier"]));

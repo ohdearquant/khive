@@ -541,6 +541,16 @@ async fn check_over_a_type_is_refused_until_it_is_built() {
     );
 }
 
+/// A call that names neither the operation nor a type is refused (ADR-222 A9.7).
+#[tokio::test]
+async fn check_naming_neither_operation_nor_type_is_refused() {
+    let store = Store::new().await;
+    let refused = store.refused(site(), "operation.check", json!({})).await;
+    let message = refused["message"].as_str().unwrap_or_default();
+    assert!(message.starts_with("invalid input: "), "{refused}");
+    assert!(message.contains("operation"), "{refused}");
+}
+
 #[tokio::test]
 async fn a_type_without_after_keeps_its_bytes_and_one_with_after_does_not_share_them() {
     let store = Store::new().await;

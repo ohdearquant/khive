@@ -70,6 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `forms.neighbourhood` lists, under `requires` on a document type, the requiring lines of the
   revision of each of its forms loaded last, with the group of a `one_of` line (ADR-222
   Amendment 8, #6892).
+- `operation.define` takes `documents_required: true` on a step or step type that gives
+  `document_type`, and refuses it without one (`invalid_document`). A unit of such a step with no
+  act is held back while a requiring line of its document type gives `document_missing`: the
+  frontier lists it as `act_blocked` with `documents_unmet` (`document_type`, `line`, `supplier`
+  per line), groups it under those suppliers, and reads the step as `blocked` when every asked
+  unit without an act is held back. An act recorded on a held unit still counts (ADR-222
+  Amendment 9).
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
   `relations_completed`. A pending relation without a revision is written by the first revision
