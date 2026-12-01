@@ -1,4 +1,4 @@
-//! pack-comm — Communication pack providing nineteen public `comm.*` verbs.
+//! pack-comm — Communication pack providing twenty public `comm.*` verbs.
 
 mod file_attachments;
 pub mod handlers;

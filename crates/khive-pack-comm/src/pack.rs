@@ -14,7 +14,7 @@ use crate::handlers;
 use crate::inbox_signal::InboxSignal;
 use crate::vocab::{COMM_HANDLERS, COMM_SCHEMA_PLAN_STMTS};
 
-/// Communication pack providing nineteen public `comm.*` verbs.
+/// Communication pack providing twenty public `comm.*` verbs.
 ///
 /// Stores and queries `message` notes in the standard notes table; message
 /// metadata lives in the `properties` JSON column.
@@ -545,6 +545,7 @@ impl PackRuntime for CommPack {
             "comm.topic_members" => {
                 handlers::handle_topic_members(self.runtime(), token, params).await
             }
+            "comm.topics" => handlers::handle_topics(self.runtime(), token, params).await,
             "comm.ingest" => {
                 handlers::handle_ingest(
                     self.runtime(),

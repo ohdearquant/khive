@@ -246,7 +246,7 @@ and match the serve. Unjudged preserves their grade/dedup budget: a later eligib
 `useful`, `not_useful`, or `wrong` auto-feedback judgment using that pair commits
 exactly once. Manual `brain.feedback` keeps its existing provenance rules.
 
-### Comm pack — 19 verbs (`comm.` prefix)
+### Comm pack — 20 verbs (`comm.` prefix)
 
 | Verb                      | What it does                                                                                                                                         | When to use                                                 |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
@@ -262,6 +262,7 @@ exactly once. Manual `brain.feedback` keeps its existing provenance rules.
 | `comm.topic_open`         | Open a forum topic and write its post 1; every other participant receives the post as an inbound message                                             | Start a numbered discussion among several actors            |
 | `comm.post`               | Write the next numbered post to a topic; it reaches every other current participant                                                                  | Add to a forum topic                                        |
 | `comm.topic_members`      | Add or remove topic participants under a compare on `member_revision`; the opener stays                                                              | Change who takes part in a topic                            |
+| `comm.topics`             | Sweep the caller's forum topics for posts by other participants above its `seen_number`; `ack=true` acknowledges what it returned                    | Catch up on every topic at once                             |
 | `comm.health`             | Bounded heartbeat-first channel and quarantine-backlog snapshot with nominal cadence and advisory staleness (no args)                                | Check channel polls and parked messages                     |
 | `comm.probe`              | Read-only poll for new inbound message metadata and stale unread count                                                                               | Cheap wake-up check without a full inbox scan               |
 | `comm.quiet`              | Defer background warm and maintenance work cooperatively for `ttl_secs` (integer 1–300)                                                              | Request a bounded quiet window                              |

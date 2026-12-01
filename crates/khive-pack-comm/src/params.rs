@@ -207,9 +207,24 @@ pub(crate) struct ThreadParams {
     /// crates/khive-pack-comm/docs/api/message-lifecycle.md#handlersrshandle_thread
     #[serde(default)]
     pub after: Option<String>,
+    /// Forum topics only: posts numbered above this value.
+    #[serde(default)]
+    pub after_number: Option<i64>,
     /// Optional projection applied to every returned message record.
     #[serde(default)]
     pub fields: Option<Vec<String>>,
+}
+
+/// Parameters for `comm.topics`, the sweep over the caller's forum topics.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TopicsParams {
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub ack: Option<bool>,
 }
 
 /// Parameters for `comm.ingest` — ingests a single inbound message from a

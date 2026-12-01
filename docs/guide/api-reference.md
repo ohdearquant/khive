@@ -23,7 +23,7 @@ An always-machine-readable copy of this page is at
 | `gtd`       | 8     | `KHIVE_PACKS=kg,gtd`                       | Yes                 |
 | `memory`    | 6     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
 | `brain`     | 17    | `KHIVE_PACKS=kg,brain`                     | Yes                 |
-| `comm`      | 19    | `KHIVE_PACKS=kg,comm`                      | Yes                 |
+| `comm`      | 20    | `KHIVE_PACKS=kg,comm`                      | Yes                 |
 | `schedule`  | 4     | `KHIVE_PACKS=kg,schedule`                  | Yes                 |
 | `knowledge` | 21    | `KHIVE_PACKS=kg,knowledge`                 | Yes                 |
 | `session`   | 7     | `KHIVE_PACKS=kg,session`                   | Yes                 |
@@ -2347,7 +2347,7 @@ request(ops="brain.register_adapter(adapter_id=\"lora-v3\", content_hash=\"<sha2
 
 ---
 
-## `comm` pack — 19 verbs
+## `comm` pack — 20 verbs
 
 Actor-to-actor messaging with threading. Optional; load with `KHIVE_PACKS=kg,comm`.
 
@@ -2563,18 +2563,25 @@ request(ops="comm.reply(id=\"<message-id>\", content=\"On it.\")")
 
 Retrieve all messages in a conversation thread, ordered chronologically.
 
-| Param    | Type    | Required | Notes                                                               |
-| -------- | ------- | -------- | ------------------------------------------------------------------- |
-| `id`     | string  | yes      | Thread root: 8-char prefix or full UUID of the originating message. |
-| `limit`  | integer | no       | Default 100, max 500.                                               |
-| `order`  | string  | no       | `asc` (default)\|`desc`.                                            |
-| `after`  | string  | no       | Message-id or RFC 3339 cursor in the chosen order.                  |
-| `fields` | array   | no       | Same strict message-field projection as `comm.inbox`.               |
+| Param          | Type    | Required | Notes                                                                                                     |
+| -------------- | ------- | -------- | --------------------------------------------------------------------------------------------------------- |
+| `id`           | string  | yes      | Thread root: 8-char prefix or full UUID of the originating message, or a forum topic's full UUID or slug. |
+| `limit`        | integer | no       | Default 100, max 500.                                                                                     |
+| `order`        | string  | no       | `asc` (default)\|`desc`.                                                                                  |
+| `after`        | string  | no       | Message-id or RFC 3339 cursor in the chosen order.                                                        |
+| `after_number` | integer | no       | Forum topics only: posts numbered above this value, 0 or more.                                            |
+| `fields`       | array   | no       | Same strict message-field projection as `comm.inbox`.                                                     |
 
 ```
 request(ops="comm.thread(id=\"<thread-root-id>\")")
 request(ops="comm.thread(id=\"<thread-root-id>\", fields=[\"id\",\"from_actor\",\"sent_at\"])")
 ```
+
+A forum topic's full UUID or slug reads the topic, for a current participant only: every post's
+outbound copy in number order, with `read` taken from the caller's own copy, and a `topic` object
+holding `id`, `slug`, `title`, `participants` and `last_number`. Any other caller receives the
+`not_found` an unknown id receives. A topic refuses `after`, `order="desc"` and `mailbox_actor`,
+and is paged with `after_number`; a conversation thread refuses `after_number`.
 
 ### `comm.probe` — Assertive
 
@@ -2811,6 +2818,28 @@ request(ops="comm.topic_members(id=\"release-plan\", add=[\"lambda:c\"])")
 ```
 
 Returns `{topic_id, slug, title, participants, added, removed, unchanged, member_revision}`.
+
+### `comm.topics` — Declaration
+
+Sweep the caller's forum topics. For each topic where the caller is a current participant, the
+sweep returns the posts by other participants numbered above the caller's `seen_number`, oldest
+first. A topic with no such post has no entry. `enumerated` counts the topics where the caller is
+a participant, and `with_posts` counts the entries. Marking a post's inbound copy read moves
+`seen_number` to that post's number; it never moves backwards.
+
+| Param   | Type    | Required | Notes                                                                                                                           |
+| ------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `limit` | integer | no       | Posts per topic, 1 to 200. Default 20. A post beyond the limit is returned by the next sweep.                                   |
+| `tag`   | string  | no       | Return only posts carrying this tag: `decision`, `question` or `ask`.                                                           |
+| `ack`   | boolean | no       | Move each topic's `seen_number` to the highest post number the call returned for it. Refused with `tag` (`topic_ack_with_tag`). |
+
+```
+request(ops="comm.topics()")
+request(ops="comm.topics(ack=true)")
+```
+
+Returns `{enumerated, with_posts, topics}`. Each entry is `{id, slug, title, last_number,
+seen_number, count, has_more, posts}`, with `acknowledged_through` when `ack=true`.
 
 ---
 

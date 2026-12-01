@@ -1713,5 +1713,78 @@ async fn atomic_complete_result_reports_failed_audit_append() {
     assert_eq!(result["audit_persisted"], false);
 }
 
+/// Seed a message note directly; with `topic` it carries a forum topic, as a post's copy does.
+async fn seed_message(runtime: &KhiveRuntime, token: &NamespaceToken, topic: bool) -> Uuid {
+    let mut note = khive_storage::note::Note::new("local", "message", "atomic delete hook");
+    let id = note.id;
+    let mut properties =
+        json!({"direction": "inbound", "to_actor": "local", "thread_id": id.to_string()});
+    if topic {
+        properties["topic"] = json!({"id": id.to_string(), "slug": "release", "number": 1});
+    }
+    note.properties = Some(properties);
+    runtime
+        .notes(token)
+        .expect("notes store")
+        .upsert_note(note)
+        .await
+        .expect("seed message");
+    id
+}
+
+/// The atomic delete asks the note's owning pack before it plans: comm refuses a forum post,
+/// soft or hard, and accepts a plain message, whose plan then commits.
+#[tokio::test]
+async fn atomic_delete_runs_the_owning_pack_note_delete_hook() {
+    let runtime = scratch_runtime();
+    let token = runtime
+        .authorize(Namespace::parse("local").expect("ns"))
+        .expect("authorize");
+    let registry = full_registry(&runtime);
+    for hard in [false, true] {
+        let post = seed_message(&runtime, &token, true).await;
+        let error = prepare_one(
+            &runtime,
+            &token,
+            &registry,
+            "delete",
+            &json!({"id": post.to_string(), "hard": hard}),
+        )
+        .await
+        .expect_err("a forum post is not deleted");
+        assert!(
+            format!("{error:#}").contains("a forum post is not deleted"),
+            "{error:#}"
+        );
+        let kept = runtime
+            .notes(&token)
+            .expect("note store")
+            .get_note(post)
+            .await
+            .expect("read post")
+            .expect("the post stays");
+        assert!(kept.deleted_at.is_none());
+
+        let plain = seed_message(&runtime, &token, false).await;
+        let (plan, _) = prepare_one(
+            &runtime,
+            &token,
+            &registry,
+            "delete",
+            &json!({"id": plain.to_string(), "hard": hard}),
+        )
+        .await
+        .expect("a plain message deletes");
+        let outcome =
+            khive_runtime::atomic_runner::run_atomic_unit(runtime.sql().as_ref(), vec![plan])
+                .await
+                .expect("atomic runner");
+        assert!(
+            matches!(outcome, AtomicRunOutcome::Committed { .. }),
+            "{outcome:?}"
+        );
+    }
+}
+
 include!("atomic_project_origin_tests.rs");
 include!("atomic_apply/parameter_alias_tests.rs");

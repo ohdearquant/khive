@@ -158,6 +158,10 @@ pub(crate) async fn handle_thread(
         &params,
     )?;
     validate_message_projection_fields("thread", p.fields.as_deref())?;
+    // A forum topic is read as a whole, in number order, by a current participant.
+    if let Some(topic) = super::topic::topic_thread(runtime, token, &p, view.delegated).await? {
+        return Ok(topic);
+    }
     let limit = p.limit.unwrap_or(100).clamp(1, 500) as usize;
     let inherits_legacy_pool = caller_inherits_legacy_pool(token);
 

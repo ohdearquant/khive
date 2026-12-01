@@ -153,6 +153,10 @@ Revision `domain-effects-v39` classifies the three forum topic writers as
 `comm.post` writes a numbered post to every current participant, and
 `comm.topic_members` changes a topic's participant list.
 
+Revision `domain-effects-v40` classifies `comm.topics` as `Write`: it reads the
+caller's forum topics, and with `ack=true` it moves the caller's `seen_number`
+on each topic it returned posts for.
+
 | Exact name                        | Access | Surface    | Registration                                                                                            |
 | --------------------------------- | ------ | ---------- | ------------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs#L101)                              |
@@ -230,6 +234,7 @@ Revision `domain-effects-v39` classifies the three forum topic writers as
 | `comm.thread`                     | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L336)                              |
 | `comm.topic_members`              | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs)                                   |
 | `comm.topic_open`                 | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs)                                   |
+| `comm.topics`                     | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs)                                   |
 | `comm.transport_status`           | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L139)                              |
 | `comm.unread`                     | Read   | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L293)                              |
 | `comm.withheld_body`              | Write  | Verb       | [khive-pack-comm/src/vocab.rs](../../../khive-pack-comm/src/vocab.rs#L130)                              |
