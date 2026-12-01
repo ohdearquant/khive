@@ -446,6 +446,36 @@ async fn occupied_form_revision_key_refuses_the_load_without_writing() {
     assert_eq!(still_held["name"], "Revision key holder");
 }
 
+/// A form id or revision holding `@` is refused before anything is written: `@` joins the two
+/// in a form key, so `A@B` at revision `C` and `A` at revision `B@C` would be one key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_id_or_revision_holding_the_key_separator_is_refused_without_writing() {
+    let store = Store::new();
+    for (form_id, revision, named) in [("A@B", "C", "form_id"), ("A", "B@C", "revision")] {
+        let mut document = form_a();
+        document["form_id"] = json!(form_id);
+        document["revision"] = json!(revision);
+        let error = store
+            .registry
+            .dispatch("forms.load", json!({"document": document}))
+            .await
+            .expect_err("an id holding the separator is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("form_key_separator") && message.contains(named),
+            "{form_id}@{revision}: {message}"
+        );
+    }
+    let export = store.call("forms.export", json!({})).await;
+    assert_eq!(export["nodes"], json!([]), "{export}");
+
+    // The same document under a plain id loads.
+    let loaded = store
+        .call("forms.load", json!({"document": form_a()}))
+        .await;
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_loads_of_one_document_started_together_load_it_once() {
     let store = Store::new();
