@@ -163,12 +163,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The writer sink lets attempts use up to 768 of its 1,024 queue slots, reserving
   the rest for failures and other diagnostics. `sink_error_summary` adds
   `dropped_by_kind` and retains the aggregate total (#6774).
+- `forms.same` and `forms.split` refuse a new field name that already names a live field as
+  `field_name_taken`, and `forms.same`, `forms.split`, `forms.add_item` and `forms.load` refuse one
+  that another field keeps but no longer answers to as `field_name_taken` with `was a name of
+  field` and that field's name (#6863).
+- `forms.split` refuses a shared wording that also names another live field as
+  `shared_wording_ambiguous` (#6863).
+- `forms.same` and `forms.split` refuse an item that already means a field as
+  `item_already_bound` (#6863).
+- `forms.same`, `forms.split` and `forms.add_item` refuse binding to or splitting a general field
+  as `field_is_general` (#6863).
+- A forms write that loses to concurrent writes on three reads of the namespace in a row is
+  refused as `forms_write_contended`, naming what the last attempt lost on and, for a wording, the
+  wording and the id of the field holding it where the caller may see entity keys. Nothing is
+  written (#6863).
 
 ### Fixed
 
 - A read-only stdio bridge refuses a plan request it cannot annotate, with the same read-only
   reason, where it would have panicked on a plan that is not a JSON object (#7058).
 - Concurrent `forms.load` calls create at most one form entity per revision in a namespace (#6863).
+- Concurrent `forms.load`, `forms.add_item`, `forms.same` and `forms.split` calls give a wording to
+  at most one field in a namespace. A field claims the key `forms/wording/<folded wording>` for its
+  name and each alias when a forms write gives it that wording; a general field claims none. A
+  call that loses a claim to a concurrent write writes nothing, reads the namespace again and
+  answers as a later call would. A wording whose claim another field keeps is not added as an
+  alias, with a warning. Fields written before this release hold no claim and are still refused
+  by the check on the namespace as read (#6863).
+- Concurrent `forms.same` and `forms.split` calls bind an item to at most one field. Every bind
+  writes the item, recording the verb as `bound_by`, against the values it was read with, so a
+  call that read the item before another bound it writes nothing and then answers
+  `item_already_bound` (#6863).
 - `forms.neighbourhood` lists only asking lines in a field’s `asked_by` and `asked_of` and in the
   fields asked of a subject or role. Stating lines remain available under `stated_by` (#6892).
 - The audit events reference now states that every unattributed client shares the

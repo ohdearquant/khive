@@ -848,6 +848,13 @@ and writes none. `operation/<vocabulary>/<entity_type>/<name>` stays for this pa
 When `forms.load` creates a form entity, and when `forms.replay` rebuilds one, the verb claims
 `forms/form/<form_id>@<revision>` on that entity.
 
+When `forms.load`, `forms.add_item`, `forms.same` or `forms.split` gives a field a wording, as its
+name or an alias, the verb claims `forms/wording/<folded wording>` on that field. A general field
+claims none, and `forms.replay` claims none. A field keeps the claim on a wording it no longer
+answers to, and those four verbs do not give that wording to another field. `forms.replay` reads
+no wording claim: replayed into a namespace that already holds fields, it can write a field that
+answers to a wording another field holds or claims.
+
 A key's prefix then names the pack that writes it, so a reader knows whose uniqueness refused a
 clash, and neither pack writes under the other's prefix. A field name and an operation node name in
 one vocabulary never clash, which is section 7's per-node-type reading already. #6894 row 9's clash

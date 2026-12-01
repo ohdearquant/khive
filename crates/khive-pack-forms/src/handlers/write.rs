@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use khive_runtime::{entity_key_conflict, RuntimeError};
 use khive_storage::Entity;
-use khive_types::EdgeRelation;
+use khive_types::{Details, EdgeRelation, KhiveError};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -18,9 +18,10 @@ use super::views::{field_reply, nearest};
 use super::Ctx;
 use crate::store::{
     aliases, document_type_key, field_name_key, form_key, form_revision_entity_key, invalid,
-    is_general, is_system, known_as_of, known_as_pairs, known_as_value, label, node_content_key,
-    pending_premise, pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
-    staged_property_text, strings, type_of, wordings, Graph, Writes, GRAPH_RELATIONS,
+    is_general, is_system, known_as_of, known_as_pairs, known_as_value, label, lost_error, lost_on,
+    node_content_key, pending_premise, pending_premises, prop, prop_text, property_map, props,
+    quoted_names, scalar, staged_property_text, strings, type_of, wording_key, wordings, Graph,
+    Writes, GRAPH_RELATIONS, WORDING_KEY_PREFIX,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -48,6 +49,147 @@ pub(crate) const LOG_KEYS: [&str; 7] = [
 /// linked, so the bound keeps one load's links (48 values: 1,128) well inside
 /// one transaction.
 pub(crate) const MAX_EXCLUSIVE_VALUES: usize = 48;
+
+/// The most times a forms write reads the namespace and tries again after a
+/// concurrent write changed what it read.
+const WRITE_ATTEMPTS: usize = 3;
+
+/// Run `attempt` on a fresh read of the namespace until it commits or is
+/// refused. An attempt that a concurrent write beat wrote nothing, so the
+/// next one sees that write as a later call would. After `WRITE_ATTEMPTS`
+/// such attempts the write is refused as `forms_write_contended`.
+async fn attempts<F, Fut>(ctx: &Ctx<'_>, mut attempt: F) -> Result<Value, RuntimeError>
+where
+    F: FnMut(Graph) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, RuntimeError>>,
+{
+    let mut last = String::new();
+    for _ in 0..WRITE_ATTEMPTS {
+        let graph = Graph::load(ctx.runtime, ctx.token).await?;
+        let result = attempt(graph).await;
+        match result.as_ref().err().and_then(lost_on) {
+            Some(what) => last = what,
+            None => return result,
+        }
+    }
+    Err(contended(ctx, &last).await)
+}
+
+/// `forms_write_contended`: every attempt lost to a concurrent write. It names
+/// what the last attempt lost on, and for a wording the wording and the
+/// field holding it where the caller may see it.
+async fn contended(ctx: &Ctx<'_>, lost: &str) -> RuntimeError {
+    let mut pairs = vec![
+        ("reason", "forms_write_contended".to_owned()),
+        ("lost_on", lost.to_owned()),
+    ];
+    if let Some(wording) = lost.strip_prefix(WORDING_KEY_PREFIX) {
+        pairs.push(("wording", wording.to_owned()));
+        if ctx
+            .registry
+            .allows_entity_key_disclosure(ctx.token, "concept")
+        {
+            if let Ok(Some(holder)) = ctx
+                .runtime
+                .get_entity_by_key(ctx.token, "concept", lost)
+                .await
+            {
+                pairs.push(("existing_id", holder.id.to_string()));
+            }
+        }
+    }
+    KhiveError::conflict(format!(
+        "forms_write_contended: {WRITE_ATTEMPTS} attempts lost to concurrent writes on {lost}; nothing was written"
+    ))
+    .with_details(Details::new_owned(pairs))
+    .into()
+}
+
+/// The entity other than `field` that keeps the claim on `wording` and no
+/// longer answers to it. A holder that answers to it was given the wording
+/// after this write read the namespace, so the write lost to that one and
+/// reads again.
+async fn wording_holder(
+    ctx: &Ctx<'_>,
+    wording: &str,
+    field: Option<Uuid>,
+) -> Result<Option<Entity>, RuntimeError> {
+    let key = wording_key(wording);
+    let holder = ctx
+        .runtime
+        .get_entity_by_key(ctx.token, "concept", &key)
+        .await?
+        .filter(|holder| Some(holder.id) != field);
+    match holder {
+        Some(holder) if wordings(&holder).contains(&normalize(wording)) => Err(lost_error(
+            &key,
+            "a field that answers to the wording holds its claim",
+        )),
+        other => Ok(other),
+    }
+}
+
+fn holder_name(graph: &Graph, holder: &Entity) -> String {
+    graph
+        .get(holder.id)
+        .map_or_else(|| holder.name.clone(), |field| field.name.clone())
+}
+
+/// Refuse `name` for a field other than `field` when another field keeps its
+/// claim but no longer answers to it: a wording that was one field's name is
+/// not given to another.
+async fn refuse_former_name(
+    ctx: &Ctx<'_>,
+    graph: &Graph,
+    name: &str,
+    field: Option<Uuid>,
+) -> Result<(), RuntimeError> {
+    match wording_holder(ctx, name, field).await? {
+        Some(holder) => Err(invalid(format!(
+            "field_name_taken: \"{name}\" was a name of field \"{}\", which keeps it",
+            holder_name(graph, &holder)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Drop each alias of a new field whose claim another field keeps, with a
+/// warning, as an alias a live field answers to is dropped.
+async fn drop_claimed_aliases(
+    ctx: &Ctx<'_>,
+    graph: &Graph,
+    spec: &mut FieldSpec,
+    warnings: &mut Vec<String>,
+) -> Result<(), RuntimeError> {
+    let name = normalize(&spec.name);
+    let mut kept = Vec::new();
+    for alias in std::mem::take(&mut spec.aliases) {
+        if normalize(&alias) != name {
+            if let Some(holder) = wording_holder(ctx, &alias, None).await? {
+                warnings.push(format!(
+                    "\"{alias}\" was a name of field \"{}\", so it was not added as an alias of \"{}\"",
+                    holder_name(graph, &holder),
+                    spec.name
+                ));
+                continue;
+            }
+        }
+        kept.push(alias);
+    }
+    spec.aliases = kept;
+    Ok(())
+}
+
+/// Stage a new field's claims on its name and each of its aliases.
+fn claim_field_wordings(writes: &mut Writes, field: Uuid, spec: &FieldSpec) {
+    let mut seen = HashSet::new();
+    for wording in std::iter::once(&spec.name).chain(&spec.aliases) {
+        let folded = normalize(wording);
+        if !folded.is_empty() && seen.insert(folded) {
+            writes.add_key(field, wording_key(wording));
+        }
+    }
+}
 
 fn map<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
     pairs
@@ -857,8 +999,7 @@ fn already_loaded(form: &Entity, key: &str) -> Value {
 
 /// forms.load: one form revision from one document, all or nothing.
 pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    let graph = Graph::load(ctx.runtime, ctx.token).await?;
-    load_from(ctx, params, graph).await
+    attempts(ctx, |graph| load_from(ctx, params.clone(), graph)).await
 }
 
 /// forms.load against `graph`, the namespace as read before the write. A
@@ -1182,8 +1323,11 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         let owners = graph.owners(&spec.name, None);
         let slot = match owners.as_slice() {
             [] => {
+                refuse_former_name(ctx, &graph, &spec.name, None).await?;
                 keep_free_aliases(&graph, &mut spec, &mut warnings);
+                drop_claimed_aliases(ctx, &graph, &mut spec, &mut warnings).await?;
                 let (id, values) = stage_field(&mut writes, &spec)?;
+                claim_field_wordings(&mut writes, id, &spec);
                 claim_known_as(
                     ctx,
                     &graph,
@@ -1226,7 +1370,24 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                 }
                 // A later revision may print a shorter wording of a field it
                 // reuses; the field keeps it.
-                let added_aliases = new_aliases(&graph, existing, &mut spec, &mut warnings);
+                let mut added_aliases = new_aliases(&graph, existing, &mut spec, &mut warnings);
+                let mut kept_elsewhere = Vec::new();
+                for alias in &added_aliases {
+                    if let Some(holder) = wording_holder(ctx, alias, Some(existing.id)).await? {
+                        warnings.push(format!(
+                            "\"{alias}\" was a name of field \"{}\", so it was not added as an alias of \"{}\"",
+                            holder_name(&graph, &holder),
+                            existing.name
+                        ));
+                        kept_elsewhere.push(normalize(alias));
+                    }
+                }
+                added_aliases.retain(|alias| !kept_elsewhere.contains(&normalize(alias)));
+                spec.aliases
+                    .retain(|alias| !kept_elsewhere.contains(&normalize(alias)));
+                for alias in &added_aliases {
+                    writes.add_key(existing.id, wording_key(alias));
+                }
                 let mut properties = props(existing);
                 let mut changed = false;
                 if !added_aliases.is_empty() {
@@ -1760,7 +1921,7 @@ fn refuse_bound(graph: &Graph, item: &Entity) -> Result<(), RuntimeError> {
         .and_then(|id| graph.get(*id))
     {
         Some(target) => Err(invalid(format!(
-            "item \"{}\" already means \"{}\"",
+            "item_already_bound: item \"{}\" already means \"{}\"",
             label(item),
             target.name
         ))),
@@ -1778,7 +1939,7 @@ fn refuse_general(graph: &Graph, field: &Entity) -> Result<(), RuntimeError> {
         .filter_map(|c| graph.get(c))
         .collect();
     Err(invalid(format!(
-        "\"{}\" is a general wording that may mean {}; name one of them",
+        "field_is_general: \"{}\" is a general wording that may mean {}; name one of them",
         field.name,
         quoted_names(&children)
     )))
@@ -1809,7 +1970,8 @@ struct Printed<'a> {
 /// Bind an item to a field it means the same as: the edge, the label and any
 /// further wordings as aliases when no other field answers to them, in one
 /// update, and a logged decision.
-fn bind_same(
+async fn bind_same(
+    ctx: &Ctx<'_>,
     graph: &Graph,
     writes: &mut Writes,
     printed: Printed<'_>,
@@ -1837,6 +1999,15 @@ fn bind_same(
         {
             continue;
         }
+        if let Some(holder) = wording_holder(ctx, wording, Some(field.id)).await? {
+            warnings.push(format!(
+                "\"{wording}\" was a name of field \"{}\", so it was not added as an alias of \"{}\"",
+                holder_name(graph, &holder),
+                field.name
+            ));
+            continue;
+        }
+        writes.add_key(field.id, wording_key(wording));
         known.push(folded);
         list.push(wording.to_owned());
         if is_label {
@@ -1874,17 +2045,19 @@ fn settle_pending(
     graph: &Graph,
     writes: &mut Writes,
     item: &Entity,
+    verb: &str,
     field: Uuid,
     values: &HashMap<String, Uuid>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, RuntimeError> {
     let waiting = prop_text(item, "field_pending");
-    if waiting.is_some() || prop(item, "matched_field_wording").is_some() {
-        let mut properties = props(item);
-        properties.remove("matched_field_wording");
-        properties.remove("field_pending");
-        writes.update_entity(item, None, None, Some(properties))?;
-    }
+    // The item is written every time it is bound, with its preimage, so of
+    // two writes that bind one item from the same read the second rolls back.
+    let mut properties = props(item);
+    properties.remove("matched_field_wording");
+    properties.remove("field_pending");
+    properties.insert("bound_by".to_owned(), json!(verb));
+    writes.update_entity(item, None, None, Some(properties))?;
     let Some(wording) = waiting else {
         return Ok(Vec::new());
     };
@@ -1934,6 +2107,11 @@ fn settle_pending(
 
 /// forms.add_item: one printed item on a loaded form, and what it means.
 pub(crate) async fn add_item(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
+    attempts(ctx, |graph| add_item_from(ctx, params.clone(), graph)).await
+}
+
+/// forms.add_item against `graph`, the namespace as read before the write.
+async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
     let form_spec = params::text(&args, "form")?;
     let item_obj = params::object(&args, "item")?.ok_or_else(|| invalid("item is required"))?;
@@ -1950,7 +2128,6 @@ pub(crate) async fn add_item(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runt
         )));
     }
 
-    let graph = Graph::load(ctx.runtime, ctx.token).await?;
     let form = graph.find_form(&form_spec)?;
     let key = graph
         .key(form.id)
@@ -2023,6 +2200,7 @@ pub(crate) async fn add_item(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runt
         let field = graph.find_field(&target)?;
         refuse_general(&graph, field)?;
         let (added, _) = bind_same(
+            ctx,
             &graph,
             &mut writes,
             Printed {
@@ -2033,7 +2211,8 @@ pub(crate) async fn add_item(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runt
             field,
             &[],
             &mut warnings,
-        )?;
+        )
+        .await?;
         reply["status"] = json!("same");
         reply["field"] = json!({"id": field.id.to_string(), "name": field.name});
         reply["alias_added"] = json!(added);
@@ -2052,8 +2231,11 @@ pub(crate) async fn add_item(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runt
                 &proposed.value_type,
             );
             if near.is_empty() {
+                refuse_former_name(ctx, &graph, &proposed.name, None).await?;
                 keep_free_aliases(&graph, &mut proposed, &mut warnings);
+                drop_claimed_aliases(ctx, &graph, &mut proposed, &mut warnings).await?;
                 let (id, _) = stage_field(&mut writes, &proposed)?;
+                claim_field_wordings(&mut writes, id, &proposed);
                 writes.link(item, EdgeRelation::VariantOf, id);
                 reply["status"] = json!("new_field");
                 reply["field"] = json!({"id": id.to_string(), "name": proposed.name});
@@ -2076,6 +2258,11 @@ pub(crate) async fn add_item(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runt
 
 /// forms.same: an unbound item means an existing field, or a new one.
 pub(crate) async fn same(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
+    attempts(ctx, |graph| same_from(ctx, params.clone(), graph)).await
+}
+
+/// forms.same against `graph`, the namespace as read before the write.
+async fn same_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
     let item_spec_text = params::text(&args, "item")?;
     let field = params::opt_text(&args, "field")?;
@@ -2085,7 +2272,6 @@ pub(crate) async fn same(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
         return Err(invalid("pass exactly one of field and new_field"));
     }
 
-    let graph = Graph::load(ctx.runtime, ctx.token).await?;
     let item = item_of(&graph, &item_spec_text)?;
     refuse_bound(&graph, item)?;
     let form = prop_text(item, "form_key").unwrap_or_default();
@@ -2098,7 +2284,20 @@ pub(crate) async fn same(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
     if let Some(field) = field {
         let field = graph.find_field(&field)?;
         refuse_general(&graph, field)?;
+        // The item write goes first: a concurrent call that bound the item
+        // changed it, so this write loses on the item before it would repeat
+        // that call's edge.
+        settled = settle_pending(
+            &graph,
+            &mut writes,
+            item,
+            "forms.same",
+            field.id,
+            &graph_values(&graph, field.id),
+            &mut warnings,
+        )?;
         let (added, more) = bind_same(
+            ctx,
             &graph,
             &mut writes,
             Printed {
@@ -2109,15 +2308,8 @@ pub(crate) async fn same(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
             field,
             &further,
             &mut warnings,
-        )?;
-        settled = settle_pending(
-            &graph,
-            &mut writes,
-            item,
-            field.id,
-            &graph_values(&graph, field.id),
-            &mut warnings,
-        )?;
+        )
+        .await?;
         reply["field"] = json!({"id": field.id.to_string(), "name": field.name});
         reply["alias_added"] = json!(added);
         reply["aliases_added"] = json!(more);
@@ -2129,15 +2321,26 @@ pub(crate) async fn same(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
         let owners = graph.owners(&proposed.name, None);
         if !owners.is_empty() {
             return Err(invalid(format!(
-                "\"{}\" already names {}; pass field to bind to it, or use forms.split",
+                "field_name_taken: \"{}\" already names {}; pass field to bind to it, or use forms.split",
                 proposed.name,
                 quoted_names(&owners)
             )));
         }
+        refuse_former_name(ctx, &graph, &proposed.name, None).await?;
         keep_free_aliases(&graph, &mut proposed, &mut warnings);
+        drop_claimed_aliases(ctx, &graph, &mut proposed, &mut warnings).await?;
         let (id, values) = stage_field(&mut writes, &proposed)?;
+        claim_field_wordings(&mut writes, id, &proposed);
         writes.link(item.id, EdgeRelation::VariantOf, id);
-        settled = settle_pending(&graph, &mut writes, item, id, &values, &mut warnings)?;
+        settled = settle_pending(
+            &graph,
+            &mut writes,
+            item,
+            "forms.same",
+            id,
+            &values,
+            &mut warnings,
+        )?;
         reply["field"] = json!({"id": id.to_string(), "name": proposed.name});
         reply["aliases"] = json!(alias_list(&proposed.name, &proposed.aliases));
     }
@@ -2152,6 +2355,11 @@ pub(crate) async fn same(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeE
 /// forms.split: the item's wording names a different field than the live
 /// field of that name. One transaction, logged.
 pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
+    attempts(ctx, |graph| split_from(ctx, params.clone(), graph)).await
+}
+
+/// forms.split against `graph`, the namespace as read before the write.
+async fn split_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
     let field_spec_text = params::text(&args, "field")?;
     let item_spec_text = params::text(&args, "item")?;
@@ -2161,7 +2369,6 @@ pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     let existing_definition = params::opt_text(&args, "existing_definition")?;
     let general_definition = params::opt_text(&args, "general_definition")?;
 
-    let graph = Graph::load(ctx.runtime, ctx.token).await?;
     let field = graph.find_field(&field_spec_text)?;
     refuse_general(&graph, field)?;
     let item = item_of(&graph, &item_spec_text)?;
@@ -2202,15 +2409,16 @@ pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         let owners = graph.owners(name, except);
         if !owners.is_empty() {
             return Err(invalid(format!(
-                "\"{name}\" already names {}",
+                "field_name_taken: \"{name}\" already names {}",
                 quoted_names(&owners)
             )));
         }
+        refuse_former_name(ctx, &graph, name, except).await?;
     }
     let others = graph.owners(&shared, Some(field.id));
     if !others.is_empty() {
         return Err(invalid(format!(
-            "\"{shared}\" also names {}; resolve that first",
+            "shared_wording_ambiguous: \"{shared}\" also names {}; resolve that first",
             quoted_names(&others)
         )));
     }
@@ -2243,6 +2451,7 @@ pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         properties.insert("definition".to_owned(), json!(definition));
     }
     writes.update_entity(field, Some(&existing_name), None, Some(properties))?;
+    writes.add_key(field.id, wording_key(&existing_name));
 
     let (narrow, _) = stage_field(
         &mut writes,
@@ -2259,11 +2468,13 @@ pub(crate) async fn split(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         },
     )?;
     writes.link(item.id, EdgeRelation::VariantOf, narrow);
+    writes.add_key(narrow, wording_key(&new_name));
     let mut warnings = Vec::new();
     let settled = settle_pending(
         &graph,
         &mut writes,
         item,
+        "forms.split",
         narrow,
         &HashMap::new(),
         &mut warnings,
