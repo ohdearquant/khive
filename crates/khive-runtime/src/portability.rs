@@ -25,7 +25,9 @@ pub use conflicts::{
     ImportPolicySkippedEdge,
 };
 mod names;
-pub use names::{import_key_conflict, validate_archive_key_uniqueness, validate_entity_names};
+pub use names::{
+    import_key_conflict, validate_archive_key_uniqueness, validate_entity_names, HeldEntityKey,
+};
 
 /// Parse an optional archive timestamp, using `fallback` only when absent.
 ///

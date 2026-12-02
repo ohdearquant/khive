@@ -271,7 +271,7 @@ pub use pack::{
 };
 pub use params::{deser_params, deser_params_ref, integer_params_from_whole_floats};
 pub use phase_events::{emit_phase_event, is_benign_shutdown_cancellation};
-pub use portability::{ImportSummary, KgArchive};
+pub use portability::{HeldEntityKey, ImportSummary, KgArchive};
 pub use preference_verification::{LegacyPreferenceVerifier, VerifiedModelNetworkAttachment};
 pub use presentation::{
     apply_redundancy_drop, micros_to_iso, prepare_format_value, present, present_with_policy,
