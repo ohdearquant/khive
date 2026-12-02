@@ -52,6 +52,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `KhiveRuntime::seal_node_send` seals a node-addressed send through the installed route and takes
   the namespace token of the send; a request for another namespace is refused as a sender binding
   mismatch, and a runtime without a route refuses it as disabled.
+- `forms.load` takes `roles` on a field: the roles, from the term lists, of the subjects its lines
+  may be about. A line binding the field that is about no subject, or whose subject holds another
+  role, is refused as `field_role_refused`, naming the line, the field and the role, and nothing is written;
+  `forms.add_item` with `same_as` and `forms.same` refuse such a line the same way. A field with no
+  roles binds a line about any subject, as before. A reused field keeps its roles, a document that
+  gives it other roles is refused, and `forms.add_item` and `forms.same` refuse `roles` on a new
+  field.
 
 ### Changed
 

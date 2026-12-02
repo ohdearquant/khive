@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::lines::{
     check_subjects, constraint_specs, constraints_prop, declared_in, declared_on, line_props,
-    subject_props, subject_specs, term_specs, KnownTerms,
+    refuse_role, roles_text, subject_props, subject_specs, term_specs, KnownTerms,
 };
 use super::params::{self, Args};
 use super::views::{field_reply, nearest};
@@ -258,6 +258,9 @@ struct FieldSpec {
     known_as: Vec<(String, String)>,
     /// The broader field every answer to this one also answers (ADR-223 A1.1).
     narrows: Option<String>,
+    /// The roles of the subjects a line binding the field may be about; empty
+    /// when a line about any subject may bind it.
+    roles: Vec<String>,
 }
 
 /// The operation pack's node types (ADR-222 section 2). A vocabulary may not
@@ -359,6 +362,52 @@ fn refuse_known_as(spec: &FieldSpec) -> Result<(), RuntimeError> {
             spec.name
         )))
     }
+}
+
+/// Only forms.load takes the roles a field is declared for.
+fn refuse_roles(spec: &FieldSpec) -> Result<(), RuntimeError> {
+    if spec.roles.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "field \"{}\" gives roles, which forms.load takes; load the field in a form document",
+            spec.name
+        )))
+    }
+}
+
+/// The roles a loaded field is declared for; empty when it is declared for none.
+fn roles_of(field: &Entity) -> Vec<String> {
+    strings(prop(field, "roles"))
+}
+
+/// Write each role a document declares a field for under the role's canonical
+/// name, refusing a role that is not a loaded role or that the field lists twice.
+fn canonical_roles(spec: &mut FieldSpec, known: &KnownTerms) -> Result<(), RuntimeError> {
+    let mut seen = HashSet::new();
+    for role in spec.roles.iter_mut() {
+        let Some(name) = known.get(&("role".to_owned(), normalize(role))) else {
+            return Err(invalid(format!(
+                "field \"{}\" is declared for the role \"{role}\", which is not a loaded role; list it under terms",
+                spec.name
+            )));
+        };
+        if !seen.insert(normalize(name)) {
+            return Err(invalid(format!(
+                "field \"{}\" lists the role \"{role}\" twice",
+                spec.name
+            )));
+        }
+        *role = name.clone();
+    }
+    Ok(())
+}
+
+/// Whether two lists of roles hold the same roles, in any order.
+fn same_roles(a: &[String], b: &[String]) -> bool {
+    let fold =
+        |roles: &[String]| -> HashSet<String> { roles.iter().map(|r| normalize(r)).collect() };
+    fold(a) == fold(b)
 }
 
 /// Only forms.load takes the field a field narrows.
@@ -483,6 +532,7 @@ fn field_spec(obj: &Args) -> Result<FieldSpec, RuntimeError> {
     Ok(FieldSpec {
         known_as: known_as_spec(obj, &name)?,
         narrows: params::opt_text(obj, "narrows")?,
+        roles: params::string_list(obj, "roles")?,
         definition: params::text(obj, "definition")?,
         aliases: params::string_list(obj, "aliases")?,
         comparison: params::opt_text(obj, "comparison")?
@@ -603,6 +653,9 @@ fn stage_field(
     }
     if !spec.known_as.is_empty() {
         properties.insert("known_as".to_owned(), known_as_value(&spec.known_as));
+    }
+    if !spec.roles.is_empty() {
+        properties.insert("roles".to_owned(), json!(spec.roles));
     }
     let field = writes.create_entity(FIELD, &spec.name, None, properties)?;
     let mut values = HashMap::new();
@@ -1427,8 +1480,11 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     // the narrower field to the broader one.
     let mut value_types: HashMap<Uuid, String> = HashMap::new();
     let mut staged_narrows: HashMap<Uuid, Uuid> = HashMap::new();
+    // The roles each field the document loads is declared for.
+    let mut field_roles: HashMap<Uuid, Vec<String>> = HashMap::new();
     for field in params::list(doc, "fields")? {
         let mut spec = field_spec(params::entry(field, "field")?)?;
+        canonical_roles(&mut spec, &known)?;
         let folded = normalize(&spec.name);
         if fields.contains_key(&folded) {
             return Err(invalid(format!(
@@ -1456,6 +1512,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                 .await?;
                 counts.fields += 1;
                 counts.values += values.len();
+                field_roles.insert(id, spec.roles.clone());
                 comparisons.insert(
                     id,
                     spec.comparison
@@ -1484,6 +1541,20 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                         )));
                     }
                 }
+                // A reused field keeps the roles it was loaded with, and a field
+                // loaded with none takes a line about any subject: a later
+                // document never refuses a line an earlier form prints. A
+                // document that names no roles keeps the field's.
+                let held_roles = roles_of(existing);
+                if !spec.roles.is_empty() && !same_roles(&spec.roles, &held_roles) {
+                    return Err(invalid(format!(
+                        "field \"{}\" is declared for {}; the document says {}",
+                        spec.name,
+                        roles_text(&held_roles),
+                        roles_text(&spec.roles)
+                    )));
+                }
+                field_roles.insert(existing.id, held_roles);
                 // A later revision may print a shorter wording of a field it
                 // reuses; the field keeps it.
                 let mut added_aliases = new_aliases(&graph, existing, &mut spec, &mut warnings);
@@ -1580,6 +1651,12 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                 if !spec.known_as.is_empty() {
                     warnings.push(format!(
                         "field \"{}\" was not loaded, so its names in vocabularies were not recorded; load them with the field once it is decided",
+                        spec.name
+                    ));
+                }
+                if !spec.roles.is_empty() {
+                    warnings.push(format!(
+                        "field \"{}\" was not loaded, so the roles it is declared for were not recorded; load them with the field once it is decided",
                         spec.name
                     ));
                 }
@@ -1690,6 +1767,19 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             spec.filled_by.as_deref(),
             &declared,
         )?);
+        if let (Some(name), Some(Some((field, _)))) = (&field_name, &slot) {
+            let roles = match field_roles.get(field) {
+                Some(roles) => roles.clone(),
+                None => graph.get(*field).map(roles_of).unwrap_or_default(),
+            };
+            refuse_role(
+                &declared,
+                &spec.label,
+                item_properties.get("about").and_then(Value::as_str),
+                name,
+                &roles,
+            )?;
+        }
         if let (Some(name), Some(None)) = (&field_name, &slot) {
             // The wording waits for forms.same or forms.split, and so do the
             // rules of this form that take it as a premise.
@@ -2276,6 +2366,7 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     let own_system = graph.document_type_of(form.id).is_some_and(is_system);
     check_requires(&graph, &spec, &own_type)?;
     check_system_line(&spec, own_system.then_some(own_type.as_str()))?;
+    let declared = declared_on(&graph.subjects_of(&key));
     let mut properties = item_props(&spec, &key);
     properties.extend(line_props(
         item_obj,
@@ -2283,13 +2374,18 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
         &spec.item_kind,
         &spec.relation,
         spec.filled_by.as_deref(),
-        &declared_on(&graph.subjects_of(&key)),
+        &declared,
     )?);
+    let about = properties
+        .get("about")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
     let proposed_field = if let Some(field) = field {
         let proposed = field_spec(field)?;
         refuse_known_as(&proposed)?;
         refuse_narrows(&proposed)?;
+        refuse_roles(&proposed)?;
         let owners = graph.owners(&proposed.name, None);
         if !owners.is_empty() {
             properties.insert("matched_field_wording".to_owned(), json!(proposed.name));
@@ -2309,6 +2405,13 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     if let Some(target) = same_as {
         let field = graph.find_field(&target)?;
         refuse_general(&graph, field)?;
+        refuse_role(
+            &declared,
+            &spec.label,
+            about.as_deref(),
+            &field.name,
+            &roles_of(field),
+        )?;
         let (added, _) = bind_same(
             ctx,
             &graph,
@@ -2394,6 +2497,13 @@ async fn same_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     if let Some(field) = field {
         let field = graph.find_field(&field)?;
         refuse_general(&graph, field)?;
+        refuse_role(
+            &declared_on(&graph.subjects_of(&form)),
+            &item_label,
+            prop_text(item, "about").as_deref(),
+            &field.name,
+            &roles_of(field),
+        )?;
         // The item write goes first: a concurrent call that bound the item
         // changed it, so this write loses on the item before it would repeat
         // that call's edge.
@@ -2427,6 +2537,7 @@ async fn same_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         let mut proposed = field_spec(new_field)?;
         refuse_known_as(&proposed)?;
         refuse_narrows(&proposed)?;
+        refuse_roles(&proposed)?;
         proposed.aliases.extend(further);
         let owners = graph.owners(&proposed.name, None);
         if !owners.is_empty() {
@@ -2579,6 +2690,7 @@ async fn split_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value,
             comparison: prop_text(field, "comparison"),
             known_as: Vec::new(),
             narrows: None,
+            roles: Vec::new(),
         },
     )?;
     writes.link(item.id, EdgeRelation::VariantOf, narrow);
