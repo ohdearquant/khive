@@ -150,7 +150,7 @@ const P_TOOL: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub static TOOL_HANDLERS: [HandlerDef; 15] = [
+pub static TOOL_HANDLERS: [HandlerDef; 16] = [
     HandlerDef {
         name: "tool.register",
         description: "Create a registry object or update supplied fields on its existing name. Returns created, updated and unchanged for the registry row; capability links are additive and may change when the row is unchanged.",
@@ -161,7 +161,7 @@ pub static TOOL_HANDLERS: [HandlerDef; 15] = [
             ParamDef { name: "kind", param_type: "string", required: false, description: "tool, skill, plugin or verb. Defaults to tool on creation; equal, omitted or null preserves an existing kind. A different kind requires registering a new name.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "description", param_type: "string", required: false, description: "What it does; indexed for discovery. Omitted or null preserves the stored description.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "schema", param_type: "object", required: false, description: "Callable contract (for example an MCP inputSchema). Replaces the whole stored schema; {} clears its members. Omitted or null preserves it.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "source", param_type: "string", required: false, description: "Where it is installed, for example mcp:<server>, skills:<dir>, khive:<pack>. Equal, omitted or null preserves the stored source. A different source requires registering a new name.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "source", param_type: "string", required: false, description: "Where it is installed, for example mcp:<server>, skills:<dir>, khive:<pack>. Equal, omitted or null preserves the stored source. A different source is refused here: correct it in place with tool.correct_source, or register it under a new name.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "side_effect", param_type: "string", required: false, description: "read, write, egress or irreversible. Defaults to write on creation; omitted or null preserves the stored class. Corrections cannot move earlier in the listed order; an absent or unknown stored class cannot become read.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "trust", param_type: "string", required: false, description: "first_party, marketplace or external. Defaults to external on creation; omitted or null preserves the stored origin. Corrections cannot move earlier in the listed order; an absent or unknown stored origin can become only external.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "capabilities", param_type: "array of string", required: false, description: "Capability concept names this object implements; created when absent.", resolution_mode: IdResolutionMode::NotApplicable },
@@ -175,6 +175,17 @@ pub static TOOL_HANDLERS: [HandlerDef; 15] = [
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[P_TOOL, P_NAMESPACE],
+    },
+    HandlerDef {
+        name: "tool.correct_source",
+        description: "Correct one live registry row's source in place, keeping its id, name and kind. Admitted only when the caller holds an active grant on tool.correct_source; a policy or default allow does not admit. The scheme (the text before the first colon) cannot change, and a row declaring network, executable_digest or program is refused. In the same transaction every live allow policy in the namespace whose tool label is the name, compared ASCII case-insensitively and with no *, is retired, so grants pinned to the old definition and those allows stop deciding the name. An equal source returns unchanged. Returns id, full_id, updated, unchanged, source_before, source_after, policies_retired, grants_inactive and post_commit_degradations.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Commissive,
+        params: &[
+            P_TOOL,
+            ParamDef { name: "source", param_type: "string", required: true, description: "The corrected source, with the stored scheme, for example skills:<dir>.", resolution_mode: IdResolutionMode::NotApplicable },
+            P_NAMESPACE,
+        ],
     },
     HandlerDef {
         name: "tool.ingest",
