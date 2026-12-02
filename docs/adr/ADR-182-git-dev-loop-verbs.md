@@ -1987,7 +1987,7 @@ control red; dropping the opener check turns 152's refusal red while its control
 
 ## Amendment 29 (2026-12-02): reading a long discussion in parts
 
-**Status**: Proposed (2026-12-02). The ADR's Accepted status and every amendment above stand unchanged.
+**Status**: Accepted 2026-12-02 (#7155). The ADR's Accepted status and every amendment above stand unchanged.
 
 Adopted from a caller that bounds what one reply may carry. Under Amendment 22 one `git.issue` call
 returns up to a thousand comments of any length, and the only way to keep that under a reply limit
