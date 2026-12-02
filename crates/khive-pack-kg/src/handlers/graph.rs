@@ -14,8 +14,9 @@ use khive_storage::types::{
 };
 
 use super::common::{
-    deser, parse_direction, parse_relation, render_query_result, resolve_uuid_async, to_json,
-    DoublingWindowIter, NeighborProjection, NeighborsParams, QueryParams, TraverseParams, HARD_CAP,
+    deser, parse_direction, parse_relation, render_query_result, resolve_alias_async,
+    resolve_uuid_async, to_json, DoublingWindowIter, NeighborProjection, NeighborsParams,
+    QueryParams, TraverseParams, HARD_CAP,
 };
 use super::message_scope::{
     message_endpoint_permitted, message_neighbor_permitted, resolve_mailbox_graph_id,
@@ -23,6 +24,13 @@ use super::message_scope::{
 use crate::KgPack;
 
 const NEIGHBOR_LIMIT_CAP: u32 = 1000;
+
+/// Whether an anchor reads as an id (a UUID or an 8+ hex-digit prefix) rather
+/// than a name.
+fn id_shaped(reference: &str) -> bool {
+    Uuid::parse_str(reference).is_ok()
+        || (reference.len() >= 8 && reference.chars().all(|ch| ch.is_ascii_hexdigit()))
+}
 const MESSAGE_NEIGHBOR_SCAN_CAP: u32 = 10_000;
 
 #[derive(Serialize)]
@@ -51,7 +59,17 @@ impl KgPack {
                 .authorize_mailbox_view(token, "neighbors", None, &params)?;
         let p: NeighborsParams = deser(params)?;
         let node_id =
-            resolve_mailbox_graph_id(&self.runtime, registry, token, &mailbox_view, &p.id).await?;
+            match resolve_mailbox_graph_id(&self.runtime, registry, token, &mailbox_view, &p.id)
+                .await
+            {
+                // A name no entity carries may be an alias one entity holds.
+                Err(RuntimeError::NotFound(message)) if !id_shaped(&p.id) => {
+                    resolve_alias_async(&p.id, &self.runtime, token)
+                        .await?
+                        .ok_or(RuntimeError::NotFound(message))?
+                }
+                resolved => resolved?,
+            };
         let direction = parse_direction(p.direction.as_deref())?;
         let relations = p
             .relations

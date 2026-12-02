@@ -1174,9 +1174,11 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                 name: "id",
                 param_type: "uuid",
                 required: true,
-                description: "Complete UUID, unique 8+ hex prefix, or entity name of the node \
-                              whose neighbors to return. Prefix and name resolution search the \
-                              caller's primary namespace.",
+                description: "Complete UUID, unique 8+ hex prefix, entity name, or an alias one \
+                              entity holds, of the node whose neighbors to return. An alias \
+                              matches case-sensitively, as `resolve` does; one held by two or \
+                              more entities is refused, naming them. Prefix, name and alias \
+                              resolution search the caller's primary namespace.",
                 resolution_mode: IdResolutionMode::PrefixScopedToPrimary,
             },
             ParamDef {
