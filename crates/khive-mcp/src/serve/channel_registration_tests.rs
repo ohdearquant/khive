@@ -1553,6 +1553,239 @@ async fn only_a_boot_with_an_ingress_resident_holds_the_ingress_authority() {
     assert_eq!(*held.lock().unwrap(), [false, true, false, true]);
 }
 
+const NODE_TO: &str = "khive1:realm/agent";
+const NODE_DEVICE: u128 = 9;
+
+#[derive(Default)]
+struct StandInNodeRoute {
+    sealed: std::sync::Mutex<Vec<uuid::Uuid>>,
+}
+
+impl khive_runtime::channel_send::NodeSendRoute for StandInNodeRoute {
+    fn seal<'a>(
+        &'a self,
+        request: khive_runtime::channel_send::NodeSealRequest<'a>,
+    ) -> khive_runtime::channel_send::SealFuture<'a> {
+        Box::pin(async move {
+            self.sealed.lock().unwrap().push(request.logical_message_id);
+            Ok(khive_runtime::comm_transport::SenderEnvelope {
+                namespace: request.namespace.to_string(),
+                logical_message_id: request.logical_message_id,
+                outbound_note_id: uuid::Uuid::nil(),
+                kind: "node".to_string(),
+                slug: "stand-in".to_string(),
+                credential_ref: "stand-in".to_string(),
+                recipient_address: request.address.to_string(),
+                protocol_version: 1,
+                sender_agent_id: uuid::Uuid::from_u128(1).to_string(),
+                sender_assurance: khive_runtime::comm_transport::SenderAssurance::Claimed,
+                recipient_agent_id: uuid::Uuid::from_u128(2).to_string(),
+                recipient_device_id: uuid::Uuid::from_u128(NODE_DEVICE),
+                recipient_key_epoch: 1,
+                contact_generation: 1,
+                sender_key_epoch: 1,
+                recipient_key_fingerprint: "ab".repeat(32),
+                enc: vec![7u8; 32],
+                ciphertext: b"sealed by the stand-in".to_vec(),
+            })
+        })
+    }
+}
+
+/// Sends to a node address through the served host, then reads the sender transport row on the
+/// runtime that holds the recipient-ingress authority.
+struct NodeSendCaptureTransport {
+    route: Arc<StandInNodeRoute>,
+    observed: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl crate::transport::Transport for NodeSendCaptureTransport {
+    fn name(&self) -> &'static str {
+        "node-send-capture"
+    }
+    fn about(&self) -> &'static str {
+        "Local node send route fixture"
+    }
+    async fn serve(
+        &self,
+        server: crate::server::KhiveMcpServer,
+        _: &crate::transport::ServeOptions,
+    ) -> anyhow::Result<()> {
+        let sent = server
+            .verb_registry_clone()
+            .dispatch(
+                "comm.send",
+                serde_json::json!({"to": NODE_TO, "content": "hello node"}),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("node send: {error}"))?;
+        let logical_message_id = *self
+            .route
+            .sealed
+            .lock()
+            .unwrap()
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("the route sealed nothing"))?;
+        let runtime = server
+            .recipient_ingress_runtime()
+            .ok_or_else(|| anyhow::anyhow!("no recipient-ingress runtime"))?;
+        let row = runtime
+            .sender_transport(khive_runtime::comm_transport::EnvelopeKey {
+                logical_message_id,
+                recipient_device_id: uuid::Uuid::from_u128(NODE_DEVICE),
+                recipient_key_epoch: 1,
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("transport read: {error}"))?;
+        self.observed.lock().unwrap().push(row.is_some_and(|row| {
+            Some(row.envelope.outbound_note_id.to_string().as_str()) == sent["full_id"].as_str()
+        }));
+        Ok(())
+    }
+}
+
+/// A stand-in node send route installed through `install_node_send_route` serves a
+/// node-addressed `comm.send` on a served host, and its sender transport row lands on the
+/// runtime holding the recipient-ingress authority. On a two-backend boot with comm on the
+/// secondary, the route and the ingress authority both act on the secondary's runtime.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn an_installed_node_send_route_serves_on_the_runtime_that_holds_ingress() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+    // The route and the ingress resident are process-local callbacks. This runs in the private
+    // child process started above, so the variable reaches no other test.
+    std::env::set_var("KHIVE_NO_DAEMON", "1");
+    for multi in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let topology = if multi {
+            "[[backends]]\nname='main'\nkind='memory'\n[[backends]]\nname='secondary'\nkind='memory'\n[packs.comm]\nbackend='secondary'\nno_embed=true\n"
+        } else {
+            ""
+        };
+        std::fs::write(&path, topology).unwrap();
+        let memory = std::path::Path::new(":memory:");
+        let mut args = config_args(&path, (!multi).then_some(memory), true);
+        args.transport = Some("node-send-capture".into());
+        let route = Arc::new(StandInNodeRoute::default());
+        let mut registrations = ServeRegistrations::new();
+        registrations
+            .install_node_send_route(route.clone())
+            .unwrap();
+        registrations.register_resident(ingress_resident()).unwrap();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut transports = crate::transport::TransportRegistry::new();
+        transports.register(Box::new(NodeSendCaptureTransport {
+            route: route.clone(),
+            observed: observed.clone(),
+        }));
+        super::run_with_registrations(args, &transports, registrations)
+            .await
+            .unwrap();
+        assert_eq!(route.sealed.lock().unwrap().len(), 1, "multi={multi}");
+        assert_eq!(*observed.lock().unwrap(), [true], "multi={multi}");
+    }
+}
+
+#[test]
+#[serial_test::serial(config_ledger)]
+fn the_node_send_route_installs_once_before_construction_and_dispatches_locally() {
+    let route: Arc<dyn khive_runtime::channel_send::NodeSendRoute> =
+        Arc::new(StandInNodeRoute::default());
+    let custom: Arc<dyn khive_runtime::channel_send::ChannelSendRoute> =
+        Arc::new(CombinedProofRoute {
+            channel: ProbeChannel::new("fixture", "node-route-proof"),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+    let mut registrations = ServeRegistrations::new();
+    assert!(registrations.require_prebuilt_compatible().is_ok());
+    registrations
+        .install_node_send_route(route.clone())
+        .unwrap();
+    let second = registrations
+        .install_node_send_route(route.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(second.contains("already installed"), "{second}");
+    for kind in ["khive1", "KHIVE1"] {
+        assert!(
+            registrations
+                .register_send_route(kind, custom.clone())
+                .is_err(),
+            "{kind} stays reserved"
+        );
+    }
+    let refused = registrations
+        .require_prebuilt_compatible()
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("run_with_registrations"), "{refused}");
+    #[cfg(unix)]
+    {
+        use clap::Parser;
+        let stdio = crate::args::Args::parse_from(["mcp"]);
+        let forwarded = registrations
+            .require_local_dispatch(&stdio, false)
+            .unwrap_err()
+            .to_string();
+        assert!(forwarded.contains("node send route"), "{forwarded}");
+        assert!(registrations.require_local_dispatch(&stdio, true).is_ok());
+        assert!(registrations
+            .require_local_dispatch(&crate::args::Args::parse_from(["mcp", "--daemon"]), false)
+            .is_ok());
+    }
+
+    // A configuration that already carries a route refuses the boot's install and keeps
+    // everything else of the bundle out of it.
+    registrations
+        .register_send_route("fixture", custom.clone())
+        .unwrap();
+    let mut preinstalled = khive_runtime::RuntimeConfig::no_embeddings();
+    preinstalled
+        .node_send_route
+        .install(Arc::new(StandInNodeRoute::default()))
+        .unwrap();
+    assert!(registrations
+        .install_runtime_config(&mut preinstalled)
+        .is_err());
+    assert!(
+        preinstalled.channel_send_routes.is_empty(),
+        "a refused install assigns nothing"
+    );
+    let mut fresh = khive_runtime::RuntimeConfig::no_embeddings();
+    assert!(!fresh.node_send_route.is_installed());
+    registrations.install_runtime_config(&mut fresh).unwrap();
+    assert!(fresh.node_send_route.is_installed());
+    assert!(!fresh.channel_send_routes.is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn installing_a_node_send_route_leaves_the_configuration_identity_unchanged() {
+    let build = |route: bool| {
+        let mut config = khive_runtime::RuntimeConfig {
+            db_path: None,
+            packs: vec!["kg".into(), "comm".into()],
+            actor_id: Some("actor:identity".into()),
+            ..khive_runtime::RuntimeConfig::no_embeddings()
+        };
+        if route {
+            config
+                .node_send_route
+                .install(Arc::new(StandInNodeRoute::default()))
+                .unwrap();
+        }
+        let runtime = khive_runtime::KhiveRuntime::new(config).unwrap();
+        crate::server::KhiveMcpServer::new(runtime).unwrap()
+    };
+    let plain = build(false);
+    let routed = build(true);
+    assert_eq!(plain.config_id(), routed.config_id());
+}
+
 #[test]
 #[serial_test::serial(config_ledger)]
 fn an_ingress_resident_requires_construction_and_local_dispatch() {

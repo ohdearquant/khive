@@ -8,10 +8,14 @@ const NODE_TO: &str = "khive1:realm/agent";
 const NODE_DEVICE: u128 = 9;
 const NODE_CIPHERTEXT: &[u8] = b"sealed-by-test-route";
 
+/// Alters a sealed envelope before the test route returns it.
+type Tamper = fn(&mut SenderEnvelope);
+
 /// Test route: records every logical id it is asked to seal, and either refuses or returns a
-/// fixed sealed envelope.
+/// fixed sealed envelope, optionally altered by `tamper` before it is returned.
 struct NodeTestRoute {
     refusal: Option<crate::node_route::NodeSendRefusal>,
+    tamper: Option<Tamper>,
     sealed_ids: std::sync::Mutex<Vec<Uuid>>,
 }
 
@@ -19,6 +23,7 @@ impl NodeTestRoute {
     fn accepting() -> Arc<Self> {
         Arc::new(Self {
             refusal: None,
+            tamper: None,
             sealed_ids: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -26,6 +31,15 @@ impl NodeTestRoute {
     fn refusing(refusal: crate::node_route::NodeSendRefusal) -> Arc<Self> {
         Arc::new(Self {
             refusal: Some(refusal),
+            tamper: None,
+            sealed_ids: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn tampering(tamper: Tamper) -> Arc<Self> {
+        Arc::new(Self {
+            refusal: None,
+            tamper: Some(tamper),
             sealed_ids: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -48,7 +62,7 @@ impl crate::node_route::NodeSendRoute for NodeTestRoute {
             if let Some(refusal) = &self.refusal {
                 return Err(refusal.clone());
             }
-            Ok(SenderEnvelope {
+            let mut envelope = SenderEnvelope {
                 namespace: "local".to_string(),
                 logical_message_id: request.logical_message_id,
                 outbound_note_id: Uuid::nil(),
@@ -67,7 +81,11 @@ impl crate::node_route::NodeSendRoute for NodeTestRoute {
                 recipient_key_fingerprint: "ab".repeat(32),
                 enc: vec![7u8; 32],
                 ciphertext: NODE_CIPHERTEXT.to_vec(),
-            })
+            };
+            if let Some(tamper) = self.tamper {
+                tamper(&mut envelope);
+            }
+            Ok(envelope)
         })
     }
 }
@@ -164,6 +182,48 @@ async fn node_send_refusals_write_nothing_and_have_distinct_reasons() {
     assert_ne!(texts[0], texts[1]);
     assert_ne!(texts[1], texts[2]);
     assert_ne!(texts[0], texts[2]);
+}
+
+/// The route is host code. An envelope it returns for another namespace, another logical
+/// message or another recipient is refused before the write, and nothing is stored.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn an_envelope_naming_another_send_is_refused_before_the_write() {
+    let tampers: [(&str, Tamper); 3] = [
+        ("namespace", |envelope| {
+            envelope.namespace = "another-namespace".to_string()
+        }),
+        ("logical message", |envelope| {
+            envelope.logical_message_id = Uuid::from_u128(77)
+        }),
+        ("recipient", |envelope| {
+            envelope.recipient_address = "khive1:realm/another-agent".to_string()
+        }),
+    ];
+    for (field, tamper) in tampers {
+        let route = NodeTestRoute::tampering(tamper);
+        let (sender, runtime) = routed_sender(&route);
+        let err = sender
+            .dispatch(
+                "comm.send",
+                json!({"to": NODE_TO, "subject": "s", "content": "misbound"}),
+            )
+            .await
+            .expect_err("an envelope for another send is refused");
+        let text = format!("{err:?}");
+        assert!(text.contains("could not be sealed"), "{field}: {text}");
+        assert_eq!(route.ids().len(), 1, "{field}: the route was asked once");
+        assert_eq!(
+            message_count(&runtime, false).await,
+            0,
+            "{field}: no message row"
+        );
+        assert_eq!(
+            transport_row_count(&runtime).await,
+            0,
+            "{field}: no transport row"
+        );
+    }
 }
 
 #[tokio::test]
