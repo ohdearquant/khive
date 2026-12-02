@@ -325,10 +325,10 @@ def main():
         # operations require an installed backend.
         # The kg pack also carries its one documented sub-namespace,
         # stream.append / stream.batch / stream.read / stream.stat / stream.truncate (ADR-174
-        # §2); git grew from four verbs to twenty-six with the dev-loop surface
+        # §2); git grew from four verbs to twenty-eight with the dev-loop surface
         # (checkout, diff, gates, receipts, reconcile, status, log, init,
-        # pr_open, pr_review, pr_merge, pr_state, pr_edit, pr_close, pr_list, issue, issue_list, check_log, branch_delete,
-        # fetch, update_ref;
+        # pr_open, pr_review, pr_merge, pr_state, pr_edit, pr_close, pr_ready, pr_list, issue, issue_list,
+        # check_log, branch_delete, fetch, update_ref, merge;
         # ADR-182) plus git.ingest_cursor
         # (ADR-088 Amendment 1, the persisted ingest cursor read);
         # tool contributes fifteen verbs, including tool.policy_delete, and
@@ -347,8 +347,8 @@ def main():
         # (ADR-040, forum topics amendment).
         # Update this number when the pack set or verb surface changes; a
         # silent drift here is the bug this assertion exists to catch.
-        assert verbs_result["total"] == 177, (
-            f"expected 177 user-facing verbs from the 14 default packs "
+        assert verbs_result["total"] == 179, (
+            f"expected 179 user-facing verbs from the 14 default packs "
             f"(session contributes 4 T1 verbs promoted to Visibility::Verb per "
             f"ADR-083 plus dependency-gated transcript search, stats and vacuum; "
             f"context is the 17th kg-substrate bare verb per ADR-089; "
@@ -370,7 +370,7 @@ def main():
             f"the internal inbound sibling after an ambiguous atomic write), "
             f"kg also carries stream.append/stream.batch/stream.read/stream.stat/stream.truncate "
             f"(ADR-174); "
-            f"git contributes twenty-six verbs with the ADR-182 dev-loop surface "
+            f"git contributes twenty-eight verbs with the ADR-182 dev-loop surface "
             f"and git.ingest_cursor; "
             f"tool contributes fifteen verbs including tool.policy_delete "
             f"(ADR-180 Amendment 3), and exec nine; "

@@ -57,3 +57,5 @@ include!("dev_loop_tests/repository_safety_tests.rs");
 include!("dev_loop_tests/fetched_refs_tests.rs");
 
 include!("dev_loop_tests/scoped_checkout_tests.rs");
+
+include!("dev_loop_tests/merge_tests.rs");
