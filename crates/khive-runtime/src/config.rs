@@ -136,6 +136,9 @@ pub struct NamespaceToken {
     gate_explicit_namespace: Option<String>,
     request_id: Option<u64>,
     visible: Vec<Namespace>,
+    /// The read set this request would have had without an explicit
+    /// `namespace` argument. Equal to `visible` unless dispatch narrowed it.
+    default_visible: Vec<Namespace>,
     actor: ActorRef,
     actor_verified: bool,
     process_ref: Option<String>,
@@ -168,6 +171,7 @@ impl NamespaceToken {
             gate_explicit_namespace: None,
             request_id: None,
             namespace,
+            default_visible: visible.clone(),
             visible,
             actor,
             actor_verified: false,
@@ -251,6 +255,20 @@ impl NamespaceToken {
     /// a member of this set. The write namespace is always included.
     pub fn visible_namespaces(&self) -> &[Namespace] {
         &self.visible
+    }
+
+    /// The read set this request would have had without an explicit `namespace`
+    /// argument. It equals [`Self::visible_namespaces`] except on the
+    /// explicit-namespace dispatch path, which keeps it so a handler can tell an
+    /// endpoint the request narrowed away from one the caller cannot read at all.
+    /// Nothing is read through it (ADR-048 section 9).
+    pub(crate) fn default_visible_namespaces(&self) -> &[Namespace] {
+        &self.default_visible
+    }
+
+    pub(crate) fn with_default_visible(mut self, default_visible: Vec<Namespace>) -> Self {
+        self.default_visible = default_visible;
+        self
     }
 
     /// Return a deduplicated list of visible namespace strings (borrowed).

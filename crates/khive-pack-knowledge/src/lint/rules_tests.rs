@@ -1,5 +1,6 @@
 use super::*;
 use chrono::{TimeZone, Utc};
+use khive_runtime::graph_lint::LintEndpoints;
 use khive_storage::{Edge, EdgeRelation};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -31,6 +32,8 @@ fn edge(id: u128, source: u128, target: u128, relation: &str, weight: f64) -> In
         source_soft_deleted: false,
         target_soft_deleted: false,
         contract_valid: Some(true),
+        source_outside_scope: false,
+        target_outside_scope: false,
     }
 }
 
@@ -167,7 +170,34 @@ fn raw_degree_and_density_keep_self_loops_and_dangling_live_endpoints() {
         report.stats.density_histogram,
         BTreeMap::from([("3".into(), 1)])
     );
-    assert_eq!(report.summary.by_rule[&Rule::DanglingEdge], 1);
+    assert_eq!(report.summary.by_rule[&Rule::DanglingEdge], 2);
+    let dangling_row = |id: u128| {
+        report
+            .violations
+            .iter()
+            .find(|row| row.rule == Rule::DanglingEdge && row.subject.id() == Uuid::from_u128(id))
+            .unwrap()
+    };
+    let tombstoned = dangling_row(102);
+    assert_eq!(tombstoned.severity, Severity::Error);
+    assert!(tombstoned.auto_fixable);
+    assert_eq!(
+        tombstoned.endpoints,
+        Some(LintEndpoints {
+            source: EndpointState::Live,
+            target: EndpointState::SoftDeleted,
+        })
+    );
+    let absent = dangling_row(103);
+    assert_eq!(absent.severity, Severity::Error);
+    assert!(!absent.auto_fixable);
+    assert_eq!(
+        absent.endpoints,
+        Some(LintEndpoints {
+            source: EndpointState::Live,
+            target: EndpointState::Absent,
+        })
+    );
     assert_eq!(report.summary.by_rule[&Rule::DirectionViolation], 1);
     assert!(!report.summary.by_rule.contains_key(&Rule::LowWeightEdge));
     assert_eq!(report.summary.by_rule[&Rule::ConceptNoParent], 1);
@@ -297,4 +327,73 @@ fn report_order_and_severity_floor_do_not_depend_on_capture_iteration_order() {
         .violations
         .iter()
         .all(|row| row.severity == Severity::Error));
+}
+
+#[test]
+fn outside_scope_endpoint_is_a_disclosed_warning_and_soft_deletion_outranks_absence() {
+    let near = entity(1, "concept", "near");
+    let mut outside = edge(101, 1, 2, "extends", 0.8);
+    outside.target_live = false;
+    outside.target_outside_scope = true;
+    outside.contract_valid = None;
+    let mut mixed = edge(102, 3, 4, "extends", 0.8);
+    mixed.source_live = false;
+    mixed.source_soft_deleted = true;
+    mixed.target_live = false;
+    mixed.contract_valid = None;
+    let edges = vec![outside, mixed];
+    let report = evaluate(std::slice::from_ref(&near), &[], &edges, &all());
+    assert_eq!(report.stats.total_edges, 2);
+    assert_eq!(
+        report.stats.density_histogram,
+        BTreeMap::from([("1".into(), 1)])
+    );
+    assert_eq!(report.summary.by_rule[&Rule::DanglingEdge], 2);
+    let dangling_row = |id: u128| {
+        report
+            .violations
+            .iter()
+            .find(|row| row.rule == Rule::DanglingEdge && row.subject.id() == Uuid::from_u128(id))
+            .unwrap()
+    };
+    let outside_row = dangling_row(101);
+    assert_eq!(outside_row.severity, Severity::Warn);
+    assert!(!outside_row.auto_fixable);
+    assert_eq!(
+        outside_row.endpoints,
+        Some(LintEndpoints {
+            source: EndpointState::Live,
+            target: EndpointState::OutsideScope,
+        })
+    );
+    let wire = serde_json::to_value(outside_row).unwrap();
+    assert_eq!(
+        wire["endpoints"],
+        json!({"source":"live","target":"outside_scope"})
+    );
+    let mixed_row = dangling_row(102);
+    assert_eq!(mixed_row.severity, Severity::Error);
+    assert!(mixed_row.auto_fixable);
+    assert_eq!(
+        mixed_row.endpoints,
+        Some(LintEndpoints {
+            source: EndpointState::SoftDeleted,
+            target: EndpointState::Absent,
+        })
+    );
+    for row in &report.violations {
+        let wire = serde_json::to_value(row).unwrap();
+        assert_eq!(
+            wire.get("endpoints").is_some(),
+            row.rule == Rule::DanglingEdge
+        );
+    }
+    let errors = evaluate(
+        &[near],
+        &[],
+        &edges,
+        &Selection::parse(json!({"rules":["dangling-edge"],"severity":"error"})).unwrap(),
+    );
+    assert_eq!(errors.violations.len(), 1);
+    assert_eq!(errors.violations[0].subject.id(), Uuid::from_u128(102));
 }

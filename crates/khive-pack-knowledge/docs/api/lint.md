@@ -13,7 +13,7 @@ Nulls, invalid values and wrong types are refused.
 | Rule                     | Severity | Checks                                                      |
 | ------------------------ | -------- | ----------------------------------------------------------- |
 | `orphan-entity`          | error    | Live entity has no visible incident edges                   |
-| `dangling-edge`          | error    | Edge has a confirmed soft-deleted endpoint                  |
+| `dangling-edge`          | error    | Edge has a soft-deleted, absent or out-of-scope endpoint    |
 | `min-edge-density`       | error    | Concept degree below 4, project below 3, or person below 1  |
 | `direction-violation`    | error    | Resolved endpoint types violate current shared link rules   |
 | `missing-entity-type`    | warn     | Project/resource lacks a nonempty canonical entity type     |
@@ -27,14 +27,25 @@ Nulls, invalid values and wrong types are refused.
 | `note-no-annotates`      | info     | Note lacks a valid live outgoing annotation                 |
 
 `rules=["stats-only"]` is a sole selector and cannot request fixes. It returns
-exactly `{stats: ...}`. Other selections return `violations`, `summary` and
-`stats`. Statistics always cover the complete visible observation before fixes,
+exactly `{stats, scope}`. Other selections return `violations`, `summary`,
+`stats` and `scope`. Statistics always cover the complete visible observation before fixes,
 regardless of rule selection or severity. Density counts distinct incident live
 edge IDs, including a dangling edge at its live end and a self-loop once. Property
 coverage counts top-level member presence, including explicit nulls.
 
+`scope.namespaces` lists the namespaces the request read, in the order of its
+token. Each `dangling-edge` row carries `endpoints: {source, target}`, and each
+state is one of `live`, `soft_deleted`, `absent` or `outside_scope`. A
+soft-deleted endpoint is an error that `fix=true` can repair. An endpoint that no
+registered store holds is an error that the fix skips. `outside_scope` appears
+only when the request named a `namespace` and the endpoint's namespace is in the
+caller's default read set, the set read without that argument: the row is a
+warning, is never fixed, and discloses nothing about the endpoint beyond that
+state. The edge still counts in the statistics. An endpoint the caller cannot
+read by default keeps its edge out of the report and the statistics.
+
 `fix=true` adds a `fixes` array and `summary.fixed`, counting confirmed committed
-actions. The three families soft-delete an unchanged dangling edge, propose a
+actions. The three families soft-delete an unchanged edge whose endpoint is soft-deleted, propose a
 question about observed duplicates, and mark an unchanged superseded entity
 deprecated. They preserve ordinary mutation authorization and events. A duplicate
 proposal never merges entities or selects a winner.
