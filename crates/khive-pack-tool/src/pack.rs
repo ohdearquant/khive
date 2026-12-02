@@ -52,6 +52,31 @@ impl khive_runtime::PackFactory for ToolPackFactory {
 
 inventory::submit! { khive_runtime::PackRegistration(&ToolPackFactory) }
 
+/// Remove a `help` argument that asks for the verb to run. Every verb accepts
+/// `help` without declaring it (the universal parameters of
+/// `khive_runtime::input_schema`): `help=true` is answered by the registry with
+/// the verb's description and does not reach this pack, so the values that
+/// arrive here are `false` and `null`, which run the verb. Any other value is
+/// refused rather than ignored, so a malformed request for the description
+/// does not run a verb that writes.
+fn take_help_argument(verb: &str, mut params: Value) -> Result<Value, RuntimeError> {
+    if let Some(object) = params.as_object_mut() {
+        match object.get("help") {
+            None => {}
+            Some(Value::Bool(false) | Value::Null) => {
+                object.remove("help");
+            }
+            Some(_) => {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "{verb}: help must be false or omitted to run the verb; \
+                     help=true returns its description"
+                )));
+            }
+        }
+    }
+    Ok(params)
+}
+
 /// Refuse a top-level argument the verb does not declare, naming it and the
 /// arguments the verb accepts, so a misspelled or invented argument (for
 /// example `trust_origin` for `trust`) is never silently ignored. The accepted
@@ -97,6 +122,7 @@ impl PackRuntime for ToolPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
+        let params = take_help_argument(verb, params)?;
         refuse_undeclared_arguments(verb, &params)?;
         let rt = self.runtime();
         match verb {
@@ -109,9 +135,9 @@ impl PackRuntime for ToolPack {
             "tool.list" => handlers::list(rt, token, params).await,
             "tool.check" => handlers::check(rt, token, params).await,
             "tool.request" => handlers::request(rt, registry, token, params).await,
-            "tool.grant" => handlers::decide_request(rt, token, params, "granted").await,
-            "tool.deny" => handlers::decide_request(rt, token, params, "denied").await,
-            "tool.revoke" => handlers::decide_request(rt, token, params, "revoked").await,
+            "tool.grant" => handlers::grant(rt, token, params).await,
+            "tool.deny" => handlers::deny(rt, token, params).await,
+            "tool.revoke" => handlers::revoke(rt, token, params).await,
             "tool.requests" => handlers::requests(rt, token, params).await,
             "tool.policy" => handlers::set_policy(rt, token, params).await,
             "tool.policy_delete" => handlers::delete_policy(rt, token, params).await,

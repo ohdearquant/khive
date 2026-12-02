@@ -565,25 +565,47 @@ fn validate_registration_correction(
     Ok(())
 }
 
-fn registration_patch(existing: &Entity, spec: &RegisterSpec, supplied: &Value) -> EntityPatch {
-    let present = |field| supplied.get(field).is_some_and(|value| !value.is_null());
+/// The correctable fields a `tool.register` call supplied with a non-null
+/// value. Only a supplied field is compared against an existing row.
+#[derive(Clone, Copy)]
+struct SuppliedFields {
+    description: bool,
+    kind: bool,
+    schema: bool,
+    source: bool,
+    side_effect: bool,
+    trust: bool,
+}
+
+fn registration_patch(
+    existing: &Entity,
+    spec: &RegisterSpec,
+    supplied: SuppliedFields,
+) -> EntityPatch {
     let mut patch = EntityPatch::default();
-    if present("description") && existing.description != spec.description {
+    if supplied.description && existing.description != spec.description {
         patch.description = Some(spec.description.clone());
     }
-    let kind_changed =
-        present("kind") && existing.entity_type.as_deref() != Some(spec.kind.as_str());
+    let kind_changed = supplied.kind && existing.entity_type.as_deref() != Some(spec.kind.as_str());
     if kind_changed {
         patch.entity_type = Some(Some(spec.kind.clone()));
     }
     let mut properties = serde_json::Map::new();
-    for (key, value) in [
-        ("schema", spec.schema.clone()),
-        ("source", spec.source.as_ref().map(|value| json!(value))),
-        ("side_effect", Some(json!(spec.side_effect))),
-        ("trust", Some(json!(spec.trust))),
+    for (key, present, value) in [
+        ("schema", supplied.schema, spec.schema.clone()),
+        (
+            "source",
+            supplied.source,
+            spec.source.as_ref().map(|value| json!(value)),
+        ),
+        (
+            "side_effect",
+            supplied.side_effect,
+            Some(json!(spec.side_effect)),
+        ),
+        ("trust", supplied.trust, Some(json!(spec.trust))),
     ] {
-        if present(key) {
+        if present {
             if let Some(value) = value {
                 if existing
                     .properties
@@ -630,7 +652,7 @@ async fn register_with_updates(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
     spec: RegisterSpec,
-    supplied: Option<&Value>,
+    supplied: Option<SuppliedFields>,
 ) -> Result<(Entity, bool, bool, Vec<Value>), RuntimeError> {
     one_of(&spec.kind, KINDS, "kind")?;
     one_of(&spec.side_effect, SIDE_EFFECTS, "side_effect")?;
@@ -780,8 +802,17 @@ pub(crate) async fn register(
         capabilities: opt_str_list(&params, "capabilities")?,
         tags: opt_str_list(&params, "tags")?,
     };
+    let given = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
+    let supplied = SuppliedFields {
+        description: given(params.get("description")),
+        kind: given(params.get("kind")),
+        schema: given(params.get("schema")),
+        source: given(params.get("source")),
+        side_effect: given(params.get("side_effect")),
+        trust: given(params.get("trust")),
+    };
     let (entity, created, updated, capabilities) =
-        register_with_updates(rt, token, spec, Some(&params)).await?;
+        register_with_updates(rt, token, spec, Some(supplied)).await?;
     Ok(json!({
         "ok": true,
         "created": created,
@@ -1348,32 +1379,60 @@ pub(crate) async fn request(
     Ok(v)
 }
 
-pub(crate) async fn decide_request(
+pub(crate) async fn grant(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
     params: Value,
-    status: &str,
 ) -> Result<Value, RuntimeError> {
     let id = req_str(&params, "id")?;
     let note = opt_str(&params, "note")?;
+    let expires_in_s = opt_i64(&params, "expires_in_s")?;
+    decide_request(rt, token, &id, note, "granted", expires_in_s).await
+}
+
+pub(crate) async fn deny(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    let id = req_str(&params, "id")?;
+    let note = opt_str(&params, "note")?;
+    decide_request(rt, token, &id, note, "denied", None).await
+}
+
+pub(crate) async fn revoke(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    let id = req_str(&params, "id")?;
+    let note = opt_str(&params, "note")?;
+    decide_request(rt, token, &id, note, "revoked", None).await
+}
+
+/// Move one grant request to `status`. Only a grant carries an expiry.
+async fn decide_request(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    id: &str,
+    note: Option<String>,
+    status: &str,
+    expires_in_s: Option<i64>,
+) -> Result<Value, RuntimeError> {
     let ns = token.namespace().as_str().to_string();
-    let current = policy::get_grant(rt, &ns, &id).await?;
+    let current = policy::get_grant(rt, &ns, id).await?;
     let decider = actor_label(token);
     policy::validate_transition(&current, status, &decider)?;
-    let expires_at = if status == "granted" {
-        opt_i64(&params, "expires_in_s")?
-            .map(|seconds| {
-                let duration = seconds.max(0).checked_mul(1_000_000).ok_or_else(|| {
-                    RuntimeError::InvalidInput("expires_in_s is too large".to_string())
-                })?;
-                now_micros().checked_add(duration).ok_or_else(|| {
-                    RuntimeError::InvalidInput("expires_in_s is too large".to_string())
-                })
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let expires_at = expires_in_s
+        .map(|seconds| {
+            let duration = seconds.max(0).checked_mul(1_000_000).ok_or_else(|| {
+                RuntimeError::InvalidInput("expires_in_s is too large".to_string())
+            })?;
+            now_micros()
+                .checked_add(duration)
+                .ok_or_else(|| RuntimeError::InvalidInput("expires_in_s is too large".to_string()))
+        })
+        .transpose()?;
     let row = policy::set_grant_status(
         rt,
         token,
