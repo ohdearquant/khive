@@ -230,7 +230,9 @@ impl GitPack {
             "comments_total": comments_total,
             "comments_from": from,
             "comments_next": next,
-            "comments_truncated": next.is_some(),
+            // Also true when the listing ends before the platform's count is reached: the count
+            // and the pages disagree, comments are missing, and no index resumes the read.
+            "comments_truncated": next.is_some() || position < comments_total,
             "comments_budget_bytes": COMMENT_BYTES,
             "text_altered": altered,
             "trust": "untrusted",

@@ -2010,11 +2010,13 @@ comments and lets the caller read the rest.
    starts at the page that holds `comments_from` and skips the comments before it on that page, so
    a resume re-reads at most one page. The ten-page bound of Amendment 22
    item 3 counts from that page, and a call still costs at most twelve requests.
-3. **`comments_truncated` follows `comments_next`.** It is true exactly when `comments_next` is
-   set: when the budget stopped the call, or when ten pages were read, the last of them full, and the
-   platform's count is larger than the index reached. This replaces the definition in Amendment 22
-   item 3. A call from the first comment that the budget does not stop gets the same value as before
-   whenever the platform's count agrees with its pages.
+3. **`comments_truncated` says comments are missing.** It is true when `comments_next` is set:
+   when the budget stopped the call, or when ten pages were read, the last of them full, and the
+   platform's count is larger than the index reached. It is also true when the listing ends on a
+   short page before the index reaches the platform's count: the count and the pages disagree,
+   comments are missing, and `comments_next` stays null because no index resumes the read. This
+   replaces the definition in Amendment 22 item 3. A call from the first comment that the budget
+   does not stop gets the same value as before.
 
 Acceptance arms added:
 
@@ -2033,3 +2035,6 @@ Acceptance arms added:
      comment is added, the call from 1 returns the large one and the call from 2 the new one, with
      `comments_next` null. After the first comment is deleted, the call from 1 returns the third
      alone: the large one moved to index 0 and is skipped.
+160. An issue the platform counts 5 comments on, whose listing holds 3, returns the 3 in one page
+     with `comments_next` null and `comments_truncated` true. The call from 3 returns none, with
+     the same two values.

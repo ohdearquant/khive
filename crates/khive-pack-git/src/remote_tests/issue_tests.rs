@@ -443,6 +443,41 @@ async fn remote_issue_returns_a_comment_larger_than_the_budget_whole_and_alone()
 }
 
 #[tokio::test]
+async fn remote_issue_says_comments_are_missing_when_the_listing_ends_short_of_the_count() {
+    let f = Fixture::new(true, None).await;
+    let number = 53;
+    let bodies: Vec<String> = (0..3).map(|index| format!("Reply {index}")).collect();
+    seed_bodies(&f, number, &bodies);
+    // The platform counts five comments; its listing ends on a short page after three.
+    f.remote
+        .state
+        .lock()
+        .unwrap()
+        .issues
+        .insert(number, issue_payload(Some("Issue body."), 5));
+    f.policy(&f.actor, "git.issue", "allow").await;
+
+    let calls_before = state_calls(&f).len();
+    let issue = f
+        .call(&f.actor, "git.issue", json!({"number":number}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&issue), bodies);
+    assert_eq!(issue["comments_total"], 5);
+    assert_eq!(issue["comments_next"], Value::Null);
+    assert_eq!(issue["comments_truncated"], true);
+    assert_eq!(state_calls(&f)[calls_before..].len(), 3);
+
+    let resumed = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":3}))
+        .await
+        .unwrap();
+    assert_eq!(resumed["comments"], json!([]));
+    assert_eq!(resumed["comments_next"], Value::Null);
+    assert_eq!(resumed["comments_truncated"], true);
+}
+
+#[tokio::test]
 async fn remote_issue_fills_the_budget_exactly_and_never_splits_a_character() {
     let f = Fixture::new(true, None).await;
     let number = 51;
