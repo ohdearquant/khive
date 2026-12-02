@@ -82,9 +82,16 @@ fn exercise_owner(root: &Path, owner: &str, terminal: bool) {
     let pool = ConnectionPool::new(PoolConfig {
         path: Some(root.join("owner.db")),
         volume_lock_dir: Some(root.join("locks")),
+        // No one else can hold this lease: the lock directory belongs to this
+        // child alone. The guard deadline also covers creating the lock
+        // directory and file before the first lock attempt, so the 100 ms
+        // minimum can run out on a stalled runner with no holder at all.
         disk_guard_config: Some(
             DiskGuardEnvironment::default()
-                .resolve(Some(0), Some(100))
+                .resolve(
+                    Some(0),
+                    Some(crate::disk_guard_config::DEFAULT_DISK_GUARD_DEADLINE_MS),
+                )
                 .unwrap(),
         ),
         write_queue_enabled: Some(false),
