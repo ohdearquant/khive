@@ -2003,9 +2003,12 @@ comments and lets the caller read the rest.
    comment to return, 0 when omitted; any value other than a non-negative integer refuses
    `invalid_params` before any platform request. The reply carries `comments_from` and
    `comments_next`, the index of the first comment not returned, or null when none is left. Passing
-   `comments_next` as the next call's `comments_from` returns the following comment, with none
-   skipped or repeated. Reading starts at the page that holds `comments_from` and skips the comments
-   before it on that page, so a resume re-reads at most one page. The ten-page bound of Amendment 22
+   `comments_next` as the next call's `comments_from` returns the following comment. The index is a
+   position in the platform's listing, not a comment id: comments added between the calls follow it
+   and are read with none skipped or repeated, but each comment deleted before the index moves the
+   later ones down one place, and the resume then skips one comment for each deletion. Reading
+   starts at the page that holds `comments_from` and skips the comments before it on that page, so
+   a resume re-reads at most one page. The ten-page bound of Amendment 22
    item 3 counts from that page, and a call still costs at most twelve requests.
 3. **`comments_truncated` follows `comments_next`.** It is true exactly when `comments_next` is
    set: when the budget stopped the call, or when ten pages were read, the last of them full, and the
@@ -2026,3 +2029,7 @@ Acceptance arms added:
 158. A negative, a string and a null `comments_from` each refuse `invalid_params` with no platform
      request. The 1,001-comment case of arm 108 also reports `comments_next` 1000, and the two-comment
      case of arm 107 reports `comments_from` 0, `comments_next` null and the budget.
+159. Comments of one byte and 2,000,000 bytes return the first with `comments_next` 1. After a third
+     comment is added, the call from 1 returns the large one and the call from 2 the new one, with
+     `comments_next` null. After the first comment is deleted, the call from 1 returns the third
+     alone: the large one moved to index 0 and is skipped.

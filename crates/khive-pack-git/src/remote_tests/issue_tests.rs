@@ -469,3 +469,49 @@ async fn remote_issue_fills_the_budget_exactly_and_never_splits_a_character() {
     assert_eq!(second["comments_next"], Value::Null);
     assert_eq!(second["text_altered"], false);
 }
+
+#[tokio::test]
+async fn remote_issue_resume_reads_added_comments_and_skips_one_per_earlier_deletion() {
+    let f = Fixture::new(true, None).await;
+    let number = 52;
+    let large = "b".repeat(2_000_000);
+    seed_bodies(&f, number, &["a".to_string(), large.clone()]);
+    f.policy(&f.actor, "git.issue", "allow").await;
+
+    let first = f
+        .call(&f.actor, "git.issue", json!({"number":number}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&first), vec!["a"]);
+    assert_eq!(first["comments_next"], 1);
+
+    // A comment added after the first call comes after the index: reading on from it
+    // returns every comment once.
+    seed_bodies(
+        &f,
+        number,
+        &["a".to_string(), large.clone(), "c".to_string()],
+    );
+    let resumed = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":1}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&resumed), vec![large.clone()]);
+    assert_eq!(resumed["comments_next"], 2);
+    let rest = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":2}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&rest), vec!["c"]);
+    assert_eq!(rest["comments_next"], Value::Null);
+
+    // The index is a position, not a comment id: deleting a comment before it moves the
+    // later ones down one place, and the same resume skips the comment now at index 0.
+    seed_bodies(&f, number, &[large, "c".to_string()]);
+    let shifted = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":1}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&shifted), vec!["c"]);
+    assert_eq!(shifted["comments_next"], Value::Null);
+}
