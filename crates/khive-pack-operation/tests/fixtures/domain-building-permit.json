@@ -6,10 +6,14 @@
         "version": 1,
         "slots": [
           {
-            "name": "applicant"
+            "name": "applicant",
+            "kind": "party",
+            "role": "applicant"
           },
           {
-            "name": "property-owner"
+            "name": "property-owner",
+            "kind": "party",
+            "role": "property-owner"
           },
           {
             "name": "parcel"
@@ -25,6 +29,23 @@
             "issuer_classes": [
               "municipality"
             ]
+          }
+        ],
+        "facts": [
+          {
+            "field": "applicant is the property owner",
+            "slot": "applicant",
+            "json_type": "string"
+          },
+          {
+            "field": "parcel number",
+            "slot": "applicant",
+            "json_type": "string"
+          },
+          {
+            "field": "legal name",
+            "slot": "property-owner",
+            "json_type": "string"
           }
         ],
         "steps": [
@@ -52,8 +73,9 @@
               [
                 {
                   "fact": {
-                    "field": "applicant-is-property-owner",
-                    "equals": false
+                    "field": "applicant is the property owner",
+                    "slot": "applicant",
+                    "equals": "no"
                   }
                 }
               ]
@@ -119,7 +141,8 @@
                 ],
                 "roles": [
                   "holder",
-                  "applicant"
+                  "applicant",
+                  "property-owner"
                 ]
               },
               "fields": [
@@ -152,6 +175,55 @@
           "verb": "forms.load",
           "args": {
             "document": {
+              "form_id": "LA-1",
+              "revision": "2030-01",
+              "title": "Letter of authority",
+              "source": {
+                "url": "https://forms.example/LA-1.pdf",
+                "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+              },
+              "document_type": {
+                "id": "letter-of-authority",
+                "name": "Letter of authority",
+                "origin": "third_party"
+              },
+              "subjects": [
+                {
+                  "id": "owner",
+                  "kind": "party",
+                  "role": "property-owner"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "legal name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Owner name",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "filled_by": "owner",
+                  "about": "owner",
+                  "field": "legal name"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
               "form_id": "BP-1",
               "revision": "2030-01",
               "title": "Building permit application",
@@ -169,6 +241,11 @@
                   "id": "applicant",
                   "kind": "party",
                   "role": "applicant"
+                },
+                {
+                  "id": "property-owner",
+                  "kind": "party",
+                  "role": "property-owner"
                 }
               ],
               "fields": [
@@ -176,6 +253,33 @@
                   "name": "parcel number",
                   "definition": "The number a parcel is registered under.",
                   "value_type": "text"
+                },
+                {
+                  "name": "applicant is the property owner",
+                  "definition": "Whether the applicant owns the property the application is for.",
+                  "value_type": "choice",
+                  "exclusive": true,
+                  "values": [
+                    {
+                      "name": "yes",
+                      "definition": "The applicant owns the property."
+                    },
+                    {
+                      "name": "no",
+                      "definition": "Someone else owns the property."
+                    }
+                  ]
+                },
+                {
+                  "name": "legal name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                }
+              ],
+              "sections": [
+                {
+                  "label": "Property owner",
+                  "order": 3
                 }
               ],
               "items": [
@@ -196,6 +300,55 @@
                   "relation": "requires",
                   "filled_by": "applicant",
                   "document_type": "zoning-certificate"
+                },
+                {
+                  "label": "Applicant is the property owner",
+                  "page": 1,
+                  "order": 3,
+                  "item_kind": "choice",
+                  "filled_by": "applicant",
+                  "about": "applicant",
+                  "field": "applicant is the property owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Owner legal name",
+                  "page": 1,
+                  "order": 4,
+                  "item_kind": "text",
+                  "section": "Property owner",
+                  "filled_by": "property-owner",
+                  "about": "property-owner",
+                  "field": "legal name",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Letter of authority from the owner",
+                  "page": 1,
+                  "order": 5,
+                  "item_kind": "attachment",
+                  "relation": "requires",
+                  "section": "Property owner",
+                  "filled_by": "applicant",
+                  "document_type": "letter-of-authority",
+                  "necessity": "required"
+                }
+              ],
+              "rules": [
+                {
+                  "text": "If the applicant is not the property owner, complete Property owner",
+                  "page": 1,
+                  "depends_on": [
+                    {
+                      "field": "applicant is the property owner",
+                      "value": "no"
+                    }
+                  ],
+                  "enables": [
+                    {
+                      "section": "Property owner"
+                    }
+                  ]
                 }
               ]
             }
@@ -238,8 +391,22 @@
           {
             "kind": "fact",
             "key": "applicant-owns-parcel",
-            "field": "applicant-is-property-owner",
-            "value": true
+            "field": "applicant is the property owner",
+            "value": "yes",
+            "identity": {
+              "kind": "person",
+              "key": "applicant-1"
+            }
+          },
+          {
+            "kind": "fact",
+            "key": "parcel-number",
+            "field": "parcel number",
+            "value": "P-1",
+            "identity": {
+              "kind": "person",
+              "key": "applicant-1"
+            }
           },
           {
             "kind": "act",
@@ -306,13 +473,376 @@
           }
         ]
       }
-    }
-  ],
-  "waiting": [
+    },
     {
       "row": "6892-4.9-8",
-      "item": 11,
-      "reason": "The permit example supplies no published form subject for the owner's letter, so checking that it is neither requested nor in the frontier requires document support."
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "ZC-1",
+              "revision": "2030-01",
+              "title": "Zoning certificate",
+              "source": {
+                "url": "https://forms.example/ZC-1.pdf",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+              },
+              "document_type": {
+                "id": "zoning-certificate",
+                "name": "Zoning certificate",
+                "origin": "third_party",
+                "issuer_class": "municipality"
+              },
+              "subjects": [
+                {
+                  "id": "holder",
+                  "kind": "party",
+                  "role": "holder"
+                }
+              ],
+              "terms": {
+                "kinds": [
+                  "party"
+                ],
+                "roles": [
+                  "holder",
+                  "applicant",
+                  "property-owner"
+                ]
+              },
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The number a parcel is registered under.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Parcel",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "holder",
+                  "field": "parcel number"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "LA-1",
+              "revision": "2030-01",
+              "title": "Letter of authority",
+              "source": {
+                "url": "https://forms.example/LA-1.pdf",
+                "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+              },
+              "document_type": {
+                "id": "letter-of-authority",
+                "name": "Letter of authority",
+                "origin": "third_party"
+              },
+              "subjects": [
+                {
+                  "id": "owner",
+                  "kind": "party",
+                  "role": "property-owner"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "legal name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Owner name",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "filled_by": "owner",
+                  "about": "owner",
+                  "field": "legal name"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "BP-1",
+              "revision": "2030-01",
+              "title": "Building permit application",
+              "source": {
+                "url": "https://forms.example/BP-1.pdf",
+                "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+              },
+              "document_type": {
+                "id": "building-permit-application",
+                "name": "Building permit application",
+                "origin": "applicant"
+              },
+              "subjects": [
+                {
+                  "id": "applicant",
+                  "kind": "party",
+                  "role": "applicant"
+                },
+                {
+                  "id": "property-owner",
+                  "kind": "party",
+                  "role": "property-owner"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "parcel number",
+                  "definition": "The number a parcel is registered under.",
+                  "value_type": "text"
+                },
+                {
+                  "name": "applicant is the property owner",
+                  "definition": "Whether the applicant owns the property the application is for.",
+                  "value_type": "choice",
+                  "exclusive": true,
+                  "values": [
+                    {
+                      "name": "yes",
+                      "definition": "The applicant owns the property."
+                    },
+                    {
+                      "name": "no",
+                      "definition": "Someone else owns the property."
+                    }
+                  ]
+                },
+                {
+                  "name": "legal name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                }
+              ],
+              "sections": [
+                {
+                  "label": "Property owner",
+                  "order": 3
+                }
+              ],
+              "items": [
+                {
+                  "label": "Parcel number",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "filled_by": "applicant",
+                  "about": "applicant",
+                  "field": "parcel number"
+                },
+                {
+                  "label": "Zoning certificate for the parcel",
+                  "page": 1,
+                  "order": 2,
+                  "item_kind": "attachment",
+                  "relation": "requires",
+                  "filled_by": "applicant",
+                  "document_type": "zoning-certificate"
+                },
+                {
+                  "label": "Applicant is the property owner",
+                  "page": 1,
+                  "order": 3,
+                  "item_kind": "choice",
+                  "filled_by": "applicant",
+                  "about": "applicant",
+                  "field": "applicant is the property owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Owner legal name",
+                  "page": 1,
+                  "order": 4,
+                  "item_kind": "text",
+                  "section": "Property owner",
+                  "filled_by": "property-owner",
+                  "about": "property-owner",
+                  "field": "legal name",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Letter of authority from the owner",
+                  "page": 1,
+                  "order": 5,
+                  "item_kind": "attachment",
+                  "relation": "requires",
+                  "section": "Property owner",
+                  "filled_by": "applicant",
+                  "document_type": "letter-of-authority",
+                  "necessity": "required"
+                }
+              ],
+              "rules": [
+                {
+                  "text": "If the applicant is not the property owner, complete Property owner",
+                  "page": 1,
+                  "depends_on": [
+                    {
+                      "field": "applicant is the property owner",
+                      "value": "no"
+                    }
+                  ],
+                  "enables": [
+                    {
+                      "section": "Property owner"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        }
+      ],
+      "given": {
+        "bindings": {
+          "applicant": {
+            "kind": "person",
+            "key": "applicant-1"
+          },
+          "property-owner": {
+            "kind": "person",
+            "key": "applicant-1"
+          },
+          "parcel": {
+            "kind": "parcel",
+            "key": "parcel-1"
+          },
+          "structure": {
+            "kind": "structure",
+            "key": "structure-1"
+          },
+          "licensed-designer": {
+            "kind": "person",
+            "key": "designer-1"
+          },
+          "municipality": {
+            "kind": "office",
+            "key": "city"
+          }
+        },
+        "records": [
+          {
+            "kind": "fact",
+            "key": "applicant-owns-parcel",
+            "field": "applicant is the property owner",
+            "value": "yes",
+            "identity": {
+              "kind": "person",
+              "key": "applicant-1"
+            }
+          },
+          {
+            "kind": "fact",
+            "key": "parcel-number",
+            "field": "parcel number",
+            "value": "P-1",
+            "identity": {
+              "kind": "person",
+              "key": "applicant-1"
+            }
+          },
+          {
+            "kind": "act",
+            "key": "fill-1",
+            "step": "fill-application"
+          },
+          {
+            "kind": "act",
+            "key": "drawings-1",
+            "step": "issue-drawings"
+          },
+          {
+            "kind": "act",
+            "key": "drawings-signed-1",
+            "step": "sign-drawings"
+          }
+        ]
+      },
+      "expected": {
+        "lines_not_asked": {
+          "rule": 2,
+          "optional_slot_unbound": 0
+        },
+        "items": [
+          {
+            "kind": "act_blocked",
+            "step": "submit-application",
+            "documents_unmet": [
+              {
+                "document_type": "zoning-certificate",
+                "supplier": {
+                  "slot": "municipality"
+                }
+              }
+            ]
+          },
+          {
+            "kind": "act_owed",
+            "step": "issue-permit"
+          },
+          {
+            "kind": "document_missing",
+            "document_type": "zoning-certificate",
+            "line": {
+              "form": "BP-1",
+              "revision": "2030-01",
+              "item": "Zoning certificate for the parcel",
+              "necessity": "required"
+            },
+            "steps": [
+              "submit-application"
+            ],
+            "supplier": {
+              "slot": "municipality",
+              "identity": {
+                "kind": "office",
+                "key": "city"
+              }
+            },
+            "issued_by_step": {
+              "step": "issue-zoning-certificate",
+              "identity": {
+                "kind": "office",
+                "key": "city"
+              }
+            }
+          }
+        ]
+      }
     }
-  ]
+  ],
+  "waiting": []
 }

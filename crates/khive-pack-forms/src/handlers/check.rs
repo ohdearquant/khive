@@ -14,8 +14,8 @@ use super::read::{cite, form_name, names};
 use super::views::usage;
 use super::Ctx;
 use crate::store::{
-    invalid, is_general, is_stating, label, pending_premises, prop, prop_text, quoted_names,
-    scalar, strings, type_of, wordings, Graph,
+    invalid, is_general, is_stating, label, line_relation, pending_premises, prop, prop_text,
+    quoted_names, scalar, strings, type_of, wordings, Graph,
 };
 use crate::text::normalize;
 use crate::vocab::{self, FIELD_VALUE, FORM, FORM_ITEM, FORM_RULE, FORM_SECTION};
@@ -1150,6 +1150,45 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
         findings.push(unbound_line(form, item));
     }
+    // Each line of a checked form that requires a document attached, and
+    // whether the answers ask for it, by the same rule gates as the lines
+    // above (ADR-222 A12.1).
+    let mut requiring: Vec<Value> = Vec::new();
+    for form in &set {
+        let Some(key) = graph.key(form.id) else {
+            continue;
+        };
+        for item in graph.of_type(FORM_ITEM) {
+            if prop_text(item, "form_key").as_deref() != Some(key.as_str())
+                || line_relation(item) != "requires"
+            {
+                continue;
+            }
+            let about = prop_text(item, "about").map(|s| normalize(&s));
+            // `line` names the line itself: two lines of one revision may share a label and
+            // a document type, and differ by subject.
+            let mut row = json!({
+                "form": prop_text(form, "form_id"),
+                "revision": prop_text(form, "revision"),
+                "line": item.id.to_string(),
+                "item": label(item),
+                "document_type": prop_text(item, "document_type"),
+                "necessity": prop_text(item, "necessity"),
+                "asked": asked_item(&graph, form.id, item.id, about.as_ref(), &gates, &subjects),
+            });
+            if let Some(subject) = prop_text(item, "about") {
+                row["about"] = json!(subject);
+            }
+            if let Some(group) = prop_text(item, "group") {
+                row["group"] = json!(group);
+            }
+            requiring.push(row);
+        }
+    }
+    requiring.sort_by_cached_key(|row| {
+        ["form", "revision", "item", "document_type", "line"]
+            .map(|key| row[key].as_str().unwrap_or_default().to_owned())
+    });
 
     // Each constraint a checked form declares, over the answers to its two
     // lines. A line with no answer is reported missing, not compared.
@@ -1302,5 +1341,6 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         "rules_unchecked": unchecked,
         "constraints_unchecked": constraints_unchecked,
         "lines_not_asked": not_asked,
+        "requiring": requiring,
     }))
 }

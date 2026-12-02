@@ -1294,3 +1294,149 @@ async fn a_one_of_group_is_not_met_through_an_unattested_record() {
     let frontier = store.frontier(&operation).await;
     assert!(missing(&frontier).is_empty(), "{frontier}");
 }
+
+const SECOND_LINE: &str = "Zoning certificate for the access road";
+
+/// The application with two required lines for the certificate, and `more` after them.
+fn two_certificate_lines(more: Value) -> Value {
+    let mut lines = vec![
+        requiring_line(LINE, 2, CERTIFICATE, json!({"necessity": "required"})),
+        requiring_line(
+            SECOND_LINE,
+            3,
+            CERTIFICATE,
+            json!({"necessity": "required"}),
+        ),
+    ];
+    lines.extend(more.as_array().expect("lines").iter().cloned());
+    application_requiring(json!(lines))
+}
+
+/// The `document_missing` items of `document_type`.
+fn missing_of(frontier: &Value, document_type: &str) -> Vec<Value> {
+    missing(frontier)
+        .into_iter()
+        .filter(|item| item["document_type"] == document_type)
+        .collect()
+}
+
+/// ADR-222 A14.1: every line missing the certificate names the owed issue step, and the
+/// step's own owed item is taken out once.
+#[tokio::test]
+async fn every_missing_line_of_a_type_names_its_issue_step() {
+    let store = Store::with_application(two_certificate_lines(json!([]))).await;
+    let operation = store.permit().await;
+    store.record(&operation, json!([act("fill-1", FILL)])).await;
+    let frontier = store.frontier(&operation).await;
+
+    let certificates = missing_of(&frontier, CERTIFICATE);
+    assert_eq!(certificates.len(), 2, "{frontier}");
+    let mut labels: Vec<&Value> = certificates
+        .iter()
+        .map(|item| &item["line"]["item"])
+        .collect();
+    labels.sort_by_key(|label| label.to_string());
+    assert_eq!(labels, [&json!(SECOND_LINE), &json!(LINE)], "{frontier}");
+    for item in &certificates {
+        assert_eq!(
+            item["issued_by_step"],
+            json!({"step": ISSUE_CERTIFICATE, "identity": city()}),
+            "{item}"
+        );
+    }
+    assert!(
+        of_step(&frontier, "act_owed", ISSUE_CERTIFICATE).is_empty(),
+        "{frontier}"
+    );
+}
+
+/// ADR-222 A14.1: a line of another type, supplied by another issuer, names no issue step,
+/// while both certificate lines still do.
+#[tokio::test]
+async fn a_line_of_another_type_names_no_issue_step() {
+    let store = Store::with_application(two_certificate_lines(json!([requiring_line(
+        SURVEY_LINE,
+        4,
+        SURVEY,
+        json!({"necessity": "required"})
+    )])))
+    .await;
+    let operation = store.permit().await;
+    store.record(&operation, json!([act("fill-1", FILL)])).await;
+    let frontier = store.frontier(&operation).await;
+
+    let surveys = missing_of(&frontier, SURVEY);
+    assert_eq!(surveys.len(), 1, "{frontier}");
+    assert_eq!(
+        surveys[0]["supplier"],
+        json!({"issuer_class": "surveyor"}),
+        "{frontier}"
+    );
+    assert!(surveys[0].get("issued_by_step").is_none(), "{frontier}");
+    let certificates = missing_of(&frontier, CERTIFICATE);
+    assert_eq!(certificates.len(), 2, "{frontier}");
+    for item in &certificates {
+        assert_eq!(item["issued_by_step"]["step"], ISSUE_CERTIFICATE, "{item}");
+    }
+    assert!(
+        of_step(&frontier, "act_owed", ISSUE_CERTIFICATE).is_empty(),
+        "{frontier}"
+    );
+}
+
+/// ADR-222 A14.1: an issue step owed by a slot other than the one holding the issuer class is
+/// owed by another supplier, so no line names it and its owed item stays listed.
+#[tokio::test]
+async fn an_issue_step_owed_by_another_slot_is_named_by_no_line() {
+    let store = Store::with_application(two_certificate_lines(json!([]))).await;
+    let mut self_issued = permit_type();
+    self_issued["id"] = json!("permit-self-issued");
+    self_issued["steps"][1]["by"] = json!("applicant");
+    store
+        .define(json!({"operation_types": [self_issued]}))
+        .await;
+    let operation = store.open("permit-self-issued", bound()).await;
+    store.record(&operation, json!([act("fill-1", FILL)])).await;
+    let frontier = store.frontier(&operation).await;
+
+    let certificates = missing_of(&frontier, CERTIFICATE);
+    assert_eq!(certificates.len(), 2, "{frontier}");
+    for item in &certificates {
+        assert!(item.get("issued_by_step").is_none(), "{item}");
+    }
+    assert_eq!(
+        of_step(&frontier, "act_owed", ISSUE_CERTIFICATE).len(),
+        1,
+        "{frontier}"
+    );
+}
+
+/// ADR-222 A14.1: a certificate the municipality issued meets both lines, and the issue step
+/// stays owed until its act.
+#[tokio::test]
+async fn a_certificate_meets_both_lines_and_the_issue_step_stays_owed() {
+    let store = Store::with_application(two_certificate_lines(json!([]))).await;
+    let operation = store.permit().await;
+    store
+        .record(
+            &operation,
+            json!([act("fill-1", FILL), document("zc-1", CERTIFICATE)]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+    assert_eq!(
+        of_step(&frontier, "act_owed", ISSUE_CERTIFICATE).len(),
+        1,
+        "{frontier}"
+    );
+
+    store
+        .record(&operation, json!([act("certificate-1", ISSUE_CERTIFICATE)]))
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert!(
+        of_step(&frontier, "act_owed", ISSUE_CERTIFICATE).is_empty(),
+        "{frontier}"
+    );
+}

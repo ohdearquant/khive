@@ -112,6 +112,9 @@ pub(crate) struct Applied {
 pub(crate) struct RequiringLine {
     pub form: String,
     pub revision: String,
+    /// The line's id in the forms pack, which tells apart two lines of one revision that share
+    /// a label and a document type.
+    pub line: String,
     pub item: String,
     pub document_type: String,
     pub necessity: Option<String>,
@@ -126,6 +129,85 @@ pub(crate) struct RequiringLine {
 pub(crate) struct Requiring {
     pub lines: HashMap<String, Vec<RequiringLine>>,
     pub issuer_classes: HashMap<String, Option<String>>,
+    /// One `forms.check` reply per form revision of those document types (ADR-222 A12.1).
+    pub checks: Vec<FormCheck>,
+}
+
+/// One form revision the frontier checks (ADR-222 A12.1), as the operation pack read it: the
+/// document types of the steps that lead to it, the slot each subject it declares resolves to
+/// (none for a subject that resolves to no slot or is undecided), how many rows each subject
+/// repeats, its printed items by id, and the parts of its `forms.check` reply the frontier
+/// reads: the `missing` and `line_without_field` findings, the `requiring` listing, and the
+/// count of asking lines its rules do not ask.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FormCheck {
+    pub form: String,
+    pub revision: String,
+    pub document_types: BTreeSet<String>,
+    pub slots: Vec<(String, Option<String>)>,
+    pub repeats: HashMap<String, u64>,
+    pub items: HashMap<String, Value>,
+    pub findings: Vec<Value>,
+    pub requiring: Vec<Value>,
+    pub not_asked: u64,
+}
+
+impl FormCheck {
+    /// The slot a subject of the revision resolves to: none when the revision does not declare
+    /// it, `Some(None)` when it resolves to no slot or is undecided.
+    fn slot_of(&self, subject: &str) -> Option<&Option<String>> {
+        let folded = crate::definition::fold(subject);
+        self.slots
+            .iter()
+            .find(|(held, _)| crate::definition::fold(held) == folded)
+            .map(|(_, slot)| slot)
+    }
+
+    /// How many rows the revision prints for `field` of `subject` in the current state: the
+    /// most of any line about the subject asking the field, a line repeating as its own
+    /// `repeats` says or else as its subject does. A subject with no line asking the field by
+    /// name is read through its lines that print a choice value, and one with neither prints
+    /// none.
+    pub(crate) fn printed_rows(&self, subject: &str, field: &str) -> u64 {
+        let fold = crate::definition::fold;
+        let subject_rows = self
+            .repeats
+            .iter()
+            .find(|(held, _)| fold(held) == fold(subject))
+            .map(|(_, rows)| *rows);
+        let about: Vec<&Value> = self
+            .items
+            .values()
+            .filter(|item| {
+                item["about"].as_str().map(fold) == Some(fold(subject))
+                    && item["state"].is_null()
+                    && item["relation"].as_str() != Some("requires")
+            })
+            .collect();
+        let by_field: Vec<&&Value> = about
+            .iter()
+            .filter(|item| item["field"].as_str().map(fold) == Some(fold(field)))
+            .collect();
+        let lines: Vec<&&Value> = if by_field.is_empty() {
+            about
+                .iter()
+                .filter(|item| item.get("value").is_some())
+                .collect()
+        } else {
+            by_field
+        };
+        lines
+            .iter()
+            .map(|item| {
+                item["repeats"]
+                    .as_u64()
+                    .or(subject_rows)
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,16 +257,22 @@ struct State {
 }
 
 impl State {
-    /// The first live act in evaluation order for each identity, or for the step itself.
-    fn live_acts(&self, step: &str) -> HashMap<Option<String>, i64> {
-        let mut live = HashMap::new();
-        for act in self.acts.get(step).into_iter().flatten() {
-            if act.voided_by.is_none() {
-                live.entry(act.identity.as_ref().map(Identity::reference))
-                    .or_insert(act.sequence);
-            }
-        }
-        live
+    /// The act of `step` that a unit holds: the first in the order records apply that no
+    /// observation voided and that belongs to the unit. A unit of a repeating slot takes an act
+    /// naming its identity; a unit of a slot that does not repeat takes an act naming its
+    /// identity or none; a unit with no identity takes any act. The frontier and
+    /// `operation.check` both match a unit to its act here.
+    fn unit_act(&self, step: &str, unit: Option<&str>, repeats: bool) -> Option<&ActHeld> {
+        self.acts
+            .get(step)
+            .into_iter()
+            .flatten()
+            .filter(|act| act.voided_by.is_none())
+            .find(|act| match (unit, &act.identity) {
+                (None, _) => true,
+                (Some(unit), Some(acted)) => unit == acted.reference(),
+                (Some(_), None) => !repeats,
+            })
     }
 
     /// Apply records in order. An observation whose word reopens steps voids every act of
@@ -561,6 +649,53 @@ impl Context<'_> {
             alternative,
             records,
         }
+    }
+
+    /// Why no `activate` rule fires for a unit (ADR-222 A14.2): one entry per active
+    /// `activate` rule of the step in the type's rule order, each with one entry per
+    /// alternative of its `when` listing the alternative's own fact terms that do not hold
+    /// because no fact is held for them. A term that holds with its fact absent is not listed,
+    /// and an alternative missing no fact keeps its entry with `absent: []`.
+    fn not_activated_rules(
+        &self,
+        rules: &[(usize, &Rule)],
+        by: &str,
+        unit: Option<&Identity>,
+    ) -> Vec<Value> {
+        rules
+            .iter()
+            .filter(|(_, rule)| rule.action == Action::Activate)
+            .map(|(index, rule)| {
+                let alternatives: Vec<Value> = rule
+                    .when
+                    .iter()
+                    .enumerate()
+                    .map(|(alternative, terms)| {
+                        let absent: Vec<Value> = terms
+                            .iter()
+                            .filter_map(|term| match term {
+                                Term::Fact(fact) => Some(fact),
+                                _ => None,
+                            })
+                            .filter(|fact| {
+                                let subject = self.subject(&fact.slot, Some(by), unit);
+                                self.fact(&fact.field, &subject).is_none()
+                                    && !Self::fact_passes(fact, None)
+                            })
+                            .map(|fact| {
+                                let mut entry = json!({"field": fact.field});
+                                if let Some(slot) = &fact.slot {
+                                    entry["slot"] = json!(slot);
+                                }
+                                entry
+                            })
+                            .collect();
+                        json!({"index": alternative, "absent": absent})
+                    })
+                    .collect();
+                json!({"rule": index, "alternatives": alternatives})
+            })
+            .collect()
     }
 
     /// One term of a requirement, judged for one unit at `as_of_us`.
@@ -1065,7 +1200,6 @@ fn evaluate_steps<'a>(
         let has_activate = rules
             .iter()
             .any(|(_, rule)| rule.action == Action::Activate);
-        let acts = state.live_acts(name);
         let context = Context {
             state: &state,
             evals: &evals,
@@ -1103,14 +1237,10 @@ fn evaluate_steps<'a>(
                 } else {
                     (Asked::NotActivated, None)
                 };
-                let act = match (&identity, slot.repeats) {
-                    (Some(identity), true) => acts.get(&Some(identity.reference())).copied(),
-                    (Some(identity), false) => acts
-                        .get(&None)
-                        .or_else(|| acts.get(&Some(identity.reference())))
-                        .copied(),
-                    (None, _) => acts.values().copied().min(),
-                };
+                let reference = identity.as_ref().map(Identity::reference);
+                let act = state
+                    .unit_act(name, reference.as_deref(), slot.repeats)
+                    .map(|act| act.sequence);
                 Unit {
                     identity,
                     asked,
@@ -1432,8 +1562,9 @@ fn document_holds(
 /// The `document_missing` items (A8.3): one per requiring line that [`unmet_lines`] gives,
 /// naming every step that led to it, under the slot whose `issuer_classes` holds the required
 /// type's issuer class, else under that class. An `act_owed` item of a step that issues the
-/// missing type, owed by the same supplier, is folded into the item as `issued_by_step` and
-/// taken out of `items` (A8.4); an `act_blocked` or `input_missing` item never is.
+/// missing type, owed by the same supplier, names itself as `issued_by_step` on every item of
+/// that type and supplier, and is taken out of `items` once (A8.4 as A14.1 words it); an
+/// `act_blocked` or `input_missing` item never is.
 fn document_items(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
@@ -1456,6 +1587,9 @@ fn document_items(
         }
     }
     let mut out = Vec::with_capacity(missing.len());
+    // The `act_owed` items already folded, by document type and supplier, with the
+    // `issued_by_step` each gives every later item of that type and supplier.
+    let mut folded: Vec<(&str, Value, Value)> = Vec::new();
     for (line, steps) in missing {
         let supplier = line_supplier(definition, state, requiring, line);
         let mut item = json!({
@@ -1469,7 +1603,11 @@ fn document_items(
         if !others.is_empty() {
             item["unattested"] = json!(others);
         }
-        if supplier.get("identity").is_some() {
+        if let Some((_, _, issued)) = folded.iter().find(|(document_type, held, _)| {
+            *document_type == line.document_type.as_str() && *held == supplier
+        }) {
+            item["issued_by_step"] = issued.clone();
+        } else if supplier.get("identity").is_some() {
             let issues = |owed: &Value| {
                 owed["kind"] == "act_owed"
                     && owed["supplier"] == supplier
@@ -1481,13 +1619,539 @@ fn document_items(
             };
             if let Some(index) = items.iter().position(issues) {
                 let owed = items.remove(index);
-                item["issued_by_step"] = json!({
+                let issued = json!({
                     "step": owed["step"],
                     "identity": supplier["identity"],
                 });
+                item["issued_by_step"] = issued.clone();
+                folded.push((line.document_type.as_str(), supplier.clone(), issued));
             }
         }
         out.push(item);
+    }
+    out
+}
+
+/// The answers the frontier gives `forms.check` for one form revision (ADR-222 A12.2), from the
+/// operation's facts as of the read, the latest for each identity and field. A fact about an
+/// identity bound to the slot a declared subject resolves to answers that subject at the
+/// identity's row, its place in the slot's binding order, or row 1 for a slot that does not
+/// repeat; one past the rows the revision prints is not sent. A fact about the operation names
+/// no subject. A fact carries no state, so it answers lines in the current state only.
+pub(crate) fn form_answers(
+    definition: &OperationType,
+    records: &[Applied],
+    check: &FormCheck,
+    form: &str,
+) -> Vec<Value> {
+    let state = State::apply(records, &definition.reopens);
+    let mut facts: Vec<(&(String, Option<String>), &FactHeld)> = state.facts.iter().collect();
+    facts.sort_by_key(|(key, _)| *key);
+    let mut answers = Vec::new();
+    for ((field, about), held) in facts {
+        let Some(reference) = about else {
+            answers.push(json!({"field": field, "value": held.value}));
+            continue;
+        };
+        for (subject, slot) in &check.slots {
+            let Some(slot) = slot else {
+                continue;
+            };
+            let Some(place) = state
+                .bindings
+                .get(slot)
+                .and_then(|bound| bound.iter().position(|held| held.reference() == *reference))
+            else {
+                continue;
+            };
+            let repeats = definition
+                .slots
+                .iter()
+                .any(|held| held.name == *slot && held.repeats);
+            let row = if repeats { place as u64 + 1 } else { 1 };
+            if row > check.printed_rows(subject, field) {
+                continue;
+            }
+            answers.push(json!({
+                "subject": subject,
+                "form": form,
+                "field": field,
+                "row": row,
+                "value": held.value,
+            }));
+        }
+    }
+    answers
+}
+
+/// Why A12.4 leaves a line out of the items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftOutBy {
+    Rule,
+    OptionalSlotUnbound,
+    SlotUnbound,
+    SubjectUnresolved,
+    LineWithoutField,
+    RowUnbound,
+}
+
+/// The lines A12.4 leaves out of the items, each counted once under the first reason that
+/// applies, however many rows it prints.
+#[derive(Default)]
+struct LeftOut {
+    counts: HashMap<&'static str, u64>,
+    seen: HashSet<(String, String, String)>,
+    /// Each required slot left unbound that a line of a checked revision waits on, with the
+    /// steps that lead to that revision, in the order met.
+    waiting: Vec<(String, Vec<String>)>,
+}
+
+impl LeftOut {
+    /// A required slot that is unbound and that a line waits on gives `slot_unbound`, its steps
+    /// being the steps that lead to the line's form (A12.4).
+    fn wait_on(&mut self, slot: &str, steps: &[&str]) {
+        let at = match self.waiting.iter().position(|(held, _)| held == slot) {
+            Some(at) => at,
+            None => {
+                self.waiting.push((slot.to_owned(), Vec::new()));
+                self.waiting.len() - 1
+            }
+        };
+        let held = &mut self.waiting[at].1;
+        for step in steps {
+            if !held.iter().any(|known| known == step) {
+                held.push((*step).to_owned());
+            }
+        }
+    }
+
+    fn count(&mut self, check: &FormCheck, line: &str, by: LeftOutBy) {
+        if !self
+            .seen
+            .insert((check.form.clone(), check.revision.clone(), line.to_owned()))
+        {
+            return;
+        }
+        let key = match by {
+            LeftOutBy::Rule => "rule",
+            LeftOutBy::OptionalSlotUnbound => "optional_slot_unbound",
+            LeftOutBy::SlotUnbound => "slot_unbound",
+            LeftOutBy::SubjectUnresolved => "subject_unresolved",
+            LeftOutBy::LineWithoutField => "line_without_field",
+            LeftOutBy::RowUnbound => "row_unbound",
+        };
+        *self.counts.entry(key).or_default() += 1;
+    }
+
+    fn view(&self, keys: &[&str]) -> Value {
+        Value::Object(
+            keys.iter()
+                .map(|key| {
+                    (
+                        (*key).to_owned(),
+                        json!(self.counts.get(key).copied().unwrap_or(0)),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The slot a line's subject resolves to and the identities bound there, none for a line about
+/// no subject, or why the line gives no item (A12.4): the subject resolves to no slot or is
+/// undecided, or its slot is unbound.
+fn line_slot<'a>(
+    definition: &'a OperationType,
+    state: &'a State,
+    check: &FormCheck,
+    subject: Option<&str>,
+) -> Result<Option<(&'a crate::definition::Slot, &'a [Identity])>, LeftOutBy> {
+    let Some(subject) = subject else {
+        return Ok(None);
+    };
+    let Some(Some(name)) = check.slot_of(subject) else {
+        return Err(LeftOutBy::SubjectUnresolved);
+    };
+    let Some(slot) = definition.slots.iter().find(|slot| slot.name == *name) else {
+        return Err(LeftOutBy::SubjectUnresolved);
+    };
+    match state.bindings.get(name).map(Vec::as_slice) {
+        Some(bound) if !bound.is_empty() => Ok(Some((slot, bound))),
+        _ if slot.required => Err(LeftOutBy::SlotUnbound),
+        _ => Err(LeftOutBy::OptionalSlotUnbound),
+    }
+}
+
+/// The steps whose units lead the frontier to a checked revision (A12.1), each once, in the
+/// type's order; none once every step naming one of its document types is done.
+fn check_steps<'a>(
+    definition: &'a OperationType,
+    step_types: &'a HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    check: &FormCheck,
+) -> Vec<&'a str> {
+    let mut steps: Vec<&str> = Vec::new();
+    for (step, document_type) in document_steps(definition, step_types, evals) {
+        if check.document_types.contains(document_type) && !steps.contains(&step) {
+            steps.push(step);
+        }
+    }
+    steps
+}
+
+/// The requiring lines that A12.4 does not leave out (A12.5): a line the form's rules do not
+/// ask, or whose subject's slot is unbound or unresolved, gives no `document_missing`, holds no
+/// unit back, and is no member of its `one_of` group. Each line left out is counted.
+fn asked_requiring(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    state: &State,
+    requiring: &Requiring,
+    left_out: &mut LeftOut,
+) -> Requiring {
+    let mut dropped: HashSet<(String, String, String)> = HashSet::new();
+    for check in &requiring.checks {
+        let steps = check_steps(definition, step_types, evals, check);
+        if steps.is_empty() {
+            continue;
+        }
+        for entry in &check.requiring {
+            let text = |key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+            if !matches!(
+                entry["necessity"].as_str(),
+                Some("required" | "at_least_one_row" | "one_of")
+            ) {
+                continue;
+            }
+            let line = text("line");
+            let reason = if entry["asked"].as_bool() == Some(false) {
+                Some(LeftOutBy::Rule)
+            } else {
+                let about = entry["about"].as_str();
+                let reason = line_slot(definition, state, check, about).err();
+                if reason == Some(LeftOutBy::SlotUnbound) {
+                    if let Some(Some(slot)) = about.and_then(|about| check.slot_of(about)) {
+                        left_out.wait_on(slot, &steps);
+                    }
+                }
+                reason
+            };
+            if let Some(reason) = reason {
+                left_out.count(check, &format!("requires:{line}"), reason);
+                dropped.insert((check.form.clone(), check.revision.clone(), line));
+            }
+        }
+    }
+    let lines = requiring
+        .lines
+        .iter()
+        .map(|(document_type, lines)| {
+            let kept = lines
+                .iter()
+                .filter(|line| {
+                    !dropped.contains(&(
+                        line.form.clone(),
+                        line.revision.clone(),
+                        line.line.clone(),
+                    ))
+                })
+                .cloned()
+                .collect();
+            (document_type.clone(), kept)
+        })
+        .collect();
+    Requiring {
+        lines,
+        issuer_classes: requiring.issuer_classes.clone(),
+        checks: Vec::new(),
+    }
+}
+
+/// Who supplies a missing value (A12.3): the slot the line's `known_to` subject resolves to,
+/// or, for a line with no `known_to`, the slot its `filled_by` subject resolves to, with the
+/// identity bound there for the item's row when it is the line's own slot, or the one bound to
+/// a slot that does not repeat. A line with `known_to` never reads `filled_by`. When the subject
+/// so chosen resolves to no slot, it is `{subject}`, naming that subject; a line with neither
+/// gives null.
+fn value_supplier(
+    definition: &OperationType,
+    state: &State,
+    check: &FormCheck,
+    view: &Value,
+    own: Option<(&str, Option<&Identity>)>,
+) -> Value {
+    let Some(subject) = view["known_to"]
+        .as_str()
+        .or_else(|| view["filled_by"].as_str())
+    else {
+        return Value::Null;
+    };
+    let Some(Some(slot)) = check.slot_of(subject) else {
+        return json!({"subject": subject});
+    };
+    let identity = match own {
+        Some((name, identity)) if name == slot => identity,
+        _ if definition
+            .slots
+            .iter()
+            .any(|held| held.name == *slot && !held.repeats) =>
+        {
+            state.bindings.get(slot).and_then(|bound| bound.first())
+        }
+        _ => None,
+    };
+    unit_supplier(slot, identity)
+}
+
+/// The form id and revision a `forms.subjects` reply names. A reply that names either one not
+/// cannot be checked, and it is refused rather than passed over: a form left unchecked would
+/// read as a form with no finding.
+pub(crate) fn subjects_revision<'a>(
+    form_id: &str,
+    declared: &'a Value,
+) -> Result<(&'a str, &'a str), String> {
+    let id = declared["form"]["id"]
+        .as_str()
+        .ok_or_else(|| format!("forms.subjects of {form_id} named no form_id"))?;
+    let revision = declared["form"]["revision"]
+        .as_str()
+        .ok_or_else(|| format!("forms.subjects of {form_id} named no revision"))?;
+    Ok((id, revision))
+}
+
+/// Reads the parts of a `forms.check` reply the frontier uses into `check` (A12.1, A12.4):
+/// the `missing` and `line_without_field` findings, the `requiring` listing and the
+/// `lines_not_asked` count. A reply whose `findings` or `requiring` is absent or not a list,
+/// whose `lines_not_asked` is absent or not a count, or with a `requiring` entry that does not
+/// say whether it is `asked`, is refused naming the key: read as empty, zero or asked, a check
+/// that did not run would read as one that found nothing. The kept findings then pass
+/// [`check_findings`].
+pub(crate) fn read_check_reply(check: &mut FormCheck, reply: &Value) -> Result<(), String> {
+    let of = format!("forms.check of {} revision {}", check.form, check.revision);
+    let list = |key: &str| {
+        reply[key]
+            .as_array()
+            .ok_or_else(|| format!("{of} gave no `{key}` list"))
+    };
+    let findings = list("findings")?;
+    let requiring = list("requiring")?;
+    let not_asked = reply["lines_not_asked"]
+        .as_u64()
+        .ok_or_else(|| format!("{of} gave no `lines_not_asked` count"))?;
+    if requiring
+        .iter()
+        .any(|entry| entry["asked"].as_bool().is_none())
+    {
+        return Err(format!("{of} listed a requiring line with no `asked` flag"));
+    }
+    check.findings = findings
+        .iter()
+        .filter(|finding| {
+            matches!(
+                finding["kind"].as_str(),
+                Some("missing" | "line_without_field")
+            )
+        })
+        .cloned()
+        .collect();
+    check.requiring = requiring.clone();
+    check.not_asked = not_asked;
+    check_findings(check)
+}
+
+/// Refuses a `forms.check` reply the frontier cannot read whole (A12.3, A12.4): a kept finding
+/// that names no printed line, a printed line with no id, a line the revision's outline does
+/// not print, or a requiring line with no line id. Each would otherwise be passed over, and a
+/// check that did not run would read as no finding.
+pub(crate) fn check_findings(check: &FormCheck) -> Result<(), String> {
+    let of = format!("forms.check of {} revision {}", check.form, check.revision);
+    for finding in &check.findings {
+        let kind = finding["kind"].as_str().unwrap_or_default();
+        let printed: Vec<&Value> = match kind {
+            "missing" => finding["lines"].as_array().into_iter().flatten().collect(),
+            "line_without_field" => [&finding["line"]]
+                .into_iter()
+                .filter(|line| !line.is_null())
+                .collect(),
+            _ => continue,
+        };
+        if printed.is_empty() {
+            return Err(format!("{of} listed a {kind} finding with no printed line"));
+        }
+        for line in printed {
+            let Some(id) = line["id"].as_str() else {
+                return Err(format!("{of} listed a {kind} line with no id"));
+            };
+            if !check.items.contains_key(id) {
+                return Err(format!(
+                    "{of} listed line {id}, which the revision's outline does not print"
+                ));
+            }
+        }
+    }
+    // The frontier keys each requiring line on its id: an entry without one could not be left
+    // out (A12.4), so it is refused rather than read as some other line.
+    if check
+        .requiring
+        .iter()
+        .any(|entry| entry["line"].as_str().is_none())
+    {
+        return Err(format!("{of} listed a requiring line with no line id"));
+    }
+    Ok(())
+}
+
+/// The `value_missing` items (A12.3): one per `missing` finding of each checked revision that
+/// an open step leads to, except the findings A12.4 leaves out, which are counted. The
+/// findings have passed [`check_findings`], so each names at least one line the outline prints.
+fn value_items(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    evals: &HashMap<String, StepEval>,
+    state: &State,
+    checks: &[FormCheck],
+    left_out: &mut LeftOut,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for check in checks {
+        let steps = check_steps(definition, step_types, evals, check);
+        if steps.is_empty() {
+            continue;
+        }
+        *left_out.counts.entry("rule").or_default() += check.not_asked;
+        for finding in &check.findings {
+            let printed: Vec<&Value> = match finding["kind"].as_str() {
+                Some("missing") => finding["lines"].as_array().into_iter().flatten().collect(),
+                Some("line_without_field") => vec![&finding["line"]],
+                _ => continue,
+            };
+            let ids: Vec<&str> = printed
+                .iter()
+                .filter_map(|line| line["id"].as_str())
+                .collect();
+            let Some(first) = ids.first().and_then(|id| check.items.get(*id)) else {
+                continue;
+            };
+            let group = finding["group"].as_str();
+            let subject = finding["subject"].as_str().or(first["about"].as_str());
+            let placed = match line_slot(definition, state, check, subject) {
+                Ok(placed) => placed,
+                Err(reason) => {
+                    if reason == LeftOutBy::SlotUnbound {
+                        if let Some(Some(slot)) = subject.and_then(|subject| check.slot_of(subject))
+                        {
+                            left_out.wait_on(slot, &steps);
+                        }
+                    }
+                    for id in &ids {
+                        left_out.count(check, id, reason);
+                    }
+                    continue;
+                }
+            };
+            if finding["kind"] == "line_without_field" {
+                for id in &ids {
+                    left_out.count(check, id, LeftOutBy::LineWithoutField);
+                }
+                continue;
+            }
+            let necessity = if group.is_some() {
+                "one_of"
+            } else if ids
+                .iter()
+                .filter_map(|id| check.items.get(*id))
+                .any(|view| view["necessity"] == "required")
+            {
+                "required"
+            } else {
+                "at_least_one_row"
+            };
+            let row = finding["row"].as_u64();
+            let identity: Option<&Identity> = match placed {
+                None => None,
+                Some((slot, bound)) => {
+                    if group.is_some() {
+                        (!slot.repeats).then(|| bound.first()).flatten()
+                    } else if necessity == "at_least_one_row" {
+                        None
+                    } else {
+                        match row {
+                            Some(row) if slot.repeats => {
+                                match bound.get(row.saturating_sub(1) as usize) {
+                                    Some(identity) => Some(identity),
+                                    None => {
+                                        for id in &ids {
+                                            left_out.count(check, id, LeftOutBy::RowUnbound);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            Some(row) => (row == 1).then(|| bound.first()).flatten(),
+                            None => bound.first(),
+                        }
+                    }
+                }
+            };
+            let slot = placed.map(|(slot, _)| slot.name.as_str());
+            let field = if finding["field"].is_string() {
+                finding["field"].clone()
+            } else {
+                first["field"].clone()
+            };
+            let line_state = if group.is_some() {
+                first["state"].clone()
+            } else {
+                finding["state"].clone()
+            };
+            let mut line = json!({
+                "form": check.form,
+                "revision": check.revision,
+                "items": printed,
+                "necessity": necessity,
+            });
+            if let Some(row) = row {
+                line["row"] = json!(row);
+            }
+            if let Some(group) = group {
+                line["group"] = json!(group);
+            }
+            if !line_state.is_null() {
+                line["state"] = line_state;
+            }
+            let supplier = value_supplier(
+                definition,
+                state,
+                check,
+                first,
+                slot.map(|name| (name, identity)),
+            );
+            let mut item = json!({
+                "kind": "value_missing",
+                "field": field,
+                "line": line,
+                "subject": subject,
+                "slot": slot,
+                "steps": steps,
+                "supplier": supplier,
+            });
+            if let Some(identity) = identity {
+                item["identity"] = json!(identity);
+            }
+            // A type that declares its facts refuses a fact it does not declare, so a line
+            // asking one is never answered (A12.3).
+            if let (Some(facts), Some(field)) = (&definition.facts, field.as_str()) {
+                let fold = crate::definition::fold;
+                let declared = facts
+                    .iter()
+                    .any(|fact| fold(&fact.field) == fold(field) && fact.slot.as_deref() == slot);
+                if !declared {
+                    item["fact_declared"] = json!(false);
+                }
+            }
+            out.push(item);
+        }
     }
     out
 }
@@ -1510,6 +2174,18 @@ pub(crate) fn evaluate(
         evals,
         rules_by_step,
     } = evaluate_steps(definition, step_types, records)?;
+    // A requiring line that A12.4 leaves out is neither met nor missing (A12.5): every read of
+    // requiring lines below sees only the lines asked.
+    let mut left_out = LeftOut::default();
+    let checks = &requiring.checks;
+    let requiring = &asked_requiring(
+        definition,
+        step_types,
+        &evals,
+        &state,
+        requiring,
+        &mut left_out,
+    );
     let opener = json!({"opener": opened_by});
     let suppliers_of = |name: &str| -> Vec<Value> {
         let Some(eval) = evals.get(name) else {
@@ -1633,7 +2309,15 @@ pub(crate) fn evaluate(
                     "rule": rule,
                     "alternative": alternative,
                 }),
-                Asked::NotActivated => json!({"step": step.name, "reason": "not_activated"}),
+                Asked::NotActivated => json!({
+                    "step": step.name,
+                    "reason": "not_activated",
+                    "rules": context.not_activated_rules(
+                        rules,
+                        &step_type.by,
+                        unit.identity.as_ref(),
+                    ),
+                }),
             };
             if let Some(identity) = &unit.identity {
                 entry["identity"] = json!(identity);
@@ -1717,6 +2401,28 @@ pub(crate) fn evaluate(
         definition, step_types, &evals, &state, requiring, &mut items,
     );
     items.extend(documents);
+    items.extend(value_items(
+        definition,
+        step_types,
+        &evals,
+        &state,
+        checks,
+        &mut left_out,
+    ));
+    // A required slot a checked line waits on gives one item, merged with the item a held step
+    // already gives (A12.4).
+    for (slot, steps) in std::mem::take(&mut left_out.waiting) {
+        match held.iter_mut().find(|(held, _)| *held == slot) {
+            Some((_, held_steps)) => {
+                for step in steps {
+                    if !held_steps.contains(&step) {
+                        held_steps.push(step);
+                    }
+                }
+            }
+            None => held.push((slot, steps)),
+        }
+    }
     for (slot, steps) in held {
         items.push(json!({
             "kind": "slot_unbound",
@@ -1779,6 +2485,13 @@ pub(crate) fn evaluate(
             .map(|(supplier, items)| json!({"supplier": supplier, "items": items}))
             .collect::<Vec<_>>(),
         "not_asked": {"count": not_asked.len(), "steps": not_asked},
+        "lines_not_asked": left_out.view(&["rule", "optional_slot_unbound"]),
+        "lines_waiting": left_out.view(&[
+            "slot_unbound",
+            "subject_unresolved",
+            "line_without_field",
+            "row_unbound",
+        ]),
         "steps": steps_view,
     });
     if !definition.conditions.is_empty() {
@@ -1853,21 +2566,10 @@ pub(crate) fn check_operation(
                     if own.is_some_and(|own| unit_ref.as_deref() != Some(own)) {
                         continue;
                     }
-                    // The unit's earliest act that no observation voided, matched to the unit
-                    // as the frontier matches it.
+                    // The unit's act, matched to the unit as the frontier matches it.
                     let earliest = state
-                        .acts
-                        .get(step)
-                        .into_iter()
-                        .flatten()
-                        .filter(|act| act.voided_by.is_none())
-                        .filter(|act| match (&unit_ref, &act.identity) {
-                            (None, _) => true,
-                            (Some(unit), Some(acted)) => *unit == acted.reference(),
-                            (Some(_), None) => !repeats,
-                        })
-                        .filter_map(|act| place.get(&act.sequence).copied())
-                        .min();
+                        .unit_act(step, unit_ref.as_deref(), repeats)
+                        .and_then(|act| place.get(&act.sequence).copied());
                     if earliest.is_some_and(|at| at < index) {
                         continue;
                     }
@@ -1904,6 +2606,90 @@ pub(crate) fn check_operation(
 }
 
 #[cfg(test)]
+mod unit_act_tests {
+    use super::*;
+
+    fn person(key: &str) -> Identity {
+        Identity {
+            kind: "person".to_owned(),
+            key: key.to_owned(),
+            label: None,
+            entity_id: None,
+        }
+    }
+
+    /// A state holding acts of one step `sign`, in the order given, each `(identity key,
+    /// sequence, voided)`.
+    fn signed(held: &[(Option<&str>, i64, bool)]) -> State {
+        let mut state = State::default();
+        state.acts.insert(
+            "sign".to_owned(),
+            held.iter()
+                .map(|(key, sequence, voided)| ActHeld {
+                    identity: key.map(person),
+                    sequence: *sequence,
+                    voided_by: voided.then_some(99),
+                })
+                .collect(),
+        );
+        state
+    }
+
+    fn matched(state: &State, unit: Option<&str>, repeats: bool) -> Option<i64> {
+        let unit = unit.map(|key| person(key).reference());
+        state
+            .unit_act("sign", unit.as_deref(), repeats)
+            .map(|act| act.sequence)
+    }
+
+    #[test]
+    fn a_repeating_slot_takes_only_an_act_naming_its_identity() {
+        let state = signed(&[
+            (None, 1, false),
+            (Some("b"), 2, false),
+            (Some("a"), 3, false),
+        ]);
+        assert_eq!(matched(&state, Some("a"), true), Some(3));
+        assert_eq!(matched(&state, Some("c"), true), None);
+    }
+
+    #[test]
+    fn a_slot_that_does_not_repeat_takes_the_first_act_naming_its_identity_or_none() {
+        let state = signed(&[
+            (Some("b"), 1, false),
+            (Some("a"), 2, false),
+            (None, 3, false),
+        ]);
+        assert_eq!(matched(&state, Some("a"), false), Some(2));
+        let state = signed(&[
+            (Some("b"), 1, false),
+            (None, 2, false),
+            (Some("a"), 3, false),
+        ]);
+        assert_eq!(matched(&state, Some("a"), false), Some(2));
+        let state = signed(&[(Some("b"), 1, false)]);
+        assert_eq!(matched(&state, Some("a"), false), None);
+    }
+
+    #[test]
+    fn a_unit_with_no_identity_takes_the_first_act_in_the_order_records_apply() {
+        // Under the observed basis records apply in observed order, so a later sequence can
+        // apply first.
+        let state = signed(&[(Some("b"), 7, false), (None, 4, false)]);
+        assert_eq!(matched(&state, None, false), Some(7));
+        assert_eq!(matched(&state, None, true), Some(7));
+    }
+
+    #[test]
+    fn a_voided_act_is_never_taken() {
+        let state = signed(&[(Some("a"), 1, true), (None, 2, true), (Some("a"), 3, false)]);
+        assert_eq!(matched(&state, Some("a"), true), Some(3));
+        assert_eq!(matched(&state, Some("a"), false), Some(3));
+        assert_eq!(matched(&state, None, false), Some(3));
+    }
+}
+
+#[cfg(test)]
 mod missing_sought_tests {
     use super::*;
 
@@ -1929,5 +2715,213 @@ mod missing_sought_tests {
                 ("income".to_owned(), Some("applicant".to_owned())),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod reply_shape_tests {
+    use super::*;
+
+    const OF: &str = "forms.check of form-a revision r1";
+
+    fn check(findings: Vec<Value>, requiring: Vec<Value>) -> FormCheck {
+        let mut items = HashMap::new();
+        items.insert(
+            "line-1".to_owned(),
+            json!({"id": "line-1", "necessity": "required"}),
+        );
+        FormCheck {
+            form: "form-a".to_owned(),
+            revision: "r1".to_owned(),
+            items,
+            findings,
+            requiring,
+            ..FormCheck::default()
+        }
+    }
+
+    #[test]
+    fn a_reply_naming_its_printed_lines_passes() {
+        let findings = vec![
+            json!({"kind": "missing", "lines": [{"id": "line-1"}]}),
+            json!({"kind": "line_without_field", "line": {"id": "line-1"}}),
+        ];
+        let requiring = vec![json!({"line": "line-1"})];
+        assert_eq!(check_findings(&check(findings, requiring)), Ok(()));
+        let declared = json!({"form": {"id": "form-a", "revision": "r1"}});
+        assert_eq!(subjects_revision("form-a", &declared), Ok(("form-a", "r1")));
+    }
+
+    #[test]
+    fn a_subjects_reply_with_no_form_id_is_refused() {
+        let declared = json!({"form": {"revision": "r1"}});
+        assert_eq!(
+            subjects_revision("form-a", &declared),
+            Err("forms.subjects of form-a named no form_id".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_subjects_reply_with_no_revision_is_refused() {
+        let declared = json!({"form": {"id": "form-a"}});
+        assert_eq!(
+            subjects_revision("form-a", &declared),
+            Err("forms.subjects of form-a named no revision".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_missing_finding_with_no_lines_is_refused() {
+        for finding in [
+            json!({"kind": "missing"}),
+            json!({"kind": "missing", "lines": []}),
+        ] {
+            assert_eq!(
+                check_findings(&check(vec![finding], vec![])),
+                Err(format!(
+                    "{OF} listed a missing finding with no printed line"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_without_field_finding_with_no_line_is_refused() {
+        let finding = json!({"kind": "line_without_field"});
+        assert_eq!(
+            check_findings(&check(vec![finding], vec![])),
+            Err(format!(
+                "{OF} listed a line_without_field finding with no printed line"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_printed_line_with_no_id_is_refused() {
+        let finding = json!({"kind": "missing", "lines": [{"label": "Owner"}]});
+        assert_eq!(
+            check_findings(&check(vec![finding], vec![])),
+            Err(format!("{OF} listed a missing line with no id"))
+        );
+    }
+
+    #[test]
+    fn a_line_the_outline_does_not_print_is_refused() {
+        let finding = json!({"kind": "missing", "lines": [{"id": "line-1"}, {"id": "line-9"}]});
+        assert_eq!(
+            check_findings(&check(vec![finding], vec![])),
+            Err(format!(
+                "{OF} listed line line-9, which the revision's outline does not print"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_requiring_line_with_no_line_id_is_refused() {
+        let requiring = vec![json!({"about": "applicant"})];
+        assert_eq!(
+            check_findings(&check(vec![], requiring)),
+            Err(format!("{OF} listed a requiring line with no line id"))
+        );
+    }
+
+    /// A `forms.check` reply with every part the frontier reads.
+    fn whole_reply() -> Value {
+        json!({
+            "findings": [
+                {"kind": "missing", "lines": [{"id": "line-1"}]},
+                {"kind": "rule_unmet", "form": "form-a"}
+            ],
+            "requiring": [{"line": "line-1", "asked": false}],
+            "lines_not_asked": 2
+        })
+    }
+
+    /// A whole reply with `key` given as `value`, or without `key` when `value` is none.
+    fn with(key: &str, value: Option<Value>) -> Value {
+        let mut reply = whole_reply();
+        let parts = reply.as_object_mut().expect("the reply is an object");
+        match value {
+            Some(value) => parts.insert(key.to_owned(), value),
+            None => parts.remove(key),
+        };
+        reply
+    }
+
+    /// `reply` read into a fresh check of form-a revision r1.
+    fn read(reply: &Value) -> Result<FormCheck, String> {
+        let mut read = check(vec![], vec![]);
+        read_check_reply(&mut read, reply).map(|()| read)
+    }
+
+    /// The control: a whole reply is read, its other findings passed over.
+    #[test]
+    fn a_whole_check_reply_is_read() {
+        let got = read(&whole_reply()).expect("a whole reply is read");
+        assert_eq!(
+            got.findings,
+            vec![json!({"kind": "missing", "lines": [{"id": "line-1"}]})]
+        );
+        assert_eq!(
+            got.requiring,
+            vec![json!({"line": "line-1", "asked": false})]
+        );
+        assert_eq!(got.not_asked, 2);
+        let mut empty = whole_reply();
+        empty["findings"] = json!([]);
+        empty["requiring"] = json!([]);
+        empty["lines_not_asked"] = json!(0);
+        assert!(
+            read(&empty).is_ok(),
+            "empty parts that are present are read"
+        );
+    }
+
+    #[test]
+    fn a_check_reply_with_no_findings_list_is_refused() {
+        for findings in [None, Some(json!({})), Some(json!("none"))] {
+            assert_eq!(
+                read(&with("findings", findings)).map(|_| ()),
+                Err(format!("{OF} gave no `findings` list"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_reply_with_no_requiring_list_is_refused() {
+        for requiring in [None, Some(json!({"line": "line-1"})), Some(json!(null))] {
+            assert_eq!(
+                read(&with("requiring", requiring)).map(|_| ()),
+                Err(format!("{OF} gave no `requiring` list"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_check_reply_with_no_lines_not_asked_count_is_refused() {
+        for count in [None, Some(json!("2")), Some(json!(-1)), Some(json!(1.5))] {
+            assert_eq!(
+                read(&with("lines_not_asked", count)).map(|_| ()),
+                Err(format!("{OF} gave no `lines_not_asked` count"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_requiring_entry_with_no_asked_flag_is_refused() {
+        for entry in [
+            json!({"line": "line-1"}),
+            json!({"line": "line-1", "asked": "yes"}),
+            json!({"line": "line-1", "asked": null}),
+        ] {
+            let reply = with(
+                "requiring",
+                Some(json!([{"line": "line-1", "asked": true}, entry])),
+            );
+            assert_eq!(
+                read(&reply).map(|_| ()),
+                Err(format!("{OF} listed a requiring line with no `asked` flag"))
+            );
+        }
     }
 }
