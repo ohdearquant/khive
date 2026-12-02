@@ -331,7 +331,8 @@ def main():
         # check_log, branch_delete, fetch, update_ref, merge;
         # ADR-182) plus git.ingest_cursor
         # (ADR-088 Amendment 1, the persisted ingest cursor read);
-        # tool contributes fifteen verbs, including tool.policy_delete, and
+        # tool contributes sixteen verbs, including tool.policy_delete and
+        # tool.correct_source, and
         # exec nine (the tool registry with use policy and sandboxed runs over trees);
         # knowledge contributes knowledge.lint for graph hygiene inspection;
         # comm contributes comm.withheld_body, the recipient's or maintainer's
@@ -372,8 +373,9 @@ def main():
             f"(ADR-174); "
             f"git contributes twenty-eight verbs with the ADR-182 dev-loop surface "
             f"and git.ingest_cursor; "
-            f"tool contributes fifteen verbs including tool.policy_delete "
-            f"(ADR-180 Amendment 3), and exec nine; "
+            f"tool contributes sixteen verbs including tool.policy_delete "
+            f"(ADR-180 Amendment 3) and tool.correct_source "
+            f"(ADR-180 Amendment 13), and exec nine; "
             f"knowledge contributes knowledge.lint; "
             f"kg contributes attach, which records a rendition of a record and "
             f"hydrates the selected roles; "
