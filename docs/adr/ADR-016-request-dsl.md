@@ -838,3 +838,96 @@ catalog refresh and refusal behavior remain unchanged. Acceptance exercises
 actual MCP discovery and calls, default/full byte equality, complete compact
 names and contributors, disclosure and truncation boundaries, full help, both
 parsed single- and multi-backend construction paths, and mounted refresh failure.
+
+## Amendment 4 (2026-12-02): optional pack index discovery catalog
+
+**Status: Proposed.** Refs #7130. Like Amendment 3, this qualifies only the
+request tool's discovery catalog presentation; it changes no callable verb,
+request argument, or help text.
+
+### Why
+
+Both presentations Amendment 3 accepts grow with the number of verbs: `full`
+prints every description, and `compact` prints one row per verb. Measured on
+main at 53f5a759 with a host built by `build_server` (`--no-embed`), reading the
+`request` tool description from an actual `tools/list`:
+
+| Packs loaded | Verbs | `full` description | `compact` description |
+| --- | --- | --- | --- |
+| default set, 14 packs | 177 | 84,696 bytes | 37,466 bytes |
+| every linked pack, 17 packs | 209 | 109,711 bytes | 43,813 bytes |
+
+In every row 4,913 bytes are the text before the catalog heading (ops syntax,
+response shape, bridge control note), the same in both modes; the catalogs
+themselves are 79,748 and 32,518 bytes for the default set and 104,763 and
+38,865 bytes for every linked pack. A client that reads the tool description at
+connection pays this before its first call, and `compact` still adds about 186
+bytes for each verb a pack ships.
+
+### Decision
+
+`kkernel mcp --catalog-verbosity` takes a third value, `index`. `full` stays
+the default and keeps Amendment 3's byte-for-byte guarantee; `compact` is
+unchanged. `KhiveMcpServer::with_catalog_verbosity` accepts the new value and
+existing constructors still use `full`. As in Amendment 3, the setting changes
+neither runtime configuration identity nor daemon forwarding, and has no
+environment-variable or TOML binding.
+
+In `index` mode the catalog under the heading is:
+
+1. One fixed line: `Index catalog: one row per pack with the number of verbs it
+   serves here. verbs(pack="<pack>") lists a pack's verbs with their
+   descriptions; <verb>(help=true) returns one verb's full help.`
+2. One row per pack that serves at least one advertised verb, sorted by pack
+   name: `<pack>: <n> verbs — verbs(pack="<pack>")`, with `verb` when `n` is 1.
+
+`n` counts exactly the verbs `full` and `compact` list under that pack: enabled
+public verbs, with verbs disabled under
+[ADR-023](ADR-023-declarative-pack-format.md) and subhandlers left out; mounted
+verbs under the pack their mount names, which covers routed computer packs; and
+a verb contributed by two packs counted under each. The rows and their counts
+equal the `pack_counts` that `verbs()` returns, less the packs whose count is 0.
+
+Only the catalog changes. The text before the heading is emitted in full and
+is byte-identical across `full`, `compact` and `index`. `verbs` with or without
+`pack` and `category`, `verb(help=true)`, dispatch, the unknown-verb error,
+pack selection and the server instructions are unchanged. A mounted catalog
+refresh renders the index from the refreshed snapshot, and a refresh failure
+behaves as Amendment 3 describes.
+
+The cost is one round trip: a client in `index` mode sees no verb names until
+it calls `verbs(pack=...)`. That is why `index` is opt-in and the default is
+not changed.
+
+### Size bound
+
+The index grows with the number of packs and the length of their names, never
+with verbs. A row is `2 × name + digits(n) + 28` bytes (27 when `n` is 1),
+counting the em dash as 3 bytes and the line break. For every pack linked into
+this build (16 rows; `workspace` serves no verb here) the rows come to 640
+bytes and 828 with the fixed line and its line break; these figures are
+computed from the row form above, and the implementing change measures them.
+
+The bound: in `index` mode, with every pack linked into the build loaded, the
+catalog under the heading is at most 1,536 bytes, so the whole description is
+at most the text before the heading plus the heading plus 1,536 bytes. Adding
+verbs to a pack changes the index only by the width of its count.
+
+### Acceptance
+
+- Actual MCP discovery and calls in `index` mode, on both parsed single- and
+  multi-backend construction paths.
+- Default and explicit `full` remain byte-equal; the text before the heading is
+  byte-equal in all three modes.
+- Index rows equal `verbs()`'s nonzero `pack_counts`, name for name and count
+  for count, with a disabled verb and a subhandler absent from the counts and a
+  pack whose verbs are all disabled absent from the rows.
+- A fixture pack served with k verbs and with k + m verbs renders index
+  catalogs of equal length when the width of the count does not change.
+- Mounted verbs are counted under their pack, a refresh updates the count, and
+  a refresh failure keeps Amendment 3's behaviour.
+- The 1,536-byte bound holds with every linked pack loaded, and the measured
+  size is recorded in the implementing change.
+- `verbs(pack=...)` and `verb(help=true)` return the same results as in `full`.
+- An unknown `--catalog-verbosity` value is refused before the host opens, and
+  the refusal names `full`, `compact` and `index`.
