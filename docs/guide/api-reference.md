@@ -3323,14 +3323,15 @@ separate records and stay outside its statistics. Classified Write, including in
 stats-only calls. Rule table, fix semantics and partial-failure evidence:
 [Graph lint](../../crates/khive-pack-knowledge/docs/api/lint.md).
 
-| Param      | Type            | Required | Notes                                                                                                                                                                               |
-| ---------- | --------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rules`    | array of string | no       | Omit for all thirteen built-ins, or a nonempty array of exact rule IDs. Repeated IDs run once. `["stats-only"]` alone returns exactly `{stats}` and cannot combine with `fix=true`. |
-| `fix`      | boolean         | no       | Default `false`. `true` adds `fixes` (per-action `committed`, `conflict` or `unsupported` receipts) and `summary.fixed`. Never merges entities.                                     |
-| `severity` | string          | no       | `error`, `warn` (default) or `info`: the minimum severity reported. Statistics always cover the complete observation before fixes.                                                  |
+| Param      | Type            | Required | Notes                                                                                                                                                                           |
+| ---------- | --------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rules`    | array of string | no       | Omit for all 13 built-ins, or a nonempty array of exact IDs. Repeated IDs run once. `["stats-only"]` alone returns exactly `{stats, scope}` and cannot combine with `fix=true`. |
+| `fix`      | boolean         | no       | Default `false`. `true` adds `fixes` (per-action `committed`, `conflict` or `unsupported` receipts) and `summary.fixed`. Never merges entities.                                 |
+| `severity` | string          | no       | `error`, `warn` (default) or `info`: the minimum severity reported. Statistics always cover the complete observation before fixes.                                              |
 
-Returns `violations`, `summary` and `stats`. Nulls, unknown rule IDs, invalid severities and wrong
-types are refused.
+Returns `violations`, `summary`, `stats` and `scope`, the namespaces the request read. Each
+`dangling-edge` row also carries the state of each endpoint. Nulls, unknown rule IDs, invalid
+severities and wrong types are refused.
 
 ```
 request(ops="knowledge.lint(rules=[\"orphan-entity\", \"dangling-edge\"], severity=\"error\")")

@@ -103,6 +103,26 @@ impl LintSubject {
         }
     }
 }
+/// What one run observed about an endpoint of a `dangling-edge` row (ADR-048 section 9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LintEndpointState {
+    /// A visible record that is not deleted.
+    Live,
+    /// A visible record that is confirmed soft-deleted.
+    SoftDeleted,
+    /// No registered store holds a record with this ID.
+    Absent,
+    /// The record exists in a namespace the request's explicit `namespace`
+    /// argument narrowed away and the caller reads by default. Nothing else
+    /// about it is reported.
+    OutsideScope,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintEndpoints {
+    pub source: LintEndpointState,
+    pub target: LintEndpointState,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LintViolation {
     #[serde(flatten)]
@@ -114,6 +134,9 @@ pub struct LintViolation {
     pub auto_fixable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member_ids: Option<Vec<Uuid>>,
+    /// Present exactly on `dangling-edge` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<LintEndpoints>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LintSummary {

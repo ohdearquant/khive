@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use khive_runtime::graph_lint::{
-    InspectedLintEdge, LintReport, LintRuleId as Rule, LintSeverity as Severity, LintSubject,
-    LintSummary, LintViolation,
+    InspectedLintEdge, LintEndpointState as EndpointState, LintReport, LintRuleId as Rule,
+    LintSeverity as Severity, LintSubject, LintSummary, LintViolation,
 };
 use khive_storage::{Entity, Note};
 use serde_json::Value;
@@ -37,6 +37,7 @@ fn violation(
             Rule::DanglingEdge | Rule::DuplicateName | Rule::SupersededNotMarked
         ),
         member_ids: None,
+        endpoints: None,
     }
 }
 
@@ -221,8 +222,37 @@ pub(super) fn evaluate(
             namespace: observed.edge.namespace.clone(),
             edge_id: observed.edge.id.0,
         };
-        if observed.source_soft_deleted || observed.target_soft_deleted {
-            violations.push(violation(subject.clone(), Rule::DanglingEdge, Severity::Error, "Edge has a confirmed soft-deleted endpoint", "Soft-delete the unchanged edge only while a local observed endpoint remains tombstoned"));
+        let endpoints = observed.endpoint_states();
+        let states = [endpoints.source, endpoints.target];
+        if states.iter().any(|state| *state != EndpointState::Live) {
+            // Only a soft-deleted endpoint has a fix; an absent or outside-scope one
+            // is reported for the reader to resolve (ADR-048 section 9).
+            let soft_deleted = states.contains(&EndpointState::SoftDeleted);
+            let (severity, message, suggestion) = if soft_deleted {
+                (Severity::Error, "Edge has a confirmed soft-deleted endpoint", "Soft-delete the unchanged edge only while a local observed endpoint remains tombstoned")
+            } else if states.contains(&EndpointState::Absent) {
+                (
+                    Severity::Error,
+                    "Edge has an endpoint that no registered store holds",
+                    "Delete or repair the edge; lint cannot restore a missing endpoint",
+                )
+            } else {
+                (
+                    Severity::Warn,
+                    "Edge has an endpoint outside the namespaces this request read",
+                    "Run the lint without the namespace argument to inspect the endpoint",
+                )
+            };
+            let mut row = violation(
+                subject.clone(),
+                Rule::DanglingEdge,
+                severity,
+                message,
+                suggestion,
+            );
+            row.auto_fixable = soft_deleted;
+            row.endpoints = Some(endpoints);
+            violations.push(row);
         }
         if observed.contract_valid == Some(false) {
             violations.push(violation(
