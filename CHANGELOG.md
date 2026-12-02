@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `KhiveRuntime::held_entity_keys` returns every key held in a namespace as `HeldEntityKey`
+  (entity id, kind and key), ordered by kind then key, under the same namespace token as the other
+  store reads. A key a soft delete released is filtered in the read itself, so its cost follows the
+  held keys, and a key taken again is listed once under its current holder.
 - `neighbors` takes an alias one entity holds as its anchor, matched case-sensitively as `resolve`
   matches it, and returns what the entity's id returns. An alias two or more entities hold is
   refused, naming each holder, and none is picked. A name still resolves first.
