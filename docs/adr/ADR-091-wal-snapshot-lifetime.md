@@ -2072,3 +2072,21 @@ statement.
 `comm.topic_open` and `comm.post` add no owner. Their topic and member rows are extra statements
 of the existing runtime atomic runner unit that writes the message notes, and each is guarded to
 affect exactly one row.
+
+### 2026-12-02 amendment (Amendment 25): counted-grant spend write scope
+
+This inventory entry records `khive-pack-tool::policy::spend_grant_use` under Amendment 11's
+review guard. The counted grant it spends is specified by ADR-180 Amendment 9 item 7.
+
+| Transaction owner   | Production scopes/callers                                                            | Work inside the transaction                                                                                                                                                                                         | Verdict  |
+| ------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| Counted-grant spend | `khive-pack-tool::policy::spend_grant_use` (`exec.run`, after its pre-launch checks) | One clock read, one grant activity read through `grant_is_active_on` on the provided writer, one guarded decrement UPDATE on that grant row and, only when it affects a row, one read of that row's remaining count | SQL-only |
+
+**Counted-grant spend boundary.** The policy decision, the registration pin and every pre-launch
+check precede `SqlAccess::atomic_unit`. Within `spend_grant_use`, the closure samples `now` once,
+then runs the activity read on the writer it was handed. An inactive grant returns a bounded
+"not live" outcome and writes nothing. The decrement is guarded by `uses_left > 0`, so it affects
+at most one row, and an uncounted grant affects none and writes nothing. The closure performs no
+non-SQL await, service call, filesystem, process or network I/O, or unbounded computation while
+holding the writer. `exec.run` calls it before it materializes the tree or starts the sandbox, so
+no run work is inside the transaction.

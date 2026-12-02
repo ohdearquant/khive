@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::handlers;
 use crate::policy::{
     delete_policy, insert_grant_request, select_active_grant, select_deciding_policy,
-    set_grant_status, upsert_policy, GrantRow, PolicyWrite,
+    set_grant_status, spend_grant_use, upsert_policy, GrantRow, GrantSpend, PolicyWrite,
 };
 use crate::ToolPack;
 
@@ -27,7 +27,7 @@ async fn request_grant(runtime: &KhiveRuntime, actor: &str, tool: &str) -> Grant
 }
 
 async fn decide(runtime: &KhiveRuntime, token: &NamespaceToken, row: &GrantRow, status: &str) {
-    set_grant_status(runtime, token, row, status, ADMIN, None, None)
+    set_grant_status(runtime, token, row, status, ADMIN, None, None, None)
         .await
         .expect("grant decided");
 }
@@ -80,9 +80,11 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
         let row = insert_grant_request(&runtime, "source", &actor, "tool-x", None, None)
             .await
             .expect("grant requested");
-        set_grant_status(&runtime, &token, &row, "granted", ADMIN, expires_at, None)
-            .await
-            .expect("grant decided");
+        set_grant_status(
+            &runtime, &token, &row, "granted", ADMIN, expires_at, None, None,
+        )
+        .await
+        .expect("grant decided");
         actors.push(actor);
     }
 
@@ -98,6 +100,26 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
     decide(&runtime, &token, &revoked, "revoked").await;
     let invalidated = request_grant(&runtime, "agent-invalidated", "tool-new").await;
     decide(&runtime, &token, &invalidated, "granted").await;
+    // And a counted grant whose one use the pack's own spend unit consumed.
+    let spent = request_grant(&runtime, "agent-spent", "tool-x").await;
+    set_grant_status(
+        &runtime,
+        &token,
+        &spent,
+        "granted",
+        ADMIN,
+        None,
+        Some(1),
+        None,
+    )
+    .await
+    .expect("counted grant decided");
+    assert_eq!(
+        spend_grant_use(&runtime, "source", &spent.id, "agent-spent", "tool-x", None)
+            .await
+            .expect("spend unit"),
+        GrantSpend::Consumed { uses_left: 0 }
+    );
     handlers::register(&runtime, &token, json!({"name": "tool-new"}))
         .await
         .expect("tool registered");
@@ -123,6 +145,7 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
         ("agent-denied", "tool-x"),
         ("agent-revoked", "tool-x"),
         ("agent-invalidated", "tool-new"),
+        ("agent-spent", "tool-x"),
     ] {
         let active = select_active_grant(&runtime, "source", actor, tool, now, None)
             .await
@@ -131,7 +154,7 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
     }
     assert_eq!(live_policies, 2, "soft-deleted policy is not in force");
     assert_eq!(grants_in_force, 2, "an expired grant is not in force");
-    assert_eq!(extra_in_force, 0, "none of the four is in force");
+    assert_eq!(extra_in_force, 0, "none of the five is in force");
 
     // The registered tool is the one subject in the source, so it is the one class
     // routed. The authorization rows stay whatever is routed.
@@ -154,7 +177,7 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
         .expect("the registered tool moves");
 
     assert_eq!(counts.left_behind.get("tool_policy"), Some(&3));
-    assert_eq!(counts.left_behind.get("tool_grants"), Some(&8));
+    assert_eq!(counts.left_behind.get("tool_grants"), Some(&9));
     assert_eq!(counts.live_policies_left_behind, live_policies);
     assert_eq!(counts.grants_in_force_left_behind, grants_in_force);
 }

@@ -62,6 +62,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roles binds a line about any subject, as before. A reused field keeps its roles, a document that
   gives it other roles is refused, and `forms.add_item` and `forms.same` refuse `roles` on a new
   field.
+- `tool.grant` takes `uses`, a positive integer, and the grant then allows that many runs. The
+  count is stored on the grant as `uses_left`, and a counted grant is live only while `uses_left` is
+  above zero, in `tool.check`, in the by-id grant check and in a namespace move's count of grants in
+  force. `exec.run` spends one use in one writer transaction after its pre-launch checks pass, so a
+  run refused before launch spends none and a run that starts and then fails does not get its use
+  back. Of two runs racing for the last use, one runs and the other is refused with `grant_spent`,
+  naming the grant. A spent grant keeps status `granted` with `uses_left` 0. `tool.check` reports
+  `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count. A counted grant
+  does not admit `tool.correct_source`.
 
 ### Changed
 
@@ -84,6 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
   adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
   The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
+- `khive_pack_tool::policy::Decision` adds the public field `uses_left: Option<i64>`, so code
+  outside the crate that builds a `Decision` with a struct literal must set it.
 
 ## [0.25.0] - 2026-12-01
 

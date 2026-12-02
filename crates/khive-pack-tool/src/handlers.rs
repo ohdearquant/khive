@@ -1374,6 +1374,20 @@ pub(crate) async fn decide_request(
     } else {
         None
     };
+    // A counted grant allows that many calls; zero or a negative count would
+    // store a grant that never allows, so it is refused.
+    let uses = if status == "granted" {
+        match opt_i64(&params, "uses")? {
+            Some(uses) if uses < 1 => {
+                return Err(RuntimeError::InvalidInput(
+                    "uses must be a positive integer".to_string(),
+                ))
+            }
+            uses => uses,
+        }
+    } else {
+        None
+    };
     let row = policy::set_grant_status(
         rt,
         token,
@@ -1381,6 +1395,7 @@ pub(crate) async fn decide_request(
         status,
         &decider,
         expires_at,
+        uses,
         note.as_deref(),
     )
     .await?;
