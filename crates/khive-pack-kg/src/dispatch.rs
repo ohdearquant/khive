@@ -329,7 +329,7 @@ impl PackRuntime for KgPack {
             "withdraw" => self.handle_withdraw(graph_token, params).await,
             "kg.proposal_cleanup" => self.handle_proposal_cleanup(graph_token, params).await,
             "stats" => self.handle_stats(graph_token, params).await,
-            "count" => self.handle_count(token, params).await,
+            "count" => self.handle_count(token, params, registry).await,
             "stream.append" => self.handle_stream_append(token, params, registry).await,
             "stream.read" => self.handle_stream_read(token, params).await,
             "stream.stat" => self.handle_stream_stat(token, params).await,

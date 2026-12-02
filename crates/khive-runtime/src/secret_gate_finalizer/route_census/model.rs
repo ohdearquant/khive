@@ -52,6 +52,7 @@ pub(super) const NON_PROPERTIES_STORE_METHODS: &[&str] = &[
     "query_notes_filtered_bounded",
     "count_notes",
     "count_notes_in_namespaces",
+    "count_notes_by_kind",
     "get_notes_batch",
     "get_notes_batch_including_deleted",
     "get_note_visibility_batch",

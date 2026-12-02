@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `count` takes `kind="note"` with `group_by="note_kind"`: live notes in any status, counted per
+  stored note kind over the caller's visible namespaces in one grouped query, without listing rows.
+  `annotates` counts only notes with a live `annotates` edge to one record, each note once; an
+  anchor that does not resolve to a record the caller can read is refused, never counted as empty.
+  Message notes are never counted. A store without grouped note counts refuses by name.
+
 ## [0.25.0] - 2026-12-01
 
 ### Added

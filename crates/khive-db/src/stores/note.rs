@@ -46,6 +46,9 @@ fn map_sqlite_err(e: SqliteError, op: &'static str) -> StorageError {
 }
 
 const NAMESPACE_COUNT_CHUNK_SIZE: usize = 500;
+const NOTES_COUNT_BY_KIND_SQL: &str = include_str!("../../sql/notes-count-by-kind.sql");
+const NOTES_COUNT_BY_KIND_ANNOTATING_SQL: &str =
+    include_str!("../../sql/notes-count-by-kind-annotating.sql");
 
 pub fn note_key_prefix_successor(prefix: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
@@ -2913,6 +2916,61 @@ impl NoteStore for SqlNoteStore {
         })
         .await
     }
+
+    async fn count_notes_by_kind(
+        &self,
+        namespaces: &[String],
+        annotates: Option<Uuid>,
+    ) -> Result<Option<Vec<(String, u64)>>, StorageError> {
+        let namespaces =
+            serde_json::to_string(namespaces).map_err(|error| StorageError::Serialization {
+                capability: StorageCapability::Notes,
+                message: error.to_string(),
+            })?;
+        let anchor = annotates.map(|id| id.to_string());
+        self.with_reader("count_notes_by_kind", move |conn| {
+            // The anchor filter reads graph_edges in this database. Without
+            // that table the filter cannot be applied in the same snapshot, so
+            // the report is unavailable rather than empty.
+            if anchor.is_some() {
+                let has_edges: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'graph_edges')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_edges {
+                    return Ok(None);
+                }
+            }
+            let sql = if anchor.is_some() {
+                NOTES_COUNT_BY_KIND_ANNOTATING_SQL
+            } else {
+                NOTES_COUNT_BY_KIND_SQL
+            };
+            let mut statement = conn.prepare(sql)?;
+            let read_row = |row: &rusqlite::Row<'_>| {
+                let count: i64 = row.get(1)?;
+                let count = u64::try_from(count).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Integer,
+                        Box::new(error),
+                    )
+                })?;
+                Ok((row.get::<_, String>(0)?, count))
+            };
+            let rows = match &anchor {
+                Some(anchor) => statement
+                    .query_map(rusqlite::params![namespaces, anchor], read_row)?
+                    .collect::<Result<Vec<_>, _>>(),
+                None => statement
+                    .query_map(rusqlite::params![namespaces], read_row)?
+                    .collect::<Result<Vec<_>, _>>(),
+            };
+            rows.map(Some)
+        })
+        .await
+    }
 }
 
 // =============================================================================
@@ -2966,6 +3024,10 @@ mod comm_cleanup_measurement_tests;
 #[cfg(test)]
 #[path = "note_list_plan_tests.rs"]
 mod note_list_plan_tests;
+
+#[cfg(test)]
+#[path = "note_kind_counts_tests.rs"]
+mod note_kind_counts_tests;
 
 #[cfg(test)]
 #[path = "note_busy_tests.rs"]
