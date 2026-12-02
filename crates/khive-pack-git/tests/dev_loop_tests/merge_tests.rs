@@ -362,8 +362,28 @@ async fn arm142_only_a_published_base_not_yet_merged_is_accepted() {
     let f = Fixture::new(true, true).await;
     f.policy("git.merge", "allow").await;
     let (head, _) = merge_sides(&f);
-    let side = merge_commit_files(&f, &f.base, &[("s.txt", b"side\n")], "side");
-    let ahead = merge_commit_files(&f, &side, &[("s.txt", b"ahead\n")], "ahead");
+    // Each commit carries the whole tree: the side keeps the start's files, so the control
+    // merge below adds s.txt instead of deleting the a.txt the branch changed.
+    let side = merge_commit_files(
+        &f,
+        &f.base,
+        &[
+            ("a.txt", b"old\n"),
+            ("removed.txt", b"delete me\n"),
+            ("s.txt", b"side\n"),
+        ],
+        "side",
+    );
+    let ahead = merge_commit_files(
+        &f,
+        &side,
+        &[
+            ("a.txt", b"old\n"),
+            ("removed.txt", b"delete me\n"),
+            ("s.txt", b"ahead\n"),
+        ],
+        "ahead",
+    );
     f.git_bytes(&["update-ref", "refs/heads/side", &side]);
     f.git_bytes(&["update-ref", "refs/remotes/origin/ahead", &ahead]);
     f.git_bytes(&["update-ref", "refs/fetched/pull/7", &side]);
@@ -390,6 +410,15 @@ async fn arm142_only_a_published_base_not_yet_merged_is_accepted() {
     }
     let result = f.call("git.merge", merge_params(&f, &head, &side)).await;
     assert_eq!(result["merge_parent"], side);
+    let sha = result["sha"].as_str().expect("merge commit");
+    assert_eq!(
+        f.git_bytes(&["cat-file", "blob", &format!("{sha}:a.txt")]),
+        b"ours\n"
+    );
+    assert_eq!(
+        f.git_bytes(&["cat-file", "blob", &format!("{sha}:s.txt")]),
+        b"side\n"
+    );
 }
 
 #[tokio::test]
