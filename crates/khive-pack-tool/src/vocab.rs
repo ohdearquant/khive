@@ -321,13 +321,14 @@ pub static TOOL_HANDLERS: [HandlerDef; 15] = [
     },
     HandlerDef {
         name: "tool.policies",
-        description: "List policy rows with correction history and retirement metadata; pass policy_id to retrieve an exact row beyond the listing limit. Retired rows never decide a check.",
+        description: "List policy rows with correction history and retirement metadata; pass policy_id to retrieve an exact row beyond the listing limit. Pass after to walk every row in pages: an empty string starts, each page returns next_after, null on the last page, and the rows come newest first with the actor filter applied on every page. Retired rows never decide a check.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
             ParamDef { name: "actor", param_type: "string", required: false, description: "Optional actor value to match against stored policy patterns. Omit to apply no actor filter within the request namespace.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "policy_id", param_type: "string", required: false, description: "Exact policy row ID, such as the policy_id returned by tool.check.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "limit", param_type: "integer", required: false, description: "Page size (default 100).", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "after", param_type: "string", required: false, description: "The policy id returned as next_after to continue cursor paging, or an empty string to start. Pass the same actor on every page. Not with policy_id.", resolution_mode: IdResolutionMode::NotApplicable },
             P_NAMESPACE,
         ],
     },
