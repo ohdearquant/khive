@@ -1137,9 +1137,11 @@ such as a single call.
    starts the sandbox; without that, a grant of one use would allow any number of runs. `tool.correct_source` and
    `tool.restore` spend a use the same way, inside their own write transactions
    ([Amendment 13](#amendment-13-2026-12-01-correcting-a-source-in-place-and-restoring-a-retired-registration),
-   Who is authorized). It consumes after its
+   Who is authorized). `exec.run` consumes after its
    pre-launch checks pass (the policy decision, Amendment 8 item 4's program checks and ADR-181's other preflight
-   checks), so a run refused before launch spends no use, and a run that starts and then fails does not return it. `tool.check` reports
+   checks), so a run refused before launch spends no use, and a use spent on a run that then fails, before or after
+   its process starts, is not returned. A verb that admits on a decision and spends no use refuses an allow from a
+   counted grant; the git verbs do. `tool.check` reports
    `uses_left` for a counted grant and consumes nothing. Argument-bound grants, the other form #6606 names, are not
    part of this amendment: they need the grant predicate and `tool.check` to take the call's arguments, and a
    counted grant already lets an approver allow a single call.
