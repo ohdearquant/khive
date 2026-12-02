@@ -22,8 +22,8 @@ use crate::sql_bridge::bind_params;
 use super::edge_reads::{
     build_edge_filter_sql, build_edge_filter_sql_for_namespaces,
     build_edge_filter_sql_for_namespaces_json, count_neighbor_select, edge_order_clause,
-    endpoint_base_case, fold_endpoint_base_row, neighbor_extra_clause, parse_uuid, read_edge,
-    with_live_endpoints, LIVE_ENDPOINTS_CONDITION,
+    edge_page_sql, endpoint_base_case, fold_endpoint_base_row, neighbor_extra_clause, parse_uuid,
+    read_edge, with_live_endpoints, LIVE_ENDPOINTS_CONDITION,
 };
 use super::edge_statements::{
     canonical_edge_endpoints, edge_hard_delete_statement, edge_insert_if_absent_statement,
@@ -777,12 +777,7 @@ impl GraphStore for SqlGraphStore {
             let limit_idx = all_params.len() - 1;
             let offset_idx = all_params.len();
 
-            let data_sql = format!(
-                "SELECT namespace, id, source_id, target_id, relation, weight, \
-                        created_at, updated_at, deleted_at, metadata, target_backend \
-                 FROM graph_edges{}{} LIMIT ?{} OFFSET ?{}",
-                where_clause, order_clause, limit_idx, offset_idx,
-            );
+            let data_sql = edge_page_sql(&where_clause, &order_clause, limit_idx, offset_idx);
 
             let mut stmt = conn.prepare(&data_sql)?;
             let param_refs: Vec<&dyn rusqlite::types::ToSql> =
@@ -933,12 +928,7 @@ impl GraphStore for SqlGraphStore {
             let limit_idx = all_params.len() - 1;
             let offset_idx = all_params.len();
 
-            let data_sql = format!(
-                "SELECT namespace, id, source_id, target_id, relation, weight, \
-                        created_at, updated_at, deleted_at, metadata, target_backend \
-                 FROM graph_edges{}{} LIMIT ?{} OFFSET ?{}",
-                where_clause, order_clause, limit_idx, offset_idx,
-            );
+            let data_sql = edge_page_sql(&where_clause, &order_clause, limit_idx, offset_idx);
 
             let mut stmt = conn.prepare(&data_sql)?;
             let param_refs: Vec<&dyn rusqlite::types::ToSql> =

@@ -606,6 +606,52 @@ pub(crate) fn prefix_not_found(prefix: &str) -> RuntimeError {
     RuntimeError::InvalidInput(format!("no record matches prefix: {prefix:?}"))
 }
 
+/// The live entity in the caller's primary namespace that holds `alias` as
+/// its name or an alias (ADR-221 section 2), the case-sensitive match the
+/// `resolve` verb's exact-name stage makes. `None` when no live entity holds
+/// it. A wording two or more entities hold is refused, naming them, and none
+/// is picked.
+pub(crate) async fn resolve_alias_async(
+    alias: &str,
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+) -> Result<Option<Uuid>, RuntimeError> {
+    let filter = EntityFilter {
+        name_or_alias_exact: Some(alias.to_string()),
+        ..Default::default()
+    };
+    let page = runtime
+        .entities(token)?
+        .query_entities(
+            token.namespace().as_str(),
+            filter,
+            khive_storage::types::PageRequest {
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .map_err(RuntimeError::Storage)?;
+    // The count comes from the store's total under the same predicate, so a
+    // wording held by more entities than the page holds is still refused.
+    let total = page.total.unwrap_or(page.items.len() as u64);
+    match total {
+        0 => Ok(None),
+        1 => Ok(page.items.first().map(|entity| entity.id)),
+        n => {
+            let holders: Vec<String> = page
+                .items
+                .iter()
+                .map(|entity| format!("{:?} {}", entity.name, entity.id))
+                .collect();
+            Err(RuntimeError::Ambiguous(format!(
+                "ambiguous alias {alias:?}: held by {n} entities [{}]; name one by id",
+                holders.join(", ")
+            )))
+        }
+    }
+}
+
 pub(crate) async fn resolve_uuid_async(
     s: &str,
     runtime: &KhiveRuntime,

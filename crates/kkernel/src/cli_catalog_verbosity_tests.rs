@@ -12,6 +12,7 @@ use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 const WAIT: Duration = Duration::from_secs(10);
 const HEADING: &str = "\n\nVerbs registered on this server:\n";
 const COMPACT_HEADER: &str = "Compact catalog: each entry shows the first nonempty line of its description, shortened to at most 160 characters where marked with …; verb(help=true) returns the full text.";
+const INDEX_HEADER: &str = "Index catalog: one row per pack with the number of verbs it serves here. verbs(pack=\"<pack>\") lists a pack's verbs with their descriptions; <verb>(help=true) returns one verb's full help.";
 
 struct RestoreDirectory(PathBuf);
 
@@ -134,7 +135,7 @@ async fn parsed_kkernel_multi_backend_catalog_verbosity_reaches_tools_list() {
     )
     .unwrap();
     let mut observations = Vec::new();
-    for mode in [None, Some("full"), Some("compact")] {
+    for mode in [None, Some("full"), Some("compact"), Some("index")] {
         let mut argv = vec![
             "kkernel".to_owned(),
             "mcp".into(),
@@ -241,6 +242,32 @@ async fn parsed_kkernel_multi_backend_catalog_verbosity_reaches_tools_list() {
             .unwrap();
         assert!(line.contains(&format!("[{pack}] ")), "{line}");
     }
+
+    assert_eq!(observations[0].0, observations[3].0);
+    let index = request_descriptor(&observations[3].1);
+    assert_eq!(without_description(full), without_description(index));
+    let (index_prefix, index_catalog) = index["description"]
+        .as_str()
+        .unwrap()
+        .split_once(HEADING)
+        .unwrap();
+    assert_eq!(full_prefix.as_bytes(), index_prefix.as_bytes());
+    let (header, rows) = index_catalog.split_once('\n').unwrap();
+    assert_eq!(header, INDEX_HEADER);
+    assert_eq!(verbs, &observations[3].2);
+    let expected_rows = verbs["pack_counts"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(pack, count)| (pack, count.as_u64().unwrap()))
+        .filter(|(_, count)| *count > 0)
+        .map(|(pack, count)| {
+            let noun = if count == 1 { "verb" } else { "verbs" };
+            format!("{pack}: {count} {noun} — verbs(pack=\"{pack}\")")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(expected_rows.len(), 2);
+    assert_eq!(rows.lines().collect::<Vec<_>>(), expected_rows);
 }
 
 fn parsed_mcp_args(config: &std::path::Path, extra: &[&str]) -> khive_mcp::args::Args {

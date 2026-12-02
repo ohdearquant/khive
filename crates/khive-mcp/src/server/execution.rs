@@ -36,6 +36,7 @@ use super::{
 
 const COMPACT_CATALOG_HEADER: &str = "Compact catalog: each entry shows the first nonempty line of its description, shortened to at most 160 characters where marked with …; verb(help=true) returns the full text.";
 const COMPACT_SUMMARY_LIMIT: usize = 160;
+const INDEX_CATALOG_HEADER: &str = "Index catalog: one row per pack with the number of verbs it serves here. verbs(pack=\"<pack>\") lists a pack's verbs with their descriptions; <verb>(help=true) returns one verb's full help.";
 
 /// Explicit row projection is canonical output, so neither presentation stage may
 /// reduce it again. Resolve request arguments, never infer policy from row shape.
@@ -127,6 +128,29 @@ fn build_compact_verb_catalog(verbs: impl IntoIterator<Item = (String, String, S
         out.push_str(" — ");
         out.push_str(&name);
         out.push_str("(help=true)\n");
+    }
+    out
+}
+
+/// One row per pack that serves at least one advertised verb, sorted by pack
+/// name, each naming the `verbs(pack=...)` call that lists that pack's verbs.
+///
+/// `verbs` holds one entry per contribution, so a verb two packs contribute is
+/// counted under each, as `verbs()` counts it in `pack_counts`. A pack with no
+/// entry gets no row. The section grows with packs and their names, never with
+/// the verbs inside a pack beyond the width of the count.
+fn build_index_verb_catalog(verbs: impl IntoIterator<Item = (String, String, String)>) -> String {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (pack, _, _) in verbs {
+        *counts.entry(pack).or_default() += 1;
+    }
+    let mut out = String::from(INDEX_CATALOG_HEADER);
+    out.push('\n');
+    for (pack, count) in counts {
+        let noun = if count == 1 { "verb" } else { "verbs" };
+        out.push_str(&format!(
+            "{pack}: {count} {noun} — verbs(pack=\"{pack}\")\n"
+        ));
     }
     out
 }
@@ -268,6 +292,7 @@ impl KhiveMcpServer {
         match self.catalog_verbosity {
             CatalogVerbosity::Full => build_verb_catalog(verbs),
             CatalogVerbosity::Compact => build_compact_verb_catalog(verbs),
+            CatalogVerbosity::Index => build_index_verb_catalog(verbs),
         }
     }
 
@@ -1259,6 +1284,63 @@ mod compact_catalog_tests {
             build_compact_verb_catalog([]),
             format!("{COMPACT_CATALOG_HEADER}\n")
         );
+    }
+
+    #[test]
+    fn index_catalog_counts_every_contribution_under_its_pack_in_name_order() {
+        let entries = [
+            ("zeta", "zeta.run", "Z\nfull tail"),
+            ("alpha", "alpha.one", "A one"),
+            ("alpha", "shared", "A shared"),
+            ("beta", "shared", "B shared"),
+            ("alpha", "alpha.two", "A two"),
+        ]
+        .map(|(pack, name, description)| {
+            (pack.to_owned(), name.to_owned(), description.to_owned())
+        });
+        let catalog = build_index_verb_catalog(entries);
+        assert_eq!(catalog, concat!(
+            "Index catalog: one row per pack with the number of verbs it serves here. verbs(pack=\"<pack>\") lists a pack's verbs with their descriptions; <verb>(help=true) returns one verb's full help.\n",
+            "alpha: 3 verbs — verbs(pack=\"alpha\")\n",
+            "beta: 1 verb — verbs(pack=\"beta\")\n",
+            "zeta: 1 verb — verbs(pack=\"zeta\")\n",
+        ));
+        assert!(!catalog.contains("shared"));
+        assert!(!catalog.contains("full tail"));
+        assert_eq!(
+            build_index_verb_catalog([]),
+            format!("{INDEX_CATALOG_HEADER}\n")
+        );
+    }
+
+    #[test]
+    fn index_catalog_length_follows_pack_names_and_count_width_only() {
+        let served = |verbs: usize| {
+            (0..verbs)
+                .map(|index| {
+                    (
+                        "pack".to_owned(),
+                        format!("pack.verb{index}"),
+                        "description ".repeat(index + 1),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let length = |verbs: usize| build_index_verb_catalog(served(verbs)).len();
+        assert_eq!(length(2), length(9));
+        assert_eq!(length(10), length(99));
+        assert_eq!(length(10), length(9) + 1);
+        // A row is 2 × name + digits + 28 bytes, 27 when the count is 1: the
+        // em dash is 3 bytes and the line break is counted.
+        for verbs in [1, 2, 9, 10, 99, 100] {
+            let rows = length(verbs) - INDEX_CATALOG_HEADER.len() - 1;
+            let fixed = if verbs == 1 { 27 } else { 28 };
+            assert_eq!(
+                rows,
+                2 * "pack".len() + verbs.to_string().len() + fixed,
+                "{verbs} verbs"
+            );
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]

@@ -1268,3 +1268,34 @@ error/settlement fixtures. A duplicate replay whose quarantine precondition chan
 after lookup must retain the existing refusal and leave the current note untouched;
 matching replay remains a positive control. No schema, wire verb, general JSON
 path mutation or attachment-transaction contract is added.
+
+## Amendment: optional grouped note counts (2026-12-01, #7127)
+
+**Status: Proposed (2026-12-01).**
+Existing accepted decisions remain in force.
+
+`NoteStore` adds the provided method
+`count_notes_by_kind(&self, namespaces: &[String], annotates: Option<Uuid>) -> StorageResult<Option<Vec<(String, u64)>>>`.
+Its default is `Ok(None)`, meaning grouped note reporting is unavailable, not that the store
+holds no notes. As with `count_entities_by_type` above, the default need not compose required
+primitives, and it adds no required implementation method; existing implementors keep their
+behavior.
+
+`Some(groups)` reports complete, disjoint counts of live notes (`deleted_at` null, any lifecycle
+status) in exactly the supplied namespace set, from one backend read snapshot. Notes whose kind
+is `message` are never counted. Duplicate namespaces do not multiply counts; an empty set has no
+groups. Each observed stored note kind occurs once, preserved exactly. With `annotates`, only
+notes that are the source of at least one live `annotates` edge targeting that id are counted,
+each once. The method neither resolves nor authorizes the anchor or the namespaces: the caller
+does both first, under
+[ADR-022's grouped note counts amendment](ADR-022-events-query-surface.md#amendment-grouped-note-counts-2026-12-01-7127).
+
+`SqlNoteStore` obtains the groups with one grouped SELECT over the full namespace set, with the
+anchor filter as an existence test over `graph_edges` in the same database, which the graph
+store already joins to `notes`. A backend that cannot apply the anchor filter inside the same
+snapshot returns `Ok(None)` rather than a partial answer. Delegating stores (`StorageBackend`
+and the runtime's policy-enforcing note store) forward the method under the same namespace
+authority as `count_notes_in_namespaces`; a delegating store that does not forward it reports
+unavailable, and acceptance exercises the forwarded path. Only `Ok(None)` denotes unavailable
+reporting; a storage error remains an error. No capability category, schema, vocabulary
+validation, namespace authority or backend placement rule changes.

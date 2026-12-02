@@ -314,6 +314,28 @@ async fn default_snapshot_count_is_fail_closed_without_query_fallback() {
 }
 
 #[tokio::test]
+async fn default_grouped_kind_count_is_unavailable_without_any_row_read() {
+    let store = DefaultOnlyNoteStore::default();
+    let namespaces = vec!["ns:test".to_string()];
+    for anchor in [None, Some(Uuid::new_v4())] {
+        let result = store.count_notes_by_kind(&namespaces, anchor).await;
+        assert!(
+            matches!(result, Ok(None)),
+            "inherited grouped count must report unavailable, got {result:?}"
+        );
+    }
+    assert_eq!(
+        store.query_call_count(),
+        0,
+        "inherited grouped count must not fall back to listing notes"
+    );
+    assert_eq!(
+        store.record_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
 async fn count_free_page_default_is_fail_closed_without_exact_query_fallback() {
     let store = DefaultOnlyNoteStore::default();
     let result = store

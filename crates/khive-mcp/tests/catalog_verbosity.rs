@@ -32,6 +32,7 @@ use serde_json::{json, Value};
 const CHILD: &str = "KHIVE_CATALOG_VERBOSITY_TEST_CHILD";
 const HEADING: &str = "\n\nVerbs registered on this server:\n";
 const COMPACT_HEADER: &str = "Compact catalog: each entry shows the first nonempty line of its description, shortened to at most 160 characters where marked with …; verb(help=true) returns the full text.";
+const INDEX_HEADER: &str = "Index catalog: one row per pack with the number of verbs it serves here. verbs(pack=\"<pack>\") lists a pack's verbs with their descriptions; <verb>(help=true) returns one verb's full help.";
 const ECHO_DESCRIPTION: &str = concat!(
     "Echo a supplied message without changing its content. ",
     "This deliberately long first line retains useful context for callers. ",
@@ -166,6 +167,47 @@ impl PackRuntime for CatalogPack {
     }
 }
 
+/// A pack whose every verb is disabled serves nothing and gets no index row.
+struct DormantPack;
+
+impl Pack for DormantPack {
+    const NAME: &'static str = "dormant";
+    const NOTE_KINDS: &'static [&'static str] = &[];
+    const ENTITY_KINDS: &'static [&'static str] = &[];
+    const HANDLERS: &'static [HandlerDef] = &[HandlerDef {
+        name: "dormant.only",
+        description: "Disabled entry of a pack that serves no verb.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[],
+    }];
+}
+
+#[async_trait]
+impl PackRuntime for DormantPack {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+    fn note_kinds(&self) -> &'static [&'static str] {
+        Self::NOTE_KINDS
+    }
+    fn entity_kinds(&self) -> &'static [&'static str] {
+        Self::ENTITY_KINDS
+    }
+    fn handlers(&self) -> &'static [HandlerDef] {
+        Self::HANDLERS
+    }
+    async fn dispatch(
+        &self,
+        verb: &str,
+        _params: Value,
+        _registry: &VerbRegistry,
+        _token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
+        Err(RuntimeError::UnknownVerb(verb.into()))
+    }
+}
+
 #[derive(Default)]
 struct MountedState {
     selected: AtomicUsize,
@@ -191,6 +233,21 @@ impl MountedState {
             effect: MountEffect::Read,
             digest: format!("catalog-{generation}"),
             generation: generation as i64,
+        }
+    }
+
+    /// Generations 0 and 1 serve one verb; any later selection serves two.
+    fn catalog(selected: usize) -> Vec<MountedVerb> {
+        match selected {
+            0 | 1 => vec![Self::definition(selected)],
+            _ => vec![
+                Self::definition(1),
+                MountedVerb {
+                    name: "second".into(),
+                    digest: "catalog-2".into(),
+                    ..Self::definition(1)
+                },
+            ],
         }
     }
 }
@@ -224,9 +281,7 @@ impl PackRuntime for MountedCatalog {
                 "fixture catalog refresh refused".into(),
             ));
         }
-        let catalog = vec![MountedState::definition(
-            self.0.selected.load(Ordering::SeqCst),
-        )];
+        let catalog = MountedState::catalog(self.0.selected.load(Ordering::SeqCst));
         *self.0.snapshot.lock().unwrap() = catalog.clone();
         Ok(catalog)
     }
@@ -242,6 +297,15 @@ impl PackRuntime for MountedCatalog {
 }
 
 fn fixture() -> (KhiveMcpServer, VerbRegistry, Arc<MountedState>) {
+    fixture_with(&["catalog.disabled"], false)
+}
+
+/// `catalog_disabled` names the fixture pack's disabled verbs; `dormant` adds a
+/// pack whose every verb is disabled.
+fn fixture_with(
+    catalog_disabled: &[&str],
+    dormant: bool,
+) -> (KhiveMcpServer, VerbRegistry, Arc<MountedState>) {
     let runtime = KhiveRuntime::new(RuntimeConfig {
         db_path: None,
         packs: vec!["kg".into()],
@@ -259,7 +323,15 @@ fn fixture() -> (KhiveMcpServer, VerbRegistry, Arc<MountedState>) {
         .collect::<Vec<_>>();
     builder.with_disabled_verbs("kg", &disabled);
     builder.register(CatalogPack);
-    builder.with_disabled_verbs(CatalogPack::NAME, &["catalog.disabled".into()]);
+    let catalog_disabled = catalog_disabled
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    builder.with_disabled_verbs(CatalogPack::NAME, &catalog_disabled);
+    if dormant {
+        builder.register(DormantPack);
+        builder.with_disabled_verbs(DormantPack::NAME, &["dormant.only".into()]);
+    }
     let state = Arc::new(MountedState::default());
     *state.snapshot.lock().unwrap() = vec![MountedState::definition(0)];
     builder
@@ -283,6 +355,7 @@ enum Action {
     List,
     Call(&'static str),
     Refresh,
+    Widen,
     FailRefresh,
 }
 
@@ -342,6 +415,14 @@ async fn exchange(
                 Ok(
                     json!({"snapshot":state.snapshot.lock().unwrap().iter().map(|v| v.name.clone()).collect::<Vec<_>>()}),
                 )
+            }
+            Action::Widen => {
+                // The next awaited refresh publishes a two-verb catalog.
+                mounted
+                    .expect("mounted fixture")
+                    .selected
+                    .store(2, Ordering::SeqCst);
+                continue;
             }
             Action::FailRefresh => {
                 mounted
@@ -404,6 +485,35 @@ fn compact_rows(description: &str) -> Vec<(&str, &str)> {
             assert!(contribution.ends_with(&format!(" — {name}(help=true)")));
             (name, contribution)
         })
+        .collect()
+}
+
+/// `(pack, count)` per index row, each row's text checked against its form.
+fn index_rows(description: &str) -> Vec<(String, u64)> {
+    let catalog = description.split_once(HEADING).unwrap().1;
+    let (header, entries) = catalog.split_once('\n').unwrap();
+    assert_eq!(header, INDEX_HEADER);
+    entries
+        .lines()
+        .map(|line| {
+            let (pack, rest) = line.split_once(": ").expect("index row");
+            let (count, tail) = rest.split_once(' ').expect("index row count");
+            let count: u64 = count.parse().expect("index row count");
+            let noun = if count == 1 { "verb" } else { "verbs" };
+            assert_eq!(tail, format!("{noun} — verbs(pack=\"{pack}\")"), "{line}");
+            (pack.to_owned(), count)
+        })
+        .collect()
+}
+
+/// `verbs()`'s `pack_counts` without the packs that serve nothing.
+fn nonzero_pack_counts(verbs: &Value) -> Vec<(String, u64)> {
+    verbs["pack_counts"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(pack, count)| (pack.clone(), count.as_u64().unwrap()))
+        .filter(|(_, count)| *count > 0)
         .collect()
 }
 
@@ -628,6 +738,218 @@ fn compact_catalog_refreshes_mounted_snapshot_and_preserves_failure() {
     );
 }
 
+#[test]
+#[serial_test::serial(config_ledger)]
+fn index_catalog_lists_pack_counts_and_keeps_help_and_dispatch() {
+    isolated(
+        "index_catalog_lists_pack_counts_and_keeps_help_and_dispatch",
+        async {
+            let mut snapshots = Vec::new();
+            for mode in [CatalogVerbosity::Full, CatalogVerbosity::Index] {
+                let (server, registry, _) = fixture_with(&["catalog.disabled"], true);
+                let identity = server.config_id().to_owned();
+                let server = server.with_catalog_verbosity(mode);
+                assert_eq!(server.config_id(), identity);
+                let replies = exchange(
+                    server,
+                    &[
+                        Action::List,
+                        Action::Call("verbs()"),
+                        Action::Call("verbs(pack=\"catalog\")"),
+                        Action::Call("catalog.echo(help=true)"),
+                        Action::Call("catalog.echo(message=\"wire payload\")"),
+                    ],
+                    None,
+                )
+                .await;
+                registry.shutdown_audit_batch().await.unwrap();
+                snapshots.push(replies);
+            }
+            let full = &snapshots[0];
+            let index = &snapshots[1];
+            let full_tool = tool(&full[0]);
+            let index_tool = tool(&index[0]);
+            assert_eq!(
+                descriptor_without_description(full_tool),
+                descriptor_without_description(index_tool)
+            );
+            assert_eq!(
+                description(full_tool)
+                    .split_once(HEADING)
+                    .unwrap()
+                    .0
+                    .as_bytes(),
+                description(index_tool)
+                    .split_once(HEADING)
+                    .unwrap()
+                    .0
+                    .as_bytes(),
+                "index mode must preserve every byte outside the verb catalog"
+            );
+            assert!(description(index_tool).len() < description(full_tool).len());
+            let rows = index_rows(description(index_tool));
+            // The disabled verb, the subhandler and the dormant pack count nowhere.
+            assert_eq!(
+                rows,
+                [
+                    ("catalog".to_owned(), 2),
+                    ("kg".to_owned(), 1),
+                    ("mounted".to_owned(), 1)
+                ]
+            );
+            let advertised = result(&index[1]);
+            assert_eq!(advertised, result(&full[1]));
+            assert_eq!(advertised["pack_counts"]["dormant"], 0);
+            assert_eq!(rows, nonzero_pack_counts(&advertised));
+            for reply in 2..=4 {
+                assert_eq!(result(&index[reply]), result(&full[reply]));
+            }
+            let listed = result(&index[2]);
+            let mut names = listed["verbs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|verb| verb["verb"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            assert_eq!(names, ["catalog.echo", "catalog.unicode"]);
+            let help = result(&index[3]);
+            assert_eq!(help["description"], ECHO_DESCRIPTION);
+            assert_eq!(help["params"][0]["name"], "message");
+            assert_eq!(result(&index[4]), json!({"message":"wire payload"}));
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial(config_ledger)]
+fn index_catalog_length_does_not_grow_with_verbs_at_equal_count_width() {
+    isolated(
+        "index_catalog_length_does_not_grow_with_verbs_at_equal_count_width",
+        async {
+            let mut observed = Vec::new();
+            for disabled in [&["catalog.disabled"][..], &[][..]] {
+                let (server, registry, _) = fixture_with(disabled, false);
+                let replies = exchange(
+                    server.with_catalog_verbosity(CatalogVerbosity::Index),
+                    &[Action::List, Action::Call("verbs()")],
+                    None,
+                )
+                .await;
+                registry.shutdown_audit_batch().await.unwrap();
+                let text = description(tool(&replies[0])).to_owned();
+                let rows = index_rows(&text);
+                assert_eq!(rows, nonzero_pack_counts(&result(&replies[1])));
+                observed.push((text, rows));
+            }
+            assert_eq!(observed[0].1[0], ("catalog".to_owned(), 2));
+            assert_eq!(observed[1].1[0], ("catalog".to_owned(), 3));
+            assert_ne!(observed[0].0, observed[1].0);
+            assert_eq!(observed[0].0.len(), observed[1].0.len());
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial(config_ledger)]
+fn index_catalog_counts_refreshed_mounted_verbs_and_preserves_failure() {
+    isolated(
+        "index_catalog_counts_refreshed_mounted_verbs_and_preserves_failure",
+        async {
+            let (server, registry, state) = fixture();
+            let replies = exchange(
+                server.with_catalog_verbosity(CatalogVerbosity::Index),
+                &[
+                    Action::List,
+                    Action::Widen,
+                    Action::List,
+                    Action::Call("verbs()"),
+                    Action::FailRefresh,
+                    Action::List,
+                ],
+                Some(&state),
+            )
+            .await;
+            registry.shutdown_audit_batch().await.unwrap();
+            let mounted = |rows: &[(String, u64)]| {
+                rows.iter()
+                    .find(|(pack, _)| pack == "mounted")
+                    .map(|(_, count)| *count)
+            };
+            assert_eq!(
+                mounted(&index_rows(description(tool(&replies[0])))),
+                Some(1)
+            );
+            let widened = index_rows(description(tool(&replies[1])));
+            assert_eq!(mounted(&widened), Some(2));
+            assert_eq!(widened, nonzero_pack_counts(&result(&replies[2])));
+            assert_eq!(state.snapshot.lock().unwrap().len(), 2);
+            let error = replies[3]
+                .as_ref()
+                .expect_err("catalog refresh must fail tools/list");
+            assert_eq!(error["code"], -32603);
+            assert_eq!(error["message"], "mounted catalog unavailable");
+            assert_eq!(error["data"]["kind"], "unavailable");
+            assert_eq!(error["data"]["details"]["reason"], "catalog_drift");
+            assert_eq!(error["data"]["domain_disposition"], "not_committed");
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial(config_ledger)]
+fn index_catalog_stays_within_bound_with_every_linked_pack() {
+    isolated(
+        "index_catalog_stays_within_bound_with_every_linked_pack",
+        async {
+            let linked = khive_mcp::server::builtin_pack_names();
+            assert!(linked.len() > 1, "{linked:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config.toml");
+            let db = dir.path().join("main.db");
+            let packs = linked
+                .iter()
+                .map(|name| format!("{name:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            std::fs::write(&config, format!("[runtime]\npacks = [{packs}]\n")).unwrap();
+            let args = Args::try_parse_from([
+                "mcp",
+                "--config",
+                config.to_str().unwrap(),
+                "--no-embed",
+                "--actor",
+                "catalog-test",
+                "--db",
+                db.to_str().unwrap(),
+                "--catalog-verbosity",
+                "index",
+            ])
+            .expect("actual MCP argv");
+            let (server, _) = build_server(&args)
+                .await
+                .expect("host with every linked pack");
+            let replies = exchange(server, &[Action::List, Action::Call("verbs()")], None).await;
+            let verbs = result(&replies[1]);
+            let loaded = verbs["pack_counts"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(loaded, linked.iter().copied().collect::<BTreeSet<_>>());
+            let text = description(tool(&replies[0]));
+            let catalog = text.split_once(HEADING).unwrap().1;
+            assert_eq!(index_rows(text), nonzero_pack_counts(&verbs));
+            assert!(
+                catalog.len() <= 1536,
+                "index catalog is {} bytes:\n{catalog}",
+                catalog.len()
+            );
+        },
+    );
+}
+
 async fn parsed_host_case(multi: bool) {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
@@ -640,7 +962,7 @@ async fn parsed_host_case(multi: bool) {
     }
     std::fs::write(&config, contents).unwrap();
     let mut observations = Vec::new();
-    for mode in [None, Some("full"), Some("compact")] {
+    for mode in [None, Some("full"), Some("compact"), Some("index")] {
         let mut argv = vec![
             "mcp".to_owned(),
             "--config".into(),
@@ -664,6 +986,7 @@ async fn parsed_host_case(multi: bool) {
     }
     assert_eq!(observations[0].0, observations[1].0);
     assert_eq!(observations[0].0, observations[2].0);
+    assert_eq!(observations[0].0, observations[3].0);
     let default = tool(&observations[0].1[0]);
     let full = tool(&observations[1].1[0]);
     let compact = tool(&observations[2].1[0]);
@@ -700,6 +1023,24 @@ async fn parsed_host_case(multi: bool) {
             .map(String::as_str)
             .collect::<BTreeSet<_>>(),
         BTreeSet::from(["gtd", "kg"])
+    );
+    let index = tool(&observations[3].1[0]);
+    assert_eq!(
+        descriptor_without_description(full),
+        descriptor_without_description(index)
+    );
+    assert_eq!(
+        description(full).split_once(HEADING).unwrap().0.as_bytes(),
+        description(index).split_once(HEADING).unwrap().0.as_bytes()
+    );
+    assert_eq!(result(&observations[3].1[1]), verbs);
+    let rows = index_rows(description(index));
+    assert_eq!(rows, nonzero_pack_counts(&verbs));
+    assert_eq!(
+        rows.iter()
+            .map(|(pack, _)| pack.as_str())
+            .collect::<Vec<_>>(),
+        ["gtd", "kg"]
     );
 }
 
@@ -742,6 +1083,7 @@ fn invalid_catalog_verbosity_is_refused_before_host_open() {
             assert!(diagnostic.contains("--catalog-verbosity"));
             assert!(diagnostic.contains("full"));
             assert!(diagnostic.contains("compact"));
+            assert!(diagnostic.contains("index"));
             assert!(!unopened.exists());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         },

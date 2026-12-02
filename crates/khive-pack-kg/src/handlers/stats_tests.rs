@@ -255,3 +255,187 @@ async fn implemented_entity_report_error_propagates_without_scalar_fallback() {
     assert_eq!(store.group_reads.load(Ordering::SeqCst), 1);
     assert_eq!(store.legacy.scalar_reads.load(Ordering::SeqCst), 0);
 }
+
+mod note_kind_counts {
+    use super::super::{grouped_note_counts, NOTE_COUNTS_UNSUPPORTED};
+    use async_trait::async_trait;
+    use khive_runtime::RuntimeError;
+    use khive_storage::note::{Note, NoteFilter, NoteStore};
+    use khive_storage::types::{BatchWriteSummary, DeleteMode, Page, PageRequest, StorageResult};
+    use khive_storage::{StorageCapability, StorageError};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use uuid::Uuid;
+
+    fn refused<T>(operation: &'static str) -> StorageResult<T> {
+        Err(StorageError::Unsupported {
+            capability: StorageCapability::Notes,
+            operation: operation.into(),
+            message: "row-counting test store".into(),
+        })
+    }
+
+    /// Implements only the required note methods, counting every row read, so
+    /// a grouped count that fell back to listing or per-namespace counting
+    /// would show here.
+    macro_rules! row_counting_note_store {
+        ($name:ident { $($extra:tt)* }) => {
+            #[async_trait]
+            impl NoteStore for $name {
+                $($extra)*
+
+                async fn upsert_note(&self, _note: Note) -> StorageResult<()> {
+                    refused("upsert_note")
+                }
+                async fn upsert_notes(&self, _notes: Vec<Note>) -> StorageResult<BatchWriteSummary> {
+                    refused("upsert_notes")
+                }
+                async fn get_note(&self, _id: Uuid) -> StorageResult<Option<Note>> {
+                    self.row_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }
+                async fn get_note_including_deleted(&self, _id: Uuid) -> StorageResult<Option<Note>> {
+                    self.row_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }
+                async fn delete_note(&self, _id: Uuid, _mode: DeleteMode) -> StorageResult<bool> {
+                    refused("delete_note")
+                }
+                async fn update_note_properties(
+                    &self,
+                    _id: Uuid,
+                    _properties: Option<Value>,
+                    _updated_at: i64,
+                ) -> StorageResult<bool> {
+                    refused("update_note_properties")
+                }
+                async fn set_note_property(
+                    &self,
+                    _id: Uuid,
+                    _key: &str,
+                    _value: Value,
+                    _updated_at: i64,
+                ) -> StorageResult<bool> {
+                    refused("set_note_property")
+                }
+                async fn try_patch_note_property(
+                    &self,
+                    _id: Uuid,
+                    _namespace: &str,
+                    _filter: &NoteFilter,
+                    _json_path: &str,
+                    _value: Value,
+                    _updated_at: i64,
+                ) -> StorageResult<bool> {
+                    refused("try_patch_note_property")
+                }
+                async fn query_notes(
+                    &self,
+                    _namespace: &str,
+                    _kind: Option<&str>,
+                    _page: PageRequest,
+                ) -> StorageResult<Page<Note>> {
+                    self.row_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(Page { items: Vec::new(), total: Some(0) })
+                }
+                async fn query_notes_filtered(
+                    &self,
+                    _namespace: &str,
+                    _filter: &NoteFilter,
+                    _page: PageRequest,
+                ) -> StorageResult<Page<Note>> {
+                    self.row_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(Page { items: Vec::new(), total: Some(0) })
+                }
+                async fn query_notes_filtered_bounded(
+                    &self,
+                    _namespace: &str,
+                    _filter: &NoteFilter,
+                    _max_rows: u32,
+                ) -> StorageResult<Vec<Note>> {
+                    self.row_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+                async fn count_notes(&self, _namespace: &str, _kind: Option<&str>) -> StorageResult<u64> {
+                    self.row_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(0)
+                }
+                async fn try_insert_note(&self, _note: Note) -> StorageResult<bool> {
+                    refused("try_insert_note")
+                }
+            }
+        };
+    }
+
+    /// Inherits the provided `count_notes_by_kind`, which reports unavailable.
+    #[derive(Default)]
+    struct DefaultReportStore {
+        row_reads: AtomicUsize,
+    }
+    row_counting_note_store!(DefaultReportStore {});
+
+    /// Returns a fixed grouped report, as a store implementing it would.
+    struct FixedReportStore {
+        row_reads: AtomicUsize,
+        groups: Vec<(String, u64)>,
+    }
+    row_counting_note_store!(FixedReportStore {
+        async fn count_notes_by_kind(
+            &self,
+            _namespaces: &[String],
+            _annotates: Option<Uuid>,
+        ) -> StorageResult<Option<Vec<(String, u64)>>> {
+            Ok(Some(self.groups.clone()))
+        }
+    });
+
+    #[tokio::test]
+    async fn unavailable_note_kind_report_is_refused_by_name_without_reading_rows() {
+        let store = DefaultReportStore::default();
+        for anchor in [None, Some(Uuid::new_v4())] {
+            let error = grouped_note_counts(&store, &["local".into(), "other".into()], anchor)
+                .await
+                .expect_err("an unavailable report is refused");
+            assert!(
+                matches!(&error, RuntimeError::InvalidInput(message) if message == NOTE_COUNTS_UNSUPPORTED),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            store.row_reads.load(Ordering::SeqCst),
+            0,
+            "no note row is read to build a grouped count"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_groups_render_without_zero_or_message_buckets_and_without_row_reads() {
+        let store = FixedReportStore {
+            row_reads: AtomicUsize::new(0),
+            groups: vec![
+                ("observation".into(), 2),
+                ("message".into(), 4),
+                ("empty".into(), 0),
+                ("Insight".into(), 1),
+            ],
+        };
+        assert_eq!(
+            grouped_note_counts(&store, &["local".into()], None)
+                .await
+                .unwrap(),
+            json!({"Insight": 1, "observation": 2})
+        );
+        let empty = FixedReportStore {
+            row_reads: AtomicUsize::new(0),
+            groups: Vec::new(),
+        };
+        assert_eq!(
+            grouped_note_counts(&empty, &["local".into()], Some(Uuid::new_v4()))
+                .await
+                .unwrap(),
+            json!({})
+        );
+        assert_eq!(store.row_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(empty.row_reads.load(Ordering::SeqCst), 0);
+    }
+}

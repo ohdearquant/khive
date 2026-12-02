@@ -1125,7 +1125,10 @@ such as a single call.
 
    This unit is a new `atomic_unit` caller, and the implementation adds it to ADR-091's write-transaction audit
    table. `exec.run` also runs on a decision, so it consumes a use from a counted grant the same way before it
-   starts the sandbox; without that, a grant of one use would allow any number of runs. It consumes after its
+   starts the sandbox; without that, a grant of one use would allow any number of runs. `tool.correct_source` and
+   `tool.restore` spend a use the same way, inside their own write transactions
+   ([Amendment 13](#amendment-13-2026-12-01-correcting-a-source-in-place-and-restoring-a-retired-registration),
+   Who is authorized). It consumes after its
    pre-launch checks pass (the policy decision, Amendment 8 item 4's program checks and ADR-181's other preflight
    checks), so a run refused before launch spends no use, and a run that starts and then fails does not return it. `tool.check` reports
    `uses_left` for a counted grant and consumes nothing. Argument-bound grants, the other form #6606 names, are not
@@ -1361,6 +1364,10 @@ old existing-name contract are listed at the end with what happens to each.
    refused as those amendments say; this amendment adds none of the three to
    the correctable fields.
 
+   [Amendment 13](#amendment-13-2026-12-01-correcting-a-source-in-place-and-restoring-a-retired-registration)
+   adds `tool.correct_source`, which corrects `source` in place under its own conditions;
+   `tool.register` still refuses a differing source.
+
 5. **A correction cannot loosen the definition.** `tool.check` resolves by
    name, so a correction to an existing row changes the default answer every
    caller of that name receives. A correction that moves `side_effect` to a
@@ -1551,6 +1558,10 @@ refuses. Registration and ingest retain their refusal to revive a retired name, 
 registration and the policies and grants its retirement changed stay retired. Surviving broad
 policies or later requests can still decide an unregistered name under the ordinary policy rules.
 
+[Amendment 13](#amendment-13-2026-12-01-correcting-a-source-in-place-and-restoring-a-retired-registration)
+adds `tool.restore`, which gives a retired registration back its identity and reinstates none of
+the policies or grants its retirement changed.
+
 ### Acceptance for Amendment 11
 
 1. Actual register, request, grant and unregister calls prove entity retirement, exact local row
@@ -1617,3 +1628,296 @@ Amendments 10 and 11 precede this amendment; their registration and retirement r
 7. A store carrying the former trigger upgrades to the new body, backfills exactly the eligible
    rows and uses the installed trigger for a later registration. A second application is
    idempotent; a deliberately later statement failure preserves the former body and all row data.
+
+## Amendment 13 (2026-12-01): correcting a source in place and restoring a retired registration
+
+**Status: Accepted (2026-12-01).** Refs #7119. It qualifies Amendment 10 item 4 for `source` and
+the last paragraph of Amendment 11 for revival. `kind` stays immutable on every existing row.
+Amendments 10, 11 and 12 otherwise remain in force.
+
+### The two reports this answers
+
+From #7119, verbatim; each cell's line break is rendered as a list item.
+
+**K15. Make tool retirement reversible.** Release: 0.19.0, 0.20.0.
+
+- Observed behavior: The 0.19.0 surface lacked a retirement verb. The 0.20.0 `tool.unregister`
+  retires the name permanently and restore refuses the retired row.
+- Generic reproduction: Retire a scratch registry entry through the supported operation and inspect
+  active discovery, policy behavior and restore.
+- Why it matters: Retirement should remove a tool from use without making an accidental retirement
+  permanent.
+- Frequency and roles: Old catalog and 0.20.0 scratch retirement reviewed. Registry operators.
+- Impact: Costs time
+- Acceptance checks:
+  - Retiring a disposable tool removes it from active discovery and its prior policies no longer
+    allow invocation.
+  - An authorized restore returns the same tool identity and reports which policies, if any, need
+    to be reinstated.
+
+**K36. Correct registry source metadata without retiring a tool name.** Release: 0.20.0.
+
+- Observed behavior: Changing the registered source was refused. Unregistering permanently retired
+  the name and restore refused the registry row.
+- Generic reproduction: Register a synthetic skill in a disposable registry and attempt to update
+  its source location. Inspect the retirement help.
+- Why it matters: Correcting one source path can force an operator to rename a tool and update
+  downstream references.
+- Frequency and roles: Reproduced, including five affected records in one setup. Registry
+  operators.
+- Impact: Blocks
+- Acceptance checks:
+  - An authorized correction updates the source displayed for the existing test tool without
+    changing its name or identity.
+  - A denied correction leaves the prior source intact and explains which change was refused.
+
+### What the existing rules protect, and how each protection holds
+
+Three rules stand between these reports and their acceptance checks.
+
+1. **Source is immutable on an existing row** (Amendment 10 item 4). It protects callers who already
+   trust a name. `tool.check` can allow a name through an exact-name `allow` policy or through the
+   `read` default, and neither is pinned to the definition; only grants are (Amendment 1). A source
+   changed in place would hand those allows to whatever the new source runs.
+2. **A retired name stays retired** (Amendment 11: "the name cannot be registered again in that
+   namespace", and "no verb restores a retired registration and the policies and grants its
+   retirement changed stay retired"). It protects against a retired name silently regaining
+   permission. A retirement revokes the namespace's grants on the row and retires its exact-name
+   policies; a revival through registration would make the name resolve again under rules nobody
+   decided again.
+3. **A retired name stays reserved** (Amendment 5 item 5, Amendment 10 item 3). It protects the
+   identity a name had: no different definition can take it.
+
+After this amendment:
+
+- Protection 1 holds because a source changes only through `tool.correct_source` (Decision item 1),
+  never through `tool.register`. In the same transaction the correction retires every live
+  exact-name `allow` policy on the row in its namespace, and every grant pinned to the row stops
+  being active, because `source` is a grant-digest input (Amendment 1 item 2, Amendment 10 item 3).
+  The source's scheme cannot change, and a row carrying `network`, `executable_digest` or `program`
+  cannot be corrected. What remains after a correction is what a registration under a new name
+  would get: the `read` default for a row that declares `read`, and broad patterns that match the
+  name. The correction keeps the name and the identity without carrying a trust decision made about
+  the old source.
+- Protection 2 holds because `tool.restore` (Decision item 2) restores the row and nothing else.
+  The policies and grants its retirement changed stay retired, and the reply lists them. A grant
+  decided before the restore is not active on the restored row in any namespace. An unpinned grant
+  written while the name was unregistered ends at the restore, as it ends at a first registration
+  (Amendment 1 item 3). Nothing allows the restored name until someone decides again.
+- Protection 3 holds because a restore gives the reserved name back to the identity that reserved
+  it: the same UUID, definition and creation history. `tool.register` and `tool.ingest` keep
+  refusing a retired name, and the generic `restore` keeps refusing registry rows, so no other
+  definition can take it.
+
+The protection is per namespace, as Amendment 11's is. A policy is read in the namespace of the
+caller being decided for (`decide` in the tool pack's policy module). A rule written in another
+namespace that reads this registration is that namespace's decision: a retirement does not change
+it, and neither does a correction or a restore. Grants pinned to the row are the exception, and
+Decision item 2 covers them in every namespace.
+
+### Who is authorized
+
+Both verbs admit a call on two conditions, checked before any row is changed:
+
+1. **The deployment's Gate admits the verb** in the row's namespace, as for every verb. The two
+   verbs are separate from `tool.register` and `tool.unregister` so that a gate policy can name them
+   apart and give them to fewer actors.
+2. **The caller holds an active grant on the verb's own name** in the row's namespace. The decision
+   is computed by the same function as `tool.check`, for the caller and the name `tool.correct_source`
+   or `tool.restore`, and only an `allow` whose `source` is `grant` admits. A grant is decided by an
+   actor other than the one that requested it (Decision, Approval), so every correction and every
+   restore involves a second actor. An `allow` from a policy or from the default does not admit,
+   because an actor can write a policy that allows itself. A refusal carries the decision object
+   `{decision, source, id}`, so the caller can file `tool.request` for the verb.
+
+**A counted grant is spent by the call it admits.** When counted grants exist ([Amendment 9](#amendment-9-2026-11-14-toolcall-runs-a-registered-tool-and-an-mcp-source-runs-only-through-a-mount)
+item 7, proposed), a `tool.correct_source` or `tool.restore` admitted by a counted grant consumes one
+use from the grant that admitted it. The use is spent in the verb's own write transaction, through
+the by-id entry on that transaction's writer as Amendment 9 item 7 describes, so the spend and the
+row change commit together or not at all. A refused call spends none, and neither does a call that
+returns `unchanged: true` or `restored: false`, because it changes nothing. When the by-id entry
+answers `false` inside the transaction (another call spent the last use, or the grant was revoked or
+expired after the decision), the call is refused with `grant_spent`, naming the grant id, and
+changes nothing. Without this, a grant of one use would admit any number of corrections or restores,
+the reason Amendment 9 gives for `exec.run`.
+
+**A deployment with one actor identity cannot use either verb.** A grant needs a decider other than
+its requester, so a store in which every call carries the same actor identity can neither correct a
+source in place nor restore a retired row. Such a deployment has two paths. It can add a second actor
+identity to decide grants, as every grant already requires. Or it can keep one identity and use the
+new-name path of Amendment 10 item 4: register the corrected definition under a new name, while the
+old name stays retired and reserved. This is a deliberate limit of the two-actor rule. Admitting one
+actor on its own decision would let a single actor retarget or revive an established name with no
+second decision, which is the change this section exists to prevent.
+
+Retirement stays under ordinary namespace authorization. Taking a tool out of use stays cheap;
+giving a name back its identity, or pointing it at a different source, needs a second actor's
+decision.
+
+### Decision
+
+1. **`tool.correct_source(tool, source, namespace)` corrects one row's source in place.**
+   - The target is a live registry row in the selected write namespace, named by its name, full UUID
+     or an unambiguous UUID prefix, resolved as `tool.unregister` resolves it. A retired row is
+     refused and the refusal names `tool.restore`. A foreign row, a capability or an ordinary
+     project is refused.
+   - The verb accepts only `tool`, `source` and `namespace`. Any other argument, `kind` included, is
+     refused by name; the other correctable fields keep their Amendment 10 path.
+   - A source equal to the stored one returns `unchanged: true` and writes nothing.
+   - The scheme, the text before the first `:` (or the whole value when it has none), must equal the
+     stored scheme. A different scheme is refused, naming both.
+   - A row carrying `network`, `executable_digest` or `program` is refused, naming the key. Those
+     declarations describe what runs at the stored source (ADR-181 Amendments 13 and 14, Amendment 8
+     of this record); a different source is a registration under a new name.
+   - The corrected row is validated whole as Amendment 10 item 4 validates a correction, with the
+     secret checks of Amendment 10 item 3.
+   - The write is one guarded replacement against the captured row (Amendment 10 item 3). `source` is
+     replaced; the UUID, name, kind, other properties, tags, capability links, creation time and
+     `registered_at` are kept, and the revision advances. In the same transaction:
+     - every live policy in the namespace whose decision is `allow` and whose tool label contains no
+       `*` and equals the row's name under the registry's fold (Amendment 12 item 1) is retired as
+       `tool.policy_delete` retires a rule (Amendment 3 item 3), for any actor label and any scope.
+       `ask` and `deny` rules stay live, because they narrow permission;
+     - one `tool_registration_changed` event is appended as Amendment 10 item 3 specifies, since
+       `source` is a digest input;
+     - one `tool_source_corrected` event is appended, verb `tool.correct_source`, substrate `event`,
+       with the authenticated actor, in the row's namespace. Its typed data is
+       `{actor, id, source_before, source_after, policies_retired}`, the last being the ids of the
+       policies retired. Its retention class is the one Amendment 10 item 3 gives
+       `tool_registration_changed`. A failed append refuses the correction.
+   - The result carries `id`, `full_id`, `updated`, `unchanged`, `source_before`, `source_after`,
+     `policies_retired` (each retired rule's id, actor label, decision and scope) and
+     `grants_inactive`: the number of grants in the namespace pinned to the row whose pinned digest
+     the corrected row no longer matches. Their persisted status is not rewritten, as Amendment 10
+     item 3 says. Index work after the commit reports `post_commit_degradations` as Amendment 11
+     does.
+   - Every refusal leaves the row, the policies and the event log unchanged and names what it
+     refused: the verb (Gate), the decision object (no grant), the argument, the pair of schemes, or
+     the declaration key.
+   - `tool.register`'s refusal of a differing `source` names `tool.correct_source` beside the
+     new-name remedy. Amendment 10 item 4 is otherwise unchanged.
+
+2. **`tool.restore(tool, namespace)` gives a retired row back its identity.**
+   - The target is a retired registry row in the selected write namespace, named by its exact owning
+     name or full UUID, the forms Amendment 11 accepts for a retry. A live row returns
+     `restored: false` and changes nothing. An unknown, foreign or non-registry target is refused.
+   - A live registry row with the same folded name in the namespace refuses the restore. Amendment 5
+     makes that state unreachable through the public verbs; it can follow store maintenance outside
+     them (Amendment 10 item 3).
+   - The write is one guarded transaction against the captured tombstone: the deletion marker is
+     cleared, the version advances and the row records `restored_at`. The UUID, name, properties,
+     tags, creation history and capability links are the ones the row had. In the same transaction:
+     - the invalidation a first registration applies to unpinned grants (Amendment 1 item 3,
+       Amendment 12 item 3; the `tool_grants_invalidate_on_registry_insert` predicate) is applied
+       with the restored row's id and `restored_at`. A restore is an update, so the insert trigger
+       does not fire on it;
+     - one `tool_registration_restored` event is appended, verb `tool.restore`, substrate `event`,
+       with the authenticated actor, in the row's namespace, with typed data
+       `{actor, id, retired_at, restored_at}`. A failed append refuses the restore.
+   - A grant pinned to the row whose decision time is at or before the row's `restored_at` is not
+     active, in any namespace. This adds one comparison to Amendment 1 item 2's activity test, on
+     rows carrying `restored_at`. A grant decided after the restore is unaffected.
+   - Nothing is reinstated. The result carries `id`, `full_id`, `restored` and:
+     - `policies_not_reinstated`: policies in the namespace whose `deleted_at` equals the row's
+       retirement time and whose `*`-free label equals the name byte for byte, the rows Amendment
+       11's retirement statement changed (id, actor label, decision, scope);
+     - `grants_not_reinstated`: grants in the namespace with status `revoked`, decision time equal to
+       the retirement time and the fixed retirement note, pinned to the row or unpinned with the
+       name byte for byte (id, actor);
+     - `grants_invalidated`: the unpinned grants the restore ended (id, actor);
+     - `policies_in_force`: live policies in the namespace whose `*`-free label folds to the name.
+       These were written after the retirement, and they decide the restored name.
+     - The first two lists are matched on the retirement's own stamps. A `tool.policy_delete` of
+       the same exact label in the same microsecond would also be listed; the error runs toward
+       listing more, and a listed row is not changed.
+   - After the commit the row is indexed again as a registration is. A failure is reported in
+     `post_commit_degradations` and does not undo the restore. Discovery returns the row.
+   - `tool.register`, `tool.ingest` and the generic `restore` keep their refusals; `tool.restore` is
+     the only way back.
+
+### What this amendment does not change
+
+- `kind` is immutable on every existing row; a different kind is a registration under a new name.
+- Retirement itself: what `tool.unregister` changes, its result, its namespace authorization and its
+  tombstone retry are as Amendment 11 says. The first acceptance check of K15 is Amendment 11's
+  behavior: the retired row leaves list, describe and suggest, and its exact-name policies are
+  retired, so they no longer decide the name.
+- Policies and grants in other namespaces are not written by either verb.
+
+### Alternatives considered
+
+- **Correct the source through `tool.register`.** The Gate on `tool.register` could then not tell a
+  first registration from a retargeting, and every actor that may register would hold the power to
+  retarget an established name.
+- **Keep exact-name allows across a correction and only report them.** That is the retargeting
+  Amendment 10 item 4 refused.
+- **Reinstate the retired policies on restore.** A restore would then give back permission nobody
+  decided again, which is what Amendment 11's sentence protects against.
+- **Refuse a restore while a grant in another namespace is pinned to the row.** Another namespace
+  could then block a restore for as long as it keeps its grant, and the restorer may not be able to
+  read that grant. The `restored_at` comparison ends those grants without writing another
+  namespace's rows.
+- **Admit on a policy `allow` for the verb.** An actor can write a policy that allows itself, so a
+  correction or a restore would need no second actor.
+
+### Consequences
+
+- The tool pack gains two write verbs, two event kinds, one property on restored rows and one
+  comparison in grant activity, applied by every grant reader (`tool.check`, the execution
+  preflight, and the by-actor and by-id readers).
+- Correcting a source costs the operator rewriting the exact-name `allow` rules the result lists.
+- An operator who wants either verb used first requests a grant on it, and a second actor decides.
+- A deployment with one actor identity can use neither verb. It adds a second actor identity to
+  decide grants, or it registers the corrected definition under a new name as Amendment 10 item 4
+  prescribes. A solo operator meets this limit first, and it is deliberate: the two-actor rule is
+  what keeps one actor from retargeting or reviving a name alone.
+- When counted grants exist (Amendment 9 item 7), each correction or restore a counted grant admits
+  spends one of its uses, so a grant of one use admits one change.
+
+### Acceptance for Amendment 13
+
+1. An authorized `tool.correct_source` on a registered skill moves `skills:<dir>` to another
+   `skills:<dir>`. The result and `tool.describe` show the same id and name and the new source. One
+   `tool_source_corrected` event carries the actor and both sources, and one
+   `tool_registration_changed` event carries the digests.
+2. On that correction, an exact-name `allow` policy and a case-variant one are retired and listed;
+   an `ask`, a `deny`, a prefix and a `*` policy stay live. A pinned grant keeps its `granted`
+   status, is counted in `grants_inactive`, and `tool.check` no longer answers from it.
+3. Each of these is refused and leaves the source, the policies and the event log unchanged, with
+   the refused change named: no grant on the verb (the decision object), a policy `allow` on the
+   verb without a grant, the Gate denying the verb, a different scheme, a row carrying `network`,
+   `executable_digest` or `program`, a retired row, a foreign row, and a `kind` argument.
+4. A correction prepared against a row that another correction changed first is refused before any
+   policy is retired.
+5. `tool.register` with a different source is still refused, and its message names
+   `tool.correct_source`.
+6. Register a tool, grant it, write an exact-name policy, then unregister it: discovery excludes it
+   and the policy no longer decides. An authorized `tool.restore` then returns the same UUID, name,
+   properties and creation time; discovery returns the row; the result lists the retired policy in
+   `policies_not_reinstated` and the revoked grant in `grants_not_reinstated`; neither is live, and
+   `tool.check` answers from the default.
+7. A grant in another namespace, pinned to the row and decided before the retirement, does not
+   answer after the restore. A grant decided after the restore does.
+8. An unpinned grant on the name, granted while the name was retired, answers before the restore,
+   is listed in `grants_invalidated` and does not answer after it. A policy written after the
+   retirement is listed in `policies_in_force` and decides.
+9. Each of these restores is refused and leaves the tombstone and the authorization rows unchanged:
+   no grant on the verb, an unknown target, a foreign target, and a namespace holding a live row
+   with the same folded name. A live target returns `restored: false`.
+10. `tool.register` and `tool.ingest` still refuse the retired name before the restore, and the
+    generic `restore` still refuses the registry row.
+11. An index failure after a restore leaves the restore committed and is reported in
+    `post_commit_degradations`.
+12. The loaded verb catalog, dispatch and write classification agree for both verbs, and a
+    read-only gate refuses both.
+13. Mutation controls, each required to fail its arm: dropping the policy retirement fails arm 2;
+    admitting on a policy `allow` fails arm 3; dropping the `restored_at` comparison fails arm 7;
+    dropping the restore's unpinned-grant invalidation fails arm 8.
+14. Conditional on Amendment 9 item 7 landing, and not run before it does: with a counted grant of
+    one use on `tool.correct_source`, a correction refused for a different scheme and a correction
+    returning `unchanged: true` leave `uses_left` at 1; a correction that changes the source commits
+    and `tool.check` then reports `uses_left` 0; a further correction is refused with the decision
+    object and changes nothing. A correction whose write is refused after the decision (another
+    correction changed the row first, arm 4) leaves `uses_left` at 1. The same arms hold for
+    `tool.restore`, with `restored: false` in place of `unchanged: true`. Mutation control: dropping
+    the spend fails the further-call arm for each verb.

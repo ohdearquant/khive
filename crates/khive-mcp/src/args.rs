@@ -16,6 +16,9 @@ pub enum CatalogVerbosity {
     Full,
     /// Include a bounded first-line summary and full-help pointer per verb.
     Compact,
+    /// Include one row per pack with its verb count and the call that lists
+    /// its verbs.
+    Index,
 }
 
 /// The immutable process lifetime selected by the daemon's launcher.
@@ -83,7 +86,7 @@ pub struct Args {
     #[arg(long = "pack")]
     pub pack: Vec<String>,
 
-    /// Detail in the advertised verb catalog; full help remains available in either mode.
+    /// Detail in the advertised verb catalog; full help remains available in every mode.
     #[arg(long, value_enum, default_value = "full")]
     pub catalog_verbosity: CatalogVerbosity,
 
@@ -253,6 +256,7 @@ mod catalog_verbosity_tests {
         for (value, expected) in [
             ("full", CatalogVerbosity::Full),
             ("compact", CatalogVerbosity::Compact),
+            ("index", CatalogVerbosity::Index),
         ] {
             assert_eq!(
                 Args::try_parse_from(["mcp", "--catalog-verbosity", value])
@@ -261,7 +265,7 @@ mod catalog_verbosity_tests {
                 expected
             );
         }
-        for invalid in ["brief", "", "FULL", "Compact"] {
+        for invalid in ["brief", "", "FULL", "Compact", "Index", "indexed"] {
             let error = Args::try_parse_from(["mcp", "--catalog-verbosity", invalid])
                 .expect_err("undeclared catalog mode must refuse");
             assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);

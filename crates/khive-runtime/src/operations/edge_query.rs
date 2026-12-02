@@ -6,8 +6,8 @@ use uuid::Uuid;
 use khive_db::stores::graph::edge_hard_delete_statement;
 use khive_storage::graph::{SymmetricEdgeUpdateOutcome, SymmetricEdgeUpdateRequest};
 use khive_storage::types::{
-    DeleteMode, EdgeSortField, LinkId, PageRequest, SeekCursor, SortOrder, SqlRow, SqlStatement,
-    SqlValue,
+    DeleteMode, EdgeFilter, EdgeSortField, LinkId, PageRequest, SeekCursor, SortOrder, SqlRow,
+    SqlStatement, SqlValue,
 };
 use khive_storage::{Edge, EdgeRelation};
 use khive_types::{EventKind, SubstrateKind};
@@ -668,6 +668,86 @@ impl KhiveRuntime {
             None
         };
         Ok((results, next_after))
+    }
+
+    /// Sources bound in one statement of [`Self::list_edges_from_sources`].
+    /// Each source is one SQLite variable, so a chunk keeps the statement
+    /// well under the variable limit with the relation list beside it.
+    pub const EDGE_SOURCE_CHUNK: usize = 500;
+
+    /// Every live edge whose source is one of `source_ids` and whose relation
+    /// is one of `relations` (empty = any relation), across the token's
+    /// visible namespaces, ordered by `(created_at, id)`.
+    ///
+    /// Every statement filters on the namespace and the source ids, so it
+    /// seeks the `(namespace, source_id, relation)` index and reads only the
+    /// named sources' rows: the namespace's other edges are never visited.
+    /// [`Self::list_edges_after`] with a relation filter alone reads every
+    /// edge of those relations in the namespace instead.
+    ///
+    /// The result is not paged: every matching row is returned, each edge
+    /// once. Sources are read [`Self::EDGE_SOURCE_CHUNK`] at a time.
+    pub async fn list_edges_from_sources(
+        &self,
+        token: &NamespaceToken,
+        source_ids: &[Uuid],
+        relations: &[EdgeRelation],
+    ) -> RuntimeResult<Vec<Edge>> {
+        let mut sources = source_ids.to_vec();
+        sources.sort_unstable();
+        sources.dedup();
+        let visible = token.visible_namespaces();
+        let ns_strs: Vec<String> = visible.iter().map(|ns| ns.as_str().to_owned()).collect();
+        let sort = vec![SortOrder {
+            field: EdgeSortField::CreatedAt,
+            direction: khive_storage::types::SortDirection::Asc,
+        }];
+        let whole = || PageRequest {
+            offset: 0,
+            limit: u32::MAX,
+        };
+        let mut edges = Vec::new();
+        for chunk in sources.chunks(Self::EDGE_SOURCE_CHUNK) {
+            let filter = EdgeFilter {
+                source_ids: chunk.to_vec(),
+                relations: relations.to_vec(),
+                ..Default::default()
+            };
+            if let [ns] = visible {
+                let temp = NamespaceToken::for_namespace(ns.clone());
+                let page = self
+                    .graph(&temp)?
+                    .query_edges(filter, sort.clone(), whole())
+                    .await?;
+                edges.extend(page.items);
+                continue;
+            }
+            match self
+                .graph(token)?
+                .query_edges_in_namespaces(&ns_strs, filter.clone(), sort.clone(), whole())
+                .await
+            {
+                Ok(page) => edges.extend(page.items),
+                Err(khive_storage::StorageError::Unsupported { operation, .. })
+                    if operation == "query_edges_in_namespaces" =>
+                {
+                    // A backend without the batched namespace query: one
+                    // statement per namespace, merged by the sort below.
+                    for ns in visible {
+                        let temp = NamespaceToken::for_namespace(ns.clone());
+                        let page = self
+                            .graph(&temp)?
+                            .query_edges(filter.clone(), sort.clone(), whole())
+                            .await?;
+                        edges.extend(page.items);
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        edges.sort_by_key(|e| (e.created_at, Uuid::from(e.id)));
+        edges.dedup_by_key(|e| Uuid::from(e.id));
+        Ok(edges)
     }
 
     /// Count edges by relation, ignoring soft-deleted rows. Used by
