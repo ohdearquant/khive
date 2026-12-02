@@ -1986,3 +1986,195 @@ decision.
     correction changed the row first, arm 4) leaves `uses_left` at 1. The same arms hold for
     `tool.restore`, with `restored: false` in place of `unchanged: true`. Mutation control: dropping
     the spend fails the further-call arm for each verb.
+
+## Amendment 14 (2026-12-02): a grant can bind one call's arguments, and an approved call is kept and run once
+
+**Status: Proposed; this amendment requires hash sign-off before the dependent implementation merges.** It extends
+Amendment 9 (`tool.call`), adds one parameter to Amendment 7's by-id entry and one term to the grant activity test,
+and adds fields to the `tool_check_decided` and `tool_called` events. It does not change the status of the base ADR
+or of earlier amendments. Issues #6606 and #6683.
+
+### Problem
+
+Amendment 9 lets an approver allow a single call with a counted grant of one use, but not a particular call: the
+grant names the tool, so its one use runs whatever arguments the caller sends after the approval. Its item 7 leaves
+argument-bound grants out by name. Amendment 8 reached the same limit for interpreters and said where the constraint
+belongs if real traffic needs it: on the grant, as a nullable column with a call-aware selection and an Amendment 7
+rule (its last listed limit). Separately, a call refused with `ask` is lost. The caller files `tool.request`, waits
+for a decision, and then sends the call again, and nothing ties the call that runs to the call that was approved.
+
+### Decision
+
+1. **The argument digest.** A call's argument digest is the BLAKE3 hash, written as lowercase hex, of the bytes
+   `khive.tool-call-args.v1`, one zero byte, and `khive_types::canonical_json_bytes(args)`, where `args` is the JSON
+   object the call dispatches (`{}` when the caller passed none). Amendment 2's function is the only serializer, so
+   key order does not move the digest and any value does. The digest is taken over the parsed value that is
+   dispatched, so the call that is approved and the call that runs are one value. Duplicate keys in the raw request
+   text are resolved by the parser before either.
+
+2. **A request can carry the call.** `tool.request` takes an optional `args` object. With `args`, the request row
+   stores the digest in a new nullable column `args_digest` and the canonical bytes in a new nullable column
+   `call_args`. Both are written once, when the row is inserted, and never changed. The fast path (base Decision) does
+   not apply: a request that carries `args` inserts a row even when the decision is already `allow`, because the
+   caller asked for this call to be held. `args` is refused, with the reason named, when:
+   - the row's source is one `tool.call` does not dispatch (`exec:`, `skills:` or any other, Amendment 9 item 4);
+   - its canonical bytes exceed 65536 bytes (the error carries `limit_bytes` 65536; nothing is shortened);
+   - the runtime's secret check flags any string in it. The error names the JSON path of the flagged value and never
+     the value, and nothing is stored.
+
+   `tool.requests` returns `args_digest` and the stored `args` for each row that carries them, so an approver reads
+   the exact call before deciding. The request mail sent through `notify` carries the digest and the tool, not the
+   arguments; the approver reads them with `tool.requests`.
+
+3. **The grant binds the call.** `tool.grant` on a row carrying `args_digest` approves that call and nothing else.
+   The activity test, in its one home (Amendment 7 item 1), gains one term: `args_digest` is null, or it equals the
+   digest of the call being decided. `decide` and `tool.check` take an optional `args` and compute that digest from
+   it. When no `args` are given, an argument-bound grant is not live: `tool.check(tool)` without `args` never answers
+   from it, and a call or check with other arguments falls through to policy and the default exactly as if the grant
+   did not exist. A grant without `args_digest` decides as it does today, for every call and every check, so no
+   stored grant changes meaning.
+
+   The by-id entry gains one parameter, `args_digest: Option<&str>`, placed after `registration`, carrying the digest
+   of the call being consumed for, and answers under the new term as `decide` does. `tool.call` passes the digest of
+   the call it consumes for. `exec.run`, `tool.correct_source` and `tool.restore` pass `None` and decide without
+   `args`, so an argument-bound grant is never live for them. Binding `exec.run`'s argument vector is not part of
+   this amendment.
+
+4. **An approved call is run by its request id.** `tool.call` takes a second form, `tool.call(request_id)`: exactly
+   one of `tool` and `request_id`, and with `request_id` no `args`, since the stored call is the call. Any other
+   combination is refused, and the error names both forms. The order of checks for this form:
+   1. Arguments: `invalid_input`, and nothing is recorded.
+   2. The row: no row with that id in the caller's namespace, or a row without `call_args`, is refused with
+      `not_found` or `no_stored_call`, naming the id.
+   3. The source, from the registry row the request pinned, as in Amendment 9 item 4.
+   4. One writer unit (a new `atomic_unit` caller, added to ADR-091's audit table). It calls the by-id entry on the
+      writer it was handed, with the row's id, the calling actor, the tool, the row's pin, `now` sampled inside the
+      unit and the stored `args_digest`, and requires the row's `call_consumed_at` to be null. When both hold, it sets
+      `call_consumed_at` and `call_receipt_id` (item 5) and, when the grant is counted, spends one use (Amendment 9
+      item 7), all in the same unit. A `false` from the entry is refused with `grant_not_live`, naming the id and the
+      row's status. A consumed row is refused with `call_already_run`, naming the id and its `call_receipt_id`.
+   5. Dispatch of the stored arguments, as in Amendment 9 items 4, 5 and 8.
+
+   The approval this form acts on is the named row, not the newest grant `decide` would select (Amendment 7 item 3
+   gives the reason). It therefore computes no policy decision and appends no `tool_check_decided` event; the unit's
+   write and the `tool_called` event are its record, as Amendment 7 item 4 says of a consumer. A requester cannot
+   approve its own row (base Decision), and the by-id entry requires the calling actor to match the row's actor, so
+   only the actor the call was approved for can run it.
+
+   The consume unit's write is committed before dispatch and names the actor, the tool, the registry pin and the
+   approval, so it is the record Amendment 9 item 2 requires before a dispatch. A unit that fails to commit refuses
+   the call with the store's error, and nothing is dispatched.
+
+   **Refusals are recorded.** Every refusal of this form after check 1, except `not_found`, appends one `tool_called`
+   event with outcome `refused`, `request_id`, `resumed: true` and the refusal's name in `error_class`, and the error
+   carries its id as `receipt_id`, as Amendment 9 item 11 does for the direct form. That covers `no_stored_call` and
+   a source refusal, written before the unit, and `grant_not_live` and `call_already_run`, written after a unit that
+   refused and changed nothing. A refusal or failure at step 5 is recorded as Amendment 9 item 9 says.
+   `call_already_run` carries two ids: `receipt_id` for this refusal and `call_receipt_id` for the run that consumed
+   the row. `not_found` records nothing, as check 1 does: the id resolves to no row in the caller's namespace, so
+   there is no tool, registry row or approval for an event to name.
+
+   **At most once.** The stored call runs at most once, whatever is retried. A retried `tool.call(request_id)` finds
+   the row consumed. A retried `tool.grant` on a row already `granted` is refused by the base transition rule and
+   leaves the stored call as it was. Two concurrent resumes are serialized by the writer, and only the first unit sees
+   `call_consumed_at` null. A call that is consumed and never reaches dispatch (the process stopped between the
+   unit's commit and the send) stays consumed: its `call_receipt_id` names an event that `get` does not find, and the
+   call is never run again. Running the same call again takes a new request and a new approval.
+
+   While it is live, a grant on a row carrying `args_digest` also allows `tool.call(tool, args)` with arguments of the
+   same digest, under item 3. That path does not consume the stored call, so the grant's uses bound it:
+   `tool.grant` on a row carrying `args_digest`, with `uses` omitted, stores `uses_left` 1. One call then runs under
+   the grant by either form, and a caller that lost the response and retries with the same arguments is decided
+   without that grant. An approver who wants the call to run more than once passes `uses`. On a row without
+   `args_digest` an omitted `uses` still means no count (Amendment 9 item 7).
+
+   **A policy written after the approval.** `decide` consults a live grant before any policy row (Amendment 4
+   item 7), and this amendment keeps that order. A `deny` rule written after the grant therefore does not stop
+   `tool.call(tool, args)` under the bound grant, and it does not stop a resume, which consults no policy. Both stop
+   when the grant does: after `tool.revoke` on the row the by-id entry answers `false`, so a resume is refused with
+   `grant_not_live`, and a direct call falls through to the `deny`. An approver who changes their mind revokes the
+   grant; a policy row is the rule for calls that no grant covers.
+
+5. **The receipt names the approved call.** The `tool_called` event (Amendment 9 items 9 and 11) gains `args_digest`,
+   the digest of the arguments that were dispatched, on every call, bound or not, and `request_id` with
+   `resumed: true` on a call run by `tool.call(request_id)`. Its id is minted before the consume unit, so the unit
+   stores it as the row's `call_receipt_id`, and the receipt and the approval name each other. When the decision came
+   from a grant, the event's `decision_id` is that grant's id, and on a bound grant its stored `args_digest` equals the
+   event's. The `tool_check_decided` event gains `args_digest` when the decision was computed with `args`. Neither
+   event carries the arguments.
+
+6. **Storage.** The implementation adds four nullable columns to `tool_grants`: `args_digest`, `call_args`,
+   `call_consumed_at` and `call_receipt_id`, in a pack migration numbered when the change is written. Existing rows
+   keep null in all four, which item 3 reads as an unbound grant.
+
+### What this does not cover
+
+- A digest of arguments with little entropy can be confirmed by guessing them, and the event log holds digests. The
+  log belongs to the caller's namespace; this amendment does not hide a guessable call from readers of that log.
+- The stored arguments are stored. The secret check refuses what it recognizes, and nothing else is screened.
+- An argument-bound grant on a mounted tool whose catalog changes after the approval stays pinned to the registry row,
+  as every grant is (Amendment 1); the mount's own pin check (Amendment 9 item 6, step 5) still refuses a drifted
+  catalog.
+- `exec.run`'s argument vector is not bound (item 3).
+
+### Acceptance for Amendment 14
+
+Each arm names its must-fail control, stated before the run.
+
+1. Digest. Two `args` objects differing only in key order give one digest; a change to any value, any key or any array
+   order gives another; no `args` and `{}` give the same digest. Control: hash `serde_json::to_vec` output instead of
+   the canonical bytes; the key-order arm goes red.
+2. Binding. With a grant on a request carrying args A for a `write` tool: `tool.call(tool, A)` dispatches and its
+   decision event names the grant; `tool.call(tool, B)` is refused with `ask` from `default`, and nothing is
+   dispatched; `tool.check(tool)` without `args` answers `ask` from `default`, and `tool.check(tool, A)` answers
+   `allow` from that grant. Control: drop the new activity term; the B arm goes red.
+3. Legacy rows. A grant without `args_digest` answers as before for `tool.check` without `args`, with A and with B,
+   and the tool pack's existing `decide`, `tool.check` and by-id tests pass unchanged. Control: store the digest of
+   `{}` on legacy rows; the B arm goes red.
+4. The receipt identifies the approved call. The `tool_called` event of the A call, read with `get` from its receipt
+   id, carries `args_digest` equal to the digest of A and to the grant row's stored digest, and a `decision_id` equal
+   to the grant id; it carries neither A nor the result. Control: digest the request's raw argument text instead of
+   the dispatched value, with a call whose keys are in a different order from the request's; the arm goes red.
+5. Resume runs the approved call once. `tool.request(tool, args=A)` on a `write` tool inserts a row; another actor
+   grants it; `tool.call(request_id)` dispatches A exactly (a marker verb records the arguments it received) and
+   returns its result. Its receipt carries `request_id`, `resumed: true` and the digest of A, and the row's
+   `call_receipt_id` equals the receipt id. A second `tool.call(request_id)` is refused with `call_already_run`, naming
+   that receipt id, and the marker counts one dispatch. Of two concurrent resumes, exactly one dispatches. A
+   `tool.grant` retried on the granted row is refused, and a resume after it still dispatches once. Control: drop the
+   `call_consumed_at` check from the unit; the concurrent arm goes red.
+6. Who may resume. A resume by an actor other than the row's actor, after `tool.revoke`, after expiry, after a
+   registry change that re-pins the row, and of a row still `requested`, is each refused with `grant_not_live`,
+   leaves `call_consumed_at` null and dispatches nothing. Control: skip the by-id entry in the unit; the revoked arm
+   goes red.
+7. Stopped between commit and send. Inject a failure after the consume unit commits and before dispatch: the row stays
+   consumed, `get` on its `call_receipt_id` finds nothing, the marker counts no dispatch, and a further resume is
+   refused with `call_already_run`. Control: clear `call_consumed_at` on that failure; the further resume dispatches,
+   and the arm goes red.
+8. Refused requests. `args` on an `exec:` row and on a `skills:` row is refused, naming the sources `tool.call`
+   dispatches; `args` one byte over 65536 canonical bytes is refused with `limit_bytes` 65536, and `args` at the limit
+   is accepted; `args` holding a secret-shaped sentinel is refused with its JSON path, and the sentinel appears in no
+   row, event or error. A request with `args` on a tool whose decision is already `allow` inserts a row. Control:
+   accept `args` on `exec:` rows; that arm goes red.
+9. Other consumers. `exec.run`, `tool.correct_source` and `tool.restore` under an argument-bound grant on their tool
+   do not answer from it. Control: pass the stored digest instead of `None` from `exec.run`; its arm goes red.
+10. Uses together. On a bound grant with `uses=1`, a resume spends the use and consumes the stored call in one unit,
+    and a following `tool.call(tool, A)` is decided without that grant. Control: spend the use outside the unit and
+    inject a failure between the two writes; the arm requires both writes or neither and goes red.
+11. Default use. `tool.grant` on a row carrying `args_digest` with `uses` omitted stores `uses_left` 1:
+    `tool.call(tool, A)` dispatches once, a second `tool.call(tool, A)` is decided without that grant (`ask` from
+    `default`), and a resume after it is refused with `grant_not_live`. With `uses=3`, three direct calls with A
+    dispatch. A grant with `uses` omitted on a row without `args_digest` stores no count. Control: store null when
+    `uses` is omitted on a bound row; the second-call arm goes red.
+12. Refused resumes are recorded. Resumes refused with `no_stored_call` (a granted row without `call_args`),
+    `mount_not_configured` (a bound `mcp:` row whose server has no mount), `grant_not_live` (a revoked row) and
+    `call_already_run` each return a `receipt_id` whose event, read with `get`, has outcome `refused`, `request_id`,
+    `resumed: true` and the refusal's name; `call_already_run` also names the first run's `call_receipt_id`. A
+    resume with an unknown id is refused with `not_found` and appends no event. A failure injected into the unit's
+    commit refuses the resume, and the marker counts no dispatch. Control: skip the refusal append on
+    `grant_not_live`; that arm goes red.
+13. A later deny. After a grant with `uses=2` on a row carrying A, write a `deny` policy on the tool for the actor:
+    `tool.call(tool, A)` and a resume each still dispatch. On a second such grant, after `tool.revoke` on the row,
+    the resume is refused with `grant_not_live` and `tool.call(tool, A)` with `deny` from `policy`. Control: consult
+    policy before the grant in `decide`; the first arm goes red.
+
+Refs: #6606, #6683, ADR-180 Amendments 1, 2, 6, 7, 8 and 9, ADR-091.
