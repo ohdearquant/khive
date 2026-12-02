@@ -443,7 +443,7 @@ Amendments to accepted records:
 - [ADR-182 Amendment 25](ADR-182-git-dev-loop-verbs.md#amendment-25-2026-11-29-an-app-installation-credentials-account) (2026-11-29): accepted; an actor row may set `identity_proof = "installation"`, so a GitHub App installation credential proves its account by the GraphQL viewer's login instead of `GET /user`, which such a credential cannot read; `user` rows and every later login comparison are unchanged.
 - [ADR-182 Amendment 26][adr182-push-refusal] (2026-11-28): proposed; `git.push` reports why the remote refused
   a push and returns the stripped destination line when the remote rejects the update.
-- [ADR-182 Amendment 27][adr182-issue-parts] (2026-12-02): proposed; `git.issue` returns at most 1 MiB of comment bodies per call, whole comments only, and names the comment to read on from as `comments_next`, which the next call passes as `comments_from`.
+- [ADR-182 Amendment 29][adr182-issue-parts] (2026-12-02): proposed; `git.issue` returns at most 1 MiB of comment bodies per call, whole comments only, and names the comment to read on from as `comments_next`, which the next call passes as `comments_from`.
 - [ADR-212 Amendment 1](ADR-212-expendable-event-retention-class.md#amendment-1-2026-10-28----an-interim-historical-prune-before-implementation) (2026-10-28): proposed record of the interim historical prune run before implementation, its edge-writer precondition and compensating read; it authorizes no further interim run.
 
 Amendments inside records whose own status is Proposed:
@@ -486,6 +486,6 @@ need returns as a new proposal against the current code.
 - [ADR-163](ADR-163-restart-boundary-event-legibility.md): withdrawn.
 
 [adr182-push-refusal]: ADR-182-git-dev-loop-verbs.md#amendment-26-2026-11-28-reporting-a-refused-push
-[adr182-issue-parts]: ADR-182-git-dev-loop-verbs.md#amendment-27-2026-12-02-reading-a-long-discussion-in-parts
+[adr182-issue-parts]: ADR-182-git-dev-loop-verbs.md#amendment-29-2026-12-02-reading-a-long-discussion-in-parts
 [6805-passages]: ADR-051-section-embeddings-hybrid-compose.md#amendment-4-2026-11-28-long-atom-passages
 [width]: ADR-031-multi-engine-retrieval.md#amendment-6-2026-11-28-output-width-for-a-configured-embedding-engine

@@ -61,6 +61,7 @@ fn keys(verb: &str) -> &'static [&'static str] {
             "title",
             "body",
             "expected_head",
+            "draft",
             "session_id",
         ],
         "git.pr_review" => &[
@@ -88,7 +89,7 @@ fn keys(verb: &str) -> &'static [&'static str] {
             "expected_head",
             "session_id",
         ],
-        "git.pr_close" => &["repo", "number", "expected_head", "session_id"],
+        "git.pr_close" | "git.pr_ready" => &["repo", "number", "expected_head", "session_id"],
         _ => &[],
     }
 }
@@ -161,7 +162,7 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
                 ))
             }
         }
-    } else if matches!(verb, "git.pr_edit" | "git.pr_close") {
+    } else if matches!(verb, "git.pr_edit" | "git.pr_close" | "git.pr_ready") {
         oid(required(params, "expected_head")?)?;
         pr_edit::validate(verb, params)?;
     } else {
@@ -173,6 +174,11 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
                     .map_err(|_| Failure::invalid("invalid branch"))?;
             }
             required(params, "title")?;
+            // Null included: an absent draft is the only way to ask for a ready pull request
+            // without saying so (ADR-182 Amendment 28, A28.1).
+            if params.get("draft").is_some_and(|draft| !draft.is_boolean()) {
+                return Err(Failure::invalid("draft must be a boolean"));
+            }
         } else {
             number(params)?;
             match verb {
@@ -200,7 +206,7 @@ fn safe_inputs(verb: &str, params: &Value) -> Value {
         if let Some(value) = params.get(*key) {
             if value.is_null()
                 || value.is_u64()
-                || (*key == "force" && value.is_boolean())
+                || (matches!(*key, "force" | "draft") && value.is_boolean())
                 || value.as_str().is_some_and(|s| s.len() <= 1024 * 1024)
             {
                 result.insert((*key).into(), value.clone());
@@ -598,7 +604,7 @@ impl GitPack {
         if observed_string(&pr, "/base/repo/full_name")? != target.slug {
             return Err(Failure::refused("repository_identity_mismatch"));
         }
-        if matches!(verb, "git.pr_edit" | "git.pr_close") {
+        if matches!(verb, "git.pr_edit" | "git.pr_close" | "git.pr_ready") {
             let opened = pr_edit::Opened {
                 secret,
                 target: &target,
@@ -917,7 +923,20 @@ impl GitPack {
         if observed_sha(&branch, "/object/sha")? != expected {
             return Err(Failure::refused("expected_head_mismatch"));
         }
-        let reply = self.api(secret,"POST", endpoint(&target.slug,"pulls"), Some(json!({"head":head,"base":params["base"],"title":params["title"],"body":params["body"]}))).await?;
+        let draft = params.get("draft").and_then(Value::as_bool) == Some(true);
+        let mut request = json!({"head":head,"base":params["base"],"title":params["title"],"body":params["body"]});
+        // Without draft, or with draft false, the request is the one sent before draft existed.
+        if draft {
+            request["draft"] = json!(true);
+        }
+        let reply = self
+            .api(
+                secret,
+                "POST",
+                endpoint(&target.slug, "pulls"),
+                Some(request),
+            )
+            .await?;
         let sha = observed_sha(&reply, "/head/sha").map_err(after_effect)?;
         let n = reply
             .get("number")
@@ -927,8 +946,14 @@ impl GitPack {
         if url != format!("https://github.com/{}/pull/{n}", target.slug) {
             return Err(Failure::unknown("remote_response"));
         }
-        let result = json!({"number":n,"url":url,"head_sha":sha});
+        // The platform reports a pull request opened ready with draft false or without the field.
+        let reported_draft = reply.get("draft").and_then(Value::as_bool) == Some(true);
+        let result = json!({"number":n,"url":url,"head_sha":sha,"draft":reported_draft});
         receipt.result = result.clone();
+        if reported_draft != draft {
+            // A pull request exists, in a state the caller did not ask for.
+            return Err(Failure::unknown("remote_response"));
+        }
         if sha != expected {
             return Err(Failure::unknown("opened_head_mismatch"));
         }

@@ -24,6 +24,9 @@ pub(crate) use delete::{branch_state, checked_out, delete_branch, BranchState};
 #[path = "local_git_fetch.rs"]
 mod fetch;
 pub(crate) use fetch::{exact_ref, fetch_haves, fetch_refs, update_fetched_ref, FetchedRefUpdate};
+#[path = "local_git_merge.rs"]
+mod merge;
+pub(crate) use merge::{merge_support, merge_trees, MergeOutcome};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Settings only local invocations carry, passed after `git_env::SHARED_SETTINGS`.

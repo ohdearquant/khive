@@ -1,7 +1,8 @@
 //! `git.pr_edit` and `git.pr_close` (ADR-182 Amendment 17): change a pull request's title or
-//! body, or close it, under the same gates as the other pull request writes.
+//! body, or close it, under the same gates as the other pull request writes. `git.pr_ready`
+//! (Amendment 28) marks a draft ready for review under the same gates.
 //!
-//! Both verbs reach this module from `perform_remote` after the shared checks: allowlist, caller
+//! The three verbs reach this module from `perform_remote` after the shared checks: allowlist, caller
 //! policy, credential, platform account, repository identity, the pull request read and the
 //! `expected_head` comparison. What is decided here is who may change a pull request: the
 //! account or actor that opened it, or a caller the `<verb>.others` policy allows.
@@ -23,6 +24,11 @@ pub(super) struct Opened<'a> {
     pub(super) login: &'a str,
     pub(super) credential_ref: &'a str,
 }
+
+/// The one GraphQL document `git.pr_ready` sends: the platform has no REST call that takes a pull
+/// request out of draft. It is fixed here, and its only variable is the pull request's node id,
+/// taken from the pack's own read of the pull request; nothing a caller supplies reaches it.
+const MARK_READY: &str = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { number isDraft headRefOid } } }";
 
 /// The PATCH body for `git.pr_edit`: the fields the caller supplied, as supplied.
 ///
@@ -110,9 +116,18 @@ impl GitPack {
         let n = number(params)?;
         let expected = required(params, "expected_head")?.to_ascii_lowercase();
         receipt.result = json!({"number":n, "head_sha":expected});
+        // An open draft only, refused before any write: there is no successful no-op.
+        if verb == "git.pr_ready" && opened.pr.get("draft").and_then(Value::as_bool) != Some(true) {
+            return Err(Failure::refused("pull_request_not_draft"));
+        }
         let authority = self
             .pr_change_authority(token, registry, verb, receipt, &opened)
             .await?;
+        if verb == "git.pr_ready" {
+            return self
+                .mark_ready(n, &expected, authority, receipt, &opened)
+                .await;
+        }
         let fields = if verb == "git.pr_edit" {
             edit_fields(params)?
         } else {
@@ -153,6 +168,53 @@ impl GitPack {
         } else if state != "closed" || merged != Some(false) {
             return Err(Failure::unknown("remote_response"));
         }
+        receipt.result = result.clone();
+        if head != expected {
+            return Err(Failure::unknown("changed_head_mismatch"));
+        }
+        Ok(result)
+    }
+
+    /// Sends the one mutation and reads its reply. A success means the read before the call
+    /// showed an open draft at `expected_head` and the reply shows the same pull request ready
+    /// at that head; neither can show that no other caller marked it ready in between.
+    async fn mark_ready(
+        &self,
+        n: u64,
+        expected: &str,
+        authority: Value,
+        receipt: &mut Receipt,
+        opened: &Opened<'_>,
+    ) -> Result<Value, Failure> {
+        let node_id = observed_string(opened.pr, "/node_id")?;
+        receipt.result = json!({"number":n, "head_sha":expected, "authority":authority});
+        receipts::persist(self.runtime(), receipt).await?;
+        let reply = self
+            .api(
+                opened.secret,
+                "POST",
+                "graphql".into(),
+                Some(json!({"query": MARK_READY, "variables": {"id": node_id}})),
+            )
+            .await?;
+        // The write was sent; from here a reply that does not show it is an unknown outcome.
+        // A reply carrying errors shows nothing, whatever partial data sits beside them.
+        if reply.get("errors").is_some_and(|errors| {
+            !errors.is_null() && errors.as_array().is_none_or(|errors| !errors.is_empty())
+        }) {
+            return Err(Failure::unknown("remote_response"));
+        }
+        let pr = reply
+            .pointer("/data/markPullRequestReadyForReview/pullRequest")
+            .ok_or_else(|| Failure::unknown("remote_response"))?;
+        if pr.get("number").and_then(Value::as_u64) != Some(n)
+            || pr.get("isDraft").and_then(Value::as_bool) != Some(false)
+        {
+            return Err(Failure::unknown("remote_response"));
+        }
+        let head =
+            observed_sha(pr, "/headRefOid").map_err(|_| Failure::unknown("remote_response"))?;
+        let result = json!({"number":n, "head_sha":head, "draft":false, "authority":authority});
         receipt.result = result.clone();
         if head != expected {
             return Err(Failure::unknown("changed_head_mismatch"));

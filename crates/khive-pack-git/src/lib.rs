@@ -25,7 +25,8 @@
 //! | `git.branch` | `repo`, `name`, `from?` | Create a branch, optionally from a named ref/SHA |
 //! | `git.update_ref` | `repo`, `branch`, `to`, `expected`, `require_fast_forward?`, `reason?` | Move an existing branch to an existing commit with an exact expected-head compare |
 //! | `git.push` | `repo`, `branch`, `expected_local`, `expected_remote`, `force?` | Compare both heads and push to the configured remote; null remote means absent; force=true always refuses force_denied |
-//! | `git.pr_open` | `repo`, `head`, `base`, `title`, `body`, `expected_head` | Open a pull request after checking repository identity and head |
+//! | `git.merge` | `repo`, `branch`, `expected_head`, `base`, `message` | Write a two-parent merge commit of a commit into a local branch at an expected head; a conflict refuses and writes nothing |
+//! | `git.pr_open` | `repo`, `head`, `base`, `title`, `body`, `expected_head`, `draft?` | Open a pull request, optionally as a draft, after checking repository identity and head |
 //! | `git.pr_review` | `repo`, `number`, `verdict`, `body`, `expected_head` | Review the expected commit; self-approval refuses |
 //! | `git.pr_merge` | `repo`, `number`, `method`, `subject`, `body`, `expected_head` | Merge with an exact head comparison and an independent approval |
 //! | `git.pr_state` | `repo`, `number` | Read a pull request's state, head, checks, statuses and reviews as the platform reports them |
@@ -35,6 +36,7 @@
 //! | `git.fetch` | `repo`, `ref`, `expected_remote?` | Fetch one branch or one pull request's head from the configured remote into a remote-tracking ref by compare-and-swap |
 //! | `git.pr_edit` | `repo`, `number`, `title?`, `body?`, `expected_head` | Change a pull request's title or body; its opener, or a caller `git.pr_edit.others` allows |
 //! | `git.pr_close` | `repo`, `number`, `expected_head` | Close an open pull request without merging; its opener, or a caller `git.pr_close.others` allows |
+//! | `git.pr_ready` | `repo`, `number`, `expected_head` | Mark a draft pull request ready for review; its opener, or a caller `git.pr_ready.others` allows |
 //! | `git.branch_delete` | `repo`, `name`, `expected` | Delete one local branch at an expected tip when no worktree has it checked out and no open pull request has it as its head |
 //! | `git.check_log` | `repo`, `check_run` | Read one completed runner job's log into the blob store, bounded by its end, with its last lines inline |
 //!

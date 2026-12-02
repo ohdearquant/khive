@@ -1747,7 +1747,245 @@ Acceptance arms use a stand-in remote for all three cases:
      the reason while removing both credentials from the response. The persisted receipt and logs contain neither
      credential nor the status line.
 
-## Amendment 27 (2026-12-02): reading a long discussion in parts
+## Amendment 27 (2026-12-01): merging a published base into a branch
+
+**Status**: Proposed (2026-12-01). The ADR's Accepted status and every amendment above stand unchanged
+except where this amendment names a sentence it replaces.
+
+### The gap
+
+A caller that works only through trees brings its base into a branch today by merging trees
+elsewhere, outside khive, and committing the result with `git.commit` and `merge_parent`
+(Amendment 14). A caller with no shell has nowhere to compute that merge except a hand procedure:
+copy each side into a scratch store, run a three-way merge there, take conflicting paths back one
+at a time, and commit what is left. Each step is a place to lose a hunk, and none of it is receipted.
+Git computes the same merge in the repository without a working tree (`merge-tree --write-tree`),
+so the surface can run it and record it in one call.
+
+### A27.1 What this replaces
+
+Three sentences kept local merge out of scope. For merging a published base into a branch, and for
+nothing else, this amendment replaces them:
+
+- "Known rough edges" above: "Local merge, rebase and tags stay out of scope, as in ADR-108." Merge
+  of a published base is now in scope through `git.merge`; rebase and tags stay out.
+- Amendment 14: "khive still runs no merge, rebase or conflict resolution." khive now runs a merge
+  through `git.merge`. It still runs no rebase and resolves no conflict: a conflicted merge writes
+  nothing and returns the conflicts to the caller.
+- ADR-108's phase note listing `git.merge` among verbs out of scope for that phase. `git.pull`,
+  `git.tag` and the other verbs that note lists stay out.
+
+### A27.2 The verb
+
+```
+git.merge(repo, branch, expected_head, base, message, session_id?)
+    -> {repo, sha, parent, merge_parent, git_tree, ref, receipt_id}
+```
+
+- `repo`, `branch` and `expected_head` follow `git.commit`'s tree form exactly: the allowlist row
+  must grant write and name the branch, `expected_head` is 40 hex and must equal the branch's
+  current head, and a mismatch refuses `expected_head_mismatch` before any merge is computed.
+- `base` is 40 hex and passes the same three checks as Amendment 14's `merge_parent`, in the same
+  order and with the same refusal codes: an existing commit object (`invalid_params`), the current
+  tip of a ref under `refs/remotes` (`merge_parent_unpublished`), and not already in the history of
+  `expected_head` (`merge_parent_already_merged`). A ref `git.fetch` writes for a pull request lives
+  outside `refs/remotes`, so a fork's head cannot enter as `base`, which keeps ADR-108's rule that
+  no branch is updated from a fork pull request without a human.
+- `message` is required and follows `git.commit`'s message rules.
+- `tool.check(actor, "git.merge")` is consulted before any git program runs. `git.merge` is a
+  write verb: ADR-108 Amendment 2 item 2 already gives write to a verb its table does not name, and
+  the implementation adds `git.merge` to that table's write list.
+- The merge is `merge-tree --write-tree -z --messages <expected_head> <base>`, run in the
+  repository with no working tree, no index and no hooks. Exit 0 is a clean merge and its first
+  record is the merged tree.
+- What the merge honours, so its result depends on the two commits and the repository's own
+  configuration and nothing else. Attributes are read from `expected_head`'s tree
+  (`--attr-source=<expected_head>`) and the repository's `info/attributes`, as a `git merge` on a
+  checkout of the branch reads them; the clone's working tree is never consulted, and system and
+  global configuration and attribute files are not read. The built-in merge drivers `text`,
+  `binary` and `union` apply as git applies them. A merge driver the repository's configuration
+  defines (`merge.<name>.driver`) is a program, so it never runs: each one is replaced with a
+  program that fails, and every path whose `merge` attribute names it is reported conflicted with
+  type `contents`. A driver whose name cannot be overridden on git's command line refuses
+  `git_config` before anything is merged. Rename detection follows the repository's
+  `merge.renames`, `merge.directoryRenames` and `merge.renameLimit`, with git's defaults where it
+  sets none.
+- A clean merge is committed with `commit-tree`, `expected_head` as the first parent and `base` as
+  the second, author and committer from the actor's row as `git.commit` derives them, and the branch
+  moves by the existing compare-and-swap with its receipt marker. The result carries the fields of
+  a two-parent `git.commit` result that `git.reconcile`, `git.push` and the readers of commit
+  results use (`sha`, `parent`, `merge_parent`, `ref`, `receipt_id`). In place of `tree`, which is
+  a khive tree reference and which a merge never writes, it returns `git_tree`, the merged tree's
+  git object id.
+- A clean merge is always recorded as a two-parent commit, never a fast-forward, including when
+  `expected_head` is an ancestor of `base`. The branch's first-parent line then shows each merge as
+  one step, as Amendment 14 records one.
+
+### A27.3 A conflicted merge
+
+Exit 1 from `merge-tree` is a conflicted merge. The call refuses `merge_conflict` with
+`domain_disposition: "not_committed"`: no commit is written and no ref moves. The tree objects
+`merge-tree` wrote are unreferenced and left to git's own collection.
+
+The refusal's detail, after its receipt id, is the JSON object `{count, conflicts}`. `conflicts`
+holds one entry per conflicted path, `{path, type}`, with the type git reports for it (`contents`,
+`add/add` for a path neither side had before, `modify/delete`, `binary`, the rename kinds and the
+others `merge-tree` names; a path no message names is typed from the stages git left for it), and
+`count` is its length. The list is every conflicted path, never a prefix: no count cap and no byte cap applies,
+and if a transport limit ever forces one, the response says how many entries it holds and how many
+the merge produced. The caller resolves on its own side (Amendment 14's path stays available for
+that) or asks a human.
+
+Any other exit status, or output that does not parse, refuses `git_failed` with disposition
+`not_committed`: the ref move is the only write, and it has not run.
+
+### A27.4 Toolchain
+
+`merge-tree --write-tree` needs git 2.38 or later. The verb probes the configured program
+(Amendment 12) for the option before it computes anything, and a program without it refuses
+`unsupported_toolchain` with `toolchain.missing_capability: "merge-tree --write-tree"` in the
+receipt, as `git.push` refuses a program without `reflog write`. The verb also probes for
+`--attr-source` (`git --attr-source=<expected_head> version` must succeed) and refuses the same way
+with `missing_capability: "--attr-source"`; this amendment states no git version for it. There is
+no fallback to a working-tree merge.
+
+### A27.5 Receipt
+
+The receipt has kind `git.merge` and carries the inputs (`branch`, `expected_head`, `base`), the
+policy decision id, and on success the new sha, its git tree id and both parents. A conflict refusal records the
+count of conflicted paths and not the paths themselves, so a path name that reveals content stays
+in the response.
+
+### A27.6 What this does not do
+
+It resolves no conflict, takes no strategy or strategy option, merges exactly two heads, and
+never moves any ref except `branch`. It does not push. It adds no rebase, cherry-pick or tag.
+
+### Acceptance
+
+140. **Clean merge.** A base that touches files the branch does not: the new commit's parents read
+     `expected_head` then `base`, its tree equals the tree `git merge --no-ff` produces in a scratch
+     clone of the same two commits, the branch moves to it, and `git.reconcile` settles it by its
+     marker.
+     140a. **Attributes and drivers.** With `.gitattributes` in the branch's tree only (absent from the
+     working tree) naming a `union` path, a `binary` path and a path whose driver the repository's
+     configuration defines as a command that writes a marker file: changes to all three refuse
+     `merge_conflict` listing the binary path as `binary` and the driver's path as `contents`, the
+     union path is not listed, and the marker file does not exist. A base changing only the union
+     path merges clean with both sides' lines.
+141. **Conflict.** Both sides edit one line differently, one side deletes a file the other edits, and
+     both add one path with different content: the call refuses `merge_conflict` with
+     `not_committed`, the branch reads `expected_head`, and `conflicts` names the three paths with a
+     distinct type each. A second fixture with more conflicted paths than any page size used
+     elsewhere in the pack returns every one.
+142. **Published base only.** `base` as a local branch tip only, as a commit reachable from a
+     remote-tracking ref without being its tip, and as a ref `git.fetch` wrote for a pull request
+     each refuse `merge_parent_unpublished`, with every ref unchanged and no credential resolved.
+     `base` already in the history of `expected_head` refuses `merge_parent_already_merged`.
+143. **Fast-forward shape.** With `expected_head` an ancestor of `base`, the result is a two-parent
+     commit whose tree equals `base`'s tree.
+144. **Expected head.** A stale `expected_head` refuses `expected_head_mismatch` and `merge-tree`
+     never runs (a recording program wrapper sees no `merge-tree` argv).
+145. **Policy.** A `deny` row refuses before any git program runs; with the check removed (mutation
+     control) the same call merges.
+146. **Toolchain.** A program wrapper that answers `merge-tree -h` without `--write-tree` refuses
+     `unsupported_toolchain` naming the capability, with the branch unchanged and no process
+     environment modified.
+     146a. **Classifier.** The operation classifier's next version lists `git.merge` as a write, and
+     every published verb total counts it.
+
+Mutation expectations, stated before running: treating exit 1 as clean turns 141 red, because the
+call then commits a tree holding conflict markers; dropping the remote-tracking tip check turns the
+first three cases of 142 red while 140 and 143 stay green; letting an ancestor `expected_head`
+fast-forward turns 143 red.
+
+## Amendment 28 (2026-12-01): opening a pull request as a draft and marking it ready
+
+**Status**: Proposed (2026-12-01). The ADR's Accepted status and every amendment above stand unchanged
+except where this amendment names a sentence it replaces.
+
+### The gap
+
+`git.pr_open` always opens a pull request ready for review. A caller that wants a pull request
+visible before it asks for review, or whose repository defers its heavier checks until a pull
+request leaves draft, has no way to open one as a draft, and nothing in the pack turns a draft
+ready. Amendment 17 lists draft state among what its verbs do not cover; for draft state, and for
+nothing else on that list, this amendment replaces that sentence.
+
+### A28.1 `draft` on `git.pr_open`
+
+- `git.pr_open` takes an optional `draft`, a boolean, default false. Any other JSON type, `null`
+  included, refuses `invalid_params` before any platform request.
+- With `draft: true` the create request carries `"draft": true`. With `draft` absent or false the
+  request is unchanged from today, so every existing `git.pr_open` arm holds as written.
+- The reply must report `draft` equal to what was asked. A reply that reports otherwise leaves the
+  receipt unknown with `remote_response`: a pull request exists, in a state the caller did not ask
+  for. The result gains `draft`.
+- A platform that refuses a draft for the repository is reported as any refused open is.
+
+### A28.2 `git.pr_ready`
+
+```
+git.pr_ready(repo, number, expected_head)
+    -> {number, head_sha, draft, authority, receipt_id}
+```
+
+- Gated and credentialed as Amendment 17 item 3 gates `git.pr_edit` and `git.pr_close`, in the same
+  order, and bound to `expected_head` the same way.
+- Only the opener marks a pull request ready, unless the `git.pr_ready.others` policy row allows the
+  caller, decided as Amendment 17 item 4 decides; `authority` says which evidence admitted the call.
+- An open draft only. A closed or merged pull request refuses `pull_request_closed`; one that is
+  already ready refuses `pull_request_not_draft` before any write. There is no successful no-op. A
+  success means what the read and the reply show: the read before the call found an open draft at
+  `expected_head`, and the reply shows the same pull request ready at that head. Neither shows
+  that no other caller marked it ready in between.
+- The platform has no REST call for this change, so the write is the GraphQL mutation
+  `markPullRequestReadyForReview`, given the pull request's node id from the read. The GraphQL
+  document is a fixed constant in the pack, and its only variable is that node id from the pack's
+  own read, so no caller input reaches the query. The reply must
+  show the same number, `isDraft` false and a head equal to `expected_head`. Otherwise the receipt is
+  unknown with `remote_response`, or with `changed_head_mismatch` when only the head differs, as in
+  Amendment 17 item 5.
+- `git.reconcile` leaves a `git.pr_ready` receipt unknown, for Amendment 17 item 6's reason: anyone
+  can mark a draft ready, so reading the pull request cannot show this receipt did it.
+- It is a write. It writes a receipt and an audit row, ADR-108 Amendment 2 item 2's table lists it
+  with the other pull request writes, and the operation classifier lists it with `git.pr_edit`.
+
+### A28.3 What this does not do
+
+It does not turn a ready pull request back into a draft, request reviewers, or change any other
+field. It changes no existing verb's behaviour when `draft` is not sent.
+
+### Acceptance
+
+147. **Draft open.** `draft: true` sends `"draft": true` in the create request, the platform then
+     reports the pull request as a draft, the result carries `draft: true`, and the receipt is
+     committed. Control: the same call without `draft` sends a request with no `draft` key and the
+     result carries `draft: false`.
+148. **Shape.** `draft` given as a string, a number or null refuses `invalid_params` with no platform
+     request.
+149. **Reply mismatch.** A reply reporting a ready pull request to a draft request leaves the receipt
+     unknown with `remote_response`.
+150. **Ready.** The opener's `git.pr_ready` on its draft sends one `markPullRequestReadyForReview`
+     mutation carrying the node id as a variable, the platform then reports the pull request ready,
+     and `authority` is `platform_login`.
+151. **Only a draft.** A ready pull request refuses `pull_request_not_draft` and a closed or merged one
+     refuses `pull_request_closed`, each with no mutation sent.
+152. **Opener.** A caller that did not open the pull request refuses `not_opener` with the decision on
+     the receipt and no write; the same call succeeds once `git.pr_ready.others` allows it (control).
+153. **Head and reply.** A stale `expected_head` refuses `expected_head_mismatch` with no write; a
+     reply still reporting a draft, or another number, leaves the receipt unknown with
+     `remote_response`; a reply whose head moved leaves it unknown with `changed_head_mismatch`.
+154. **Reconcile.** `git.reconcile` returns a `git.pr_ready` receipt unchanged with no credential
+     resolved and no platform request.
+     154a. **Classifier.** The operation classifier's next version lists `git.pr_ready` as a write, and
+     every published verb total counts it.
+
+Mutation expectations, stated before running: removing the not-draft check turns 151's first case
+red, because the mutation is then sent; sending `"draft": false` when `draft` is absent turns 147's
+control red; dropping the opener check turns 152's refusal red while its control stays green.
+
+## Amendment 29 (2026-12-02): reading a long discussion in parts
 
 **Status**: Proposed (2026-12-02). The ADR's Accepted status and every amendment above stand unchanged.
 
@@ -1777,14 +2015,14 @@ comments and lets the caller read the rest.
 
 Acceptance arms added:
 
-140. An issue with 150 comments of 10,000 bytes returns the first 104 after four requests, with
+155. An issue with 150 comments of 10,000 bytes returns the first 104 after four requests, with
      `comments_next` 104 and `comments_truncated` true. The call from 104 returns the other 46 after
      three requests, the last the second page, with `comments_next` null. The two parts joined equal
      the 150 comments in order, and a call from 150 returns none with `comments_next` null.
-141. Comments of one byte, 2,000,000 bytes and one byte come back in three calls, the large one
+156. Comments of one byte, 2,000,000 bytes and one byte come back in three calls, the large one
      alone and whole with `comments_next` 2.
-142. Two comments of 262,144 two-byte characters fill the budget exactly and are both returned, and
+157. Two comments of 262,144 two-byte characters fill the budget exactly and are both returned, and
      a following comment of Han characters comes back whole in the next call.
-143. A negative, a string and a null `comments_from` each refuse `invalid_params` with no platform
+158. A negative, a string and a null `comments_from` each refuse `invalid_params` with no platform
      request. The 1,001-comment case of arm 108 also reports `comments_next` 1000, and the two-comment
      case of arm 107 reports `comments_from` 0, `comments_next` null and the budget.

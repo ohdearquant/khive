@@ -214,6 +214,14 @@ fn validate_operation(verb: &str, params: &Value) -> Result<(), Failure> {
             "merge_parent",
             "session_id",
         ],
+        "git.merge" => &[
+            "repo",
+            "branch",
+            "expected_head",
+            "base",
+            "message",
+            "session_id",
+        ],
         "git.reconcile" => &["receipt"],
         "git.init" => &["repo", "branch", "session_id"],
         _ => return Err(Failure::refused("invalid_params")),
@@ -291,6 +299,14 @@ fn validate_operation(verb: &str, params: &Value) -> Result<(), Failure> {
                 oid(merge_parent)?;
             }
         }
+        "git.merge" => {
+            validate_ref_name("branch", required(params, "branch")?)
+                .map_err(|_| Failure::refused("invalid_params"))?;
+            validate_message(required(params, "message")?)
+                .map_err(|_| Failure::refused("invalid_params"))?;
+            oid(required(params, "expected_head")?)?;
+            oid(required(params, "base")?)?;
+        }
         _ => {}
     }
     Ok(())
@@ -303,6 +319,7 @@ fn safe_inputs(verb: &str, params: &Value) -> Value {
         "git.branch" => &["name", "from", "expected"],
         "git.update_ref" => &["branch", "to", "expected", "reason"],
         "git.commit" => &["branch", "tree", "message", "expected_head", "merge_parent"],
+        "git.merge" => &["branch", "expected_head", "base"],
         "git.reconcile" => &["receipt"],
         "git.init" => &["branch"],
         _ => &[],
@@ -504,7 +521,7 @@ impl GitPack {
             None
         };
         let branch = match verb {
-            "git.commit" => params["branch"].as_str(),
+            "git.commit" | "git.merge" => params["branch"].as_str(),
             "git.branch" => params["name"].as_str(),
             "git.update_ref" => params["branch"].as_str(),
             _ => None,
@@ -630,7 +647,7 @@ impl GitPack {
         if stored.is_err()
             && matches!(
                 receipt.verb.as_str(),
-                "git.branch" | "git.commit" | "git.update_ref" | "git.branch_delete"
+                "git.branch" | "git.commit" | "git.merge" | "git.update_ref" | "git.branch_delete"
             )
         {
             self.emit_write_audit(
@@ -913,6 +930,85 @@ impl GitPack {
                 .await?;
                 Ok(result)
             }
+            "git.merge" => {
+                let branch = required(params, "branch")?;
+                let expected = required(params, "expected_head")?.to_ascii_lowercase();
+                let base = required(params, "base")?.to_ascii_lowercase();
+                let program = self.runtime().config().git_write.git_program();
+                // Before any merge is computed (ADR-182 Amendment 27, A27.2).
+                if local_git::branch_head(program, repo, branch).await? != expected {
+                    return Err(Failure::refused("expected_head_mismatch"));
+                }
+                // The same three checks as a tree commit's merge_parent, in the same order and
+                // with the same refusals: an existing commit, the tip of a remote-tracking ref,
+                // and not already in expected_head's history.
+                local_git::verify_merge_parent(program, repo, &base, &expected).await?;
+                let (git_version, missing) =
+                    local_git::merge_support(program, repo, &expected).await?;
+                if let Some(missing) = missing {
+                    receipt.result = json!({"toolchain":{"git_version":git_version,
+                        "git_program":program, "missing_capability":missing}});
+                    return Err(Failure::refused("unsupported_toolchain"));
+                }
+                let config = &self.runtime().config().git_write;
+                let actor = match credentials::resolve_actor(config, &receipt.actor).await {
+                    Ok(actor) => actor,
+                    Err(_) => {
+                        receipt.result = credentials::actor_refusal(config, &receipt.actor);
+                        return Err(Failure::refused("actor_unmapped"));
+                    }
+                };
+                // The merge commit is authored as a tree commit is (ADR-182 Amendment 20).
+                let repository_author = self.repository_author(repo)?;
+                let (author_name, author_email) = match &repository_author {
+                    Some((_, author)) => (author.name.as_str(), author.email.as_str()),
+                    None => (actor.name.as_str(), actor.email.as_str()),
+                };
+                receipt.credential = json!({"source":"actor", "ref":actor.credential_ref, "platform_identity":actor.platform_identity});
+                receipts::persist(self.runtime(), receipt).await?;
+                let git_tree = match local_git::merge_trees(program, repo, &expected, &base).await?
+                {
+                    local_git::MergeOutcome::Clean(tree) => tree,
+                    local_git::MergeOutcome::Conflicted(conflicts) => {
+                        // Nothing is committed and no ref moves. The receipt keeps the count and
+                        // the response carries every path: a path name can reveal content, so it
+                        // stays out of the durable row (A27.3, A27.5).
+                        receipt.result = json!({ "conflict_count": conflicts.len() });
+                        let mut failure = Failure::refused("merge_conflict");
+                        failure.detail = Some(
+                            json!({ "count": conflicts.len(), "conflicts": conflicts }).to_string(),
+                        );
+                        return Err(failure);
+                    }
+                };
+                // expected_head stays the first parent, so the branch's first-parent line shows
+                // the merge as one step, including when expected_head is an ancestor of base.
+                let sha = local_git::create_commit(
+                    program,
+                    repo,
+                    &git_tree,
+                    &expected,
+                    Some(&base),
+                    required(params, "message")?,
+                    author_name,
+                    author_email,
+                )
+                .await?;
+                // `git_tree` is git's object id, distinct from a khive tree manifest reference.
+                let mut result = json!({"repo":repo.display().to_string(), "sha":sha, "parent":expected,
+                    "merge_parent":base, "git_tree":git_tree, "ref":format!("refs/heads/{branch}"),
+                    "receipt_id":receipt.id});
+                if let Some((key, _)) = &repository_author {
+                    result["author_source"] =
+                        json!({"table": "git_write.repositories", "key": key});
+                }
+                receipt.result = result.clone();
+                // The candidate SHA is durable before update-ref can have an effect.
+                receipts::persist(self.runtime(), receipt).await?;
+                local_git::update_branch(program, repo, branch, &sha, &expected, &receipt.id)
+                    .await?;
+                Ok(result)
+            }
             "git.reconcile" => {
                 let prior = prior.ok_or_else(|| Failure::refused("receipt_not_found"))?;
                 // The original operation may have settled while this call waited for the repo lock.
@@ -929,7 +1025,11 @@ impl GitPack {
                 }
                 if matches!(
                     prior.verb.as_str(),
-                    "git.pr_open" | "git.pr_review" | "git.pr_edit" | "git.pr_close"
+                    "git.pr_open"
+                        | "git.pr_review"
+                        | "git.pr_edit"
+                        | "git.pr_close"
+                        | "git.pr_ready"
                 ) {
                     // No such platform operation has receipt-specific evidence. An absent PR or
                     // review cannot prove that the original write did not happen, and a later
@@ -948,7 +1048,7 @@ impl GitPack {
                 }
                 if !matches!(
                     prior.verb.as_str(),
-                    "git.branch" | "git.commit" | "git.update_ref"
+                    "git.branch" | "git.commit" | "git.merge" | "git.update_ref"
                 ) {
                     return Err(Failure::refused("local_receipt_required"));
                 }
@@ -1024,6 +1124,7 @@ impl GitPack {
             receipt.verb.as_str(),
             "git.branch"
                 | "git.commit"
+                | "git.merge"
                 | "git.update_ref"
                 | "git.branch_delete"
                 | "git.push"
@@ -1033,6 +1134,7 @@ impl GitPack {
                 | "git.pr_merge"
                 | "git.pr_edit"
                 | "git.pr_close"
+                | "git.pr_ready"
         ) {
             self.emit_write_audit(
                 token,

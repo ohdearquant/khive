@@ -161,14 +161,30 @@ impl Fixture {
     }
 
     async fn new_with_tool_pack(allowlisted: bool, mapped: bool, include_tool: bool) -> Self {
-        Self::build(allowlisted, mapped, include_tool, None, false).await
+        Self::build(allowlisted, mapped, include_tool, None, false, None).await
+    }
+
+    /// An allowlisted, mapped fixture whose configured git program is a wrapper: it appends
+    /// each argv to `git-argv.log` in the fixture directory, runs `prelude`, then runs the
+    /// native git with the same arguments.
+    async fn with_program(prelude: &str) -> Self {
+        Self::build(true, true, true, None, false, Some(prelude)).await
+    }
+
+    /// Every argv the configured wrapper saw, one line each, oldest first.
+    fn program_argv(&self) -> Vec<String> {
+        match std::fs::read_to_string(self.dir.path().join("git-argv.log")) {
+            Ok(text) => text.lines().map(str::to_string).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("program argv log: {error}"),
+        }
     }
 
     /// An allowlisted, mapped fixture whose runtime also serves `exec.run`. It has no embedding
     /// model, so registering a tool needs no model file on the host.
     #[cfg(target_os = "macos")]
     async fn with_exec() -> Self {
-        Self::build(true, true, true, None, true).await
+        Self::build(true, true, true, None, true, None).await
     }
 
     /// An allowlisted, mapped fixture whose repository also has a `[git_write.repositories]`
@@ -184,7 +200,7 @@ impl Fixture {
                 email: email.into(),
             }),
         };
-        Self::build(true, true, true, Some(row), false).await
+        Self::build(true, true, true, Some(row), false, None).await
     }
 
     async fn build(
@@ -193,6 +209,7 @@ impl Fixture {
         include_tool: bool,
         repository_row: Option<GitWriteRepositoryConfig>,
         exec: bool,
+        program_prelude: Option<&str>,
     ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo = dir.path().join("repo");
@@ -202,6 +219,18 @@ impl Fixture {
         std::fs::create_dir(&blank).expect("blank directory");
         let blank = std::fs::canonicalize(blank).expect("canonical blank");
         let git = git_program();
+        let program = program_prelude.map(|prelude| {
+            let wrapper = dir.path().join("recording-git");
+            executable(
+                &wrapper,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n{prelude}\nexec {} \"$@\"\n",
+                    quoted(&dir.path().join("git-argv.log")),
+                    quoted(&git)
+                ),
+            );
+            wrapper
+        });
         output(
             command(&git, &repo, &["init", "-q", "-b", "work"], true),
             None,
@@ -273,6 +302,7 @@ impl Fixture {
                     .map(|row| BTreeMap::from([(repo.display().to_string(), row)]))
                     .unwrap_or_default(),
                 credential_resolver: vec![resolver.display().to_string(), "{ref}".into()],
+                program,
                 ..Default::default()
             },
             exec: if exec {
