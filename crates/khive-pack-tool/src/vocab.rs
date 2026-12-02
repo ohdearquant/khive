@@ -278,7 +278,7 @@ pub static TOOL_HANDLERS: [HandlerDef; 17] = [
         params: &[
             ParamDef { name: "id", param_type: "string", required: true, description: "Grant request id.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "expires_in_s", param_type: "integer", required: false, description: "Seconds until the grant expires (default: never).", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "uses", param_type: "integer", required: false, description: "Positive number of calls the grant allows, stored as uses_left (default: uncounted). Each exec.run it allows spends one use before the run starts, and a spent use is not returned; at zero the grant stays granted but no longer allows.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "uses", param_type: "integer", required: false, description: "Positive number of calls the grant allows, stored as uses_left (default: uncounted). Each exec.run it allows spends one use before the run starts, and each tool.correct_source it allows spends one in the transaction that changes the source; a spent use is not returned; at zero the grant stays granted but no longer allows.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "note", param_type: "string", required: false, description: "Decision note.", resolution_mode: IdResolutionMode::NotApplicable },
             P_NAMESPACE,
         ],

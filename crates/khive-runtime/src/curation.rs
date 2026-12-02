@@ -95,6 +95,7 @@ mod merge_sql;
 use merge_sql::{merge_entity_sql, merge_note_sql};
 
 mod entity_curation;
+pub use entity_curation::{UnitCheck, UnitCheckDecision};
 mod entity_pending_index;
 pub use entity_pending_index::{EntityIndexFailure, EntityIndexReport, EntityUpdateReport};
 mod merge_edges;

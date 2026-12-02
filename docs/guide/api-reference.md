@@ -4083,9 +4083,12 @@ before its process starts (materializing its tree, preparing its sandbox directo
 spawning), and not to a run that starts and then fails. When the grant is no
 longer active by then (its last use was spent, or it was revoked or expired after the decision), the
 run is refused with `grant_spent`, naming the grant, and is not decided again. A spent grant keeps
-status `granted` with `uses_left` 0. `tool.deny` and `tool.revoke` keep the count. A counted grant
-does not admit `tool.correct_source` or any `git` verb, none of which spends a use: such a git call
-is refused as `policy_denied`, and its receipt's policy reads `deny` from `counted_grant`, naming
+status `granted` with `uses_left` 0. `tool.deny` and `tool.revoke` keep the count.
+`tool.correct_source` admitted by a counted grant spends one use in the transaction that changes the
+source, so the use and the change commit together. A correction refused before that transaction, or
+one that returns `unchanged: true`, spends none; a grant that is no longer active inside it refuses
+the correction with `grant_spent` and changes nothing. A counted grant does not admit `tool.restore`
+or any `git` verb, none of which spends a use: such a git call is refused as `policy_denied`, and its receipt's policy reads `deny` from `counted_grant`, naming
 the grant. A decision consults an active grant before any policy row, so this holds where a policy
 row allows the verb too; revoking the counted grant leaves the policy row to decide.
 

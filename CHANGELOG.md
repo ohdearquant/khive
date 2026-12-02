@@ -120,12 +120,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the grant. A spent grant keeps status `granted` with `uses_left` 0. `tool.check` reports
   `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count. A grant
   decision sets the count: granting a denied request takes the `uses` that call passes, and a
-  grant without `uses` is uncounted; a granted or revoked request cannot be granted again. A
-  counted grant does not admit `tool.correct_source`, `tool.restore` or any `git` verb, none of
-  which spends a use: such a git
-  call is refused as `policy_denied`, and its receipt's policy reads `deny` from `counted_grant`,
-  naming the grant. A decision consults an active grant before any policy row, so this holds where
-  a policy row allows the verb too; revoking the counted grant leaves the policy row to decide.
+  grant without `uses` is uncounted; a granted or revoked request cannot be granted again.
+  `tool.correct_source` admitted by a counted grant spends one use in the transaction that changes
+  the source, so the use and the change commit together; a refused or unchanged correction spends
+  none, and a grant that is no longer live inside that transaction refuses it with `grant_spent`.
+  A counted grant does not admit `tool.restore` or any `git` verb, none of which spends a use: such
+  a git call is refused as `policy_denied`, and its receipt's policy reads `deny` from
+  `counted_grant`, naming the grant. A decision consults an active grant before any policy row, so
+  this holds where a policy row allows the verb too; revoking the counted grant leaves the policy
+  row to decide.
+- `KhiveRuntime::update_entity_if_unchanged_with_unit_check` runs one `UnitCheck` inside a guarded
+  entity update's transaction: one read built from the transaction's own clock, then at most one
+  update that must affect exactly one row. A check that refuses, or an update that misses its row,
+  rolls back the whole update, its companion statements and its events.
 - `kkernel db move-namespace --source <ns> --route <class>=<target>` moves records out of one
   namespace by a route map, where a class is `note:<kind>`, `entity:<kind>`, `edge`,
   `edge:<relation>`, `atom` or `domain`. It applies the map to each configured backend in turn, or
