@@ -1205,6 +1205,7 @@ mod catalog_tests {
     const WAIT: Duration = Duration::from_secs(10);
     const HEADING: &str = "\n\nVerbs registered on this server:\n";
     const COMPACT_HEADER: &str = "Compact catalog: each entry shows the first nonempty line of its description, shortened to at most 160 characters where marked with …; verb(help=true) returns the full text.";
+    const INDEX_HEADER: &str = "Index catalog: one row per pack with the number of verbs it serves here. verbs(pack=\"<pack>\") lists a pack's verbs with their descriptions; <verb>(help=true) returns one verb's full help.";
 
     #[derive(Clone, Copy, Debug)]
     enum Route {
@@ -1463,6 +1464,7 @@ mod catalog_tests {
                             None,
                             Some(CatalogVerbosity::Full),
                             Some(CatalogVerbosity::Compact),
+                            Some(CatalogVerbosity::Index),
                         ] {
                             let server = build(route, mode, config.clone(), &khive_cfg)
                                 .await
@@ -1505,6 +1507,39 @@ mod catalog_tests {
                         assert_eq!(observed.secondary_pools, usize::from(file_backed));
                         assert_eq!(verbs_result(&observed.verbs), verbs);
                         let tool = descriptor(&observed.listed);
+                        if *mode == Some(CatalogVerbosity::Index) {
+                            let (prefix, catalog) = tool["description"]
+                                .as_str()
+                                .unwrap()
+                                .split_once(HEADING)
+                                .unwrap();
+                            let (header, entries) = catalog.split_once('\n').unwrap();
+                            assert_eq!(
+                                header, INDEX_HEADER,
+                                "{route:?}: Index must reach the shared finalizer"
+                            );
+                            assert_eq!(prefix, full_prefix);
+                            assert_eq!(tool, descriptor(&observations[3].2.listed));
+                            let mut schema = tool.clone();
+                            schema.as_object_mut().unwrap().remove("description");
+                            let mut full_schema = full.clone();
+                            full_schema.as_object_mut().unwrap().remove("description");
+                            assert_eq!(schema, full_schema);
+                            let rows = verbs["pack_counts"]
+                                .as_object()
+                                .unwrap()
+                                .iter()
+                                .map(|(pack, count)| (pack, count.as_u64().unwrap()))
+                                .filter(|(_, count)| *count > 0)
+                                .map(|(pack, count)| {
+                                    let noun = if count == 1 { "verb" } else { "verbs" };
+                                    format!("{pack}: {count} {noun} — verbs(pack=\"{pack}\")")
+                                })
+                                .collect::<Vec<_>>();
+                            assert_eq!(rows.len(), 2, "{route:?}");
+                            assert_eq!(entries.lines().collect::<Vec<_>>(), rows, "{route:?}");
+                            continue;
+                        }
                         if *mode != Some(CatalogVerbosity::Compact) {
                             assert_eq!(
                                 tool, full,
