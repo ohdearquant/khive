@@ -1746,3 +1746,129 @@ Acceptance arms use a stand-in remote for all three cases:
 139. A rejection containing URL userinfo and the call's own credential as a bare string preserves
      the reason while removing both credentials from the response. The persisted receipt and logs contain neither
      credential nor the status line.
+
+## Amendment 27 (2026-12-01): merging a published base into a branch
+
+**Status**: Proposed (2026-12-01). The ADR's Accepted status and every amendment above stand unchanged
+except where this amendment names a sentence it replaces.
+
+### The gap
+
+A caller that works only through trees brings its base into a branch today by merging trees
+elsewhere, outside khive, and committing the result with `git.commit` and `merge_parent`
+(Amendment 14). A caller with no shell has nowhere to compute that merge except a hand procedure:
+copy each side into a scratch store, run a three-way merge there, take conflicting paths back one
+at a time, and commit what is left. Each step is a place to lose a hunk, and none of it is receipted.
+Git computes the same merge in the repository without a working tree (`merge-tree --write-tree`),
+so the surface can run it and record it in one call.
+
+### A27.1 What this replaces
+
+Three sentences kept local merge out of scope. For merging a published base into a branch, and for
+nothing else, this amendment replaces them:
+
+- "Known rough edges" above: "Local merge, rebase and tags stay out of scope, as in ADR-108." Merge
+  of a published base is now in scope through `git.merge`; rebase and tags stay out.
+- Amendment 14: "khive still runs no merge, rebase or conflict resolution." khive now runs a merge
+  through `git.merge`. It still runs no rebase and resolves no conflict: a conflicted merge writes
+  nothing and returns the conflicts to the caller.
+- ADR-108's phase note listing `git.merge` among verbs out of scope for that phase. `git.pull`,
+  `git.tag` and the other verbs that note lists stay out.
+
+### A27.2 The verb
+
+```
+git.merge(repo, branch, expected_head, base, message, session_id?)
+    -> {repo, sha, parent, merge_parent, tree, ref, receipt_id}
+```
+
+- `repo`, `branch` and `expected_head` follow `git.commit`'s tree form exactly: the allowlist row
+  must grant write and name the branch, `expected_head` is 40 hex and must equal the branch's
+  current head, and a mismatch refuses `expected_head_mismatch` before any merge is computed.
+- `base` is 40 hex and passes the same three checks as Amendment 14's `merge_parent`, in the same
+  order and with the same refusal codes: an existing commit object (`invalid_params`), the current
+  tip of a ref under `refs/remotes` (`merge_parent_unpublished`), and not already in the history of
+  `expected_head` (`merge_parent_already_merged`). A ref `git.fetch` writes for a pull request lives
+  outside `refs/remotes`, so a fork's head cannot enter as `base`, which keeps ADR-108's rule that
+  no branch is updated from a fork pull request without a human.
+- `message` is required and follows `git.commit`'s message rules.
+- `tool.check(actor, "git.merge")` is consulted before any git program runs. `git.merge` is a
+  write verb: ADR-108 Amendment 2 item 2 already gives write to a verb its table does not name, and
+  the implementation adds `git.merge` to that table's write list.
+- The merge is `merge-tree --write-tree -z <expected_head> <base>`, run in the repository with no
+  working tree, no index and no hooks. Exit 0 is a clean merge and its first record is the merged
+  tree.
+- A clean merge is committed with `commit-tree`, `expected_head` as the first parent and `base` as
+  the second, author and committer from the actor's row as `git.commit` derives them, and the branch
+  moves by the existing compare-and-swap with its receipt marker. The result has the shape of a
+  two-parent `git.commit` result, so `git.reconcile`, `git.push` and every reader of commit results
+  take it unchanged.
+- A clean merge is always recorded as a two-parent commit, never a fast-forward, including when
+  `expected_head` is an ancestor of `base`. The branch's first-parent line then shows each merge as
+  one step, as Amendment 14 records one.
+
+### A27.3 A conflicted merge
+
+Exit 1 from `merge-tree` is a conflicted merge. The call refuses `merge_conflict` with
+`domain_disposition: "not_committed"`: no commit is written and no ref moves. The tree objects
+`merge-tree` wrote are unreferenced and left to git's own collection.
+
+The refusal carries `conflicts`, one entry per conflicted path, each with the path and the conflict
+type git reports for it (content, add/add, modify/delete, rename and the others `merge-tree`
+names). The list is every conflicted path, never a prefix: no count cap and no byte cap applies,
+and if a transport limit ever forces one, the response says how many entries it holds and how many
+the merge produced. The caller resolves on its own side (Amendment 14's path stays available for
+that) or asks a human.
+
+Any other exit status, or output that does not parse, refuses `git_failed` with disposition
+`not_committed`: the ref move is the only write, and it has not run.
+
+### A27.4 Toolchain
+
+`merge-tree --write-tree` needs git 2.38 or later. The verb probes the configured program
+(Amendment 12) for the option before it computes anything, and a program without it refuses
+`unsupported_toolchain` with `toolchain.missing_capability: "merge-tree --write-tree"` in the
+receipt, as `git.push` refuses a program without `reflog write`. There is no fallback to a
+working-tree merge.
+
+### A27.5 Receipt
+
+The receipt has kind `git.merge` and carries the inputs (`branch`, `expected_head`, `base`), the
+policy decision id, and on success the new sha, tree and both parents. A conflict refusal records the
+count of conflicted paths and not the paths themselves, so a path name that reveals content stays
+in the response.
+
+### A27.6 What this does not do
+
+It resolves no conflict, takes no strategy or strategy option, merges exactly two heads, and
+never moves any ref except `branch`. It does not push. It adds no rebase, cherry-pick or tag.
+
+### Acceptance
+
+140. **Clean merge.** A base that touches files the branch does not: the new commit's parents read
+     `expected_head` then `base`, its tree equals the tree `git merge --no-ff` produces in a scratch
+     clone of the same two commits, the branch moves to it, and `git.reconcile` settles it by its
+     marker.
+141. **Conflict.** Both sides edit one line differently, one side deletes a file the other edits, and
+     both add one path with different content: the call refuses `merge_conflict` with
+     `not_committed`, the branch reads `expected_head`, and `conflicts` names the three paths with a
+     distinct type each. A second fixture with more conflicted paths than any page size used
+     elsewhere in the pack returns every one.
+142. **Published base only.** `base` as a local branch tip only, as a commit reachable from a
+     remote-tracking ref without being its tip, and as a ref `git.fetch` wrote for a pull request
+     each refuse `merge_parent_unpublished`, with every ref unchanged and no credential resolved.
+     `base` already in the history of `expected_head` refuses `merge_parent_already_merged`.
+143. **Fast-forward shape.** With `expected_head` an ancestor of `base`, the result is a two-parent
+     commit whose tree equals `base`'s tree.
+144. **Expected head.** A stale `expected_head` refuses `expected_head_mismatch` and `merge-tree`
+     never runs (a recording program wrapper sees no `merge-tree` argv).
+145. **Policy.** A `deny` row refuses before any git program runs; with the check removed (mutation
+     control) the same call merges.
+146. **Toolchain.** A program wrapper that answers `merge-tree -h` without `--write-tree` refuses
+     `unsupported_toolchain` naming the capability, with the branch unchanged and no process
+     environment modified.
+
+Mutation expectations, stated before running: treating exit 1 as clean turns 141 red, because the
+call then commits a tree holding conflict markers; dropping the remote-tracking tip check turns the
+first three cases of 142 red while 140 and 143 stay green; letting an ancestor `expected_head`
+fast-forward turns 143 red.
