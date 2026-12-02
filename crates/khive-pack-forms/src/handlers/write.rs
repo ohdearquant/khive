@@ -17,11 +17,12 @@ use super::params::{self, Args};
 use super::views::{field_reply, nearest};
 use super::Ctx;
 use crate::store::{
-    aliases, document_type_key, field_name_key, form_key, form_revision_entity_key, invalid,
-    is_general, is_system, known_as_of, known_as_pairs, known_as_value, label, lost_error, lost_on,
-    node_content_key, pending_premise, pending_premises, prop, prop_text, property_map, props,
-    quoted_names, scalar, staged_property_text, strings, type_of, wording_key, wordings, Graph,
-    Writes, GRAPH_RELATIONS, WORDING_KEY_PREFIX,
+    aliases, document_type_entity_key, document_type_key, field_name_key, form_key,
+    form_revision_entity_key, invalid, is_general, is_system, issuer_entity_key, known_as_of,
+    known_as_pairs, known_as_value, label, lost_error, lost_on, node_content_key, pending_premise,
+    pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
+    staged_property_text, strings, type_of, wording_key, wordings, Graph, Writes,
+    FORM_KEY_SEPARATOR, GRAPH_RELATIONS, WORDING_KEY_PREFIX,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -79,16 +80,22 @@ where
 /// what the last attempt lost on, and for a wording the wording and the
 /// field holding it where the caller may see it.
 async fn contended(ctx: &Ctx<'_>, lost: &str) -> RuntimeError {
+    let disclose = ctx
+        .registry
+        .allows_entity_key_disclosure(ctx.token, "concept");
+    // A row a write lost on is named by its entity id, which the caller sees only where it
+    // may see a wording holder's.
+    let lost = match lost.strip_prefix("entity ") {
+        Some(_) if !disclose => "an entity the write updates",
+        _ => lost,
+    };
     let mut pairs = vec![
         ("reason", "forms_write_contended".to_owned()),
         ("lost_on", lost.to_owned()),
     ];
     if let Some(wording) = lost.strip_prefix(WORDING_KEY_PREFIX) {
         pairs.push(("wording", wording.to_owned()));
-        if ctx
-            .registry
-            .allows_entity_key_disclosure(ctx.token, "concept")
-        {
+        if disclose {
             if let Ok(Some(holder)) = ctx
                 .runtime
                 .get_entity_by_key(ctx.token, "concept", lost)
@@ -105,28 +112,55 @@ async fn contended(ctx: &Ctx<'_>, lost: &str) -> RuntimeError {
     .into()
 }
 
-/// The entity other than `field` that keeps the claim on `wording` and no
-/// longer answers to it. A holder that answers to it was given the wording
-/// after this write read the namespace, so the write lost to that one and
-/// reads again.
+/// An entity other than the field being written that holds the claim on a
+/// wording.
+struct Holder {
+    entity: Entity,
+    /// Whether it answers to the wording. One that does not is a field that
+    /// keeps the claim on a former name.
+    answers: bool,
+}
+
+/// The entity other than `field` that holds the claim on `wording`. A field
+/// that answers to the wording but did not in `graph`, the namespace as this
+/// write read it, was given the wording after that read: the write lost to it
+/// and reads again. A holder that already answered to it as read, or that is
+/// no field, answers the same on any read, so it is returned.
 async fn wording_holder(
     ctx: &Ctx<'_>,
+    graph: &Graph,
     wording: &str,
     field: Option<Uuid>,
-) -> Result<Option<Entity>, RuntimeError> {
+) -> Result<Option<Holder>, RuntimeError> {
     let key = wording_key(wording);
+    let folded = normalize(wording);
     let holder = ctx
         .runtime
         .get_entity_by_key(ctx.token, "concept", &key)
         .await?
         .filter(|holder| Some(holder.id) != field);
-    match holder {
-        Some(holder) if wordings(&holder).contains(&normalize(wording)) => Err(lost_error(
-            &key,
-            "a field that answers to the wording holds its claim",
-        )),
-        other => Ok(other),
+    let Some(entity) = holder else {
+        return Ok(None);
+    };
+    if !wordings(&entity).contains(&folded) {
+        return Ok(Some(Holder {
+            entity,
+            answers: false,
+        }));
     }
+    let as_read = graph
+        .get(entity.id)
+        .is_some_and(|read| wordings(read).contains(&folded));
+    if as_read || type_of(&entity) != FIELD {
+        return Ok(Some(Holder {
+            entity,
+            answers: true,
+        }));
+    }
+    Err(lost_error(
+        &key,
+        "a field that answers to the wording holds its claim",
+    ))
 }
 
 fn holder_name(graph: &Graph, holder: &Entity) -> String {
@@ -135,19 +169,35 @@ fn holder_name(graph: &Graph, holder: &Entity) -> String {
         .map_or_else(|| holder.name.clone(), |field| field.name.clone())
 }
 
-/// Refuse `name` for a field other than `field` when another field keeps its
-/// claim but no longer answers to it: a wording that was one field's name is
-/// not given to another.
+/// The warning for an alias of `field` that `holder` keeps.
+fn alias_held_warning(graph: &Graph, alias: &str, holder: &Holder, field: &str) -> String {
+    let name = holder_name(graph, &holder.entity);
+    if holder.answers {
+        format!(
+            "\"{alias}\" already names \"{name}\", so it was not added as an alias of \"{field}\""
+        )
+    } else {
+        format!("\"{alias}\" was a name of field \"{name}\", so it was not added as an alias of \"{field}\"")
+    }
+}
+
+/// Refuse `name` for a field other than `field` when another entity holds its
+/// claim: one that answers to it, or a field that keeps a former name, which
+/// is not given to another.
 async fn refuse_former_name(
     ctx: &Ctx<'_>,
     graph: &Graph,
     name: &str,
     field: Option<Uuid>,
 ) -> Result<(), RuntimeError> {
-    match wording_holder(ctx, name, field).await? {
+    match wording_holder(ctx, graph, name, field).await? {
+        Some(holder) if holder.answers => Err(invalid(format!(
+            "field_name_taken: \"{name}\" already names \"{}\"",
+            holder_name(graph, &holder.entity)
+        ))),
         Some(holder) => Err(invalid(format!(
             "field_name_taken: \"{name}\" was a name of field \"{}\", which keeps it",
-            holder_name(graph, &holder)
+            holder_name(graph, &holder.entity)
         ))),
         None => Ok(()),
     }
@@ -165,12 +215,8 @@ async fn drop_claimed_aliases(
     let mut kept = Vec::new();
     for alias in std::mem::take(&mut spec.aliases) {
         if normalize(&alias) != name {
-            if let Some(holder) = wording_holder(ctx, &alias, None).await? {
-                warnings.push(format!(
-                    "\"{alias}\" was a name of field \"{}\", so it was not added as an alias of \"{}\"",
-                    holder_name(graph, &holder),
-                    spec.name
-                ));
+            if let Some(holder) = wording_holder(ctx, graph, &alias, None).await? {
+                warnings.push(alias_held_warning(graph, &alias, &holder, &spec.name));
                 continue;
             }
         }
@@ -860,7 +906,7 @@ fn check_replay_pending(key: &str, pending: &Value) -> Result<(), RuntimeError> 
 /// Whether `spec`, written `form_id` or `form_id@revision` as a relation names its target,
 /// names the form revision `form_id`@`revision`. The same reading as `Graph::find_form`.
 fn names_form(spec: &str, form_id: &str, revision: &str) -> bool {
-    match spec.rsplit_once('@') {
+    match spec.rsplit_once(FORM_KEY_SEPARATOR) {
         Some((id, rev)) => id == form_id && rev == revision,
         None => spec == form_id,
     }
@@ -1043,12 +1089,13 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;
     let source_sha256 = params::text(source, "sha256")?;
-    // `@` joins a form id to its revision in a form key and in every `form_id@revision` a
-    // caller writes, so an id or a revision holding one would read as another pair.
+    // The separator joins a form id to its revision in a form key and in every
+    // `form_id@revision` a caller writes, so an id or a revision holding one would read as
+    // another pair.
     for (name, value) in [("form_id", &form_id), ("revision", &revision)] {
-        if value.contains('@') {
+        if value.contains(FORM_KEY_SEPARATOR) {
             return Err(invalid(format!(
-                "form_key_separator: {name} \"{value}\" contains '@', which joins a form id to its revision"
+                "form_key_separator: {name} \"{value}\" contains '{FORM_KEY_SEPARATOR}', which joins a form id to its revision"
             )));
         }
     }
@@ -1110,7 +1157,10 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         let obj = params::entry(relation, "relation")?;
         let name = params::one_of(params::text(obj, "relation")?, "relation", &FORM_RELATIONS)?;
         let target = match params::opt_text(obj, "revision")? {
-            Some(revision) => format!("{}@{revision}", params::text(obj, "form")?),
+            Some(revision) => format!(
+                "{}{FORM_KEY_SEPARATOR}{revision}",
+                params::text(obj, "form")?
+            ),
             None => params::text(obj, "form")?,
         };
         let relation_kind = relation_named(&name)?;
@@ -1186,6 +1236,9 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         (None, Some(spec)) => {
             counts.document_types = 1;
             let id = writes.create_entity(DOCUMENT_TYPE, &spec.name, None, type_props(spec))?;
+            // A new type claims its id: a concurrent load that also found none
+            // loses the claim, reads again and links its form to this one.
+            writes.add_key(id, document_type_entity_key(&own_type));
             (id, false)
         }
         (None, None) => {
@@ -1200,6 +1253,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                     ("minted", json!(true)),
                 ]),
             )?;
+            writes.add_key(id, document_type_entity_key(&own_type));
             (id, true)
         }
     };
@@ -1222,12 +1276,15 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             Some(id) => id,
             None => {
                 counts.issuers += 1;
-                writes.create_entity(
+                let id = writes.create_entity(
                     FORM_ISSUER,
                     &name,
                     None,
                     map([("jurisdiction", json!(jurisdiction))]),
-                )?
+                )?;
+                // As a new document type claims its id, a new issuer claims its name.
+                writes.add_key(id, issuer_entity_key(&name));
+                id
             }
         };
         writes.link(issuer, EdgeRelation::Contains, form);
@@ -1432,12 +1489,10 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                 let mut added_aliases = new_aliases(&graph, existing, &mut spec, &mut warnings);
                 let mut kept_elsewhere = Vec::new();
                 for alias in &added_aliases {
-                    if let Some(holder) = wording_holder(ctx, alias, Some(existing.id)).await? {
-                        warnings.push(format!(
-                            "\"{alias}\" was a name of field \"{}\", so it was not added as an alias of \"{}\"",
-                            holder_name(&graph, &holder),
-                            existing.name
-                        ));
+                    if let Some(holder) =
+                        wording_holder(ctx, &graph, alias, Some(existing.id)).await?
+                    {
+                        warnings.push(alias_held_warning(&graph, alias, &holder, &existing.name));
                         kept_elsewhere.push(normalize(alias));
                     }
                 }
@@ -2058,12 +2113,8 @@ async fn bind_same(
         {
             continue;
         }
-        if let Some(holder) = wording_holder(ctx, wording, Some(field.id)).await? {
-            warnings.push(format!(
-                "\"{wording}\" was a name of field \"{}\", so it was not added as an alias of \"{}\"",
-                holder_name(graph, &holder),
-                field.name
-            ));
+        if let Some(holder) = wording_holder(ctx, graph, wording, Some(field.id)).await? {
+            warnings.push(alias_held_warning(graph, wording, &holder, &field.name));
             continue;
         }
         writes.add_key(field.id, wording_key(wording));
@@ -2510,7 +2561,11 @@ async fn split_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value,
         properties.insert("definition".to_owned(), json!(definition));
     }
     writes.update_entity(field, Some(&existing_name), None, Some(properties))?;
-    writes.add_key(field.id, wording_key(&existing_name));
+    // A name with no word in it folds to nothing and claims nothing, as for a
+    // new field.
+    if !existing_folded.is_empty() {
+        writes.add_key(field.id, wording_key(&existing_name));
+    }
 
     let (narrow, _) = stage_field(
         &mut writes,
@@ -2527,7 +2582,9 @@ async fn split_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value,
         },
     )?;
     writes.link(item.id, EdgeRelation::VariantOf, narrow);
-    writes.add_key(narrow, wording_key(&new_name));
+    if !new_folded.is_empty() {
+        writes.add_key(narrow, wording_key(&new_name));
+    }
     let mut warnings = Vec::new();
     let settled = settle_pending(
         &graph,
@@ -2604,6 +2661,11 @@ fn check_replay_key(
 
 /// forms.replay: rebuild an exported graph in one transaction.
 pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
+    attempts(ctx, |graph| replay_from(ctx, params.clone(), graph)).await
+}
+
+/// forms.replay against `graph`, the namespace as read before the write.
+async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     let format = params::text(doc, "format")?;
@@ -2616,7 +2678,6 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
     let edges = params::list(doc, "edges")?;
     let log = params::list(doc, "log")?;
 
-    let graph = Graph::load(ctx.runtime, ctx.token).await?;
     let present: HashSet<String> = graph.nodes().filter_map(|n| graph.key(n.id)).collect();
 
     let mut ids: HashMap<String, Uuid> = HashMap::new();
@@ -2641,6 +2702,8 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
     let mut writes = Writes::new(ctx.token);
     let mut fields = HashMap::new();
     let mut field_values = Vec::new();
+    // The field of the document that answers to each folded wording.
+    let mut wording_fields: HashMap<String, String> = HashMap::new();
     for node in nodes {
         let node = params::entry(node, "node")?;
         let key = node
@@ -2676,6 +2739,25 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
                 writes.add_key(id, field_name_key(&vocabulary, &name));
             }
         }
+        // A field claims its name and each alias, as forms.load claims them, and
+        // a general field claims none.
+        let general = properties.get("general").and_then(Value::as_bool) == Some(true);
+        if entity_type == FIELD && !general {
+            let aliases = strings(properties.get("aliases"));
+            let mut seen = HashSet::new();
+            for wording in std::iter::once(&name).chain(&aliases) {
+                let folded = normalize(wording);
+                if folded.is_empty() || !seen.insert(folded.clone()) {
+                    continue;
+                }
+                if let Some(other) = wording_fields.insert(folded, name.clone()) {
+                    return Err(invalid(format!(
+                        "replay_wording_shared: fields \"{other}\" and \"{name}\" of the document both answer to \"{wording}\", nothing was written"
+                    )));
+                }
+                writes.add_key(id, wording_key(wording));
+            }
+        }
         let properties = property_map(properties)?;
         if entity_type != FIELD_VALUE {
             check_replay_key(
@@ -2689,6 +2771,15 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
                 ),
             )?;
         }
+        // A document type and an issuer claim what identifies them, as forms.load claims them.
+        let identity_claim = match entity_type.as_str() {
+            DOCUMENT_TYPE => properties
+                .get("document_type_id")
+                .and_then(staged_property_text)
+                .map(|type_id| document_type_entity_key(&type_id)),
+            FORM_ISSUER => Some(issuer_entity_key(&name)),
+            _ => None,
+        };
         writes.create_entity_with_id(
             id,
             &entity_type,
@@ -2696,6 +2787,9 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
             params::opt_text(node, "description")?.as_deref(),
             properties,
         );
+        if let Some(claim) = identity_claim {
+            writes.add_key(id, claim);
+        }
         match entity_type.as_str() {
             FORM => writes.add_key(id, form_revision_entity_key(&key)?),
             FIELD => {
@@ -2746,6 +2840,16 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
                 .collect::<Vec<_>>()
                 .join(", ")
         )));
+    }
+    // A replayed field claims its wordings, and a field already here may answer
+    // to one of them or keep it as a former name.
+    if !fields.is_empty() {
+        let held = graph.of_type(FIELD).len();
+        if held > 0 {
+            return Err(invalid(format!(
+                "replay_namespace_holds_fields: the namespace holds {held} field(s); forms.replay writes fields only into a namespace that holds none, nothing was written"
+            )));
+        }
     }
     for entry in log {
         let entry = params::entry(entry, "log entry")?;

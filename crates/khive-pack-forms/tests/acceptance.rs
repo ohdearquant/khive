@@ -1407,6 +1407,42 @@ async fn an_exclusive_field_with_more_values_than_the_cap_is_refused() {
     );
 }
 
+/// A form whose key reads `form:BRANCH-48@exclusive` loads, reads, exports and replays: no
+/// part of the store takes its key or its items' keys for a secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_keyed_branch_48_at_exclusive_loads_and_replays() {
+    let store = Store::new();
+    let mut document = branch_document(2, true);
+    document["form_id"] = json!("BRANCH-48");
+    document["revision"] = json!("exclusive");
+    let loaded = store
+        .call("forms.load", json!({"document": document}))
+        .await;
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    let read = store
+        .call(
+            "forms.neighbourhood",
+            json!({"node": "BRANCH-48@exclusive"}),
+        )
+        .await;
+    assert!(
+        read.to_string().contains("form:BRANCH-48@exclusive"),
+        "{read}"
+    );
+    let exported = store.call("forms.export", json!({})).await;
+    assert!(
+        exported
+            .to_string()
+            .contains("\"form:BRANCH-48@exclusive\""),
+        "{exported}"
+    );
+    let empty = Store::new();
+    empty
+        .call("forms.replay", json!({"document": exported.clone()}))
+        .await;
+    assert_eq!(empty.call("forms.export", json!({})).await, exported);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reused_exclusive_field_links_its_new_values_to_the_old() {
     let store = Store::new();

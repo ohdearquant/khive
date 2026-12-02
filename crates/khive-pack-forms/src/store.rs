@@ -154,9 +154,13 @@ pub(crate) fn pending_premise(field: &str, value: Option<&str>) -> Value {
     }
 }
 
+/// What joins a form id to its revision in a form key and in every
+/// `form_id@revision` a caller writes.
+pub(crate) const FORM_KEY_SEPARATOR: char = '@';
+
 /// The content key of one form revision.
 pub(crate) fn form_key(form_id: &str, revision: &str) -> String {
-    format!("form:{form_id}@{revision}")
+    format!("form:{form_id}{FORM_KEY_SEPARATOR}{revision}")
 }
 
 /// The ADR-221 claim for a form's checked content key.
@@ -165,6 +169,17 @@ pub(crate) fn form_revision_entity_key(key: &str) -> Result<String, RuntimeError
         .strip_prefix("form:")
         .ok_or_else(|| invalid(format!("{key:?} is not a form revision key")))?;
     Ok(format!("forms/form/{revision}"))
+}
+
+/// The ADR-221 claim a document type holds on the id its documents give it,
+/// so that two loads that read the namespace at once make it once.
+pub(crate) fn document_type_entity_key(document_type_id: &str) -> String {
+    format!("forms/document_type/{document_type_id}")
+}
+
+/// The ADR-221 claim an issuer holds on its folded name, for the same reason.
+pub(crate) fn issuer_entity_key(name: &str) -> String {
+    format!("forms/issuer/{}", normalize(name))
 }
 
 /// The content key of one document type.
@@ -494,7 +509,7 @@ impl Graph {
                 .filter(|e| type_of(e) == FORM)
                 .ok_or_else(|| invalid(format!("no form has id {spec}")));
         }
-        let (form_id, revision) = match spec.rsplit_once('@') {
+        let (form_id, revision) = match spec.rsplit_once(FORM_KEY_SEPARATOR) {
             Some((form_id, revision)) => (form_id, Some(revision)),
             None => (spec, None),
         };

@@ -193,6 +193,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `when` and the fact terms of that alternative that do not hold because no fact is held for the
   unit (`absent`, each `{field, slot?}`). An alternative missing no fact is kept with `absent: []`
   (#7042).
+- `operation.frontier` names, as the evidence of a step term, the first live act of the unit in the
+  order records apply, the act `operation.check` already used. It named an act naming no identity
+  ahead of an earlier act naming the unit for a slot that does not repeat, and the lowest sequence
+  for a unit with no identity. Which units are done is unchanged (#7078).
 - The default Agent JSON display of `memory.recall` shows each hit as `id`, `full_id`, `content`,
   `name` and `score`, with `source_id`, `breakdown`, `degraded`, `degraded_reason` and `truncated`
   when present. The other row keys, such as `rank_score`, stay in the value a chain reads through
@@ -272,6 +276,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers as a later call would. A wording whose claim another field keeps is not added as an
   alias, with a warning. Fields written before this release hold no claim and are still refused
   by the check on the namespace as read (#6863).
+- Concurrent `forms.load` calls create at most one document type per `document_type_id` and at
+  most one issuer per folded name in a namespace. A new document type claims
+  `forms/document_type/<document_type_id>` and a new issuer claims `forms/issuer/<folded name>`,
+  also when `forms.replay` rebuilds one; a load that loses a claim writes nothing, reads the
+  namespace again and links its form to the one that won. A document type or issuer written before
+  this release holds no claim; a load still finds it by reading the namespace (#7102).
+- `forms.replay` claims the name and each alias of every field it rebuilds, as `forms.load` does.
+  It writes fields only into a namespace that holds none, refusing as
+  `replay_namespace_holds_fields`, and refuses a document in which two fields answer to one wording
+  as `replay_wording_shared`. A refused replay writes nothing (#7095).
+- A forms write refuses at once, as `field_name_taken`, a wording whose claim an entity other than
+  a field holds, or a field that already answered to it when the write read the namespace, and
+  drops such a wording as an alias with a warning, where it read the namespace again three times
+  and answered `forms_write_contended`. `forms_write_contended` names a row the write lost on by its
+  entity id only to a caller that may see a wording's holder, and `forms.split` claims no wording
+  for a name that folds to nothing (#7095).
 - Concurrent `forms.same` and `forms.split` calls bind an item to at most one field. Every bind
   writes the item, recording the verb as `bound_by`, against the values it was read with, so a
   call that read the item before another bound it writes nothing and then answers
