@@ -87,6 +87,14 @@ arguments!(UpdateRef {
     reason,
     session_id
 });
+arguments!(Merge {
+    repo,
+    branch,
+    expected_head,
+    base,
+    message,
+    session_id
+});
 arguments!(BranchDelete {
     repo,
     name,
@@ -108,6 +116,7 @@ arguments!(PrOpen {
     title,
     body,
     expected_head,
+    draft,
     session_id
 });
 arguments!(PrReview {
@@ -141,6 +150,12 @@ arguments!(PrEdit {
     session_id
 });
 arguments!(PrClose {
+    repo,
+    number,
+    expected_head,
+    session_id
+});
+arguments!(PrReady {
     repo,
     number,
     expected_head,
@@ -213,6 +228,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.commit" => decode::<Commit>(verb, params),
         "git.branch" => decode::<Branch>(verb, params),
         "git.update_ref" => decode::<UpdateRef>(verb, params),
+        "git.merge" => decode::<Merge>(verb, params),
         "git.branch_delete" => decode::<BranchDelete>(verb, params),
         "git.push" => decode::<Push>(verb, params),
         "git.pr_open" => decode::<PrOpen>(verb, params),
@@ -225,6 +241,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.check_log" => decode::<CheckLog>(verb, params),
         "git.pr_edit" => decode::<PrEdit>(verb, params),
         "git.pr_close" => decode::<PrClose>(verb, params),
+        "git.pr_ready" => decode::<PrReady>(verb, params),
         "git.fetch" => decode::<Fetch>(verb, params),
         "git.init" => decode::<Init>(verb, params),
         "git.checkout" => decode::<Checkout>(verb, params),

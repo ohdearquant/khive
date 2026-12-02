@@ -55,6 +55,20 @@ pub(crate) const BRANCH_DELETE: HandlerDef = HandlerDef {
         SESSION,
     ],
 };
+pub(crate) const MERGE: HandlerDef = HandlerDef {
+    name: "git.merge",
+    description: "Merge a published base into a branch in the repository, with no working tree, index or hook: merge-tree computes the merge, a clean one is committed with expected_head as the first parent and base as the second, author and committer from the actor's row as a tree commit takes them, and the branch moves by an exact expected-head compare. A clean merge is always a two-parent commit, never a fast-forward. A conflicted merge writes no commit and moves no ref: it refuses merge_conflict, and the refusal's detail is a JSON object with count and conflicts, every conflicted path with its type, never a prefix. Attributes are read from expected_head's tree and the repository's info/attributes; the built-in text, binary and union drivers apply, a driver the repository's config defines never runs and leaves its paths conflicted, and rename detection follows the repository's own merge config. base must be an existing commit, the current tip of a remote-tracking ref (merge_parent_unpublished otherwise) and not already in expected_head's history (merge_parent_already_merged). A git without merge-tree --write-tree or --attr-source refuses unsupported_toolchain naming the capability. Returns sha, parent, merge_parent, git_tree (git's tree object id), ref and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[
+        REPO,
+        param("branch", true, "Branch to merge into; the configured git-write branch allowlist applies."),
+        param("expected_head", true, "Required 40-hex current head of branch. A mismatch refuses expected_head_mismatch before any merge is computed."),
+        param("base", true, "Required 40-hex commit to merge in: the current tip of a remote-tracking ref, not already in expected_head's history."),
+        param("message", true, "Commit message of the merge commit, under git.commit's message rules."),
+        SESSION,
+    ],
+};
 const REPO: ParamDef = param(
     "repo",
     true,

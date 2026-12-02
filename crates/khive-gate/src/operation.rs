@@ -5,7 +5,7 @@
 
 /// Revision of the reviewed classification contract, included in policy identity.
 /// Bump whenever a classification or the allowed-read contract changes.
-pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v40";
+pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v41";
 
 /// Strongest caller-requested effect of a reviewed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,11 +142,13 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("git.issue", OperationAccess::Read),
     ("git.issue_list", OperationAccess::Read),
     ("git.log", OperationAccess::Read),
+    ("git.merge", OperationAccess::Write),
     ("git.pr_close", OperationAccess::Write),
     ("git.pr_edit", OperationAccess::Write),
     ("git.pr_list", OperationAccess::Read),
     ("git.pr_merge", OperationAccess::Write),
     ("git.pr_open", OperationAccess::Write),
+    ("git.pr_ready", OperationAccess::Write),
     ("git.pr_review", OperationAccess::Write),
     ("git.pr_state", OperationAccess::Read),
     ("git.push", OperationAccess::Write),

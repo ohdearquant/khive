@@ -66,7 +66,7 @@ pub(crate) const FETCH: HandlerDef = HandlerDef {
 
 pub(crate) const PR_OPEN: HandlerDef = HandlerDef {
     name: "git.pr_open",
-    description: "Open a pull request after checking configured slug, visibility and exact platform head. Local mappings refuse remote_scheme before resolving credentials; PR verbs require HTTPS. Uses the dispatching actor credential: [git_write] actors.<actor>.credential_ref is resolved through credential_resolver (by default the login keychain item with that service name), never stored, and an unmapped actor or a failed resolver refuses actor_unmapped before any network call. The resolved token must belong to the actor configured platform_identity or the act refuses platform_identity_mismatch. Returns number, url, head_sha and receipt_id.",
+    description: "Open a pull request after checking configured slug, visibility and exact platform head. Local mappings refuse remote_scheme before resolving credentials; PR verbs require HTTPS. Uses the dispatching actor credential: [git_write] actors.<actor>.credential_ref is resolved through credential_resolver (by default the login keychain item with that service name), never stored, and an unmapped actor or a failed resolver refuses actor_unmapped before any network call. The resolved token must belong to the actor configured platform_identity or the act refuses platform_identity_mismatch. With draft true the pull request opens as a draft; the reply must report the draft state asked for, or the receipt stays unknown with remote_response. Returns number, url, head_sha, draft and receipt_id.",
     visibility: Visibility::Verb,
     category: VerbCategory::Commissive,
     params: &[
@@ -76,6 +76,7 @@ pub(crate) const PR_OPEN: HandlerDef = HandlerDef {
         p("title", "string", true, "Pull request title."),
         BODY,
         HEAD,
+        p("draft", "boolean", false, "Open the pull request as a draft; defaults to false. Null and non-booleans are invalid_params; false and omission send the same request."),
         SESSION,
     ],
 };
@@ -129,6 +130,14 @@ pub(crate) const PR_EDIT: HandlerDef = HandlerDef {
 pub(crate) const PR_CLOSE: HandlerDef = HandlerDef {
     name: "git.pr_close",
     description: "Close an open pull request without merging it, bound to expected_head. A closed or merged pull request refuses pull_request_closed. The caller must have opened the pull request (the same platform account, or a git.pr_open receipt of this actor or credential reference); anyone else needs git.pr_close.others, and without it the act refuses not_opener before any platform write. The head branch is left in place. Local mappings refuse remote_scheme before any credential read; PR verbs require HTTPS. The reply must show the pull request closed, unmerged and at the expected head, or the receipt stays unknown, and git.reconcile leaves it unknown. Returns number, head_sha, state, authority and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[REPO, NUMBER, HEAD, SESSION],
+};
+
+pub(crate) const PR_READY: HandlerDef = HandlerDef {
+    name: "git.pr_ready",
+    description: "Mark an open draft pull request ready for review, bound to expected_head. A pull request that is not a draft refuses pull_request_not_draft and a closed or merged one refuses pull_request_closed, each before any write. The caller must have opened the pull request (the same platform account, or a git.pr_open receipt of this actor or credential reference); anyone else needs git.pr_ready.others, and without it the act refuses not_opener before any platform write. The write is one fixed GraphQL mutation whose only variable is the node id from the pack's own read. The reply must show the same pull request ready at the expected head, or the receipt stays unknown, and git.reconcile leaves it unknown. Local mappings refuse remote_scheme before any credential read; PR verbs require HTTPS. Returns number, head_sha, draft, authority and receipt_id.",
     visibility: Visibility::Verb,
     category: VerbCategory::Commissive,
     params: &[REPO, NUMBER, HEAD, SESSION],

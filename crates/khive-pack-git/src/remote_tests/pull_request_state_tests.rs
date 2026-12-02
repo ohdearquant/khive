@@ -32,6 +32,7 @@ async fn remote_pr_state_reports_the_platform_rows_and_writes_nothing() {
             state_check_run("lint", "completed", json!("failure")),
             state_check_run("bench", "in_progress", Value::Null),
         ];
+        s.check_runs[0]["completed_at"] = json!("2026-11-21T15:09:00Z");
         s.combined = json!({"state":"success","total_count":1,
             "statuses":[{"context":"deploy/preview","state":"success","updated_at":"2026-11-21T15:01:00Z"}]});
         let pr = s.prs.get_mut(&n).unwrap();
@@ -85,6 +86,15 @@ async fn remote_pr_state_reports_the_platform_rows_and_writes_nothing() {
     assert_eq!(state["checks"]["runs"][0]["suite_id"], 11);
     assert_eq!(state["checks"]["runs"][2]["status"], "in_progress");
     assert_eq!(state["checks"]["runs"][2]["conclusion"], Value::Null);
+    assert_eq!(
+        state["checks"]["runs"][0]["started_at"],
+        "2026-11-21T15:00:00Z"
+    );
+    assert_eq!(
+        state["checks"]["runs"][0]["completed_at"],
+        "2026-11-21T15:09:00Z"
+    );
+    assert_eq!(state["checks"]["runs"][2]["completed_at"], Value::Null);
     assert_eq!(state["statuses"]["state"], "success");
     assert_eq!(state["statuses"]["total"], 1);
     assert_eq!(state["statuses"]["contexts"][0]["context"], "deploy/preview");
