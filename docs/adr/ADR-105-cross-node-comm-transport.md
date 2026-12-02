@@ -1715,8 +1715,11 @@ a pack from claiming the authority before the host does.
    runtime they hand to a pack factory before the first factory runs, and drop it; a runtime whose
    authority is already claimed is skipped. A claim succeeds once per runtime instance, so a
    dropped claim leaves that instance without an ingress authority for its lifetime.
-   `run_with_registrations` claims first, after runtime construction and before pack loading, and
-   keeps the value. Every other boot path (one-shot commands, the local fallback of `kkernel exec`,
+   `run_with_registrations` claims first, after runtime construction and before pack loading, on
+   every runtime an ingress registration acts on, and keeps each value. On a single-backend boot
+   that is the one runtime; on a multi-backend boot it is the per-pack runtime the comm pack is
+   bound to, taken from the same runtimes map the loading path receives, so the claim lands on the
+   runtime that change 7 and acceptance arm 7 name. Every other boot path (one-shot commands, the local fallback of `kkernel exec`,
    and the multi-backend path of `kkernel mcp`, which takes no registrations) leaves its runtimes
    unable to ingest without a change of its own. Composition-root code that builds a comm pack
    outside both loading paths is inside the trust boundary of item 7 of the 2026-10-30 amendment.
