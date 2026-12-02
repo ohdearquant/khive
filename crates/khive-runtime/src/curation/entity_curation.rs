@@ -673,6 +673,39 @@ impl KhiveRuntime {
         remove_properties: &[&str],
         required_event: Option<khive_storage::Event>,
     ) -> RuntimeResult<(Entity, crate::retrieval::EmbeddingTruncationReport)> {
+        let (entity, report) = self
+            .update_entity_if_unchanged_with_unit_writes(
+                token,
+                expected,
+                patch,
+                remove_properties,
+                required_event.into_iter().collect(),
+                Vec::new(),
+            )
+            .await?;
+        report.into_legacy(entity)
+    }
+
+    /// Apply a guarded admin patch with required events and guarded companion
+    /// statements in one writer transaction.
+    ///
+    /// The replacement, every companion and every event commit together or not
+    /// at all. Companions run after the replacement and before the events, each
+    /// checked against its own guard; a companion whose affected-row count
+    /// misses its guard refuses the unit as a conflict naming the companion's
+    /// label. The token stamps each event's namespace, actor and operation.
+    /// A patch that changes nothing appends no event, and refuses when it
+    /// carries companions, because they describe a change that did not happen.
+    /// Post-commit index work is reported and never undoes the commit.
+    pub async fn update_entity_if_unchanged_with_unit_writes(
+        &self,
+        token: &NamespaceToken,
+        expected: &Entity,
+        patch: EntityPatch,
+        remove_properties: &[&str],
+        required_events: Vec<khive_storage::Event>,
+        companions: Vec<crate::atomic_plan::PlanStatement>,
+    ) -> RuntimeResult<(Entity, EntityUpdateReport)> {
         let (
             mut entity,
             mut reindex_required,
@@ -702,26 +735,33 @@ impl KhiveRuntime {
             changed_fields.push("aliases");
         }
         if changed_fields.is_empty() {
+            if !companions.is_empty() {
+                return Err(RuntimeError::InvalidInput(
+                    "guarded companion writes require a change to the entity".into(),
+                ));
+            }
             return Ok((
                 entity,
-                crate::retrieval::EmbeddingTruncationReport::default(),
+                EntityUpdateReport::complete(
+                    crate::retrieval::EmbeddingTruncationReport::default(),
+                    false,
+                ),
             ));
         }
-        let (entity, report) = self
-            .persist_prepared_entity_update_with_required_event(
-                token,
-                entity,
-                reindex_required,
-                changed_fields,
-                expected_updated_at,
-                expected_deleted_at,
-                None,
-                required_event,
-                alias_statements,
-                Some(expected.name.clone()),
-            )
-            .await?;
-        report.into_legacy(entity)
+        self.persist_prepared_entity_update_with_required_event(
+            token,
+            entity,
+            reindex_required,
+            changed_fields,
+            expected_updated_at,
+            expected_deleted_at,
+            None,
+            required_events,
+            companions,
+            alias_statements,
+            Some(expected.name.clone()),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -745,7 +785,8 @@ impl KhiveRuntime {
             expected_updated_at,
             expected_deleted_at,
             expected_version,
-            None,
+            Vec::new(),
+            Vec::new(),
             alias_statements,
             previous_name,
         )
@@ -762,7 +803,8 @@ impl KhiveRuntime {
         expected_updated_at: i64,
         expected_deleted_at: Option<i64>,
         expected_version: Option<i64>,
-        required_event: Option<khive_storage::Event>,
+        required_events: Vec<khive_storage::Event>,
+        companions: Vec<crate::atomic_plan::PlanStatement>,
         alias_statements: Vec<khive_storage::types::SqlStatement>,
         previous_name: Option<String>,
     ) -> RuntimeResult<(Entity, EntityUpdateReport)> {
@@ -797,7 +839,12 @@ impl KhiveRuntime {
         statements.extend(crate::operations::unguarded_alias_statements(
             alias_statements,
         ));
-        if let Some(event) = required_event {
+        let companion_labels: Vec<String> = companions
+            .iter()
+            .filter_map(|companion| companion.statement.label.clone())
+            .collect();
+        statements.extend(companions);
+        for event in required_events {
             let event = EventAttribution::from_token(token).stamp(event);
             statements.extend(
                 khive_db::stores::event::event_insert_statements(&event)
@@ -876,6 +923,18 @@ impl KhiveRuntime {
             }
             Ok(PreparedAtomicOutcome::RolledBack(AtomicOpFailure::EntityConflict(conflict))) => {
                 return Err(conflict.into_error().into());
+            }
+            Ok(PreparedAtomicOutcome::RolledBack(AtomicOpFailure::GuardFailed {
+                statement_label: Some(label),
+                expected,
+                observed,
+            })) if companion_labels.contains(&label) => {
+                return Err(RuntimeError::Khive(khive_types::KhiveError::conflict(
+                    format!(
+                        "{label} affected {observed} rows where {expected:?} was prepared; \
+                         the rows it covers changed after they were read; retry with fresh state"
+                    ),
+                )));
             }
             Ok(PreparedAtomicOutcome::RolledBack(AtomicOpFailure::GuardFailed { .. })) => {
                 return Err(stale_entity_snapshot_error(id));

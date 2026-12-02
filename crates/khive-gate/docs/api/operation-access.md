@@ -161,6 +161,10 @@ Revision `domain-effects-v41` classifies `git.merge` and `git.pr_ready` as
 `Write`. `git.merge` writes a merge commit and moves a local branch to it, and
 `git.pr_ready` marks a draft pull request ready for review on the platform.
 
+Revision `domain-effects-v42` classifies `tool.correct_source` as `Write`: it
+replaces one registry row's source and retires that name's exact `allow`
+policies in one transaction.
+
 | Exact name                        | Access | Surface    | Registration                                                                                            |
 | --------------------------------- | ------ | ---------- | ------------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs#L101)                              |
@@ -388,6 +392,7 @@ Revision `domain-effects-v41` classifies `git.merge` and `git.pr_ready` as
 | `telemetry.emit`                  | Write  | Verb       | [khive-pack-telemetry/src/pack.rs](../../../khive-pack-telemetry/src/pack.rs#L18)                       |
 | `telemetry.read`                  | Read   | Verb       | [khive-pack-telemetry/src/pack.rs](../../../khive-pack-telemetry/src/pack.rs#L60)                       |
 | `tool.check`                      | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L186)                              |
+| `tool.correct_source`             | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                                   |
 | `tool.deny`                       | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L219)                              |
 | `tool.describe`                   | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L167)                              |
 | `tool.grant`                      | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L207)                              |
