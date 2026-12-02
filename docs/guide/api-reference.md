@@ -4086,7 +4086,8 @@ run is refused with `grant_spent`, naming the grant, and is not decided again. A
 status `granted` with `uses_left` 0. `tool.deny` and `tool.revoke` keep the count. A counted grant
 does not admit `tool.correct_source` or any `git` verb, none of which spends a use: such a git call
 is refused as `policy_denied`, and its receipt's policy reads `deny` from `counted_grant`, naming
-the grant.
+the grant. A decision consults an active grant before any policy row, so this holds where a policy
+row allows the verb too; revoking the counted grant leaves the policy row to decide.
 
 Approval of a registered name stores `registry_id` and `definition_digest`, pinning
 the current `source`, `side_effect`, `trust`, and `schema`. An active grant must

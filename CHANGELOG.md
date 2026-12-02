@@ -73,7 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count. A counted grant
   does not admit `tool.correct_source` or any `git` verb, none of which spends a use: such a git
   call is refused as `policy_denied`, and its receipt's policy reads `deny` from `counted_grant`,
-  naming the grant.
+  naming the grant. A decision consults an active grant before any policy row, so this holds where
+  a policy row allows the verb too; revoking the counted grant leaves the policy row to decide.
 
 ### Changed
 

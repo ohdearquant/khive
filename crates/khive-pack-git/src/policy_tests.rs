@@ -220,6 +220,128 @@ async fn a_counted_grant_does_not_admit_a_git_verb() {
     }
 }
 
+/// A decision consults an active grant before any policy row, so a counted grant on a git verb
+/// refuses that verb even where a policy row allows it. Revoking the grant (control) leaves the
+/// policy row deciding, and the same call is admitted on it.
+#[tokio::test]
+async fn a_counted_grant_refuses_a_git_verb_a_policy_allows_until_it_is_revoked() {
+    let directory = tempfile::tempdir().expect("repo directory");
+    let repo = std::fs::canonicalize(directory.path()).expect("canonical directory");
+    let actor = format!("counted-over-policy:{}", uuid::Uuid::new_v4());
+    let rt = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        git_write: GitWriteSectionConfig {
+            allowed: vec![GitWriteEntryConfig {
+                repo: repo.display().to_string(),
+                branches: vec!["*".into()],
+                access: Default::default(),
+            }],
+            ..Default::default()
+        },
+        ..RuntimeConfig::no_embeddings()
+    })
+    .expect("runtime");
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_actor_id(Some(actor.clone()));
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(ToolPack::new(rt.clone()));
+    builder.register(GitPack::new(rt.clone()));
+    builder.with_runtime_event_store(&rt).expect("audit store");
+    let registry = builder.build().expect("registry");
+    registry.apply_schema_plans(rt.backend());
+    rt.install_edge_rules(registry.all_edge_rules());
+    let owner = || {
+        Some(khive_runtime::RequestIdentity {
+            namespace: "local".into(),
+            actor_id: Some("owner:ops".into()),
+            ..Default::default()
+        })
+    };
+
+    // The request is filed while nothing allows the verb; tool.request files none once a
+    // policy allows it. The allow policy is written after the grant.
+    let requested = registry
+        .dispatch(
+            "tool.request",
+            json!({"tool":"git.reconcile","actor":actor}),
+        )
+        .await
+        .expect("grant request");
+    let grant_id = requested["request_id"]
+        .as_str()
+        .expect("request id")
+        .to_string();
+    registry
+        .dispatch_with_identity("tool.grant", json!({"id":grant_id,"uses":1}), owner())
+        .await
+        .expect("grant decided by a second actor");
+    let policy = registry
+        .dispatch(
+            "tool.policy",
+            json!({"actor":actor,"tool":"git.reconcile","decision":"allow"}),
+        )
+        .await
+        .expect("allow policy");
+    let policy_id = policy["policy"]["id"]
+        .as_str()
+        .expect("stored policy id")
+        .to_string();
+
+    let reconcile = || async {
+        let prior = Receipt::new(
+            "local",
+            &actor,
+            "git.commit",
+            repo.to_str().unwrap(),
+            json!({}),
+            json!({"decision":"allow","source":"git_write.allowed","id":0}),
+            Value::Null,
+        );
+        receipts::insert(&rt, &prior)
+            .await
+            .expect("unknown prior intent");
+        registry
+            .dispatch("git.reconcile", json!({"receipt":prior.id}))
+            .await
+    };
+
+    let error = reconcile()
+        .await
+        .expect_err("the counted grant decides over the policy")
+        .to_string();
+    assert!(error.contains("policy_denied"), "{error}");
+    let id: String = error
+        .split("receipt_id=")
+        .nth(1)
+        .expect("receipt id in refusal")
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
+        .collect();
+    let stored = receipts::load_owned(&rt, "local", &actor, &id)
+        .await
+        .expect("durable decision");
+    assert_eq!(
+        stored.policy,
+        json!({"decision":"deny","source":"counted_grant","id":grant_id})
+    );
+
+    registry
+        .dispatch_with_identity("tool.revoke", json!({"id":grant_id}), owner())
+        .await
+        .expect("grant revoked by a second actor");
+    let admitted = reconcile()
+        .await
+        .expect("the policy admits once the grant is revoked");
+    let id = admitted["receipt_id"].as_str().expect("receipt id");
+    let stored = receipts::load_owned(&rt, "local", &actor, id)
+        .await
+        .expect("durable decision");
+    assert_eq!(
+        stored.policy,
+        json!({"decision":"allow","source":"policy","id":policy_id})
+    );
+}
+
 /// ADR-108 Amendment 2: `git.gates` answers on a read entry and names its access, and a
 /// write verb is refused at the allowlist with no policy decision. The same call on a write
 /// entry (control) passes the allowlist and the policy and stops at the repository mapping,
