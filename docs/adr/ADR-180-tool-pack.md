@@ -1125,7 +1125,10 @@ such as a single call.
 
    This unit is a new `atomic_unit` caller, and the implementation adds it to ADR-091's write-transaction audit
    table. `exec.run` also runs on a decision, so it consumes a use from a counted grant the same way before it
-   starts the sandbox; without that, a grant of one use would allow any number of runs. It consumes after its
+   starts the sandbox; without that, a grant of one use would allow any number of runs. `tool.correct_source` and
+   `tool.restore` spend a use the same way, inside their own write transactions
+   ([Amendment 13](#amendment-13-2026-12-01-correcting-a-source-in-place-and-restoring-a-retired-registration),
+   Who is authorized). It consumes after its
    pre-launch checks pass (the policy decision, Amendment 8 item 4's program checks and ADR-181's other preflight
    checks), so a run refused before launch spends no use, and a run that starts and then fails does not return it. `tool.check` reports
    `uses_left` for a counted grant and consumes nothing. Argument-bound grants, the other form #6606 names, are not
@@ -1727,6 +1730,26 @@ Both verbs admit a call on two conditions, checked before any row is changed:
    because an actor can write a policy that allows itself. A refusal carries the decision object
    `{decision, source, id}`, so the caller can file `tool.request` for the verb.
 
+**A counted grant is spent by the call it admits.** When counted grants exist ([Amendment 9](#amendment-9-2026-11-14-toolcall-runs-a-registered-tool-and-an-mcp-source-runs-only-through-a-mount)
+item 7, proposed), a `tool.correct_source` or `tool.restore` admitted by a counted grant consumes one
+use from the grant that admitted it. The use is spent in the verb's own write transaction, through
+the by-id entry on that transaction's writer as Amendment 9 item 7 describes, so the spend and the
+row change commit together or not at all. A refused call spends none, and neither does a call that
+returns `unchanged: true` or `restored: false`, because it changes nothing. When the by-id entry
+answers `false` inside the transaction (another call spent the last use, or the grant was revoked or
+expired after the decision), the call is refused with `grant_spent`, naming the grant id, and
+changes nothing. Without this, a grant of one use would admit any number of corrections or restores,
+the reason Amendment 9 gives for `exec.run`.
+
+**A deployment with one actor identity cannot use either verb.** A grant needs a decider other than
+its requester, so a store in which every call carries the same actor identity can neither correct a
+source in place nor restore a retired row. Such a deployment has two paths. It can add a second actor
+identity to decide grants, as every grant already requires. Or it can keep one identity and use the
+new-name path of Amendment 10 item 4: register the corrected definition under a new name, while the
+old name stays retired and reserved. This is a deliberate limit of the two-actor rule. Admitting one
+actor on its own decision would let a single actor retarget or revive an established name with no
+second decision, which is the change this section exists to prevent.
+
 Retirement stays under ordinary namespace authorization. Taking a tool out of use stays cheap;
 giving a name back its identity, or pointing it at a different source, needs a second actor's
 decision.
@@ -1844,6 +1867,12 @@ decision.
   preflight, and the by-actor and by-id readers).
 - Correcting a source costs the operator rewriting the exact-name `allow` rules the result lists.
 - An operator who wants either verb used first requests a grant on it, and a second actor decides.
+- A deployment with one actor identity can use neither verb. It adds a second actor identity to
+  decide grants, or it registers the corrected definition under a new name as Amendment 10 item 4
+  prescribes. A solo operator meets this limit first, and it is deliberate: the two-actor rule is
+  what keeps one actor from retargeting or reviving a name alone.
+- When counted grants exist (Amendment 9 item 7), each correction or restore a counted grant admits
+  spends one of its uses, so a grant of one use admits one change.
 
 ### Acceptance for Amendment 13
 
@@ -1884,3 +1913,11 @@ decision.
 13. Mutation controls, each required to fail its arm: dropping the policy retirement fails arm 2;
     admitting on a policy `allow` fails arm 3; dropping the `restored_at` comparison fails arm 7;
     dropping the restore's unpinned-grant invalidation fails arm 8.
+14. Conditional on Amendment 9 item 7 landing, and not run before it does: with a counted grant of
+    one use on `tool.correct_source`, a correction refused for a different scheme and a correction
+    returning `unchanged: true` leave `uses_left` at 1; a correction that changes the source commits
+    and `tool.check` then reports `uses_left` 0; a further correction is refused with the decision
+    object and changes nothing. A correction whose write is refused after the decision (another
+    correction changed the row first, arm 4) leaves `uses_left` at 1. The same arms hold for
+    `tool.restore`, with `restored: false` in place of `unchanged: true`. Mutation control: dropping
+    the spend fails the further-call arm for each verb.
