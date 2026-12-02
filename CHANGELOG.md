@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a keyed replay must carry the same values.
 - `comm.inbox` and `comm.thread` project `tags` in `fields`: the sender's tags, or `null` on a
   message sent without tags. The field was refused before, and `labels` reads a different property.
+- `gtd.transition` takes `expected_version`: a task now at another version is refused with
+  `reason=version_conflict` and both versions, and nothing is written. The reply carries the task's
+  `version` after the call, and every lifecycle write is now fenced on the version it read.
 - `comm.topic_open`, `comm.post` and `comm.topic_members` add forum topics: a named thread in one
   namespace whose numbered posts reach every current participant. Posts are numbered without gaps,
   a post never commits against a stale member list, and a caller key replays a post. Generic note

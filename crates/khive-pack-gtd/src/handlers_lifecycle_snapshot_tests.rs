@@ -216,6 +216,7 @@ async fn lost_duplicate_partner_conflict_names_both_causes() {
         None,
         DependencyOptions::default(),
         Some(&kept.id.as_hyphenated().to_string()),
+        None,
     )
     .await
     .expect("prepare duplicate cancellation");

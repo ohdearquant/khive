@@ -401,6 +401,8 @@ pub struct TransitionParams {
     ignore_dependencies: bool,
     #[serde(default)]
     duplicate_of: Option<String>,
+    #[serde(default)]
+    expected_version: Option<i64>,
 }
 
 #[path = "duplicate.rs"]
@@ -580,6 +582,13 @@ fn next_lifecycle_updated_at(snapshot_updated_at: i64) -> Result<i64, RuntimeErr
         )
     })?;
     Ok(Utc::now().timestamp_micros().max(minimum))
+}
+
+/// A lifecycle call that named a task version the task no longer has.
+fn version_conflict(expected: i64, current: i64) -> RuntimeError {
+    khive_runtime::note_write::NoteWriteConflict::Version { expected, current }
+        .into_error()
+        .into()
 }
 
 fn lifecycle_write_conflict(
@@ -1859,6 +1868,7 @@ impl GtdPack {
                 ignore_dependencies: p.ignore_dependencies,
             },
             p.duplicate_of.as_deref(),
+            p.expected_version,
         )
         .await?;
 
@@ -1884,6 +1894,7 @@ impl GtdPack {
                     "full_id": note.id.as_hyphenated().to_string(),
                     "from": current,
                     "to": target,
+                    "version": note.version,
                     "reason": "already in target status",
                 }));
             }
@@ -1911,7 +1922,12 @@ impl GtdPack {
                 .await?;
 
                 if rows_affected == 0 {
-                    let (_, actual_now) = load_task(self.runtime(), token, &p.id).await?;
+                    let (actual, actual_now) = load_task(self.runtime(), token, &p.id).await?;
+                    if let Some(expected) = p.expected_version {
+                        if actual.version != expected {
+                            return Err(version_conflict(expected, actual.version));
+                        }
+                    }
                     return Err(lifecycle_write_conflict(
                         "transition",
                         note.id,
@@ -1926,6 +1942,9 @@ impl GtdPack {
                 // rows); GTD status lives in properties.status and W1-G's
                 // remap surfaces it at data.status in the response.
                 note.updated_at = updated_at;
+                // The guarded write leaves `version` to the note-version
+                // trigger, which advances it by one from the fenced snapshot.
+                note.version += 1;
 
                 // Write lifecycle audit record (best-effort, explicitly reported).
                 ensure_audit_schema(self.runtime()).await;
@@ -1956,6 +1975,7 @@ impl GtdPack {
             "assignee": task["assignee"],
             "due": task["due"],
             "due_timezone": task["due_timezone"],
+            "version": note.version,
             "audit_persisted": audit_persisted,
         }))
     }

@@ -508,6 +508,16 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                 description: "Optional note to attach to the transition.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
+            ParamDef {
+                name: "expected_version",
+                param_type: "integer",
+                required: false,
+                description: "The task version the caller read. A task now at another version is \
+                              refused with reason=version_conflict and expected_version/current_version \
+                              details, and nothing is written. Omit to transition unconditionally. The \
+                              reply carries the task's version after the call.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
             IGNORE_DEPENDENCIES_PARAM,
         ],
     },
