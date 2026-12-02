@@ -89,6 +89,7 @@ fn violation(
         suggestion: "fixture action".into(),
         auto_fixable: true,
         member_ids,
+        endpoints: None,
     }
 }
 fn entity_subject(entity: &Entity) -> LintSubject {
@@ -501,6 +502,8 @@ async fn absent_endpoint_is_not_a_tombstone_and_edge_event_annotation_liveness_i
         .unwrap();
     assert!(!absent.target_live);
     assert!(!absent.target_soft_deleted);
+    assert!(!absent.target_outside_scope);
+    assert_eq!(absent.endpoint_states().target, LintEndpointState::Absent);
     assert_eq!(absent.contract_valid, None);
     for id in [to_event.id, to_edge.id] {
         let edge = capture
@@ -511,6 +514,77 @@ async fn absent_endpoint_is_not_a_tombstone_and_edge_event_annotation_liveness_i
         assert!(edge.source_live && edge.target_live);
         assert_eq!(edge.contract_valid, Some(true));
     }
+}
+
+#[tokio::test]
+async fn a_narrowed_token_marks_default_visible_endpoints_outside_scope_and_drops_the_rest() {
+    let runtime = runtime();
+    let token = token(&runtime);
+    let alpha = Namespace::parse("alpha").unwrap();
+    let near = entity(&runtime, "near").await;
+    let far = Entity::new("alpha", "concept", "far");
+    let secret = Entity::new("outside", "concept", "secret");
+    for record in [&far, &secret] {
+        runtime
+            .entities(&token)
+            .unwrap()
+            .upsert_entity(record.clone())
+            .await
+            .unwrap();
+    }
+    let to_far = edge(&runtime, near.id, far.id, EdgeRelation::Extends).await;
+    let to_secret = edge(&runtime, near.id, secret.id, EdgeRelation::Extends).await;
+    let narrowed = runtime
+        .authorize_with_visibility(Namespace::local(), vec![])
+        .unwrap()
+        .with_default_visible(vec![Namespace::local(), alpha.clone()]);
+    let capture = registry()
+        .capture_graph_lint(&runtime, &narrowed)
+        .await
+        .unwrap();
+    assert_eq!(capture.scope(), vec!["local".to_string()]);
+    assert_eq!(capture.entities().len(), 1);
+    assert_eq!(capture.edges().len(), 1);
+    let outside = &capture.edges()[0];
+    assert_eq!(outside.edge.id, to_far.id);
+    assert!(!outside.target_live && !outside.target_soft_deleted);
+    assert!(outside.target_outside_scope && !outside.source_outside_scope);
+    assert_eq!(outside.contract_valid, None);
+    assert_eq!(
+        outside.endpoint_states(),
+        LintEndpoints {
+            source: LintEndpointState::Live,
+            target: LintEndpointState::OutsideScope,
+        }
+    );
+    assert!(capture
+        .edges()
+        .iter()
+        .all(|edge| edge.edge.id != to_secret.id));
+    let widened = runtime
+        .authorize_with_visibility(Namespace::local(), vec![alpha])
+        .unwrap();
+    let capture = registry()
+        .capture_graph_lint(&runtime, &widened)
+        .await
+        .unwrap();
+    let resolved = capture
+        .edges()
+        .iter()
+        .find(|edge| edge.edge.id == to_far.id)
+        .unwrap();
+    assert!(resolved.target_live && !resolved.target_outside_scope);
+    assert_eq!(
+        resolved.endpoint_states(),
+        LintEndpoints {
+            source: LintEndpointState::Live,
+            target: LintEndpointState::Live,
+        }
+    );
+    assert!(capture
+        .edges()
+        .iter()
+        .all(|edge| edge.edge.id != to_secret.id));
 }
 
 #[tokio::test]

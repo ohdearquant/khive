@@ -1,3 +1,4 @@
+use super::{LintEndpointState, LintEndpoints};
 use crate::{KhiveRuntime, NamespaceToken, RuntimeResult, VerbRegistry};
 use khive_storage::{Edge, Entity, Note};
 use sha2::{Digest, Sha256};
@@ -12,7 +13,39 @@ pub struct InspectedLintEdge {
     pub target_live: bool,
     pub source_soft_deleted: bool,
     pub target_soft_deleted: bool,
+    /// The endpoint exists in a namespace the request's explicit `namespace` argument
+    /// narrowed away and the caller reads by default. Nothing else about it is kept.
+    pub source_outside_scope: bool,
+    pub target_outside_scope: bool,
     pub contract_valid: Option<bool>,
+}
+impl InspectedLintEdge {
+    /// The endpoint states a `dangling-edge` row reports (ADR-048 section 9).
+    pub fn endpoint_states(&self) -> LintEndpoints {
+        let state = |live: bool, deleted: bool, outside: bool| {
+            if live {
+                LintEndpointState::Live
+            } else if deleted {
+                LintEndpointState::SoftDeleted
+            } else if outside {
+                LintEndpointState::OutsideScope
+            } else {
+                LintEndpointState::Absent
+            }
+        };
+        LintEndpoints {
+            source: state(
+                self.source_live,
+                self.source_soft_deleted,
+                self.source_outside_scope,
+            ),
+            target: state(
+                self.target_live,
+                self.target_soft_deleted,
+                self.target_outside_scope,
+            ),
+        }
+    }
 }
 /// Read-only observation owned by one invocation, retaining private mutation provenance.
 pub struct LintCapture {
@@ -37,6 +70,14 @@ impl LintCapture {
     pub fn edges(&self) -> &[InspectedLintEdge] {
         &self.edges
     }
+    /// The namespaces this capture read, in the request token's order.
+    pub fn scope(&self) -> Vec<String> {
+        self.token
+            .visible_namespaces()
+            .iter()
+            .map(|ns| ns.as_str().to_owned())
+            .collect()
+    }
 }
 
 const PAGE: u32 = 256;
@@ -48,6 +89,15 @@ fn visible(token: &NamespaceToken, namespace: &str) -> bool {
         .visible_namespaces()
         .iter()
         .any(|ns| ns.as_str() == namespace)
+}
+/// A namespace the request's explicit `namespace` argument narrowed away that the
+/// caller reads by default. Any other namespace the token cannot see stays hidden.
+fn narrowed_away(token: &NamespaceToken, namespace: &str) -> bool {
+    !visible(token, namespace)
+        && token
+            .default_visible_namespaces()
+            .iter()
+            .any(|ns| ns.as_str() == namespace)
 }
 /// A digest of the serialized record. Identity checks compare digests, so the capture does
 /// not hold a third copy of every visible record (note bodies included) for them.
@@ -132,6 +182,9 @@ impl VerbRegistry {
         let mut identities = HashMap::new();
         let mut all_edges = HashMap::new();
         let mut hidden = HashSet::new();
+        // Endpoints the request's explicit namespace narrowed away (ADR-048 section 9).
+        // They keep only this membership: no record of theirs is registered or reported.
+        let mut outside = HashSet::new();
         let mailbox = crate::MailboxView {
             actor_id: token.actor().id.clone(),
             delegated: false,
@@ -283,7 +336,11 @@ impl VerbRegistry {
                 if !listed {
                     if let Some(entity) = runtime.get_entity_including_deleted(token, id).await? {
                         if !visible(token, &entity.namespace) {
-                            hidden.insert(id);
+                            if narrowed_away(token, &entity.namespace) {
+                                outside.insert(id);
+                            } else {
+                                hidden.insert(id);
+                            }
                             continue;
                         }
                         register(
@@ -297,10 +354,17 @@ impl VerbRegistry {
                         capture.all_entities.entry(id).or_insert(entity);
                     }
                     if let Some(note) = runtime.get_note_including_deleted(token, id).await? {
-                        if !visible(token, &note.namespace)
-                            || !mailbox.permits_message_note(token, &note)
-                        {
+                        // A note mailbox visibility hides stays hidden whatever its namespace.
+                        if !mailbox.permits_message_note(token, &note) {
                             hidden.insert(id);
+                            continue;
+                        }
+                        if !visible(token, &note.namespace) {
+                            if narrowed_away(token, &note.namespace) {
+                                outside.insert(id);
+                            } else {
+                                hidden.insert(id);
+                            }
                             continue;
                         }
                         register(
@@ -315,7 +379,11 @@ impl VerbRegistry {
                     }
                     if let Some(edge) = runtime.get_edge_including_deleted(token, id).await? {
                         if !visible(token, &edge.namespace) {
-                            hidden.insert(id);
+                            if narrowed_away(token, &edge.namespace) {
+                                outside.insert(id);
+                            } else {
+                                hidden.insert(id);
+                            }
                             continue;
                         }
                         register(
@@ -330,7 +398,11 @@ impl VerbRegistry {
                 }
                 if let Some(event) = runtime.events(token)?.get_event(id).await? {
                     if !visible(token, &event.namespace) {
-                        hidden.insert(id);
+                        if narrowed_away(token, &event.namespace) {
+                            outside.insert(id);
+                        } else {
+                            hidden.insert(id);
+                        }
                         continue;
                     }
                     register(
@@ -413,6 +485,8 @@ impl VerbRegistry {
                         .get(&id)
                         .is_some_and(|record| record.deleted_at.is_some())
             };
+            // Only an endpoint no visible record resolves can be outside the scope.
+            let outside_scope = |id| outside.contains(&id) && !live(id) && !deleted(id);
             let src = resolved(edge.source_id);
             let tgt = resolved(edge.target_id);
             let validator = &capture.owners[capture.record_owners[&id][0]];
@@ -463,6 +537,8 @@ impl VerbRegistry {
                 target_live: live(edge.target_id),
                 source_soft_deleted: deleted(edge.source_id),
                 target_soft_deleted: deleted(edge.target_id),
+                source_outside_scope: outside_scope(edge.source_id),
+                target_outside_scope: outside_scope(edge.target_id),
                 contract_valid,
             });
         }
