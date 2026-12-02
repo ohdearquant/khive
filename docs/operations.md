@@ -215,7 +215,11 @@ kkernel kg fetch upstream --url https://github.com/org/kg-data.git --ref main \
 fragment but are different commands: `kkernel sync --repo . --db <path> [--namespace local]`
 rebuilds a **local** SQLite DB from the repo's own tracked `.khive/kg/*.ndjson` (no remote, no
 pin), atomically, via a `.tmp` file and rename, checkpointing the WAL first so no committed rows
-are left behind by the rename (`khive-vcs/src/sync.rs:822-882`). `kg fetch`/`kg sync` instead
+are left behind by the rename (`khive-vcs/src/sync.rs:822-882`). It writes no vectors: the report's
+`entities_without_vectors` counts the entities vector search cannot find yet, and stderr names
+`kkernel reindex --stale-only` for them. `--embed` runs that reindex (entities and notes, no
+knowledge pass) on the rebuilt database after the rename and prints its report as a second JSON
+line. `kg fetch`/`kg sync` instead
 populate a **remote cache directory** with pin verification; it does not touch any SQLite file by
 itself. Both validate NDJSON before writing anything (fail-closed): blank names, malformed entity
 or edge timestamps, duplicate ids, dangling endpoints, out-of-range edge weights, unsorted files,
@@ -502,6 +506,7 @@ Engine resolution is the same one `kkernel mcp` uses (§1). Full flag reference
 | `--model <name>`                  | unset → every registered model              | Restrict the graph (entity/note) pass to one embedding model                            |
 | `--batch-size <n>`                | `128`                                       | Clamped at runtime to `[1, 500]`, **silently**, no warning printed on clamp             |
 | `--keep-existing`                 | off                                         | See below                                                                               |
+| `--stale-only`                    | off                                         | See below                                                                               |
 | `--knowledge-only`                | off                                         | Skip the entity/note graph pass entirely; run only the knowledge corpus pass            |
 | `--no-knowledge`                  | off                                         | Skip the knowledge corpus pass (atoms + sections) entirely                              |
 | `--sections-only`                 | off                                         | Narrowest scope: skip the graph pass AND atom re-embedding, only knowledge sections run |
@@ -551,6 +556,17 @@ falls back to the conservative "assume nothing is embedded, re-embed everything"
 `batch_exists` error skips that model's batch and counts it as a failure; it does not silently
 re-embed. In both modes the selected graph pass still backfills FTS. There is no
 `--embeds-only` mode.
+
+**`--stale-only`**: each record and model pair is judged by the stored vector's input fingerprint,
+the hash of the exact text (after bounding and the passage prefix) the vector was computed from. A
+pair whose fingerprint equals the one the record's current text gives is kept, with no embedding
+call. A pair with no vector (`missing`), a fingerprint from different text (`changed`), or no
+fingerprint at all (`unknown`: a vector written by `create` or `update`, or by a provider that does
+not attest its input) is re-embedded and replaced as in the default mode, and carries a
+fingerprint afterwards. The report's `stale_selection` gives the four counts. FTS documents are
+rebuilt for every record, and the knowledge pass fills missing vectors only, as under
+`--keep-existing`. The flag conflicts with `--keep-existing`, `--fts-only` and `--id`. After
+`kkernel sync` every entity is `missing`, so this is the incremental fill for a rebuilt database.
 
 The default JSON report includes `truncation_by_model`. Each model entry reports `truncated`
 (the number of inputs that were bounded) and `discarded_bytes` (source bytes not sent to that

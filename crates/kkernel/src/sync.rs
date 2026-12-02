@@ -1,9 +1,103 @@
-//! `kkernel sync` — thin wrapper around the `khive_vcs::sync` library boundary.
+//! `kkernel sync`: the subcommand's arguments and handler, over the
+//! `khive_vcs::sync` library boundary.
 //!
 //! The NDJSON-to-SQLite rebuild logic lives in `khive_vcs::sync::run_sync`.
 //! This module re-exports the types and function so the `kkernel` binary CLI
 //! layer can call them with minimal indirection.
 
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+
+use crate::reindex;
+
 pub use khive_vcs::sync::{
     run_sync, run_sync_remote, RemoteConfig, RemoteName, RemoteSyncReport, SyncReport,
 };
+
+#[derive(Parser, Debug)]
+pub(crate) struct SyncArgs {
+    /// Repository root containing .khive/kg/{entities,edges}.ndjson.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+
+    /// Output SQLite path. Close all clients and resolve any -wal/-shm before sync.
+    #[arg(long)]
+    db: PathBuf,
+
+    /// Namespace for imported records.
+    #[arg(long, default_value = "local")]
+    namespace: String,
+
+    /// After the rebuild, embed the rebuilt rows: runs `kkernel reindex
+    /// --stale-only --no-knowledge` on the output database with the engines
+    /// the resolved config declares, and prints its report on a second line.
+    #[arg(long)]
+    embed: bool,
+
+    /// Config file `--embed` resolves engines from (env `KHIVE_CONFIG`).
+    /// Absent: the same home-fallback search `kkernel reindex` uses.
+    #[arg(long = "config", env = "KHIVE_CONFIG", requires = "embed")]
+    config: Option<PathBuf>,
+}
+
+pub(crate) async fn cmd_sync(args: SyncArgs) -> Result<()> {
+    let report = run_sync(&args.repo, &args.db, &args.namespace)
+        .await
+        .with_context(|| {
+            format!(
+                "sync failed for repo={} db={}",
+                args.repo.display(),
+                args.db.display()
+            )
+        })?;
+    let json = serde_json::to_string(&report).expect("serialize SyncReport");
+    println!("{json}");
+    if args.embed {
+        let db = args
+            .db
+            .to_str()
+            .with_context(|| {
+                format!(
+                    "sync --embed needs a UTF-8 database path; got {}",
+                    args.db.display()
+                )
+            })?
+            .to_owned();
+        return reindex::run_reindex(sync_embed_args(db, args.namespace, args.config))
+            .await
+            .context("sync --embed: the database was rebuilt; embedding its rows failed");
+    }
+    if report.entities_without_vectors > 0 {
+        eprintln!(
+            "note: {} entities have no vectors, so vector search does not find them yet; run `kkernel reindex --stale-only --db {}`, or pass --embed to sync",
+            report.entities_without_vectors,
+            args.db.display()
+        );
+    }
+    Ok(())
+}
+
+/// The reindex `kkernel sync --embed` runs on the database it just rebuilt:
+/// entities and notes only, re-embedding the rows that have no current vector.
+fn sync_embed_args(db: String, namespace: String, config: Option<PathBuf>) -> reindex::ReindexArgs {
+    reindex::ReindexArgs {
+        id: None,
+        db: Some(db),
+        config,
+        model: None,
+        batch_size: None,
+        keep_existing: false,
+        stale_only: true,
+        namespace: Some(namespace),
+        knowledge_only: false,
+        no_knowledge: true,
+        best_effort: false,
+        no_sections: false,
+        sections_only: false,
+        rebuild_fts: false,
+        fts_only: false,
+        human: false,
+    }
+}

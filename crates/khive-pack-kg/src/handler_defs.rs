@@ -383,7 +383,10 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                               presentation shortens `id`, while `full_id` stays the whole \
                               UUID to pass to traverse or context. Bulk-created entities \
                               skip vector embedding and are not vector-searchable until \
-                              a subsequent `reindex` call. An entity item may carry `key` and \
+                              a subsequent `reindex` call; the response's `vectors_pending` \
+                              counts the created rows the configured engines would embed \
+                              and names that remedy, and is absent when there are none. \
+                              An entity item may carry `key` and \
                               `on_key` (see those parameters); items are judged in order, and \
                               a key an earlier item of the same request used is judged \
                               against that item's payload, as if it were stored. Under \

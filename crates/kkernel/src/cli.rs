@@ -67,7 +67,7 @@ enum Command {
     Mount(crate::mount::MountCommand),
 
     /// Build a working SQLite DB from .khive/kg/*.ndjson sources (issue #174).
-    Sync(SyncArgs),
+    Sync(sync::SyncArgs),
 
     /// Introspect registered packs.
     #[command(subcommand)]
@@ -360,21 +360,6 @@ struct DbCheckArgs {
     integrity: bool,
 }
 
-#[derive(Parser, Debug)]
-struct SyncArgs {
-    /// Repository root containing .khive/kg/{entities,edges}.ndjson.
-    #[arg(long, default_value = ".")]
-    repo: PathBuf,
-
-    /// Output SQLite path. Close all clients and resolve any -wal/-shm before sync.
-    #[arg(long)]
-    db: PathBuf,
-
-    /// Namespace for imported records.
-    #[arg(long, default_value = "local")]
-    namespace: String,
-}
-
 #[derive(Subcommand, Debug)]
 enum PackCommand {
     /// List all registered packs with their verb / note kind / entity kind surface.
@@ -566,7 +551,7 @@ pub async fn cli_main() -> Result<()> {
 
     match command {
         Command::Mount(command) => crate::mount::run(command).await,
-        Command::Sync(s) => cmd_sync(s).await,
+        Command::Sync(s) => sync::cmd_sync(s).await,
         Command::Pack(p) => cmd_pack(p),
         Command::Kg(k) => kg::run_kg(k).await,
         #[cfg(feature = "repo-showcase")]
@@ -1425,21 +1410,6 @@ fn init_tracing(level: &str) {
         .with_env_filter(filter)
         .with_ansi(false)
         .init();
-}
-
-async fn cmd_sync(args: SyncArgs) -> Result<()> {
-    let report = sync::run_sync(&args.repo, &args.db, &args.namespace)
-        .await
-        .with_context(|| {
-            format!(
-                "sync failed for repo={} db={}",
-                args.repo.display(),
-                args.db.display()
-            )
-        })?;
-    let json = serde_json::to_string(&report).expect("serialize SyncReport");
-    println!("{json}");
-    Ok(())
 }
 
 fn cmd_pack(cmd: PackCommand) -> Result<()> {
