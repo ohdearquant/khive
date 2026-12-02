@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `neighbors` takes an alias one entity holds as its anchor, matched case-sensitively as `resolve`
   matches it, and returns what the entity's id returns. An alias two or more entities hold is
   refused, naming each holder, and none is picked. A name still resolves first.
+- `neighbors` with `projection: "full"` carries a note neighbor's `content` as `get` returns it,
+  beside its `properties` (where its source is kept); an entity neighbor's `content` is null. The
+  page stays bounded by `limit` and continues by `next_after`.
 
 ## [0.25.0] - 2026-12-01
 
