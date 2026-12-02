@@ -30,9 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and appends one `tool_registration_changed` and one new `tool_source_corrected` event. `ask` and
   `deny` rules stay live; grants pinned to the old definition stop matching, and `grants_inactive`
   counts them. `tool.register` still refuses a changed source, and its refusal now names this verb.
+- `tool.restore(tool, namespace)` gives a retired registration back its identity: the same id,
+  name, properties, tags and creation time, with `restored_at` recorded. Only an active grant on
+  the verb admits it, and it refuses while a live registration holds the same name. In one
+  transaction it clears the deletion, ends the namespace's unpinned grants on that name and
+  appends one new `tool_registration_restored` event. Policies and grants retired with the row
+  stay retired and are listed; a grant pinned to the row before the restore no longer matches.
 - `KhiveRuntime::update_entity_if_unchanged_with_unit_writes` commits a guarded entity update with
   several events and guarded companion statements in one transaction. A companion that affects a
   different number of rows than prepared refuses the whole update as a conflict.
+- `KhiveRuntime::restore_tool_registry_entity_with_unit_writes` clears a retired registry row's
+  deletion with the same guards, events and companion statements in one transaction.
 
 ### Changed
 
@@ -49,9 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust crates)
 
-- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
-  adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
-  The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
+- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `ToolRegistrationRestored`, and
+  `khive_types::event::EventPayload` adds `ToolSourceCorrected(ToolSourceCorrectedPayload)` and
+  `ToolRegistrationRestored(ToolRegistrationRestoredPayload)`, so an exhaustive match must handle
+  them. The variants are declared last, so no existing discriminant moves. `EventKind::ALL` holds
+  46 kinds.
 
 ## [0.25.0] - 2026-12-01
 

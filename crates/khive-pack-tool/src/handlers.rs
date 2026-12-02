@@ -26,8 +26,10 @@ use crate::vocab::{
 use crate::RegistryPin;
 
 mod correct_source;
+mod restore;
 mod unregister;
 pub(crate) use correct_source::correct_source;
+pub(crate) use restore::restore;
 pub(crate) use unregister::unregister;
 
 #[cfg(test)]
