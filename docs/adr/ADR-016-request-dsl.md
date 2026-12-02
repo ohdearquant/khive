@@ -843,7 +843,16 @@ parsed single- and multi-backend construction paths, and mounted refresh failure
 
 **Status: Proposed.** Refs #7130. Like Amendment 3, this qualifies only the
 request tool's discovery catalog presentation; it changes no callable verb,
-request argument, or help text.
+request argument, or help text. It serves row K21 of the user friction list
+(#7119), whose acceptance reads: "Initial discovery stays compact with several
+packs while listing how a client can find available verbs. A client can still
+retrieve the full parameter and result help for a selected pack verb." The
+default does not change, so a client whose server is started without the new
+value still receives the full catalog; the ask is met only where a server is
+started with `index`. Changing the default is a separate decision and is not
+made here. In `index` mode, the base text's statement that the tool's
+description lists the verb catalog reads instead: the description lists the
+loaded packs and the call that lists a pack's verbs.
 
 ### Why
 
