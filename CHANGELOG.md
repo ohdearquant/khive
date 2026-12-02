@@ -30,6 +30,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration no longer lists, and `--apply` without names is refused with that list, so an
   apply names what it removes; an engine still configured, under any spelling of its name, or a
   vector identity a pack registered, is refused. Rows under a model name an engine in service also uses are kept.
+- Text search finds a query whose every term is shorter than three characters, such as a one- or
+  two-character CJK word or `kv`, which the trigram index holds no term for. After MATCH, the store scans at most the
+  newest 20,000 rows of the table (`DEFAULT_SHORT_TERM_SCAN_ROWS`, counted across namespaces) for
+  rows whose title or body contains the terms, under the request's filter. Those hits come after
+  every MATCH hit, newest first, scored below 0.05. `TextSearch::search_report` takes the bound
+  per call (0 turns the scan off) and returns `TextSearchReport`, whose `short_term_scan` says
+  how many rows were read and whether the scan stopped at the bound with older rows unread. A
+  query with any term of three or more characters is answered by MATCH alone, and the scan runs
+  only on tables under the trigram tokenizer.
+
+- `memory.recall` answers a query whose every term is shorter than three characters through the
+  text store's short-term scan on every text path. `fts_gather.short_term_scan_rows` sets its row
+  bound (default 20,000, at most 100,000 with a larger value refused, 0 turns it off), whether
+  or not `fts_gather.enabled` is set. When the
+  scan stops at the bound with older rows unread, the recall is degraded: each hit carries
+  `degraded: "short_term_scan_bound"` and a reason, an empty result is the `{results: [],
+  degraded: true, degraded_reason}` envelope, and an ANN failure in the same recall keeps its
+  `ann_unavailable` marker. `collect_text_hits_with_scan` returns the hits with the scan report.
+
 - `KhiveRuntime::held_entity_keys` returns every key held in a namespace as `HeldEntityKey`
   (entity id, kind and key), ordered by kind then key, under the same namespace token as the other
   store reads. A key a soft delete released is filtered in the read itself, so its cost follows the

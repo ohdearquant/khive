@@ -24,8 +24,8 @@ use khive_runtime::{
 };
 use khive_score::DeterministicScore;
 use khive_storage::types::{
-    PageRequest, TextFilter, TextQueryMode, TextSearchHit, TextSearchRequest, VectorSearchHit,
-    VectorSearchRequest,
+    PageRequest, ShortTermScan, TextFilter, TextQueryMode, TextSearchHit, TextSearchOptions,
+    TextSearchRequest, VectorSearchHit, VectorSearchRequest,
 };
 use khive_storage::EntityFilter;
 use khive_types::SubstrateKind;
@@ -786,6 +786,22 @@ pub(super) fn make_pipeline(cfg: &RecallConfig) -> MemoryRecallPipeline {
 /// that failure-site reason and falls back to this label only if it is absent.
 pub(super) const ANN_DEGRADED_REASON: &str = "ann_unavailable";
 
+/// The per-result `degraded` stamp when the text leg's short-term scan
+/// stopped at its row bound with older rows unread, so an older match may be
+/// missing. An ANN degradation in the same recall keeps its own stamp.
+pub(super) const SHORT_TERM_SCAN_DEGRADED: &str = "short_term_scan_bound";
+
+/// The `degraded_reason` of a recall whose text leg's short-term scan stopped
+/// at its row bound.
+pub(super) fn short_term_scan_stop_reason(scan: ShortTermScan) -> String {
+    format!(
+        "{SHORT_TERM_SCAN_DEGRADED}: every query term is shorter than three characters, so the \
+         text index was scanned; the scan read its newest {} rows and stopped with older rows \
+         unread",
+        scan.row_bound
+    )
+}
+
 /// Wall time attributed to the named retrieval stages of one completed
 /// recall. FTS and the vector arm run concurrently, so these fields are not
 /// additive. Sequential outer widening rounds are accumulated; concurrent
@@ -927,6 +943,9 @@ pub(super) struct RecallCandidateSet {
     /// model degraded. Surfaced on empty degraded responses so they are
     /// distinguishable from a genuine no-match.
     pub(super) ann_degraded_reason: Option<String>,
+    /// The text leg's short-term scan report: `Some` when every query term
+    /// was shorter than three characters and the text store scanned for them.
+    pub(super) text_short_term_scan: Option<ShortTermScan>,
     /// Session fences that the candidate-producing vector read could not prove.
     pub(super) session_unmet_models: Vec<String>,
     pub(super) timings: RecallStageTimings,
@@ -1281,11 +1300,11 @@ impl MemoryPack {
         snippet_policy: TextSnippetPolicy,
         cjk_fts_bypass: bool,
         fts_gather: &crate::config::RecallFtsGatherConfig,
-    ) -> Result<Vec<TextSearchHit>, RuntimeError> {
+    ) -> Result<(Vec<TextSearchHit>, Option<ShortTermScan>), RuntimeError> {
         khive_storage::ensure_request_read_active("memory.recall")?;
         let terms = recall_text_terms(query);
         if terms.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let prof = recall_profile_enabled(&self.runtime);
         let call_id = PROF_CID.try_with(|id| *id).unwrap_or(0);
@@ -1295,34 +1314,44 @@ impl MemoryPack {
         // Sanitization handles known FTS5 syntax; residual parser errors propagate rather
         // than silently deleting the lexical leg. Gather-mode storage errors are already
         // flattened to RuntimeError::Internal and therefore also propagate.
-        let fts_result: Result<Vec<TextSearchHit>, RuntimeError> = if fts_gather.enabled {
-            crate::text_gather::collect_text_hits(
-                searcher.as_ref(),
-                query,
-                namespaces,
-                candidate_limit,
-                snippet_policy,
-                cjk_fts_bypass,
-                fts_gather,
-                &terms,
-            )
-            .await
-        } else {
-            searcher
-                .search(TextSearchRequest {
-                    query: terms.join(" "),
-                    mode: TextQueryMode::AnyTerm,
-                    filter: Some(TextFilter {
-                        namespaces: namespaces.to_vec(),
-                        kinds: vec![SubstrateKind::Note],
-                        record_kinds: vec!["memory".to_string()],
-                        ..TextFilter::default()
-                    }),
-                    top_k: candidate_limit,
-                    snippet_chars: snippet_policy.snippet_chars(),
-                })
+        let fts_result: Result<(Vec<TextSearchHit>, Option<ShortTermScan>), RuntimeError> =
+            if fts_gather.enabled {
+                crate::text_gather::collect_text_hits_with_scan(
+                    searcher.as_ref(),
+                    query,
+                    namespaces,
+                    candidate_limit,
+                    snippet_policy,
+                    cjk_fts_bypass,
+                    fts_gather,
+                    &terms,
+                )
                 .await
-                .map_err(RuntimeError::from)
+            } else {
+                searcher
+                    .search_report(
+                        TextSearchRequest {
+                            query: terms.join(" "),
+                            mode: TextQueryMode::AnyTerm,
+                            filter: Some(TextFilter {
+                                namespaces: namespaces.to_vec(),
+                                kinds: vec![SubstrateKind::Note],
+                                record_kinds: vec!["memory".to_string()],
+                                ..TextFilter::default()
+                            }),
+                            top_k: candidate_limit,
+                            snippet_chars: snippet_policy.snippet_chars(),
+                        },
+                        TextSearchOptions::default(),
+                        fts_gather.short_term_scan_rows,
+                    )
+                    .await
+                    .map(|report| (report.hits, report.short_term_scan))
+                    .map_err(RuntimeError::from)
+            };
+        let (fts_result, short_term_scan) = match fts_result {
+            Ok((hits, scan)) => (Ok(hits), scan),
+            Err(error) => (Err(error), None),
         };
 
         khive_storage::ensure_request_read_active("memory.recall")?;
@@ -1336,7 +1365,7 @@ impl MemoryPack {
             }
         }
         khive_storage::ensure_request_read_active("memory.recall")?;
-        Ok(hits)
+        Ok((hits, short_term_scan))
     }
 
     pub(super) async fn collect_recall_candidates(
@@ -1439,7 +1468,8 @@ impl MemoryPack {
         let mut leaves = vec![text_leaf];
         leaves.extend(vector_result.leaves);
         let executed = finish_collect(&declared, leaves, None).map_err(query_ir::executor_error)?;
-        let (text_hits, vector_hits_per_model) = query_ir::raw_streams(executed.collected)?;
+        let (text_hits, text_short_term_scan, vector_hits_per_model) =
+            query_ir::raw_streams(executed.collected)?;
         let vector_result = vector_result.candidates;
         let mut timings = vector_result.timings;
         timings.fts = fts_elapsed;
@@ -1453,6 +1483,7 @@ impl MemoryPack {
                 visible_namespaces: visible,
                 ann_degraded: vector_result.ann_degraded,
                 ann_degraded_reason: vector_result.ann_degraded_reason,
+                text_short_term_scan,
                 session_unmet_models: vector_result.session_unmet_models,
                 timings,
             },
