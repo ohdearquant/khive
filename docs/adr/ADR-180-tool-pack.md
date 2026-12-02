@@ -1031,7 +1031,8 @@ new meaning. Program rows stay refused until ADR-181 Amendment 14's staging is i
 
 **Status: Proposed; this amendment requires hash sign-off before the dependent implementation merges.** It adds one
 verb, `tool.call`, adds `tool.call` to the `caller_verb` values of Amendment 6's decision event, adds one event kind,
-`tool_called`, and adds counted grants. It does not change the status of the base ADR or of earlier amendments.
+`tool_called`, puts Amendment 8 item 6's registry id and definition digest on the decision event of a call (item
+2), and adds counted grants. It does not change the status of the base ADR or of earlier amendments.
 Issues #6589, #6590 and #6606.
 
 ### Problem
@@ -1055,7 +1056,12 @@ such as a single call.
    `tool_check_decided` event with `caller_verb` `tool.call`. A `deny` or `ask` refuses the call before anything
    runs, and the error carries the decision object `{decision, source, id}`, so the caller can file `tool.request`
    with it, and the decision event's id (item 11). An unregistered name is refused with `ask` from `default`, as
-   `tool.check` answers it.
+   `tool.check` answers it. That function returns a decision only after its event is written, and a failed append is
+   an error, so an `allow` whose event cannot be written refuses the call with the store's error: nothing is
+   dispatched and no use is spent, as `exec.run` refuses before launch today. For `tool.call` the event also
+   carries the registry id and definition digest of the row `tool` resolved to, the two fields Amendment 8 item 6
+   names, so every dispatch, whatever the tool's `side_effect`, follows a durable record naming the actor, the tool,
+   the registry row and the decision.
 
 3. **Effective side effect.** The default decision depends on `side_effect`, and a row's `side_effect` is whatever
    its registrant wrote. `tool.check` and `tool.call` therefore both decide with the stricter of the row's value and
@@ -1099,7 +1105,8 @@ such as a single call.
 6. **Order of checks, and the refusal each one gives.**
    1. Arguments (item 1): `invalid_input`, and nothing is recorded.
    2. The decision (items 2 and 3), including counted grants: `deny` or `ask` with the decision object and the
-      decision event's id. The decision event is recorded.
+      decision event's id. The decision event is recorded, and a failed append of it refuses the call here with
+      the store's error, whatever the decision (item 2).
    3. The source (item 4): `exec.run` named, the source named, `mount_not_configured` or `tool_not_in_catalog`.
       Catalog membership is read from the mount's current catalog snapshot.
    4. The use of a counted grant (item 7): `grant_spent`.
@@ -1150,10 +1157,13 @@ such as a single call.
 9. **Record.** Each call that is allowed at step 2 appends one `tool_called` event to the caller's namespace event
    log: `{actor, tool, registry_id, source, target_verb, decision_source, decision_id, uses_left, outcome,
    error_class, error_reason}`. `outcome` is `ok`, `refused` (a refusal at step 3 or 4, or at step 5 by the gate or the
-   pin check), `failed` or `unknown` (item 10). The event carries neither the arguments nor the result. It is written through the same
+   pin check), `failed` or `unknown` (item 10). A refusal at step 3 or 4 records `refused` whatever the tool's
+   effect, so a `read` tool refused at step 3 records `refused`; item 10's `failed` for a `read` tool covers only the
+   ends item 10 names. The event carries neither the arguments nor the result. It is written through the same
    event store as `tool_check_decided`, its `actor` and `tool` strings pass the same secret check as Amendment 6
    applies, and it takes the same ADR-168 class, `age_archivable`. A refusal at step 1 records nothing, and a
-   refusal at step 2 leaves only the decision event.
+   refusal at step 2 leaves only the decision event. A call whose `tool_called` append fails after dispatch has no
+   such event, and its decision event is its record (item 11).
 
 10. **Ambiguous outcome.** A mounted call is sent once its request has been written to the server. A mutating
     call that ends after that point may have been applied (docs/packs/mounts.md), so its outcome is `unknown` when
@@ -1170,12 +1180,18 @@ such as a single call.
     dispatch and writes the event under it. The op's entry in the request response carries the id beside `result`,
     as `receipt: {"kind": "tool_called", "id": "<event id>"}`, and `result` stays the target's result unchanged
     (item 8), so `|` and `$prev` chain as before and `$prev` never resolves to the receipt. A caller reads the
-    receipt back with `get(id=<receipt id>)`, which already reads an event by its id. A refusal at steps 3 to 5
+    receipt back with `get(id=<receipt id>)`, which already reads an event by its id. `list` returns a
+    `tool_called` event only within the namespaces the caller's reads reach (ADR-007 Rule 3b), so a caller outside
+    the calling namespace finds none by listing. `get` resolves an id without a namespace check, for this event as
+    for every record (ADR-007 Rule 2), so a caller who holds a receipt id reads that event in any namespace; the
+    event carries no arguments and no result (item 9). A refusal at steps 3 to 5
     is recorded too (item 9), so its error details carry the same id as `receipt_id`. A refusal at step 2 writes no
     `tool_called` event, so its error details carry the decision event's id as `decision_event_id`, beside the
     decision object, and `get` reads that event back. A refusal at step 1 records nothing and carries neither id.
     The id is reported only once its event is written. If the append fails after the target ran, the result is
-    still returned, the entry carries `receipt: null`, and its `advisories` name the failed append.
+    still returned and the entry carries `receipt: null`: the allow is on record, the outcome is not. Its
+    `advisories` name the failed append and carry the decision event's id, which `get` reads back (item 2). A call
+    that has not been dispatched is never answered this way, since a failed append before dispatch refuses it.
 
     The request layer has no channel today from a handler to its op entry that bypasses `result`: `usage`,
     `reason` and `advisories` are added by the layer itself. The implementation adds one, for `receipt` only.
@@ -1193,7 +1209,9 @@ connectors' sign-in can serve as a stdio server and be mounted.
 
 What this closes, and what it leaves open. It closes the call through an already authorized host session when the
 session is the deployment's own, as in a deployment with one owner: the host is mounted, and every call that
-reaches the mount runs under that session. It does not close the case where the host session belongs to one caller
+reaches the mount runs under that session. One owner means here that every caller who can pass the gate to the
+mount's verbs is allowed to act as the deployment toward that server. It does not close the case where the host
+session belongs to one caller
 of a shared deployment, so that a call must run under that caller's session and under no other caller's. Nothing in
 this amendment selects a credential by caller (next paragraph). That case stays open and needs the decision for the
 hosted deployment.
@@ -1266,8 +1284,17 @@ even when the caller's gate would refuse the target verb.
 14. Receipt: the `receipt.id` on item 1's call, read with `get`, returns that call's `tool_called` event with
     outcome `ok`, and the call's `result` equals the direct call's. The `decision_event_id` on item 2's deny, read
     with `get`, returns its `tool_check_decided` event with `caller_verb` `tool.call`. The `receipt_id` on item 6's
-    `mount_not_configured` refusal, read with `get`, returns a `tool_called` event with outcome `refused`. Control:
+    `mount_not_configured` refusal, read with `get`, returns a `tool_called` event with outcome `refused`, and so does
+    the one on item 7's `exec:` refusal for a row registered with `side_effect` `read`, which is decided `allow` by
+    default before the source refuses it. A caller whose reads do not reach the calling namespace lists no
+    `tool_called` event from it, and `get` on item 1's receipt id still returns that event (ADR-007 Rule 2). Control:
     item 8's refusal at step 1 carries neither id.
+15. Record before dispatch: on a `write` tool allowed by a grant with `uses=1`, an injected failure of the decision
+    event's append refuses the call with the store's error; the target records no call, `uses_left` stays 1 and no
+    `tool_called` event exists. With the failure injected on the `tool_called` append after dispatch instead, the
+    target's result returns with `receipt: null`, the advisory names the failed append and the decision event's
+    id, and `get` on that id returns the `tool_check_decided` event naming the actor, the tool, the registry id
+    and `allow`. Control: the same call with no injected failure returns a receipt.
 
 ## Amendment 10 (2026-11-14): correcting an existing registration
 
