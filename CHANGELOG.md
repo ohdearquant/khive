@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `forms.resolve` takes an optional `form` (id, `form_id` or `form_id@revision`). With it, a printed
+  label counts only when that form prints it, each hit's `forms` lists only that form, and the reply
+  names the form; a wording two forms print for two fields resolves to one field per form. Names
+  and aliases count as before, and a form that is not loaded is refused.
 - `comm.topic_open`, `comm.post` and `comm.topic_members` add forum topics: a named thread in one
   namespace whose numbered posts reach every current participant. Posts are numbered without gaps,
   a post never commits against a stale member list, and a caller key replays a post. Generic note

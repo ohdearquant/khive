@@ -370,6 +370,7 @@ pub(crate) async fn resolve(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runti
     };
     let limit = limit(&args)?;
     let floor = min_similarity(&args)?;
+    let form_spec = params::opt_text(&args, "form")?;
     let folded = normalize(&text);
     if folded.is_empty() {
         return Err(invalid("text must contain a letter or a digit"));
@@ -377,8 +378,22 @@ pub(crate) async fn resolve(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runti
     let joined = fold(&text);
     let wanted = stems(&text);
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
+    // With a form named, a printed label counts only when that form prints
+    // it. Names and aliases belong to the field, not to a form, and count as
+    // they do without one.
+    let context = match &form_spec {
+        Some(spec) => Some(graph.find_form(spec)?),
+        None => None,
+    };
+    let on_form = |item: &Entity| {
+        context.is_none_or(|form| graph.form_of(item).is_some_and(|f| f.id == form.id))
+    };
     let fields = graph.of_type(FIELD);
-    let items = graph.of_type(FORM_ITEM);
+    let items: Vec<&Entity> = graph
+        .of_type(FORM_ITEM)
+        .into_iter()
+        .filter(|item| on_form(item))
+        .collect();
     let mut matches = Matches {
         graph: &graph,
         found: BTreeMap::new(),
@@ -515,6 +530,7 @@ pub(crate) async fn resolve(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runti
                 .items_of_field(field.id)
                 .into_iter()
                 .filter_map(|i| graph.get(i))
+                .filter(|i| on_form(i))
                 .collect();
             let printing: Vec<Value> = items
                 .iter()
@@ -599,6 +615,9 @@ pub(crate) async fn resolve(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runti
     }
     if wants(FORM) {
         for form in graph.of_type(FORM) {
+            if context.is_some_and(|c| c.id != form.id) {
+                continue;
+            }
             let by_title = normalize(&form.name) == folded;
             let by_id = prop_text(form, "form_id").is_some_and(|id| normalize(&id) == folded)
                 || graph.key(form.id).as_deref() == Some(text.as_str());
@@ -645,6 +664,9 @@ pub(crate) async fn resolve(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runti
     }
     if let Some(semantic) = semantic_rung {
         reply["semantic"] = semantic;
+    }
+    if let Some(form) = context {
+        reply["form"] = cite(form);
     }
     Ok(reply)
 }
