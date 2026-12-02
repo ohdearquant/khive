@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `annotates` counts only notes with a live `annotates` edge to one record, each note once; an
   anchor that does not resolve to a record the caller can read is refused, never counted as empty.
   Message notes are never counted. A store without grouped note counts refuses by name.
+- `tool.correct_source(tool, source, namespace)` changes the source of an existing registration in
+  place and keeps its id, within the stored source's scheme. Only an active grant on the verb admits
+  it. In one transaction it retires the namespace's live `allow` policies naming that tool exactly,
+  and appends one `tool_registration_changed` and one new `tool_source_corrected` event. `ask` and
+  `deny` rules stay live; grants pinned to the old definition stop matching, and `grants_inactive`
+  counts them. `tool.register` still refuses a changed source, and its refusal now names this verb.
+- `KhiveRuntime::update_entity_if_unchanged_with_unit_writes` commits a guarded entity update with
+  several events and guarded companion statements in one transaction. A companion that affects a
+  different number of rows than prepared refuses the whole update as a conflict.
 - `forms.load` takes `roles` on a field: the roles, from the term lists, of the subjects its lines
   may be about. A line binding the field that is about no subject, or whose subject holds another
   role, is refused as `field_role_refused`, naming the line, the field and the role, and nothing is written;
@@ -44,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through an index seek by source id. Before, it read every edge of the forms relations in the
   namespace, so its cost grew with the whole graph rather than with the forms in it. The graph it
   builds, and every reply, is unchanged. `KhiveRuntime::list_edges_from_sources` is the new read.
+
+### Breaking (Rust crates)
+
+- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
+  adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
+  The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
 
 ## [0.25.0] - 2026-12-01
 

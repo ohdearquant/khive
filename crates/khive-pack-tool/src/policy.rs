@@ -64,6 +64,102 @@ pub fn registry_retirement_statements(
     ]
 }
 
+/// Live `allow` rules a source correction retires (ADR-180 Amendment 13):
+/// every live `allow` row in the namespace whose tool label holds no `*` and
+/// equals `name` under the registry's ASCII fold, for any actor label.
+pub(crate) async fn source_correction_policies(
+    rt: &KhiveRuntime,
+    namespace: &str,
+    name: &str,
+) -> Result<Vec<PolicyRow>, RuntimeError> {
+    let mut reader = rt.sql().reader().await?;
+    let rows = reader
+        .query_all(
+            SqlStatement::new(
+                khive_runtime::sql!("correct-source-policies-select"),
+                vec![
+                    SqlValue::Text(namespace.into()),
+                    SqlValue::Text(name.to_ascii_lowercase()),
+                ],
+            )
+            .labelled("tool-correct-source-policies-select"),
+        )
+        .await?;
+    rows.iter().map(PolicyRow::from_row).collect()
+}
+
+/// The guarded statements that retire exactly the `listed` rules in the
+/// correction's transaction. The first retires the listed rows and must touch
+/// all of them; the second covers every matching rule still live and must
+/// touch none, so a rule written or retired after the read refuses the unit.
+pub(crate) fn source_correction_statements(
+    namespace: &str,
+    name: &str,
+    listed: &[String],
+    retired_at: i64,
+    actor: &str,
+) -> Result<Vec<khive_runtime::atomic_plan::PlanStatement>, RuntimeError> {
+    use khive_runtime::atomic_plan::{AffectedRowGuard, PlanStatement};
+
+    let listed_json = serde_json::to_string(listed)
+        .map_err(|error| RuntimeError::Internal(format!("policy id list: {error}")))?;
+    let count = u64::try_from(listed.len())
+        .map_err(|_| RuntimeError::Internal("policy id list is too long".into()))?;
+    let retire = |ids: SqlValue, label: &str| {
+        SqlStatement::new(
+            khive_runtime::sql!("correct-source-policies"),
+            vec![
+                SqlValue::Integer(retired_at),
+                SqlValue::Text(actor.into()),
+                SqlValue::Text(namespace.into()),
+                SqlValue::Text(name.to_ascii_lowercase()),
+                ids,
+            ],
+        )
+        .labelled(label)
+    };
+    Ok(vec![
+        PlanStatement {
+            statement: retire(SqlValue::Text(listed_json), "tool-correct-source-policies"),
+            guard: Some(AffectedRowGuard::exactly(count)),
+        },
+        PlanStatement {
+            statement: retire(SqlValue::Null, "tool-correct-source-unlisted-policies"),
+            guard: Some(AffectedRowGuard::exactly(0)),
+        },
+    ])
+}
+
+/// Granted rows in the namespace pinned to `registry_id` at `digest`.
+pub(crate) async fn granted_on_digest(
+    rt: &KhiveRuntime,
+    namespace: &str,
+    registry_id: Uuid,
+    digest: &str,
+) -> Result<u64, RuntimeError> {
+    let mut reader = rt.sql().reader().await?;
+    let rows = reader
+        .query_all(
+            SqlStatement::new(
+                khive_runtime::sql!("correct-source-grants-inactive"),
+                vec![
+                    SqlValue::Text(namespace.into()),
+                    SqlValue::Text(registry_id.to_string()),
+                    SqlValue::Text(digest.into()),
+                ],
+            )
+            .labelled("tool-correct-source-grants-inactive"),
+        )
+        .await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| RuntimeError::Internal("grant count returned no row".into()))?;
+    let count = row
+        .i64("inactive")
+        .map_err(|error| RuntimeError::Internal(format!("grant count: {error}")))?;
+    u64::try_from(count).map_err(|_| RuntimeError::Internal("grant count is negative".into()))
+}
+
 /// The caller's actor as one label, `kind:id`, except that the plain `actor`
 /// kind collapses to its id so a configured `lambda:khive` reads back as
 /// itself.

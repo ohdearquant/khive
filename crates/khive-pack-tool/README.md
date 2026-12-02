@@ -41,7 +41,8 @@ a stale retry cannot overwrite indexes from a newer registration.
 Changing `source` or `kind` on any existing registration refuses, including
 plain `exec:` and `mcp:` registrations and changing one `exec:` path to another.
 The refusal names the changed fields and requires registering the different
-source or kind under a new name. Equal, omitted and `null` values preserve the
+source or kind under a new name, or, for a source with the same scheme,
+correcting it in place with `tool.correct_source`. Equal, omitted and `null` values preserve the
 stored fields. A refused correction changes no other fields or capability
 links and appends no `tool_registration_changed` event.
 
