@@ -67,7 +67,7 @@ enum Command {
     Mount(crate::mount::MountCommand),
 
     /// Build a working SQLite DB from .khive/kg/*.ndjson sources (issue #174).
-    Sync(SyncArgs),
+    Sync(sync::SyncArgs),
 
     /// Introspect registered packs.
     #[command(subcommand)]
@@ -360,32 +360,6 @@ struct DbCheckArgs {
     integrity: bool,
 }
 
-#[derive(Parser, Debug)]
-struct SyncArgs {
-    /// Repository root containing .khive/kg/{entities,edges}.ndjson.
-    #[arg(long, default_value = ".")]
-    repo: PathBuf,
-
-    /// Output SQLite path. Close all clients and resolve any -wal/-shm before sync.
-    #[arg(long)]
-    db: PathBuf,
-
-    /// Namespace for imported records.
-    #[arg(long, default_value = "local")]
-    namespace: String,
-
-    /// After the rebuild, embed the rebuilt rows: runs `kkernel reindex
-    /// --stale-only --no-knowledge` on the output database with the engines
-    /// the resolved config declares, and prints its report on a second line.
-    #[arg(long)]
-    embed: bool,
-
-    /// Config file `--embed` resolves engines from (env `KHIVE_CONFIG`).
-    /// Absent: the same home-fallback search `kkernel reindex` uses.
-    #[arg(long = "config", env = "KHIVE_CONFIG", requires = "embed")]
-    config: Option<PathBuf>,
-}
-
 #[derive(Subcommand, Debug)]
 enum PackCommand {
     /// List all registered packs with their verb / note kind / entity kind surface.
@@ -577,7 +551,7 @@ pub async fn cli_main() -> Result<()> {
 
     match command {
         Command::Mount(command) => crate::mount::run(command).await,
-        Command::Sync(s) => cmd_sync(s).await,
+        Command::Sync(s) => sync::cmd_sync(s).await,
         Command::Pack(p) => cmd_pack(p),
         Command::Kg(k) => kg::run_kg(k).await,
         #[cfg(feature = "repo-showcase")]
@@ -1436,66 +1410,6 @@ fn init_tracing(level: &str) {
         .with_env_filter(filter)
         .with_ansi(false)
         .init();
-}
-
-async fn cmd_sync(args: SyncArgs) -> Result<()> {
-    let report = sync::run_sync(&args.repo, &args.db, &args.namespace)
-        .await
-        .with_context(|| {
-            format!(
-                "sync failed for repo={} db={}",
-                args.repo.display(),
-                args.db.display()
-            )
-        })?;
-    let json = serde_json::to_string(&report).expect("serialize SyncReport");
-    println!("{json}");
-    if args.embed {
-        let db = args
-            .db
-            .to_str()
-            .with_context(|| {
-                format!(
-                    "sync --embed needs a UTF-8 database path; got {}",
-                    args.db.display()
-                )
-            })?
-            .to_owned();
-        return reindex::run_reindex(sync_embed_args(db, args.namespace, args.config))
-            .await
-            .context("sync --embed: the database was rebuilt; embedding its rows failed");
-    }
-    if report.entities_without_vectors > 0 {
-        eprintln!(
-            "note: {} entities have no vectors, so vector search does not find them yet; run `kkernel reindex --stale-only --db {}`, or pass --embed to sync",
-            report.entities_without_vectors,
-            args.db.display()
-        );
-    }
-    Ok(())
-}
-
-/// The reindex `kkernel sync --embed` runs on the database it just rebuilt:
-/// entities and notes only, re-embedding the rows that have no current vector.
-fn sync_embed_args(db: String, namespace: String, config: Option<PathBuf>) -> reindex::ReindexArgs {
-    reindex::ReindexArgs {
-        id: None,
-        db: Some(db),
-        config,
-        model: None,
-        batch_size: None,
-        keep_existing: false,
-        stale_only: true,
-        namespace: Some(namespace),
-        knowledge_only: false,
-        no_knowledge: true,
-        best_effort: false,
-        no_sections: false,
-        sections_only: false,
-        rebuild_fts: false,
-        fts_only: false,
-        human: false,
-    }
 }
 
 fn cmd_pack(cmd: PackCommand) -> Result<()> {
