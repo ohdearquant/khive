@@ -12,7 +12,7 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 | `forms.add_item` | Add an item to a loaded form and report which fields its label matches. |
 | `forms.same` | Record that an item means an existing field, or a new one. |
 | `forms.split` | Record that one label names two things: rename, add, and a general field over both. |
-| `forms.resolve` | Find the field a wording means, from the exact wording down to its initials and its words; a shared wording resolves as ambiguous, and a miss names the nearest fields. |
+| `forms.resolve` | Find the field a wording means, from the exact wording down to its initials and its words; a shared wording resolves as ambiguous, and a miss names the nearest fields. With `form`, only the labels that form prints count. |
 | `forms.neighbourhood` | Read one node with its typed edges. |
 | `forms.terms` | List the loaded kinds, roles, relations, purposes and counting qualifiers, each with its definition and aliases, and whether a relation carries. |
 | `forms.subjects` | List the subjects one form revision declares; the revision loaded last unless one is named. |
