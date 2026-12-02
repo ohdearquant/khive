@@ -2472,8 +2472,11 @@ not optional transport `sent_at` metadata.
 
 `fields` accepts the ordinary top-level message keys plus stable property
 aliases (`comm_schema_version`, `from_actor`, `to_actor`, `thread_id`,
-`sent_at`, `outbound_ref`, `sent_by_process`). Unknown names and an empty list
-are errors. Omit it for the existing full-body response.
+`sent_at`, `outbound_ref`, `sent_by_process`, `idempotency_key`, `origin`,
+`trust`, `labels`, `tags`). `tags` is the array the sender passed to
+`comm.send` or `comm.reply`, `null` on a message sent without tags; `labels` is
+the screening label list of an ingested external message. Unknown names and an
+empty list are errors. Omit it for the existing full-body response.
 
 ### `comm.unread` — Assertive
 

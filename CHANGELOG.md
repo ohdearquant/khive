@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gtd.assign` takes `properties`, written with the task in one transaction, so a task never
   exists without them. A field the verb takes as a parameter, or a reserved key, is refused there,
   and a keyed replay must carry the same values.
+- `comm.inbox` and `comm.thread` project `tags` in `fields`: the sender's tags, or `null` on a
+  message sent without tags. The field was refused before, and `labels` reads a different property.
 - `comm.topic_open`, `comm.post` and `comm.topic_members` add forum topics: a named thread in one
   namespace whose numbered posts reach every current participant. Posts are numbered without gaps,
   a post never commits against a stale member list, and a caller key replays a post. Generic note
