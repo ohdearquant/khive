@@ -848,6 +848,11 @@ and writes none. `operation/<vocabulary>/<entity_type>/<name>` stays for this pa
 When `forms.load` creates a form entity, and when `forms.replay` rebuilds one, the verb claims
 `forms/form/<form_id>@<revision>` on that entity.
 
+When `forms.load` creates a document type or an issuer, and when `forms.replay` rebuilds one, the
+verb claims `forms/document_type/<document_type_id>` on the document type and
+`forms/issuer/<folded name>` on the issuer. A load that loses either claim to a concurrent load
+writes nothing, reads the namespace again and links its form to the one that holds it.
+
 When `forms.load`, `forms.add_item`, `forms.same` or `forms.split` gives a field a wording, as its
 name or an alias, the verb claims `forms/wording/<folded wording>` on that field. A general field
 claims none, and `forms.replay` claims none. A field keeps the claim on a wording it no longer

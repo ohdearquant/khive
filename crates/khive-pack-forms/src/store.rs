@@ -167,6 +167,17 @@ pub(crate) fn form_revision_entity_key(key: &str) -> Result<String, RuntimeError
     Ok(format!("forms/form/{revision}"))
 }
 
+/// The ADR-221 claim a document type holds on the id its documents give it,
+/// so that two loads that read the namespace at once make it once.
+pub(crate) fn document_type_entity_key(document_type_id: &str) -> String {
+    format!("forms/document_type/{document_type_id}")
+}
+
+/// The ADR-221 claim an issuer holds on its folded name, for the same reason.
+pub(crate) fn issuer_entity_key(name: &str) -> String {
+    format!("forms/issuer/{}", normalize(name))
+}
+
 /// The content key of one document type.
 pub(crate) fn document_type_key(document_type_id: &str) -> String {
     format!("document_type:{document_type_id}")

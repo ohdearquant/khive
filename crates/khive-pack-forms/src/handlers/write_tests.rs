@@ -754,3 +754,178 @@ async fn every_kind_of_wording_is_claimed_by_its_field() {
         );
     }
 }
+
+/// `document()` under another form id and source, with `extra` set on it.
+fn other_form(form_id: &str, extra: &Value) -> Value {
+    let mut doc = document();
+    doc["form_id"] = json!(form_id);
+    doc["source"] =
+        json!({"url": format!("https://forms.example/{form_id}.pdf"), "sha256": "4".repeat(64)});
+    for (key, value) in extra.as_object().expect("an object") {
+        doc[key.as_str()] = value.clone();
+    }
+    doc
+}
+
+/// forms.load of `document` whose first attempt reads `stale`, as a load that
+/// read the namespace before a concurrent load committed does.
+async fn load_after(ctx: &Ctx<'_>, document: &Value, stale: Graph) -> Result<Value, RuntimeError> {
+    let mut stale = Some(stale);
+    attempts(ctx, |graph| {
+        let read = stale.take().unwrap_or(graph);
+        load_from(ctx, json!({"document": document.clone()}), read)
+    })
+    .await
+}
+
+async fn holder_of_key(ctx: &Ctx<'_>, key: &str) -> Option<Uuid> {
+    ctx.runtime
+        .get_entity_by_key(ctx.token, "concept", key)
+        .await
+        .expect("key read")
+        .map(|holder| holder.id)
+}
+
+/// Two loads of different forms that declare one new document type: the
+/// load that read the namespace before the other committed loses the type's
+/// claim, writes nothing, reads again and links its form to the other's type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_loses_a_document_type_claim_links_its_form_to_the_winner() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let permit = json!({"document_type": {"id": "permit-application", "name": "Permit application", "origin": "applicant"}});
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let stale_again = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert!(stale.document_type_by_id("permit-application").is_none());
+
+    let first = load(&ctx, json!({"document": other_form("RACE-A", &permit)}))
+        .await
+        .expect("the first load writes");
+    let type_id = first["document_type"]["id"]
+        .as_str()
+        .expect("type id")
+        .to_owned();
+    assert_eq!(
+        holder_of_key(&ctx, &document_type_entity_key("permit-application"))
+            .await
+            .map(|id| id.to_string()),
+        Some(type_id.clone())
+    );
+
+    let lost = load_from(
+        &ctx,
+        json!({"document": other_form("RACE-B", &permit)}),
+        stale,
+    )
+    .await
+    .expect_err("a write from the earlier read loses the type's claim");
+    assert_eq!(
+        lost_on(&lost),
+        Some(document_type_entity_key("permit-application")),
+        "{lost}"
+    );
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert!(latest.form_by_key("form:RACE-B@1").is_none());
+
+    let second = load_after(&ctx, &other_form("RACE-B", &permit), stale_again)
+        .await
+        .expect("the load reads again and writes");
+    assert_eq!(second["loaded"], true, "{second}");
+    assert_eq!(second["document_type"]["id"], json!(type_id), "{second}");
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let permits: Vec<_> = latest
+        .of_type(DOCUMENT_TYPE)
+        .into_iter()
+        .filter(|t| prop_text(t, "document_type_id").as_deref() == Some("permit-application"))
+        .collect();
+    assert_eq!(permits.len(), 1);
+    assert_eq!(latest.out(permits[0].id, EdgeRelation::Contains).len(), 2);
+}
+
+/// The same for an issuer, named by two documents in different case.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_loses_an_issuer_claim_links_its_form_to_the_winner() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let stale_again = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+
+    let first = load(
+        &ctx,
+        json!({"document": other_form("RACE-A", &json!({"issuer": {"name": "City of Example", "jurisdiction": "US"}}))}),
+    )
+    .await
+    .expect("the first load writes");
+    assert_eq!(first["counts"]["issuers"], 1, "{first}");
+    let shouted = other_form(
+        "RACE-B",
+        &json!({"issuer": {"name": "CITY OF EXAMPLE", "jurisdiction": "US"}}),
+    );
+
+    let lost = load_from(&ctx, json!({"document": shouted.clone()}), stale)
+        .await
+        .expect_err("a write from the earlier read loses the issuer's claim");
+    assert_eq!(
+        lost_on(&lost),
+        Some(issuer_entity_key("City of Example")),
+        "{lost}"
+    );
+
+    let second = load_after(&ctx, &shouted, stale_again)
+        .await
+        .expect("the load reads again and writes");
+    assert_eq!(second["loaded"], true, "{second}");
+    assert_eq!(second["counts"]["issuers"], 0, "{second}");
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let issuers = latest.of_type(FORM_ISSUER);
+    assert_eq!(issuers.len(), 1);
+    assert_eq!(
+        holder_of_key(&ctx, &issuer_entity_key("city of example")).await,
+        Some(issuers[0].id)
+    );
+    assert_eq!(latest.out(issuers[0].id, EdgeRelation::Contains).len(), 2);
+}
+
+/// A replayed document type and issuer hold the claims a load gives them, so
+/// a load racing the replay cannot make either a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_document_type_and_issuer_hold_their_claims() {
+    let source = Harness::new();
+    let source_token = source.token();
+    let source_ctx = source.ctx(&source_token);
+    load(
+        &source_ctx,
+        json!({"document": other_form("RACE-A", &json!({"issuer": {"name": "City of Example", "jurisdiction": "US"}}))}),
+    )
+    .await
+    .expect("the form loads");
+    let exported = crate::handlers::read::export(&source_ctx, json!({}))
+        .await
+        .expect("export");
+
+    let target = Harness::new();
+    let target_token = target.token();
+    let target_ctx = target.ctx(&target_token);
+    replay(&target_ctx, json!({"document": exported}))
+        .await
+        .expect("the replay writes");
+    let latest = Graph::load(target_ctx.runtime, target_ctx.token)
+        .await
+        .expect("graph");
+    let document_type = latest
+        .document_type_by_id("RACE-A")
+        .expect("the minted type");
+    let issuer = latest.of_type(FORM_ISSUER)[0].id;
+    assert_eq!(
+        holder_of_key(&target_ctx, &document_type_entity_key("RACE-A")).await,
+        Some(document_type.id)
+    );
+    assert_eq!(
+        holder_of_key(&target_ctx, &issuer_entity_key("City of Example")).await,
+        Some(issuer)
+    );
+}

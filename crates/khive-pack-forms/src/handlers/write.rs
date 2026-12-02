@@ -17,11 +17,12 @@ use super::params::{self, Args};
 use super::views::{field_reply, nearest};
 use super::Ctx;
 use crate::store::{
-    aliases, document_type_key, field_name_key, form_key, form_revision_entity_key, invalid,
-    is_general, is_system, known_as_of, known_as_pairs, known_as_value, label, lost_error, lost_on,
-    node_content_key, pending_premise, pending_premises, prop, prop_text, property_map, props,
-    quoted_names, scalar, staged_property_text, strings, type_of, wording_key, wordings, Graph,
-    Writes, GRAPH_RELATIONS, WORDING_KEY_PREFIX,
+    aliases, document_type_entity_key, document_type_key, field_name_key, form_key,
+    form_revision_entity_key, invalid, is_general, is_system, issuer_entity_key, known_as_of,
+    known_as_pairs, known_as_value, label, lost_error, lost_on, node_content_key, pending_premise,
+    pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
+    staged_property_text, strings, type_of, wording_key, wordings, Graph, Writes, GRAPH_RELATIONS,
+    WORDING_KEY_PREFIX,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -1186,6 +1187,9 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         (None, Some(spec)) => {
             counts.document_types = 1;
             let id = writes.create_entity(DOCUMENT_TYPE, &spec.name, None, type_props(spec))?;
+            // A new type claims its id: a concurrent load that also found none
+            // loses the claim, reads again and links its form to this one.
+            writes.add_key(id, document_type_entity_key(&own_type));
             (id, false)
         }
         (None, None) => {
@@ -1200,6 +1204,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                     ("minted", json!(true)),
                 ]),
             )?;
+            writes.add_key(id, document_type_entity_key(&own_type));
             (id, true)
         }
     };
@@ -1222,12 +1227,15 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             Some(id) => id,
             None => {
                 counts.issuers += 1;
-                writes.create_entity(
+                let id = writes.create_entity(
                     FORM_ISSUER,
                     &name,
                     None,
                     map([("jurisdiction", json!(jurisdiction))]),
-                )?
+                )?;
+                // As a new document type claims its id, a new issuer claims its name.
+                writes.add_key(id, issuer_entity_key(&name));
+                id
             }
         };
         writes.link(issuer, EdgeRelation::Contains, form);
@@ -2689,6 +2697,15 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
                 ),
             )?;
         }
+        // A document type and an issuer claim what identifies them, as forms.load claims them.
+        let identity_claim = match entity_type.as_str() {
+            DOCUMENT_TYPE => properties
+                .get("document_type_id")
+                .and_then(staged_property_text)
+                .map(|type_id| document_type_entity_key(&type_id)),
+            FORM_ISSUER => Some(issuer_entity_key(&name)),
+            _ => None,
+        };
         writes.create_entity_with_id(
             id,
             &entity_type,
@@ -2696,6 +2713,9 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
             params::opt_text(node, "description")?.as_deref(),
             properties,
         );
+        if let Some(claim) = identity_claim {
+            writes.add_key(id, claim);
+        }
         match entity_type.as_str() {
             FORM => writes.add_key(id, form_revision_entity_key(&key)?),
             FIELD => {

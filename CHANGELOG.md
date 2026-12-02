@@ -272,6 +272,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers as a later call would. A wording whose claim another field keeps is not added as an
   alias, with a warning. Fields written before this release hold no claim and are still refused
   by the check on the namespace as read (#6863).
+- Concurrent `forms.load` calls create at most one document type per `document_type_id` and at
+  most one issuer per folded name in a namespace. A new document type claims
+  `forms/document_type/<document_type_id>` and a new issuer claims `forms/issuer/<folded name>`,
+  also when `forms.replay` rebuilds one; a load that loses a claim writes nothing, reads the
+  namespace again and links its form to the one that won. A document type or issuer written before
+  this release holds no claim; a load still finds it by reading the namespace (#7102).
 - Concurrent `forms.same` and `forms.split` calls bind an item to at most one field. Every bind
   writes the item, recording the verb as `bound_by`, against the values it was read with, so a
   call that read the item before another bound it writes nothing and then answers
