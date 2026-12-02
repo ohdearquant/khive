@@ -1631,7 +1631,7 @@ Amendments 10 and 11 precede this amendment; their registration and retirement r
 
 ## Amendment 13 (2026-12-01): correcting a source in place and restoring a retired registration
 
-**Status: Accepted (2026-12-01).** Refs #7119. It qualifies Amendment 10 item 4 for `source` and
+**Status: Accepted 2026-12-01 (#7145).** Refs #7119. It qualifies Amendment 10 item 4 for `source` and
 the last paragraph of Amendment 11 for revival. `kind` stays immutable on every existing row.
 Amendments 10, 11 and 12 otherwise remain in force.
 
@@ -1745,8 +1745,9 @@ the reason Amendment 9 gives for `exec.run`.
 its requester, so a store in which every call carries the same actor identity can neither correct a
 source in place nor restore a retired row. Such a deployment has two paths. It can add a second actor
 identity to decide grants, as every grant already requires. Or it can keep one identity and use the
-new-name path of Amendment 10 item 4: register the corrected definition under a new name, while the
-old name stays retired and reserved. This is a deliberate limit of the two-actor rule. Admitting one
+new-name path of Amendment 10 item 4: register the corrected definition under a new name. For a
+source correction the old row stays live under its old name and its old source, and can be retired
+as any row is; for a restore the old name stays retired and reserved. This is a deliberate limit of the two-actor rule. Admitting one
 actor on its own decision would let a single actor retarget or revive an established name with no
 second decision, which is the change this section exists to prevent.
 
