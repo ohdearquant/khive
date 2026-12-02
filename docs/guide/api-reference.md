@@ -4107,10 +4107,10 @@ current status. A requester cannot grant its own request.
 
 `uses` is optional and must be a positive integer. It is stored on the grant as `uses_left`, and a
 counted grant is active only while `uses_left` is above zero. `exec.run` allowed by a counted grant
-spends one use after its pre-launch checks pass and before the sandbox starts; a run refused before
-launch spends none. A spent use is not given back: not to a run that fails after those checks and
-before its process starts (materializing its tree, preparing its sandbox directory or profile,
-spawning), and not to a run that starts and then fails. When the grant is no
+spends one use after its pre-launch checks pass and before the sandbox starts; a run refused by
+those checks spends none. A spent use is not returned, whether the run then fails before its
+process starts (materializing its tree, preparing its sandbox directory or profile, spawning) or
+after it starts. When the grant is no
 longer active by then (its last use was spent, or it was revoked or expired after the decision), the
 run is refused with `grant_spent`, naming the grant, and is not decided again. A spent grant keeps
 status `granted` with `uses_left` 0. `tool.deny` and `tool.revoke` keep the count. A counted grant

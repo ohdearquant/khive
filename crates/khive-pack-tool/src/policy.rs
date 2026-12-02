@@ -1674,7 +1674,9 @@ pub enum GrantSpend {
 /// answers `true` a counted grant's `uses_left` is decremented in the same unit,
 /// so of two calls racing for the last use exactly one is `Consumed`. The caller
 /// passes the registration pin its decision was evaluated against. A use is
-/// never returned, including when the call then fails. This unit is listed in
+/// never returned, including when the call then fails. An error inside the
+/// unit fails it, so a decrement made before the error is rolled back with
+/// it and the caller gets that error. This unit is listed in
 /// ADR-091's write-transaction audit; see ADR-180 Amendment 9 item 7.
 pub async fn spend_grant_use(
     rt: &KhiveRuntime,
@@ -1689,6 +1691,11 @@ pub async fn spend_grant_use(
     let actor = actor.to_string();
     let tool = tool.to_string();
     let registration = registration.cloned();
+    // An error inside the unit, the read-back after the decrement included,
+    // fails the unit so the writer rolls the decrement back; the caller gets
+    // that error, not the writer's.
+    let failure = std::sync::Arc::new(std::sync::Mutex::new(None::<RuntimeError>));
+    let unit_failure = std::sync::Arc::clone(&failure);
     let result = rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
         let outcome: Result<GrantSpend, RuntimeError> = async {
             let now = now_micros();
@@ -1714,11 +1721,28 @@ pub async fn spend_grant_use(
                 None => Err(RuntimeError::Internal(format!("tool grant {grant_id} lost its count while spending a use"))),
             }
         }.await;
-        Ok(Box::new(outcome) as Box<dyn Any + Send>)
-    }))).await?;
-    *result
-        .downcast::<Result<GrantSpend, RuntimeError>>()
-        .map_err(|_| RuntimeError::Internal("unexpected tool grant spend result".into()))?
+        match outcome {
+            Ok(spend) => Ok(Box::new(spend) as Box<dyn Any + Send>),
+            Err(error) => {
+                let message = format!("tool grant spend rolled back: {error}");
+                if let Ok(mut slot) = unit_failure.lock() {
+                    *slot = Some(error);
+                }
+                Err(khive_storage::StorageError::Internal(message))
+            }
+        }
+    }))).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let failed = failure.lock().ok().and_then(|mut slot| slot.take());
+            return Err(failed.unwrap_or_else(|| error.into()));
+        }
+    };
+    result
+        .downcast::<GrantSpend>()
+        .map(|spend| *spend)
+        .map_err(|_| RuntimeError::Internal("unexpected tool grant spend result".into()))
 }
 
 #[cfg(test)]

@@ -221,6 +221,41 @@ async fn a_spend_checks_the_named_grant_for_the_caller_and_the_pin() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+async fn a_spend_that_fails_after_its_decrement_rolls_the_decrement_back() {
+    let f = Fixture::new();
+    let entity = f.register(TOOL).await;
+    let pin = RegistryPin::from_entity(&entity).unwrap();
+    let id = f.request(TOOL, ACTOR).await;
+    f.call("tool.grant", json!({"id":id, "uses":3})).await;
+    // Once the count changes, the row moves to another id, so the unit's
+    // read-back of the grant finds nothing and the unit fails after its write.
+    f.rt.backend()
+        .apply_pack_ddl_statements(&[
+            "CREATE TRIGGER move_spent_grant AFTER UPDATE OF uses_left ON tool_grants \
+             BEGIN UPDATE tool_grants SET id = NEW.id || '-moved' WHERE id = NEW.id; END",
+        ])
+        .unwrap();
+
+    let error = spend_grant_use(&f.rt, "local", &id, ACTOR, TOOL, Some(&pin))
+        .await
+        .expect_err("the read-back finds no grant");
+    assert!(error.to_string().contains("lost its count"), "{error}");
+
+    // The decrement and the move were rolled back together.
+    let moved = format!("{id}-moved");
+    let rows = f.call("tool.requests", json!({})).await["requests"].clone();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != moved),
+        "{rows}"
+    );
+    assert_eq!(f.row(&id).await["uses_left"], 3);
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn an_uncounted_grant_spends_nothing() {
     let f = Fixture::new();
     let entity = f.register(TOOL).await;
