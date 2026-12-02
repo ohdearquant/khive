@@ -142,6 +142,10 @@ pub struct KhiveMcpServer {
     /// when delivery state cannot be durably marked.
     #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
     pub(super) channel_loop_admission: ChannelLoopAdmission,
+    /// The comm runtime's recipient-ingress authority, claimed before pack
+    /// loading when the comm pack is loaded. Lent to residents that register
+    /// recipient ingress; `None` without the comm pack.
+    pub(super) recipient_ingress: Option<Arc<crate::components::RecipientIngressHost>>,
 }
 
 /// Failure reason inside a [`PackRegError`].

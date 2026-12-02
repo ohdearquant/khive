@@ -315,6 +315,10 @@ impl PackRegistry {
 
         Self::validate_pack_selection_from(&all, names)?;
 
+        // No pack receives a runtime whose ingress authority is still
+        // claimable: a host that needs it claimed it before this call.
+        runtime.seal_ingress_authority();
+
         // Register every requested pack; VerbRegistryBuilder::build()
         // performs the topo-sort, so insertion order here does not matter.
         for name in names {
@@ -463,6 +467,13 @@ impl PackRegistry {
         };
 
         Self::validate_pack_selection_from(factories, names)?;
+
+        // No pack receives a runtime whose ingress authority is still
+        // claimable: a host that needs it claimed it before this call.
+        default_runtime.seal_ingress_authority();
+        for runtime in runtimes.values() {
+            runtime.seal_ingress_authority();
+        }
 
         builder.kg_read_resolver = Some(Arc::new(crate::kg_read::KgReadResolver::new(
             default_runtime,

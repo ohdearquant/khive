@@ -79,7 +79,21 @@ impl ServeRegistrations {
                  and pass only channels/residents to serve_server_with_registrations"
             );
         }
+        if self.has_recipient_ingress() {
+            anyhow::bail!(
+                "a resident with recipient ingress needs the ingress authority claimed before \
+                 the server loads packs; register it through run_with_registrations"
+            );
+        }
         Ok(())
+    }
+
+    /// Whether any resident registers recipient ingress, which the boot then
+    /// claims and carries as a process-local callback.
+    pub(super) fn has_recipient_ingress(&self) -> bool {
+        self.residents
+            .iter()
+            .any(crate::components::ResidentComponentRegistration::has_recipient_ingress)
     }
 
     #[cfg(unix)]
@@ -89,7 +103,9 @@ impl ServeRegistrations {
         daemon_disabled: bool,
     ) -> anyhow::Result<()> {
         require_local_dispatch_for(
-            !self.config_validators.is_empty() || !self.send_routes.is_empty(),
+            !self.config_validators.is_empty()
+                || !self.send_routes.is_empty()
+                || self.has_recipient_ingress(),
             args,
             daemon_disabled,
         )
@@ -177,8 +193,9 @@ pub(super) fn test_channel_keys(registry: &ChannelRegistry) -> Vec<(String, Stri
 ///
 /// Request forwarding does not depend on the transport or on how the server was
 /// built: a non-daemon host with a file-backed store forwards to the warm daemon,
-/// which has none of this process's validators or routes. A host carrying them
-/// must therefore be the daemon or select local dispatch with `KHIVE_NO_DAEMON=1`.
+/// which has none of this process's validators, routes or recipient-ingress
+/// registrations. A host carrying them must therefore be the daemon or select
+/// local dispatch with `KHIVE_NO_DAEMON=1`.
 #[cfg(unix)]
 pub(super) fn require_local_dispatch_for(
     carries_callbacks: bool,
@@ -187,7 +204,8 @@ pub(super) fn require_local_dispatch_for(
 ) -> anyhow::Result<()> {
     if carries_callbacks && !args.daemon && !daemon_disabled {
         anyhow::bail!(
-            "caller configuration validators and send routes cannot be forwarded to a daemon; \
+            "caller configuration validators, send routes and residents with recipient ingress \
+             cannot be forwarded to a daemon; \
              use a daemon host or set KHIVE_NO_DAEMON=1 for local dispatch"
         );
     }

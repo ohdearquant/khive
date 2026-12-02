@@ -108,6 +108,78 @@ type ComponentFactory = Arc<dyn Fn(HostContext) -> ComponentFuture + Send + Sync
 type ResidentFactory =
     Arc<dyn Fn(HostContext, Arc<khive_channel::ChannelRegistry>) -> ComponentFuture + Send + Sync>;
 
+type IngressResidentFactory = Arc<
+    dyn Fn(
+            HostContext,
+            Arc<khive_channel::ChannelRegistry>,
+            khive_runtime::comm_recipient::RecipientIngress,
+        ) -> ComponentFuture
+        + Send
+        + Sync,
+>;
+
+type RecipientEnrollmentFn = Arc<
+    dyn Fn(
+            Option<&toml::Value>,
+        ) -> Result<
+            khive_runtime::comm_recipient::RecipientEnrollment,
+            khive_runtime::RuntimeError,
+        > + Send
+        + Sync,
+>;
+
+/// Work a component's host runs once supervision of it has ended for good:
+/// after a permanent failure, an exhausted restart budget, a clean finish, or
+/// the daemon's shutdown.
+type FinalStop =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+/// The recipient-ingress authority of the runtime the comm pack is bound to,
+/// claimed by `run_with_registrations` before any pack was constructed
+/// (ADR-105, amendments of 2026-10-30 and 2026-12-02). The server holds it and
+/// registers each ingress resident's channel under it; no pack, verb or
+/// resident receives it.
+pub(crate) struct RecipientIngressHost {
+    runtime: khive_runtime::KhiveRuntime,
+    authority: khive_runtime::comm_recipient::IngressAuthority,
+}
+
+impl RecipientIngressHost {
+    /// Claim `runtime`'s ingress authority. Call before the runtime is handed
+    /// to pack loading, which seals it. `None` when it was already claimed.
+    pub(crate) fn claim(runtime: &khive_runtime::KhiveRuntime) -> Option<Arc<Self>> {
+        match runtime.claim_ingress_authority() {
+            Ok(authority) => Some(Arc::new(Self {
+                runtime: runtime.clone(),
+                authority,
+            })),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "recipient ingress authority unavailable; residents with recipient \
+                     ingress will not start"
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn runtime(&self) -> &khive_runtime::KhiveRuntime {
+        &self.runtime
+    }
+}
+
+#[derive(Clone)]
+enum ResidentStart {
+    Plain(ResidentFactory),
+    Ingress {
+        kind: String,
+        slug: String,
+        enrollment: RecipientEnrollmentFn,
+        start: IngressResidentFactory,
+    },
+}
+
 /// One caller-owned resident, supervised beside the host's channel loops.
 ///
 /// Register through [`crate::serve::ServeRegistrations`] before serving. The
@@ -123,7 +195,7 @@ pub struct ResidentComponentRegistration {
     pub backoff_initial_ms: u64,
     pub backoff_max_ms: u64,
     pub shutdown_timeout_ms: u64,
-    start: ResidentFactory,
+    start: ResidentStart,
 }
 
 impl ResidentComponentRegistration {
@@ -142,21 +214,191 @@ impl ResidentComponentRegistration {
             backoff_initial_ms: 1_000,
             backoff_max_ms: 60_000,
             shutdown_timeout_ms: 5_000,
-            start: Arc::new(start),
+            start: ResidentStart::Plain(Arc::new(start)),
         }
     }
 
-    fn bind(&self, channels: Arc<khive_channel::ChannelRegistry>) -> ComponentRegistration {
-        let start = self.start.clone();
-        ComponentRegistration {
-            name: self.name,
-            restart: self.restart,
-            max_restarts: self.max_restarts,
-            backoff_initial_ms: self.backoff_initial_ms,
-            backoff_max_ms: self.backoff_max_ms,
-            shutdown_timeout_ms: self.shutdown_timeout_ms,
-            start: Arc::new(move |context| start(context, channels.clone())),
+    /// A resident that commits inbound deliveries for one transport channel
+    /// (ADR-105, amendment of 2026-12-02).
+    ///
+    /// Before every start, the first and each supervised restart, the host
+    /// reads the configuration value registered under this resident's name,
+    /// runs the component's configuration validator on it, then `enrollment`,
+    /// and registers the exact `(kind, slug)` with the enrolled recipient, the
+    /// host's resolved actor ([`HostContext::actor`]) and its resolved write
+    /// namespace ([`HostContext::namespace`]) on the runtime the comm pack is
+    /// bound to. The new [`RecipientIngress`] is the start function's third
+    /// argument, by value, so a handle from an earlier start refuses. The
+    /// resident commits through [`KhiveMcpServer::recipient_ingress_runtime`].
+    /// The registration ends when the resident stops for good or the daemon
+    /// shuts down.
+    ///
+    /// `enrollment` is a pure function of the configuration value and returns
+    /// the enrolled recipient only. A validator rejection, an enrollment error,
+    /// a host with no resolved actor, or a server that holds no ingress
+    /// authority (one not started through `run_with_registrations`) registers
+    /// nothing and leaves the resident permanently failed, naming it, its
+    /// `(kind, slug)` and the reason.
+    ///
+    /// [`RecipientIngress`]: khive_runtime::comm_recipient::RecipientIngress
+    pub fn with_recipient_ingress(
+        name: &'static str,
+        kind: impl Into<String>,
+        slug: impl Into<String>,
+        enrollment: impl Fn(
+                Option<&toml::Value>,
+            ) -> Result<
+                khive_runtime::comm_recipient::RecipientEnrollment,
+                khive_runtime::RuntimeError,
+            > + Send
+            + Sync
+            + 'static,
+        start: impl Fn(
+                HostContext,
+                Arc<khive_channel::ChannelRegistry>,
+                khive_runtime::comm_recipient::RecipientIngress,
+            ) -> ComponentFuture
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self {
+            start: ResidentStart::Ingress {
+                kind: kind.into(),
+                slug: slug.into(),
+                enrollment: Arc::new(enrollment),
+                start: Arc::new(start),
+            },
+            ..Self::new(name, |_, _| Box::pin(async { Ok(()) }))
         }
+    }
+
+    fn ingress_route(&self) -> Option<(&str, &str)> {
+        match &self.start {
+            ResidentStart::Plain(_) => None,
+            ResidentStart::Ingress { kind, slug, .. } => Some((kind.as_str(), slug.as_str())),
+        }
+    }
+
+    /// Whether this resident registers recipient ingress, which makes it a
+    /// process-local callback of the boot that claims the authority.
+    pub(crate) fn has_recipient_ingress(&self) -> bool {
+        self.ingress_route().is_some()
+    }
+
+    fn bind(
+        &self,
+        channels: Arc<khive_channel::ChannelRegistry>,
+        ingress_host: Option<Arc<RecipientIngressHost>>,
+    ) -> (ComponentRegistration, Option<FinalStop>) {
+        let mut final_stop: Option<FinalStop> = None;
+        let start: ComponentFactory = match &self.start {
+            ResidentStart::Plain(start) => {
+                let start = start.clone();
+                Arc::new(move |context| start(context, channels.clone()))
+            }
+            ResidentStart::Ingress {
+                kind,
+                slug,
+                enrollment,
+                start,
+            } => {
+                // Each start registers again, which ends the previous start's
+                // handle; the registration itself ends once, when supervision
+                // of this resident ends for good.
+                if let Some(host) = &ingress_host {
+                    let (host, kind, slug) = (host.clone(), kind.clone(), slug.clone());
+                    final_stop = Some(Arc::new(move || {
+                        let (host, kind, slug) = (host.clone(), kind.clone(), slug.clone());
+                        Box::pin(async move {
+                            if let Err(error) = host
+                                .runtime
+                                .unregister_recipient_ingress(&host.authority, &kind, &slug)
+                                .await
+                            {
+                                tracing::warn!(
+                                    kind = %kind,
+                                    slug = %slug,
+                                    error = %error,
+                                    "recipient ingress unregistration failed"
+                                );
+                            }
+                        })
+                    }));
+                }
+                let name = self.name;
+                let (kind, slug, enrollment, start) = (
+                    kind.clone(),
+                    slug.clone(),
+                    enrollment.clone(),
+                    start.clone(),
+                );
+                Arc::new(move |context: HostContext| -> ComponentFuture {
+                    let host = ingress_host.clone();
+                    let channels = channels.clone();
+                    let (kind, slug, enrollment, start) = (
+                        kind.clone(),
+                        slug.clone(),
+                        enrollment.clone(),
+                        start.clone(),
+                    );
+                    Box::pin(async move {
+                        let refused = |reason: String| {
+                            ComponentError::Permanent(format!(
+                                "resident {name:?} recipient ingress ({kind}, {slug}) not started: {reason}"
+                            ))
+                        };
+                        let host = host.ok_or_else(|| {
+                            refused(
+                                "this server holds no recipient-ingress authority; register \
+                                 the resident through run_with_registrations"
+                                    .into(),
+                            )
+                        })?;
+                        let actor = context
+                            .actor()
+                            .map(str::to_owned)
+                            .ok_or_else(|| refused("the host has no resolved actor".into()))?;
+                        let namespace = context.namespace().to_owned();
+                        let config = host.runtime.config();
+                        let value = config.channel.get(name);
+                        config
+                            .channel_config_validators
+                            .validate_component(name, value)
+                            .map_err(|error| {
+                                refused(format!("its configuration was refused: {error}"))
+                            })?;
+                        let enrolled = enrollment(value)
+                            .map_err(|error| refused(format!("enrollment failed: {error}")))?;
+                        let handle = host
+                            .runtime
+                            .register_recipient_ingress(
+                                &host.authority,
+                                &kind,
+                                &slug,
+                                enrolled,
+                                &actor,
+                                &namespace,
+                            )
+                            .await
+                            .map_err(|error| refused(format!("registration refused: {error}")))?;
+                        start(context, channels, handle).await
+                    })
+                })
+            }
+        };
+        (
+            ComponentRegistration {
+                name: self.name,
+                restart: self.restart,
+                max_restarts: self.max_restarts,
+                backoff_initial_ms: self.backoff_initial_ms,
+                backoff_max_ms: self.backoff_max_ms,
+                shutdown_timeout_ms: self.shutdown_timeout_ms,
+                start,
+            },
+            final_stop,
+        )
     }
 }
 
@@ -176,6 +418,7 @@ pub(crate) fn validate_resident_components(
         EMAIL_OUTBOUND_COMPONENT_NAME,
         TELEGRAM_OUTBOUND_COMPONENT_NAME,
     ]);
+    let mut routes: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     for resident in residents {
         if resident.name.is_empty()
             || resident
@@ -190,6 +433,19 @@ pub(crate) fn validate_resident_components(
         if !names.insert(resident.name) {
             anyhow::bail!("duplicate resident component name {:?}", resident.name);
         }
+        if let Some((kind, slug)) = resident.ingress_route() {
+            if [kind, slug].iter().any(|part| {
+                part.is_empty() || part.chars().any(|c| c.is_whitespace() || c.is_control())
+            }) {
+                anyhow::bail!(
+                    "resident {:?} needs a recipient ingress kind and slug without whitespace",
+                    resident.name
+                );
+            }
+            if !routes.insert((kind, slug)) {
+                anyhow::bail!("two residents register recipient ingress for {kind:?}/{slug:?}");
+            }
+        }
     }
     Ok(())
 }
@@ -199,10 +455,10 @@ pub(crate) fn start_resident_components(
     channels: Arc<khive_channel::ChannelRegistry>,
     server: &KhiveMcpServer,
 ) -> usize {
-    start_component_registrations(
+    start_supervised(
         residents
             .iter()
-            .map(|resident| resident.bind(channels.clone()))
+            .map(|resident| resident.bind(channels.clone(), server.recipient_ingress_host()))
             .collect(),
         server,
         khive_runtime::daemon_shutdown_token(),
@@ -586,7 +842,21 @@ fn start_component_registrations(
     parent: CancellationToken,
     health: HealthReporter,
 ) -> usize {
-    let roster: Vec<&'static str> = regs.iter().map(|r| r.name).collect();
+    start_supervised(
+        regs.into_iter().map(|reg| (reg, None)).collect(),
+        server,
+        parent,
+        health,
+    )
+}
+
+fn start_supervised(
+    regs: Vec<(ComponentRegistration, Option<FinalStop>)>,
+    server: &KhiveMcpServer,
+    parent: CancellationToken,
+    health: HealthReporter,
+) -> usize {
+    let roster: Vec<&'static str> = regs.iter().map(|(r, _)| r.name).collect();
     tracing::info!(
         count = regs.len(),
         roster = ?roster,
@@ -607,13 +877,34 @@ fn start_component_registrations(
         }
     }
     let count = regs.len();
-    for reg in regs {
+    for (reg, final_stop) in regs {
         khive_runtime::track_named_background_task(
             "component_supervision",
-            supervise(reg, server.clone(), parent.child_token(), health.clone()),
+            supervise_to_end(
+                reg,
+                final_stop,
+                server.clone(),
+                parent.child_token(),
+                health.clone(),
+            ),
         );
     }
     count
+}
+
+/// Supervise one component, then run its final stop once supervision has
+/// ended for good, whatever ended it.
+async fn supervise_to_end(
+    reg: ComponentRegistration,
+    final_stop: Option<FinalStop>,
+    server: KhiveMcpServer,
+    token: CancellationToken,
+    health: HealthReporter,
+) {
+    supervise(reg, server, token, health).await;
+    if let Some(final_stop) = final_stop {
+        final_stop().await;
+    }
 }
 
 /// Reserved slice of the drain window for post-grace supervisor work: the
@@ -874,7 +1165,7 @@ mod resident_tests {
         let cancellation = CancellationToken::new();
         let health = HealthReporter::default();
         let supervisor = tokio::spawn(supervise(
-            resident.bind(channels),
+            resident.bind(channels, None).0,
             server,
             cancellation.clone(),
             health.clone(),
@@ -907,5 +1198,417 @@ mod resident_tests {
         assert_eq!(status.state, ComponentState::Stopped);
         assert_eq!(status.restart_count, 1);
         assert!(status.last_heartbeat.is_some());
+    }
+
+    fn enrollment() -> khive_runtime::comm_recipient::RecipientEnrollment {
+        khive_runtime::comm_recipient::RecipientEnrollment {
+            realm: "example".into(),
+            agent_id: uuid::Uuid::new_v4().to_string(),
+            device_id: uuid::Uuid::new_v4(),
+            key_epoch: 1,
+        }
+    }
+
+    fn ingress_registration(
+        name: &'static str,
+        kind: &str,
+        slug: &str,
+    ) -> ResidentComponentRegistration {
+        ResidentComponentRegistration::with_recipient_ingress(
+            name,
+            kind,
+            slug,
+            |_| Ok(enrollment()),
+            |_, _, _| Box::pin(async { Ok(()) }),
+        )
+    }
+
+    /// A server over one runtime. With `claim`, the host claims the runtime's
+    /// ingress authority before the server loads packs, as
+    /// `run_with_registrations` does for a resident with recipient ingress.
+    fn server_with(
+        packs: &[&str],
+        actor: Option<&str>,
+        claim: bool,
+        configure: impl FnOnce(&mut khive_runtime::RuntimeConfig),
+    ) -> (khive_runtime::KhiveRuntime, KhiveMcpServer) {
+        let mut config = khive_runtime::RuntimeConfig {
+            db_path: None,
+            packs: packs.iter().map(|pack| pack.to_string()).collect(),
+            brain_profile: None,
+            actor_id: actor.map(str::to_owned),
+            ..khive_runtime::RuntimeConfig::no_embeddings()
+        };
+        configure(&mut config);
+        let runtime = khive_runtime::KhiveRuntime::new(config).expect("ingress runtime");
+        let host = if claim {
+            RecipientIngressHost::claim(&runtime)
+        } else {
+            None
+        };
+        let server = KhiveMcpServer::new(runtime.clone())
+            .expect("ingress server")
+            .with_recipient_ingress(host);
+        (runtime, server)
+    }
+
+    fn context(server: &KhiveMcpServer, name: &'static str) -> HostContext {
+        HostContext::new(
+            server.clone(),
+            CancellationToken::new(),
+            name,
+            HealthReporter::default(),
+        )
+    }
+
+    fn ticket(
+        enrolled: &khive_runtime::comm_recipient::RecipientEnrollment,
+    ) -> khive_channel::InboundReceiptTicket {
+        khive_channel::InboundReceiptTicket::new(
+            khive_channel::DeliveryReceiptBinding {
+                protocol_version: 1,
+                logical_message_id: uuid::Uuid::new_v4(),
+                sender_agent_id: uuid::Uuid::new_v4().to_string(),
+                recipient_agent_id: enrolled.agent_id.clone(),
+                recipient_device_id: enrolled.device_id,
+                recipient_key_epoch: enrolled.key_epoch,
+                contact_generation: 1,
+                delivery_attempt_id: uuid::Uuid::new_v4(),
+            },
+            1,
+        )
+    }
+
+    fn message() -> khive_runtime::comm_recipient::VerifiedInboundContent {
+        khive_runtime::comm_recipient::VerifiedInboundContent::message(
+            "hello",
+            None,
+            None,
+            None,
+            None,
+            "2026-09-01T12:34:56Z",
+        )
+    }
+
+    #[test]
+    fn two_residents_cannot_register_ingress_for_one_channel() {
+        assert!(validate_resident_components(&[
+            ingress_registration("first", "khive", "device"),
+            ingress_registration("second", "khive", "device"),
+        ])
+        .is_err());
+        for (kind, slug) in [("", "device"), ("khive", ""), ("khive", "dev ice")] {
+            assert!(
+                validate_resident_components(&[ingress_registration("first", kind, slug)]).is_err(),
+                "{kind:?}/{slug:?}"
+            );
+        }
+        validate_resident_components(&[
+            ingress_registration("first", "khive", "device"),
+            ingress_registration("second", "khive", "other"),
+            registration("plain"),
+        ])
+        .unwrap();
+    }
+
+    /// The handle reaches a resident as its start's argument, never through
+    /// the host context.
+    #[test]
+    fn the_host_context_names_no_ingress_type() {
+        let source = include_str!("components.rs");
+        let start = source
+            .find("pub struct HostContext {")
+            .expect("HostContext definition");
+        let end = start
+            + source[start..]
+                .find("\n}\n")
+                .expect("end of the definition");
+        let definition = &source[start..end];
+        assert!(
+            !definition.to_lowercase().contains("ingress"),
+            "{definition}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_ledger)]
+    async fn only_a_host_that_claims_before_pack_loading_holds_the_ingress_authority() {
+        let (runtime, server) =
+            server_with(&["kg", "comm"], Some("lambda:receiver"), false, |_| {});
+        assert!(server.recipient_ingress_host().is_none());
+        assert!(server.recipient_ingress_runtime().is_none());
+        assert!(
+            runtime.claim_ingress_authority().is_err(),
+            "pack loading seals the runtime"
+        );
+
+        let (runtime, server) = server_with(&["kg", "comm"], Some("lambda:receiver"), true, |_| {});
+        assert!(server.recipient_ingress_host().is_some());
+        assert!(server.recipient_ingress_runtime().is_some());
+        assert!(runtime.claim_ingress_authority().is_err());
+    }
+
+    /// Every start, the first and each supervised restart, gets a new handle
+    /// by value and the earlier one refuses; after shutdown the channel is no
+    /// longer registered.
+    #[tokio::test]
+    #[serial_test::serial(config_ledger)]
+    async fn each_start_registers_again_and_shutdown_ends_the_registration() {
+        let (_, server) = server_with(&["kg", "comm"], Some("lambda:receiver"), true, |_| {});
+        let enrolled = enrollment();
+        let in_enrollment = enrolled.clone();
+        let starts = Arc::new(AtomicU32::new(0));
+        let in_factory = starts.clone();
+        let (handle_tx, mut handle_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut resident = ResidentComponentRegistration::with_recipient_ingress(
+            "ingress-restart",
+            "khive",
+            "device",
+            move |_| Ok(in_enrollment.clone()),
+            move |context, _, handle| {
+                let attempt = in_factory.fetch_add(1, Ordering::SeqCst);
+                handle_tx.send(handle).expect("handle receiver");
+                Box::pin(async move {
+                    if attempt == 0 {
+                        return Err(ComponentError::Retryable("one transient failure".into()));
+                    }
+                    context.cancellation().cancelled().await;
+                    Ok(())
+                })
+            },
+        );
+        resident.backoff_initial_ms = 1;
+        resident.backoff_max_ms = 1;
+        let (registration, final_stop) = resident.bind(
+            Arc::new(khive_channel::ChannelRegistry::new()),
+            server.recipient_ingress_host(),
+        );
+        let cancellation = CancellationToken::new();
+        let supervisor = tokio::spawn(supervise_to_end(
+            registration,
+            final_stop,
+            server.clone(),
+            cancellation.clone(),
+            HealthReporter::default(),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), handle_rx.recv())
+            .await
+            .expect("first start")
+            .expect("first handle");
+        let second = tokio::time::timeout(Duration::from_secs(5), handle_rx.recv())
+            .await
+            .expect("restart")
+            .expect("second handle");
+
+        let runtime = server.recipient_ingress_runtime().expect("ingress runtime");
+        let stale = runtime
+            .ingest_verified_recipient(&first, ticket(&enrolled), message(), Vec::new())
+            .await
+            .expect_err("the first start's handle refuses after the restart");
+        assert!(
+            stale.to_string().contains("no longer registered"),
+            "{stale}"
+        );
+        let committed = runtime
+            .ingest_verified_recipient(&second, ticket(&enrolled), message(), Vec::new())
+            .await
+            .expect("the restarted resident's handle commits");
+        assert!(committed.created);
+        assert_eq!(second.actor(), "lambda:receiver");
+        assert_eq!(second.namespace(), server.default_namespace());
+
+        cancellation.cancel();
+        tokio::time::timeout(Duration::from_secs(5), supervisor)
+            .await
+            .expect("supervisor joins")
+            .expect("supervisor succeeds");
+        let after = runtime
+            .ingest_verified_recipient(&second, ticket(&enrolled), message(), Vec::new())
+            .await
+            .expect_err("no ingest for the channel after shutdown");
+        assert!(
+            after.to_string().contains("no longer registered"),
+            "{after}"
+        );
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    /// Enrollment reads the component's configuration value, and a value
+    /// naming a namespace or an actor changes nothing: the handle carries the
+    /// host's resolved actor and write namespace.
+    #[tokio::test]
+    #[serial_test::serial(config_ledger)]
+    async fn the_actor_and_namespace_come_from_the_host_not_the_configuration() {
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let device_id = uuid::Uuid::new_v4();
+        let value: toml::Table = format!(
+            "realm = \"example\"\nagent_id = \"{agent_id}\"\ndevice_id = \"{device_id}\"\n\
+             key_epoch = 3\nnamespace = \"elsewhere\"\nactor = \"lambda:other\"\n"
+        )
+        .parse()
+        .expect("channel value");
+        let (_, server) = server_with(&["kg", "comm"], Some("lambda:receiver"), true, |config| {
+            config
+                .channel
+                .insert("ingress-config".into(), toml::Value::Table(value));
+        });
+        let (handle_tx, mut handle_rx) = tokio::sync::mpsc::unbounded_channel();
+        let resident = ResidentComponentRegistration::with_recipient_ingress(
+            "ingress-config",
+            "khive",
+            "device",
+            |value| {
+                let invalid = |reason: String| khive_runtime::RuntimeError::InvalidInput(reason);
+                let value = value.ok_or_else(|| invalid("no configuration".into()))?;
+                let text = |key: &str| {
+                    value
+                        .get(key)
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid(format!("missing {key}")))
+                };
+                Ok(khive_runtime::comm_recipient::RecipientEnrollment {
+                    realm: text("realm")?,
+                    agent_id: text("agent_id")?,
+                    device_id: text("device_id")?
+                        .parse()
+                        .map_err(|error: uuid::Error| invalid(error.to_string()))?,
+                    key_epoch: value
+                        .get("key_epoch")
+                        .and_then(toml::Value::as_integer)
+                        .and_then(|epoch| u64::try_from(epoch).ok())
+                        .ok_or_else(|| invalid("missing key_epoch".into()))?,
+                })
+            },
+            move |_, _, handle| {
+                handle_tx.send(handle).expect("handle receiver");
+                Box::pin(async { Ok(()) })
+            },
+        );
+        let (registration, _) = resident.bind(
+            Arc::new(khive_channel::ChannelRegistry::new()),
+            server.recipient_ingress_host(),
+        );
+        (registration.start)(context(&server, "ingress-config"))
+            .await
+            .expect("resident start");
+        let handle = handle_rx.recv().await.expect("handle");
+        assert_eq!(handle.enrollment().agent_id, agent_id);
+        assert_eq!(handle.enrollment().device_id, device_id);
+        assert_eq!(handle.enrollment().key_epoch, 3);
+        assert_eq!(handle.actor(), "lambda:receiver");
+        assert_eq!(handle.namespace(), server.default_namespace());
+        assert_ne!(handle.namespace(), "elsewhere");
+        let enrolled = handle.enrollment().clone();
+        let committed = server
+            .recipient_ingress_runtime()
+            .expect("ingress runtime")
+            .ingest_verified_recipient(&handle, ticket(&enrolled), message(), Vec::new())
+            .await
+            .expect("commit under the host's namespace");
+        assert!(committed.created);
+    }
+
+    /// A server without the authority, a host without an actor, an enrollment
+    /// error and a validator rejection each leave the resident unstarted and
+    /// permanently failed, naming it, its channel and the reason, with nothing
+    /// registered.
+    #[tokio::test]
+    #[serial_test::serial(config_ledger)]
+    async fn an_ingress_resident_that_cannot_register_does_not_start() {
+        let started = Arc::new(AtomicU32::new(0));
+        let resident = |started: Arc<AtomicU32>, enrolls: bool| {
+            ResidentComponentRegistration::with_recipient_ingress(
+                "ingress-refused",
+                "khive",
+                "device",
+                move |_| {
+                    if enrolls {
+                        Ok(enrollment())
+                    } else {
+                        Err(khive_runtime::RuntimeError::InvalidInput(
+                            "no enrolled recipient".into(),
+                        ))
+                    }
+                },
+                move |_, _, _| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                },
+            )
+        };
+        let rejecting = |config: &mut khive_runtime::RuntimeConfig| {
+            config
+                .channel_config_validators
+                .register(
+                    "ingress-refused",
+                    Arc::new(|_| {
+                        Err(khive_runtime::RuntimeError::InvalidInput(
+                            "rejected by its validator".into(),
+                        ))
+                    }),
+                )
+                .expect("validator");
+        };
+        let cases = [
+            (
+                server_with(&["kg", "comm"], Some("lambda:receiver"), false, |_| {}).1,
+                true,
+                "no recipient-ingress authority",
+            ),
+            (
+                server_with(&["kg", "comm"], None, true, |_| {}).1,
+                true,
+                "no resolved actor",
+            ),
+            (
+                server_with(&["kg", "comm"], Some("lambda:receiver"), true, |_| {}).1,
+                false,
+                "no enrolled recipient",
+            ),
+            // The comm pack runs every component validator when it activates,
+            // so a rejecting validator reaches a start only on a runtime that
+            // loads no comm pack.
+            (
+                server_with(&["kg"], Some("lambda:receiver"), true, rejecting).1,
+                true,
+                "rejected by its validator",
+            ),
+        ];
+        for (server, enrolls, reason) in cases {
+            let (registration, _) = resident(started.clone(), enrolls).bind(
+                Arc::new(khive_channel::ChannelRegistry::new()),
+                server.recipient_ingress_host(),
+            );
+            let health = HealthReporter::default();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                supervise(
+                    registration,
+                    server.clone(),
+                    CancellationToken::new(),
+                    health.clone(),
+                ),
+            )
+            .await
+            .expect("a permanent failure ends supervision");
+            let status = health.status("ingress-refused").expect("health row");
+            assert_eq!(status.state, ComponentState::Unhealthy, "{reason}");
+            let error = status.last_error.expect("failure reason");
+            for part in ["\"ingress-refused\"", "(khive, device)", reason] {
+                assert!(error.contains(part), "{part:?} missing from: {error}");
+            }
+            if let Some(host) = server.recipient_ingress_host() {
+                assert!(
+                    !host
+                        .runtime
+                        .unregister_recipient_ingress(&host.authority, "khive", "device")
+                        .await
+                        .unwrap(),
+                    "nothing was registered: {reason}"
+                );
+            }
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 0);
     }
 }

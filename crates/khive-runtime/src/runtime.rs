@@ -472,6 +472,11 @@ pub struct KhiveRuntime {
     /// unregistered `Custom` name at dispatch time is
     /// `RuntimeError::UnknownFusionStrategy`, never a silent fallback.
     fusion_executors: Arc<RwLock<HashMap<String, Arc<dyn crate::fusion::FusionExecutor>>>>,
+    /// The instance identity, the one-time ingress authority and the live
+    /// channel registrations of verified-recipient ingest. Shared by every
+    /// clone of this instance; a view bound to another backend gets a sealed
+    /// state of its own.
+    pub(crate) recipient_ingress: Arc<crate::comm_recipient::IngressState>,
 }
 
 impl KhiveRuntime {
@@ -882,6 +887,7 @@ impl KhiveRuntime {
             pack_owned_note_kinds: Arc::new(RwLock::new(Vec::new())),
             blob_hydrator: Arc::new(OnceLock::new()),
             fusion_executors: Arc::new(RwLock::new(HashMap::new())),
+            recipient_ingress: crate::comm_recipient::IngressState::new(),
         }
     }
 
@@ -1074,6 +1080,7 @@ impl KhiveRuntime {
                     pack_owned_note_kinds: self.pack_owned_note_kinds.clone(),
                     blob_hydrator: self.blob_hydrator.clone(),
                     fusion_executors: self.fusion_executors.clone(),
+                    recipient_ingress: crate::comm_recipient::IngressState::sealed(),
                 }
             }
         }

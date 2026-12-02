@@ -254,6 +254,7 @@ pub(super) struct PreparedServerBoot {
     pub(super) khive_cfg: KhiveConfig,
     pub(super) config_source: Option<PathBuf>,
     bridge_read_only: bool,
+    pub(super) claim_recipient_ingress: bool,
 }
 
 /// Resolve storage topology without opening a database. The daemon takes its
@@ -335,6 +336,7 @@ pub(super) fn prepare_server_boot(
         khive_cfg,
         config_source: config_source.map(|path| path.to_path_buf()),
         bridge_read_only,
+        claim_recipient_ingress: false,
     })
 }
 
@@ -350,6 +352,7 @@ pub(super) async fn build_server_from_prepared(
         khive_cfg,
         config_source,
         bridge_read_only,
+        claim_recipient_ingress,
     } = prepared;
     let bridge_read_only = mcp_host && bridge_read_only;
 
@@ -423,6 +426,12 @@ pub(super) async fn build_server_from_prepared(
                 .then(|| runtime.clone()),
         );
         let fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
+        // Claimed before the server loads packs, which seals the runtime.
+        let recipient_ingress = if claim_recipient_ingress {
+            crate::components::RecipientIngressHost::claim(&runtime)
+        } else {
+            None
+        };
         let server = KhiveMcpServer::new_with_mounts_and_config(runtime, Some(&khive_cfg))
             .await
             .map(|s| {
@@ -430,6 +439,7 @@ pub(super) async fn build_server_from_prepared(
                     .with_catalog_verbosity(args.catalog_verbosity)
                     .with_bridge_read_only(bridge_read_only)
                     .with_daemon_spawn_overrides(spawn_config, spawn_db)
+                    .with_recipient_ingress(recipient_ingress)
             })
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         #[cfg(unix)]
@@ -440,7 +450,7 @@ pub(super) async fn build_server_from_prepared(
     }
 
     // Multi-backend path (ADR-028).
-    let multi = build_registry_for_multi_backend_with_db_anchor_and_max_readers_and_claims(
+    let mut multi = build_registry_for_multi_backend_with_db_anchor_and_max_readers_and_claims(
         config,
         &khive_cfg,
         args.db.as_deref(),
@@ -455,6 +465,12 @@ pub(super) async fn build_server_from_prepared(
             .get("schedule")
             .map(|rt| (**rt).clone()),
     );
+    // The registry claimed the comm runtime's authority before pack loading;
+    // the server keeps it only for a resident with recipient ingress.
+    let recipient_ingress = multi
+        .recipient_ingress
+        .take()
+        .filter(|_| claim_recipient_ingress);
     let server = build_server_from_multi_backend_registry_with_catalog_verbosity(
         multi,
         &khive_cfg,
@@ -462,7 +478,8 @@ pub(super) async fn build_server_from_prepared(
         args.catalog_verbosity,
     )
     .with_bridge_read_only(bridge_read_only)
-    .with_daemon_spawn_overrides(spawn_config, spawn_db);
+    .with_daemon_spawn_overrides(spawn_config, spawn_db)
+    .with_recipient_ingress(recipient_ingress);
     #[cfg(unix)]
     let server = server
         .with_computer(&khive_cfg)?
