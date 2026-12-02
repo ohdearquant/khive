@@ -75,6 +75,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through an index seek by source id. Before, it read every edge of the forms relations in the
   namespace, so its cost grew with the whole graph rather than with the forms in it. The graph it
   builds, and every reply, is unchanged. `KhiveRuntime::list_edges_from_sources` is the new read.
+- `tool.check`, `tool.describe`, `tool.list` with decisions and `tool.suggest` decide a registered
+  tool with the stricter of its row's `side_effect` and its target's own class, and report that
+  value as the decision's `side_effect`. A `khive:<pack>` row is `read` only when the gate
+  classifies the verb as a read, and an `mcp:<server>` row only when that mount's configuration
+  lists the tool with effect `read`; a verb the gate does not classify, or a server with no mount,
+  counts as `write`. A row that claims `read` for such a target now gets `ask` from the default
+  instead of `allow`. The stored row keeps the value its registrant wrote, and rows from other
+  sources are decided as before.
 
 ### Breaking (Rust crates)
 

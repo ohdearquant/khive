@@ -6,7 +6,11 @@ use std::any::Any;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use khive_runtime::{micros_to_iso, secret_gate, KhiveRuntime, NamespaceToken, RuntimeError};
+use khive_runtime::mount_config::{MountConfig, MountEffect};
+use khive_runtime::{
+    classify_operation, micros_to_iso, secret_gate, KhiveRuntime, NamespaceToken, OperationAccess,
+    RuntimeError,
+};
 use khive_storage::types::{SqlColumnError, SqlRow, SqlStatement, SqlValue};
 use khive_storage::SqlReader;
 use khive_types::{EventKind, SubstrateKind, ToolCheckDecidedPayload};
@@ -1499,6 +1503,42 @@ pub async fn decide(
         expires_at: None,
         side_effect: side_effect.map(str::to_string),
     })
+}
+
+/// The side effect a decision on a registered tool uses: the stricter of the
+/// row's `side_effect` and the target's own class (ADR-180 Amendment 9 item 3).
+///
+/// A `khive:<pack>` target is `read` only when the gate's operation
+/// classification lists the verb as a read. An `mcp:<server>` target is `read`
+/// only when the mount configured under that name lists the tool with effect
+/// `read`; the tool is the row's name, or the rest of it when the name begins
+/// with `<server>.`. A target with no class, such as an unclassified verb or a
+/// server with no mount, counts as `write`. Other sources keep the row's value.
+pub fn effective_side_effect(
+    mounts: &[MountConfig],
+    source: Option<&str>,
+    name: &str,
+    row: Option<&str>,
+) -> Option<String> {
+    let target_reads = match source.and_then(|source| source.split_once(':')) {
+        Some(("khive", _)) => classify_operation(name) == Some(OperationAccess::Read),
+        Some(("mcp", server)) => {
+            let tool = name
+                .strip_prefix(server)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .unwrap_or(name);
+            mounts
+                .iter()
+                .find(|mount| mount.name == server)
+                .and_then(|mount| mount.tools.iter().find(|listed| listed.name == tool))
+                .is_some_and(|listed| listed.effect == MountEffect::Read)
+        }
+        _ => return row.map(str::to_string),
+    };
+    match row {
+        Some("read") if !target_reads => Some("write".to_string()),
+        row => row.map(str::to_string),
+    }
 }
 
 #[cfg(test)]
