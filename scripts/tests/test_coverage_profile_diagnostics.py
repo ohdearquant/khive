@@ -37,7 +37,7 @@ exit 2
 
 
 class MergeForwarderTests(unittest.TestCase):
-    def run_merge(self, contents, floor=None):
+    def run_merge(self, contents, floor=None, names=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake = root / "llvm-profdata"
@@ -45,7 +45,7 @@ class MergeForwarderTests(unittest.TestCase):
             fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
             profiles = []
             for index, content in enumerate(contents):
-                path = root / f"crates-{index}-1_0.profraw"
+                path = root / (names[index] if names else f"crates-{index}-1_0.profraw")
                 path.write_bytes(content)
                 profiles.append(path)
             input_list = root / "inputs.txt"
@@ -92,6 +92,47 @@ class MergeForwarderTests(unittest.TestCase):
         self.assertIn("::warning title=Unreadable coverage profile excluded::crates-1-1_0.profraw",
                       result.stderr)
         self.assertEqual(dropped["floor"], 1)
+
+    def test_an_excluded_profile_carries_what_locates_its_writer(self):
+        result, merged, dropped = self.run_merge([b"OK1", b"BAD-tail", b"OK3"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        item = dropped["dropped"][0]
+        self.assertEqual(item["size"], 8)
+        self.assertIsInstance(item["mtime_ns"], int)
+        self.assertRegex(item["mtime_utc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual((item["pid"], item["signature"]), (1, "1"))
+        self.assertEqual(item["same_signature_count"], 2)
+        self.assertEqual(item["same_signature_sample"],
+                         ["crates-0-1_0.profraw", "crates-2-1_0.profraw"])
+        self.assertIn(
+            "; 8 bytes, modified " + item["mtime_utc"]
+            + "; pid 1, signature 1, 2 other profiles share the signature"
+            " (one is crates-0-1_0.profraw)",
+            result.stderr)
+
+    def test_signature_peers_are_counted_per_signature(self):
+        names = ["crates-10-7_0.profraw", "crates-11-8_0.profraw",
+                 "crates-12-7_0.profraw", "merged-elsewhere.profraw"]
+        result, merged, dropped = self.run_merge([b"OK1", b"BAD", b"OK3", b"OK4"], names=names)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        item = dropped["dropped"][0]
+        self.assertEqual((item["pid"], item["signature"]), (11, "8"))
+        self.assertEqual(item["same_signature_count"], 0)
+        self.assertEqual(item["same_signature_sample"], [])
+        self.assertIn("0 other profiles share the signature", result.stderr)
+        self.assertNotIn("(one is", result.stderr)
+
+    def test_an_unrecognized_name_is_excluded_without_a_signature(self):
+        names = ["crates-0-1_0.profraw", "merged-elsewhere.profraw"]
+        result, merged, dropped = self.run_merge([b"OK1", b"BAD"], names=names)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        item = dropped["dropped"][0]
+        self.assertEqual(item["filename_identity"], "unrecognized")
+        self.assertNotIn("signature", item)
+        self.assertEqual(item["size"], 3)
+        self.assertIn("::warning title=Unreadable coverage profile excluded::merged-elsewhere.profraw",
+                      result.stderr)
+        self.assertNotIn("pid ", result.stderr)
 
     def test_more_unreadable_profiles_than_the_floor_refuse_the_merge(self):
         result, merged, dropped = self.run_merge([b"BAD", b"OK2", b"BAD"])

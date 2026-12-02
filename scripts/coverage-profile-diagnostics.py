@@ -64,6 +64,56 @@ def drop_floor():
     return floor
 
 
+PROFILE_NAME = re.compile(r"crates-(\d+)-(\d+)_(\d+)\.profraw")
+
+
+def describe_dropped(entries, dropped):
+    """Add what locates each dropped profile's writer after the run.
+
+    A run whose coverage succeeds keeps only this record (the collect step runs
+    when coverage fails), so each dropped entry carries its size and
+    modification time, the process id and binary signature its name encodes,
+    and the other profiles written under the same signature. The time places
+    the write in the job log; a readable sibling names the binary that wrote
+    under that signature. This is correlation, never proof of the writer.
+    """
+    by_signature = {}
+    for entry in entries:
+        match = PROFILE_NAME.fullmatch(Path(entry).name)
+        if match:
+            by_signature.setdefault(match[2], []).append(entry)
+    for item in dropped:
+        item.update(size=None, mtime_ns=None, mtime_utc=None)
+        try:
+            information = os.stat(item["path"], follow_symlinks=False)
+            item.update(size=information.st_size, mtime_ns=information.st_mtime_ns,
+                        mtime_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                time.gmtime(information.st_mtime)))
+        except OSError as error:
+            item["stat_error"] = str(error)
+        match = PROFILE_NAME.fullmatch(Path(item["path"]).name)
+        if not match:
+            item["filename_identity"] = "unrecognized"
+            continue
+        siblings = [entry for entry in by_signature[match[2]] if entry != item["path"]]
+        item.update(pid=int(match[1]), signature=match[2],
+                    same_signature_count=len(siblings),
+                    same_signature_sample=[Path(entry).name for entry in siblings[:3]])
+
+
+def dropped_message(item):
+    message = (f"{Path(item['path']).name}: {item['reason'] or 'llvm-profdata show failed'}"
+               f" (exit {item['show_exit']})")
+    if item.get("size") is not None:
+        message += f"; {item['size']} bytes, modified {item['mtime_utc']}"
+    if "signature" in item:
+        message += (f"; pid {item['pid']}, signature {item['signature']},"
+                    f" {item['same_signature_count']} other profiles share the signature")
+        if item["same_signature_sample"]:
+            message += f" (one is {item['same_signature_sample'][0]})"
+    return message
+
+
 def exclude_unreadable(real, output, arguments):
     """Rewrite the merge input list without profiles `show` rejects.
 
@@ -115,15 +165,14 @@ def exclude_unreadable(real, output, arguments):
         reason = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
         dropped.append({"path": entry, "show_exit": result.returncode,
                         "reason": reason[-1] if reason else ""})
+    describe_dropped(entries, dropped)
     floor = drop_floor()
     persist(output, "dropped.json", {
         "total": len(entries), "kept": len(kept), "dropped": dropped,
         "unchecked": unchecked, "floor": floor,
     })
     for item in dropped:
-        annotate("warning", "Unreadable coverage profile excluded",
-                 f"{Path(item['path']).name}: {item['reason'] or 'llvm-profdata show failed'}"
-                 f" (exit {item['show_exit']})")
+        annotate("warning", "Unreadable coverage profile excluded", dropped_message(item))
     if unchecked:
         warning(f"{len(unchecked)} of {len(entries)} profiles were not checked and are forwarded as they are")
     if len(dropped) > floor:
