@@ -102,6 +102,9 @@
 ### Embedding model lifecycle (ADR-043)
 
 - `kkernel engine list/status` expose `_embedding_models` table data.
+- `kkernel engine retire` removes the vectors of built-in engines the configuration no longer
+  lists and archives their registry rows; it reports only unless `--apply` is given. The store
+  side is `khive_db::engine_retire`.
 - `kkernel engine migrate` and `kkernel engine drift-check` are deferred to follow-up
   #2873 (EmbedMigrationWorker and lattice_transport integration).
 - No MCP verbs are exposed for engine management — these are operator-only commands.

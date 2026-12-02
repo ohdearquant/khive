@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `kkernel engine retire` removes what an embedding engine left in the store after it was dropped
+  from `[[engines]]`: its vector table, its vector provenance rows, its ANN write-log and consumer
+  rows, and it marks its registry rows `archived`. It reports only unless `--apply` is given, and
+  the applied report gives the pages freed. With no names it selects every built-in engine the
+  configuration no longer lists; an engine still configured, or a vector identity a pack
+  registered, is refused. Rows under a model name an engine in service also uses are kept.
 - `KhiveRuntime::held_entity_keys` returns every key held in a namespace as `HeldEntityKey`
   (entity id, kind and key), ordered by kind then key, under the same namespace token as the other
   store reads. A key a soft delete released is filtered in the read itself, so its cost follows the

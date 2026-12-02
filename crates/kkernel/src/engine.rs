@@ -3,6 +3,7 @@
 //! Shipped:
 //! - `kkernel engine list`   — show all engines and their model history
 //! - `kkernel engine status` — per-engine active model and migration state
+//! - `kkernel engine retire` — remove engines the configuration no longer lists
 //!
 //! Deferred (returns `NotImplemented`, tracked in #2873):
 //! - `kkernel engine migrate`     — model migration (EmbedMigrationWorker)
@@ -10,13 +11,16 @@
 //!
 //! These commands are operator-only. No MCP verbs are exposed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
 use serde::Serialize;
 
-use khive_runtime::{KhiveRuntime, RuntimeConfig};
+use khive_db::engine_retire::{self, RegisteredEngine};
+use khive_mcp::serve::{resolve_runtime_config, RuntimeConfigInputs};
+use khive_runtime::{KhiveRuntime, Namespace, RuntimeConfig};
 
 // ── Subcommand tree ────────────────────────────────────────────────────────────
 
@@ -34,6 +38,10 @@ pub enum EngineCommand {
 
     /// Run a one-shot drift detection for an engine.
     DriftCheck(EngineDriftCheckArgs),
+
+    /// Retire engines the configuration no longer lists: drop their vectors
+    /// and archive their registry rows.
+    Retire(EngineRetireArgs),
 }
 
 /// CLI arguments for `kkernel engine list`.
@@ -105,6 +113,38 @@ pub struct EngineDriftCheckArgs {
     pub db: Option<PathBuf>,
 }
 
+/// CLI arguments for `kkernel engine retire`.
+#[derive(clap::Parser, Debug)]
+pub struct EngineRetireArgs {
+    /// Engines to retire, by the names `kkernel engine list` prints. Omit to
+    /// retire every built-in engine the store registers and the configuration
+    /// no longer lists.
+    pub engines: Vec<String>,
+
+    /// Retire them. Without this flag the command only reports what it would
+    /// remove and writes nothing.
+    #[arg(long)]
+    pub apply: bool,
+
+    /// How long the retirement waits for the store's write lock, in milliseconds.
+    #[arg(long, default_value_t = 5_000)]
+    pub busy_timeout_ms: u64,
+
+    /// Print human-readable output instead of JSON.
+    #[arg(long)]
+    pub human: bool,
+
+    /// Database path (defaults to `~/.khive/khive.db`). When the configuration
+    /// declares `[[backends]]`, this must name one declared SQLite path.
+    #[arg(long, env = "KHIVE_DB")]
+    pub db: Option<String>,
+
+    /// Path to a khive TOML config file (env `KHIVE_CONFIG`). The engines it
+    /// lists are kept. Absent: the same discovery as `kkernel mcp`.
+    #[arg(long = "config", env = "KHIVE_CONFIG")]
+    pub config: Option<PathBuf>,
+}
+
 // ── Output types ───────────────────────────────────────────────────────────────
 
 /// A single row from the `_embedding_models` table.
@@ -137,6 +177,7 @@ pub async fn run_engine(cmd: EngineCommand) -> Result<()> {
         EngineCommand::Status(args) => cmd_engine_status(args).await,
         EngineCommand::Migrate(args) => cmd_engine_migrate(args),
         EngineCommand::DriftCheck(args) => cmd_engine_drift_check(args),
+        EngineCommand::Retire(args) => cmd_engine_retire(args).await,
     }
 }
 
@@ -210,6 +251,158 @@ fn cmd_engine_drift_check(_args: EngineDriftCheckArgs) -> Result<()> {
         "engine drift-check is not yet implemented (lattice_transport integration \
          deferred). Track follow-up #2873."
     ))
+}
+
+// ── retire ────────────────────────────────────────────────────────────────────
+
+async fn cmd_engine_retire(args: EngineRetireArgs) -> Result<()> {
+    let (db, configured) = resolve_retire_target(&args)?;
+    let human = args.human;
+    let output =
+        tokio::task::spawn_blocking(move || retire_output(&args, &db, &configured)).await??;
+    if human {
+        print!("{}", retire_table(&output));
+    } else {
+        println!("{}", serde_json::to_string(&output)?);
+    }
+    Ok(())
+}
+
+/// The store a retirement opens and the engine names its configuration keeps,
+/// resolved as `kkernel reindex` resolves them.
+fn resolve_retire_target(args: &EngineRetireArgs) -> Result<(PathBuf, Vec<String>)> {
+    let validated = crate::reindex::validate_declared_reindex_target(
+        args.db.as_deref(),
+        args.config.as_deref(),
+    )?;
+    let cfg = resolve_runtime_config(RuntimeConfigInputs {
+        db: args.db.as_deref(),
+        config: args.config.as_deref(),
+        namespace: Namespace::parse("local").map_err(|e| anyhow!("{e}"))?,
+        namespace_explicit: false,
+        actor_explicit: false,
+        no_embed: false,
+        packs: None,
+        brain_profile: None,
+    })?;
+    let configured = cfg
+        .configured_engines()
+        .into_iter()
+        .map(|engine| engine.name)
+        .collect();
+    let db = match validated {
+        Some(target) => {
+            khive_mcp::serve::reverify_reindex_target_identity(&target)?;
+            target.path
+        }
+        None => cfg
+            .db_path
+            .ok_or_else(|| anyhow!("engine retire needs a database file; pass --db <path>"))?,
+    };
+    Ok((db, configured))
+}
+
+/// Whether `name` is the registry spelling of a built-in model. Only these
+/// rows come from `[[engines]]`; a pack registers its own vector identities
+/// under other names, and those are never retired here.
+fn builtin_engine(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
+    normalized
+        .parse::<lattice_embed::EmbeddingModel>()
+        .is_ok_and(|model| model.to_string() == name)
+}
+
+/// The engines a retirement names: the ones requested, or, when none are,
+/// every built-in engine still in service that the configuration does not
+/// list. An engine the configuration lists, or one a pack owns, is refused.
+fn select_engines(
+    registered: &[RegisteredEngine],
+    configured: &[String],
+    requested: &[String],
+) -> Result<Vec<String>> {
+    if requested.is_empty() {
+        return Ok(registered
+            .iter()
+            .filter(|engine| {
+                !engine.retired()
+                    && builtin_engine(&engine.engine_name)
+                    && !configured.contains(&engine.engine_name)
+            })
+            .map(|engine| engine.engine_name.clone())
+            .collect());
+    }
+    for name in requested {
+        if configured.contains(name) {
+            bail!(
+                "engine {name:?} is still configured; remove it from [[engines]] before retiring it"
+            );
+        }
+        let registered_here = registered.iter().any(|engine| &engine.engine_name == name);
+        if registered_here && !builtin_engine(name) {
+            bail!("engine {name:?} is not an [[engines]] model; its vectors belong to a pack");
+        }
+    }
+    Ok(requested.to_vec())
+}
+
+fn retire_output(
+    args: &EngineRetireArgs,
+    db: &Path,
+    configured: &[String],
+) -> Result<serde_json::Value> {
+    let registered = engine_retire::registered_engines(db)?;
+    let engines = select_engines(&registered, configured, &args.engines)?;
+    let mut output = serde_json::json!({
+        "db": db,
+        "configured": configured,
+        "applied": false,
+        "engines": [],
+    });
+    if engines.is_empty() {
+        return Ok(output);
+    }
+    if args.apply {
+        let report =
+            engine_retire::apply(db, &engines, Duration::from_millis(args.busy_timeout_ms))?;
+        output["applied"] = true.into();
+        output["engines"] = serde_json::to_value(&report.engines)?;
+        output["before"] = serde_json::to_value(report.before)?;
+        output["after"] = serde_json::to_value(report.after)?;
+        output["freed_pages"] = report.freed_pages.into();
+        output["freed_bytes"] = report.freed_bytes.into();
+    } else {
+        output["engines"] = serde_json::to_value(engine_retire::plan(db, &engines)?)?;
+    }
+    Ok(output)
+}
+
+fn retire_table(output: &serde_json::Value) -> String {
+    let engines = output["engines"].as_array().cloned().unwrap_or_default();
+    if engines.is_empty() {
+        return "no engine to retire\n".to_string();
+    }
+    let mut out = String::new();
+    for engine in &engines {
+        out.push_str(&format!(
+            "  {:<32} table={} vectors={} registry={} provenance={} write_log={} consumers={}\n",
+            engine["engine_name"].as_str().unwrap_or_default(),
+            engine["vector_table"].as_str().unwrap_or_default(),
+            engine["vectors"],
+            engine["registry_rows"],
+            engine["provenance_rows"],
+            engine["write_log_rows"],
+            engine["consumer_rows"],
+        ));
+    }
+    if output["applied"] == true {
+        out.push_str(&format!(
+            "retired; freed {} pages ({} bytes), which later writes reuse; the file keeps its size until it is vacuumed\n",
+            output["freed_pages"], output["freed_bytes"]
+        ));
+    } else {
+        out.push_str("nothing written; pass --apply to retire these engines\n");
+    }
+    out
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
