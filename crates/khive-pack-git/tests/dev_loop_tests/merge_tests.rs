@@ -494,14 +494,19 @@ async fn arm145_a_deny_row_refuses_before_any_git_program_runs() {
 
     let f = Fixture::with_program(":").await;
     let (head, base) = merge_sides(&f);
-    f.policy("git.merge", "deny").await;
+    let deny = f.policy("git.merge", "deny").await;
     let error = f.err("git.merge", merge_params(&f, &head, &base)).await;
     assert!(error.contains("policy_denied"), "{error}");
     assert!(f.program_argv().is_empty(), "{:?}", f.program_argv());
     assert_eq!(f.git_text(&["rev-parse", "refs/heads/work"]), head);
 
-    // Control: the same call merges once the row allows it.
-    f.policy("git.merge", "allow").await;
+    // Control: the same call merges once the row allows it. Lifting a deny names the row it
+    // replaces.
+    f.call(
+        "tool.policy",
+        json!({"actor": ACTOR, "tool": "git.merge", "decision": "allow", "replaces": deny}),
+    )
+    .await;
     if merge_unsupported_here(&f, merge_params(&f, &head, &base)).await {
         return;
     }
