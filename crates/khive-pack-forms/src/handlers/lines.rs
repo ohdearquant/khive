@@ -312,8 +312,9 @@ pub(super) fn roles_text(roles: &[String]) -> String {
 
 /// Refuse a line that binds a field declared for some roles when the subject
 /// the line is about holds none of them, naming the line, the field and the
-/// subject's role. A field declared for no role, or a line about no subject,
-/// binds as before.
+/// subject's role. A line about no subject, or about a subject its form does
+/// not declare, holds no role and is refused the same way. A field declared
+/// for no role binds as before.
 pub(super) fn refuse_role(
     declared: &Declared,
     label: &str,
@@ -325,7 +326,14 @@ pub(super) fn refuse_role(
         return Ok(());
     }
     let Some(subject) = about.and_then(|id| declared.get(&normalize(id))) else {
-        return Ok(());
+        let about = match about {
+            Some(id) => format!("is about \"{id}\", which its form does not declare"),
+            None => "is about no subject".to_owned(),
+        };
+        return Err(invalid(format!(
+            "field_role_refused: item \"{label}\" {about}; field \"{field}\" is declared for {}",
+            roles_text(roles)
+        )));
     };
     let role = normalize(&subject.role);
     if roles.iter().any(|r| normalize(r) == role) {

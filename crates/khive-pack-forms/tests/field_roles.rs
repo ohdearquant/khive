@@ -275,6 +275,94 @@ async fn add_item_and_same_refuse_a_line_about_another_role() {
     assert_eq!(bound["status"], "bound", "{bound}");
 }
 
+/// A line about no subject holds no role, so it cannot bind a field declared
+/// for roles: on a form that declares no subjects, `forms.load`,
+/// `forms.add_item` with `same_as` and `forms.same` refuse it, while the same
+/// form binds a field declared for no role.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_about_no_subject_cannot_bind_a_field_declared_for_roles() {
+    let store = Store::new();
+    store
+        .load(form(
+            "ROLE-G",
+            7,
+            vec![reason(Some(json!(["requester"]))), note()],
+            vec![line("Reason for the request", 1, "requester", REASON)],
+        ))
+        .await;
+
+    let unattached = |label: &str, order: u32, field: Option<&str>| {
+        let mut item = json!({
+            "label": label,
+            "page": 1,
+            "order": order,
+            "item_kind": "text",
+            "filled_by": "customer",
+        });
+        if let Some(field) = field {
+            item["field"] = json!(field);
+        }
+        item
+    };
+    let subjectless = |items: Vec<Value>| {
+        let mut document = form("ROLE-H", 8, vec![], items);
+        let fields = document.as_object_mut().expect("form document");
+        fields.remove("subjects");
+        fields.remove("terms");
+        document
+    };
+    let refused_about_no_subject = |message: &str, label: &str| {
+        for part in [
+            "field_role_refused",
+            &format!("item \"{label}\" is about no subject"),
+            &format!("field \"{REASON}\" is declared for \"requester\""),
+        ] {
+            assert!(message.contains(part), "{part:?} missing from: {message}");
+        }
+    };
+
+    let message = store
+        .load_refused(subjectless(vec![unattached("Reason", 1, Some(REASON))]))
+        .await;
+    refused_about_no_subject(&message, "Reason");
+
+    store
+        .load(subjectless(vec![unattached("Note", 1, Some(NOTE))]))
+        .await;
+    let message = store
+        .refused(
+            "forms.add_item",
+            json!({
+                "form": "ROLE-H",
+                "item": unattached("Added reason", 2, None),
+                "same_as": REASON,
+            }),
+        )
+        .await;
+    refused_about_no_subject(&message, "Added reason");
+
+    let unbound = store
+        .call(
+            "forms.add_item",
+            json!({
+                "form": "ROLE-H",
+                "item": unattached("Unbound reason", 3, None),
+                "field": reason(None),
+            }),
+        )
+        .await;
+    assert_eq!(unbound["status"], "match", "{unbound}");
+    let id = unbound["item"]["id"].as_str().expect("item id").to_owned();
+    let message = store
+        .refused("forms.same", json!({"item": id, "field": REASON}))
+        .await;
+    refused_about_no_subject(&message, "Unbound reason");
+    let bound = store
+        .call("forms.same", json!({"item": id, "field": NOTE}))
+        .await;
+    assert_eq!(bound["status"], "bound", "{bound}");
+}
+
 /// Roles are declared by forms.load alone, with loaded roles, once each, and a
 /// reused field keeps the roles it was loaded with.
 #[tokio::test(flavor = "multi_thread")]
