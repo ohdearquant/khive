@@ -52,6 +52,40 @@ impl khive_runtime::PackFactory for ToolPackFactory {
 
 inventory::submit! { khive_runtime::PackRegistration(&ToolPackFactory) }
 
+/// Refuse a top-level argument the verb does not declare, naming it and the
+/// arguments the verb accepts, so a misspelled or invented argument (for
+/// example `trust_origin` for `trust`) is never silently ignored. The accepted
+/// list is read from the same declarations `help=true` renders. A refused name
+/// is masked as a gate probe before it is shown. `tool.unregister` and
+/// `tool.correct_source` keep their own refusals.
+fn refuse_undeclared_arguments(verb: &str, params: &Value) -> Result<(), RuntimeError> {
+    use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
+
+    if matches!(verb, "tool.unregister" | "tool.correct_source") {
+        return Ok(());
+    }
+    let (Some(handler), Some(object)) = (
+        TOOL_HANDLERS.iter().find(|handler| handler.name == verb),
+        params.as_object(),
+    ) else {
+        return Ok(());
+    };
+    let Some(name) = object.keys().find(|name| {
+        !handler
+            .params
+            .iter()
+            .any(|param| param.name == name.as_str())
+    }) else {
+        return Ok(());
+    };
+    let shown = mask_for_redaction_surface(RedactionSurface::GateProbe, name);
+    let accepted: Vec<&str> = handler.params.iter().map(|param| param.name).collect();
+    Err(RuntimeError::InvalidInput(format!(
+        "{verb}: unknown parameter {shown:?}; accepted: {}",
+        accepted.join(", ")
+    )))
+}
+
 #[async_trait]
 impl PackRuntime for ToolPack {
     khive_runtime::pack_runtime_metadata!();
@@ -63,6 +97,7 @@ impl PackRuntime for ToolPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
+        refuse_undeclared_arguments(verb, &params)?;
         let rt = self.runtime();
         match verb {
             "tool.register" => handlers::register(rt, token, params).await,
@@ -87,3 +122,7 @@ impl PackRuntime for ToolPack {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pack_tests.rs"]
+mod tests;

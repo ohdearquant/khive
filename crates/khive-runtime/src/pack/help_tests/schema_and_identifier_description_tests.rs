@@ -52,6 +52,67 @@ async fn test_help_true_returns_schema_for_kg_create() {
         .is_some_and(|text| text.contains("submitted again")));
 }
 
+/// A verb's help lists under `resolution_modes` only the modes its own
+/// parameters declare: `get` and `link` (by-ID parameters) list exactly
+/// `unscoped_by_id`, and `create` (no identifier parameter) lists none, while
+/// the three general rules stay on every envelope.
+#[tokio::test]
+async fn help_lists_only_the_identifier_modes_of_the_verbs_own_parameters() {
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let reg = build_help_registry(invocations.clone());
+    let by_id = resolution_mode_contract(IdResolutionMode::UnscopedById).unwrap();
+
+    for verb in ["get", "link"] {
+        let result = reg
+            .dispatch(verb, serde_json::json!({ "help": true }))
+            .await
+            .expect("help=true must succeed for a known verb");
+        let modes = result["identifier_resolution"]["resolution_modes"]
+            .as_object()
+            .expect("resolution_modes must be an object");
+        assert_eq!(
+            modes.keys().collect::<Vec<_>>(),
+            vec!["unscoped_by_id"],
+            "{verb} must list only its own mode"
+        );
+        assert_eq!(modes["unscoped_by_id"], by_id);
+    }
+
+    let create = reg
+        .dispatch("create", serde_json::json!({ "help": true }))
+        .await
+        .expect("help=true must succeed for create");
+    let identifier_help = &create["identifier_resolution"];
+    assert_eq!(identifier_help["resolution_modes"], serde_json::json!({}));
+    for rule in ["full_uuid", "short_prefix", "parameter_rule"] {
+        assert!(identifier_help[rule].is_string(), "{rule} must stay");
+    }
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
+}
+
+/// `identifier_resolution_help_for` lists each used mode once, ignores
+/// `NotApplicable`, and the full contract lists all six modes.
+#[test]
+fn identifier_help_for_lists_each_used_mode_once() {
+    let help = identifier_resolution_help_for(&[
+        IdResolutionMode::EdgeOrEventTarget,
+        IdResolutionMode::NotApplicable,
+        IdResolutionMode::UnscopedById,
+        IdResolutionMode::EdgeOrEventTarget,
+    ]);
+    let modes = help["resolution_modes"].as_object().unwrap();
+    assert_eq!(modes.len(), 2);
+    assert!(modes.contains_key("unscoped_by_id"));
+    assert!(modes.contains_key("edge_or_event_target"));
+    assert_eq!(
+        identifier_resolution_help()["resolution_modes"]
+            .as_object()
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
 #[test]
 fn event_target_resolution_metadata_has_a_conditional_contract() {
     let mode = IdResolutionMode::EdgeOrEventTarget;
