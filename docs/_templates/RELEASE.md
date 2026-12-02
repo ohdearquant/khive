@@ -74,6 +74,9 @@ cargo install --path crates/kkernel --locked
 - [ ] No secrets in crate source: grep for tokens, keys, internal URLs
 - [ ] Crate descriptions present on all workspace crates
 - [ ] Inter-crate deps have `version = "{VERSION}"` alongside `path`
+- [ ] Both lock files carry {VERSION}: `crates/Cargo.lock` and `crates/khive-merge/Cargo.lock`
+      (khive-merge is its own workspace: its `[workspace.package]` version and lock file move
+      separately)
 - [ ] `CHANGELOG.md` updated (if maintained)
 - [ ] README status section updated
 - [ ] Git tag created: `git tag v{VERSION} && git push origin v{VERSION}`
