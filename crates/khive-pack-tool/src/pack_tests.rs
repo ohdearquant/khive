@@ -58,7 +58,8 @@ async fn register_refuses_an_undeclared_argument_and_writes_nothing() {
 }
 
 /// Every tool verb refuses an invented argument, even with its required
-/// arguments present. All but the two verbs with their own refusal name it.
+/// arguments present. `tool.unregister` and `tool.correct_source` keep their
+/// own refusal; every other one names the argument.
 #[tokio::test]
 async fn every_tool_verb_refuses_an_invented_argument() {
     let registry = registry();
