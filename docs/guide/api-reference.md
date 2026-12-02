@@ -390,6 +390,10 @@ without a `kind` hint; the hint is compared only after ownership is established.
 
 List live records with optional filtering. `list` does not accept `include_deleted` and always excludes soft-deleted rows.
 
+Every row of every kind and page form carries `full_id`, the whole UUID. Agent
+presentation shortens `id` and leaves `full_id` whole, so a listed row can be
+passed to `get`, `update` or `link` as it stands.
+
 For entity `entity_type` filtering, the non-null column takes precedence. Only
 when it is null does `list` compare a string-valued `properties.type`, before
 pagination. Returned fields and stored rows are unchanged; a matched legacy row
@@ -545,6 +549,9 @@ compacted to a relative or minute-truncated form; and `salience`/`decay_factor` 
   `presentation="verbose"` projection; the default Agent mode applies the same generic
   reshaping as the other `list` rows: non-lifecycle null/empty fields are omitted (a null
   `expiry`, an empty `last_decision`), ids are shortened, and timestamps are compacted.
+
+Every row of each shape above also carries `full_id`, equal to the stored `id`. Agent mode
+shortens `id` and leaves `full_id` whole.
 
 None of these match `search`'s `{id, entity_kind|note_kind, score, title, snippet}` rows or
 `neighbors`'s flat `{origin_id, id, edge_id, relation, weight, name?, kind?, entity_type?}`

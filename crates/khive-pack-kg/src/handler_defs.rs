@@ -474,7 +474,8 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                       Entity, note, and edge cursor modes return \
                       {\"entities|notes|edges\": [...], \"next_after\": ...} with the same \
                       limit metadata. Caps are entity 500, note 200, edge 1000, event 1000, \
-                      and proposal 500. Unknown parameters are rejected. Filters that do not \
+                      and proposal 500. Every row carries `full_id`, the whole UUID \
+                      that agent presentation never shortens. Unknown parameters are rejected. Filters that do not \
                       apply to the requested kind are rejected even when null or empty.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
