@@ -1681,7 +1681,7 @@ means for the commit. No wire behavior changes and Appendix A is not edited.
 
 ## Amendment 2026-12-02 -- The registrations hand-off
 
-**Status.** Proposed.
+**Status.** Accepted 2026-12-02 (#7153).
 
 **Why.** The 2026-10-30 amendment has the serve host claim the ingress authority at boot and hand
 each recipient-ingress handle to the loop task it starts. It does not say how a component that an
