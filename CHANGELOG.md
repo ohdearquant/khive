@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- A `forms` verb that loads the forms graph now reads only the edges that leave a forms node,
+  through an index seek by source id. Before, it read every edge of the forms relations in the
+  namespace, so its cost grew with the whole graph rather than with the forms in it. The graph it
+  builds, and every reply, is unchanged. `KhiveRuntime::list_edges_from_sources` is the new read.
+
 ## [0.25.0] - 2026-12-01
 
 ### Added

@@ -217,6 +217,24 @@ pub(super) fn edge_order_clause(sort: &[SortOrder<EdgeSortField>]) -> String {
     format!(" ORDER BY {}", parts.join(", "))
 }
 
+/// The page statement [`khive_storage::GraphStore::query_edges`] and
+/// [`khive_storage::GraphStore::query_edges_in_namespaces`] run: the filter's
+/// `WHERE`, the order, then the limit and offset bound at `limit_idx` and
+/// `offset_idx`. One builder for both, so a plan test reads the statement
+/// the store prepares.
+pub(super) fn edge_page_sql(
+    where_clause: &str,
+    order_clause: &str,
+    limit_idx: usize,
+    offset_idx: usize,
+) -> String {
+    format!(
+        "SELECT namespace, id, source_id, target_id, relation, weight, \
+                created_at, updated_at, deleted_at, metadata, target_backend \
+         FROM graph_edges{where_clause}{order_clause} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    )
+}
+
 /// `CASE` expression classifying one edge endpoint by the base it resolves
 /// against. Soft-deleted endpoints are already excluded by
 /// [`LIVE_ENDPOINTS_CONDITION`] in the surrounding `WHERE`, so a row reaching
