@@ -260,3 +260,75 @@ this record and needs its own decision.
 | A1.2 | A Gate deny on the kept id denies the followed read and writes one denied audit row on the kept id.       | `redirected_reads_recheck_the_effective_id_and_audit_the_denial` (`crates/khive-pack-kg/src/handlers/tests.rs:3543`) |
 | A1.3 | A part (b) move onto a triple held by a tombstoned row in the same namespace refuses and mutates nothing. | test owed with the primitive                                                                                         |
 | A1.4 | A part (b) move that would create a self-loop refuses through `validate_edge_relation_endpoints`.         | test owed with the primitive                                                                                         |
+
+## Amendment 2 (2026-12-02) -- part (b) accepted: an id-preserving edge move and the `move_edge` verb
+
+**Status**: Proposed. On acceptance, part (b) is Accepted as stated here, and where the base text's part (b) differs,
+this text governs. It does not change part (a), Amendment 1's Decisions 1 and 2, or the status of the base ADR.
+
+**Addresses**: [#4918](https://github.com/ohdearquant/khive/issues/4918).
+
+Line references are to `main` at `63d65db3`.
+
+### Decision
+
+1. **The operation.** `move_edge(edge_id, source_id, target_id)` changes one live edge's endpoints in place. At least
+   one endpoint is given, and an omitted one keeps its value. The edge keeps its id, namespace, relation, weight,
+   properties and `created_at`; `updated_at` is set. A move that leaves both endpoints as they were, after item 3's
+   ordering, is refused with `no_change` and writes nothing.
+2. **Endpoints are checked as `link` checks them.** The resulting pair goes through `validate_edge_relation_endpoints`
+   (`crates/khive-runtime/src/operations/link_ops.rs:48`), the check `link` and `update` share (`update` calls it at
+   `crates/khive-runtime/src/operations/edge_query.rs:944`). So a self-loop, an endpoint that does not resolve, and a
+   kind pair that the relation's endpoint contract or a pack endpoint rule forbids are each refused. An endpoint in
+   another namespace is accepted exactly as `link` accepts it: endpoints resolve by id with no namespace filter
+   (`resolve_edge_endpoint`, `crates/khive-runtime/src/operations/identity_reads.rs:302-308`), and the namespace
+   rules `link` applies on top of that resolution, for a memory note-to-note edge (`link_ops.rs:306-326`) and for a
+   `supersedes` target (`link_ops.rs:419`), apply to the move unchanged, because the move calls the same function. The
+   moved edge stays in its own namespace. A tombstoned endpoint is not found: a merged id is not followed, because
+   part (a)'s redirect covers reads only (the base record's Not covered list).
+3. **Symmetric relations.** For `competes_with` and `composed_with` the pair is ordered `source_id < target_id`
+   before item 4's check, as `link` and merge order it.
+4. **A collision fails loud.** If another row, live or tombstoned, holds the unique key `(namespace, source_id,
+   target_id, relation)` that the move would produce (Amendment 1 Decision 3, `crates/khive-db/sql/schema.sql:224`),
+   the move is refused with `edge_collision`, naming that row's id and whether it is tombstoned, and nothing is
+   written. Merge, and `update` on a symmetric edge, delete the edge being moved on a collision (Amendment 1
+   Decision 2); that delete is what this operation exists to avoid. `update`'s shipped behaviour is unchanged.
+5. **One conditioned write.** The move reads the edge, validates, and writes in one writer transaction. Its write is
+   conditioned on the `updated_at` and `deleted_at` it read, as `update_edge` conditions its write
+   (`crates/khive-runtime/src/operations/edge_query.rs:924-925`, `:1054`). A change in between refuses the move with
+   `conflict`, and the caller retries. A tombstoned edge is not found.
+6. **Record.** A move appends one event of the existing kind `EdgeUpdated` (`crates/khive-types/src/event.rs:129`,
+   wire name `edge_updated` at `:314`), in the edge's namespace, the kind `update_edge` appends
+   (`crates/khive-runtime/src/operations/edge_query.rs:1063-1073`). Its payload keeps that event's `id`, `namespace`
+   and `changed_fields`, and adds `moved_from` and `moved_to`, each `{source_id, target_id}`. The kind is not new;
+   the two payload fields are, and the variant's doc comment, which names relation and weight only, is widened in the
+   implementation. Notes that annotate the edge are not written: their target is the unchanged id.
+7. **The verb.** The kg pack exposes the operation as `move_edge`. It is classified as a write at the ADR-018 gate and
+   authorized on the edge's namespace. It returns the edge as `get` returns an edge, plus `moved_from: {source_id,
+   target_id}`. `update` gains no endpoint parameters. The new verb raises the published verb totals by one; those
+   totals, and every document and test that states them, move in the implementation patch, not in this record.
+8. **A split stays composed by its caller:** `create` the new entity, then `move_edge` for each edge whose meaning
+   belongs to it. This record adds no split verb.
+
+### Acceptance
+
+A2.2 and A2.3 discharge Amendment 1's A1.3 and A1.4.
+
+- A2.1 Ids survive. An edge with an `annotates` note, moved to a new target, keeps its id. The note's target resolves
+  to the moved edge. `neighbors` of the old target no longer lists it, and those of the new target do. Control:
+  implement the move as delete then `link`, and the annotation arm goes red.
+- A2.2 A move onto a triple held by a tombstoned row is refused with `edge_collision` naming that row, and so is one
+  held by a live row. Neither writes. Control: check only live rows, and the tombstone arm goes red.
+- A2.3 A move to a self-loop is refused through `validate_edge_relation_endpoints`.
+- A2.4 Kind change. Moving an entity-to-entity relation's target onto a note is refused, and so is moving an
+  `annotates` edge's source onto an entity. Control: skip re-validation, and both go red.
+- A2.5 Symmetric. A move that yields target < source stores the ordered pair. A move whose ordered triple exists is
+  refused with `edge_collision`, and the moved edge still exists. Control: reuse `update`'s delete on collision, and
+  the edge-survives arm goes red.
+- A2.6 A write to the edge between the move's read and its write refuses the move with `conflict`. Control: drop the
+  `updated_at` condition.
+- A2.7 A move to the current endpoints is refused with `no_change` and writes no event.
+- A2.8 A move onto an endpoint in another namespace succeeds where `link` would accept the same pair, and is refused
+  where `link` would refuse it (a memory note-to-note edge whose source memory row is outside the edge's namespace).
+- A2.9 A caller whose gate denies writes is refused by the gate. A successful move leaves one `edge_updated` event
+  carrying `moved_from` and `moved_to`.
