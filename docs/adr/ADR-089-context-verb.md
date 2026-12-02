@@ -293,6 +293,12 @@ written, so when `fanout` is smaller than a group of equal-weight neighbours, th
 keeps an arbitrary subset of that group, and the newest evidence on the anchor can be the part left
 out. A superseded note is shown as current because expansion reads no `supersedes` edge.
 
+The row asks for a requested recent-first view and a current-observation view. This amendment
+makes both the default behaviour of `context`, with no opt-in parameter: a bounded read should
+prefer current evidence without the caller having to ask for it, and `context` has no cursor whose
+stability a different order would break. A caller who wants the stored edge set in storage order
+reads it with `neighbors` (section 6).
+
 ### 1. Scope: `context` only
 
 The storage order and the `neighbors` verb are unchanged. `neighbors()` in
@@ -395,3 +401,5 @@ stored edge set in storage order reads it with `neighbors`.
   replacement made readable is substituted.
 - `neighbors` on the same fixture returns the storage order, and its cursor walk visits each
   neighbour once.
+- A `context` call whose neighbours all carry distinct weights and include no superseded note
+  returns the same records in the same order as before this amendment.
