@@ -5,7 +5,7 @@
 
 /// Revision of the reviewed classification contract, included in policy identity.
 /// Bump whenever a classification or the allowed-read contract changes.
-pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v42";
+pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v43";
 
 /// Strongest caller-requested effect of a reviewed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +246,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("telemetry.counts", OperationAccess::Read),
     ("telemetry.emit", OperationAccess::Write),
     ("telemetry.read", OperationAccess::Read),
+    ("tool.call", OperationAccess::Read),
     ("tool.check", OperationAccess::Read),
     ("tool.correct_source", OperationAccess::Write),
     ("tool.deny", OperationAccess::Write),

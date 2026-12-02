@@ -76,4 +76,13 @@ Public generic deletion refuses registry rows in both soft and hard modes,
 including atomic preparation. Direct Rust and store maintenance APIs remain
 within the embedder's trust boundary.
 
-See [ADR-180](../../docs/adr/ADR-180-tool-pack.md) for registry and grant semantics.
+`tool.call(tool, args)` takes the decision `tool.check` gives the caller,
+records it, and on `allow` runs the row's target. A `khive:` row runs its verb
+through the verb registry under the caller's identity, so the gate checks that
+verb as it checks a direct call. `mcp:`, `exec:` and `skills:` rows are refused
+with a named code. A counted grant's use is spent before the dispatch. Each call
+allowed at its decision appends one `tool_called` event that carries neither
+the arguments nor the result, and a refusal after the decision names that event
+as `receipt_id`.
+
+See [ADR-180](../../docs/adr/ADR-180-tool-pack.md) for registry, grant and call semantics.

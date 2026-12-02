@@ -75,6 +75,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call is refused as `policy_denied`, and its receipt's policy reads `deny` from `counted_grant`,
   naming the grant. A decision consults an active grant before any policy row, so this holds where
   a policy row allows the verb too; revoking the counted grant leaves the policy row to decide.
+- `tool.call(tool, args)` runs one registered tool for the caller. It records the decision
+  `tool.check` gives as a `tool_check_decided` event before anything runs, and a `deny` or `ask`
+  refuses with the decision and that event's id. On `allow`, a `khive:<pack>` row runs the verb it
+  names through the verb registry under the caller's identity, so the gate checks that verb as it
+  checks a direct call, and the reply is that verb's result unchanged. `mcp:`, `exec:`, `skills:`
+  and other sources, an unregistered name and a verb no loaded pack serves are refused with a named
+  code. A counted grant's use is spent before the dispatch and is not returned; of two calls racing
+  for the last use, one runs and the other is refused with `grant_spent`. Each call allowed at its
+  decision appends one `tool_called` event, without the arguments or the result, whose error class
+  and reason come from a fixed list, and a refusal after the decision names that event as
+  `receipt_id`.
 
 ### Changed
 
@@ -96,6 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts as `write`. A row that claims `read` for such a target now gets `ask` from the default
   instead of `allow`. The stored row keeps the value its registrant wrote, and rows from other
   sources are decided as before.
+- A `khive:<pack>` row is decided as `read` only for a verb that pack serves: a bare verb or a
+  `stream.` verb under `khive:kg`, and a dotted verb under the pack its prefix names. A row naming
+  another pack's verb counts as `write`.
 
 ### Breaking (Rust crates)
 
@@ -104,9 +118,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Build it with the `build_registry_for_multi_backend*` functions.
 - `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
   adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
-  The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
+  It is declared after every earlier variant, so no existing discriminant moves.
 - `khive_pack_tool::policy::Decision` adds the public field `uses_left: Option<i64>`, so code
   outside the crate that builds a `Decision` with a struct literal must set it.
+- `khive_types::event::EventKind` adds `ToolCalled` and `khive_types::event::EventPayload` adds
+  `ToolCalled(ToolCalledPayload)`, so an exhaustive match must handle them. The variant is declared
+  last, so no existing discriminant moves. `EventKind::ALL` holds 46 kinds.
+- `khive_types::event::ToolCheckDecidedPayload` adds the public fields `registry_id` and
+  `definition_digest`, so code that builds one with a struct literal must set them. An event written
+  before reads both as absent.
 
 ## [0.25.0] - 2026-12-01
 

@@ -57,7 +57,7 @@ To build from a source checkout instead, see [Quick start](#quick-start).
 
 | Capability                  | How                                                                                                                                                      |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **180 verbs, 14 packs**     | KG, GTD, memory, brain, comm, schedule, knowledge, session, tool, exec, git, code, workspace, blob: all load by default                                  |
+| **181 verbs, 14 packs**     | KG, GTD, memory, brain, comm, schedule, knowledge, session, tool, exec, git, code, workspace, blob: all load by default                                  |
 | **Typed entities**          | 9 closed kinds: concept, document, dataset, project, person, org, artifact, service, resource                                                            |
 | **Typed edges**             | 20 closed relations in 10 categories (structure, derivation, provenance, temporal, dependency, impl, lateral, annotation, epistemic, ownership)          |
 | **Typed notes**             | 5 closed kinds: observation, insight, question, decision, reference                                                                                      |
@@ -95,7 +95,7 @@ request(ops="[v1(...), v2(...), v3(...)]")             # parallel batch (max 100
 request(ops="[{\"tool\":\"v1\",\"args\":{...}}, ...]") # equivalent JSON form
 ```
 
-All 14 packs load by default, giving **180 verbs** out of the box (updated from the
+All 14 packs load by default, giving **181 verbs** out of the box (updated from the
 current handler declarations; verify again with `request(ops="verbs()")`
 before editing this table):
 
@@ -187,7 +187,7 @@ records what's connected, in which direction, and why.
 │  khive-pack-blob:      content-addressed object storage       │
 │                        (9 verbs)                              │
 │  khive-pack-tool:      tool/skill/plugin registry, capability │
-│                        discovery, use policy (16 verbs)       │
+│                        discovery, use policy (17 verbs)       │
 │  khive-pack-exec:      sandboxed run over a materialized tree │
 │                        (9 verbs)                              │
 └──────────────────────────────────────────────────────────────┘
@@ -419,7 +419,7 @@ Docs: [ohdearquant.github.io/khive](https://ohdearquant.github.io/khive/) (agent
 
 ## Status
 
-180 verbs across 14 packs, 9 entity kinds, 20 edge relations, daemon warm startup
+181 verbs across 14 packs, 9 entity kinds, 20 edge relations, daemon warm startup
 (ADR-049), knowledge search with embedding rerank, Bayesian brain profiles, threaded messaging,
 scheduled verb execution.
 Ready for use with Claude Code and any MCP-compatible agent.

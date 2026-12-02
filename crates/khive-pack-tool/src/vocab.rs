@@ -155,7 +155,7 @@ const P_TOOL: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub static TOOL_HANDLERS: [HandlerDef; 16] = [
+pub static TOOL_HANDLERS: [HandlerDef; 17] = [
     HandlerDef {
         name: "tool.register",
         description: "Create a registry object or update supplied fields on its existing name. Returns created, updated and unchanged for the registry row; capability links are additive and may change when the row is unchanged.",
@@ -248,6 +248,17 @@ pub static TOOL_HANDLERS: [HandlerDef; 16] = [
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[P_TOOL, P_ACTOR, P_NAMESPACE],
+    },
+    HandlerDef {
+        name: "tool.call",
+        description: "Run one registered tool for the caller after the same decision tool.check gives, recorded first. A deny or ask refuses with the decision object and the decision event's id. A khive: row runs the verb it names through the verb registry under the caller's identity, so the gate checks that verb as it checks a direct call; exec:, skills: and other sources are refused, and so is an mcp: row whose server has no configured mount. A counted grant's use is spent before the dispatch and is not returned. Each allowed call appends a tool_called event, without the arguments or the result, and a refusal after the decision carries that event's id as receipt_id. The result is the target's result, unchanged.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[
+            P_TOOL,
+            ParamDef { name: "args", param_type: "object", required: false, description: "Arguments passed to the target verb unchanged. Defaults to {}.", resolution_mode: IdResolutionMode::NotApplicable },
+            P_NAMESPACE,
+        ],
     },
     HandlerDef {
         name: "tool.request",
