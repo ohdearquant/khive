@@ -42,6 +42,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resident stops for good or the daemon shuts down. A start the host refuses leaves the resident
   permanently failed with a reason naming it and its channel. Two residents for one channel are
   refused at boot, and a host carrying such a resident must be the daemon or dispatch locally.
+- `tool.correct_source(tool, source, namespace)` changes the source of an existing registration in
+  place and keeps its id, within the stored source's scheme. Only an active grant on the verb admits
+  it. In one transaction it retires the namespace's live `allow` policies naming that tool exactly,
+  and appends one `tool_registration_changed` and one new `tool_source_corrected` event. `ask` and
+  `deny` rules stay live; grants pinned to the old definition stop matching, and `grants_inactive`
+  counts them. `tool.register` still refuses a changed source, and its refusal now names this verb.
+- `KhiveRuntime::update_entity_if_unchanged_with_unit_writes` commits a guarded entity update with
+  several events and guarded companion statements in one transaction. A companion that affects a
+  different number of rows than prepared refuses the whole update as a conflict.
 - `forms.load` takes `roles` on a field: the roles, from the term lists, of the subjects its lines
   may be about. A line binding the field that is about no subject, or whose subject holds another
   role, is refused as `field_role_refused`, naming the line, the field and the role, and nothing is written;
@@ -68,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `khive_mcp::serve::MultiBackendRegistry` carries the claimed recipient-ingress authority in a
   crate-private field, so code outside `khive-mcp` can no longer build one with a struct literal.
   Build it with the `build_registry_for_multi_backend*` functions.
+- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
+  adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
+  The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
 
 ## [0.25.0] - 2026-12-01
 

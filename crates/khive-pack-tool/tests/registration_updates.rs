@@ -971,8 +971,13 @@ async fn register_correction_refuses_source_or_kind_change_on_existing_rows() {
                 let khive_runtime::RuntimeError::InvalidInput(reason) = error else {
                     panic!("expected InvalidInput, got {error:?}");
                 };
+                let in_place = if changed.contains("source") {
+                    ", or correct the source in place with tool.correct_source"
+                } else {
+                    ""
+                };
                 assert_eq!(reason, format!(
-                    "cannot change {changed} on an existing registration; register a different source or kind under a new name"
+                    "cannot change {changed} on an existing registration; register a different source or kind under a new name{in_place}"
                 ));
                 assert_eq!(serde_json::to_value(f.row(id).await).unwrap(), original);
                 assert_eq!(f.registration_state().await, before);
