@@ -896,7 +896,13 @@ async fn register_correction_refuses_source_or_kind_change_on_existing_rows() {
                 json!({"actor": "agent:default", "tool": "frozen"}),
             )
             .await;
-        assert_eq!(default["decision"], "allow");
+        // No mount is configured, so an `mcp:` row's `read` claim is decided as `write`.
+        let expected = if source.starts_with("mcp:") {
+            "ask"
+        } else {
+            "allow"
+        };
+        assert_eq!(default["decision"], expected, "{source}: {default}");
         assert_eq!(default["source"], "default");
 
         // No policy or grant is needed for an established name to require protection.

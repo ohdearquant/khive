@@ -177,8 +177,16 @@ fn full(e: &Entity) -> Value {
     v
 }
 
-fn side_effect_of(e: &Entity) -> Option<String> {
-    prop_str(&props_json(e), "side_effect")
+/// The side effect a decision on this registration uses: the stricter of the
+/// row's `side_effect` and its target's own class (ADR-180 Amendment 9 item 3).
+fn decision_side_effect(rt: &KhiveRuntime, e: &Entity) -> Option<String> {
+    let props = props_json(e);
+    policy::effective_side_effect(
+        &rt.config().mounts,
+        prop_str(&props, "source").as_deref(),
+        &e.name,
+        prop_str(&props, "side_effect").as_deref(),
+    )
 }
 
 fn registry_filter(kind: Option<&str>) -> EntityFilter {
@@ -1046,7 +1054,7 @@ pub(crate) async fn suggest(
             &ns,
             &actor,
             &entity.name,
-            side_effect_of(&entity).as_deref(),
+            decision_side_effect(rt, &entity).as_deref(),
             Some(&registration),
         )
         .await?;
@@ -1083,7 +1091,7 @@ pub(crate) async fn describe(
         &ns,
         &actor,
         &entity.name,
-        side_effect_of(&entity).as_deref(),
+        decision_side_effect(rt, &entity).as_deref(),
         Some(&registration),
     )
     .await?;
@@ -1213,7 +1221,7 @@ async fn list_rows(
                 &ns,
                 actor,
                 &entity.name,
-                side_effect_of(entity).as_deref(),
+                decision_side_effect(rt, entity).as_deref(),
                 Some(&registration),
             )
             .await?;
@@ -1244,7 +1252,7 @@ async fn decision_for(
     match resolve_tool(rt, token, reference).await {
         Ok(entity) => {
             let registration = RegistryPin::from_entity(&entity)?;
-            let side_effect = side_effect_of(&entity);
+            let side_effect = decision_side_effect(rt, &entity);
             let d = if receipt == Receipt::Record {
                 policy::decide_with_receipt(
                     rt,

@@ -4063,6 +4063,11 @@ combine. With `include_decision=true` each row carries `decision` for `actor` (d
 `allow` on ties), then the default (`allow` for `read` side effects, `ask` otherwise and for unregistered
 names). An `allow` from a counted grant also reports `uses_left`; checking consumes no use.
 
+For a registered tool the side effect is the stricter of the row's and its target's own class: a
+`khive:` verb is `read` only when the gate classifies it as a read, an `mcp:` tool only when its
+mount lists it with effect `read`, and a target with no class counts as `write`. The decision's
+`side_effect` reports that value; the row keeps what its registrant wrote.
+
 ### `tool.request` — Directive
 
 `tool.request(tool, actor, scope, reason, notify)`: returns the decision with `request_id: null` when
