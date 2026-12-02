@@ -81,12 +81,15 @@ fn take_help_argument(verb: &str, mut params: Value) -> Result<Value, RuntimeErr
 /// arguments the verb accepts, so a misspelled or invented argument (for
 /// example `trust_origin` for `trust`) is never silently ignored. The accepted
 /// list is read from the same declarations `help=true` renders. A refused name
-/// is masked as a gate probe before it is shown. `tool.unregister` and
-/// `tool.correct_source` keep their own refusals.
+/// is masked as a gate probe before it is shown. `tool.unregister`,
+/// `tool.correct_source` and `tool.restore` keep their own refusals.
 fn refuse_undeclared_arguments(verb: &str, params: &Value) -> Result<(), RuntimeError> {
     use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 
-    if matches!(verb, "tool.unregister" | "tool.correct_source") {
+    if matches!(
+        verb,
+        "tool.unregister" | "tool.correct_source" | "tool.restore"
+    ) {
         return Ok(());
     }
     let (Some(handler), Some(object)) = (

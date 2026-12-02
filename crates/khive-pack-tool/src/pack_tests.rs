@@ -60,8 +60,8 @@ async fn register_refuses_an_undeclared_argument_and_writes_nothing() {
 }
 
 /// Every tool verb refuses an invented argument, even with its required
-/// arguments present. `tool.unregister` and `tool.correct_source` keep their
-/// own refusal; every other one names the argument.
+/// arguments present. `tool.unregister`, `tool.correct_source` and
+/// `tool.restore` keep their own refusal; every other one names the argument.
 #[tokio::test]
 async fn every_tool_verb_refuses_an_invented_argument() {
     let registry = registry();
@@ -76,7 +76,10 @@ async fn every_tool_verb_refuses_an_invented_argument() {
             .await
             .expect_err(handler.name)
             .to_string();
-        if matches!(handler.name, "tool.unregister" | "tool.correct_source") {
+        if matches!(
+            handler.name,
+            "tool.unregister" | "tool.correct_source" | "tool.restore"
+        ) {
             assert!(error.contains("accepts only"), "{}: {error}", handler.name);
         } else {
             assert!(
@@ -147,10 +150,11 @@ async fn every_tool_verb_accepts_help_false_and_namespace() {
 /// The handler sources the dispatch match reaches. A handler is looked up here
 /// by name, so a handler moved to another file fails the lookup rather than
 /// being skipped.
-const HANDLER_SOURCES: [&str; 3] = [
+const HANDLER_SOURCES: [&str; 4] = [
     include_str!("handlers.rs"),
     include_str!("handlers/unregister.rs"),
     include_str!("handlers/correct_source.rs"),
+    include_str!("handlers/restore.rs"),
 ];
 
 fn is_word(c: char) -> bool {
@@ -308,7 +312,7 @@ fn own_argument_list(body: &str) -> Option<BTreeSet<String>> {
 }
 
 /// The arguments a tool verb accepts are the ones its declaration lists, and
-/// they are the ones its handler reads. For each of the 16 verbs this finds the
+/// they are the ones its handler reads. For each of the 17 verbs this finds the
 /// handler the dispatch match calls and collects every key it reads from the
 /// request, then checks that each key read is declared, that each declared key
 /// other than `namespace` (resolved by the registry before dispatch) is read,
@@ -316,7 +320,7 @@ fn own_argument_list(body: &str) -> Option<BTreeSet<String>> {
 /// the declared set.
 #[test]
 fn every_tool_verb_reads_exactly_its_declared_arguments() {
-    assert_eq!(TOOL_HANDLERS.len(), 16);
+    assert_eq!(TOOL_HANDLERS.len(), 17);
     for handler in TOOL_HANDLERS.iter() {
         let verb = handler.name;
         let body = handler_body(&dispatched_handler(verb));
@@ -342,7 +346,10 @@ fn every_tool_verb_reads_exactly_its_declared_arguments() {
         let own = own_argument_list(&body);
         assert_eq!(
             own.is_some(),
-            matches!(verb, "tool.unregister" | "tool.correct_source"),
+            matches!(
+                verb,
+                "tool.unregister" | "tool.correct_source" | "tool.restore"
+            ),
             "{verb}: own argument list"
         );
         if let Some(own) = own {
