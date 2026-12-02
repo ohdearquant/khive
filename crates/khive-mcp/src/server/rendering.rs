@@ -164,7 +164,7 @@ pub(super) fn save_to_write_error(message: String, result: &Value) -> McpError {
                     }
                 }
             }
-            for field in ["reason", "aborted"] {
+            for field in ["reason", "aborted", "receipt"] {
                 if let Some(value) = row.get(field) {
                     outcome[field] = value.clone();
                 }
@@ -638,7 +638,7 @@ pub(super) fn frame_budget_omission(entry: &Value, registry: &VerbRegistry) -> V
                 .unwrap_or_default(),
             None,
         );
-        for key in ["usage", "reason", "advisories"] {
+        for key in ["usage", "reason", "advisories", "receipt"] {
             if let Some(value) = entry.get(key) {
                 aborted[key] = value.clone();
             }
@@ -656,7 +656,15 @@ pub(super) fn frame_budget_omission(entry: &Value, registry: &VerbRegistry) -> V
     // `reason` is stable machine metadata, not payload detail. It is tiny and
     // must survive even when a large result/error body is omitted to fit the
     // daemon frame.
-    for key in ["ok", "tool", "usage", "aborted", "reason", "advisories"] {
+    for key in [
+        "ok",
+        "tool",
+        "usage",
+        "aborted",
+        "reason",
+        "advisories",
+        "receipt",
+    ] {
         if let Some(value) = entry.get(key) {
             omitted.insert(key.to_string(), value.clone());
         }

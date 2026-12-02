@@ -92,6 +92,7 @@ pub mod note_write;
 #[cfg(test)]
 mod note_write_tests;
 pub mod objectives;
+pub mod op_receipt;
 pub mod operations;
 mod outbound_email_policy;
 pub use outbound_email_policy::OutboundEmailPolicy;

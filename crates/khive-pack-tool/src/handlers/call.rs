@@ -1,5 +1,6 @@
 //! `tool.call`: decide, then run one registered tool (ADR-180 Amendment 9).
 
+use khive_runtime::op_receipt::{self, OpReceipt};
 use khive_runtime::{secret_gate, ReceiptRefusal};
 use khive_types::{EventKind, SubstrateKind, ToolCalledPayload};
 
@@ -99,10 +100,17 @@ fn target(
             format!("{VERB} does not dispatch a row named {VERB}"),
             json!({"tool": name}),
         ),
-        Some(("khive", _)) if !registry.has_verb(name) => refused(
+        // The row's pack is the one its decision was classified under (item
+        // 3), so a verb that pack does not serve is not run under its name.
+        Some(("khive", pack)) if !policy::served_by_pack(pack, name) => refused(
+            "verb_not_served",
+            format!("the pack {pack:?} this row names does not serve the verb {name:?}"),
+            json!({"tool": name, "pack": pack}),
+        ),
+        Some(("khive", pack)) if !registry.has_verb(name) => refused(
             "verb_not_served",
             format!("no loaded pack serves the verb {name:?} this row names"),
-            json!({"tool": name}),
+            json!({"tool": name, "pack": pack}),
         ),
         Some(("khive", _)) => Target::Verb(name.to_string()),
         Some(("mcp", server)) => {
@@ -141,6 +149,20 @@ fn target(
     }
 }
 
+/// The kinds of a khive error a record may name (item 9): what
+/// [`failure_reason`] returns.
+const ERROR_KINDS: &[&str] = &[
+    "invalid_input",
+    "not_found",
+    "unknown_verb",
+    "domain_error",
+    "storage",
+    "secret_detected",
+    "audit_obligation",
+    "internal",
+    "other",
+];
+
 /// Every `error_class` a `tool_called` event may carry, with the reasons it
 /// may carry beside it (ADR-180 Amendment 9 item 9). A class listed with no
 /// reason is written with a null `error_reason`. Nothing outside this table is
@@ -155,26 +177,14 @@ pub(crate) const RECORDED_ERRORS: &[(&str, &[&str])] = &[
     ("tool_not_in_catalog", &[]),
     ("use_exec_run", &[]),
     ("source_not_callable", &[]),
-    // Step 4, the use.
+    // Step 4, the use: spent, or a spend that failed, by the error's kind.
     ("grant_spent", &[]),
+    ("spend_failed", ERROR_KINDS),
     // Step 5, the gate.
     ("permission_denied", &["gate_denied"]),
     ("gate_unavailable", &["gate_unavailable"]),
     // Step 5, a khive target's own error, by its kind.
-    (
-        "target_failed",
-        &[
-            "invalid_input",
-            "not_found",
-            "unknown_verb",
-            "domain_error",
-            "storage",
-            "secret_detected",
-            "audit_obligation",
-            "internal",
-            "other",
-        ],
-    ),
+    ("target_failed", ERROR_KINDS),
     // Step 5, a mounted target's error: the mount client's class and reason.
     (
         "tool_error",
@@ -231,6 +241,7 @@ struct Call<'a> {
     rt: &'a KhiveRuntime,
     token: &'a NamespaceToken,
     receipt_id: Uuid,
+    decision_event_id: Uuid,
     payload: ToolCalledPayload,
 }
 
@@ -270,6 +281,31 @@ impl Call<'_> {
         policy::append_event(self.rt, self.token, event).await
     }
 
+    /// Report the call's receipt once the target ran (item 11): the event's
+    /// id when its record was written, or `receipt: null` with an advisory
+    /// naming the decision event when it was not. The advisory carries a
+    /// fixed error kind, never the error's text.
+    fn report_receipt(&self, recorded: &Result<(), RuntimeError>) {
+        let receipt = match recorded {
+            Ok(()) => OpReceipt::Written {
+                kind: "tool_called",
+                id: self.receipt_id.to_string(),
+            },
+            Err(error) => OpReceipt::Unrecorded {
+                advisory: json!({
+                    "code": "tool_called_record_failed",
+                    "severity": "warning",
+                    "component": "tool_called_event",
+                    "reason": "append_failed",
+                    "error_kind": failure_reason(error),
+                    "decision_event_id": self.decision_event_id.to_string(),
+                    "message": "the call ran and its outcome stands, but its tool_called event was not written; the decision event records the allow",
+                }),
+            },
+        };
+        op_receipt::report(receipt);
+    }
+
     /// A refusal at step 3 or 4: recorded first, then returned with its
     /// receipt id. A refusal whose record cannot be written returns the
     /// store's error instead, since nothing was dispatched (item 11).
@@ -301,9 +337,10 @@ impl Call<'_> {
     ) -> Result<Value, RuntimeError> {
         match outcome {
             Ok(result) => {
-                // The request layer's receipt channel reports a failed append
-                // here; the target already ran, so its result stands.
-                let _ = self.record("ok", None, None).await;
+                // The target already ran, so its result stands whether or not
+                // its record is written; the receipt channel says which.
+                let recorded = self.record("ok", None, None).await;
+                self.report_receipt(&recorded);
                 Ok(result)
             }
             Err(RuntimeError::PermissionDenied {
@@ -362,13 +399,14 @@ impl Call<'_> {
                 })))
             }
             Err(error) => {
-                let _ = self
+                let recorded = self
                     .record(
                         "failed",
                         Some("target_failed"),
                         Some(failure_reason(&error)),
                     )
                     .await;
+                self.report_receipt(&recorded);
                 Err(error)
             }
         }
@@ -426,6 +464,7 @@ pub(crate) async fn call(
         rt,
         token,
         receipt_id: Uuid::new_v4(),
+        decision_event_id,
         payload: ToolCalledPayload {
             actor: actor.clone(),
             tool: name.clone(),
@@ -465,7 +504,7 @@ pub(crate) async fn call(
 
     // Step 4: the use of a counted grant, spent before dispatch.
     if let (Some(_), Some(grant_id)) = (decision.uses_left, decision.grant_id.as_deref()) {
-        let spend = policy::spend_grant_use(
+        let spend = match policy::spend_grant_use(
             rt,
             token.namespace().as_str(),
             grant_id,
@@ -473,7 +512,23 @@ pub(crate) async fn call(
             &name,
             pin.as_ref(),
         )
-        .await?;
+        .await
+        {
+            Ok(spend) => spend,
+            Err(error) => {
+                // The spend rolled back and nothing was dispatched. The call
+                // records the failed spend and returns the store's error; a
+                // record that cannot be written leaves the decision event as
+                // the call's only record, with no receipt (items 9 and 11).
+                let recorded = call
+                    .record("failed", Some("spend_failed"), Some(failure_reason(&error)))
+                    .await;
+                if recorded.is_ok() {
+                    call.report_receipt(&recorded);
+                }
+                return Err(error);
+            }
+        };
         match spend {
             GrantSpend::Consumed { uses_left } => call.payload.uses_left = Some(uses_left),
             GrantSpend::Uncounted => {}
@@ -533,6 +588,7 @@ mod tests {
             rt: &rt,
             token: &token,
             receipt_id: Uuid::new_v4(),
+            decision_event_id: Uuid::new_v4(),
             payload: ToolCalledPayload {
                 actor: "agent:caller".into(),
                 tool: "get".into(),
