@@ -46,11 +46,15 @@ async fn real_registry_lint_reports_graph_records_and_stats_only_omits_violation
     }
     assert!(report.get("fixes").is_none());
     assert!(report["summary"].get("fixed").is_none());
+    assert_eq!(report["scope"], json!({"namespaces":["local"]}));
     let stats = registry
         .dispatch("knowledge.lint", json!({"rules":["stats-only"]}))
         .await
         .unwrap();
-    assert_eq!(stats.as_object().unwrap().len(), 1);
+    let mut keys: Vec<_> = stats.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["scope", "stats"]);
+    assert_eq!(stats["scope"], report["scope"]);
     assert_eq!(stats["stats"], report["stats"]);
     let after = registry
         .dispatch("get", json!({"id":created["id"]}))
@@ -266,4 +270,102 @@ async fn duplicate_fix_proposes_a_question_in_the_observed_namespace_without_mer
         .unwrap();
     assert_eq!(local["stats"]["total_notes"], 0);
     assert_eq!(local["stats"]["total_entities"], 0);
+}
+
+#[tokio::test]
+async fn a_narrowed_lint_discloses_an_endpoint_it_narrowed_away_and_drops_one_never_visible() {
+    let (_runtime, registry) = fixture();
+    let identity = khive_runtime::RequestIdentity {
+        namespace: "local".into(),
+        actor_id: Some("lint-tester".into()),
+        visible_namespaces: vec!["alpha".into()],
+        ..Default::default()
+    };
+    let far = registry
+        .dispatch_with_identity(
+            "create",
+            json!({"kind":"concept","name":"far","namespace":"alpha"}),
+            Some(identity.clone()),
+        )
+        .await
+        .unwrap();
+    let near = registry
+        .dispatch_with_identity(
+            "create",
+            json!({"kind":"concept","name":"near"}),
+            Some(identity.clone()),
+        )
+        .await
+        .unwrap();
+    registry
+        .dispatch_with_identity(
+            "link",
+            json!({"source_id":near["id"],"target_id":far["id"],"relation":"extends"}),
+            Some(identity.clone()),
+        )
+        .await
+        .unwrap();
+    let narrowed_params = json!({"rules":["dangling-edge"],"namespace":"local"});
+    let narrowed = registry
+        .dispatch_with_identity(
+            "knowledge.lint",
+            narrowed_params.clone(),
+            Some(identity.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(narrowed["scope"], json!({"namespaces":["local"]}));
+    assert_eq!(narrowed["stats"]["total_entities"], 1);
+    assert_eq!(narrowed["stats"]["total_edges"], 1);
+    let rows = narrowed["violations"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["rule"], "dangling-edge");
+    assert_eq!(rows[0]["severity"], "warn");
+    assert_eq!(rows[0]["auto_fixable"], false);
+    assert_eq!(
+        rows[0]["endpoints"],
+        json!({"source":"live","target":"outside_scope"})
+    );
+    let mut fix_params = narrowed_params.clone();
+    fix_params["fix"] = json!(true);
+    let fixed = registry
+        .dispatch_with_identity("knowledge.lint", fix_params, Some(identity.clone()))
+        .await
+        .unwrap();
+    assert_eq!(fixed["violations"], narrowed["violations"]);
+    assert_eq!(fixed["summary"]["fixed"], 0);
+    assert_eq!(fixed["fixes"], json!([]));
+    let kept = registry
+        .dispatch_with_identity(
+            "get",
+            json!({"id":far["id"],"namespace":"alpha"}),
+            Some(identity.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept["name"], "far");
+    let widened = registry
+        .dispatch_with_identity(
+            "knowledge.lint",
+            json!({"rules":["dangling-edge"]}),
+            Some(identity.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(widened["violations"], json!([]));
+    assert_eq!(widened["stats"]["total_edges"], 1);
+    let namespaces = widened["scope"]["namespaces"].as_array().unwrap();
+    assert!(namespaces.contains(&json!("alpha")));
+    assert!(namespaces.contains(&json!("local")));
+    let stranger = khive_runtime::RequestIdentity {
+        namespace: "local".into(),
+        actor_id: Some("other-tester".into()),
+        ..Default::default()
+    };
+    let hidden = registry
+        .dispatch_with_identity("knowledge.lint", narrowed_params, Some(stranger))
+        .await
+        .unwrap();
+    assert_eq!(hidden["stats"]["total_edges"], 0);
+    assert_eq!(hidden["violations"], json!([]));
 }

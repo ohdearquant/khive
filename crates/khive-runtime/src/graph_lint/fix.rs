@@ -314,6 +314,11 @@ impl LintCapture {
         }
         let mut prepared = Vec::new();
         for (index, violation) in report.violations.iter().enumerate() {
+            // A row its rule's family cannot repair, such as a dangling edge whose
+            // endpoint is absent or outside the scope read, has no action or receipt.
+            if !violation.auto_fixable {
+                continue;
+            }
             let action = match violation.rule {
                 LintRuleId::DanglingEdge => FixAction::SoftDeleteEdge,
                 LintRuleId::DuplicateName => FixAction::ProposeDuplicateMerge,

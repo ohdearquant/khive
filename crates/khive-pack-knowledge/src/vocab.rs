@@ -713,13 +713,13 @@ pub(crate) static KNOWLEDGE_HANDLERS: [HandlerDef; 22] = [
     },
     HandlerDef {
         name: "knowledge.lint",
-        description: "Inspect the caller-visible graph with thirteen built-in hygiene rules and complete pre-fix statistics. fix=true requests three guarded repair families with per-action committed/conflict/unsupported receipts; partial failures retain confirmed effects and typed settlement evidence. Corpus atoms and sections are separate from graph records. Classified Write, including inspection and stats-only.",
+        description: "Inspect the caller-visible graph with thirteen built-in hygiene rules and complete pre-fix statistics. fix=true requests three guarded repair families with per-action committed/conflict/unsupported receipts; partial failures retain confirmed effects and typed settlement evidence. Corpus atoms and sections are separate from graph records. Every response carries scope.namespaces, the namespaces the request read. Each dangling-edge row carries endpoints {source, target}, each live | soft_deleted | absent | outside_scope; only a soft_deleted endpoint is fixable, and outside_scope (an endpoint an explicit namespace narrowed away from the caller's default read set) is a warning that discloses nothing else. Classified Write, including inspection and stats-only.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
             ParamDef {
                 name: "rules", param_type: "array of string", required: false,
-                description: "Omit for all thirteen built-ins, or a nonempty array of exact IDs: orphan-entity, dangling-edge, min-edge-density, direction-violation, missing-entity-type, missing-introduced-by, missing-implements, duplicate-name, superseded-not-marked, concept-no-parent, paper-missing-metadata, low-weight-edge, note-no-annotates. Repeated IDs run once. Sole stats-only returns exactly {stats} and cannot combine with fix=true. Nulls and unknown IDs refuse.",
+                description: "Omit for all thirteen built-ins, or a nonempty array of exact IDs: orphan-entity, dangling-edge, min-edge-density, direction-violation, missing-entity-type, missing-introduced-by, missing-implements, duplicate-name, superseded-not-marked, concept-no-parent, paper-missing-metadata, low-weight-edge, note-no-annotates. Repeated IDs run once. Sole stats-only returns exactly {stats, scope} and cannot combine with fix=true. Nulls and unknown IDs refuse.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
