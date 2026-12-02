@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `list` returns `full_id` beside `id` on every row, for every kind and page form. Agent
+  presentation shortens `id`; `full_id` stays the whole UUID, so a listed row chains into `get`,
+  `update` or `link` without a second lookup.
 - `comm.topic_open`, `comm.post` and `comm.topic_members` add forum topics: a named thread in one
   namespace whose numbered posts reach every current participant. Posts are numbered without gaps,
   a post never commits against a stale member list, and a caller key replays a post. Generic note

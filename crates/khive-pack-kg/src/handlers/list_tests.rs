@@ -307,6 +307,105 @@ async fn note_status_is_note_only_even_when_null() {
     }).await.expect("bounded note-only selector scope regression");
 }
 
+fn listed_rows(response: &serde_json::Value) -> &[serde_json::Value] {
+    ["items", "entities", "notes", "edges"]
+        .iter()
+        .find_map(|key| response.get(*key))
+        .and_then(serde_json::Value::as_array)
+        .expect("a list response names its rows")
+}
+
+#[tokio::test]
+async fn every_list_row_carries_the_full_id_that_get_returns() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let runtime = khive_runtime::KhiveRuntime::memory().unwrap();
+        let mut builder = khive_runtime::VerbRegistryBuilder::new();
+        builder.register(crate::KgPack::new(runtime));
+        let registry = builder.build().unwrap();
+        let mut ids = Vec::new();
+        for name in ["full id first", "full id second"] {
+            let created = registry
+                .dispatch("create", serde_json::json!({"kind": "concept", "name": name}))
+                .await
+                .unwrap();
+            ids.push(created["id"].as_str().unwrap().to_string());
+        }
+        for content in ["full id note one", "full id note two"] {
+            registry
+                .dispatch("create", serde_json::json!({"kind": "observation", "content": content}))
+                .await
+                .unwrap();
+        }
+        registry
+            .dispatch(
+                "link",
+                serde_json::json!({"source_id": ids[0], "target_id": ids[1], "relation": "extends"}),
+            )
+            .await
+            .unwrap();
+        let fetched = registry
+            .dispatch("get", serde_json::json!({"id": ids[1]}))
+            .await
+            .unwrap();
+        let fetched_id = fetched["id"].as_str().expect("get returns the whole id");
+        assert!(uuid::Uuid::parse_str(fetched_id).is_ok(), "{fetched}");
+
+        for params in [
+            serde_json::json!({"kind": "entity"}),
+            serde_json::json!({"kind": "entity", "after": ""}),
+            serde_json::json!({"kind": "note"}),
+            serde_json::json!({"kind": "note", "after": ""}),
+            serde_json::json!({"kind": "observation", "parse_content": false}),
+            serde_json::json!({"kind": "edge"}),
+            serde_json::json!({"kind": "edge", "after": ""}),
+        ] {
+            let response = registry.dispatch("list", params.clone()).await.unwrap();
+            let rows = listed_rows(&response);
+            assert!(!rows.is_empty(), "{params}: {response}");
+            for row in rows {
+                let full = row["full_id"].as_str().expect("every row carries full_id");
+                assert!(uuid::Uuid::parse_str(full).is_ok(), "{params}: {row}");
+                assert_eq!(row["id"].as_str(), Some(full), "{params}: {row}");
+            }
+            if params["kind"] == "entity" {
+                assert!(
+                    rows.iter().any(|row| row["full_id"] == fetched_id),
+                    "the listed row names the id get returns: {response}"
+                );
+            }
+            let shown = khive_runtime::presentation::present(
+                response,
+                khive_runtime::PresentationMode::Agent,
+                0,
+            );
+            for row in listed_rows(&shown) {
+                let full = row["full_id"].as_str().expect("agent keeps full_id");
+                let short = row["id"].as_str().expect("agent keeps id");
+                assert!(uuid::Uuid::parse_str(full).is_ok(), "{params}: {row}");
+                assert_ne!(short, full, "{params}: {row}");
+                assert!(full.starts_with(short), "{params}: {row}");
+            }
+        }
+    })
+    .await
+    .expect("bounded list full_id regression");
+}
+
+#[test]
+fn add_row_full_ids_keeps_a_row_s_own_full_id_and_skips_rows_without_an_id() {
+    let mut response = serde_json::json!({
+        "items": [
+            {"id": "a", "full_id": "kept"},
+            {"name": "no id"},
+            {"id": "b"},
+        ],
+    });
+    super::add_row_full_ids(&mut response);
+    assert_eq!(response["items"][0]["full_id"], "kept");
+    assert!(response["items"][1].get("full_id").is_none());
+    assert_eq!(response["items"][2]["full_id"], "b");
+}
+
 #[test]
 fn note_status_parser_and_workflow_status_are_distinct() {
     use khive_storage::note::NoteStatusSelector;
