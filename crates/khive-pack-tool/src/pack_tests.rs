@@ -312,7 +312,7 @@ fn own_argument_list(body: &str) -> Option<BTreeSet<String>> {
 /// handler the dispatch match calls and collects every key it reads from the
 /// request, then checks that each key read is declared, that each declared key
 /// other than `namespace` (resolved by the registry before dispatch) is read,
-/// and that the two handlers which check their own arguments accept exactly
+/// and that each handler which checks its own arguments accepts exactly
 /// the declared set.
 #[test]
 fn every_tool_verb_reads_exactly_its_declared_arguments() {
