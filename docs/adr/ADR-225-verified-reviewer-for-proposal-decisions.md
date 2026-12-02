@@ -41,8 +41,10 @@ decision is refused.
 2. **With it on, a proposal comes from a verified actor.** `propose` refuses a caller whose `verified_actor()` is
    `None` with `permission_denied`, naming the setting. The stored proposer is the verified id.
 3. **The proposal records whether its proposer was verified.** `ProposalCreatedPayload` gains
-   `proposer_verified: bool`, written on every proposal with the setting on or off, and the open-proposal projection
-   that `review` reads keeps it beside the proposer. A stored event or projection row without it reads as `false`.
+   `proposer_verified: bool`, written on every proposal with the setting on or off. The open-proposal projection
+   (`proposals_open`) gains the column `proposer_verified INTEGER NOT NULL DEFAULT 0`, written from the payload when
+   the row is inserted. A stored event without the field reads as `false`, and a row written before the column existed
+   carries `0`.
 4. **With it on, every decision that changes a proposal needs a verified actor.** `review` with decision `approve`,
    `reject` or `request_changes`, and `withdraw`, refuse a caller whose `verified_actor()` is `None` with
    `permission_denied`, naming the setting and the decision, before any event is written. The recorded reviewer or
@@ -57,23 +59,35 @@ decision is refused.
    exemption stand.
 7. **The event says whether the reviewer was verified.** `ProposalReviewedPayload` gains `reviewer_verified: bool` on
    every review, with the setting on or off, so a reader of the log can tell an authenticated decision from an
-   attributed one. A stored event without the field reads as `false`.
-8. **Apply is unchanged.** The apply worker still applies on status `approved` with no rejection. With the setting
-   on, a proposal reaches that status only through a verified approval of a verified proposal, so no second check is
-   added there. At the grounding commit a review is the only way into `approved`: the only production writer of a
-   `proposal_reviewed` event is `handle_review` (`crates/khive-pack-kg/src/handlers/proposal.rs`, line 435), whose
-   new status comes from `review_decision_effect` (`crates/khive-pack-kg/src/projection_worker/mod.rs`, line 31, which
-   maps `approve` to `approved`), and `maybe_apply_with_report` (`crates/khive-pack-kg/src/apply_worker/worker.rs`,
-   line 171) applies only a row whose status is `approved` with no rejection. The worker's one other write of
-   `approved` returns a row it had moved from `approved` to `applying` when that apply fails.
+   attributed one. A stored event without the field reads as `false`. The projection gains the column
+   `approval_verified INTEGER NOT NULL DEFAULT 0`; the `approve` that moves a proposal to `approved` writes its
+   `reviewer_verified` there in the same statement that sets the status. A row approved before the column existed
+   carries `0`.
+8. **With it on, apply needs both values true.** The apply worker reads `proposer_verified` and `approval_verified`
+   with the row it already reads (`proposals_read_projection`). With the setting on, a row whose status is `approved`
+   and whose `proposer_verified` or `approval_verified` is `0` is not applied: before the pre-apply claim the worker
+   writes a `ProposalApplied` event with result `Failed` and an error naming the setting, as it does today for a
+   changeset it refuses before commit, so the status stays `approved` and nothing is written to the graph. With the
+   setting off, apply is unchanged. With the setting on, Decisions 4 and 5 already make every new approval carry both
+   values true, so this check refuses only rows approved before the setting was turned on, or before the columns
+   existed. At the grounding commit such a row can still be `approved` after the switch: the only production call to
+   `maybe_apply_with_report` is inside the approving `review` (`crates/khive-pack-kg/src/handlers/proposal.rs`, line
+   465), and an apply that fails leaves the row `approved` (the pre-commit refusals in
+   `crates/khive-pack-kg/src/apply_worker/worker.rs`, lines 175 to 233, and the return from `applying` at line 297).
+   No production code applies that row again today, because `review` refuses a proposal that is already `approved`
+   (`proposal.rs`, line 389). The check keeps the rule true for any later caller of the worker, without depending on
+   that.
 
 ## Consequences
 
 - A deployment whose transport supplies no verified actors leaves the setting off; at this commit that is every
   transport this repository ships. Turning it on there refuses every proposal and every decision, and each refusal
   names the setting.
-- Turning the setting on does not re-judge a proposal already `approved`. An `open` proposal made before it was turned
-  on cannot be approved afterwards; it can be rejected, sent back with `request_changes`, or withdrawn by its proposer.
+- Turning the setting on does not change the status of a proposal already `approved`, and such a proposal does not
+  apply while the setting is on unless both of its values are true. Every row approved through ordinary dispatch, and
+  every row written before the columns existed, is refused at apply and stays `approved`; its proposer can withdraw
+  it. An `open` proposal made before the setting was turned on cannot be approved afterwards; it can be rejected, sent
+  back with `request_changes`, or withdrawn by its proposer.
 - The setting is per deployment. A namespace cannot opt in alone.
 
 ## Acceptance
@@ -104,3 +118,11 @@ Each arm names its must-fail control, stated before the run.
    `false` leaves the identity unchanged. Control: drop the identity segment; the identity arm goes red.
 7. Replay. A stored `proposal_reviewed` event without `reviewer_verified` reads as `false`, and a stored
    `proposal_created` event without `proposer_verified` reads as `false`.
+8. Approved before the switch. With the setting off, a proposal by `agent:a` that creates one entity is approved by
+   `agent:b` through ordinary dispatch with `max_new_entries` 0, so its apply is refused before commit and it stays
+   `approved`. With the setting on, the apply worker is called on it directly: it writes a `ProposalApplied` event
+   with result `Failed` naming `review_requires_verified_actor`, the status stays `approved`, and the entity does not
+   exist. A second proposal by verified `gateway:a`, approved through `dispatch_as` by verified `gateway:b` with the
+   setting off and left `approved` the same way, is applied when the worker is called with the setting on. A row
+   inserted with the two columns at their defaults is refused like the first. Control: remove the check from the
+   worker; the first arm applies the entity and goes red.
