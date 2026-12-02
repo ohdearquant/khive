@@ -176,8 +176,8 @@ provisional row or otherwise, is **out of scope for a table amendment to this AD
 requires a separate, independently reviewed ADR carrying its own backfill contract for rows
 already written under the stronger class.
 
-**Table A -- retention mapping.** The enumerated population is 44 variants, equal to `EventKind::ALL`
-at `crates/khive-types/src/event.rs:190`, including the additions in rows A47-A49, A58 and A59
+**Table A -- retention mapping.** The enumerated population is 45 variants, equal to `EventKind::ALL`
+at `crates/khive-types/src/event.rs:194`, including the additions in rows A47-A49 and A58-A60
 (corrected by Amendment 3). This Proposed mapping is a contract for implementation after acceptance,
 not a claim of implemented retention.
 Table B remains outside the constructible population until its additive contracts land.
@@ -251,6 +251,7 @@ so §2's fail-closed rule makes them ineligible for archival.
 | A57 | `Audit`                   | Collapsed `mount.repin`: `crates/khive-mounts/src/lib.rs:88`.                                                                                                    | `pinned_while_referenced` (provisional) | none            | Referent: the mount catalog entry named by payload `mount`, with the changed `generation` (`crates/khive-mounts/src/lib.rs:85`). Catalog-change evidence shares the configuration transaction (`crates/khive-mounts/src/store.rs:60`). Terminal condition unstated by the owning record; ineligible for archival.     |
 | A58 | `GrantChange`             | `grant`, `revoke`, `retire_anchor`; `crates/khive-capability/src/authority_store/history.rs:22` and `crates/khive-capability/src/authority_store/history.rs:90`. | `pinned_while_referenced` (provisional) | none            | Referent: the authority record identified by `record_id` within its authority epoch (`crates/khive-db/src/authority.rs:300`). ADR-143 has not stated its archival terminal condition; ineligible for archival until it does.                                                                                          |
 | A59 | `ToolRegistrationChanged` | `tool.register`; ADR-180 Amendment 10.                                                                                                                           | `pinned_while_referenced`               | none            | Referent: the registry row named by payload `id` and `target_id`. Terminal: that row's deletion, as specified by ADR-180 Amendment 10.                                                                                                                                                                                |
+| A60 | `ToolSourceCorrected`     | `tool.correct_source`; ADR-180 Amendment 13.                                                                                                                     | `pinned_while_referenced`               | none            | Referent: the registry row named by payload `id` and `target_id`. Terminal: that row's deletion; ADR-180 Amendment 13 gives this kind the class Amendment 10 gives `ToolRegistrationChanged`.                                                                                                                         |
 
 Each collapsed Audit row reserves one exact key across all its emitters, including the generic dispatch constructor
 at `crates/khive-runtime/src/pack/audit.rs:51` whenever that verb is dispatched. It does not assert that a direct-only
@@ -259,7 +260,7 @@ in §1's order, and cannot fall through to row 1's weaker age rule. These assign
 requirement; archival eligibility still fails closed until the owning records state their terminal conditions.
 
 **Table B, declared-future rows, gated.** The six rows below name kinds that are **not**
-in the current `EventKind::ALL` (44 variants at `crates/khive-types/src/event.rs:190`; (corrected by Amendment 3)). They
+in the current `EventKind::ALL` (45 variants at `crates/khive-types/src/event.rs:194`; (corrected by Amendment 3)). They
 are not part of the closed population
 this Proposed ADR declares. (corrected by Amendment 3) Each group becomes normative, and its rows join Table A, only
 when
