@@ -37,7 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read moves the same cursor, which is a high-water mark: a lower post left unread stays unread in
   the inbox but is no longer swept. `comm.thread` reads a topic by id or slug in number order and
   pages it with `after_number`.
-  writes cannot forge or change a post, and `comm.reply` and `comm.send` refuse a topic thread.
 - A Telegram send to `telegram:<chat>/<topic-slug>` goes to a forum topic of that chat. The first
   send creates the topic, named by the title of the comm topic of that slug when one exists, and
   binds it to the sending actor; later sends reuse it. When a comm topic of that slug exists, only
