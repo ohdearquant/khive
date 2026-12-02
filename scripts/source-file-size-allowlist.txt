@@ -14,4 +14,4 @@
 # row in the same change; the check reads line counts from the committed tree, so
 # commit the split before running it locally. The script header states the
 # population rule.
-crates/kkernel/src/cli.rs 3419
+crates/kkernel/src/cli.rs 3401
