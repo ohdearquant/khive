@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Text search finds a query whose every term is shorter than three characters, such as a one- or
+  two-character CJK word or `kv`, which the trigram index holds no term for. After MATCH, the store scans at most the
+  newest 20,000 rows of the table (`DEFAULT_SHORT_TERM_SCAN_ROWS`, counted across namespaces) for
+  rows whose title or body contains the terms, under the request's filter. Those hits come after
+  every MATCH hit, newest first, scored below 0.05. `TextSearch::search_report` takes the bound
+  per call (0 turns the scan off) and returns `TextSearchReport`, whose `short_term_scan` says
+  how many rows were read and whether the scan stopped at the bound with older rows unread. A
+  query with any term of three or more characters is answered by MATCH alone, and the scan runs
+  only on tables under the trigram tokenizer.
+
 - `KhiveRuntime::held_entity_keys` returns every key held in a namespace as `HeldEntityKey`
   (entity id, kind and key), ordered by kind then key, under the same namespace token as the other
   store reads. A key a soft delete released is filtered in the read itself, so its cost follows the

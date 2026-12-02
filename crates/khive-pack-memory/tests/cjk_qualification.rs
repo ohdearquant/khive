@@ -272,21 +272,18 @@ async fn three_scalar_positive_baseline_and_namespace_isolation() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn short_two_distinct() {
     qualify("北京", &[A_BASE], &[]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn short_single() {
     qualify("京", &[A_BASE, A_SINGLE], &[]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn short_repeated() {
     qualify("人人", &[A_REPEAT], &[]).await;
 }
@@ -305,14 +302,12 @@ async fn compatibility_reverse() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn no_simplified_traditional_conversion() {
     qualify("台北", &[A_SIMPL], &[A_TRAD]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn no_traditional_simplified_conversion() {
     qualify("臺北", &[A_TRAD], &[A_SIMPL]).await;
 }

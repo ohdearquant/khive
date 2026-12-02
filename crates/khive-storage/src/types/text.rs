@@ -38,6 +38,38 @@ impl Default for TextSearchOptions {
     }
 }
 
+/// Default number of newest index rows a short-term scan reads.
+pub const DEFAULT_SHORT_TERM_SCAN_ROWS: u32 = 20_000;
+
+/// What the short-term scan did for one search.
+///
+/// A trigram index has no posting for a term shorter than three characters,
+/// so a query whose every term is that short is answered by reading the
+/// newest index rows and keeping those that contain a term as a substring.
+/// The scan reads at most `row_bound` rows, counted across every namespace in
+/// the table, because the namespace column is not indexed and a bound on one
+/// namespace's rows would not bound the rows read.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShortTermScan {
+    /// Rows the scan read: `row_bound`, or every row when the table holds fewer.
+    pub rows_examined: u32,
+    /// The bound the scan ran under.
+    pub row_bound: u32,
+    /// True when the table holds rows older than the bound and the scan found
+    /// fewer hits than it was asked for. A matching row may then exist among
+    /// the rows the scan did not read, so an empty or short result is not
+    /// evidence that no such row exists.
+    pub stopped_at_bound: bool,
+}
+
+/// Hits from one search, with how they were gathered.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextSearchReport {
+    pub hits: Vec<TextSearchHit>,
+    /// Present when the backend ran a short-term scan for this search.
+    pub short_term_scan: Option<ShortTermScan>,
+}
+
 /// Request to compute per-term document frequency and IDF statistics.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextTermStatsRequest {

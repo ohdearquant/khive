@@ -1,6 +1,7 @@
 //! FTS5-backed `TextSearch`: one virtual table per model, scores normalized to `(0.05, 1.0]`.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -13,7 +14,8 @@ use khive_storage::error::StorageError;
 use khive_storage::types::{
     BatchWriteSummary, IndexRebuildScope, SqlStatement, SqlValue, TextDocument, TextFilter,
     TextGatherMode, TextIndexStats, TextQueryMode, TextSearchHit, TextSearchOptions,
-    TextSearchRequest, TextTermStats, TextTermStatsRequest,
+    TextSearchReport, TextSearchRequest, TextTermStats, TextTermStatsRequest,
+    DEFAULT_SHORT_TERM_SCAN_ROWS,
 };
 use khive_storage::usage::{UsageContext, UsageUnit};
 use khive_storage::StorageCapability;
@@ -25,6 +27,8 @@ use crate::pool::ConnectionPool;
 use crate::sql_bridge::bind_params;
 use crate::writer_task::WriterTaskHandle;
 
+#[path = "text/short_term_scan.rs"]
+mod short_term_scan;
 #[path = "text/short_tokens.rs"]
 mod short_tokens;
 
@@ -1345,128 +1349,13 @@ impl TextSearch for Fts5TextSearch {
     }
 
     async fn search(&self, request: TextSearchRequest) -> Result<Vec<TextSearchHit>, StorageError> {
-        let table = self.table_name.clone();
-        let usage = khive_storage::usage::current();
-
-        let result = self
-            .with_reader("fts_search", move |conn| {
-                let short_signals =
-                    short_tokens::Signals::for_query(&request.query, &request.mode, request.top_k);
-                let match_expr = match build_filtered_match_expr(
-                    &request.query,
-                    request.mode,
-                    request.filter.as_ref(),
-                ) {
-                    Some(expr) => expr,
-                    None => return Ok(Vec::new()),
-                };
-
-                if let Some(signals) = short_signals {
-                    return short_tokens::search(
-                        conn,
-                        &table,
-                        &match_expr,
-                        short_tokens::Search {
-                            filter: request.filter.as_ref(),
-                            top_k: request.top_k,
-                            snippet_chars: request.snippet_chars,
-                            window: short_tokens::Window::Ranked,
-                        },
-                        signals,
-                        usage.as_ref(),
-                    );
-                }
-
-                // Snippet column index 3 = body in the FTS5 schema.
-                // snippet_chars == 0 is the sentinel for "no snippet" — skip the
-                // snippet(...) call entirely and return NULL instead.  This avoids
-                // the ~12ms BM25 snippet computation on the hot recall path where
-                // snippets are unused.  Callers that need snippets (diagnostics) pass
-                // snippet_chars > 0 and get the same behaviour as before.
-                let snippet_expr = if request.snippet_chars == 0 {
-                    "NULL AS snippet".to_string()
-                } else {
-                    let chars = i32::try_from(request.snippet_chars).unwrap_or(i32::MAX);
-                    format!("snippet({table}, 3, '', '', '...', {chars})")
-                };
-
-                let (filter_clause, filter_params) = if let Some(ref filter) = request.filter {
-                    build_filter_clause(filter, &table, 3)
-                } else {
-                    (String::new(), Vec::new())
-                };
-
-                let sql = format!(
-                    "SELECT subject_id, rank, title, {snippet_expr} \
-                     FROM {table} WHERE {table} MATCH ?1 \
-                     AND rank MATCH '{LEXICAL_BM25_RANK}'{filter_clause} \
-                     ORDER BY rank LIMIT ?2",
-                );
-
-                let mut stmt = conn.prepare(&sql)?;
-                count_fts_pass(usage.as_ref());
-                stmt.raw_bind_parameter(1, &match_expr)?;
-                stmt.raw_bind_parameter(2, request.top_k as i64)?;
-
-                for (i, param) in filter_params.iter().enumerate() {
-                    param
-                        .to_sql()
-                        .map(|val| stmt.raw_bind_parameter(3 + i, val))
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))??;
-                }
-
-                let mut hits = Vec::new();
-                let mut rows = stmt.raw_query();
-                let mut rank_idx = 0u32;
-
-                while let Some(row) = rows.next()? {
-                    let id_str: String = row.get(0)?;
-                    let fts_rank: f64 = row.get(1)?;
-                    let title: String = row.get(2)?;
-                    let snippet: Option<String> = row.get(3)?;
-
-                    let subject_id = Uuid::parse_str(&id_str).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?;
-
-                    rank_idx += 1;
-                    hits.push((subject_id, fts_rank, rank_idx, title, snippet));
-                }
-
-                // Normalize scores within the result set to (0.05, 1.0].
-                // Best rank (most negative) maps to 1.0, worst to 0.05.
-                let min_rank = hits.iter().map(|h| h.1).fold(f64::INFINITY, f64::min);
-                let max_rank = hits.iter().map(|h| h.1).fold(f64::NEG_INFINITY, f64::max);
-                let range = max_rank - min_rank;
-
-                let results = hits
-                    .into_iter()
-                    .map(|(subject_id, raw_rank, rank, title, snippet)| {
-                        let score = if range.abs() < 1e-12 {
-                            1.0
-                        } else {
-                            let t = (max_rank - raw_rank) / range;
-                            0.05 + 0.95 * t
-                        };
-                        TextSearchHit {
-                            subject_id,
-                            score: DeterministicScore::from_f64(score),
-                            rank,
-                            title: if title.is_empty() { None } else { Some(title) },
-                            snippet: snippet.filter(|s| !s.is_empty()),
-                        }
-                    })
-                    .collect();
-
-                Ok(results)
-            })
-            .await;
-
-        result
+        self.search_report(
+            request,
+            TextSearchOptions::default(),
+            DEFAULT_SHORT_TERM_SCAN_ROWS,
+        )
+        .await
+        .map(|report| report.hits)
     }
 
     async fn count(&self, filter: TextFilter) -> Result<u64, StorageError> {
@@ -1532,17 +1421,89 @@ impl TextSearch for Fts5TextSearch {
         request: TextSearchRequest,
         options: TextSearchOptions,
     ) -> Result<Vec<TextSearchHit>, StorageError> {
-        match options.gather_mode {
-            TextGatherMode::Ranked => self.search(request).await,
-            TextGatherMode::Unranked => self.search_unranked(request).await,
+        self.search_report(request, options, DEFAULT_SHORT_TERM_SCAN_ROWS)
+            .await
+            .map(|report| report.hits)
+    }
+
+    /// Runs the gather mode `options` names. When every query term is shorter
+    /// than the trigram tokenizer's three characters and the gather left room
+    /// under `top_k`, it then runs the short-term scan (`short_term_scan.rs`)
+    /// over at most `short_term_scan_rows` of the newest rows. See
+    /// `crates/khive-db/docs/api/text.md`.
+    async fn search_report(
+        &self,
+        request: TextSearchRequest,
+        options: TextSearchOptions,
+        short_term_scan_rows: u32,
+    ) -> Result<TextSearchReport, StorageError> {
+        let short_terms = if short_term_scan_rows == 0 {
+            None
+        } else {
+            short_term_scan::ShortTerms::for_query(&request.query, &request.mode)
+        };
+        let filter = request.filter.clone();
+        let top_k = request.top_k;
+        let mut hits = match options.gather_mode {
+            TextGatherMode::Ranked => self.search_ranked(request).await?,
+            TextGatherMode::Unranked => self.search_unranked(request).await?,
             TextGatherMode::RankWithinCap => {
                 let gather_limit = options
                     .gather_limit
                     .unwrap_or(request.top_k)
                     .max(request.top_k);
-                self.search_rank_within_cap(request, gather_limit).await
+                self.search_rank_within_cap(request, gather_limit).await?
             }
-        }
+        };
+        let wanted = (top_k as usize).saturating_sub(hits.len());
+        let Some(terms) = short_terms.filter(|_| wanted > 0) else {
+            return Ok(TextSearchReport {
+                hits,
+                short_term_scan: None,
+            });
+        };
+        let table = self.table_name.clone();
+        let already: HashSet<Uuid> = hits.iter().map(|hit| hit.subject_id).collect();
+        let usage = khive_storage::usage::current();
+        let scanned = self
+            .with_reader("fts_short_term_scan", move |conn| {
+                count_fts_pass(usage.as_ref());
+                short_term_scan::scan(
+                    conn,
+                    &table,
+                    &terms,
+                    filter.as_ref(),
+                    short_term_scan::Bounds {
+                        rows: short_term_scan_rows,
+                        wanted,
+                    },
+                    &already,
+                )
+            })
+            .await?;
+        let Some((found, scan)) = scanned else {
+            return Ok(TextSearchReport {
+                hits,
+                short_term_scan: None,
+            });
+        };
+        let first_rank = hits.len() as u32;
+        hits.extend(
+            found
+                .into_iter()
+                .zip(1u32..)
+                .map(|(row, offset)| TextSearchHit {
+                    subject_id: row.subject_id,
+                    score: DeterministicScore::from_f64(row.score),
+                    rank: first_rank + offset,
+                    title: row.title,
+                    snippet: None,
+                }),
+        );
+        Ok(TextSearchReport {
+            hits,
+            short_term_scan: Some(scan),
+        })
     }
 
     async fn term_stats(
@@ -1688,6 +1649,135 @@ impl Fts5TextSearch {
         let n = document_count as f64;
         let f = df as f64;
         ((n - f + 0.5) / (f + 0.5) + 1.0).ln()
+    }
+
+    /// Ranked gather: the MATCH rows in BM25 order, `top_k` of them.
+    async fn search_ranked(
+        &self,
+        request: TextSearchRequest,
+    ) -> Result<Vec<TextSearchHit>, StorageError> {
+        let table = self.table_name.clone();
+        let usage = khive_storage::usage::current();
+
+        let result = self
+            .with_reader("fts_search", move |conn| {
+                let short_signals =
+                    short_tokens::Signals::for_query(&request.query, &request.mode, request.top_k);
+                let match_expr = match build_filtered_match_expr(
+                    &request.query,
+                    request.mode,
+                    request.filter.as_ref(),
+                ) {
+                    Some(expr) => expr,
+                    None => return Ok(Vec::new()),
+                };
+
+                if let Some(signals) = short_signals {
+                    return short_tokens::search(
+                        conn,
+                        &table,
+                        &match_expr,
+                        short_tokens::Search {
+                            filter: request.filter.as_ref(),
+                            top_k: request.top_k,
+                            snippet_chars: request.snippet_chars,
+                            window: short_tokens::Window::Ranked,
+                        },
+                        signals,
+                        usage.as_ref(),
+                    );
+                }
+
+                // Snippet column index 3 = body in the FTS5 schema.
+                // snippet_chars == 0 is the sentinel for "no snippet" — skip the
+                // snippet(...) call entirely and return NULL instead.  This avoids
+                // the ~12ms BM25 snippet computation on the hot recall path where
+                // snippets are unused.  Callers that need snippets (diagnostics) pass
+                // snippet_chars > 0 and get the same behaviour as before.
+                let snippet_expr = if request.snippet_chars == 0 {
+                    "NULL AS snippet".to_string()
+                } else {
+                    let chars = i32::try_from(request.snippet_chars).unwrap_or(i32::MAX);
+                    format!("snippet({table}, 3, '', '', '...', {chars})")
+                };
+
+                let (filter_clause, filter_params) = if let Some(ref filter) = request.filter {
+                    build_filter_clause(filter, &table, 3)
+                } else {
+                    (String::new(), Vec::new())
+                };
+
+                let sql = format!(
+                    "SELECT subject_id, rank, title, {snippet_expr} \
+                     FROM {table} WHERE {table} MATCH ?1 \
+                     AND rank MATCH '{LEXICAL_BM25_RANK}'{filter_clause} \
+                     ORDER BY rank LIMIT ?2",
+                );
+
+                let mut stmt = conn.prepare(&sql)?;
+                count_fts_pass(usage.as_ref());
+                stmt.raw_bind_parameter(1, &match_expr)?;
+                stmt.raw_bind_parameter(2, request.top_k as i64)?;
+
+                for (i, param) in filter_params.iter().enumerate() {
+                    param
+                        .to_sql()
+                        .map(|val| stmt.raw_bind_parameter(3 + i, val))
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))??;
+                }
+
+                let mut hits = Vec::new();
+                let mut rows = stmt.raw_query();
+                let mut rank_idx = 0u32;
+
+                while let Some(row) = rows.next()? {
+                    let id_str: String = row.get(0)?;
+                    let fts_rank: f64 = row.get(1)?;
+                    let title: String = row.get(2)?;
+                    let snippet: Option<String> = row.get(3)?;
+
+                    let subject_id = Uuid::parse_str(&id_str).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+
+                    rank_idx += 1;
+                    hits.push((subject_id, fts_rank, rank_idx, title, snippet));
+                }
+
+                // Normalize scores within the result set to (0.05, 1.0].
+                // Best rank (most negative) maps to 1.0, worst to 0.05.
+                let min_rank = hits.iter().map(|h| h.1).fold(f64::INFINITY, f64::min);
+                let max_rank = hits.iter().map(|h| h.1).fold(f64::NEG_INFINITY, f64::max);
+                let range = max_rank - min_rank;
+
+                let results = hits
+                    .into_iter()
+                    .map(|(subject_id, raw_rank, rank, title, snippet)| {
+                        let score = if range.abs() < 1e-12 {
+                            1.0
+                        } else {
+                            let t = (max_rank - raw_rank) / range;
+                            0.05 + 0.95 * t
+                        };
+                        TextSearchHit {
+                            subject_id,
+                            score: DeterministicScore::from_f64(score),
+                            rank,
+                            title: if title.is_empty() { None } else { Some(title) },
+                            snippet: snippet.filter(|s| !s.is_empty()),
+                        }
+                    })
+                    .collect();
+
+                Ok(results)
+            })
+            .await;
+
+        result
     }
 
     /// Gather candidates without BM25 ranking; return with uniform score 1.0.
