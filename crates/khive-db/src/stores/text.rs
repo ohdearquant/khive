@@ -603,6 +603,13 @@ fn sanitize_fts5_query_legacy_merged(query: &str) -> String {
         .join(" ")
 }
 
+/// Whether `c` survives into a double-quoted FTS5 phrase: the trailing-`*`
+/// prefix-query trigger, NUL and control characters do not. The short-term
+/// scan keeps exactly these characters of a term (`short_term_scan.rs`).
+fn kept_in_phrase_literal(c: &char) -> bool {
+    !matches!(c, '*' | '\0') && !c.is_control()
+}
+
 /// Escape a raw token for use inside a double-quoted FTS5 phrase. Embedded
 /// double quotes are doubled; the trailing-`*` prefix-query trigger and
 /// control characters are removed. Everything else, including punctuation,
@@ -613,10 +620,7 @@ fn sanitize_fts5_query_legacy_merged(query: &str) -> String {
 /// Returns `None` if nothing survives the filter.
 fn sanitize_fts5_phrase_literal(token: &str) -> Option<String> {
     let mut literal = String::with_capacity(token.len());
-    for c in token
-        .chars()
-        .filter(|c| !matches!(c, '*' | '\0') && !c.is_control())
-    {
+    for c in token.chars().filter(kept_in_phrase_literal) {
         if c == '"' {
             literal.push_str("\"\"");
         } else {

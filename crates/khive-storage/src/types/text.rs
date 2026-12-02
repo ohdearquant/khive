@@ -41,6 +41,10 @@ impl Default for TextSearchOptions {
 /// Default number of newest index rows a short-term scan reads.
 pub const DEFAULT_SHORT_TERM_SCAN_ROWS: u32 = 20_000;
 
+/// The largest row bound a short-term scan may be configured with. A larger
+/// bound is refused, not clamped.
+pub const MAX_SHORT_TERM_SCAN_ROWS: u32 = 100_000;
+
 /// What the short-term scan did for one search.
 ///
 /// A trigram index has no posting for a term shorter than three characters,

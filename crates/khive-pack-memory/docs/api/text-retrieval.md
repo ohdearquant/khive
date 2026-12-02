@@ -12,7 +12,7 @@ The optimization is disabled by default, preserving ranked all-term behavior. Wh
 
 The effective gather limit is either the explicit value or `candidate_limit * gather_cap_multiplier`, with saturating multiplication and positive-value validation. `to_search_options` converts pack configuration into the storage-layer `TextSearchOptions` used by the database.
 
-`short_term_scan_rows` (default 20,000; 0 turns it off) is the row bound of the text store's short-term scan, which answers a query whose every term is shorter than three characters, since the trigram index holds no term for those. It applies on every recall text path, whether or not `enabled` is set. The scan reads that many of the newest rows of the note index, counted across namespaces; see `crates/khive-db/docs/api/text.md` (Short-term scan). Setting any `KHIVE_RECALL_FTS_*` variable replaces the whole `fts_gather` table, this setting included.
+`short_term_scan_rows` (default 20,000; at most 100,000, `MAX_SHORT_TERM_SCAN_ROWS`, and a larger value is refused; 0 turns it off) is the row bound of the text store's short-term scan, which answers a query whose every term is shorter than three characters, since the trigram index holds no term for those. It applies on every recall text path, whether or not `enabled` is set. The scan reads that many of the newest rows of the note index, counted across namespaces; see `crates/khive-db/docs/api/text.md` (Short-term scan). Setting any `KHIVE_RECALL_FTS_*` variable replaces the whole `fts_gather` table, this setting included.
 
 ## `select_terms_by_stats`
 

@@ -506,6 +506,29 @@ fn fts_gather_short_term_scan_rows_defaults_to_the_store_bound_and_takes_zero() 
 }
 
 #[test]
+fn fts_gather_short_term_scan_rows_above_the_ceiling_is_refused() {
+    let max = khive_storage::types::MAX_SHORT_TERM_SCAN_ROWS;
+    let at: RecallFtsGatherConfig =
+        serde_json::from_value(serde_json::json!({"short_term_scan_rows": max})).unwrap();
+    at.validate().unwrap();
+    let above = RecallFtsGatherConfig {
+        short_term_scan_rows: max + 1,
+        ..RecallFtsGatherConfig::default()
+    };
+    let err = above.validate().unwrap_err().to_string();
+    assert!(err.contains("short_term_scan_rows"), "{err}");
+    let request = RecallConfig {
+        fts_gather: above,
+        ..RecallConfig::default()
+    };
+    let err = request.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("short_term_scan_rows"),
+        "a recall config carries the fts_gather bound: {err}"
+    );
+}
+
+#[test]
 fn recall_config_default_has_fts_gather() {
     let cfg = RecallConfig::default();
     assert!(!cfg.fts_gather.enabled);

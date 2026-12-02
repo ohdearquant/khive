@@ -329,6 +329,27 @@ async fn recall_with_short_bound(registry: &VerbRegistry, query: &str, rows: u32
         .unwrap_or_else(|err| panic!("recall rejected for {query:?} rows {rows}: {err}"))
 }
 
+/// A request config whose short-term scan bound is above the ceiling is
+/// refused before the recall runs.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn short_scan_bound_above_the_ceiling_is_refused() {
+    let (_runtime, registry) = fixture();
+    let rows = khive_storage::types::MAX_SHORT_TERM_SCAN_ROWS + 1;
+    let err = registry
+        .dispatch(
+            "memory.recall",
+            json!({
+                "query": "\u{4EAC}",
+                "limit": 5,
+                "config": {"fts_gather": {"short_term_scan_rows": rows}},
+            }),
+        )
+        .await
+        .expect_err("a bound above the ceiling is refused");
+    assert!(err.to_string().contains("short_term_scan_rows"), "{err}");
+}
+
 /// A short query whose only match is older than the scan's row bound returns
 /// no rows and says why; a bound that reaches the match finds it; 0 turns the
 /// scan off and the response is a plain no-match. With a newer match inside

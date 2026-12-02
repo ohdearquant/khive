@@ -166,7 +166,8 @@ pub struct RecallFtsGatherConfig {
     /// Rows the text store's short-term scan reads, newest first, when every
     /// query term is shorter than three characters (the trigram index holds no
     /// term for them). Applies whether or not `enabled` is set. 0 turns the
-    /// scan off. Default 20,000 (`DEFAULT_SHORT_TERM_SCAN_ROWS`).
+    /// scan off. Default 20,000 (`DEFAULT_SHORT_TERM_SCAN_ROWS`); at most
+    /// 100,000 (`MAX_SHORT_TERM_SCAN_ROWS`), and a larger value is refused.
     pub short_term_scan_rows: u32,
 }
 
@@ -322,6 +323,13 @@ impl RecallFtsGatherConfig {
                 ));
             }
         }
+        if self.short_term_scan_rows > khive_storage::types::MAX_SHORT_TERM_SCAN_ROWS {
+            return Err(RuntimeError::InvalidInput(format!(
+                "fts_gather.short_term_scan_rows must be at most {} (0 turns the scan off), got {}",
+                khive_storage::types::MAX_SHORT_TERM_SCAN_ROWS,
+                self.short_term_scan_rows
+            )));
+        }
         Ok(())
     }
 
@@ -380,7 +388,8 @@ impl Default for RecallConfig {
 }
 
 impl RecallConfig {
-    /// Validate config consistency: non-negative weights, positive weight sum, positive half-life.
+    /// Validate config consistency: non-negative weights, positive weight sum, positive half-life,
+    /// and the `fts_gather` table, so a request's config meets the same bounds as the environment's.
     pub fn validate(&self) -> Result<(), RuntimeError> {
         if !self.relevance_weight.is_finite() || self.relevance_weight < 0.0 {
             return Err(RuntimeError::InvalidInput(
@@ -439,6 +448,7 @@ impl RecallConfig {
                 "min_salience must be finite".to_string(),
             ));
         }
+        self.fts_gather.validate()?;
         Ok(())
     }
 

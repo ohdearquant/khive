@@ -13,7 +13,10 @@ use khive_storage::types::{ShortTermScan, TextFilter, TextQueryMode};
 use rusqlite::OptionalExtension;
 use uuid::Uuid;
 
-use super::{build_filter_clause, fold_index_text, sanitize_fts5_query, FTS5_TRIGRAM_MIN_SAFE_LEN};
+use super::{
+    build_filter_clause, fold_index_text, kept_in_phrase_literal, sanitize_fts5_query,
+    FTS5_TRIGRAM_MIN_SAFE_LEN,
+};
 
 /// The highest score a scan hit carries. Every MATCH hit scores at least
 /// 0.05, so scan hits rank below all of them.
@@ -81,13 +84,10 @@ impl ShortTerms {
 }
 
 /// The text a quoted MATCH phrase holds for `text`, unescaped: the characters
-/// `sanitize_fts5_phrase_literal` keeps. `None` when nothing but whitespace
-/// survives.
+/// `sanitize_fts5_phrase_literal` keeps, through the same filter. `None` when
+/// nothing but whitespace survives.
 fn literal(text: &str) -> Option<String> {
-    let literal: String = text
-        .chars()
-        .filter(|c| !matches!(c, '*' | '\0') && !c.is_control())
-        .collect();
+    let literal: String = text.chars().filter(kept_in_phrase_literal).collect();
     (!literal.trim().is_empty()).then_some(literal)
 }
 
