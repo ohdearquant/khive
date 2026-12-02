@@ -712,7 +712,7 @@ For `kind="note"` (matched case-insensitively, as `event` is) the accepted field
 - `group_by`, required. The only value is `note_kind`; any other value is refused before
   any read.
 - `annotates`, optional. One record reference in any form `get` resolves.
-- `namespace`, optional. One namespace name.
+- `namespace`, optional. One namespace name, applied by dispatch as for every verb (§3).
 
 Every other field, the event filters included, is refused as unknown before any read.
 
@@ -728,12 +728,14 @@ zero-valued buckets. A lifecycle-status selector is not part of this amendment.
 ### 3. Scope
 
 Without `namespace`, the scope is the sealed caller token's visible namespaces, the same
-set `stats` sums over. With `namespace`, the scope is exactly that namespace, and only
-when it is in the token's visible set. A name outside that set is refused with
-`count: namespace is not readable by this caller` before any read. The refusal is the same
-for a namespace the caller cannot see and for one that does not exist, so it discloses no
-existence. It is never answered by narrowing to the visible part, by an empty object, or by
-falling back to the default scope.
+set `stats` sums over. With `namespace`, the scope is exactly that namespace under the
+dispatch's explicit-namespace rule, which every verb follows: dispatch narrows the token to
+that one namespace before the handler runs, and the Gate decides whether the caller may read
+it. A Gate refusal is the refusal (`PermissionDenied`), returned before any read. A namespace
+that holds no matching notes counts `{}`, as `stats` gives zeros for it. This replaces an
+earlier wording that admitted an explicit namespace only from the caller's default visible
+set, because the handler never sees that set once dispatch has narrowed the token, and a
+second read authority beside the Gate, enforced by `count` alone, is not wanted.
 
 ### 4. Annotation anchor
 
@@ -792,7 +794,8 @@ two `annotates` edges to A, a note that annotates only B, and a note whose only
 - With `annotates=A`, only notes annotating A are counted; the two-edge note counts once;
   the note whose edge is deleted and the B-only note are absent.
 - With one visible `namespace`, only that namespace's notes are counted.
-- An invisible namespace and a nonexistent one give the same refusal and no counts.
+- With an explicit `namespace` the Gate decides: a namespace the Gate refuses is refused
+  before any read, and a namespace that holds no notes counts `{}`.
 - An unknown anchor id, and a message note outside the caller's mailbox view used as the
   anchor, are each refused with the reference named; neither returns `{}`.
 - A store whose method returns the unavailable default is refused by name, and a counting
