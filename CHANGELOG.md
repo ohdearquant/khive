@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `context` keeps the newest neighbours when more neighbours share a weight than `fanout` admits:
+  within a stratum it orders by edge weight, then the record's stored `created_at` (newest first),
+  then UUID. A superseded note is shown as its newest replacement the caller can read, with
+  `via_supersedes` and `superseded`; its edge row still names the stored edge. A top-level
+  `recency_incomplete` lists the expanded nodes where a group of equal weights may run past the
+  read window. `neighbors` and its cursor keep the storage order.
+
 ## [0.25.0] - 2026-12-01
 
 ### Added

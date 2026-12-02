@@ -22,6 +22,7 @@
 //!      `"both"` rather than guessing outgoing/incoming for an undirected
 //!      relation.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -97,8 +98,14 @@ const MIN_FANOUT: u32 = 1;
 const MAX_FANOUT: u32 = 50;
 
 /// One expansion record — either hop-1 (`via: None`) or hop-2 (`via: Some(parent)`).
+///
+/// `id` is the record shown and `stored_id` the endpoint of the stored edge. They differ
+/// only where a superseded note is shown as its current replacement (ADR-089 Amendment 4).
 struct NeighborRecord {
     id: Uuid,
+    stored_id: Uuid,
+    superseded: Vec<Uuid>,
+    supersession_incomplete: bool,
     relation: EdgeRelation,
     direction: &'static str,
     weight: f64,
@@ -106,12 +113,74 @@ struct NeighborRecord {
     via: Option<Uuid>,
 }
 
+impl NeighborRecord {
+    fn from_kept(kept: KeptNeighbor, hop: u8, via: Option<Uuid>) -> Self {
+        Self {
+            id: kept.shown,
+            stored_id: kept.candidate.id,
+            superseded: kept.superseded,
+            supersession_incomplete: kept.supersession_incomplete,
+            relation: kept.candidate.relation,
+            direction: kept.candidate.direction,
+            weight: kept.candidate.weight,
+            hop,
+            via,
+        }
+    }
+}
+
+/// A neighbour row the mailbox view admitted, dated by the stored `created_at` of the
+/// record it points at.
+#[derive(Clone)]
 struct NeighborCandidate {
     id: Uuid,
     edge_id: Uuid,
     relation: EdgeRelation,
     weight: f64,
     direction: &'static str,
+    created_at: i64,
+    is_note: bool,
+}
+
+/// A candidate the cut kept, and the record it is shown as.
+struct KeptNeighbor {
+    candidate: NeighborCandidate,
+    shown: Uuid,
+    superseded: Vec<Uuid>,
+    supersession_incomplete: bool,
+}
+
+/// The record a note candidate is shown as after the supersession walk.
+struct CurrentNote {
+    shown: Uuid,
+    superseded: Vec<Uuid>,
+    incomplete: bool,
+}
+
+impl CurrentNote {
+    fn itself(id: Uuid) -> Self {
+        Self {
+            shown: id,
+            superseded: Vec::new(),
+            incomplete: false,
+        }
+    }
+}
+
+/// What one expansion of one node kept, across the visible namespaces.
+struct Expansion {
+    kept: Vec<KeptNeighbor>,
+    scan_incomplete: bool,
+    recency_incomplete: bool,
+}
+
+/// The caller-scoped reads one expansion makes.
+struct ExpansionReader<'a> {
+    runtime: &'a KhiveRuntime,
+    registry: &'a VerbRegistry,
+    token: &'a NamespaceToken,
+    view: &'a MailboxView,
+    visible: &'a HashSet<String>,
 }
 
 struct AnchorEdgeRecord {
@@ -220,26 +289,43 @@ async fn fetch_directed_neighbors(
         .collect())
 }
 
+/// The per-window scan cap every neighbour read of `context` shares.
+const SCAN_CAP: u32 = 10_000;
+/// ADR-089 Amendment 4: the first window of an expansion reads four times the fanout.
+const FIRST_WINDOW_MULTIPLIER: u32 = 4;
+/// ADR-089 Amendment 4: the longest supersession walk, in steps.
+const SUPERSESSION_STEP_BOUND: usize = 16;
+
+/// Expand one node in every visible namespace: read a window, admit it through the
+/// mailbox view, date and sort the admitted rows, and keep the first `fanout` of each
+/// namespace (ADR-089 Amendment 4).
+///
+/// `listed` is the anchor's visited set before this expansion. A superseded note whose
+/// replacement is already in it, or already kept from the same window, is skipped so
+/// the cut takes the next row.
 async fn fetch_mailbox_neighbors(
-    runtime: &KhiveRuntime,
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-    view: &MailboxView,
+    reader: &ExpansionReader<'_>,
     node_id: Uuid,
     options: &ContextNeighborRead<'_>,
     permitted: &mut HashMap<Uuid, bool>,
-) -> Result<(Vec<NeighborCandidate>, bool), RuntimeError> {
-    const SCAN_CAP: u32 = 10_000;
-    let mut merged: Vec<(NeighborHit, &'static str)> = Vec::new();
+    listed: &HashSet<Uuid>,
+) -> Result<Expansion, RuntimeError> {
+    let fanout = options.fanout as usize;
+    let first_window = options
+        .fanout
+        .saturating_mul(FIRST_WINDOW_MULTIPLIER)
+        .min(SCAN_CAP);
+    let mut merged: Vec<KeptNeighbor> = Vec::new();
     let mut scan_incomplete = false;
-    for namespace in token.visible_namespaces() {
-        let mut windows = DoublingWindowIter::new(options.fanout, SCAN_CAP);
+    let mut recency_incomplete = false;
+    for namespace in reader.token.visible_namespaces() {
+        let mut windows = DoublingWindowIter::new(first_window, SCAN_CAP);
         while let Some(window) = windows.next() {
             let raw = missing_neighbor_anchor_as_empty(
                 fetch_directed_neighbors(
-                    runtime,
-                    registry,
-                    token,
+                    reader.runtime,
+                    reader.registry,
+                    reader.token,
                     node_id,
                     namespace,
                     &ContextNeighborRead {
@@ -251,14 +337,22 @@ async fn fetch_mailbox_neighbors(
                 .await,
             )?;
             let raw_count = raw.len();
+            // Storage returns rows weight descending, so this is the weight of the
+            // window's last row.
+            let last_weight = raw.iter().map(|(hit, _)| hit.weight).min_by(f64::total_cmp);
             let mut admitted = Vec::with_capacity(raw_count);
             for hit in raw {
                 let allowed = match permitted.get(&hit.0.node_id) {
                     Some(allowed) => *allowed,
                     None => {
-                        let allowed =
-                            message_neighbor_permitted(runtime, registry, token, view, &hit.0)
-                                .await?;
+                        let allowed = message_neighbor_permitted(
+                            reader.runtime,
+                            reader.registry,
+                            reader.token,
+                            reader.view,
+                            &hit.0,
+                        )
+                        .await?;
                         permitted.insert(hit.0.node_id, allowed);
                         allowed
                     }
@@ -267,17 +361,22 @@ async fn fetch_mailbox_neighbors(
                     admitted.push(hit);
                 }
             }
-            if admitted.len() >= options.fanout as usize || raw_count < window as usize {
-                admitted.truncate(options.fanout as usize);
-                merged.extend(admitted);
-                break;
+            let settled = admitted.len() >= fanout || raw_count < window as usize;
+            if !settled && window < SCAN_CAP {
+                windows.advance(window, 0, true);
+                continue;
             }
-            if window >= SCAN_CAP {
-                merged.extend(admitted);
-                scan_incomplete = true;
-                break;
+            scan_incomplete |= !settled;
+            let kept = cut_window(reader, admitted, fanout, listed).await?;
+            // A full window whose last row carries the boundary weight may have left
+            // newer rows of that weight unread.
+            if raw_count >= window as usize {
+                if let (Some(boundary), Some(last)) = (kept.last(), last_weight) {
+                    recency_incomplete |= boundary.candidate.weight.total_cmp(&last).is_eq();
+                }
             }
-            windows.advance(window, 0, true);
+            merged.extend(kept);
+            break;
         }
     }
     let direction_rank = |tag: &str| match tag {
@@ -285,22 +384,241 @@ async fn fetch_mailbox_neighbors(
         "incoming" => 1,
         _ => 2,
     };
-    merged.sort_by_key(|(hit, tag)| (hit.node_id, hit.edge_id, direction_rank(tag)));
-    merged.dedup_by_key(|(hit, tag)| (hit.node_id, hit.edge_id, direction_rank(tag)));
-    merged.sort_by(compare_context_neighbors);
-    Ok((
-        merged
-            .into_iter()
-            .map(|(hit, direction)| NeighborCandidate {
+    merged.sort_by_key(|kept| {
+        let c = &kept.candidate;
+        (c.id, c.edge_id, direction_rank(c.direction))
+    });
+    merged.dedup_by_key(|kept| {
+        let c = &kept.candidate;
+        (c.id, c.edge_id, direction_rank(c.direction))
+    });
+    merged.sort_by(|a, b| compare_context_neighbors(&a.candidate, &b.candidate));
+    Ok(Expansion {
+        kept: merged,
+        scan_incomplete,
+        recency_incomplete,
+    })
+}
+
+/// Date the admitted rows of one window, sort them, and keep the first `fanout`. The
+/// supersession walk runs only for a row that would be kept, and for each next row
+/// taken in place of a collapsed replacement.
+async fn cut_window(
+    reader: &ExpansionReader<'_>,
+    admitted: Vec<(NeighborHit, &'static str)>,
+    fanout: usize,
+    listed: &HashSet<Uuid>,
+) -> Result<Vec<KeptNeighbor>, RuntimeError> {
+    let mut ids: Vec<Uuid> = admitted.iter().map(|(hit, _)| hit.node_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let dates = read_record_dates(reader, &ids).await?;
+    // A record neither store returns is left out, as hydration leaves it out.
+    let mut dated: Vec<NeighborCandidate> = admitted
+        .into_iter()
+        .filter_map(|(hit, direction)| {
+            let &(created_at, is_note) = dates.get(&hit.node_id)?;
+            Some(NeighborCandidate {
                 id: hit.node_id,
                 edge_id: hit.edge_id,
                 relation: hit.relation,
                 weight: hit.weight,
                 direction,
+                created_at,
+                is_note,
             })
-            .collect(),
-        scan_incomplete,
-    ))
+        })
+        .collect();
+    dated.sort_by(compare_context_neighbors);
+    let mut kept: Vec<KeptNeighbor> = Vec::with_capacity(fanout.min(dated.len()));
+    let mut shown_here: HashSet<Uuid> = HashSet::new();
+    let mut replacements_here: HashSet<Uuid> = HashSet::new();
+    for candidate in dated {
+        if kept.len() >= fanout {
+            break;
+        }
+        let current = if candidate.is_note {
+            current_note(reader, candidate.id).await?
+        } else {
+            CurrentNote::itself(candidate.id)
+        };
+        if current.shown != candidate.id {
+            if listed.contains(&current.shown) || shown_here.contains(&current.shown) {
+                continue;
+            }
+            replacements_here.insert(current.shown);
+        } else if replacements_here.contains(&candidate.id) {
+            continue;
+        }
+        shown_here.insert(current.shown);
+        kept.push(KeptNeighbor {
+            candidate,
+            shown: current.shown,
+            superseded: current.superseded,
+            supersession_incomplete: current.incomplete,
+        });
+    }
+    Ok(kept)
+}
+
+/// One batched read of the stored `created_at` of a window's rows: entities through the
+/// entity store, notes as `get` would read them. The flag is true for a note.
+async fn read_record_dates(
+    reader: &ExpansionReader<'_>,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, (i64, bool)>, RuntimeError> {
+    let mut dates = HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(dates);
+    }
+    let page = reader
+        .runtime
+        .entities(reader.token)?
+        .query_entities(
+            reader.token.namespace().as_str(),
+            EntityFilter {
+                ids: ids.to_vec(),
+                namespaces: reader.visible.iter().cloned().collect(),
+                ..EntityFilter::default()
+            },
+            PageRequest {
+                offset: 0,
+                limit: ids.len() as u32,
+            },
+        )
+        .await
+        .map_err(RuntimeError::Storage)?;
+    for entity in page.items {
+        dates.insert(entity.id, (entity.created_at, false));
+    }
+    let rest: Vec<Uuid> = ids
+        .iter()
+        .copied()
+        .filter(|id| !dates.contains_key(id))
+        .collect();
+    for note in readable_notes(reader, &rest).await? {
+        dates.insert(note.id, (note.created_at, true));
+    }
+    Ok(dates)
+}
+
+/// A note the caller could read with `get`: live, in a visible namespace, and admitted
+/// by the mailbox view when it is a message.
+fn note_readable(reader: &ExpansionReader<'_>, note: &khive_storage::note::Note) -> bool {
+    note.deleted_at.is_none()
+        && reader.visible.contains(&note.namespace)
+        && reader.view.permits_message_note(reader.token, note)
+}
+
+/// The notes among `ids` the caller could read: the local batch first, then the pack
+/// backends for ids the local store does not hold, as hydration reads them.
+async fn readable_notes(
+    reader: &ExpansionReader<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<khive_storage::note::Note>, RuntimeError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let local = reader
+        .runtime
+        .notes(reader.token)?
+        .get_notes_batch(ids)
+        .await
+        .map_err(RuntimeError::Storage)?;
+    let local_ids: HashSet<Uuid> = local.iter().map(|note| note.id).collect();
+    let mut readable: Vec<khive_storage::note::Note> = local
+        .into_iter()
+        .filter(|note| note_readable(reader, note))
+        .collect();
+    for &id in ids.iter().filter(|id| !local_ids.contains(id)) {
+        if let Some(Resolved::Note(note)) = reader
+            .registry
+            .resolve_kg_read_by_id(reader.runtime, reader.token, id, false)
+            .await?
+        {
+            if note_readable(reader, &note) {
+                readable.push(note);
+            }
+        }
+    }
+    Ok(readable)
+}
+
+/// Walk a note toward its current replacement (ADR-089 Amendment 4): follow live
+/// `supersedes` edges into it from notes the caller could read, the newest
+/// `created_at` first and then the lowest UUID, and stop where no readable note
+/// supersedes it, at a cycle, or at the step bound.
+async fn current_note(
+    reader: &ExpansionReader<'_>,
+    note: Uuid,
+) -> Result<CurrentNote, RuntimeError> {
+    let mut current = note;
+    let mut superseded = Vec::new();
+    let mut seen = HashSet::from([note]);
+    for _ in 0..SUPERSESSION_STEP_BOUND {
+        match newest_successor(reader, current).await? {
+            Some(next) if seen.insert(next) => {
+                superseded.push(current);
+                current = next;
+            }
+            _ => {
+                return Ok(CurrentNote {
+                    shown: current,
+                    superseded,
+                    incomplete: false,
+                });
+            }
+        }
+    }
+    Ok(CurrentNote {
+        shown: current,
+        superseded,
+        incomplete: true,
+    })
+}
+
+/// The newest note the caller could read that supersedes `note`, if any.
+async fn newest_successor(
+    reader: &ExpansionReader<'_>,
+    note: Uuid,
+) -> Result<Option<Uuid>, RuntimeError> {
+    let direction = Direction::In;
+    let relations = [EdgeRelation::Supersedes];
+    let options = ContextNeighborRead {
+        direction: &direction,
+        relations: Some(&relations),
+        fanout: SCAN_CAP,
+    };
+    let mut sources = Vec::new();
+    for namespace in reader.token.visible_namespaces() {
+        let hits = missing_neighbor_anchor_as_empty(
+            fetch_directed_neighbors(
+                reader.runtime,
+                reader.registry,
+                reader.token,
+                note,
+                namespace,
+                &options,
+            )
+            .await,
+        )?;
+        sources.extend(
+            hits.into_iter()
+                .filter(|(hit, _)| hit.relation == EdgeRelation::Supersedes && hit.node_id != note)
+                .map(|(hit, _)| hit.node_id),
+        );
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    Ok(readable_notes(reader, &sources)
+        .await?
+        .into_iter()
+        .max_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        })
+        .map(|successor| successor.id))
 }
 
 fn missing_neighbor_anchor_as_empty<T>(
@@ -583,6 +901,18 @@ impl KgPack {
 
         // ---- Stage 2: expansion ----
         let t2 = if prof { Some(Instant::now()) } else { None };
+        let visible: HashSet<String> = token
+            .visible_namespace_strs()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let reader = ExpansionReader {
+            runtime: &self.runtime,
+            registry,
+            token,
+            view: &mailbox_view,
+            visible: &visible,
+        };
         let anchor_id_set: HashSet<Uuid> = anchor_ids.iter().copied().collect();
         let mut seen_anchor_edge_ids = HashSet::new();
         let mut anchor_edge_records = Vec::new();
@@ -590,6 +920,10 @@ impl KgPack {
             Vec::with_capacity(anchor_ids.len());
         let mut permitted = HashMap::new();
         let mut scan_incomplete = false;
+        // Expanded nodes whose window may have cut a group of equal weights, once each
+        // and in expansion order (ADR-089 Amendment 4).
+        let mut recency_incomplete: Vec<Uuid> = Vec::new();
+        let mut recency_flagged: HashSet<Uuid> = HashSet::new();
         let neighbor_options = ContextNeighborRead {
             direction: &direction,
             relations: relations.as_deref(),
@@ -607,24 +941,25 @@ impl KgPack {
 
             // hops=0 means anchors only — skip expansion entirely.
             if hops >= 1 {
-                let (hop1_raw, incomplete) = fetch_mailbox_neighbors(
-                    &self.runtime,
-                    registry,
-                    token,
-                    &mailbox_view,
+                let expansion = fetch_mailbox_neighbors(
+                    &reader,
                     anchor,
                     &neighbor_options,
                     &mut permitted,
+                    &visited,
                 )
                 .await?;
-                scan_incomplete |= incomplete;
+                scan_incomplete |= expansion.scan_incomplete;
+                if expansion.recency_incomplete && recency_flagged.insert(anchor) {
+                    recency_incomplete.push(anchor);
+                }
 
-                for hit in hop1_raw {
-                    let id = hit.id;
-                    if anchor_id_set.contains(&id) {
+                for kept in expansion.kept {
+                    let hit = &kept.candidate;
+                    if anchor_id_set.contains(&hit.id) {
                         if seen_anchor_edge_ids.insert(hit.edge_id) {
                             let (source_id, target_id) =
-                                context_edge_endpoints(anchor, id, hit.direction);
+                                context_edge_endpoints(anchor, hit.id, hit.direction);
                             anchor_edge_records.push(AnchorEdgeRecord {
                                 edge_id: hit.edge_id,
                                 source_id,
@@ -635,53 +970,42 @@ impl KgPack {
                         }
                         continue;
                     }
-                    if !visited.insert(id) {
+                    // Visited ownership applies to the record shown, and hop 2 expands
+                    // from it (ADR-089 Amendment 4).
+                    if !visited.insert(kept.shown) {
                         continue;
                     }
-                    recs.push(NeighborRecord {
-                        id,
-                        relation: hit.relation,
-                        direction: hit.direction,
-                        weight: hit.weight,
-                        hop: 1,
-                        via: None,
-                    });
-                    hop1_parents.push(id);
+                    hop1_parents.push(kept.shown);
+                    recs.push(NeighborRecord::from_kept(kept, 1, None));
                 }
             }
 
             if hops == 2 {
-                let mut hop2_pool: Vec<(Uuid, Uuid, EdgeRelation, f64, &'static str)> = Vec::new();
+                let mut hop2_pool: Vec<(Uuid, KeptNeighbor)> = Vec::new();
                 for parent in &hop1_parents {
-                    let (hop2_raw, incomplete) = fetch_mailbox_neighbors(
-                        &self.runtime,
-                        registry,
-                        token,
-                        &mailbox_view,
+                    let expansion = fetch_mailbox_neighbors(
+                        &reader,
                         *parent,
                         &neighbor_options,
                         &mut permitted,
+                        &visited,
                     )
                     .await?;
-                    scan_incomplete |= incomplete;
-                    for hit in hop2_raw {
-                        hop2_pool.push((*parent, hit.id, hit.relation, hit.weight, hit.direction));
+                    scan_incomplete |= expansion.scan_incomplete;
+                    if expansion.recency_incomplete && recency_flagged.insert(*parent) {
+                        recency_incomplete.push(*parent);
                     }
+                    hop2_pool.extend(expansion.kept.into_iter().map(|kept| (*parent, kept)));
                 }
                 // Deterministic hop-1 stratum ordering; see docs/api/context-verb.md.
-                hop2_pool.sort_by(compare_hop2_neighbors);
-                for (parent, id, relation, weight, dir) in hop2_pool {
-                    if !visited.insert(id) {
+                hop2_pool.sort_by(|a, b| {
+                    compare_hop2_neighbors(a.0, &a.1.candidate, b.0, &b.1.candidate)
+                });
+                for (parent, kept) in hop2_pool {
+                    if !visited.insert(kept.shown) {
                         continue;
                     }
-                    recs.push(NeighborRecord {
-                        id,
-                        relation,
-                        direction: dir,
-                        weight,
-                        hop: 2,
-                        via: Some(parent),
-                    });
+                    recs.push(NeighborRecord::from_kept(kept, 2, Some(parent)));
                 }
             }
 
@@ -700,6 +1024,7 @@ impl KgPack {
         for recs in &per_anchor_neighbors {
             for r in recs {
                 all_ids.push(r.id);
+                all_ids.push(r.stored_id);
             }
         }
         all_ids.sort_unstable();
@@ -739,11 +1064,6 @@ impl KgPack {
         // report an empty neighbour list beside `dropped.neighbors == 0` and
         // both halves were true. Preserve the local batch read, then resolve
         // only missing handles across pack backends.
-        let visible: HashSet<String> = token
-            .visible_namespace_strs()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
         let unresolved: Vec<Uuid> = all_ids
             .iter()
             .copied()
@@ -821,13 +1141,23 @@ impl KgPack {
                 let Some(ne) = meta_for(&rec.id) else {
                     continue;
                 };
+                // A replacement keeps the stored edge, which names the superseded note.
+                let substituted = rec.stored_id != rec.id;
+                let stored_name = if substituted {
+                    let Some(stored) = meta_for(&rec.stored_id) else {
+                        continue;
+                    };
+                    stored.name
+                } else {
+                    ne.name.clone()
+                };
                 let parent_id = rec.via.unwrap_or(*anchor);
                 let Some(parent) = meta_for(&parent_id) else {
                     // Separate scoped reads can lose a parent after discovery.
                     // Skip both projections before budgeting; retain visited ownership.
                     continue;
                 };
-                let nj = json!({
+                let mut nj = json!({
                     "id": rec.id.to_string(),
                     "name": ne.name,
                     "kind": ne.kind,
@@ -839,17 +1169,28 @@ impl KgPack {
                     "via": rec.via.map(|v| v.to_string()),
                     "description": ne.description,
                 });
+                if substituted {
+                    nj["via_supersedes"] = json!(rec.stored_id.to_string());
+                    nj["superseded"] = json!(rec
+                        .superseded
+                        .iter()
+                        .map(Uuid::to_string)
+                        .collect::<Vec<_>>());
+                    if rec.supersession_incomplete {
+                        nj["supersession_incomplete"] = json!(true);
+                    }
+                }
                 let (source_id, target_id) =
-                    context_edge_endpoints(parent_id, rec.id, rec.direction);
+                    context_edge_endpoints(parent_id, rec.stored_id, rec.direction);
                 let source_name = if source_id == parent_id {
                     parent.name.as_deref()
                 } else {
-                    ne.name.as_deref()
+                    stored_name.as_deref()
                 };
                 let target_name = if target_id == parent_id {
                     parent.name.as_deref()
                 } else {
-                    ne.name.as_deref()
+                    stored_name.as_deref()
                 };
                 let edge = json!({
                     "source_id": source_id.to_string(),
@@ -938,6 +1279,15 @@ impl KgPack {
         if scan_incomplete {
             fields.insert("scan_incomplete".into(), json!(true));
         }
+        if !recency_incomplete.is_empty() {
+            fields.insert(
+                "recency_incomplete".into(),
+                json!(recency_incomplete
+                    .iter()
+                    .map(Uuid::to_string)
+                    .collect::<Vec<_>>()),
+            );
+        }
         for (name, requested, effective) in clamp_reports {
             let Some(requested) = requested else {
                 continue;
@@ -1025,23 +1375,30 @@ fn assemble_within_budget(
     )
 }
 
-fn compare_context_neighbors(
-    a: &(NeighborHit, &str),
-    b: &(NeighborHit, &str),
-) -> std::cmp::Ordering {
+/// Edge weight descending, then `created_at` descending, then node and edge UUID
+/// ascending (ADR-089 Amendment 4).
+fn compare_context_neighbors(a: &NeighborCandidate, b: &NeighborCandidate) -> std::cmp::Ordering {
     khive_score::cmp_desc_then_id_f64(
-        a.0.weight,
-        &(a.0.node_id, a.0.edge_id),
-        b.0.weight,
-        &(b.0.node_id, b.0.edge_id),
+        a.weight,
+        &(Reverse(a.created_at), a.id, a.edge_id),
+        b.weight,
+        &(Reverse(b.created_at), b.id, b.edge_id),
     )
 }
 
+/// The hop-2 pool's order: the same key, with a full tie broken by parent UUID.
 fn compare_hop2_neighbors(
-    a: &(Uuid, Uuid, EdgeRelation, f64, &str),
-    b: &(Uuid, Uuid, EdgeRelation, f64, &str),
+    a_parent: Uuid,
+    a: &NeighborCandidate,
+    b_parent: Uuid,
+    b: &NeighborCandidate,
 ) -> std::cmp::Ordering {
-    khive_score::cmp_desc_then_id_f64(a.3, &(a.1, a.0), b.3, &(b.1, b.0))
+    khive_score::cmp_desc_then_id_f64(
+        a.weight,
+        &(Reverse(a.created_at), a.id, a_parent),
+        b.weight,
+        &(Reverse(b.created_at), b.id, b_parent),
+    )
 }
 
 #[cfg(test)]
