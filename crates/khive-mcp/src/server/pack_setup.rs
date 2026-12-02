@@ -152,6 +152,7 @@ impl KhiveMcpServer {
             runtime: Some(runtime),
             #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
             channel_loop_admission,
+            recipient_ingress: None,
         })
     }
 }

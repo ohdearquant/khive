@@ -55,27 +55,36 @@ impl EmbedderProvider for PausedRecipientProvider {
     }
 }
 
-fn fixture() -> (
+async fn fixture() -> (
     KhiveRuntime,
     NamespaceToken,
-    LocalRecipientBinding,
+    RecipientIngress,
     DeliveryReceiptBinding,
 ) {
     let runtime = KhiveRuntime::memory().unwrap();
-    let local = LocalRecipientBinding {
-        actor: "lambda:receiver".into(),
-        realm: "example".into(),
-        slug: "device".into(),
-        agent_id: Uuid::new_v4().to_string(),
-        device_id: Uuid::new_v4(),
-        key_epoch: 1,
-    };
+    let authority = runtime.claim_ingress_authority().unwrap();
+    let local = runtime
+        .register_recipient_ingress(
+            &authority,
+            "khive",
+            "device",
+            RecipientEnrollment {
+                realm: "example".into(),
+                agent_id: Uuid::new_v4().to_string(),
+                device_id: Uuid::new_v4(),
+                key_epoch: 1,
+            },
+            "lambda:receiver",
+            "local",
+        )
+        .await
+        .unwrap();
     let binding = DeliveryReceiptBinding {
         protocol_version: 1,
         logical_message_id: Uuid::new_v4(),
         sender_agent_id: Uuid::new_v4().to_string(),
-        recipient_agent_id: local.agent_id.clone(),
-        recipient_device_id: local.device_id,
+        recipient_agent_id: local.enrollment().agent_id.clone(),
+        recipient_device_id: local.enrollment().device_id,
         recipient_key_epoch: 1,
         contact_generation: 1,
         delivery_attempt_id: Uuid::new_v4(),
@@ -86,7 +95,7 @@ fn fixture() -> (
 #[tokio::test]
 async fn recipient_embedding_publishes_only_the_live_committed_revision() {
     for change in ["unchanged", "updated", "soft deleted", "hard deleted"] {
-        let (runtime, token, local, binding) = fixture();
+        let (runtime, token, local, binding) = fixture().await;
         let embedder = Arc::new(PausedRecipientEmbedder::default());
         runtime.register_embedder(PausedRecipientProvider(embedder.clone()));
         let vectors = runtime
@@ -94,11 +103,9 @@ async fn recipient_embedding_publishes_only_the_live_committed_revision() {
             .unwrap();
 
         let ingest_runtime = runtime.clone();
-        let ingest_token = token.clone();
         let ingest = tokio::spawn(async move {
             ingest_runtime
                 .ingest_verified_recipient(
-                    &ingest_token,
                     &local,
                     InboundReceiptTicket::new(binding, 1),
                     payload(None),
@@ -194,14 +201,14 @@ fn reply_payload(parent: Uuid) -> VerifiedInboundContent {
 async fn outbound_parent(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
-    local: &LocalRecipientBinding,
+    local: &RecipientIngress,
     remote_agent_id: &str,
     transport_recipient_agent_id: &str,
 ) -> (Uuid, Uuid) {
     let mut note = Note::new(token.namespace().as_str(), "message", "outbound parent");
     note.properties = Some(json!({
         "direction": "outbound",
-        "from_actor": local.actor,
+        "from_actor": local.actor(),
         "to_actor": format!("khive1:example/{remote_agent_id}"),
     }));
     let note_id = note.id;
@@ -225,7 +232,7 @@ async fn outbound_parent(
                 credential_ref: "keys/device".into(),
                 recipient_address: format!("khive1:example/{transport_recipient_agent_id}"),
                 protocol_version: 1,
-                sender_agent_id: local.agent_id.clone(),
+                sender_agent_id: local.enrollment().agent_id.clone(),
                 sender_assurance: SenderAssurance::Claimed,
                 recipient_agent_id: transport_recipient_agent_id.into(),
                 recipient_device_id: Uuid::new_v4(),
@@ -243,11 +250,10 @@ async fn outbound_parent(
 }
 #[tokio::test]
 async fn inbound_message_preserves_sender_sent_at_and_local_received_at() {
-    let (runtime, token, local, binding) = fixture();
+    let (runtime, _, local, binding) = fixture().await;
     let before = chrono::Utc::now();
     let result = runtime
         .ingest_verified_recipient(
-            &token,
             &local,
             InboundReceiptTicket::new(binding, 1),
             payload(None),
@@ -266,10 +272,9 @@ async fn inbound_message_preserves_sender_sent_at_and_local_received_at() {
 
 #[tokio::test]
 async fn delivered_replay_is_acked_before_gate_or_timestamp_revalidation() {
-    let (runtime, token, local, binding) = fixture();
+    let (runtime, token, local, binding) = fixture().await;
     let first = runtime
         .ingest_verified_recipient(
-            &token,
             &local,
             InboundReceiptTicket::new(binding.clone(), 1),
             payload(None),
@@ -288,7 +293,6 @@ async fn delivered_replay_is_acked_before_gate_or_timestamp_revalidation() {
     ));
     let replay = runtime
         .ingest_verified_recipient(
-            &token,
             &local,
             InboundReceiptTicket::new(retry, 1),
             VerifiedInboundContent::Message {
@@ -312,7 +316,6 @@ async fn delivered_replay_is_acked_before_gate_or_timestamp_revalidation() {
     invalid_timestamp_retry.delivery_attempt_id = Uuid::new_v4();
     let replay = runtime
         .ingest_verified_recipient(
-            &token,
             &local,
             InboundReceiptTicket::new(invalid_timestamp_retry, 1),
             VerifiedInboundContent::Message {
@@ -372,7 +375,7 @@ async fn inbound_message_persists_declared_or_unspecified_kind() {
         (Some(DeclaredMessageKind::Ask), "ask"),
         (None, "unspecified"),
     ] {
-        let (runtime, token, local, binding) = fixture();
+        let (runtime, token, local, binding) = fixture().await;
         let mut message = payload(None);
         let VerifiedInboundContent::Message { kind, .. } = &mut message else {
             unreachable!("payload fixture is a message")
@@ -380,7 +383,6 @@ async fn inbound_message_persists_declared_or_unspecified_kind() {
         *kind = declared;
         let result = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(binding, 1),
                 message,
@@ -413,10 +415,9 @@ fn table_count(runtime: &KhiveRuntime, table: &str) -> i64 {
 #[tokio::test]
 async fn invalid_sender_timestamp_is_quarantined_without_message_note() {
     for sent_at in ["not-a-timestamp", "2026-09-01T12:34:56+01:00"] {
-        let (runtime, token, local, binding) = fixture();
+        let (runtime, _, local, binding) = fixture().await;
         let result = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(binding, 1),
                 VerifiedInboundContent::Message {
@@ -442,13 +443,12 @@ async fn invalid_sender_timestamp_is_quarantined_without_message_note() {
 }
 #[tokio::test]
 async fn local_binding_fixes_recipient_and_derives_sender() {
-    let (runtime, token, local, binding) = fixture();
+    let (runtime, _, local, binding) = fixture().await;
     let mut wrong = binding.clone();
     wrong.recipient_agent_id = Uuid::new_v4().to_string();
     assert!(
         runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(wrong, 1),
                 payload(None),
@@ -460,7 +460,6 @@ async fn local_binding_fixes_recipient_and_derives_sender() {
     );
     let result = runtime
         .ingest_verified_recipient(
-            &token,
             &local,
             InboundReceiptTicket::new(binding.clone(), 1),
             payload(None),
@@ -471,7 +470,8 @@ async fn local_binding_fixes_recipient_and_derives_sender() {
     let note = result.note.unwrap();
     let props = note.properties.unwrap();
     assert_eq!(
-        props["to_actor"], local.actor,
+        props["to_actor"],
+        local.actor(),
         "recipient actor must come from local binding"
     );
     assert_eq!(
@@ -482,11 +482,11 @@ async fn local_binding_fixes_recipient_and_derives_sender() {
 #[tokio::test]
 async fn correlation_is_confined_to_authenticated_pair() {
     for same_pair in [false, true] {
-        let (runtime, token, local, binding) = fixture();
+        let (runtime, token, local, binding) = fixture().await;
         let thread = Uuid::new_v4();
         let mut root = Note::new("local", "message", "root");
         root.properties = Some(
-            json!({"external_id":"correlation","thread_id":thread,"from_actor":local.actor,"to_actor":if same_pair {format!("khive1:example/{}",binding.sender_agent_id)} else {"lambda:other".into()},"direction":"outbound"}),
+            json!({"external_id":"correlation","thread_id":thread,"from_actor":local.actor(),"to_actor":if same_pair {format!("khive1:example/{}",binding.sender_agent_id)} else {"lambda:other".into()},"direction":"outbound"}),
         );
         runtime
             .notes(&token)
@@ -496,7 +496,6 @@ async fn correlation_is_confined_to_authenticated_pair() {
             .unwrap();
         let result = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(binding, 1),
                 payload(Some("correlation".into())),
@@ -524,7 +523,7 @@ async fn correlation_is_confined_to_authenticated_pair() {
 
 #[tokio::test]
 async fn live_outbound_transport_parent_derives_reply_over_declared_ask() {
-    let (runtime, token, local, binding) = fixture();
+    let (runtime, token, local, binding) = fixture().await;
     let (parent_note_id, parent) = outbound_parent(
         &runtime,
         &token,
@@ -535,7 +534,6 @@ async fn live_outbound_transport_parent_derives_reply_over_declared_ask() {
     .await;
     let result = runtime
         .ingest_verified_recipient(
-            &token,
             &local,
             InboundReceiptTicket::new(binding.clone(), 1),
             reply_payload(parent),
@@ -560,7 +558,6 @@ async fn live_outbound_transport_parent_derives_reply_over_declared_ask() {
     retry.delivery_attempt_id = Uuid::new_v4();
     let replay = runtime
         .ingest_verified_recipient(
-            &token,
             &local,
             InboundReceiptTicket::new(retry, 1),
             payload(None),
@@ -581,7 +578,7 @@ async fn live_outbound_transport_parent_derives_reply_over_declared_ask() {
 
 #[tokio::test]
 async fn outbound_parent_for_another_recipient_does_not_derive_reply() {
-    let (runtime, token, local, binding) = fixture();
+    let (runtime, token, local, binding) = fixture().await;
     let (_, parent) = outbound_parent(
         &runtime,
         &token,
@@ -592,7 +589,6 @@ async fn outbound_parent_for_another_recipient_does_not_derive_reply() {
     .await;
     let result = runtime
         .ingest_verified_recipient(
-            &token,
             &local,
             InboundReceiptTicket::new(binding, 1),
             reply_payload(parent),
@@ -608,7 +604,7 @@ async fn outbound_parent_for_another_recipient_does_not_derive_reply() {
 #[tokio::test]
 async fn deleted_outbound_parent_falls_back_to_declared_kind() {
     for hard in [false, true] {
-        let (runtime, token, local, binding) = fixture();
+        let (runtime, token, local, binding) = fixture().await;
         let (note_id, parent) = outbound_parent(
             &runtime,
             &token,
@@ -620,7 +616,6 @@ async fn deleted_outbound_parent_falls_back_to_declared_kind() {
         assert!(runtime.delete_note(&token, note_id, hard).await.unwrap());
         let result = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(binding, 1),
                 reply_payload(parent),
@@ -653,7 +648,7 @@ async fn policy_quarantine_plaintext_is_secret_gated_before_any_write() {
     });
 
     for placement in ["body", "subject", "nested value", "nested key"] {
-        let (runtime, token, local, binding) = fixture();
+        let (runtime, _, local, binding) = fixture().await;
         let mut plaintext = safe_plaintext.clone();
         match placement {
             "body" | "subject" => plaintext[placement] = json!(credential_shape.clone()),
@@ -671,7 +666,6 @@ async fn policy_quarantine_plaintext_is_secret_gated_before_any_write() {
         let item = b"{\"ciphertext\":\"opaque test payload\"}".to_vec();
         let refused = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(binding.clone(), 1),
                 VerifiedInboundContent::Quarantine {
@@ -701,7 +695,6 @@ async fn policy_quarantine_plaintext_is_secret_gated_before_any_write() {
         // Reuse the exact ticket: refusal must not claim the message or its receipt.
         let kept = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(binding, 1),
                 VerifiedInboundContent::Quarantine {
@@ -754,11 +747,10 @@ async fn quarantine_writes_no_message_note_and_keeps_the_item_verbatim() {
         (QuarantineReason::InvalidMessage, None),
         (QuarantineReason::PolicyRejected, Some(plaintext.clone())),
     ] {
-        let (runtime, token, local, binding) = fixture();
+        let (runtime, _, local, binding) = fixture().await;
         let bytes = b"{ \"ciphertext\": \"opaque-sensitive-payload\" }".to_vec();
         let result = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(binding.clone(), 1),
                 VerifiedInboundContent::Quarantine {
@@ -797,7 +789,6 @@ async fn quarantine_writes_no_message_note_and_keeps_the_item_verbatim() {
         retry.delivery_attempt_id = Uuid::new_v4();
         let replay = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(retry, 1),
                 payload(None),
@@ -815,7 +806,7 @@ async fn quarantine_writes_no_message_note_and_keeps_the_item_verbatim() {
 #[tokio::test]
 async fn empty_body_is_stored_and_receipted() {
     for body in ["", "  \n"] {
-        let (runtime, token, local, binding) = fixture();
+        let (runtime, token, local, binding) = fixture().await;
         let mut message = payload(None);
         let VerifiedInboundContent::Message { content, .. } = &mut message else {
             unreachable!("payload fixture is a message")
@@ -823,7 +814,6 @@ async fn empty_body_is_stored_and_receipted() {
         *content = body.into();
         let result = runtime
             .ingest_verified_recipient(
-                &token,
                 &local,
                 InboundReceiptTicket::new(binding, 1),
                 message,

@@ -143,4 +143,17 @@ impl ChannelConfigValidators {
         }
         Ok(())
     }
+
+    /// Run the validator registered for one component on its value; a
+    /// component without a registered validator passes.
+    pub fn validate_component(
+        &self,
+        name: &str,
+        value: Option<&toml::Value>,
+    ) -> Result<(), RuntimeError> {
+        match self.validators.get(name) {
+            Some((_, validator)) => validator(value),
+            None => Ok(()),
+        }
+    }
 }
