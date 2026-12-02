@@ -5,10 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.25.0] - 2026-12-01
 
 ### Added
 
+- `gtd.assign` takes `properties`, written with the task in one transaction, so a task never
+  exists without them. A field the verb takes as a parameter, or a reserved key, is refused there,
+  and a keyed replay must carry the same values.
+- `comm.inbox` and `comm.thread` project `tags` in `fields`: the sender's tags, or `null` on a
+  message sent without tags. The field was refused before, and `labels` reads a different property.
+- `gtd.transition` takes `expected_version`: a task now at another version is refused with
+  `reason=version_conflict` and both versions, and nothing is written. The reply carries the task's
+  `version` after the call, and every lifecycle write is now fenced on the version it read.
+- `list` returns `full_id` beside `id` on every row, for every kind and page form. Agent
+  presentation shortens `id`; `full_id` stays the whole UUID, so a listed row chains into `get`,
+  `update` or `link` without a second lookup.
+- `forms.resolve` takes an optional `form` (id, `form_id` or `form_id@revision`). With it, a printed
+  label counts only when that form prints it, each hit's `forms` lists only that form, and the reply
+  names the form; a wording two forms print for two fields resolves to one field per form. Names
+  and aliases count as before, and a form that is not loaded is refused.
+- `tool.policies` pages past its listing limit: `after` (`""` to start, then each page's
+  `next_after`) walks every policy row once, newest first, with the actor filter applied on every
+  page; the last page returns `next_after: null`.
 - `comm.topic_open`, `comm.post` and `comm.topic_members` add forum topics: a named thread in one
   namespace whose numbered posts reach every current participant. Posts are numbered without gaps,
   a post never commits against a stale member list, and a caller key replays a post. Generic note
@@ -19,7 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read moves the same cursor, which is a high-water mark: a lower post left unread stays unread in
   the inbox but is no longer swept. `comm.thread` reads a topic by id or slug in number order and
   pages it with `after_number`.
-  writes cannot forge or change a post, and `comm.reply` and `comm.send` refuse a topic thread.
 - A Telegram send to `telegram:<chat>/<topic-slug>` goes to a forum topic of that chat. The first
   send creates the topic, named by the title of the comm topic of that slug when one exists, and
   binds it to the sending actor; later sends reuse it. When a comm topic of that slug exists, only
@@ -127,6 +144,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `line_without_field`, `row_unbound`). A required slot left unbound that such a line waits on
   gives one `slot_unbound` item, holding the steps that lead to the form. A requiring line is
   no longer taken as asked whatever the form's rules say (ADR-222 Amendment 12).
+- `operation.frontier` counts a requiring line that the form asks and that owes no document, one
+  whose necessity is `optional` or that states none, in `lines_not_owed` (`optional`,
+  `no_necessity`) while no `document` record of its type meets it. Such a line gives no
+  `document_missing` and holds no step back (ADR-222 Amendment 13).
 - `forms.neighbourhood` shows an item's `filled_by` in a form's outline.
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
@@ -193,6 +214,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `when` and the fact terms of that alternative that do not hold because no fact is held for the
   unit (`absent`, each `{field, slot?}`). An alternative missing no fact is kept with `absent: []`
   (#7042).
+- `operation.frontier` names, as the evidence of a step term, the first live act of the unit in the
+  order records apply, the act `operation.check` already used. It named an act naming no identity
+  ahead of an earlier act naming the unit for a slot that does not repeat, and the lowest sequence
+  for a unit with no identity. Which units are done is unchanged (#7078).
+- `operation.frontier` reports a `one_of` group that no record meets as one `document_missing`
+  item, and a step it holds back as one `documents_unmet` entry, where each line of the group gave
+  one. The item's `line.members` lists the group's asked lines in printed order, each with its
+  document type and supplier, and the item takes its type, line and supplier from the first. An
+  owed issue act is carried on that member's entry. Grouped by supplier, the item sits under each
+  member's supplier. A group whose every asked member waits on a slot is counted once in
+  `lines_waiting` (ADR-222 Amendment 13).
 - The default Agent JSON display of `memory.recall` shows each hit as `id`, `full_id`, `content`,
   `name` and `score`, with `source_id`, `breakdown`, `degraded`, `degraded_reason` and `truncated`
   when present. The other row keys, such as `rank_score`, stay in the value a chain reads through
@@ -272,6 +304,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers as a later call would. A wording whose claim another field keeps is not added as an
   alias, with a warning. Fields written before this release hold no claim and are still refused
   by the check on the namespace as read (#6863).
+- Concurrent `forms.load` calls create at most one document type per `document_type_id` and at
+  most one issuer per folded name in a namespace. A new document type claims
+  `forms/document_type/<document_type_id>` and a new issuer claims `forms/issuer/<folded name>`,
+  also when `forms.replay` rebuilds one; a load that loses a claim writes nothing, reads the
+  namespace again and links its form to the one that won. A document type or issuer written before
+  this release holds no claim; a load still finds it by reading the namespace (#7102).
+- `forms.replay` claims the name and each alias of every field it rebuilds, as `forms.load` does.
+  It writes fields only into a namespace that holds none, refusing as
+  `replay_namespace_holds_fields`, and refuses a document in which two fields answer to one wording
+  as `replay_wording_shared`. A refused replay writes nothing (#7095).
+- A forms write refuses at once, as `field_name_taken`, a wording whose claim an entity other than
+  a field holds, or a field that already answered to it when the write read the namespace, and
+  drops such a wording as an alias with a warning, where it read the namespace again three times
+  and answered `forms_write_contended`. `forms_write_contended` names a row the write lost on by its
+  entity id only to a caller that may see a wording's holder, and `forms.split` claims no wording
+  for a name that folds to nothing (#7095).
 - Concurrent `forms.same` and `forms.split` calls bind an item to at most one field. Every bind
   writes the item, recording the verb as `bound_by`, against the values it was read with, so a
   call that read the item before another bound it writes nothing and then answers

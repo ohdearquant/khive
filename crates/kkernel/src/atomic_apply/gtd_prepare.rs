@@ -47,6 +47,7 @@ pub(super) async fn prepare_gtd_transition(
             ignore_dependencies,
         },
         args.get("duplicate_of").and_then(Value::as_str),
+        args.get("expected_version").and_then(Value::as_i64),
     )
     .await
     .map_err(anyhow::Error::new)?;

@@ -390,6 +390,10 @@ without a `kind` hint; the hint is compared only after ownership is established.
 
 List live records with optional filtering. `list` does not accept `include_deleted` and always excludes soft-deleted rows.
 
+Every row of every kind and page form carries `full_id`, the whole UUID. Agent
+presentation shortens `id` and leaves `full_id` whole, so a listed row can be
+passed to `get`, `update` or `link` as it stands.
+
 For entity `entity_type` filtering, the non-null column takes precedence. Only
 when it is null does `list` compare a string-valued `properties.type`, before
 pagination. Returned fields and stored rows are unchanged; a matched legacy row
@@ -545,6 +549,9 @@ compacted to a relative or minute-truncated form; and `salience`/`decay_factor` 
   `presentation="verbose"` projection; the default Agent mode applies the same generic
   reshaping as the other `list` rows: non-lifecycle null/empty fields are omitted (a null
   `expiry`, an empty `last_decision`), ids are shortened, and timestamps are compacted.
+
+Every row of each shape above also carries `full_id`, equal to the stored `id`. Agent mode
+shortens `id` and leaves `full_id` whole.
 
 None of these match `search`'s `{id, entity_kind|note_kind, score, title, snippet}` rows or
 `neighbors`'s flat `{origin_id, id, edge_id, relation, weight, name?, kind?, entity_type?}`
@@ -1573,9 +1580,11 @@ Create a GTD task (note with `kind=task`).
 | `context_entity_id` | uuid            | no       | Full UUID of a related KG entity. Prefixes are rejected because the stored relationship is an explicit stable reference; Agent responses preserve it canonically.    |
 | `tags`              | array\<string\> | no       | Tag list.                                                                                                                                                            |
 | `idempotency_key`   | string          | no       | Key scoped to the caller's namespace, at most 512 UTF-8 bytes, no NUL. See the replay rule below.                                                                    |
+| `properties`        | object          | no       | Further task properties, written with the task. A field this verb takes as a parameter, or a reserved key, is refused there.                                         |
 
-With `idempotency_key`, a replay whose stored content matches the original returns the original
-task with `replayed=true` and records no new dependency edges. Different content under the same
+With `idempotency_key`, a replay whose stored content matches the original, and whose
+`properties` carry the values stored for them, returns the original task with `replayed=true`
+and records no new dependency edges. Different content under the same
 key is refused with the conflict error `idempotency_key_conflict`; its details carry `reason`,
 `key` and `existing_id` (the task that holds the key).
 
@@ -1669,14 +1678,20 @@ request(ops="gtd.tasks(status=\"active\", assignee=\"agent:docs\")")
 
 Explicit GTD status transition with lifecycle validation.
 
-| Param    | Type   | Required | Notes                                      |
-| -------- | ------ | -------- | ------------------------------------------ |
-| `id`     | uuid   | yes      | Task to transition.                        |
-| `status` | string | yes      | Target status (same set/aliases as above). |
-| `note`   | string | no       | Note attached to the transition.           |
+| Param              | Type    | Required | Notes                                      |
+| ------------------ | ------- | -------- | ------------------------------------------ |
+| `id`               | uuid    | yes      | Task to transition.                        |
+| `status`           | string  | yes      | Target status (same set/aliases as above). |
+| `note`             | string  | no       | Note attached to the transition.           |
+| `expected_version` | integer | no       | Version the caller read; stale is refused. |
+
+With `expected_version`, a task now at another version is refused with
+`reason=version_conflict` and `expected_version`/`current_version` in the details, and nothing is
+written. The response carries `version`, the task's version after the call: one more than before
+on a transition, unchanged on a same-status call.
 
 A task already in the target status is a read assertion, not a lifecycle event: the response
-carries `transitioned=false`, `from`, `to` and `note: "already in target status"`, no lifecycle
+carries `transitioned=false`, `from`, `to` and `reason: "already in target status"`, no lifecycle
 audit row is written, and a `note` passed with the request is not persisted, reported as
 `note_recorded=false`.
 
@@ -2470,8 +2485,11 @@ not optional transport `sent_at` metadata.
 
 `fields` accepts the ordinary top-level message keys plus stable property
 aliases (`comm_schema_version`, `from_actor`, `to_actor`, `thread_id`,
-`sent_at`, `outbound_ref`, `sent_by_process`). Unknown names and an empty list
-are errors. Omit it for the existing full-body response.
+`sent_at`, `outbound_ref`, `sent_by_process`, `idempotency_key`, `origin`,
+`trust`, `labels`, `tags`). `tags` is the array the sender passed to
+`comm.send` or `comm.reply`, `null` on a message sent without tags; `labels` is
+the screening label list of an ingested external message. Unknown names and an
+empty list are errors. Omit it for the existing full-body response.
 
 ### `comm.unread` — Assertive
 
@@ -4075,7 +4093,10 @@ reconstructed.
 
 `tool.requests(status, actor, tool, limit=50)` lists grant rows; `tool.policy(actor, tool, decision, note)`
 stores a rule where `actor` and `tool` are exact labels, trailing-`*` prefixes or `*`;
-`tool.policies(actor, limit=100)` lists rules.
+`tool.policies(actor, limit=100)` lists rules. `after` walks every rule in pages: pass `""` to start
+and each page's `next_after` to continue, with the same `actor`; the last page returns
+`next_after: null`. Rows come newest first, ties broken by id, so a walk visits each row once.
+`after` and `policy_id` are exclusive.
 
 ### `tool.policy_delete` — Commissive
 

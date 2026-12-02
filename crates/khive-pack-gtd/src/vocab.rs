@@ -278,6 +278,13 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                 description: "Tag list.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
+            ParamDef {
+                name: "properties",
+                param_type: "object",
+                required: false,
+                description: "Further task properties, written with the task in one transaction. A field this verb takes as a parameter (description, assignee, priority, status, due, timezone, depends_on, context_entity_id, tags) is refused here, and so is a reserved key. With idempotency_key, a replay must carry the same values for these properties.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
         ],
     },
     // Assertive: retrieves actionable tasks
@@ -499,6 +506,16 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                 param_type: "string",
                 required: false,
                 description: "Optional note to attach to the transition.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "expected_version",
+                param_type: "integer",
+                required: false,
+                description: "The task version the caller read. A task now at another version is \
+                              refused with reason=version_conflict and expected_version/current_version \
+                              details, and nothing is written. Omit to transition unconditionally. The \
+                              reply carries the task's version after the call.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             IGNORE_DEPENDENCIES_PARAM,

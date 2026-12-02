@@ -11427,6 +11427,74 @@ async fn t495_reply_tags_roundtrip_via_inbox() {
     assert_eq!(tag_strs, vec!["job:reply-1"]);
 }
 
+/// `fields=["tags"]` projects the sender's tags on `comm.inbox` and `comm.thread`; a message
+/// sent without tags projects `null`, which is not the refusal an unknown field gets.
+#[tokio::test]
+async fn t495_inbox_and_thread_project_sender_tags() {
+    let backend = shared_backend();
+    let (registry_a, _rt_a) = build_actor_registry(backend.clone(), "lambda:a");
+    let (registry_b, _rt_b) = build_actor_registry(backend, "lambda:b");
+
+    let tagged = registry_a
+        .dispatch(
+            "comm.send",
+            serde_json::json!({
+                "to": "lambda:b",
+                "content": "tagged",
+                "tags": ["run:abc123", "traffic:agent"],
+            }),
+        )
+        .await
+        .expect("tagged send succeeds");
+    registry_a
+        .dispatch(
+            "comm.send",
+            serde_json::json!({ "to": "lambda:b", "content": "untagged" }),
+        )
+        .await
+        .expect("untagged send succeeds");
+
+    let inbox = registry_b
+        .dispatch(
+            "comm.inbox",
+            serde_json::json!({ "status": "all", "limit": 10, "fields": ["content", "tags"] }),
+        )
+        .await
+        .expect("tags is an accepted projection field");
+    let messages = inbox["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 2);
+    for message in messages {
+        let keys: std::collections::BTreeSet<&str> = message
+            .as_object()
+            .expect("projected message object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, std::collections::BTreeSet::from(["content", "tags"]));
+        match message["content"].as_str() {
+            Some("tagged") => assert_eq!(
+                message["tags"],
+                serde_json::json!(["run:abc123", "traffic:agent"])
+            ),
+            Some("untagged") => assert_eq!(message["tags"], serde_json::Value::Null),
+            other => panic!("unexpected message content {other:?}"),
+        }
+    }
+
+    let thread = registry_a
+        .dispatch(
+            "comm.thread",
+            serde_json::json!({ "id": tagged["full_id"], "fields": ["tags"] }),
+        )
+        .await
+        .expect("thread tags projection");
+    assert_eq!(thread["count"], 1);
+    assert_eq!(
+        thread["messages"][0]["tags"],
+        serde_json::json!(["run:abc123", "traffic:agent"])
+    );
+}
+
 /// Absent `tags` preserves today's behavior exactly: no `properties["tags"]` key at all.
 #[tokio::test]
 async fn t495_send_without_tags_omits_tags_property() {

@@ -113,6 +113,7 @@ async fn plan(runtime: &KhiveRuntime, id: Uuid, partner: Uuid) -> AtomicOpPlan {
         None,
         DependencyOptions::default(),
         Some(&partner.to_string()),
+        None,
     )
     .await
     .unwrap();
@@ -717,6 +718,7 @@ async fn ordinary_cancellation_output_and_default_listing_remain_unchanged() {
                 "assignee",
                 "due",
                 "due_timezone",
+                "version",
                 "audit_persisted",
             ]
         };

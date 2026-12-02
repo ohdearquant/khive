@@ -575,6 +575,31 @@ async fn a_split_that_loses_its_new_name_writes_nothing() {
     assert_eq!(fields_answering(&ctx, "account holder name").await, 0);
 }
 
+/// A split name with no word in it folds to nothing and claims no wording.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_name_that_folds_to_nothing_claims_nothing() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let item = unbound_item(&ctx, "Beneficiary name", 2, "holder name").await;
+    let made = split(
+        &ctx,
+        json!({
+            "field": "holder name", "item": item, "existing_name": "account holder name",
+            "new_name": "--", "new_definition": "Name of the person the account pays."
+        }),
+    )
+    .await
+    .expect("the split writes");
+    assert_eq!(made["status"], "split", "{made}");
+    assert_eq!(holder_of(&ctx, "--").await, None);
+    assert_eq!(
+        holder_of(&ctx, "account holder name").await.as_deref(),
+        made["existing"]["id"].as_str()
+    );
+}
+
 /// `forms.load` makes a field whose name another writer gave a new field
 /// after the load read the namespace; run again, the load reuses it.
 #[tokio::test(flavor = "multi_thread")]
@@ -753,4 +778,399 @@ async fn every_kind_of_wording_is_claimed_by_its_field() {
             "{wording}"
         );
     }
+}
+
+/// `document()` under another form id and source, with `extra` set on it.
+fn other_form(form_id: &str, extra: &Value) -> Value {
+    let mut doc = document();
+    doc["form_id"] = json!(form_id);
+    doc["source"] =
+        json!({"url": format!("https://forms.example/{form_id}.pdf"), "sha256": "4".repeat(64)});
+    for (key, value) in extra.as_object().expect("an object") {
+        doc[key.as_str()] = value.clone();
+    }
+    doc
+}
+
+/// forms.load of `document` whose first attempt reads `stale`, as a load that
+/// read the namespace before a concurrent load committed does.
+async fn load_after(ctx: &Ctx<'_>, document: &Value, stale: Graph) -> Result<Value, RuntimeError> {
+    let mut stale = Some(stale);
+    attempts(ctx, |graph| {
+        let read = stale.take().unwrap_or(graph);
+        load_from(ctx, json!({"document": document.clone()}), read)
+    })
+    .await
+}
+
+async fn holder_of_key(ctx: &Ctx<'_>, key: &str) -> Option<Uuid> {
+    ctx.runtime
+        .get_entity_by_key(ctx.token, "concept", key)
+        .await
+        .expect("key read")
+        .map(|holder| holder.id)
+}
+
+/// Two loads of different forms that declare one new document type: the
+/// load that read the namespace before the other committed loses the type's
+/// claim, writes nothing, reads again and links its form to the other's type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_loses_a_document_type_claim_links_its_form_to_the_winner() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let permit = json!({"document_type": {"id": "permit-application", "name": "Permit application", "origin": "applicant"}});
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let stale_again = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert!(stale.document_type_by_id("permit-application").is_none());
+
+    let first = load(&ctx, json!({"document": other_form("RACE-A", &permit)}))
+        .await
+        .expect("the first load writes");
+    let type_id = first["document_type"]["id"]
+        .as_str()
+        .expect("type id")
+        .to_owned();
+    assert_eq!(
+        holder_of_key(&ctx, &document_type_entity_key("permit-application"))
+            .await
+            .map(|id| id.to_string()),
+        Some(type_id.clone())
+    );
+
+    let lost = load_from(
+        &ctx,
+        json!({"document": other_form("RACE-B", &permit)}),
+        stale,
+    )
+    .await
+    .expect_err("a write from the earlier read loses the type's claim");
+    assert_eq!(
+        lost_on(&lost),
+        Some(document_type_entity_key("permit-application")),
+        "{lost}"
+    );
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert!(latest.form_by_key("form:RACE-B@1").is_none());
+
+    let second = load_after(&ctx, &other_form("RACE-B", &permit), stale_again)
+        .await
+        .expect("the load reads again and writes");
+    assert_eq!(second["loaded"], true, "{second}");
+    assert_eq!(second["document_type"]["id"], json!(type_id), "{second}");
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let permits: Vec<_> = latest
+        .of_type(DOCUMENT_TYPE)
+        .into_iter()
+        .filter(|t| prop_text(t, "document_type_id").as_deref() == Some("permit-application"))
+        .collect();
+    assert_eq!(permits.len(), 1);
+    assert_eq!(latest.out(permits[0].id, EdgeRelation::Contains).len(), 2);
+}
+
+/// The same for an issuer, named by two documents in different case.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_loses_an_issuer_claim_links_its_form_to_the_winner() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let stale_again = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+
+    let first = load(
+        &ctx,
+        json!({"document": other_form("RACE-A", &json!({"issuer": {"name": "City of Example", "jurisdiction": "US"}}))}),
+    )
+    .await
+    .expect("the first load writes");
+    assert_eq!(first["counts"]["issuers"], 1, "{first}");
+    let shouted = other_form(
+        "RACE-B",
+        &json!({"issuer": {"name": "CITY OF EXAMPLE", "jurisdiction": "US"}}),
+    );
+
+    let lost = load_from(&ctx, json!({"document": shouted.clone()}), stale)
+        .await
+        .expect_err("a write from the earlier read loses the issuer's claim");
+    assert_eq!(
+        lost_on(&lost),
+        Some(issuer_entity_key("City of Example")),
+        "{lost}"
+    );
+
+    let second = load_after(&ctx, &shouted, stale_again)
+        .await
+        .expect("the load reads again and writes");
+    assert_eq!(second["loaded"], true, "{second}");
+    assert_eq!(second["counts"]["issuers"], 0, "{second}");
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let issuers = latest.of_type(FORM_ISSUER);
+    assert_eq!(issuers.len(), 1);
+    assert_eq!(
+        holder_of_key(&ctx, &issuer_entity_key("city of example")).await,
+        Some(issuers[0].id)
+    );
+    assert_eq!(latest.out(issuers[0].id, EdgeRelation::Contains).len(), 2);
+}
+
+/// A replayed document type and issuer hold the claims a load gives them, so
+/// a load racing the replay cannot make either a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_document_type_and_issuer_hold_their_claims() {
+    let source = Harness::new();
+    let source_token = source.token();
+    let source_ctx = source.ctx(&source_token);
+    load(
+        &source_ctx,
+        json!({"document": other_form("RACE-A", &json!({"issuer": {"name": "City of Example", "jurisdiction": "US"}}))}),
+    )
+    .await
+    .expect("the form loads");
+    let exported = crate::handlers::read::export(&source_ctx, json!({}))
+        .await
+        .expect("export");
+
+    let target = Harness::new();
+    let target_token = target.token();
+    let target_ctx = target.ctx(&target_token);
+    replay(&target_ctx, json!({"document": exported}))
+        .await
+        .expect("the replay writes");
+    let latest = Graph::load(target_ctx.runtime, target_ctx.token)
+        .await
+        .expect("graph");
+    let document_type = latest
+        .document_type_by_id("RACE-A")
+        .expect("the minted type");
+    let issuer = latest.of_type(FORM_ISSUER)[0].id;
+    assert_eq!(
+        holder_of_key(&target_ctx, &document_type_entity_key("RACE-A")).await,
+        Some(document_type.id)
+    );
+    assert_eq!(
+        holder_of_key(&target_ctx, &issuer_entity_key("City of Example")).await,
+        Some(issuer)
+    );
+}
+
+/// A wording whose claim an entity other than a field holds is refused at
+/// once: no later read changes the answer, so the write does not read again
+/// until it is contended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wording_held_by_no_field_is_refused_at_once() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let mut writes = Writes::new(ctx.token);
+    let issuer = writes
+        .create_entity(FORM_ISSUER, "orphan wording", None, Map::new())
+        .expect("issuer");
+    writes.add_key(issuer, wording_key("orphan wording"));
+    writes
+        .commit(ctx.runtime, ctx.registry, ctx.token)
+        .await
+        .expect("the issuer holds the wording's claim");
+    assert_eq!(
+        holder_of(&ctx, "orphan wording").await,
+        Some(issuer.to_string())
+    );
+
+    let item = unbound_item(&ctx, "Orphan line", 2, "holder name").await;
+    let refused = same(
+        &ctx,
+        json!({"item": item, "new_field": new_field("orphan wording")}),
+    )
+    .await
+    .expect_err("the issuer holds the wording");
+    assert_eq!(lost_on(&refused), None, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("field_name_taken: \"orphan wording\" already names \"orphan wording\""),
+        "{refused}"
+    );
+
+    let made = same(
+        &ctx,
+        json!({"item": item, "new_field": {"name": "beta", "definition": "The beta value.", "value_type": "text", "aliases": ["orphan wording"]}}),
+    )
+    .await
+    .expect("beta is made without the alias");
+    assert_eq!(
+        made["warnings"],
+        json!([
+            "\"orphan wording\" already names \"orphan wording\", so it was not added as an alias of \"beta\""
+        ]),
+        "{made}"
+    );
+    assert_eq!(
+        holder_of(&ctx, "orphan wording").await,
+        Some(issuer.to_string())
+    );
+}
+
+/// The export of `document` loaded into a namespace of its own.
+async fn exported(document: Value) -> Value {
+    let source = Harness::new();
+    let token = source.token();
+    let ctx = source.ctx(&token);
+    load(&ctx, json!({"document": document}))
+        .await
+        .expect("the form loads");
+    crate::handlers::read::export(&ctx, json!({}))
+        .await
+        .expect("export")
+}
+
+/// RACE-B, whose one field is named "account holder" and answers to
+/// "holder name" as well.
+fn account_holder_form() -> Value {
+    let mut doc = other_form("RACE-B", &json!({}));
+    doc["fields"] = json!([{
+        "name": "account holder",
+        "definition": "Name of the account holder.",
+        "value_type": "text",
+        "aliases": ["holder name"]
+    }]);
+    doc["items"][0]["field"] = json!("account holder");
+    doc
+}
+
+/// A replayed field claims its name and each alias, so a later write does not
+/// give either to another field.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_field_holds_its_wording_claims() {
+    let exported = exported(account_holder_form()).await;
+    let target = Harness::new();
+    let token = target.token();
+    let ctx = target.ctx(&token);
+    replay(&ctx, json!({"document": exported}))
+        .await
+        .expect("the replay writes");
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    let fields = latest.of_type(FIELD);
+    assert_eq!(fields.len(), 1);
+    let field = fields[0].id.to_string();
+    assert_eq!(
+        holder_of(&ctx, "account holder").await.as_deref(),
+        Some(field.as_str())
+    );
+    assert_eq!(
+        holder_of(&ctx, "holder name").await.as_deref(),
+        Some(field.as_str())
+    );
+}
+
+/// forms.replay writes fields only into a namespace that holds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_into_a_namespace_that_holds_fields_writes_nothing() {
+    let exported = exported(account_holder_form()).await;
+    let target = Harness::new();
+    let token = target.token();
+    let ctx = target.ctx(&token);
+    let mut doc = other_form("RACE-C", &json!({}));
+    doc["fields"][0]["name"] = json!("other name");
+    doc["items"][0]["field"] = json!("other name");
+    load(&ctx, json!({"document": doc}))
+        .await
+        .expect("the other form loads");
+    let before = Graph::load(ctx.runtime, ctx.token)
+        .await
+        .expect("graph")
+        .nodes()
+        .count();
+
+    let refused = replay(&ctx, json!({"document": exported}))
+        .await
+        .expect_err("the namespace holds a field");
+    assert!(
+        refused
+            .to_string()
+            .contains("replay_namespace_holds_fields: the namespace holds 1 field(s)"),
+        "{refused}"
+    );
+    let after = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert_eq!(after.nodes().count(), before);
+    assert_eq!(holder_of(&ctx, "account holder").await, None);
+}
+
+/// Two replays at once into an empty namespace: the one that read it before
+/// the other committed loses a wording claim, writes nothing, reads again and
+/// is refused because the namespace now holds fields.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_that_loses_a_wording_claim_writes_nothing() {
+    let first = exported(document()).await;
+    let second = exported(account_holder_form()).await;
+    let target = Harness::new();
+    let token = target.token();
+    let ctx = target.ctx(&token);
+    let stale = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    replay(&ctx, json!({"document": first}))
+        .await
+        .expect("the first replay writes");
+    let held = holder_of(&ctx, "holder name").await;
+    assert!(held.is_some());
+
+    let lost = replay_from(&ctx, json!({"document": second.clone()}), stale)
+        .await
+        .expect_err("the first replay holds \"holder name\"");
+    assert_eq!(lost_on(&lost), Some(wording_key("holder name")), "{lost}");
+    let refused = replay(&ctx, json!({"document": second}))
+        .await
+        .expect_err("the namespace now holds a field");
+    assert!(
+        refused
+            .to_string()
+            .contains("replay_namespace_holds_fields"),
+        "{refused}"
+    );
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert_eq!(latest.of_type(FIELD).len(), 1);
+    assert_eq!(holder_of(&ctx, "holder name").await, held);
+    assert_eq!(holder_of(&ctx, "account holder").await, None);
+}
+
+/// A document in which two fields answer to one wording is refused whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_of_two_fields_on_one_wording_writes_nothing() {
+    let source = Harness::new();
+    let source_token = source.token();
+    let source_ctx = source.ctx(&source_token);
+    seeded(&source_ctx).await;
+    let item = unbound_item(&source_ctx, "Alpha line", 2, "holder name").await;
+    same(
+        &source_ctx,
+        json!({"item": item, "new_field": new_field("alpha")}),
+    )
+    .await
+    .expect("alpha is made");
+    let mut exported = crate::handlers::read::export(&source_ctx, json!({}))
+        .await
+        .expect("export");
+    let mut changed = 0;
+    for node in exported["nodes"].as_array_mut().expect("nodes") {
+        if node["type"] == FIELD && node["name"] == "alpha" {
+            node["properties"]["aliases"] = json!(["Holder  Name"]);
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1, "{exported}");
+
+    let target = Harness::new();
+    let token = target.token();
+    let ctx = target.ctx(&token);
+    let refused = replay(&ctx, json!({"document": exported}))
+        .await
+        .expect_err("two fields answer to \"holder name\"");
+    assert!(
+        refused
+            .to_string()
+            .contains("replay_wording_shared: fields \""),
+        "{refused}"
+    );
+    let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
+    assert_eq!(latest.nodes().count(), 0);
 }

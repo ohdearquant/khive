@@ -459,3 +459,114 @@ async fn no_due_means_no_echo() {
         "got {resp}"
     );
 }
+
+#[tokio::test]
+async fn assign_writes_properties_with_the_task() {
+    let pack = pack(rt());
+    let created = assign(
+        &pack,
+        json!({"title": "labelled task", "properties": {"planning_label": "reviewed", "lane": 2}}),
+    )
+    .await;
+    assert_eq!(created["properties"]["planning_label"], "reviewed");
+    assert_eq!(created["properties"]["lane"], 2);
+    assert_eq!(created["status"], "inbox");
+
+    let stored = pack
+        .dispatch("get", json!({"id": created["full_id"]}))
+        .await
+        .expect("read the created task");
+    assert_eq!(stored["properties"]["planning_label"], "reviewed");
+    assert_eq!(stored["properties"]["lane"], 2);
+}
+
+#[tokio::test]
+async fn assign_refuses_a_parameter_field_or_a_reserved_key_inside_properties() {
+    let pack = pack(rt());
+    for (properties, expected) in [
+        (
+            json!({"priority": "p1"}),
+            "properties.priority is a gtd.assign parameter; pass it as priority",
+        ),
+        (
+            json!({"depends_on": []}),
+            "properties.depends_on is a gtd.assign parameter; pass it as depends_on",
+        ),
+        (
+            json!({"khive:secret_gate": "exempted:x"}),
+            "khive:secret_gate",
+        ),
+    ] {
+        let error = pack
+            .dispatch(
+                "gtd.assign",
+                json!({"title": "refused properties", "properties": properties}),
+            )
+            .await
+            .expect_err("the create must be refused");
+        let message = error.to_string();
+        assert!(message.contains(expected), "{message}");
+    }
+    let error = pack
+        .dispatch(
+            "gtd.assign",
+            json!({"title": "not an object", "properties": [1]}),
+        )
+        .await
+        .expect_err("properties that are not an object must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("properties must be an object or null"),
+        "{error}"
+    );
+
+    let tasks = pack
+        .dispatch("gtd.tasks", json!({"status": "inbox"}))
+        .await
+        .expect("read tasks after refused creates");
+    assert_eq!(tasks.as_array().map(Vec::len), Some(0), "{tasks}");
+}
+
+#[tokio::test]
+async fn assign_replay_must_carry_the_same_properties() {
+    let pack = pack(rt());
+    let args = json!({
+        "title": "keyed labelled task",
+        "idempotency_key": "assign-properties",
+        "properties": {"planning_label": "reviewed"}
+    });
+    let first = pack
+        .dispatch("gtd.assign", args.clone())
+        .await
+        .expect("first assign");
+    let replay = pack
+        .dispatch("gtd.assign", args)
+        .await
+        .expect("identical replay");
+    assert_eq!(replay["full_id"], first["full_id"]);
+    assert_eq!(replay["replayed"], true);
+
+    let conflict = pack
+        .dispatch(
+            "gtd.assign",
+            json!({
+                "title": "keyed labelled task",
+                "idempotency_key": "assign-properties",
+                "properties": {"planning_label": "draft"}
+            }),
+        )
+        .await
+        .expect_err("a replay with another property value must refuse");
+    assert!(
+        conflict.to_string().contains("idempotency_key_conflict"),
+        "{conflict}"
+    );
+
+    let tasks = pack
+        .dispatch("gtd.tasks", json!({"status": "inbox"}))
+        .await
+        .expect("read tasks after the refused replay");
+    assert_eq!(tasks.as_array().map(Vec::len), Some(1));
+    assert_eq!(tasks[0]["properties"]["planning_label"], "reviewed");
+}

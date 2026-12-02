@@ -131,14 +131,27 @@ pub(crate) struct Requiring {
     pub issuer_classes: HashMap<String, Option<String>>,
     /// One `forms.check` reply per form revision of those document types (ADR-222 A12.1).
     pub checks: Vec<FormCheck>,
+    /// The place of each requiring line in its revision's outline, keyed by form, revision and
+    /// line, for the revisions checked: the printed order of a `one_of` group (A13.2).
+    pub printed: HashMap<(String, String, String), usize>,
+}
+
+impl Requiring {
+    /// A line's place in its revision's outline; a line of a revision not checked sorts last.
+    fn printed_place(&self, line: &RequiringLine) -> usize {
+        self.printed
+            .get(&(line.form.clone(), line.revision.clone(), line.line.clone()))
+            .copied()
+            .unwrap_or(usize::MAX)
+    }
 }
 
 /// One form revision the frontier checks (ADR-222 A12.1), as the operation pack read it: the
 /// document types of the steps that lead to it, the slot each subject it declares resolves to
 /// (none for a subject that resolves to no slot or is undecided), how many rows each subject
-/// repeats, its printed items by id, and the parts of its `forms.check` reply the frontier
-/// reads: the `missing` and `line_without_field` findings, the `requiring` listing, and the
-/// count of asking lines its rules do not ask.
+/// repeats, its printed items by id with each one's place in printed order, and the parts of its
+/// `forms.check` reply the frontier reads: the `missing` and `line_without_field` findings, the
+/// `requiring` listing, and the count of asking lines its rules do not ask.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct FormCheck {
     pub form: String,
@@ -147,6 +160,8 @@ pub(crate) struct FormCheck {
     pub slots: Vec<(String, Option<String>)>,
     pub repeats: HashMap<String, u64>,
     pub items: HashMap<String, Value>,
+    /// Each printed item's place in the revision's outline, by id.
+    pub printed: HashMap<String, usize>,
     pub findings: Vec<Value>,
     pub requiring: Vec<Value>,
     pub not_asked: u64,
@@ -1424,59 +1439,105 @@ fn type_met(
     })
 }
 
-/// Whether a `one_of` line is met through its group: another line of the same group, on the
-/// same form revision, is met (A9.8, A11.3).
-fn one_of_met(
-    definition: &OperationType,
-    requiring: &Requiring,
-    lines: &[RequiringLine],
-    line: &RequiringLine,
-    state: &State,
-) -> bool {
-    line.necessity.as_deref() == Some("one_of")
-        && line.group.is_some()
-        && lines.iter().any(|other| {
-            other.necessity.as_deref() == Some("one_of")
-                && other.group == line.group
-                && other.form == line.form
-                && other.revision == line.revision
-                && type_met(definition, requiring, state, &other.document_type)
-        })
+/// What the requiring lines of a document type owe that no record meets (A8.3, A11.3, A13.2):
+/// a line on its own, or a `one_of` group of one form revision, which owes one document for all
+/// of its members.
+enum Owed<'a> {
+    Line(&'a RequiringLine),
+    /// The group's members, in printed order.
+    Group(Vec<&'a RequiringLine>),
 }
 
-/// The requiring lines of `document_type` that give `document_missing` (A8.3, A9.8, A11.3):
-/// each owes a document as [`line_opens`] reads its necessity, is not met through its `one_of`
-/// group, and no `document` record meets it.
-fn unmet_lines<'a>(
-    definition: &'a OperationType,
+impl<'a> Owed<'a> {
+    /// The lines the item covers: the line, or the group's members in printed order.
+    fn members(&self) -> &[&'a RequiringLine] {
+        match self {
+            Owed::Line(line) => std::slice::from_ref(line),
+            Owed::Group(members) => members,
+        }
+    }
+
+    /// The line whose document type, item and supplier the item gives: the line, or the
+    /// group's first member (A13.2).
+    fn first(&self) -> &'a RequiringLine {
+        self.members()[0]
+    }
+
+    /// Whether two are the same line, or the same group.
+    fn same(&self, other: &Owed<'_>) -> bool {
+        match (self, other) {
+            (Owed::Line(line), Owed::Line(held)) => line == held,
+            (Owed::Group(members), Owed::Group(held)) => same_group(members[0], held[0]),
+            _ => false,
+        }
+    }
+}
+
+/// Whether two `one_of` lines are of one group: the same group on the same form revision.
+fn same_group(line: &RequiringLine, other: &RequiringLine) -> bool {
+    line.group == other.group && line.form == other.form && line.revision == other.revision
+}
+
+/// What the requiring lines of `document_type` owe that no record meets (A8.3, A11.3, A13.2):
+/// each line that owes a document as [`line_opens`] reads its necessity, is no `one_of` line
+/// of a group, and that no `document` record meets; and each `one_of` group that no `document`
+/// record meets through any of its members, once, with its members in printed order.
+fn unmet_owed<'a>(
+    definition: &OperationType,
     requiring: &'a Requiring,
     document_type: &str,
-    state: &'a State,
-) -> impl Iterator<Item = &'a RequiringLine> + 'a {
+    state: &State,
+) -> Vec<Owed<'a>> {
     let lines = requiring
         .lines
         .get(document_type)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    lines.iter().filter(move |line| {
-        line_opens(line)
-            && !type_met(definition, requiring, state, &line.document_type)
-            && !one_of_met(definition, requiring, lines, line, state)
-    })
+    let mut owed: Vec<Owed<'a>> = Vec::new();
+    for line in lines.iter().filter(|line| line_opens(line)) {
+        if line.necessity.as_deref() != Some("one_of") || line.group.is_none() {
+            owed.push(Owed::Line(line));
+            continue;
+        }
+        let held = owed.iter().position(
+            |entry| matches!(entry, Owed::Group(members) if same_group(members[0], line)),
+        );
+        match held {
+            Some(at) => {
+                if let Owed::Group(members) = &mut owed[at] {
+                    members.push(line);
+                }
+            }
+            None => owed.push(Owed::Group(vec![line])),
+        }
+    }
+    owed.retain_mut(|entry| {
+        if let Owed::Group(members) = entry {
+            members.sort_by_key(|member| requiring.printed_place(member));
+        }
+        !entry
+            .members()
+            .iter()
+            .any(|member| type_met(definition, requiring, state, &member.document_type))
+    });
+    owed
 }
 
-/// The `document` records of the line's type that do not meet it, in sequence order (A11.3).
+/// The `document` records of the lines' types that meet none of them because of who issued
+/// them, each once, in sequence order (A11.3, A13.2).
 fn unattested(
     definition: &OperationType,
     requiring: &Requiring,
     state: &State,
-    line: &RequiringLine,
+    lines: &[&RequiringLine],
 ) -> Vec<Value> {
     let mut held: Vec<&DocumentHeld> = state
         .documents
         .iter()
         .filter(|held| {
-            held.document_type == line.document_type
+            lines
+                .iter()
+                .any(|line| line.document_type == held.document_type)
                 && !document_meets(definition, requiring, state, held)
         })
         .collect();
@@ -1506,6 +1567,38 @@ fn line_view(line: &RequiringLine) -> Value {
     view
 }
 
+/// The line a `document_missing` item and a `documents_unmet` entry give: the line, or for a
+/// `one_of` group its first member's line with `members`, each `{item, document_type,
+/// supplier}` in printed order (A13.2).
+fn owed_view(
+    definition: &OperationType,
+    state: &State,
+    requiring: &Requiring,
+    owed: &Owed<'_>,
+) -> Value {
+    let mut view = line_view(owed.first());
+    if let Owed::Group(members) = owed {
+        view["members"] = json!(members
+            .iter()
+            .map(|member| json!({
+                "item": member.item,
+                "document_type": member.document_type,
+                "supplier": line_supplier(definition, state, requiring, member),
+            }))
+            .collect::<Vec<_>>());
+    }
+    view
+}
+
+/// The suppliers an item or `documents_unmet` entry for a document is listed under: each
+/// member's for a `one_of` group, else its own (A13.2).
+fn owed_suppliers(owed: &Value) -> Vec<&Value> {
+    match owed["line"]["members"].as_array() {
+        Some(members) => members.iter().map(|member| &member["supplier"]).collect(),
+        None => vec![&owed["supplier"]],
+    }
+}
+
 /// Who supplies a missing document (A8.3): the slot whose `issuer_classes` holds the required
 /// type's issuer class, with its bound identity, else that class.
 fn line_supplier(
@@ -1526,8 +1619,8 @@ fn line_supplier(
 }
 
 /// The entries of `documents_unmet` for each open step that gives `documents_required`, keyed
-/// by step: one per requiring line of the step's document type that gives `document_missing`
-/// (A9.2). A step with none is absent.
+/// by step: one per requiring line of the step's document type that gives `document_missing`,
+/// and one per `one_of` group that gives it (A9.2, A13.2). A step with none is absent.
 fn document_holds(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
@@ -1543,11 +1636,13 @@ fn document_holds(
         {
             continue;
         }
-        let entries: Vec<Value> = unmet_lines(definition, requiring, document_type, state)
-            .map(|line| {
+        let entries: Vec<Value> = unmet_owed(definition, requiring, document_type, state)
+            .iter()
+            .map(|owed| {
+                let line = owed.first();
                 json!({
                     "document_type": line.document_type,
-                    "line": line_view(line),
+                    "line": owed_view(definition, state, requiring, owed),
                     "supplier": line_supplier(definition, state, requiring, line),
                 })
             })
@@ -1559,12 +1654,13 @@ fn document_holds(
     holds
 }
 
-/// The `document_missing` items (A8.3): one per requiring line that [`unmet_lines`] gives,
-/// naming every step that led to it, under the slot whose `issuer_classes` holds the required
-/// type's issuer class, else under that class. An `act_owed` item of a step that issues the
-/// missing type, owed by the same supplier, names itself as `issued_by_step` on every item of
-/// that type and supplier, and is taken out of `items` once (A8.4 as A14.1 words it); an
-/// `act_blocked` or `input_missing` item never is.
+/// The `document_missing` items (A8.3, A13.2): one per requiring line and one per `one_of`
+/// group that [`unmet_owed`] gives, naming every step that led to it, under the slot whose
+/// `issuer_classes` holds the required type's issuer class, else under that class; a group's
+/// item gives its first member's type, item and supplier. An `act_owed` item of a step that
+/// issues the missing type, owed by the same supplier, names itself as `issued_by_step` on every
+/// item of that type and supplier, for a group on the member's entry, and is taken out of
+/// `items` once (A8.4 as A14.1 words it); an `act_blocked` or `input_missing` item never is.
 fn document_items(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
@@ -1573,63 +1669,88 @@ fn document_items(
     requiring: &Requiring,
     items: &mut Vec<Value>,
 ) -> Vec<Value> {
-    let mut missing: Vec<(&RequiringLine, Vec<&str>)> = Vec::new();
+    let mut missing: Vec<(Owed<'_>, Vec<&str>)> = Vec::new();
     for (step, document_type) in document_steps(definition, step_types, evals) {
-        for line in unmet_lines(definition, requiring, document_type, state) {
-            match missing.iter_mut().find(|(held, _)| *held == line) {
+        for owed in unmet_owed(definition, requiring, document_type, state) {
+            match missing.iter_mut().find(|(held, _)| held.same(&owed)) {
                 Some((_, steps)) => {
                     if !steps.contains(&step) {
                         steps.push(step);
                     }
                 }
-                None => missing.push((line, vec![step])),
+                None => missing.push((owed, vec![step])),
             }
         }
     }
     let mut out = Vec::with_capacity(missing.len());
     // The `act_owed` items already folded, by document type and supplier, with the
     // `issued_by_step` each gives every later item of that type and supplier.
-    let mut folded: Vec<(&str, Value, Value)> = Vec::new();
-    for (line, steps) in missing {
-        let supplier = line_supplier(definition, state, requiring, line);
+    let mut folded: Vec<(String, Value, Value)> = Vec::new();
+    for (owed, steps) in missing {
+        let first = owed.first();
         let mut item = json!({
             "kind": "document_missing",
-            "document_type": line.document_type,
-            "line": line_view(line),
+            "document_type": first.document_type,
+            "line": owed_view(definition, state, requiring, &owed),
             "steps": steps,
-            "supplier": supplier,
+            "supplier": line_supplier(definition, state, requiring, first),
         });
-        let others = unattested(definition, requiring, state, line);
+        let others = unattested(definition, requiring, state, owed.members());
         if !others.is_empty() {
             item["unattested"] = json!(others);
         }
-        if let Some((_, _, issued)) = folded.iter().find(|(document_type, held, _)| {
-            *document_type == line.document_type.as_str() && *held == supplier
-        }) {
-            item["issued_by_step"] = issued.clone();
-        } else if supplier.get("identity").is_some() {
-            let issues = |owed: &Value| {
-                owed["kind"] == "act_owed"
-                    && owed["supplier"] == supplier
-                    && owed["step"]
-                        .as_str()
-                        .and_then(|step| step_types.get(step))
-                        .and_then(|step_type| step_type.document_type.as_deref())
-                        == Some(line.document_type.as_str())
+        for (at, member) in owed.members().iter().enumerate() {
+            let supplier = line_supplier(definition, state, requiring, member);
+            let Some(issued) = issuing_act(
+                step_types,
+                items,
+                &mut folded,
+                &supplier,
+                &member.document_type,
+            ) else {
+                continue;
             };
-            if let Some(index) = items.iter().position(issues) {
-                let owed = items.remove(index);
-                let issued = json!({
-                    "step": owed["step"],
-                    "identity": supplier["identity"],
-                });
-                item["issued_by_step"] = issued.clone();
-                folded.push((line.document_type.as_str(), supplier.clone(), issued));
+            match owed {
+                Owed::Line(_) => item["issued_by_step"] = issued,
+                Owed::Group(_) => item["line"]["members"][at]["issued_by_step"] = issued,
             }
         }
         out.push(item);
     }
     out
+}
+
+/// The `issued_by_step` of the `act_owed` item of a step that issues `document_type`, owed by
+/// `supplier` when the supplier names a bound identity (A8.4). The first item of a type and
+/// supplier takes the act out of `items` and keeps it in `folded`; every later item of that
+/// type and supplier names it from there (A14.1).
+fn issuing_act(
+    step_types: &HashMap<String, StepType>,
+    items: &mut Vec<Value>,
+    folded: &mut Vec<(String, Value, Value)>,
+    supplier: &Value,
+    document_type: &str,
+) -> Option<Value> {
+    if let Some((_, _, issued)) = folded
+        .iter()
+        .find(|(held_type, held, _)| held_type == document_type && held == supplier)
+    {
+        return Some(issued.clone());
+    }
+    let identity = supplier.get("identity")?;
+    let index = items.iter().position(|owed| {
+        owed["kind"] == "act_owed"
+            && owed["supplier"] == *supplier
+            && owed["step"]
+                .as_str()
+                .and_then(|step| step_types.get(step))
+                .and_then(|step_type| step_type.document_type.as_deref())
+                == Some(document_type)
+    })?;
+    let owed = items.remove(index);
+    let issued = json!({"step": owed["step"], "identity": identity});
+    folded.push((document_type.to_owned(), supplier.clone(), issued.clone()));
+    Some(issued)
 }
 
 /// The answers the frontier gives `forms.check` for one form revision (ADR-222 A12.2), from the
@@ -1684,11 +1805,13 @@ pub(crate) fn form_answers(
     answers
 }
 
-/// Why A12.4 leaves a line out of the items.
+/// Why A12.4 leaves a line out of the items, or A13.1 finds a requiring line owed by nobody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftOutBy {
     Rule,
     OptionalSlotUnbound,
+    Optional,
+    NoNecessity,
     SlotUnbound,
     SubjectUnresolved,
     LineWithoutField,
@@ -1735,6 +1858,8 @@ impl LeftOut {
         let key = match by {
             LeftOutBy::Rule => "rule",
             LeftOutBy::OptionalSlotUnbound => "optional_slot_unbound",
+            LeftOutBy::Optional => "optional",
+            LeftOutBy::NoNecessity => "no_necessity",
             LeftOutBy::SlotUnbound => "slot_unbound",
             LeftOutBy::SubjectUnresolved => "subject_unresolved",
             LeftOutBy::LineWithoutField => "line_without_field",
@@ -1799,9 +1924,21 @@ fn check_steps<'a>(
     steps
 }
 
+/// A `one_of` group of a checked revision as A13.2 counts it: whether an asked member does not
+/// wait, and each waiting member with its printed place and reason.
+#[derive(Default)]
+struct GroupWaits {
+    covered: bool,
+    waiting: Vec<(usize, String, LeftOutBy)>,
+}
+
 /// The requiring lines that A12.4 does not leave out (A12.5): a line the form's rules do not
 /// ask, or whose subject's slot is unbound or unresolved, gives no `document_missing`, holds no
-/// unit back, and is no member of its `one_of` group. Each line left out is counted.
+/// unit back, and is no member of its `one_of` group. Each line left out is counted, except
+/// that a `one_of` group whose every asked member waits is counted once, under the reason of
+/// its first printed member (A13.2). An asked requiring line that owes no document, `optional`
+/// or with no necessity, is counted under that reason when no `document` record meets it,
+/// whatever its slot, unless its slot is optional and unbound (A13.1).
 fn asked_requiring(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
@@ -1811,35 +1948,84 @@ fn asked_requiring(
     left_out: &mut LeftOut,
 ) -> Requiring {
     let mut dropped: HashSet<(String, String, String)> = HashSet::new();
+    let mut printed: HashMap<(String, String, String), usize> = HashMap::new();
     for check in &requiring.checks {
+        for (line, place) in &check.printed {
+            printed.insert(
+                (check.form.clone(), check.revision.clone(), line.clone()),
+                *place,
+            );
+        }
         let steps = check_steps(definition, step_types, evals, check);
         if steps.is_empty() {
             continue;
         }
+        let mut groups: BTreeMap<String, GroupWaits> = BTreeMap::new();
         for entry in &check.requiring {
-            let text = |key: &str| entry[key].as_str().unwrap_or_default().to_owned();
-            if !matches!(
-                entry["necessity"].as_str(),
-                Some("required" | "at_least_one_row" | "one_of")
-            ) {
-                continue;
-            }
-            let line = text("line");
+            let not_owed = match entry["necessity"].as_str() {
+                Some("required" | "at_least_one_row" | "one_of") => None,
+                Some("optional") => Some(LeftOutBy::Optional),
+                None => Some(LeftOutBy::NoNecessity),
+                Some(_) => continue,
+            };
+            let line = entry["line"].as_str().unwrap_or_default().to_owned();
+            let about = entry["about"].as_str();
             let reason = if entry["asked"].as_bool() == Some(false) {
                 Some(LeftOutBy::Rule)
             } else {
-                let about = entry["about"].as_str();
-                let reason = line_slot(definition, state, check, about).err();
-                if reason == Some(LeftOutBy::SlotUnbound) {
-                    if let Some(Some(slot)) = about.and_then(|about| check.slot_of(about)) {
-                        left_out.wait_on(slot, &steps);
+                match (line_slot(definition, state, check, about).err(), not_owed) {
+                    (Some(LeftOutBy::OptionalSlotUnbound), _) => {
+                        Some(LeftOutBy::OptionalSlotUnbound)
+                    }
+                    // Binding a slot would not make the line owed (A13.1).
+                    (_, Some(by)) => {
+                        let document_type = entry["document_type"].as_str().unwrap_or_default();
+                        (!type_met(definition, requiring, state, document_type)).then_some(by)
+                    }
+                    (reason, None) => {
+                        if reason == Some(LeftOutBy::SlotUnbound) {
+                            if let Some(Some(slot)) = about.and_then(|about| check.slot_of(about)) {
+                                left_out.wait_on(slot, &steps);
+                            }
+                        }
+                        reason
                     }
                 }
-                reason
             };
-            if let Some(reason) = reason {
+            let group = entry["group"]
+                .as_str()
+                .filter(|_| entry["necessity"] == "one_of");
+            let Some(reason) = reason else {
+                if let Some(group) = group {
+                    groups.entry(group.to_owned()).or_default().covered = true;
+                }
+                continue;
+            };
+            let waits = matches!(
+                reason,
+                LeftOutBy::SlotUnbound | LeftOutBy::SubjectUnresolved
+            );
+            match group {
+                Some(group) if waits => {
+                    let place = check.printed.get(&line).copied().unwrap_or(usize::MAX);
+                    groups.entry(group.to_owned()).or_default().waiting.push((
+                        place,
+                        line.clone(),
+                        reason,
+                    ));
+                }
+                _ => left_out.count(check, &format!("requires:{line}"), reason),
+            }
+            dropped.insert((check.form.clone(), check.revision.clone(), line));
+        }
+        // A group owes one document, so a group whose every asked member waits is counted once;
+        // with a member it still covers, each waiting member is counted on its own (A13.2).
+        for group in groups.into_values() {
+            let mut waiting = group.waiting;
+            waiting.sort_by_key(|(place, _, _)| *place);
+            let counted = if group.covered { waiting.len() } else { 1 };
+            for (_, line, reason) in waiting.into_iter().take(counted) {
                 left_out.count(check, &format!("requires:{line}"), reason);
-                dropped.insert((check.form.clone(), check.revision.clone(), line));
             }
         }
     }
@@ -1865,6 +2051,7 @@ fn asked_requiring(
         lines,
         issuer_classes: requiring.issuer_classes.clone(),
         checks: Vec::new(),
+        printed,
     }
 }
 
@@ -2458,8 +2645,11 @@ pub(crate) fn evaluate(
                 keys.push(group_key(&item["supplier"]));
             }
             for entry in item["documents_unmet"].as_array().into_iter().flatten() {
-                keys.push(group_key(&entry["supplier"]));
+                keys.extend(owed_suppliers(entry).into_iter().map(&group_key));
             }
+        } else if item["kind"] == "document_missing" {
+            // A `one_of` group's item is listed under each member's supplier (A13.2).
+            keys.extend(owed_suppliers(item).into_iter().map(&group_key));
         } else {
             keys.push(group_key(&item["supplier"]));
         }
@@ -2486,6 +2676,7 @@ pub(crate) fn evaluate(
             .collect::<Vec<_>>(),
         "not_asked": {"count": not_asked.len(), "steps": not_asked},
         "lines_not_asked": left_out.view(&["rule", "optional_slot_unbound"]),
+        "lines_not_owed": left_out.view(&["optional", "no_necessity"]),
         "lines_waiting": left_out.view(&[
             "slot_unbound",
             "subject_unresolved",
@@ -2606,322 +2797,13 @@ pub(crate) fn check_operation(
 }
 
 #[cfg(test)]
-mod unit_act_tests {
-    use super::*;
-
-    fn person(key: &str) -> Identity {
-        Identity {
-            kind: "person".to_owned(),
-            key: key.to_owned(),
-            label: None,
-            entity_id: None,
-        }
-    }
-
-    /// A state holding acts of one step `sign`, in the order given, each `(identity key,
-    /// sequence, voided)`.
-    fn signed(held: &[(Option<&str>, i64, bool)]) -> State {
-        let mut state = State::default();
-        state.acts.insert(
-            "sign".to_owned(),
-            held.iter()
-                .map(|(key, sequence, voided)| ActHeld {
-                    identity: key.map(person),
-                    sequence: *sequence,
-                    voided_by: voided.then_some(99),
-                })
-                .collect(),
-        );
-        state
-    }
-
-    fn matched(state: &State, unit: Option<&str>, repeats: bool) -> Option<i64> {
-        let unit = unit.map(|key| person(key).reference());
-        state
-            .unit_act("sign", unit.as_deref(), repeats)
-            .map(|act| act.sequence)
-    }
-
-    #[test]
-    fn a_repeating_slot_takes_only_an_act_naming_its_identity() {
-        let state = signed(&[
-            (None, 1, false),
-            (Some("b"), 2, false),
-            (Some("a"), 3, false),
-        ]);
-        assert_eq!(matched(&state, Some("a"), true), Some(3));
-        assert_eq!(matched(&state, Some("c"), true), None);
-    }
-
-    #[test]
-    fn a_slot_that_does_not_repeat_takes_the_first_act_naming_its_identity_or_none() {
-        let state = signed(&[
-            (Some("b"), 1, false),
-            (Some("a"), 2, false),
-            (None, 3, false),
-        ]);
-        assert_eq!(matched(&state, Some("a"), false), Some(2));
-        let state = signed(&[
-            (Some("b"), 1, false),
-            (None, 2, false),
-            (Some("a"), 3, false),
-        ]);
-        assert_eq!(matched(&state, Some("a"), false), Some(2));
-        let state = signed(&[(Some("b"), 1, false)]);
-        assert_eq!(matched(&state, Some("a"), false), None);
-    }
-
-    #[test]
-    fn a_unit_with_no_identity_takes_the_first_act_in_the_order_records_apply() {
-        // Under the observed basis records apply in observed order, so a later sequence can
-        // apply first.
-        let state = signed(&[(Some("b"), 7, false), (None, 4, false)]);
-        assert_eq!(matched(&state, None, false), Some(7));
-        assert_eq!(matched(&state, None, true), Some(7));
-    }
-
-    #[test]
-    fn a_voided_act_is_never_taken() {
-        let state = signed(&[(Some("a"), 1, true), (None, 2, true), (Some("a"), 3, false)]);
-        assert_eq!(matched(&state, Some("a"), true), Some(3));
-        assert_eq!(matched(&state, Some("a"), false), Some(3));
-        assert_eq!(matched(&state, None, false), Some(3));
-    }
-}
+#[path = "frontier_unit_act_tests.rs"]
+mod unit_act_tests;
 
 #[cfg(test)]
-mod missing_sought_tests {
-    use super::*;
-
-    #[test]
-    fn reads_only_the_top_level_input_missing_items() {
-        let nested = json!({"kind": INPUT_MISSING, "field": "nested", "slot": "x"});
-        let view = json!({
-            "items": [
-                {"kind": INPUT_MISSING, "field": "income", "slot": "applicant", "identity": nested},
-                {"kind": INPUT_MISSING, "field": "channel"},
-                {"kind": "act_owed", "field": "not-an-input"},
-            ],
-            "groups": [{"supplier": {"slot": "office"}, "items": [
-                {"kind": INPUT_MISSING, "field": "group-copy"}
-            ]}],
-            "not_asked": {"count": 1, "steps": [nested]},
-        });
-        let sought: Vec<_> = missing_sought(&view).into_iter().collect();
-        assert_eq!(
-            sought,
-            vec![
-                ("channel".to_owned(), None),
-                ("income".to_owned(), Some("applicant".to_owned())),
-            ]
-        );
-    }
-}
+#[path = "frontier_missing_sought_tests.rs"]
+mod missing_sought_tests;
 
 #[cfg(test)]
-mod reply_shape_tests {
-    use super::*;
-
-    const OF: &str = "forms.check of form-a revision r1";
-
-    fn check(findings: Vec<Value>, requiring: Vec<Value>) -> FormCheck {
-        let mut items = HashMap::new();
-        items.insert(
-            "line-1".to_owned(),
-            json!({"id": "line-1", "necessity": "required"}),
-        );
-        FormCheck {
-            form: "form-a".to_owned(),
-            revision: "r1".to_owned(),
-            items,
-            findings,
-            requiring,
-            ..FormCheck::default()
-        }
-    }
-
-    #[test]
-    fn a_reply_naming_its_printed_lines_passes() {
-        let findings = vec![
-            json!({"kind": "missing", "lines": [{"id": "line-1"}]}),
-            json!({"kind": "line_without_field", "line": {"id": "line-1"}}),
-        ];
-        let requiring = vec![json!({"line": "line-1"})];
-        assert_eq!(check_findings(&check(findings, requiring)), Ok(()));
-        let declared = json!({"form": {"id": "form-a", "revision": "r1"}});
-        assert_eq!(subjects_revision("form-a", &declared), Ok(("form-a", "r1")));
-    }
-
-    #[test]
-    fn a_subjects_reply_with_no_form_id_is_refused() {
-        let declared = json!({"form": {"revision": "r1"}});
-        assert_eq!(
-            subjects_revision("form-a", &declared),
-            Err("forms.subjects of form-a named no form_id".to_owned())
-        );
-    }
-
-    #[test]
-    fn a_subjects_reply_with_no_revision_is_refused() {
-        let declared = json!({"form": {"id": "form-a"}});
-        assert_eq!(
-            subjects_revision("form-a", &declared),
-            Err("forms.subjects of form-a named no revision".to_owned())
-        );
-    }
-
-    #[test]
-    fn a_missing_finding_with_no_lines_is_refused() {
-        for finding in [
-            json!({"kind": "missing"}),
-            json!({"kind": "missing", "lines": []}),
-        ] {
-            assert_eq!(
-                check_findings(&check(vec![finding], vec![])),
-                Err(format!(
-                    "{OF} listed a missing finding with no printed line"
-                ))
-            );
-        }
-    }
-
-    #[test]
-    fn a_line_without_field_finding_with_no_line_is_refused() {
-        let finding = json!({"kind": "line_without_field"});
-        assert_eq!(
-            check_findings(&check(vec![finding], vec![])),
-            Err(format!(
-                "{OF} listed a line_without_field finding with no printed line"
-            ))
-        );
-    }
-
-    #[test]
-    fn a_printed_line_with_no_id_is_refused() {
-        let finding = json!({"kind": "missing", "lines": [{"label": "Owner"}]});
-        assert_eq!(
-            check_findings(&check(vec![finding], vec![])),
-            Err(format!("{OF} listed a missing line with no id"))
-        );
-    }
-
-    #[test]
-    fn a_line_the_outline_does_not_print_is_refused() {
-        let finding = json!({"kind": "missing", "lines": [{"id": "line-1"}, {"id": "line-9"}]});
-        assert_eq!(
-            check_findings(&check(vec![finding], vec![])),
-            Err(format!(
-                "{OF} listed line line-9, which the revision's outline does not print"
-            ))
-        );
-    }
-
-    #[test]
-    fn a_requiring_line_with_no_line_id_is_refused() {
-        let requiring = vec![json!({"about": "applicant"})];
-        assert_eq!(
-            check_findings(&check(vec![], requiring)),
-            Err(format!("{OF} listed a requiring line with no line id"))
-        );
-    }
-
-    /// A `forms.check` reply with every part the frontier reads.
-    fn whole_reply() -> Value {
-        json!({
-            "findings": [
-                {"kind": "missing", "lines": [{"id": "line-1"}]},
-                {"kind": "rule_unmet", "form": "form-a"}
-            ],
-            "requiring": [{"line": "line-1", "asked": false}],
-            "lines_not_asked": 2
-        })
-    }
-
-    /// A whole reply with `key` given as `value`, or without `key` when `value` is none.
-    fn with(key: &str, value: Option<Value>) -> Value {
-        let mut reply = whole_reply();
-        let parts = reply.as_object_mut().expect("the reply is an object");
-        match value {
-            Some(value) => parts.insert(key.to_owned(), value),
-            None => parts.remove(key),
-        };
-        reply
-    }
-
-    /// `reply` read into a fresh check of form-a revision r1.
-    fn read(reply: &Value) -> Result<FormCheck, String> {
-        let mut read = check(vec![], vec![]);
-        read_check_reply(&mut read, reply).map(|()| read)
-    }
-
-    /// The control: a whole reply is read, its other findings passed over.
-    #[test]
-    fn a_whole_check_reply_is_read() {
-        let got = read(&whole_reply()).expect("a whole reply is read");
-        assert_eq!(
-            got.findings,
-            vec![json!({"kind": "missing", "lines": [{"id": "line-1"}]})]
-        );
-        assert_eq!(
-            got.requiring,
-            vec![json!({"line": "line-1", "asked": false})]
-        );
-        assert_eq!(got.not_asked, 2);
-        let mut empty = whole_reply();
-        empty["findings"] = json!([]);
-        empty["requiring"] = json!([]);
-        empty["lines_not_asked"] = json!(0);
-        assert!(
-            read(&empty).is_ok(),
-            "empty parts that are present are read"
-        );
-    }
-
-    #[test]
-    fn a_check_reply_with_no_findings_list_is_refused() {
-        for findings in [None, Some(json!({})), Some(json!("none"))] {
-            assert_eq!(
-                read(&with("findings", findings)).map(|_| ()),
-                Err(format!("{OF} gave no `findings` list"))
-            );
-        }
-    }
-
-    #[test]
-    fn a_check_reply_with_no_requiring_list_is_refused() {
-        for requiring in [None, Some(json!({"line": "line-1"})), Some(json!(null))] {
-            assert_eq!(
-                read(&with("requiring", requiring)).map(|_| ()),
-                Err(format!("{OF} gave no `requiring` list"))
-            );
-        }
-    }
-
-    #[test]
-    fn a_check_reply_with_no_lines_not_asked_count_is_refused() {
-        for count in [None, Some(json!("2")), Some(json!(-1)), Some(json!(1.5))] {
-            assert_eq!(
-                read(&with("lines_not_asked", count)).map(|_| ()),
-                Err(format!("{OF} gave no `lines_not_asked` count"))
-            );
-        }
-    }
-
-    #[test]
-    fn a_requiring_entry_with_no_asked_flag_is_refused() {
-        for entry in [
-            json!({"line": "line-1"}),
-            json!({"line": "line-1", "asked": "yes"}),
-            json!({"line": "line-1", "asked": null}),
-        ] {
-            let reply = with(
-                "requiring",
-                Some(json!([{"line": "line-1", "asked": true}, entry])),
-            );
-            assert_eq!(
-                read(&reply).map(|_| ()),
-                Err(format!("{OF} listed a requiring line with no `asked` flag"))
-            );
-        }
-    }
-}
+#[path = "frontier_reply_shape_tests.rs"]
+mod reply_shape_tests;

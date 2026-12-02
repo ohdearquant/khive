@@ -1407,6 +1407,42 @@ async fn an_exclusive_field_with_more_values_than_the_cap_is_refused() {
     );
 }
 
+/// A form whose key reads `form:BRANCH-48@exclusive` loads, reads, exports and replays: no
+/// part of the store takes its key or its items' keys for a secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_keyed_branch_48_at_exclusive_loads_and_replays() {
+    let store = Store::new();
+    let mut document = branch_document(2, true);
+    document["form_id"] = json!("BRANCH-48");
+    document["revision"] = json!("exclusive");
+    let loaded = store
+        .call("forms.load", json!({"document": document}))
+        .await;
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    let read = store
+        .call(
+            "forms.neighbourhood",
+            json!({"node": "BRANCH-48@exclusive"}),
+        )
+        .await;
+    assert!(
+        read.to_string().contains("form:BRANCH-48@exclusive"),
+        "{read}"
+    );
+    let exported = store.call("forms.export", json!({})).await;
+    assert!(
+        exported
+            .to_string()
+            .contains("\"form:BRANCH-48@exclusive\""),
+        "{exported}"
+    );
+    let empty = Store::new();
+    empty
+        .call("forms.replay", json!({"document": exported.clone()}))
+        .await;
+    assert_eq!(empty.call("forms.export", json!({})).await, exported);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reused_exclusive_field_links_its_new_values_to_the_old() {
     let store = Store::new();
@@ -1810,6 +1846,105 @@ async fn resolve_orders_every_hit_by_rank_and_names_the_wording_that_matched() {
     assert_eq!(value["matched_by"], "label", "{option}");
     assert_eq!(value["forms"][0]["item"], "By cheque", "{option}");
     assert_eq!(value["forms"][0]["form"], "form:PAY-1@2026-08", "{option}");
+}
+
+fn reference_form(form_id: &str, field: &str, definition: &str, digest: &str) -> Value {
+    json!({
+        "form_id": form_id,
+        "revision": "2026-10",
+        "title": format!("Reference sheet {form_id}"),
+        "source": {"url": format!("https://forms.example/{form_id}.pdf"), "sha256": digest.repeat(64)},
+        "fields": [{"name": field, "definition": definition, "value_type": "identifier"}],
+        "items": [item("Ref", 1, 1, "text", field)]
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_with_a_form_counts_only_the_labels_that_form_prints() {
+    let store = Store::new();
+    for (form_id, field, definition, digest) in [
+        ("REF-A", "payee code", "Code the payee is known by.", "c"),
+        ("REF-B", "claim number", "Number of the claim.", "d"),
+    ] {
+        store
+            .call(
+                "forms.load",
+                json!({"document": reference_form(form_id, field, definition, digest)}),
+            )
+            .await;
+    }
+
+    let open = store.call("forms.resolve", json!({"text": "Ref"})).await;
+    let fields = field_hits(&open);
+    let mut names: Vec<&str> = fields
+        .iter()
+        .map(|hit| hit["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["claim number", "payee code"], "{open}");
+    assert_eq!(open["ambiguous"], true, "{open}");
+    assert!(fields.iter().all(|hit| hit["ambiguous"] == true), "{open}");
+    assert!(open.get("form").is_none(), "{open}");
+
+    for (form, form_id, field) in [
+        ("REF-A", "REF-A", "payee code"),
+        ("REF-B@2026-10", "REF-B", "claim number"),
+    ] {
+        let reply = store
+            .call("forms.resolve", json!({"text": "Ref", "form": form}))
+            .await;
+        let fields = field_hits(&reply);
+        assert_eq!(fields.len(), 1, "{reply}");
+        assert_eq!(fields[0]["name"], field, "{reply}");
+        assert_eq!(fields[0]["matched_by"], "label", "{reply}");
+        assert_eq!(fields[0]["matched_wording"], "Ref", "{reply}");
+        assert_eq!(fields[0]["ambiguous"], false, "{reply}");
+        let forms = fields[0]["forms"].as_array().expect("forms");
+        assert_eq!(forms.len(), 1, "{reply}");
+        assert_eq!(forms[0]["item"], "Ref", "{reply}");
+        assert_eq!(
+            forms[0]["form"],
+            format!("form:{form_id}@2026-10"),
+            "{reply}"
+        );
+        assert_eq!(reply["ambiguous"], false, "{reply}");
+        assert_eq!(reply["form"]["form_id"], form_id, "{reply}");
+    }
+
+    let named = store
+        .call(
+            "forms.resolve",
+            json!({"text": "claim number", "form": "REF-A"}),
+        )
+        .await;
+    let fields = field_hits(&named);
+    assert_eq!(fields.len(), 1, "a name counts whatever the form: {named}");
+    assert_eq!(fields[0]["matched_by"], "name", "{named}");
+    assert_eq!(
+        fields[0]["forms"],
+        json!([]),
+        "REF-A does not print it: {named}"
+    );
+
+    let form_hits = |reply: &Value| -> usize {
+        reply["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .filter(|hit| hit["type"] == "form")
+            .count()
+    };
+    let open = store.call("forms.resolve", json!({"text": "REF-B"})).await;
+    assert_eq!(form_hits(&open), 1, "{open}");
+    let other = store
+        .call("forms.resolve", json!({"text": "REF-B", "form": "REF-A"}))
+        .await;
+    assert_eq!(form_hits(&other), 0, "{other}");
+
+    let message = store
+        .refused("forms.resolve", json!({"text": "Ref", "form": "REF-Z"}))
+        .await;
+    assert!(message.contains("REF-Z"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

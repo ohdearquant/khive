@@ -125,6 +125,31 @@ pub(super) fn render_list_response(
     })
 }
 
+/// The keys under which the page forms of `list` return their rows: `items`
+/// in offset mode and for proposals, `entities`, `notes` or `edges` in cursor
+/// mode.
+const LIST_ROW_KEYS: [&str; 4] = ["items", "entities", "notes", "edges"];
+
+/// Puts `full_id`, the whole UUID, beside `id` on every row of a `list`
+/// response. Agent presentation shortens `id` and never shortens `full_id`, so
+/// a listed row can be handed to `get`, `update` or `link` as it stands. A row
+/// that already carries `full_id` keeps its own.
+pub(super) fn add_row_full_ids(response: &mut Value) {
+    for key in LIST_ROW_KEYS {
+        let Some(rows) = response.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            if row.contains_key("full_id") {
+                continue;
+            }
+            if let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) {
+                row.insert("full_id".to_string(), Value::String(id));
+            }
+        }
+    }
+}
+
 pub(super) fn add_list_limit_metadata(
     response: &mut Value,
     requested: u32,
@@ -494,6 +519,17 @@ pub(super) fn note_matches_list_filters(
 
 impl KgPack {
     pub(crate) async fn handle_list(
+        &self,
+        token: &NamespaceToken,
+        params: Value,
+        registry: &VerbRegistry,
+    ) -> Result<Value, RuntimeError> {
+        let mut response = self.list_rows(token, params, registry).await?;
+        add_row_full_ids(&mut response);
+        Ok(response)
+    }
+
+    async fn list_rows(
         &self,
         token: &NamespaceToken,
         params: Value,
