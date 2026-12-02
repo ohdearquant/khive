@@ -1678,3 +1678,181 @@ Each arm names the change that must turn it red.
 A.3, A.5, A.8 and A.9 stand, and so do both 2026-10-03 amendments. Item 6 of the 2026-09-14
 amendment stands: this amendment states what "the daemon's own node loop holding a valid ticket"
 means for the commit. No wire behavior changes and Appendix A is not edited.
+
+## Amendment 2026-12-02 -- The registrations hand-off
+
+**Status.** Accepted 2026-12-02 (#7153).
+
+**Why.** The 2026-10-30 amendment has the serve host claim the ingress authority at boot and hand
+each recipient-ingress handle to the loop task it starts. It does not say how a component that an
+embedding host composes, rather than one built into the host, receives its handle, or how such a
+host installs the step that seals a node-addressed send. At khive-oss 25efccfe:
+
+- A host composes components through `ServeRegistrations`
+  (`crates/khive-mcp/src/serve/channel_registration.rs:17`): channels, residents, configuration
+  validators and custom send routes. A resident's start function receives the host context and the
+  channel registry and nothing else (`crates/khive-mcp/src/components.rs:108-160`).
+- The comm pack holds a node send route only through `CommPack::with_node_route`
+  (`crates/khive-pack-comm/src/pack.rs:143`), which no code outside tests calls; the pack factory
+  builds `CommPack::new` with no route (`pack.rs:457`).
+- `ChannelSendRoutes::register` refuses every built-in address kind, `khive1` included, in any
+  letter case (`crates/khive-runtime/src/channel_send.rs:17-33`, `:98-102`).
+- The verified-recipient ingest takes its content as a type the crate does not export
+  (`crates/khive-runtime/src/comm_recipient.rs:141`, `:158`), and a secret-gate refusal of that
+  content returns an error and commits nothing (`comm_recipient.rs:269-271`, `:300`), so a
+  delivery refused that way is handed out again without end.
+- `claim_ingress_authority`, as item 2 of the 2026-10-30 amendment specifies it, is a public method
+  on a runtime, and every pack holds its runtime.
+
+So a node client composed into a khive-mcp host can neither ingest nor send, and nothing yet stops
+a pack from claiming the authority before the host does.
+
+### What changes
+
+1. **The authority is out of a pack's reach.** Both pack-loading paths,
+   `PackRegistry::register_packs` and the shared body behind `register_packs_with_runtimes`
+   (`crates/khive-runtime/src/pack/loading.rs:302`, `:454`), claim the ingress authority of every
+   runtime they hand to a pack factory before the first factory runs, and drop it; a runtime whose
+   authority is already claimed is skipped. A claim succeeds once per runtime instance, so a
+   dropped claim leaves that instance without an ingress authority for its lifetime.
+   `run_with_registrations` claims first, after runtime construction and before pack loading, on
+   every runtime an ingress registration acts on, and keeps each value. On a single-backend boot
+   that is the one runtime; on a multi-backend boot it is the per-pack runtime the comm pack is
+   bound to, taken from the same runtimes map the loading path receives, so the claim lands on the
+   runtime that change 7 and acceptance arm 7 name. Every other boot path (one-shot commands, the local fallback of `kkernel exec`,
+   and the multi-backend path of `kkernel mcp`, which takes no registrations) leaves its runtimes
+   unable to ingest without a change of its own. Composition-root code that builds a comm pack
+   outside both loading paths is inside the trust boundary of item 7 of the 2026-10-30 amendment.
+2. **A resident receives its handle by value at each start.**
+   `ResidentComponentRegistration::with_recipient_ingress(name, kind, slug, enrollment, start)`
+   registers a resident that ingests for one exact `(kind, slug)`.
+   - `enrollment` is a pure function over the opaque configuration value the component's validator
+     receives (`register_config_validator`). It returns the enrolled recipient only: realm, agent
+     identifier, device identifier and recipient key epoch. `RecipientEnrollment` has no other
+     field.
+   - The host supplies the rest of the registration from what it resolved at boot: the bound actor
+     is the host's resolved actor (the value `HostContext::actor` reports) and the write namespace
+     is its resolved write namespace (`HostContext::namespace`). Neither is an input of the
+     component. A host with no resolved actor registers nothing and does not start the resident.
+     No consumer in view needs an actor other than the host's; one that does needs its own
+     amendment naming who authorizes that actor.
+   - Before every start, the first and each supervised restart, the host calls
+     `register_recipient_ingress` under its held authority and passes the new `RecipientIngress` to
+     the start function as its third argument, by value. Each start is therefore a new
+     registration, and a handle left from an earlier start refuses (item 6 of the 2026-10-30
+     amendment). When the resident stops for good, or the daemon shuts down, the host unregisters
+     the `(kind, slug)`.
+   - If the validator rejects the entry, or `enrollment` returns an error, the host registers
+     nothing and the resident does not start. The failure is permanent for that resident: its
+     health row records it with the reason, one error line names the resident, the `(kind, slug)`
+     and the reason, and the daemon keeps serving. The host runs `enrollment` over the
+     configuration value it holds at that start; a changed entry reaches a handle only through a
+     later start, which is a new registration, and never by altering a live handle.
+   - `HostContext` is unchanged and holds no handle. Two residents asking for one `(kind, slug)` are
+     refused at registration. Only daemon boots start residents, so stdio and demand boots mint no
+     handle.
+3. **The inbound content is a public value without identity.** `VerifiedInboundContent` and
+   `DeclaredMessageKind` become public, with public constructors for a message (body, optional
+   subject, optional declared kind, optional parent message, optional correlation, sent time) and
+   for a quarantine (reason, optional parsed plaintext). The type keeps no sender, recipient,
+   namespace or actor field, so a value built anywhere commits nothing without a handle; the handle
+   is the boundary, as item 4 of the 2026-10-30 amendment says of the ticket. The ingest does not
+   take a channel envelope and parse it instead: that would move the adapter's metadata conventions
+   into the runtime and protect nothing more, since the envelope is built by the same caller.
+4. **A deterministic refusal settles once.** When the secret gate refuses the content, the subject
+   or the derived message properties of a delivery, the ingest commits it as quarantined with reason
+   `invalid_message`, with no parsed plaintext and with the delivery item (the sealed object) kept,
+   and the delivery is acknowledged like any committed one. Redelivery of the same item is then
+   answered from its durable claim (A.8, Replay identity), so the hub stops handing it out.
+   Retryable storage errors still commit nothing.
+5. **The node send route has one installer.** `NodeSendRoute` and its request, refusal and future
+   types move to `khive_runtime::channel_send`; `khive_pack_comm::node_route` re-exports them.
+   - `ServeRegistrations::install_node_send_route(route)` is the only installer, accepted once per
+     boot and refused the second time. It reaches the runtime configuration before runtime
+     construction, as custom send routes do.
+   - The configuration holds the route in a slot with no public accessor. `RuntimeConfig` stays
+     `Clone`; a clone shares the same route, as it shares custom send route callbacks today, which
+     is how the per-pack runtimes of a multi-backend boot receive it. The slot's `Debug` output
+     says only whether a route is installed, the slot is not serialized, and it is not part of the
+     configuration identity a host and its daemon compare (`config_id`).
+   - The comm pack reaches the route through one runtime method that seals a send request and takes
+     the namespace token of the send it belongs to; a request whose namespace differs from the
+     token's is refused. Holding the runtime therefore grants nothing beyond what a `comm.send` in
+     that namespace already grants. `CommPack::with_node_route` is retired.
+   - No verb, wire argument, request-time configuration read or pack can install, read or replace
+     the route.
+6. **`khive1` stays reserved for every custom route.** `register_send_route` keeps refusing
+   `khive1` in every letter case, the node client's own registration included. A custom route owns
+   persistence and replay, and the comm handler writes nothing after it. A node-addressed send keeps
+   the handler's own sequence: the refusal before any write, the logical message identifier chosen
+   before the write, the sealed envelope stored as the sender transport row beside the outbound
+   note, and the replay identity of A.8. The node send route only seals. It is the seal step of a
+   built-in address kind, which the runtime owns as it owns the handler's write, and it is not the
+   removed node client: address parsing, recipient pins, the key facility and the transport stay
+   with the hosted service and are reached through the trait.
+7. **Process-local callbacks, and the loud refusal.** An installed node send route and a resident
+   with ingress are process-local callbacks, like validators and custom send routes. The
+   local-dispatch rule covers them: a host carrying either must be the daemon, or select local
+   dispatch with `KHIVE_NO_DAEMON=1`. `serve_server_with_registrations` given a prebuilt server
+   refuses both before serving and names `run_with_registrations`, as it refuses validators and
+   custom send routes today; the prebuilt runtimes' authority was dropped at pack loading, so
+   nothing there could mint a handle. On a multi-backend boot through `run_with_registrations`, the
+   route and every ingress registration act on the runtime the comm pack is bound to, which is its
+   per-pack runtime when comm sits on a secondary backend.
+8. **Where the 2026-10-30 node-adapter clauses now apply.** Item 5 and acceptance arm 4 of the
+   2026-10-30 amendment name `khive-channel-node` in this repository; the crate left with pull
+   request 6333. The one-mint-site fence lives with the node client in the hosted service's
+   repository. The arms here and the runtime arms of 2026-10-30 use a stand-in adapter, and no test
+   in this repository implements that amendment's arm 4.
+9. **Issue 3537's expected result, restated** as the 2026-10-30 Consequences promised. An inbound
+   delivery commits only through `ingest_verified_recipient`, under a handle the host minted at
+   registration, with the recipient, the actor and the write namespace taken from that handle. A
+   stale or foreign handle commits nothing. No pack, verb, wire argument or namespace token can
+   obtain a handle or the authority. A delivery the secret gate refuses settles once as a
+   quarantine. The change that implements items 1 to 7 of the 2026-10-30 amendment together with
+   changes 1 to 4 here closes the issue, shown by that amendment's arms 1, 2, 3 and 5 with a
+   stand-in adapter and by arms 1 to 4 below.
+
+### Acceptance
+
+Each arm names the change that must turn it red. Every arm uses a stand-in component and no
+transport code.
+
+1. **Pack-loaded runtimes cannot claim.** After `register_packs` or `register_packs_with_runtimes`,
+   `claim_ingress_authority` on any runtime handed to a factory is refused, and a claim the host
+   took before loading still registers. Removing the claim from either loading path turns its case
+   red.
+2. **The resident's handle.** A stand-in resident registered with ingress, started by a daemon
+   host, commits one note in the host's resolved write namespace under the host's resolved actor.
+   After a supervised restart the first start's handle refuses and the new one commits. After
+   shutdown every ingest for the `(kind, slug)` is refused. Compile-fail doctests show that
+   `RecipientIngress` is neither `Clone` nor constructible outside the runtime, and a test that
+   reads the `HostContext` definition asserts it names no ingress type. Passing the handle through
+   `HostContext`, or reusing one registration across starts, turns this red.
+3. **Namespace and actor come from the host.** The enrollment's return type has no actor or
+   namespace field; a configuration value naming a namespace changes nothing, and the note is
+   written in the host's resolved namespace. A host with no resolved actor starts no resident and
+   registers nothing. An enrollment error, or a validator rejection, leaves the resident unstarted
+   with its health row failed while the daemon answers requests. Taking the namespace or the actor
+   from the enrollment turns this red.
+4. **Content and the deterministic refusal.** A message built through the public constructors
+   commits under a handle and is refused without one. A delivery whose body carries a value the
+   secret gate refuses commits one quarantine with reason `invalid_message` and no plaintext, is
+   acknowledged, and its redelivery commits nothing new. Returning the refusal as an error again
+   turns this red.
+5. **The send route.** A stand-in route installed through `install_node_send_route` serves
+   `comm.send` to a `khive1:` address on a served host, and the sender transport row is written.
+   A second install, `register_send_route` for `khive1` and for `KHIVE1`, a non-daemon host without
+   `KHIVE_NO_DAEMON=1`, and a prebuilt server given either callback each refuse.
+6. **The route is not configuration a pack can read.** From a pack holding only its runtime, no
+   accessor returns or replaces the route (compile-fail doctests); the seal method refuses a request
+   whose namespace differs from its token's; the `Debug` output of a configuration carrying the
+   route names no route type; installing a route leaves `config_id` unchanged. Exposing the slot,
+   or dropping the namespace check, turns its case red.
+7. **Multi-backend.** On a two-backend boot with comm on the secondary, the route and the handle
+   both act on the secondary's runtime.
+
+### What stands
+
+The 2026-10-30 amendment stands, with change 8 above saying where its item 5 and acceptance arm 4
+now apply. A.3, A.5, A.8 and A.9 stand. No wire behavior changes and Appendix A is not edited.
