@@ -62,6 +62,7 @@ pub(crate) const MESSAGE_PROJECTION_FIELDS: &[&str] = &[
     "origin",
     "trust",
     "labels",
+    "tags",
 ];
 
 pub(crate) fn validate_message_projection_fields(
