@@ -30,12 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel's `(kind, slug)`, enrolled recipient, actor and write namespace. Unregistering, registering
   again, or another runtime instance ends a handle, and a stale handle commits nothing. A message
   the secret gate refuses is committed once as quarantined (`invalid_message`) with no plaintext.
-- The serve host claims the comm runtime's recipient-ingress authority before it loads packs, and
-  `ResidentComponentRegistration::with_recipient_ingress` starts a resident that commits inbound
-  deliveries for one channel. Before each run the host registers the channel's `(kind, slug)` and
-  enrolled recipient with the server's actor and default namespace, hands the run a
-  `RecipientIngressRun`, and ends the registration when the run returns. Two residents for one
-  channel are refused at boot; a server without the comm pack or a resolved actor refuses the start.
+- `ResidentComponentRegistration::with_recipient_ingress` starts a resident that commits inbound
+  deliveries for one channel. A boot through `run_with_registrations` that registers such a resident
+  claims the recipient-ingress authority, before it loads packs, on the runtime the comm pack is
+  bound to; no other boot holds it, and `serve_server_with_registrations` refuses the resident.
+  Before every start, the first and each restart, the host validates the component's configuration
+  value, runs the resident's enrollment function on it, and registers the channel's `(kind, slug)`
+  with the enrolled recipient, the host's actor and its default namespace. The start receives the
+  new `RecipientIngress` handle and a handle from an earlier start commits nothing; the resident
+  commits through `KhiveMcpServer::recipient_ingress_runtime`. The registration ends when the
+  resident stops for good or the daemon shuts down. A start the host refuses leaves the resident
+  permanently failed with a reason naming it and its channel. Two residents for one channel are
+  refused at boot, and a host carrying such a resident must be the daemon or dispatch locally.
 
 ### Changed
 

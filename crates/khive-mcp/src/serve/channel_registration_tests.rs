@@ -1463,3 +1463,129 @@ async fn configured_resident_uses_shared_channel_and_actual_comm_route_then_stop
         "the core must not append a legacy message after the custom transport-only result"
     );
 }
+
+struct IngressCaptureTransport {
+    held: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl crate::transport::Transport for IngressCaptureTransport {
+    fn name(&self) -> &'static str {
+        "ingress-capture"
+    }
+    fn about(&self) -> &'static str {
+        "Local recipient-ingress fixture"
+    }
+    async fn serve(
+        &self,
+        server: crate::server::KhiveMcpServer,
+        _: &crate::transport::ServeOptions,
+    ) -> anyhow::Result<()> {
+        self.held
+            .lock()
+            .unwrap()
+            .push(server.recipient_ingress_runtime().is_some());
+        Ok(())
+    }
+}
+
+fn plain_resident() -> crate::components::ResidentComponentRegistration {
+    crate::components::ResidentComponentRegistration::new("plain-resident", |_, _| {
+        Box::pin(async { Ok(()) })
+    })
+}
+
+fn ingress_resident() -> crate::components::ResidentComponentRegistration {
+    crate::components::ResidentComponentRegistration::with_recipient_ingress(
+        "ingress-resident",
+        "fixture",
+        "device",
+        |_| {
+            Err(khive_runtime::RuntimeError::InvalidInput(
+                "no enrolled recipient".into(),
+            ))
+        },
+        |_, _, _| Box::pin(async { Ok(()) }),
+    )
+}
+
+/// A boot claims the recipient-ingress authority only for a resident with
+/// recipient ingress, on the single- and the multi-backend build alike.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn only_a_boot_with_an_ingress_resident_holds_the_ingress_authority() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+    // A resident with recipient ingress is a process-local callback. This runs
+    // in the private child process started above, so the variable reaches no
+    // other test.
+    std::env::set_var("KHIVE_NO_DAEMON", "1");
+    let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for multi in [false, true] {
+        for ingress in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("config.toml");
+            let topology = if multi {
+                "[[backends]]\nname='main'\nkind='memory'\n[[backends]]\nname='secondary'\nkind='memory'\n[packs.comm]\nbackend='secondary'\nno_embed=true\n"
+            } else {
+                ""
+            };
+            std::fs::write(&path, topology).unwrap();
+            let memory = std::path::Path::new(":memory:");
+            let mut args = config_args(&path, (!multi).then_some(memory), true);
+            args.transport = Some("ingress-capture".into());
+            let mut registrations = ServeRegistrations::new();
+            registrations
+                .register_resident(if ingress {
+                    ingress_resident()
+                } else {
+                    plain_resident()
+                })
+                .unwrap();
+            let mut transports = crate::transport::TransportRegistry::new();
+            transports.register(Box::new(IngressCaptureTransport { held: held.clone() }));
+            super::run_with_registrations(args, &transports, registrations)
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(*held.lock().unwrap(), [false, true, false, true]);
+}
+
+#[test]
+#[serial_test::serial(config_ledger)]
+fn an_ingress_resident_requires_construction_and_local_dispatch() {
+    let mut registrations = ServeRegistrations::new();
+    registrations.register_resident(plain_resident()).unwrap();
+    assert!(!registrations.has_recipient_ingress());
+    assert!(registrations.require_prebuilt_compatible().is_ok());
+    #[cfg(unix)]
+    {
+        use clap::Parser;
+        assert!(registrations
+            .require_local_dispatch(&crate::args::Args::parse_from(["mcp"]), false)
+            .is_ok());
+    }
+    registrations.register_resident(ingress_resident()).unwrap();
+    assert!(registrations.has_recipient_ingress());
+    let refused = registrations
+        .require_prebuilt_compatible()
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("run_with_registrations"), "{refused}");
+    #[cfg(unix)]
+    {
+        use clap::Parser;
+        let stdio = crate::args::Args::parse_from(["mcp"]);
+        let forwarded = registrations
+            .require_local_dispatch(&stdio, false)
+            .unwrap_err()
+            .to_string();
+        assert!(forwarded.contains("recipient ingress"), "{forwarded}");
+        assert!(registrations.require_local_dispatch(&stdio, true).is_ok());
+        assert!(registrations
+            .require_local_dispatch(&crate::args::Args::parse_from(["mcp", "--daemon"]), false)
+            .is_ok());
+    }
+}

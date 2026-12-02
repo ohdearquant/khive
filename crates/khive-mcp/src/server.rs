@@ -268,8 +268,10 @@ impl KhiveMcpServer {
         }
     }
 
-    /// Attach the recipient-ingress authority the multi-backend boot claimed
-    /// on the comm runtime before it loaded packs.
+    /// Attach the recipient-ingress authority this boot claimed, before it
+    /// loaded packs, on the runtime the comm pack is bound to.
+    /// `run_with_registrations` claims it only for a resident with recipient
+    /// ingress; every other build holds none.
     pub(crate) fn with_recipient_ingress(
         mut self,
         host: Option<Arc<crate::components::RecipientIngressHost>>,
@@ -282,6 +284,15 @@ impl KhiveMcpServer {
         &self,
     ) -> Option<Arc<crate::components::RecipientIngressHost>> {
         self.recipient_ingress.clone()
+    }
+
+    /// The runtime a resident with recipient ingress commits through: the one
+    /// the comm pack is bound to, on which this server holds the ingress
+    /// authority. `None` when it holds none.
+    pub fn recipient_ingress_runtime(&self) -> Option<KhiveRuntime> {
+        self.recipient_ingress
+            .as_ref()
+            .map(|host| host.runtime().clone())
     }
 
     /// Attach the default-backend `KhiveRuntime` (see the `runtime` field docs

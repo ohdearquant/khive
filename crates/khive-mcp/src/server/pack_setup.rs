@@ -41,12 +41,6 @@ impl KhiveMcpServer {
                     runtime: runtime.clone(),
                 })?;
         }
-        // Claimed before pack loading seals the runtime, so no pack can hold it.
-        let recipient_ingress = if packs.iter().any(|pack| pack == "comm") {
-            crate::components::RecipientIngressHost::claim(&runtime)
-        } else {
-            None
-        };
         if let Err(load_err) = PackRegistry::register_packs(packs, runtime.clone(), &mut builder) {
             let failure = match load_err {
                 PackLoadError::UnknownPack(name) => PackRegFailure::UnknownPack(name),
@@ -158,7 +152,7 @@ impl KhiveMcpServer {
             runtime: Some(runtime),
             #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
             channel_loop_admission,
-            recipient_ingress,
+            recipient_ingress: None,
         })
     }
 }

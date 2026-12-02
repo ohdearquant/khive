@@ -240,9 +240,10 @@ pub async fn serve_server(
 ///
 /// Exact builtin/caller `(kind, slug)` collisions refuse before background tasks start.
 /// Registration does not itself poll a caller channel; its host owns that drive.
-/// Bundles with validators or send routes refuse here: use [`run_with_registrations`]
-/// to install them before construction. Independently built hosts may configure `RuntimeConfig`
-/// before building and pass only channels/residents to this entrypoint. On Unix, a server whose
+/// Bundles with validators, send routes, or residents with recipient ingress refuse here: use
+/// [`run_with_registrations`], which installs the first two before construction and claims the
+/// recipient-ingress authority for the third before packs load. Independently built hosts may configure `RuntimeConfig`
+/// before building and pass only channels and plain residents to this entrypoint. On Unix, a server whose
 /// runtime carries validators or send routes must be the daemon or select local dispatch with
 /// `KHIVE_NO_DAEMON=1`, as on [`run_with_registrations`].
 pub async fn serve_server_with_registrations(
@@ -471,16 +472,14 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         builder.with_runtime_event_store(&default_runtime)?;
     }
 
-    // Claimed before pack loading seals the comm runtime, so no pack can hold it.
-    let recipient_ingress = if pack_names.iter().any(|pack| pack == "comm") {
-        crate::components::RecipientIngressHost::claim(
-            per_pack_runtimes_local
-                .get("comm")
-                .unwrap_or(&default_runtime),
-        )
-    } else {
-        None
-    };
+    // Claimed before pack loading seals the comm runtime, so no pack can hold
+    // it. Only `run_with_registrations` keeps it, and only for a resident with
+    // recipient ingress; every other build drops it.
+    let recipient_ingress = crate::components::RecipientIngressHost::claim(
+        per_pack_runtimes_local
+            .get("comm")
+            .unwrap_or(&default_runtime),
+    );
     khive_runtime::PackRegistry::register_packs_with_runtimes(
         pack_names,
         &per_pack_runtimes_local,
