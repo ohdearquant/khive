@@ -233,6 +233,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("telemetry.emit", OperationAccess::Write),
     ("telemetry.read", OperationAccess::Read),
     ("tool.check", OperationAccess::Read),
+    ("tool.correct_source", OperationAccess::Write),
     ("tool.deny", OperationAccess::Write),
     ("tool.describe", OperationAccess::Read),
     ("tool.grant", OperationAccess::Write),
@@ -261,7 +262,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
 
 #[test]
 fn proposal_cleanup_revision_preserves_every_existing_classification() {
-    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v41");
+    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v42");
     assert_eq!(CLASSIFIED_OPERATIONS, EXPECTED);
     for &(name, access) in EXPECTED {
         assert_eq!(classify_operation(name), Some(access), "{name}");

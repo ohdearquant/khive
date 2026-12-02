@@ -19,7 +19,7 @@ fn owned_registry(entity: Entity, token: &NamespaceToken) -> Result<Entity, Runt
     Ok(entity)
 }
 
-async fn resolve_owned(
+pub(super) async fn resolve_owned(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
     reference: &str,

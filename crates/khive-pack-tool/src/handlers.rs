@@ -25,7 +25,9 @@ use crate::vocab::{
 };
 use crate::RegistryPin;
 
+mod correct_source;
 mod unregister;
+pub(crate) use correct_source::correct_source;
 pub(crate) use unregister::unregister;
 
 #[cfg(test)]
@@ -37,6 +39,10 @@ tokio::task_local! {
         std::sync::Arc<tokio::sync::Notify>,
     );
     static BEFORE_REGISTRATION_REINDEX: (
+        std::sync::Arc<tokio::sync::Barrier>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+    static BEFORE_SOURCE_CORRECTION: (
         std::sync::Arc<tokio::sync::Barrier>,
         std::sync::Arc<tokio::sync::Notify>,
     );
@@ -435,6 +441,7 @@ fn registration_changed_event(
     token: &NamespaceToken,
     existing: &Entity,
     patch: &EntityPatch,
+    verb: &str,
 ) -> Result<Option<khive_storage::Event>, RuntimeError> {
     let before = RegistryPin::from_entity(existing)?;
     let mut inputs = crate::pin::registry_policy_inputs(existing);
@@ -456,14 +463,14 @@ fn registration_changed_event(
     let event = khive_runtime::EventAttribution::from_token(token).stamp(
         khive_storage::Event::new(
             token.namespace().as_str(),
-            "tool.register",
+            verb,
             khive_types::EventKind::ToolRegistrationChanged,
             khive_types::SubstrateKind::Event,
             "",
         )
         .with_target(existing.id),
     );
-    khive_runtime::secret_gate::check_at(&event.actor, "tool.register", "actor")?;
+    khive_runtime::secret_gate::check_at(&event.actor, verb, "actor")?;
     let payload = khive_types::ToolRegistrationChangedPayload {
         actor: event.actor.clone(),
         id: existing.id.to_string(),
@@ -505,8 +512,13 @@ fn validate_registration_correction(
             (true, false) => "source",
             _ => "kind",
         };
+        let in_place = if source_changed {
+            ", or correct the source in place with tool.correct_source"
+        } else {
+            ""
+        };
         return Err(RuntimeError::InvalidInput(format!(
-            "cannot change {changed} on an existing registration; register a different source or kind under a new name"
+            "cannot change {changed} on an existing registration; register a different source or kind under a new name{in_place}"
         )));
     }
     for (field, order) in [("side_effect", SIDE_EFFECTS), ("trust", TRUST_ORIGINS)] {
@@ -704,7 +716,8 @@ async fn register_with_updates(
                 || patch.tags.is_some()
             {
                 validate_registration_correction(&entity, &patch)?;
-                let required_event = registration_changed_event(token, &entity, &patch)?;
+                let required_event =
+                    registration_changed_event(token, &entity, &patch, "tool.register")?;
                 #[cfg(test)]
                 if let Ok((ready, resume)) = BEFORE_REGISTRATION_UPDATE.try_with(Clone::clone) {
                     ready.wait().await;

@@ -4023,7 +4023,7 @@ request(ops="blob.commit(upload_id=\"<32-char-hex>\")")
 - [ADR-016: request DSL](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-016-request-dsl.md)
 - [ADR-002: Closed Edge Ontology](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-002-edge-ontology.md)
 
-## `tool` pack — 15 verbs
+## `tool` pack — 16 verbs
 
 Registry objects are `project` entities typed `tool`, `skill`, `plugin` or `verb`, tagged
 `tool-registry`; capabilities are `concept` entities typed `capability` joined by `implements` edges
@@ -4110,3 +4110,20 @@ the retirement fields `deleted_at` and `deleted_by`. `tool.policies` continues t
 row; `tool.check` excludes it while retaining its normal grant, live-policy, then default precedence. If no live
 rule has those exact labels, including on a repeated deletion, the call refuses with a not-found
 error. See [ADR-180 Amendment 3](../adr/ADR-180-tool-pack.md#amendment-3-2026-09-11-a-policy-is-correctable-and-a-correction-that-changes-nothing-is-refused).
+
+### `tool.correct_source` — Commissive
+
+`tool.correct_source(tool, source, namespace)` changes the `source` of a registration in the request's
+namespace in place and keeps its id, name, kind and every other field. Only an active grant on
+`tool.correct_source` for the caller admits it; a policy `allow` does not. It refuses any other argument, a
+retired row, a row with no stored source, a source whose scheme (the text before the first `:`) differs
+from the stored one, and a row that declares `network`, `executable_digest` or `program`. Each of those
+is registered under a new name instead. An equal source returns `unchanged: true` and writes nothing.
+
+One transaction writes the new source, retires every live `allow` policy in the namespace whose tool
+label contains no `*` and equals the row's name, and appends one `tool_registration_changed` and one
+`tool_source_corrected` event. `ask` and `deny` rules stay live, and grants pinned to the old definition
+stop matching. The result carries `id`, `full_id`, `updated`, `unchanged`, `source_before`,
+`source_after`, `policies_retired` (each rule's `id`, `actor`, `decision` and `scope`; `scope` is `null`
+because policies carry none), `grants_inactive` (grants in the namespace still pinned to the old
+definition) and `post_commit_degradations`. See [ADR-180 Amendment 13](../adr/ADR-180-tool-pack.md).
