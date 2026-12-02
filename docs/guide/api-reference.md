@@ -1795,27 +1795,27 @@ Recall memory notes with decay-aware hybrid ranking. Each hit carries resolved
 (read-model) values — `memory_type` defaults to `episodic` when unset; `salience` and
 `decay_factor` reflect the effective defaults used for ranking.
 
-| Param               | Type            | Required | Notes                                                                   |
-| ------------------- | --------------- | -------- | ----------------------------------------------------------------------- |
-| `query`             | string          | yes      | Semantic recall query.                                                  |
-| `limit`             | integer         | no       | Default 10.                                                             |
-| `top_k`             | integer         | no       | Overrides `limit` (max 100).                                            |
-| `min_score`         | number          | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.     |
-| `score_floor`       | number          | no       | Alias for `min_score`.                                                  |
-| `min_salience`      | number          | no       | Salience floor.                                                         |
-| `memory_type`       | string          | no       | Filter to this type.                                                    |
-| `fusion_strategy`   | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`.              |
-| `embedding_model`   | string          | no       | Registered model name; defaults to pack config.                         |
-| `include_breakdown` | bool            | no       | Include per-component score breakdown; see below.                       |
-| `include_timings`   | bool            | no       | Return per-stage retrieval timings; see below.                          |
-| `entity_names`      | array           | no       | Names to boost; matches get a 1.3x multiplier.                          |
-| `full_content`      | bool            | no       | Default true; false truncates content to 200 chars.                     |
-| `tags`              | array           | no       | Filter by `properties.tags`.                                            |
-| `tag_mode`          | string          | no       | `any` (default, OR) or `all` (AND).                                     |
-| `prefer_tags`       | array           | no       | Memories with any of these tags rank first; others fill the rest.       |
-| `namespace`         | string          | no       | Exact-match read scope; absent uses the caller's visible namespace set. |
-| `label`             | string          | no       | Caller tag stored on the `RecallExecuted` event; see below.             |
-| `fields`            | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows. |
+| Param               | Type            | Required | Notes                                                                                                                              |
+| ------------------- | --------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `query`             | string          | yes      | Semantic recall query.                                                                                                             |
+| `limit`             | integer         | no       | Default 10.                                                                                                                        |
+| `top_k`             | integer         | no       | Overrides `limit` (max 100).                                                                                                       |
+| `min_score`         | number          | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.                                                                |
+| `score_floor`       | number          | no       | Alias for `min_score`.                                                                                                             |
+| `min_salience`      | number          | no       | Salience floor.                                                                                                                    |
+| `memory_type`       | string          | no       | Filter to this type.                                                                                                               |
+| `fusion_strategy`   | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`. Omitted: `[memory] fusion_strategy` from the config if set, else `rrf`. |
+| `embedding_model`   | string          | no       | Registered model name; defaults to pack config.                                                                                    |
+| `include_breakdown` | bool            | no       | Include per-component score breakdown; see below.                                                                                  |
+| `include_timings`   | bool            | no       | Return per-stage retrieval timings; see below.                                                                                     |
+| `entity_names`      | array           | no       | Names to boost; matches get a 1.3x multiplier.                                                                                     |
+| `full_content`      | bool            | no       | Default true; false truncates content to 200 chars.                                                                                |
+| `tags`              | array           | no       | Filter by `properties.tags`.                                                                                                       |
+| `tag_mode`          | string          | no       | `any` (default, OR) or `all` (AND).                                                                                                |
+| `prefer_tags`       | array           | no       | Memories with any of these tags rank first; others fill the rest.                                                                  |
+| `namespace`         | string          | no       | Exact-match read scope; absent uses the caller's visible namespace set.                                                            |
+| `label`             | string          | no       | Caller tag stored on the `RecallExecuted` event; see below.                                                                        |
+| `fields`            | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.                                                            |
 
 `fields` selects from the [closed recall field list](../../crates/khive-pack-memory/docs/api/recall-pipeline.md#row-projection-and-presentation).
 Projection preserves actual row diagnostics `degraded`, `degraded_reason` and

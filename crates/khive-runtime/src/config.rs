@@ -602,6 +602,9 @@ pub struct RuntimeConfig {
     pub blob: crate::engine_config::BlobSectionConfig,
     /// `[knowledge]` policy: the directories `knowledge.import` may read.
     pub knowledge: crate::engine_config::KnowledgeSectionConfig,
+    /// `[memory]` policy: the fusion strategy `memory.recall` uses when a request
+    /// names none.
+    pub memory: crate::engine_config::MemorySectionConfig,
     /// `[git_digest]` policy: the sources `git.digest` may read.
     pub git_digest: crate::engine_config::GitDigestSectionConfig,
     /// `[code_ingest]` policy: the directories `code.ingest` may use.
@@ -763,6 +766,7 @@ impl Default for RuntimeConfig {
                     .unwrap_or(false),
             },
             knowledge: crate::engine_config::KnowledgeSectionConfig::default(),
+            memory: crate::engine_config::MemorySectionConfig::default(),
             git_digest: crate::engine_config::GitDigestSectionConfig::default(),
             code_ingest: crate::engine_config::CodeIngestSectionConfig::default(),
             exec: crate::engine_config::ExecSectionConfig::default(),
@@ -1335,6 +1339,7 @@ pub fn runtime_config_from_khive_config(
         file_transfers: khive_cfg.blob.file_transfers || base.blob.file_transfers,
     };
     let knowledge = khive_cfg.knowledge.clone();
+    let memory = khive_cfg.memory.clone();
     let git_digest = khive_cfg.git_digest.clone();
     let code_ingest = khive_cfg.code_ingest.clone();
     let exec = khive_cfg.exec.clone();
@@ -1380,6 +1385,7 @@ pub fn runtime_config_from_khive_config(
             git_write,
             blob,
             knowledge,
+            memory,
             git_digest,
             code_ingest,
             exec,
@@ -1426,6 +1432,7 @@ pub fn runtime_config_from_khive_config(
         git_write,
         blob,
         knowledge,
+        memory,
         git_digest,
         code_ingest,
         exec,

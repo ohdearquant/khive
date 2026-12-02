@@ -200,3 +200,32 @@ fn code_ingest_roots_distinguish_daemon_identity_without_changing_the_empty_iden
         "different roots cannot share a warm daemon"
     );
 }
+
+#[test]
+#[serial_test::serial(blob_transfer_environment)]
+fn memory_fusion_strategy_distinguishes_daemon_identity_without_changing_the_unset_identity() {
+    let _environment = TransferEnvironment::unset();
+    let base = base_config();
+    let unset = runtime_config_from_khive_config(&KhiveConfig::default(), base.clone());
+    let vector: KhiveConfig =
+        toml::from_str("[memory]\nfusion_strategy = \"vector_only\"\n").unwrap();
+    let keyword: KhiveConfig =
+        toml::from_str("[memory]\nfusion_strategy = \"keyword_only\"\n").unwrap();
+    let unset_id = compute_config_id(&unset, None);
+    assert_eq!(
+        unset_id,
+        transfer_disabled_identity(&unset),
+        "a host with no configured strategy keeps its established identity"
+    );
+    let vector_id = compute_config_id(
+        &runtime_config_from_khive_config(&vector, base.clone()),
+        None,
+    );
+    let keyword_id = compute_config_id(&runtime_config_from_khive_config(&keyword, base), None);
+    assert!(vector_id.starts_with(&format!("{unset_id};memory_fusion_strategy=")));
+    assert!(keyword_id.starts_with(&format!("{unset_id};memory_fusion_strategy=")));
+    assert_ne!(
+        vector_id, keyword_id,
+        "different recall defaults cannot share a warm daemon"
+    );
+}

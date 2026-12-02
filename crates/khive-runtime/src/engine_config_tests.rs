@@ -3325,3 +3325,29 @@ fn code_ingest_roots_parse_closed_and_absolute() {
     let error = relative.validate().expect_err("a relative root is refused");
     assert!(error.to_string().contains("code_ingest.roots"), "{error}");
 }
+
+#[test]
+fn memory_fusion_strategy_parses_closed_and_refuses_an_unknown_name() {
+    for name in ["rrf", "weighted", "union", "vector_only", "keyword_only"] {
+        let parsed: KhiveConfig =
+            toml::from_str(&format!("[memory]\nfusion_strategy = \"{name}\"\n")).unwrap();
+        parsed.validate().expect("a known strategy validates");
+        assert_eq!(parsed.memory.fusion_strategy.as_deref(), Some(name));
+    }
+    assert!(KhiveConfig::default().memory.fusion_strategy.is_none());
+    KhiveConfig::default()
+        .validate()
+        .expect("no [memory] section validates");
+
+    assert!(toml::from_str::<KhiveConfig>("[memory]\nfusion = \"rrf\"\n").is_err());
+
+    let unknown: KhiveConfig =
+        toml::from_str("[memory]\nfusion_strategy = \"zz-unknown-name\"\n").unwrap();
+    let text = unknown
+        .validate()
+        .expect_err("an unknown strategy is refused")
+        .to_string();
+    assert!(text.contains("memory.fusion_strategy"), "{text}");
+    assert!(text.contains("keyword_only"), "{text}");
+    assert!(!text.contains("zz-unknown-name"), "{text}");
+}
