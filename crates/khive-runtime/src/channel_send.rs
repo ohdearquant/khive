@@ -249,8 +249,8 @@ pub trait NodeSendRoute: Send + Sync {
 /// The node send route a host installed, held in [`crate::RuntimeConfig`].
 ///
 /// A host installs it before runtime construction, through
-/// `ServeRegistrations::install_node_send_route` in khive-mcp. The slot has no accessor: the
-/// route is reached only through [`KhiveRuntime::seal_node_send`], which binds each request to
+/// `ServeRegistrations::install_node_send_route` in khive-mcp. Nothing returns the installed
+/// route: it is reached only through [`KhiveRuntime::seal_node_send`], which binds each request to
 /// the namespace of its send. A clone shares the installed route, which is how every per-pack
 /// runtime of a multi-backend boot receives it. `Debug` says only whether a route is installed,
 /// the slot is not serialized, and it is not part of the configuration identity a host and its
@@ -258,13 +258,13 @@ pub trait NodeSendRoute: Send + Sync {
 ///
 /// A pack holding its runtime can neither read the route nor install one:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0616
 /// fn read(runtime: &khive_runtime::KhiveRuntime) {
 ///     let _route = &runtime.config().node_send_route.route;
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0596
 /// use std::sync::Arc;
 /// use khive_runtime::channel_send::NodeSendRoute;
 ///
@@ -316,6 +316,10 @@ impl KhiveRuntime {
     /// A request whose namespace is not the token's is refused as a sender binding mismatch, and
     /// without an installed route the send is refused as disabled; neither reaches the route. So
     /// holding the runtime grants nothing beyond what a `comm.send` in that namespace grants.
+    ///
+    /// The returned envelope must carry the request's namespace, logical message identifier and
+    /// recipient address; an envelope that names another send is refused as a seal failure, so
+    /// nothing the route returns for the wrong send is stored.
     pub async fn seal_node_send(
         &self,
         token: &NamespaceToken,
@@ -327,7 +331,19 @@ impl KhiveRuntime {
         let Some(route) = self.config().node_send_route.route.clone() else {
             return Err(NodeSendRefusal::Disabled);
         };
-        route.seal(request).await
+        let (namespace, logical_message_id, address) = (
+            request.namespace,
+            request.logical_message_id,
+            request.address,
+        );
+        let envelope = route.seal(request).await?;
+        if envelope.namespace != namespace
+            || envelope.logical_message_id != logical_message_id
+            || envelope.recipient_address != address
+        {
+            return Err(NodeSendRefusal::SealFailed);
+        }
+        Ok(envelope)
     }
 }
 

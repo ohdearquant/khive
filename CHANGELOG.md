@@ -51,7 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `run_with_registrations`. `khive1` stays reserved for custom send routes.
 - `KhiveRuntime::seal_node_send` seals a node-addressed send through the installed route and takes
   the namespace token of the send; a request for another namespace is refused as a sender binding
-  mismatch, and a runtime without a route refuses it as disabled.
+  mismatch, and a runtime without a route refuses it as disabled. An envelope the route returns
+  for another namespace, logical message or recipient address is refused as a seal failure before
+  anything is written.
 - `forms.load` takes `roles` on a field: the roles, from the term lists, of the subjects its lines
   may be about. A line binding the field that is about no subject, or whose subject holds another
   role, is refused as `field_role_refused`, naming the line, the field and the role, and nothing is written;
