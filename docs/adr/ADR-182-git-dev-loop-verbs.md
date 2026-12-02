@@ -1779,7 +1779,7 @@ nothing else, this amendment replaces them:
 
 ```
 git.merge(repo, branch, expected_head, base, message, session_id?)
-    -> {repo, sha, parent, merge_parent, tree, ref, receipt_id}
+    -> {repo, sha, parent, merge_parent, git_tree, ref, receipt_id}
 ```
 
 - `repo`, `branch` and `expected_head` follow `git.commit`'s tree form exactly: the allowlist row
@@ -1795,14 +1795,28 @@ git.merge(repo, branch, expected_head, base, message, session_id?)
 - `tool.check(actor, "git.merge")` is consulted before any git program runs. `git.merge` is a
   write verb: ADR-108 Amendment 2 item 2 already gives write to a verb its table does not name, and
   the implementation adds `git.merge` to that table's write list.
-- The merge is `merge-tree --write-tree -z <expected_head> <base>`, run in the repository with no
-  working tree, no index and no hooks. Exit 0 is a clean merge and its first record is the merged
-  tree.
+- The merge is `merge-tree --write-tree -z --messages <expected_head> <base>`, run in the
+  repository with no working tree, no index and no hooks. Exit 0 is a clean merge and its first
+  record is the merged tree.
+- What the merge honours, so its result depends on the two commits and the repository's own
+  configuration and nothing else. Attributes are read from `expected_head`'s tree
+  (`--attr-source=<expected_head>`) and the repository's `info/attributes`, as a `git merge` on a
+  checkout of the branch reads them; the clone's working tree is never consulted, and system and
+  global configuration and attribute files are not read. The built-in merge drivers `text`,
+  `binary` and `union` apply as git applies them. A merge driver the repository's configuration
+  defines (`merge.<name>.driver`) is a program, so it never runs: each one is replaced with a
+  program that fails, and every path whose `merge` attribute names it is reported conflicted with
+  type `contents`. A driver whose name cannot be overridden on git's command line refuses
+  `git_config` before anything is merged. Rename detection follows the repository's
+  `merge.renames`, `merge.directoryRenames` and `merge.renameLimit`, with git's defaults where it
+  sets none.
 - A clean merge is committed with `commit-tree`, `expected_head` as the first parent and `base` as
   the second, author and committer from the actor's row as `git.commit` derives them, and the branch
-  moves by the existing compare-and-swap with its receipt marker. The result has the shape of a
-  two-parent `git.commit` result, so `git.reconcile`, `git.push` and every reader of commit results
-  take it unchanged.
+  moves by the existing compare-and-swap with its receipt marker. The result carries the fields of
+  a two-parent `git.commit` result that `git.reconcile`, `git.push` and the readers of commit
+  results use (`sha`, `parent`, `merge_parent`, `ref`, `receipt_id`). In place of `tree`, which is
+  a khive tree reference and which a merge never writes, it returns `git_tree`, the merged tree's
+  git object id.
 - A clean merge is always recorded as a two-parent commit, never a fast-forward, including when
   `expected_head` is an ancestor of `base`. The branch's first-parent line then shows each merge as
   one step, as Amendment 14 records one.
@@ -1813,9 +1827,11 @@ Exit 1 from `merge-tree` is a conflicted merge. The call refuses `merge_conflict
 `domain_disposition: "not_committed"`: no commit is written and no ref moves. The tree objects
 `merge-tree` wrote are unreferenced and left to git's own collection.
 
-The refusal carries `conflicts`, one entry per conflicted path, each with the path and the conflict
-type git reports for it (content, add/add, modify/delete, rename and the others `merge-tree`
-names). The list is every conflicted path, never a prefix: no count cap and no byte cap applies,
+The refusal's detail, after its receipt id, is the JSON object `{count, conflicts}`. `conflicts`
+holds one entry per conflicted path, `{path, type}`, with the type git reports for it (`contents`,
+`add/add` for a path neither side had before, `modify/delete`, `binary`, the rename kinds and the
+others `merge-tree` names; a path no message names is typed from the stages git left for it), and
+`count` is its length. The list is every conflicted path, never a prefix: no count cap and no byte cap applies,
 and if a transport limit ever forces one, the response says how many entries it holds and how many
 the merge produced. The caller resolves on its own side (Amendment 14's path stays available for
 that) or asks a human.
@@ -1828,13 +1844,15 @@ Any other exit status, or output that does not parse, refuses `git_failed` with 
 `merge-tree --write-tree` needs git 2.38 or later. The verb probes the configured program
 (Amendment 12) for the option before it computes anything, and a program without it refuses
 `unsupported_toolchain` with `toolchain.missing_capability: "merge-tree --write-tree"` in the
-receipt, as `git.push` refuses a program without `reflog write`. There is no fallback to a
-working-tree merge.
+receipt, as `git.push` refuses a program without `reflog write`. The verb also probes for
+`--attr-source` (`git --attr-source=<expected_head> version` must succeed) and refuses the same way
+with `missing_capability: "--attr-source"`; this amendment states no git version for it. There is
+no fallback to a working-tree merge.
 
 ### A27.5 Receipt
 
 The receipt has kind `git.merge` and carries the inputs (`branch`, `expected_head`, `base`), the
-policy decision id, and on success the new sha, tree and both parents. A conflict refusal records the
+policy decision id, and on success the new sha, its git tree id and both parents. A conflict refusal records the
 count of conflicted paths and not the paths themselves, so a path name that reveals content stays
 in the response.
 
@@ -1849,6 +1867,12 @@ never moves any ref except `branch`. It does not push. It adds no rebase, cherry
      `expected_head` then `base`, its tree equals the tree `git merge --no-ff` produces in a scratch
      clone of the same two commits, the branch moves to it, and `git.reconcile` settles it by its
      marker.
+140a. **Attributes and drivers.** With `.gitattributes` in the branch's tree only (absent from the
+     working tree) naming a `union` path, a `binary` path and a path whose driver the repository's
+     configuration defines as a command that writes a marker file: changes to all three refuse
+     `merge_conflict` listing the binary path as `binary` and the driver's path as `contents`, the
+     union path is not listed, and the marker file does not exist. A base changing only the union
+     path merges clean with both sides' lines.
 141. **Conflict.** Both sides edit one line differently, one side deletes a file the other edits, and
      both add one path with different content: the call refuses `merge_conflict` with
      `not_committed`, the branch reads `expected_head`, and `conflicts` names the three paths with a
@@ -1867,6 +1891,8 @@ never moves any ref except `branch`. It does not push. It adds no rebase, cherry
 146. **Toolchain.** A program wrapper that answers `merge-tree -h` without `--write-tree` refuses
      `unsupported_toolchain` naming the capability, with the branch unchanged and no process
      environment modified.
+146a. **Classifier.** The operation classifier's next version lists `git.merge` as a write, and
+     every published verb total counts it.
 
 Mutation expectations, stated before running: treating exit 1 as clean turns 141 red, because the
 call then commits a tree holding conflict markers; dropping the remote-tracking tip check turns the
@@ -1909,10 +1935,14 @@ git.pr_ready(repo, number, expected_head)
 - Only the opener marks a pull request ready, unless the `git.pr_ready.others` policy row allows the
   caller, decided as Amendment 17 item 4 decides; `authority` says which evidence admitted the call.
 - An open draft only. A closed or merged pull request refuses `pull_request_closed`; one that is
-  already ready refuses `pull_request_not_draft` before any write. There is no successful no-op, so a
-  success always means the pull request left draft through this call.
+  already ready refuses `pull_request_not_draft` before any write. There is no successful no-op. A
+  success means what the read and the reply show: the read before the call found an open draft at
+  `expected_head`, and the reply shows the same pull request ready at that head. Neither shows
+  that no other caller marked it ready in between.
 - The platform has no REST call for this change, so the write is the GraphQL mutation
-  `markPullRequestReadyForReview`, given the pull request's node id from the read. The reply must
+  `markPullRequestReadyForReview`, given the pull request's node id from the read. The GraphQL
+  document is a fixed constant in the pack, and its only variable is that node id from the pack's
+  own read, so no caller input reaches the query. The reply must
   show the same number, `isDraft` false and a head equal to `expected_head`. Otherwise the receipt is
   unknown with `remote_response`, or with `changed_head_mismatch` when only the head differs, as in
   Amendment 17 item 5.
@@ -1948,6 +1978,8 @@ field. It changes no existing verb's behaviour when `draft` is not sent.
      `remote_response`; a reply whose head moved leaves it unknown with `changed_head_mismatch`.
 154. **Reconcile.** `git.reconcile` returns a `git.pr_ready` receipt unchanged with no credential
      resolved and no platform request.
+154a. **Classifier.** The operation classifier's next version lists `git.pr_ready` as a write, and
+     every published verb total counts it.
 
 Mutation expectations, stated before running: removing the not-draft check turns 151's first case
 red, because the mutation is then sent; sending `"draft": false` when `draft` is absent turns 147's
