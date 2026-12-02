@@ -645,8 +645,120 @@ async fn neighbors_full_projection_carries_properties_and_edge_metadata() {
     )
     .await;
     for hit in record["neighbors"].as_array().expect("record page") {
-        for key in ["properties", "description", "edge_metadata"] {
+        for key in ["properties", "description", "content", "edge_metadata"] {
             assert!(hit.get(key).is_none(), "record carries {key}: {hit}");
         }
     }
+}
+
+/// The full projection carries a note neighbor's content and properties as `get` returns
+/// them, an entity neighbor's content is null, and a page of one continues by cursor.
+#[tokio::test]
+async fn neighbors_full_projection_carries_note_content_as_get_returns_it() {
+    let rt = KhiveRuntime::memory().expect("in-memory runtime must succeed");
+    let token = rt.authorize(Namespace::local()).expect("authorize");
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    let registry = builder.build().expect("registry build");
+    let pack = KgPack::new(rt);
+    let call = |verb: &'static str, params: serde_json::Value| {
+        let (pack, registry, token) = (&pack, &registry, &token);
+        async move {
+            pack.dispatch(verb, params, registry, token)
+                .await
+                .unwrap_or_else(|error| panic!("{verb}: {error}"))
+        }
+    };
+
+    let anchor = call(
+        "create",
+        json!({"kind": "entity", "name": "ContentAnchor", "entity_kind": "concept"}),
+    )
+    .await;
+    let anchor_id = anchor["id"].as_str().expect("anchor id").to_owned();
+    let mut notes = Vec::new();
+    for (content, source) in [
+        ("First observation\nwith a second line.", "run 1"),
+        ("Second observation.", "run 2"),
+    ] {
+        let note = call(
+            "create",
+            json!({"kind": "note", "note_kind": "observation", "content": content,
+                "properties": {"source": source}}),
+        )
+        .await;
+        call(
+            "link",
+            json!({"source_id": note["id"], "target_id": anchor_id, "relation": "annotates", "weight": 1.0}),
+        )
+        .await;
+        notes.push(note["id"].clone());
+    }
+    let entity = call(
+        "create",
+        json!({"kind": "entity", "name": "ContentEntity", "entity_kind": "concept"}),
+    )
+    .await;
+    call(
+        "link",
+        json!({"source_id": anchor_id, "target_id": entity["id"], "relation": "supports", "weight": 0.5}),
+    )
+    .await;
+
+    let full = call(
+        "neighbors",
+        json!({"id": anchor_id, "limit": 10, "projection": "full"}),
+    )
+    .await;
+    let hits = full["neighbors"].as_array().expect("full is a page");
+    assert_eq!(hits.len(), 3, "{full}");
+    for id in &notes {
+        let got = call("get", json!({"id": id})).await;
+        let hit = hits
+            .iter()
+            .find(|hit| hit["id"] == *id)
+            .unwrap_or_else(|| panic!("note {id} in {full}"));
+        assert_eq!(hit["content"], got["content"], "{hit} against {got}");
+        assert_eq!(hit["properties"], got["properties"], "{hit} against {got}");
+        assert_eq!(
+            hit["properties"]["source"], got["properties"]["source"],
+            "{hit}"
+        );
+    }
+    let entity_hit = hits
+        .iter()
+        .find(|hit| hit["id"] == entity["id"])
+        .expect("entity neighbor");
+    assert_eq!(
+        entity_hit["content"],
+        serde_json::Value::Null,
+        "{entity_hit}"
+    );
+
+    // A page of one stays one hit and carries the cursor; the rest arrive by it, each
+    // with its content, and no neighbor repeats.
+    let mut seen = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = call(
+            "neighbors",
+            json!({"id": anchor_id, "limit": 1, "after": after, "projection": "full"}),
+        )
+        .await;
+        let items = page["neighbors"].as_array().expect("page");
+        assert!(items.len() <= 1, "{page}");
+        for item in items {
+            if notes.contains(&item["id"]) {
+                assert!(item["content"].is_string(), "{item}");
+            }
+            assert!(!seen.contains(&item["id"]), "repeated neighbor: {page}");
+            seen.push(item["id"].clone());
+        }
+        match page["next_after"].as_str() {
+            Some(next) => after = next.to_owned(),
+            None => break,
+        }
+        assert!(seen.len() <= 3, "the cursor walk does not end: {page}");
+    }
+    assert_eq!(seen.len(), 3, "every neighbor arrives once by cursor");
 }

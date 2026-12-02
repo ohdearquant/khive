@@ -187,21 +187,22 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
     },
     HandlerDef {
         name: "count",
-        description: "Count matching events in storage, grouped by verb, kind or actor. Only caller-visible namespaces contribute; an empty result is an empty object.",
+        description: "Count stored records without listing them. kind=event counts matching events grouped by verb, kind or actor. kind=note counts live notes in any status grouped by note kind (group_by=note_kind), optionally only notes with a live annotates edge to one anchor; message notes are never counted. Only caller-visible namespaces contribute; an empty result is an empty object.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
-            ParamDef { name: "kind", param_type: "string", required: true, description: "Required substrate: event.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "group_by", param_type: "string", required: true, description: "Count per stored verb, kind or actor; returns a key-to-count object over caller-visible namespaces.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "verb", param_type: "string", required: false, description: "Exact event verb; merged with verbs.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "verbs", param_type: "array of string", required: false, description: "Allowed event verbs, ORed together.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "event_kind", param_type: "string", required: false, description: "Typed event kind; merged with event_kinds.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "event_kinds", param_type: "array of string", required: false, description: "Allowed typed event kinds, ORed together.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "actor", param_type: "string", required: false, description: "Exact stored actor attribution.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "substrate", param_type: "string", required: false, description: "Exact event substrate: entity, note or event.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "outcome", param_type: "string", required: false, description: "Exact outcome: success, denied or error.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "since", param_type: "integer", required: false, description: "Exclusive lower created_at bound in UTC microseconds.", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "until", param_type: "integer", required: false, description: "Exclusive upper created_at bound in UTC microseconds.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "kind", param_type: "string", required: true, description: "Required substrate: event or note.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "group_by", param_type: "string", required: true, description: "Events: verb, kind or actor. Notes: note_kind. Returns a key-to-count object over caller-visible namespaces.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "annotates", param_type: "uuid", required: false, description: "Notes only: count only notes that annotate this record. Any reference get resolves; an anchor that is absent or not readable is refused, never counted as empty.", resolution_mode: IdResolutionMode::UnscopedById },
+            ParamDef { name: "verb", param_type: "string", required: false, description: "Events only: exact event verb; merged with verbs.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "verbs", param_type: "array of string", required: false, description: "Events only: allowed event verbs, ORed together.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "event_kind", param_type: "string", required: false, description: "Events only: typed event kind; merged with event_kinds.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "event_kinds", param_type: "array of string", required: false, description: "Events only: allowed typed event kinds, ORed together.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "actor", param_type: "string", required: false, description: "Events only: exact stored actor attribution.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "substrate", param_type: "string", required: false, description: "Events only: exact event substrate: entity, note or event.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "outcome", param_type: "string", required: false, description: "Events only: exact outcome: success, denied or error.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "since", param_type: "integer", required: false, description: "Events only: exclusive lower created_at bound in UTC microseconds.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "until", param_type: "integer", required: false, description: "Events only: exclusive upper created_at bound in UTC microseconds.", resolution_mode: IdResolutionMode::NotApplicable },
         ],
     },
     HandlerDef {
@@ -1174,9 +1175,11 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                 name: "id",
                 param_type: "uuid",
                 required: true,
-                description: "Complete UUID, unique 8+ hex prefix, or entity name of the node \
-                              whose neighbors to return. Prefix and name resolution search the \
-                              caller's primary namespace.",
+                description: "Complete UUID, unique 8+ hex prefix, entity name, or an alias one \
+                              entity holds, of the node whose neighbors to return. An alias \
+                              matches case-sensitively, as `resolve` does; one held by two or \
+                              more entities is refused, naming them. Prefix, name and alias \
+                              resolution search the caller's primary namespace.",
                 resolution_mode: IdResolutionMode::PrefixScopedToPrimary,
             },
             ParamDef {
@@ -1225,7 +1228,7 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                 name: "projection",
                 param_type: "string",
                 required: false,
-                description: "Neighbor response shape: edge (origin_id, source_id, target_id, edge_id, relation, weight), summary (origin_id, id, edge_id, relation, weight, name, kind, entity_type), record (default: the summary fields plus the stored source_id and target_id of the edge), or full (the record fields plus the neighbor's properties and description and the edge's metadata as edge_metadata, each null when absent; a note neighbor has no description, and a note neighbor in another visible namespace has null properties, since notes are read in the caller's own namespace).",
+                description: "Neighbor response shape: edge (origin_id, source_id, target_id, edge_id, relation, weight), summary (origin_id, id, edge_id, relation, weight, name, kind, entity_type), record (default: the summary fields plus the stored source_id and target_id of the edge), or full (the record fields plus the neighbor's properties, description and content and the edge's metadata as edge_metadata, each null when absent; a note neighbor's content is its stored content as get returns it, and its source is the one in its properties; an entity has no content and a note no description; a note neighbor in another visible namespace has null properties and content, since notes are read in the caller's own namespace).",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {

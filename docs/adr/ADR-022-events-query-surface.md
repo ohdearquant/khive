@@ -145,7 +145,7 @@ Optional filters are `verb`/`verbs`, `event_kind`/`event_kinds`, `actor`, `subst
 different fields are ANDed. `since` and `until` are exclusive UTC-microsecond bounds,
 matching event-list time filtering. Unknown group keys, event kinds and unsupported
 substrates/outcomes refuse before any count. Other substrates are not accepted by
-`count`. These counts use the existing typed `EventFilter`, including its SQL-level
+`count`, except notes under the grouped note counts amendment below. These counts use the existing typed `EventFilter`, including its SQL-level
 outcome filter; this does not change the historical event-list handler described above.
 
 `EventStore::count_events_grouped` performs SQL `GROUP BY` over the scoped store.
@@ -689,3 +689,120 @@ whose continuation returns the next row; a control that drops `resume_after` and
 stays refused at that position; a multi-row page over budget that refuses without a
 cursor; and two rows that together exceed the leaf budget, read one per page at
 limit 1.
+
+## Amendment: grouped note counts (2026-12-01, #7127)
+
+**Status: Proposed (2026-12-01).** Acceptance is required before dependent implementation merges.
+
+This amendment answers row K52 of the user friction list (#7119), which reads in full:
+
+| ID  | Issue                                                 | Release | Observed behavior                                                                                                                                                         | Generic reproduction                                                                                                                       | Why it matters                                                                          | Frequency and roles                                           | Impact     | Acceptance checks                                                                                                                                                |
+| --- | ----------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| K52 | Count graph records by note kind or annotation anchor | 0.20.0  | `count` accepts events. `stats` includes whole-visible graph totals and edges by relation. The checked surfaces lack note-kind or per-anchor totals for a selected scope. | Seed a small graph with two anchors and known counts by note kind, then compare the available aggregate results with those fixture counts. | A coverage check has to fetch and count every row even when it needs only a few totals. | Live count refusal and stats help checked. Graph maintainers. | Costs time | A bounded graph count returns the fixture's expected totals by note kind.<br>Filtering to one annotation anchor and scope excludes all rows outside that filter. |
+
+### 1. Request
+
+`count` accepts a second substrate. `count(kind="note", group_by="note_kind")` counts
+notes per stored note kind. The sentence in §Grouped event counts that other substrates
+are not accepted by `count` now reads: substrates other than `event` and `note` are not
+accepted. Grouped event counts keep their parameters, refusals and response unchanged.
+
+For `kind="note"` (matched case-insensitively, as `event` is) the accepted fields are:
+
+- `group_by`, required. The only value is `note_kind`; any other value is refused before
+  any read.
+- `annotates`, optional. One record reference in any form `get` resolves.
+- `namespace`, optional. One namespace name, applied by dispatch as for every verb (§3).
+
+Every other field, the event filters included, is refused as unknown before any read.
+
+### 2. What is counted
+
+A counted note is live (`deleted_at` is null) in any lifecycle status, active and
+archived alike. This is the population of the `notes` total in `stats`, less message
+notes (§5). Each counted note falls in exactly one bucket, its stored `kind`, preserved
+exactly as stored. The response has the shape of grouped event counts: an object mapping
+each observed note kind to an integer count, `{}` when nothing matches, and no
+zero-valued buckets. A lifecycle-status selector is not part of this amendment.
+
+### 3. Scope
+
+Without `namespace`, the scope is the sealed caller token's visible namespaces, the same
+set `stats` sums over. With `namespace`, the scope is exactly that namespace under the
+dispatch's explicit-namespace rule, which every verb follows: dispatch narrows the token to
+that one namespace before the handler runs, and the Gate decides whether the caller may read
+it. A Gate refusal is the refusal (`PermissionDenied`), returned before any read. A namespace
+that holds no matching notes counts `{}`, as `stats` gives zeros for it. This replaces an
+earlier wording that admitted an explicit namespace only from the caller's default visible
+set, because the handler never sees that set once dispatch has narrowed the token, and a
+second read authority beside the Gate, enforced by `count` alone, is not wanted.
+
+### 4. Annotation anchor
+
+`annotates` is resolved through the same by-ID read contract as `get` (ADR-007 Rev 6)
+before any count. If the reference resolves to no record the caller can read (absent,
+deleted, refused by the read gate, or a message note outside the caller's mailbox view),
+`count` refuses with `count: annotates anchor not found or not readable: <reference>`,
+quoting the reference as supplied. It is never answered with `{}`, which would read as an
+anchor that has no annotations.
+
+With a resolved anchor, a note in scope is counted when it is the source of at least one
+live `annotates` edge whose target is the anchor. A note with several such edges counts
+once. The scope applies to the counted note. The edge's own namespace is not filtered,
+as in the annotation hydration `get` performs for an edge (#803).
+
+### 5. Message notes are excluded
+
+Notes of kind `message` are never counted, and `message` never appears as a bucket, with
+or without an anchor. A message note is readable per actor, not per namespace: `get`,
+`list` and `neighbors` admit it only through the caller's mailbox view, which grants an
+inbound copy to its recipient and an outbound copy to its sender. A namespace count would
+include mail between other actors who share the namespace, and the caller would learn how
+much mail they exchange. Mailbox totals are comm's question, answered inside the mailbox
+view. Counting message notes here would need the store-side mailbox scope inside the
+grouped query, and that is a separate amendment.
+
+### 6. Storage
+
+The count is read through the provided `NoteStore::count_notes_by_kind` method defined
+in [ADR-005](ADR-005-storage-capability-traits.md)'s grouped note counts amendment of
+the same date. Its default answers that grouped note reporting is unavailable. `count`
+then refuses with `count: grouped note counts are not supported by this store`. It never
+falls back to listing, paging or scanning note rows to build the answer, because that
+fallback is the cost K52 reports. A storage error from an implemented method remains an
+error. In the SQLite backend the anchor filter and the grouping run as one statement
+over one read snapshot; unlike grouped event counts, the namespaces of the scope are
+not read one after another.
+
+The statement uses existing indexes. Whether it needs another is measured in the
+implementation pull request; a new index comes back as its own amendment.
+
+### 7. What does not change
+
+Grouped event counts, `stats` and its totals (including ADR-023's stats amendment),
+`list`, `search`, the storage schema, and every mailbox rule.
+
+### 8. Acceptance
+
+The fixture holds two anchors A and B and notes of known kinds in two visible namespaces,
+plus one archived note, one deleted note, a message note that annotates A, a note with
+two `annotates` edges to A, a note that annotates only B, and a note whose only
+`annotates` edge to A is deleted.
+
+- Without filters, each bucket equals the fixture's count for that kind over the visible
+  set: the archived note is counted, the deleted note is not, and `message` is absent.
+- With `annotates=A`, only notes annotating A are counted; the two-edge note counts once;
+  the note whose edge is deleted and the B-only note are absent.
+- With one visible `namespace`, only that namespace's notes are counted.
+- With an explicit `namespace` the Gate decides: a namespace the Gate refuses is refused
+  before any read, and a namespace that holds no notes counts `{}`.
+- An unknown anchor id, and a message note outside the caller's mailbox view used as the
+  anchor, are each refused with the reference named; neither returns `{}`.
+- A store whose method returns the unavailable default is refused by name, and a counting
+  control store shows that no note row was read.
+- `verb` with `kind="note"`, and `group_by="verb"` with `kind="note"`, are refused before
+  any read.
+- On a fixture with known totals, the unfiltered buckets sum to the `stats` `notes` total
+  less the fixture's message notes.
+- Every existing grouped event count test passes unchanged, and the `count` verb help
+  describes both substrates.

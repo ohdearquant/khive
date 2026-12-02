@@ -947,6 +947,28 @@ pub trait NoteStore: Send + Sync + 'static {
         Ok(total)
     }
 
+    /// Report complete, disjoint live note counts by exact stored kind across
+    /// the supplied namespace set, from one backend read snapshot. Notes in any
+    /// lifecycle status are counted; notes of kind `message` never are.
+    /// Duplicate namespaces count once; an empty set produces no groups.
+    /// Ordering is unspecified.
+    ///
+    /// With `annotates`, only notes that are the source of at least one live
+    /// `annotates` edge targeting that id are counted, each once. The method
+    /// neither resolves nor authorizes the anchor or the namespaces; the caller
+    /// does both first.
+    ///
+    /// `Ok(None)` means this reporting capability is unavailable. It is not an
+    /// empty report or a storage failure. Errors from an implemented report
+    /// propagate.
+    async fn count_notes_by_kind(
+        &self,
+        _namespaces: &[String],
+        _annotates: Option<Uuid>,
+    ) -> StorageResult<Option<Vec<(String, u64)>>> {
+        Ok(None)
+    }
+
     /// Attempt to insert a note without overwriting an existing row.
     ///
     /// Returns `true` when the row was newly written.  Returns `false` only

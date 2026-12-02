@@ -762,3 +762,60 @@ async fn a_merge_that_takes_the_other_name_keeps_the_previous_name() {
         "{by_previous}"
     );
 }
+
+/// `neighbors` anchors on an alias one entity holds as on its id, and refuses
+/// an alias two entities hold, naming both.
+#[tokio::test]
+async fn neighbors_anchors_on_a_unique_alias_and_refuses_a_shared_one() {
+    let registry = configured().await;
+    let paper = create(
+        &registry,
+        concept("Attention Is All You Need", &["Vaswani2017"]),
+    )
+    .await;
+    let id = paper["id"].as_str().expect("id").to_owned();
+    let cited = create(&registry, concept("Sequence Models", &[])).await;
+    registry
+        .dispatch(
+            "link",
+            json!({"source_id": id, "target_id": cited["id"], "relation": "supports", "weight": 1.0}),
+        )
+        .await
+        .expect("link");
+
+    let by_id = registry
+        .dispatch("neighbors", json!({"id": id}))
+        .await
+        .expect("neighbors by id");
+    assert_eq!(by_id.as_array().map(Vec::len), Some(1), "{by_id}");
+    let by_alias = registry
+        .dispatch("neighbors", json!({"id": "Vaswani2017"}))
+        .await
+        .expect("neighbors by a unique alias");
+    assert_eq!(by_alias, by_id);
+
+    let other = create(&registry, concept("Other Paper", &["SharedAlias"])).await;
+    let other_id = other["id"].as_str().expect("id").to_owned();
+    update(&registry, json!({"id": id, "add_aliases": ["SharedAlias"]})).await;
+    let shared = registry
+        .dispatch("neighbors", json!({"id": "SharedAlias"}))
+        .await
+        .expect_err("an alias two entities hold");
+    let text = shared.to_string();
+    assert!(
+        matches!(shared, RuntimeError::Ambiguous(_)),
+        "a shared alias is refused as ambiguous: {text}"
+    );
+    assert!(
+        text.contains(&id) && text.contains(&other_id),
+        "the refusal names both holders: {text}"
+    );
+
+    // Control: a wording no entity holds as a name or an alias is not found,
+    // as before.
+    let missing = registry
+        .dispatch("neighbors", json!({"id": "NoSuchWording"}))
+        .await
+        .expect_err("a wording nobody holds");
+    assert!(matches!(missing, RuntimeError::NotFound(_)), "{missing}");
+}

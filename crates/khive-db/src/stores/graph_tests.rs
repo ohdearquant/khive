@@ -4294,6 +4294,107 @@ async fn traversal_neighbor_statements_seek_by_source_and_target_id() {
     }
 }
 
+/// A page of edges filtered by source ids seeks an index keyed on the source
+/// id in both the one-namespace and the namespace-set statement, so it reads
+/// the named sources' rows and none of the namespace's other edges. The
+/// relation-only page is the control: it has no source id to seek by, so the
+/// same predicate must find no source-id seek in its plan.
+#[tokio::test]
+async fn edge_page_statements_seek_by_source_id() {
+    let store = setup_memory_store();
+    let reader = store.pool.reader().unwrap();
+    let relations = vec![
+        khive_types::EdgeRelation::Contains,
+        khive_types::EdgeRelation::DependsOn,
+    ];
+    let by_source = khive_storage::types::EdgeFilter {
+        source_ids: vec![Uuid::from_u128(1), Uuid::from_u128(2)],
+        relations: relations.clone(),
+        ..Default::default()
+    };
+    let relation_only = khive_storage::types::EdgeFilter {
+        relations,
+        ..Default::default()
+    };
+    let order = super::edge_reads::edge_order_clause(&[khive_storage::types::SortOrder {
+        field: khive_storage::types::EdgeSortField::CreatedAt,
+        direction: khive_storage::types::SortDirection::Asc,
+    }]);
+    let plan = |(where_clause, mut params): (String, Vec<Box<dyn rusqlite::types::ToSql>>)| {
+        params.push(Box::new(10_i64));
+        params.push(Box::new(0_i64));
+        let sql =
+            super::edge_reads::edge_page_sql(&where_clause, &order, params.len() - 1, params.len());
+        let mut stmt = reader
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let details = stmt
+            .query_map(refs.as_slice(), |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        details
+    };
+    let seeks_source = |details: &[String]| {
+        details.iter().any(|detail| {
+            detail.starts_with("SEARCH graph_edges") && detail.contains("source_id=?")
+        })
+    };
+    let namespaces = r#"["default","other"]"#;
+    for (label, details) in [
+        (
+            "one namespace",
+            plan(super::edge_reads::build_edge_filter_sql(
+                "default", &by_source,
+            )),
+        ),
+        (
+            "namespace set",
+            plan(
+                super::edge_reads::build_edge_filter_sql_for_namespaces_json(
+                    namespaces, &by_source,
+                ),
+            ),
+        ),
+    ] {
+        assert!(
+            seeks_source(&details),
+            "{label}: expected a source_id index seek, got: {details:?}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|detail| detail.contains("SCAN graph_edges")),
+            "{label}: a by-source page must not scan graph_edges: {details:?}"
+        );
+    }
+    for (label, details) in [
+        (
+            "one namespace",
+            plan(super::edge_reads::build_edge_filter_sql(
+                "default",
+                &relation_only,
+            )),
+        ),
+        (
+            "namespace set",
+            plan(
+                super::edge_reads::build_edge_filter_sql_for_namespaces_json(
+                    namespaces,
+                    &relation_only,
+                ),
+            ),
+        ),
+    ] {
+        assert!(
+            !seeks_source(&details),
+            "{label} control: a relation-only page has no source id to seek, got: {details:?}"
+        );
+    }
+}
+
 /// khive#1229 correctness: a hub node with mixed out- and in-edges to its
 /// spokes, each spoke extending one hop further to its own tail node.
 /// `Direction::Both` at `max_depth=2` from the hub must return every spoke

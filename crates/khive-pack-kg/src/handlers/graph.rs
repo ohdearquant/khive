@@ -14,8 +14,9 @@ use khive_storage::types::{
 };
 
 use super::common::{
-    deser, parse_direction, parse_relation, render_query_result, resolve_uuid_async, to_json,
-    DoublingWindowIter, NeighborProjection, NeighborsParams, QueryParams, TraverseParams, HARD_CAP,
+    deser, parse_direction, parse_relation, render_query_result, resolve_alias_async,
+    resolve_uuid_async, to_json, DoublingWindowIter, NeighborProjection, NeighborsParams,
+    QueryParams, TraverseParams, HARD_CAP,
 };
 use super::message_scope::{
     message_endpoint_permitted, message_neighbor_permitted, resolve_mailbox_graph_id,
@@ -23,7 +24,22 @@ use super::message_scope::{
 use crate::KgPack;
 
 const NEIGHBOR_LIMIT_CAP: u32 = 1000;
+
+/// Whether an anchor reads as an id (a UUID or an 8+ hex-digit prefix) rather
+/// than a name.
+fn id_shaped(reference: &str) -> bool {
+    Uuid::parse_str(reference).is_ok()
+        || (reference.len() >= 8 && reference.chars().all(|ch| ch.is_ascii_hexdigit()))
+}
 const MESSAGE_NEIGHBOR_SCAN_CAP: u32 = 10_000;
+
+/// What the full projection adds about one neighbor beyond the record fields.
+#[derive(Clone, Default)]
+struct NeighborBody {
+    properties: Option<Value>,
+    description: Option<String>,
+    content: Option<String>,
+}
 
 #[derive(Serialize)]
 struct NeighborHitResponse {
@@ -51,7 +67,17 @@ impl KgPack {
                 .authorize_mailbox_view(token, "neighbors", None, &params)?;
         let p: NeighborsParams = deser(params)?;
         let node_id =
-            resolve_mailbox_graph_id(&self.runtime, registry, token, &mailbox_view, &p.id).await?;
+            match resolve_mailbox_graph_id(&self.runtime, registry, token, &mailbox_view, &p.id)
+                .await
+            {
+                // A name no entity carries may be an alias one entity holds.
+                Err(RuntimeError::NotFound(message)) if !id_shaped(&p.id) => {
+                    resolve_alias_async(&p.id, &self.runtime, token)
+                        .await?
+                        .ok_or(RuntimeError::NotFound(message))?
+                }
+                resolved => resolved?,
+            };
         let direction = parse_direction(p.direction.as_deref())?;
         let relations = p
             .relations
@@ -305,16 +331,16 @@ impl KgPack {
                     hit,
                 })?,
                 NeighborProjection::Full => {
-                    let (properties, description) =
-                        bodies.get(&hit.node_id).cloned().unwrap_or_default();
+                    let body = bodies.get(&hit.node_id).cloned().unwrap_or_default();
                     let mut response = to_json(&NeighborHitResponse {
                         origin_id: node_id,
                         source_id: endpoints.map(|(source, _)| source),
                         target_id: endpoints.map(|(_, target)| target),
                         hit,
                     })?;
-                    response["properties"] = properties.unwrap_or(Value::Null);
-                    response["description"] = description.map_or(Value::Null, Value::String);
+                    response["properties"] = body.properties.unwrap_or(Value::Null);
+                    response["description"] = body.description.map_or(Value::Null, Value::String);
+                    response["content"] = body.content.map_or(Value::Null, Value::String);
                     response["edge_metadata"] = metadata.unwrap_or(Value::Null);
                     response
                 }
@@ -386,13 +412,14 @@ impl KgPack {
         to_json(&responses)
     }
 
-    /// Each neighbor's properties and description, read once per distinct node across the
-    /// caller's visible namespaces. A note has properties and no description.
+    /// Each neighbor's body, read once per distinct node across the caller's visible
+    /// namespaces. An entity has properties and a description and no content; a note has
+    /// properties and its content as `get` returns them, and no description.
     async fn neighbor_bodies(
         &self,
         token: &NamespaceToken,
         mut ids: Vec<Uuid>,
-    ) -> Result<HashMap<Uuid, (Option<Value>, Option<String>)>, RuntimeError> {
+    ) -> Result<HashMap<Uuid, NeighborBody>, RuntimeError> {
         ids.sort_unstable();
         ids.dedup();
         let mut bodies = HashMap::with_capacity(ids.len());
@@ -401,7 +428,14 @@ impl KgPack {
             .get_entities_by_ids_visible(token, &ids)
             .await?
         {
-            bodies.insert(entity.id, (entity.properties, entity.description));
+            bodies.insert(
+                entity.id,
+                NeighborBody {
+                    properties: entity.properties,
+                    description: entity.description,
+                    content: None,
+                },
+            );
         }
         let notes: Vec<Uuid> = ids
             .into_iter()
@@ -409,7 +443,14 @@ impl KgPack {
             .collect();
         if !notes.is_empty() {
             for note in self.runtime.notes(token)?.get_notes_batch(&notes).await? {
-                bodies.insert(note.id, (note.properties, None));
+                bodies.insert(
+                    note.id,
+                    NeighborBody {
+                        properties: note.properties,
+                        description: None,
+                        content: Some(note.content),
+                    },
+                );
             }
         }
         Ok(bodies)

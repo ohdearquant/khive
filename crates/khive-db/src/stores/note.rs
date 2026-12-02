@@ -1,6 +1,7 @@
 //! SQL-backed `NoteStore` implementation.
 
 mod guarded_patch;
+mod kind_counts;
 pub mod node_pins;
 mod property_patch;
 pub mod recipient;
@@ -2913,6 +2914,23 @@ impl NoteStore for SqlNoteStore {
         })
         .await
     }
+
+    async fn count_notes_by_kind(
+        &self,
+        namespaces: &[String],
+        annotates: Option<Uuid>,
+    ) -> Result<Option<Vec<(String, u64)>>, StorageError> {
+        let namespaces =
+            serde_json::to_string(namespaces).map_err(|error| StorageError::Serialization {
+                capability: StorageCapability::Notes,
+                message: error.to_string(),
+            })?;
+        let anchor = annotates.map(|id| id.to_string());
+        self.with_reader("count_notes_by_kind", move |conn| {
+            kind_counts::grouped_note_kind_counts(conn, &namespaces, anchor.as_deref())
+        })
+        .await
+    }
 }
 
 // =============================================================================
@@ -2966,6 +2984,10 @@ mod comm_cleanup_measurement_tests;
 #[cfg(test)]
 #[path = "note_list_plan_tests.rs"]
 mod note_list_plan_tests;
+
+#[cfg(test)]
+#[path = "note_kind_counts_tests.rs"]
+mod note_kind_counts_tests;
 
 #[cfg(test)]
 #[path = "note_busy_tests.rs"]

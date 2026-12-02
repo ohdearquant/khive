@@ -691,6 +691,14 @@ impl NoteStore for PolicyEnforcingNoteStore {
         self.inner.count_notes_in_namespaces(namespaces, kind).await
     }
 
+    async fn count_notes_by_kind(
+        &self,
+        namespaces: &[String],
+        annotates: Option<Uuid>,
+    ) -> StorageResult<Option<Vec<(String, u64)>>> {
+        self.inner.count_notes_by_kind(namespaces, annotates).await
+    }
+
     async fn try_insert_note(&self, note: Note) -> StorageResult<bool> {
         reject_reserved_note_properties(note.properties.as_ref(), "try_insert_note")?;
         reject_if_forged_message_note(&note, "try_insert_note")?;
