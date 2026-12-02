@@ -316,12 +316,18 @@ impl KhiveRuntime {
     ///
     /// A request whose namespace is not the token's namespace, or whose sender label is not the
     /// token's actor, is refused as a sender binding mismatch, and without an installed route the
-    /// send is refused as disabled; none of these reaches the route. So holding the runtime grants
-    /// nothing beyond what a `comm.send` by that actor in that namespace grants.
+    /// send is refused as disabled; none of these reaches the route. So the route seals only a send
+    /// the token could already make through `comm.send`. This binds the request to its token, not
+    /// the runtime to one actor: the configuration is `Clone` and a runtime built from a clone
+    /// mints tokens for its own configured actor, so holding a runtime grants what `comm.send`
+    /// grants to any actor such a runtime can authorize, and the route adds nothing to it.
     ///
     /// The returned envelope is checked on three fields only: its namespace, logical message
     /// identifier and recipient address must equal the request's, or it is refused as a seal
-    /// failure before anything is stored. No other field of the envelope is compared.
+    /// failure before anything is stored. No other field of the envelope is compared: the sender
+    /// agent and recipient fields are the route's, and the route is host code installed at boot,
+    /// so the runtime holds no independent value to compare them with. Sender assurance is stored
+    /// as claimed whatever the route returns.
     pub async fn seal_node_send(
         &self,
         token: &NamespaceToken,
