@@ -373,6 +373,17 @@ struct SyncArgs {
     /// Namespace for imported records.
     #[arg(long, default_value = "local")]
     namespace: String,
+
+    /// After the rebuild, embed the rebuilt rows: runs `kkernel reindex
+    /// --stale-only --no-knowledge` on the output database with the engines
+    /// the resolved config declares, and prints its report on a second line.
+    #[arg(long)]
+    embed: bool,
+
+    /// Config file `--embed` resolves engines from (env `KHIVE_CONFIG`).
+    /// Absent: the same home-fallback search `kkernel reindex` uses.
+    #[arg(long = "config", env = "KHIVE_CONFIG", requires = "embed")]
+    config: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1439,7 +1450,52 @@ async fn cmd_sync(args: SyncArgs) -> Result<()> {
         })?;
     let json = serde_json::to_string(&report).expect("serialize SyncReport");
     println!("{json}");
+    if args.embed {
+        let db = args
+            .db
+            .to_str()
+            .with_context(|| {
+                format!(
+                    "sync --embed needs a UTF-8 database path; got {}",
+                    args.db.display()
+                )
+            })?
+            .to_owned();
+        return reindex::run_reindex(sync_embed_args(db, args.namespace, args.config))
+            .await
+            .context("sync --embed: the database was rebuilt; embedding its rows failed");
+    }
+    if report.entities_without_vectors > 0 {
+        eprintln!(
+            "note: {} entities have no vectors, so vector search does not find them yet; run `kkernel reindex --stale-only --db {}`, or pass --embed to sync",
+            report.entities_without_vectors,
+            args.db.display()
+        );
+    }
     Ok(())
+}
+
+/// The reindex `kkernel sync --embed` runs on the database it just rebuilt:
+/// entities and notes only, re-embedding the rows that have no current vector.
+fn sync_embed_args(db: String, namespace: String, config: Option<PathBuf>) -> reindex::ReindexArgs {
+    reindex::ReindexArgs {
+        id: None,
+        db: Some(db),
+        config,
+        model: None,
+        batch_size: None,
+        keep_existing: false,
+        stale_only: true,
+        namespace: Some(namespace),
+        knowledge_only: false,
+        no_knowledge: true,
+        best_effort: false,
+        no_sections: false,
+        sections_only: false,
+        rebuild_fts: false,
+        fts_only: false,
+        human: false,
+    }
 }
 
 fn cmd_pack(cmd: PackCommand) -> Result<()> {

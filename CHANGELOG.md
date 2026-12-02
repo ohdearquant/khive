@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `kkernel reindex --stale-only` re-embeds only the entities and notes whose vector for a model is
+  missing, was written from different text, or carries no input fingerprint, and keeps the rest
+  without an embedding call. The report's `stale_selection` counts current, missing, changed and
+  unknown pairs. FTS documents are rebuilt as before; the knowledge pass fills missing vectors only.
+- `kkernel sync` reports `entities_without_vectors` and names `kkernel reindex --stale-only` on
+  stderr when any entity has no vector; `kkernel sync --embed` runs that reindex on the rebuilt
+  database and prints its report as a second JSON line.
+- A bulk `create(items=[...])` answers `vectors_pending` with the count of created rows the
+  configured engines would embed and the command that embeds them; absent when there are none.
 - `KhiveRuntime::held_entity_keys` returns every key held in a namespace as `HeldEntityKey`
   (entity id, kind and key), ordered by kind then key, under the same namespace token as the other
   store reads. A key a soft delete released is filtered in the read itself, so its cost follows the

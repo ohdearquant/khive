@@ -230,6 +230,17 @@ pub(super) fn add_aliases_not_stored(response: &mut Value, not_stored: Vec<Strin
     }
 }
 
+/// Name the rows a bulk create wrote without the vectors the configured
+/// engines give a row: a bulk create embeds nothing. Absent when none.
+fn add_vectors_pending(response: &mut Value, pending: usize) {
+    if pending > 0 {
+        response["vectors_pending"] = json!({
+            "count": pending,
+            "remedy": "bulk create writes no vectors, so vector search does not find these rows yet; run `kkernel reindex --stale-only`",
+        });
+    }
+}
+
 /// Append one item's committed answer to a bulk response's lists.
 fn push_bulk_answer(
     idx: usize,
@@ -257,6 +268,21 @@ fn push_bulk_answer(
 }
 
 impl KgPack {
+    /// Whether `kkernel reindex` gives this item's row a vector: an entity
+    /// when any engine is registered, a note when its kind's embedding policy
+    /// selects one. A bulk create leaves such a row without one.
+    fn bulk_item_wants_vector(&self, item: &PreparedBulkItem) -> bool {
+        match item {
+            PreparedBulkItem::Entity { .. } => {
+                !self.runtime.registered_embedding_model_names().is_empty()
+            }
+            PreparedBulkItem::Note(note) => !self
+                .runtime
+                .embedding_models_for_note_kind(&note.spec.kind)
+                .is_empty(),
+        }
+    }
+
     /// `create` under `on_key: "update"` when the key's holder carries a
     /// different payload (ADR-221 section 1). The update gate is asked for
     /// the holder only now that the payloads differ; a caller who may not
@@ -802,10 +828,11 @@ impl KgPack {
         let mut results = Vec::with_capacity(answers.len());
         let mut entity_type_normalized: Vec<Value> = Vec::new();
         let mut entities: Vec<Value> = Vec::new();
-        let (mut created, mut updated) = (0usize, 0usize);
+        let (mut created, mut updated, mut vectors_pending) = (0usize, 0usize, 0usize);
         for ((idx, answer), item) in answers.into_iter().enumerate().zip(&items) {
             created += usize::from(answer.created);
             updated += usize::from(answer.updated);
+            vectors_pending += usize::from(answer.created && self.bulk_item_wants_vector(item));
             push_bulk_answer(
                 idx,
                 answer,
@@ -831,6 +858,7 @@ impl KgPack {
         if verbose && !entities.is_empty() {
             resp["entities"] = Value::Array(entities);
         }
+        add_vectors_pending(&mut resp, vectors_pending);
         to_json(&resp)
     }
 
@@ -921,12 +949,16 @@ impl KgPack {
         let mut entities: Vec<Value> = Vec::new();
         let mut created = 0usize;
         let mut updated = 0usize;
+        let mut vectors_pending = 0usize;
 
         for (idx, item) in prepared.into_iter().enumerate() {
             let not_stored = item
                 .as_ref()
                 .map(PreparedBulkItem::aliases_not_stored)
                 .unwrap_or_default();
+            let wants_vector = item
+                .as_ref()
+                .is_ok_and(|item| self.bulk_item_wants_vector(item));
             let outcome = match item {
                 Ok(item) if item.is_keyed() => {
                     match self
@@ -953,6 +985,7 @@ impl KgPack {
                 Ok(answer) => {
                     created += usize::from(answer.created);
                     updated += usize::from(answer.updated);
+                    vectors_pending += usize::from(answer.created && wants_vector);
                     push_bulk_answer(
                         idx,
                         answer,
@@ -996,6 +1029,7 @@ impl KgPack {
         if verbose && !entities.is_empty() {
             resp["entities"] = Value::Array(entities);
         }
+        add_vectors_pending(&mut resp, vectors_pending);
         to_json(&resp)
     }
 
