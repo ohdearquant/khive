@@ -471,6 +471,16 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         builder.with_runtime_event_store(&default_runtime)?;
     }
 
+    // Claimed before pack loading seals the comm runtime, so no pack can hold it.
+    let recipient_ingress = if pack_names.iter().any(|pack| pack == "comm") {
+        crate::components::RecipientIngressHost::claim(
+            per_pack_runtimes_local
+                .get("comm")
+                .unwrap_or(&default_runtime),
+        )
+    } else {
+        None
+    };
     khive_runtime::PackRegistry::register_packs_with_runtimes(
         pack_names,
         &per_pack_runtimes_local,
@@ -524,6 +534,7 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         per_pack_runtimes: per_pack_runtimes_arc,
         main_backend,
         default_runtime,
+        recipient_ingress,
     })
 }
 

@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel's `(kind, slug)`, enrolled recipient, actor and write namespace. Unregistering, registering
   again, or another runtime instance ends a handle, and a stale handle commits nothing. A message
   the secret gate refuses is committed once as quarantined (`invalid_message`) with no plaintext.
+- The serve host claims the comm runtime's recipient-ingress authority before it loads packs, and
+  `ResidentComponentRegistration::with_recipient_ingress` starts a resident that commits inbound
+  deliveries for one channel. Before each run the host registers the channel's `(kind, slug)` and
+  enrolled recipient with the server's actor and default namespace, hands the run a
+  `RecipientIngressRun`, and ends the registration when the run returns. Two residents for one
+  channel are refused at boot; a server without the comm pack or a resolved actor refuses the start.
 
 ### Changed
 
@@ -43,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through an index seek by source id. Before, it read every edge of the forms relations in the
   namespace, so its cost grew with the whole graph rather than with the forms in it. The graph it
   builds, and every reply, is unchanged. `KhiveRuntime::list_edges_from_sources` is the new read.
+
+### Breaking (Rust crates)
+
+- `khive_mcp::serve::MultiBackendRegistry` carries the claimed recipient-ingress authority in a
+  crate-private field, so code outside `khive-mcp` can no longer build one with a struct literal.
+  Build it with the `build_registry_for_multi_backend*` functions.
 
 ## [0.25.0] - 2026-12-01
 

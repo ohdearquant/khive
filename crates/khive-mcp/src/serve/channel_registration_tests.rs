@@ -409,6 +409,7 @@ async fn prebuilt_server_with_pack_runtime_callbacks_requires_local_dispatch() {
         .into(),
         main_backend,
         default_runtime,
+        recipient_ingress: None,
     };
     let server = super::server_build::build_server_from_multi_backend_registry(
         multi,

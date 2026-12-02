@@ -1010,6 +1010,7 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
     let secondary_pools = secondary_file_backed_pools(&multi);
     let fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
     let default_runtime = multi.default_runtime.clone();
+    let recipient_ingress = multi.recipient_ingress;
 
     let server = KhiveMcpServer::from_registry_with_meta(
         multi.registry,
@@ -1019,7 +1020,8 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
     .with_default_output_format(fmt)
     .with_catalog_verbosity(catalog_verbosity)
     .with_secondary_pools(secondary_pools)
-    .with_runtime(default_runtime);
+    .with_runtime(default_runtime)
+    .with_recipient_ingress(recipient_ingress);
 
     #[cfg(unix)]
     let server =

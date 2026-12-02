@@ -264,7 +264,24 @@ impl KhiveMcpServer {
             channel_outbox_runtime: None,
             #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
             channel_loop_admission: ChannelLoopAdmission::default(),
+            recipient_ingress: None,
         }
+    }
+
+    /// Attach the recipient-ingress authority the multi-backend boot claimed
+    /// on the comm runtime before it loaded packs.
+    pub(crate) fn with_recipient_ingress(
+        mut self,
+        host: Option<Arc<crate::components::RecipientIngressHost>>,
+    ) -> Self {
+        self.recipient_ingress = host;
+        self
+    }
+
+    pub(crate) fn recipient_ingress_host(
+        &self,
+    ) -> Option<Arc<crate::components::RecipientIngressHost>> {
+        self.recipient_ingress.clone()
     }
 
     /// Attach the default-backend `KhiveRuntime` (see the `runtime` field docs

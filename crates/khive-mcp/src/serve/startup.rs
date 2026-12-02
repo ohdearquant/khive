@@ -21,6 +21,9 @@ pub struct MultiBackendRegistry {
     /// callers — chiefly boot-wiring tests — can assert on its installed
     /// state (e.g. `has_note_write_validator()`) without re-deriving it.
     pub default_runtime: KhiveRuntime,
+    /// The comm runtime's recipient-ingress authority, claimed before pack
+    /// loading; the server built from this registry holds it.
+    pub(crate) recipient_ingress: Option<Arc<crate::components::RecipientIngressHost>>,
 }
 
 /// Stable machine code for a concrete database override that conflicts with
