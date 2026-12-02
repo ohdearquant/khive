@@ -912,12 +912,12 @@ impl VerbRegistry {
         // `explicit_namespace` were already validated above: reuse them
         // instead of re-reading `params["namespace"]` with `as_str()`, which
         // would silently drop malformed non-string values again.
-        let token = if explicit_namespace {
-            // Explicit escape: precise single-namespace scope, read+write. NOT widened.
-            NamespaceToken::mint_with_visibility(ns.clone(), vec![], resolved_actor)
-        } else {
-            // Default path: write namespace = local; read scope = ['local'] ∪ visible_namespaces.
-            let primary = Namespace::local();
+        //
+        // The default read set is computed on both paths. The explicit escape
+        // reads only `ns` and keeps the default set beside it, so a handler can
+        // tell a record the request narrowed away from one the caller cannot
+        // read at all. Nothing is read through it (ADR-048 section 9).
+        let default_extra = {
             let mut extra_visible: Vec<Namespace> = match identity.as_ref() {
                 Some(id) => id
                     .visible_namespaces
@@ -950,7 +950,22 @@ impl VerbRegistry {
                 extra_visible.push(actor_namespace);
             }
             extra_visible.push(Namespace::local()); // 'local' always readable; mint dedups
-            NamespaceToken::mint_with_visibility(primary, extra_visible, resolved_actor)
+            extra_visible
+        };
+        let token = if explicit_namespace {
+            // Explicit escape: precise single-namespace scope, read+write. NOT widened.
+            let default_visible = NamespaceToken::mint_with_visibility(
+                Namespace::local(),
+                default_extra,
+                resolved_actor.clone(),
+            )
+            .visible_namespaces()
+            .to_vec();
+            NamespaceToken::mint_with_visibility(ns.clone(), vec![], resolved_actor)
+                .with_default_visible(default_visible)
+        } else {
+            // Default path: write namespace = local; read scope = ['local'] ∪ visible_namespaces.
+            NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
         }
         .with_gate_namespace(ns.clone())
         .with_gate_explicit_namespace(
