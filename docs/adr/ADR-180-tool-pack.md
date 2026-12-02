@@ -2023,15 +2023,20 @@ for a decision, and then sends the call again, and nothing ties the call that ru
      the value, and nothing is stored.
 
    `tool.requests` returns `args_digest` and the stored `args` for each row that carries them, so an approver reads
-   the exact call before deciding. The request mail sent through `notify` carries the digest and the tool, not the
+   the exact call before deciding. They are read under the rule that already governs that verb: a caller whose
+   request selects the row's namespace and passes the gate to `tool.requests` lists every row there, whatever its
+   actor. They are kept after `call_consumed_at` is set, so the call that ran stays checkable against its receipt's
+   digest. The request mail sent through `notify` carries the digest and the tool, not the
    arguments; the approver reads them with `tool.requests`.
 
 3. **The grant binds the call.** `tool.grant` on a row carrying `args_digest` approves that call and nothing else.
    The activity test, in its one home (Amendment 7 item 1), gains one term: `args_digest` is null, or it equals the
    digest of the call being decided. `decide` and `tool.check` take an optional `args` and compute that digest from
-   it. When no `args` are given, an argument-bound grant is not live: `tool.check(tool)` without `args` never answers
-   from it, and a call or check with other arguments falls through to policy and the default exactly as if the grant
-   did not exist. A grant without `args_digest` decides as it does today, for every call and every check, so no
+   it. `tool.call` always describes a call: omitted `args` are `{}` (item 1), the digest of `{}` is computed, and a
+   grant bound to `{}` is live for it. "No `args` given" below means only `tool.check` or `decide` asked about the
+   tool with no call described; `tool.check(tool, args={})` asks about the `{}` call. When no `args` are given, an
+   argument-bound grant is not live: `tool.check(tool)` without `args` never answers from it, and a call or check
+   with other arguments falls through to policy and the default exactly as if the grant did not exist. A grant without `args_digest` decides as it does today, for every call and every check, so no
    stored grant changes meaning.
 
    The by-id entry gains one parameter, `args_digest: Option<&str>`, placed after `registration`, carrying the digest
@@ -2047,17 +2052,24 @@ for a decision, and then sends the call again, and nothing ties the call that ru
    2. The row: no row with that id in the caller's namespace, or a row without `call_args`, is refused with
       `not_found` or `no_stored_call`, naming the id.
    3. The source, from the registry row the request pinned, as in Amendment 9 item 4.
-   4. One writer unit (a new `atomic_unit` caller, added to ADR-091's audit table). It calls the by-id entry on the
-      writer it was handed, with the row's id, the calling actor, the tool, the row's pin, `now` sampled inside the
-      unit and the stored `args_digest`, and requires the row's `call_consumed_at` to be null. When both hold, it sets
-      `call_consumed_at` and `call_receipt_id` (item 5) and, when the grant is counted, spends one use (Amendment 9
-      item 7), all in the same unit. A `false` from the entry is refused with `grant_not_live`, naming the id and the
-      row's status. A consumed row is refused with `call_already_run`, naming the id and its `call_receipt_id`.
+   4. One writer unit (a new `atomic_unit` caller, added to ADR-091's audit table). It reads the row's
+      `call_consumed_at` first: a consumed row is refused with `call_already_run`, naming the id and its
+      `call_receipt_id`, and the by-id entry is not called. Only a row whose `call_consumed_at` is null goes on to the
+      by-id entry, called on the writer the unit was handed with the row's id, the calling actor, the tool, the row's
+      pin, `now` sampled inside the unit and the stored `args_digest`. A `false` from the entry is refused with
+      `grant_not_live`, naming the id and the row's status. A `true` sets `call_consumed_at` and `call_receipt_id`
+      (item 5) and, when the grant is counted, spends one use (Amendment 9 item 7), all in the same unit. The order
+      decides the answer to a second resume: the first one consumed the row and spent the only use of the default
+      count, so the entry alone would answer `false`, and reading `call_consumed_at` first answers
+      `call_already_run`. A resume after a direct call spent that use (acceptance 11) finds the row not consumed and
+      is refused with `grant_not_live`: the stored call never ran, and the grant has no use left.
    5. Dispatch of the stored arguments, as in Amendment 9 items 4, 5 and 8.
 
    The approval this form acts on is the named row, not the newest grant `decide` would select (Amendment 7 item 3
    gives the reason). It therefore computes no policy decision and appends no `tool_check_decided` event; the unit's
-   write and the `tool_called` event are its record, as Amendment 7 item 4 says of a consumer. A requester cannot
+   write and the `tool_called` event are its record, as Amendment 7 item 4 says of a consumer. On that event the
+   approval is the named row: `decision_source` is `request` and `decision_id` is the row's id, which is also its
+   `request_id`. A requester cannot
    approve its own row (base Decision), and the by-id entry requires the calling actor to match the row's actor, so
    only the actor the call was approved for can run it.
 
@@ -2117,17 +2129,27 @@ for a decision, and then sends the call again, and nothing ties the call that ru
   catalog.
 - `exec.run`'s argument vector is not bound (item 3).
 
+### Known rough edge
+
+The stored-call version of Amendment 9's: a resume is consumed in its unit before dispatch (item 4), so a resume the
+gate then refuses at dispatch (Amendment 9 item 6, step 5) stays consumed, and running that call takes a new request
+and a new approval.
+
 ### Acceptance for Amendment 14
 
 Each arm names its must-fail control, stated before the run.
 
 1. Digest. Two `args` objects differing only in key order give one digest; a change to any value, any key or any array
-   order gives another; no `args` and `{}` give the same digest. Control: hash `serde_json::to_vec` output instead of
-   the canonical bytes; the key-order arm goes red.
+   order gives another; no `args` and `{}` give the same digest. Control: hash the bytes of `args` as the request
+   text carried them instead of the canonical bytes; the key-order arm goes red. `serde_json::to_vec` is not a
+   control: without its `preserve_order` feature, which no manifest in the workspace enables, its maps are sorted,
+   and it gives one output for both orders.
 2. Binding. With a grant on a request carrying args A for a `write` tool: `tool.call(tool, A)` dispatches and its
    decision event names the grant; `tool.call(tool, B)` is refused with `ask` from `default`, and nothing is
    dispatched; `tool.check(tool)` without `args` answers `ask` from `default`, and `tool.check(tool, A)` answers
-   `allow` from that grant. Control: drop the new activity term; the B arm goes red.
+   `allow` from that grant. With a grant on a request carrying `{}`: `tool.call(tool)` and `tool.call(tool, {})` both
+   dispatch under it, `tool.check(tool)` does not answer from it and `tool.check(tool, args={})` does. Control: drop
+   the new activity term; the B arm goes red.
 3. Legacy rows. A grant without `args_digest` answers as before for `tool.check` without `args`, with A and with B,
    and the tool pack's existing `decide`, `tool.check` and by-id tests pass unchanged. Control: store the digest of
    `{}` on legacy rows; the B arm goes red.
