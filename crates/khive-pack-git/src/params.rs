@@ -128,7 +128,11 @@ arguments!(PrMerge {
     session_id
 });
 arguments!(PrState { repo, number });
-arguments!(Issue { repo, number });
+arguments!(Issue {
+    repo,
+    number,
+    comments_from
+});
 arguments!(PrList { repo, state });
 arguments!(IssueList { repo, state });
 arguments!(CheckLog { repo, check_run });

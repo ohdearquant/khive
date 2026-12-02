@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `git.issue` returns at most 1,048,576 bytes of comment bodies per call (`comments_budget_bytes`),
+  whole comments only, and `comments_next` names the comment to continue from; pass it back as the
+  new `comments_from` argument. A comment larger than the budget comes back alone and whole, and no
+  text is cut. `comments_truncated` is true exactly when `comments_next` is set.
 - `context` keeps the newest neighbours when more neighbours share a weight than `fanout` admits:
   within a stratum it orders by edge weight, then the record's stored `created_at` (newest first),
   then UUID. A superseded note is shown as its newest replacement the caller can read, with
