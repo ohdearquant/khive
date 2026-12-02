@@ -185,7 +185,7 @@ pub fn delete_document_statements(
 /// for the order-safe combination) so the sidecar tracks the new rowid.
 ///
 /// The indexed `title` and `body` are written in Unicode NFC (see
-/// [`fold_index_text`]), so every caller that builds its insert here indexes
+/// `fold_index_text`), so every caller that builds its insert here indexes
 /// the same characters a search folds its query to.
 pub fn insert_document_statement(table: &str, document: &TextDocument) -> SqlStatement {
     let tags_json = tags_to_json(&document.tags);
