@@ -38,7 +38,9 @@ pub(crate) struct SyncArgs {
 
     /// Config file `--embed` resolves engines from (env `KHIVE_CONFIG`).
     /// Absent: the same home-fallback search `kkernel reindex` uses.
-    #[arg(long = "config", env = "KHIVE_CONFIG", requires = "embed")]
+    /// Not tied to `--embed` by the parser: `KHIVE_CONFIG` is commonly set in
+    /// the environment, and a plain `kkernel sync` must still run there.
+    #[arg(long = "config", env = "KHIVE_CONFIG")]
     config: Option<PathBuf>,
 }
 
