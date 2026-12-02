@@ -136,6 +136,51 @@ fn extra_factory_registration_reports_all_missing_dependency_pairs_before_creati
 }
 
 #[test]
+fn single_runtime_loading_leaves_no_claimable_ingress_authority() {
+    let runtime = KhiveRuntime::memory().unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    PackRegistry::register_packs(&[], runtime.clone(), &mut builder).unwrap();
+    assert!(runtime.claim_ingress_authority().is_err());
+}
+
+#[test]
+fn multi_runtime_loading_leaves_no_claimable_ingress_authority() {
+    let default_runtime = KhiveRuntime::memory().unwrap();
+    let assigned = KhiveRuntime::memory().unwrap();
+    let runtimes = HashMap::from([("assigned".to_string(), assigned.clone())]);
+    let mut builder = VerbRegistryBuilder::new();
+    PackRegistry::register_packs_with_runtimes(&[], &runtimes, &default_runtime, &mut builder)
+        .unwrap();
+    assert!(default_runtime.claim_ingress_authority().is_err());
+    assert!(assigned.claim_ingress_authority().is_err());
+}
+
+#[tokio::test]
+async fn an_authority_claimed_before_loading_still_registers() {
+    let runtime = KhiveRuntime::memory().unwrap();
+    let authority = runtime.claim_ingress_authority().unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    PackRegistry::register_packs(&[], runtime.clone(), &mut builder).unwrap();
+    let enrollment = crate::comm_recipient::RecipientEnrollment {
+        realm: "example".into(),
+        agent_id: uuid::Uuid::new_v4().to_string(),
+        device_id: uuid::Uuid::new_v4(),
+        key_epoch: 1,
+    };
+    assert!(runtime
+        .register_recipient_ingress(
+            &authority,
+            "khive",
+            "device",
+            enrollment,
+            "lambda:receiver",
+            "local"
+        )
+        .await
+        .is_ok());
+}
+
+#[test]
 fn one_missing_dependency_preserves_legacy_error_contract() {
     let error = PackRegistry::validate_pack_selection(&[LEFT_FACTORY.name.to_string()])
         .expect_err("one missing dependency must preserve the singleton error");

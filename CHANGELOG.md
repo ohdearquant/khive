@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `annotates` counts only notes with a live `annotates` edge to one record, each note once; an
   anchor that does not resolve to a record the caller can read is refused, never counted as empty.
   Message notes are never counted. A store without grouped note counts refuses by name.
+- `KhiveRuntime::ingest_verified_recipient` is public and commits an inbound node delivery only
+  under a `RecipientIngress` handle. A host claims the runtime's `IngressAuthority` once, before it
+  loads packs (pack loading seals it), and `register_recipient_ingress` returns the handle for one
+  channel's `(kind, slug)`, enrolled recipient, actor and write namespace. Unregistering, registering
+  again, or another runtime instance ends a handle, and a stale handle commits nothing. A message
+  the secret gate refuses is committed once as quarantined (`invalid_message`) with no plaintext.
 
 ### Changed
 

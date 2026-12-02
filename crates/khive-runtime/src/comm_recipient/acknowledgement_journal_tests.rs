@@ -1,27 +1,36 @@
 use super::*;
 use khive_channel::DeliveryReceiptBinding;
 
-fn fixture() -> (
+async fn fixture() -> (
     KhiveRuntime,
     NamespaceToken,
-    LocalRecipientBinding,
+    RecipientIngress,
     DeliveryReceiptBinding,
 ) {
     let runtime = KhiveRuntime::memory().unwrap();
-    let local = LocalRecipientBinding {
-        actor: "lambda:receiver".into(),
-        realm: "example".into(),
-        slug: "device".into(),
-        agent_id: Uuid::new_v4().to_string(),
-        device_id: Uuid::new_v4(),
-        key_epoch: 1,
-    };
+    let authority = runtime.claim_ingress_authority().unwrap();
+    let local = runtime
+        .register_recipient_ingress(
+            &authority,
+            "khive",
+            "device",
+            RecipientEnrollment {
+                realm: "example".into(),
+                agent_id: Uuid::new_v4().to_string(),
+                device_id: Uuid::new_v4(),
+                key_epoch: 1,
+            },
+            "lambda:receiver",
+            "local",
+        )
+        .await
+        .unwrap();
     let binding = DeliveryReceiptBinding {
         protocol_version: 1,
         logical_message_id: Uuid::new_v4(),
         sender_agent_id: Uuid::new_v4().to_string(),
-        recipient_agent_id: local.agent_id.clone(),
-        recipient_device_id: local.device_id,
+        recipient_agent_id: local.enrollment().agent_id.clone(),
+        recipient_device_id: local.enrollment().device_id,
         recipient_key_epoch: 1,
         contact_generation: 1,
         delivery_attempt_id: Uuid::new_v4(),
@@ -31,13 +40,11 @@ fn fixture() -> (
 
 async fn commit_stored(
     runtime: &KhiveRuntime,
-    token: &NamespaceToken,
-    local: &LocalRecipientBinding,
+    local: &RecipientIngress,
     binding: &DeliveryReceiptBinding,
 ) -> RecipientCommitResult {
     runtime
         .ingest_verified_recipient(
-            token,
             local,
             InboundReceiptTicket::new(binding.clone(), 1),
             VerifiedInboundContent::Message {
@@ -56,8 +63,8 @@ async fn commit_stored(
 
 #[tokio::test]
 async fn due_acknowledgement_entry_preserves_committed_identity_and_finishes_once() {
-    let (runtime, token, local, binding) = fixture();
-    let committed = commit_stored(&runtime, &token, &local, &binding).await;
+    let (runtime, _, local, binding) = fixture().await;
+    let committed = commit_stored(&runtime, &local, &binding).await;
     assert!(committed.created);
     let due = runtime.due_acknowledgements(i64::MAX, 10).await.unwrap();
     assert_eq!(due.len(), 1);
@@ -84,8 +91,8 @@ async fn due_acknowledgement_entry_preserves_committed_identity_and_finishes_onc
 
 #[tokio::test]
 async fn due_acknowledgement_retry_metadata_survives_the_runtime_read() {
-    let (runtime, token, local, binding) = fixture();
-    commit_stored(&runtime, &token, &local, &binding).await;
+    let (runtime, _, local, binding) = fixture().await;
+    commit_stored(&runtime, &local, &binding).await;
     let now = chrono::Utc::now().timestamp_micros();
     let not_before = now + 1_000_000;
     assert!(runtime
@@ -107,8 +114,8 @@ async fn due_acknowledgement_retry_metadata_survives_the_runtime_read() {
 
 #[tokio::test]
 async fn retired_acknowledgement_is_terminal_and_keeps_the_committed_message() {
-    let (runtime, token, local, binding) = fixture();
-    let committed = commit_stored(&runtime, &token, &local, &binding).await;
+    let (runtime, token, local, binding) = fixture().await;
+    let committed = commit_stored(&runtime, &local, &binding).await;
     let note_id = committed.note_id.unwrap();
     let before = runtime
         .list_notes(&token, Some("message"), 10, 0)
@@ -143,7 +150,7 @@ async fn retired_acknowledgement_is_terminal_and_keeps_the_committed_message() {
         .await
         .unwrap()
         .is_empty());
-    let replay = commit_stored(&runtime, &token, &local, &binding).await;
+    let replay = commit_stored(&runtime, &local, &binding).await;
     assert!(!replay.created);
     assert_eq!(replay.note_id, Some(note_id));
     let after = runtime
