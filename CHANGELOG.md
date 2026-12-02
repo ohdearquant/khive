@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `fusion_strategy` in a new `[memory]` config section sets the strategy `memory.recall` uses when a
+  request names none: `rrf`, `weighted`, `union`, `vector_only` or `keyword_only`. A request naming
+  its own strategy, or passing a whole `config`, still decides its own recall, and brain tuning keeps
+  the configured strategy. An unknown name fails startup naming the key, and a daemon started with a
+  different default is not shared. Absent, recall keeps RRF with `k = 10`.
 - `KhiveRuntime::held_entity_keys` returns every key held in a namespace as `HeldEntityKey`
   (entity id, kind and key), ordered by kind then key, under the same namespace token as the other
   store reads. A key a soft delete released is filtered in the read itself, so its cost follows the

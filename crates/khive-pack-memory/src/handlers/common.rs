@@ -349,7 +349,7 @@ pub(super) fn parse_fusion_strategy_str(s: &str) -> Result<FusionStrategy, Runti
 /// already carries. When the configured strategy is of another kind there is nothing to keep
 /// and the named strategy's built-in default applies. A request naming no strategy leaves the
 /// configuration untouched.
-pub(super) fn apply_requested_fusion_strategy(
+pub(crate) fn apply_requested_fusion_strategy(
     cfg: &mut RecallConfig,
     requested: Option<&str>,
 ) -> Result<(), RuntimeError> {

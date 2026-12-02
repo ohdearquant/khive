@@ -1804,7 +1804,7 @@ Recall memory notes with decay-aware hybrid ranking. Each hit carries resolved
 | `score_floor`       | number          | no       | Alias for `min_score`.                                                  |
 | `min_salience`      | number          | no       | Salience floor.                                                         |
 | `memory_type`       | string          | no       | Filter to this type.                                                    |
-| `fusion_strategy`   | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`.              |
+| `fusion_strategy`   | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`. Omitted: `[memory] fusion_strategy` from the config if set, else `rrf`. |
 | `embedding_model`   | string          | no       | Registered model name; defaults to pack config.                         |
 | `include_breakdown` | bool            | no       | Include per-component score breakdown; see below.                       |
 | `include_timings`   | bool            | no       | Return per-stage retrieval timings; see below.                          |
