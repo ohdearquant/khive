@@ -1458,6 +1458,33 @@ pub(crate) async fn policies(
     let policy_id = opt_str(&params, "policy_id")?;
     let limit = opt_u32(&params, "limit", 100, 1000)?;
     let ns = token.namespace().as_str().to_string();
+    let after = match params.get("after") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(raw.trim().to_string()),
+        Some(_) => {
+            return Err(RuntimeError::InvalidInput(
+                "after must be the policy id returned as next_after, or an empty string to start"
+                    .into(),
+            ));
+        }
+    };
+    if let Some(after) = after {
+        if policy_id.is_some() {
+            return Err(RuntimeError::InvalidInput(
+                "after pages the listing and policy_id reads one row; pass one of them".into(),
+            ));
+        }
+        let after = (!after.is_empty()).then_some(after);
+        let (rows, next_after) =
+            policy::list_policies_after(rt, &ns, actor.as_deref(), after.as_deref(), limit).await?;
+        return Ok(json!({
+            "ok": true,
+            "count": rows.len(),
+            "limit": limit,
+            "policies": rows.iter().map(|p| p.to_json()).collect::<Vec<_>>(),
+            "next_after": next_after,
+        }));
+    }
     let rows =
         policy::list_policies(rt, &ns, actor.as_deref(), policy_id.as_deref(), limit).await?;
     Ok(json!({

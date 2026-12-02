@@ -4093,7 +4093,10 @@ reconstructed.
 
 `tool.requests(status, actor, tool, limit=50)` lists grant rows; `tool.policy(actor, tool, decision, note)`
 stores a rule where `actor` and `tool` are exact labels, trailing-`*` prefixes or `*`;
-`tool.policies(actor, limit=100)` lists rules.
+`tool.policies(actor, limit=100)` lists rules. `after` walks every rule in pages: pass `""` to start
+and each page's `next_after` to continue, with the same `actor`; the last page returns
+`next_after: null`. Rows come newest first, ties broken by id, so a walk visits each row once.
+`after` and `policy_id` are exclusive.
 
 ### `tool.policy_delete` — Commissive
 

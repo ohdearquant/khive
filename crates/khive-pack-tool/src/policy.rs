@@ -439,6 +439,76 @@ pub(crate) async fn list_policies(
     rows.iter().map(PolicyRow::from_row).collect()
 }
 
+/// One cursor page of policy rows and the cursor of the next page, `None`
+/// once the filtered rows are exhausted.
+///
+/// The order is `created_at DESC, id DESC`. The id breaks ties between rows
+/// created in the same microsecond, so every row has exactly one place and a
+/// walk visits each row once. The cursor is the id of the last row returned;
+/// each page reads that row's creation time again, so the cursor names a row
+/// and holds no position of its own. A cursor naming no row in the namespace
+/// is refused. The actor filter is applied on every page, so a walk keeps the
+/// filter its caller passes with each cursor.
+pub(crate) async fn list_policies_after(
+    rt: &KhiveRuntime,
+    ns: &str,
+    actor: Option<&str>,
+    after: Option<&str>,
+    limit: u32,
+) -> Result<(Vec<PolicyRow>, Option<String>), RuntimeError> {
+    let mut sql = format!("SELECT {POLICY_COLUMNS} FROM tool_policy WHERE namespace = ?1");
+    let mut params = vec![SqlValue::Text(ns.to_string())];
+    if let Some(after) = after {
+        let boundary = list_policies(rt, ns, None, Some(after), 1)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                RuntimeError::InvalidInput(format!(
+                    "after names no policy row in this namespace: {after}; pass the next_after of the previous page"
+                ))
+            })?;
+        params.push(SqlValue::Integer(boundary.created_at));
+        let created = params.len();
+        params.push(SqlValue::Text(boundary.id));
+        let id = params.len();
+        sql.push_str(&format!(
+            " AND (created_at < ?{created} OR (created_at = ?{created} AND id < ?{id}))"
+        ));
+    }
+    if let Some(actor) = actor {
+        params.push(SqlValue::Text(actor.to_string()));
+        sql.push_str(&format!(
+            " AND {}",
+            pattern_match_sql("actor", params.len())
+        ));
+    }
+    params.push(SqlValue::Integer(i64::from(limit) + 1));
+    sql.push_str(&format!(
+        " ORDER BY created_at DESC, id DESC LIMIT ?{}",
+        params.len()
+    ));
+    let mut reader = rt.sql().reader().await?;
+    let rows = reader
+        .query_all(SqlStatement {
+            sql,
+            params,
+            label: Some("tool_policy_page".into()),
+        })
+        .await?;
+    let mut rows = rows
+        .iter()
+        .map(PolicyRow::from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    let next_after = if rows.len() > limit as usize {
+        rows.truncate(limit as usize);
+        rows.last().map(|row| row.id.clone())
+    } else {
+        None
+    };
+    Ok((rows, next_after))
+}
+
 /// Match a trusted pattern expression against the bound value. Tool callers
 /// pass `lower(tool)` and ASCII-folded bytes; actor callers retain exact bytes.
 ///

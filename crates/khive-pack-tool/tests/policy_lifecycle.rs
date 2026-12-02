@@ -171,6 +171,96 @@ async fn tool_policies_without_policy_id_preserves_actor_and_limit_behavior() {
 }
 
 #[tokio::test]
+async fn tool_policies_cursor_walk_visits_every_filtered_row_once() {
+    let f = Fixture::new(true);
+    let mut expected = Vec::new();
+    for index in 0..7 {
+        let row = f
+            .policy("svc:walk", &format!("t.walk{index}"), "allow")
+            .await;
+        expected.push(row["id"].as_str().unwrap().to_string());
+    }
+    let other = f.policy("svc:other", "t.other", "deny").await;
+    // Three rows share one creation time, so only the id orders them, and the
+    // boundary between the second and third page falls inside that group.
+    for id in &expected[2..5] {
+        f.write(
+            "UPDATE tool_policy SET created_at=?1 WHERE id=?2",
+            vec![SqlValue::Integer(5), SqlValue::Text(id.clone())],
+        )
+        .await;
+    }
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut after = json!("");
+    let mut pages = 0;
+    loop {
+        let page = f
+            .call(
+                "tool.policies",
+                json!({"actor": "svc:walk", "limit": 3, "after": after}),
+            )
+            .await;
+        pages += 1;
+        assert!(pages <= 3, "the walk must end: {page}");
+        let rows = page["policies"].as_array().unwrap();
+        assert_eq!(page["count"], rows.len(), "{page}");
+        for row in rows {
+            assert_eq!(
+                row["actor"], "svc:walk",
+                "every page keeps the filter: {page}"
+            );
+            seen.push(row["id"].as_str().unwrap().to_string());
+        }
+        match &page["next_after"] {
+            Value::Null => break,
+            Value::String(next) => {
+                assert_eq!(rows.last().unwrap()["id"], json!(next), "{page}");
+                after = json!(next);
+            }
+            other => panic!("next_after must be a string or null: {other}"),
+        }
+    }
+    assert_eq!(pages, 3, "7 rows in pages of 3");
+    let mut walked = seen.clone();
+    walked.sort();
+    let mut wanted = expected.clone();
+    wanted.sort();
+    assert_eq!(walked, wanted, "every row exactly once");
+    assert!(!seen.iter().any(|id| other["id"] == json!(id)));
+
+    let whole = f
+        .call(
+            "tool.policies",
+            json!({"actor": "svc:walk", "limit": 100, "after": ""}),
+        )
+        .await;
+    assert_eq!(whole["next_after"], Value::Null, "{whole}");
+    let whole: Vec<String> = whole["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(whole, seen, "pages follow the order of one listing");
+
+    let unknown = f
+        .error(
+            "tool.policies",
+            json!({"after": "00000000-0000-4000-8000-000000000000"}),
+        )
+        .await;
+    assert!(unknown.contains("after names no policy row"), "{unknown}");
+    let both = f
+        .error(
+            "tool.policies",
+            json!({"after": "", "policy_id": expected[0]}),
+        )
+        .await;
+    assert!(both.contains("policy_id"), "{both}");
+}
+
+#[tokio::test]
 async fn malformed_policy_timestamps_cannot_fall_through_to_read_allow() {
     for column in ["created_at", "updated_at", "deleted_at"] {
         let f = Fixture::new(true);
