@@ -4,6 +4,54 @@
 **Date**: 2026-05-27
 **Authors**: khive maintainers
 
+## Amendment (2026-12-01): lint scope and endpoint states (#7137)
+
+**Status: Accepted (2026-12-01).** Acceptance of the text is not implementation
+acceptance; the dependent implementation lands on its own gates. The contract is
+specified in the revised
+[section 9](#9-kg-lint--configurable-graph-hygiene-rules-deferred); this block
+records what changed and why.
+
+Two `knowledge.lint` runs over the same store could report different edge counts,
+degrees and orphans with nothing in either report to say why: an edge whose
+endpoint lies in a namespace the request did not read is dropped from the report
+and from every aggregate. A non-deleted edge whose endpoint no backend holds was
+counted but never reported. This amendment makes four changes:
+
+1. **Scope on every response.** Every response, stats-only included, carries
+   `scope: { namespaces }`: the namespaces the inspection read, in the request
+   token's visibility order. Two runs with different scopes are expected to count
+   differently.
+2. **Endpoint states.** Every `dangling-edge` violation carries
+   `endpoints: { source, target }`, each one of `live`, `soft_deleted`, `absent` or
+   `outside_scope`.
+3. **Absent endpoints are reported.** An edge with an endpoint that no captured
+   owner returns by ID, as an entity, note, edge or event, is a `dangling-edge`
+   violation at `error` with `auto_fixable: false`. `fix=true` prepares no action
+   and writes no receipt for it. An unavailable endpoint owner still fails the
+   inspection and is never reported as absent.
+4. **Outside-scope endpoints, under explicit narrowing only.** When the request
+   supplies an explicit `namespace` argument, an endpoint whose namespace is
+   outside the narrowed set but inside the visible set the same caller receives
+   without that argument is `outside_scope`, and its edge stays in the report and
+   in the aggregates. A violation whose non-live endpoints are all `outside_scope`
+   is reported at `warn` with `auto_fixable: false`. Every other endpoint the
+   caller cannot see keeps the existing behaviour: an endpoint outside the caller's
+   default visibility, or hidden by mailbox policy, removes its edge from the
+   report and from every aggregate, and no state is reported for it.
+
+No state discloses anything about a record outside the caller's default
+visibility. `outside_scope` reports only that the endpoint lies in a namespace the
+caller reads by default and the request left out; its namespace, kind, deletion
+state and content are not reported. The existing contract already counts an edge
+with an absent endpoint and drops an edge with a hidden one, so reporting absent
+endpoints adds no signal about hidden records.
+
+To classify endpoints, the runtime carries on the request token the visible set
+the request would receive without its `namespace` argument. Inspection reads it
+only to classify an endpoint, never to list or count records. Dependent code
+PRs reference #7137 and follow this text.
+
 ## Amendment (2026-10-09): graph lint contract (#4813)
 
 **Status: Accepted (2026-10-09).** Acceptance of the text is not implementation
@@ -950,7 +998,9 @@ project-specific conventions. The output is machine-readable and actionable.
 The [2026-10-09 amendment](#amendment-2026-10-09-graph-lint-contract-4813)
 specifies the thirteen built-in rules, statistics, and three guarded fix families
 for #4813 below. `knowledge.lint` implements the built-in contract. Custom rules and
-`knowledge.lint_config` remain a separate deferred scope.
+`knowledge.lint_config` remain a separate deferred scope. The
+[2026-12-01 amendment](#amendment-2026-12-01-lint-scope-and-endpoint-states-7137)
+adds the response scope and the endpoint states of `dangling-edge` (#7137).
 
 #### Lint request and caller scope
 
@@ -964,14 +1014,16 @@ for #4813 below. `knowledge.lint` implements the built-in contract. Custom rules
 
 Wrong parameter types, explicit nulls, and unknown severity spellings are
 `InvalidInput`. `stats-only` cannot be combined with another rule or `fix=true`;
-its response is exactly `{ "stats": LintStats }`. A valid severity has no effect
-in stats-only mode. Selectors and severity filter violations and fix candidates,
+its response is exactly `{ "stats": LintStats, "scope": LintScope }`. A valid
+severity has no effect in stats-only mode. Selectors and severity filter violations and fix candidates,
 not the statistics population.
 
 The verb has access class **Write**, using the strongest effect of its parameters
 as `gtd.repair` does. Inspection with `fix=false` changes no domain rows; normal
 dispatch audit behavior is unaffected. Caller identity and namespace visibility
 come from the request token, never from caller-supplied actor or namespace fields.
+An explicit dispatch-level `namespace` argument narrows the token's visible set to
+that one namespace before the handler runs.
 Each fix also passes the ordinary create, update, or delete gate for its record.
 A Write admission alone does not authorize those mutations.
 
@@ -981,13 +1033,21 @@ edges are distinct from the knowledge corpus tables: corpus atoms and sections d
 not enter these counts unless they independently exist as graph records. Apply
 normal namespace and mailbox visibility before reports, counts, endpoint
 inspection, or error text can disclose a record. An edge hidden by endpoint
-visibility cannot contribute to the visible report or aggregates.
+visibility cannot contribute to the visible report or aggregates. The one
+exception is an `outside_scope` endpoint, defined with `dangling-edge` below: its
+edge stays, and the endpoint's state is all that is reported about it.
 
 Walk every page using existing cancellation/deadline checks. A read error,
 unavailable endpoint owner, or deadline failure returns an error, never a
 successful truncated report. An absent endpoint is distinct from a confirmed
 soft-deleted endpoint. This walk is a captured observation, not a promised
 cross-table or cross-backend snapshot.
+
+Every response carries `scope.namespaces`: the namespaces the inspection read, in
+the request token's visibility order. Under an explicit `namespace` argument the
+token also carries the visible set the same caller receives without that argument;
+inspection reads that set only to classify endpoints, never to list or count
+records.
 
 Keep backend identity together with namespace and record identity during capture
 and fix routing. Visiting the same backend through several pack registrations
@@ -1010,7 +1070,7 @@ liveness requirement described after the table.
 | Rule ID                  | Severity | Predicate                                                                                                                                                                                                                                                                       |
 | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `orphan-entity`          | error    | A live entity has degree zero.                                                                                                                                                                                                                                                  |
-| `dangling-edge`          | error    | A non-deleted edge has a confirmed soft-deleted source or target; report once per edge even if both endpoints are deleted. A hard-missing or unavailable endpoint is not evidence of this predicate.                                                                            |
+| `dangling-edge`          | error    | A non-deleted edge has an endpoint that is not `live`: `soft_deleted`, `absent` or `outside_scope`, as defined below. Report once per edge with both endpoint states. An unavailable endpoint owner fails inspection. `warn` when every non-live endpoint is `outside_scope`.   |
 | `min-edge-density`       | error    | A live concept has degree below 4, project below 3, or person below 1. Other kinds have no invented minimum.                                                                                                                                                                    |
 | `direction-violation`    | error    | The resolved `(source_kind, relation, target_kind)` fails the current ADR-002 contract or loaded pack `EDGE_RULES`, including applicable subtype and annotates endpoint rules. Use the shared link-contract validation; absence or deletion alone is not a direction violation. |
 | `missing-entity-type`    | warn     | A live project/resource has canonical `Entity.entity_type` equal to `None` or the empty string. A type stored only in `properties.entity_type` does not satisfy this rule; the message identifies that legacy property-only case.                                               |
@@ -1039,6 +1099,20 @@ not invent a direction failure. Tombstone resolution still applies caller-visibl
 namespace and mailbox policy before any report or aggregate can disclose it;
 a successful by-ID storage lookup alone is not permission to reveal the row.
 
+Each `dangling-edge` violation carries `endpoints: { source, target }`, one state
+each. `live` is a visible, non-deleted record. `soft_deleted` is a visible,
+confirmed tombstone. `absent` is an ID that no captured owner returns as an
+entity, note, edge or event; an unavailable owner fails inspection instead.
+`outside_scope` is a record whose namespace is outside the token's visible set
+under an explicit `namespace` argument and inside the visible set the same caller
+receives without it. Any other record the caller cannot see, a mailbox-hidden one
+included, removes its edge as above and has no state. A violation with a
+`soft_deleted` or `absent` endpoint has severity `error`; one whose non-live
+endpoints are all `outside_scope` has severity `warn`. Only the state of an
+`outside_scope` endpoint is reported, never its namespace, kind, deletion state
+or content; it satisfies no positive semantic relation witness and gives no
+direction violation. In raw incidence an edge counts only at its `live` ends.
+
 The two legacy paper rules apply literally to `kind=concept` plus the string
 `properties.type="paper"`; document-kind papers are outside this amendment.
 Property presence is object-member presence: present null counts as present for
@@ -1066,6 +1140,8 @@ type LintSubject =
   | { substrate: "edge"; namespace: string; edge_id: Uuid }
   | { substrate: "note"; namespace: string; note_id: Uuid; note_kind: string };
 
+type EndpointState = "live" | "soft_deleted" | "absent" | "outside_scope";
+
 type LintViolation = LintSubject & {
   rule: RuleId; // One of the thirteen IDs above.
   severity: "error" | "warn" | "info";
@@ -1073,6 +1149,7 @@ type LintViolation = LintSubject & {
   suggestion: string;
   auto_fixable: boolean;
   member_ids?: Uuid[]; // Required only for duplicate-name; absent for other rules.
+  endpoints?: { source: EndpointState; target: EndpointState }; // dangling-edge only.
 };
 
 type LintSummary = {
@@ -1097,14 +1174,17 @@ type LintStats = {
   property_coverage: { entities: PropertyCoverage; notes: PropertyCoverage };
 };
 
+type LintScope = { namespaces: string[] }; // Namespaces read, in visibility order.
+
 type LintReport = {
   violations: LintViolation[];
   summary: LintSummary;
   stats: LintStats;
+  scope: LintScope;
 };
 
 type LintResponse =
-  | { stats: LintStats } // stats-only
+  | { stats: LintStats; scope: LintScope } // stats-only
   | (LintReport & {
     fixes?: FixReceipt[]; // Present exactly when fix=true, including an empty array.
   });
@@ -1122,14 +1202,15 @@ lexicographically. `summary.total = errors + warnings + infos` counts this
 filtered, pre-fix array, and `by_rule` partitions the same array. Fixes never erase
 or rewrite reported violations or recompute the report's statistics.
 `auto_fixable` describes the rule's fix family: true for the three families below,
-false otherwise. It does not promise that the current backend can execute the
+false otherwise, and false for a `dangling-edge` violation with no `soft_deleted`
+endpoint. It does not promise that the current backend can execute the
 particular action; that is the receipt's job.
 
 | Statistic                        | Population and meaning                                                                                                                                                                                                                                                                       |
 | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `total_entities`, `entity_kinds` | Caller-visible, non-deleted entity rows, deduplicated by identity; counts partition by stored kind.                                                                                                                                                                                          |
 | `total_notes`, `note_kinds`      | Caller-visible, non-deleted note rows, deduplicated by identity; counts partition by stored kind.                                                                                                                                                                                            |
-| `total_edges`, `edge_relations`  | Caller-visible, non-deleted edge rows, including dangling edges and deduplicated by edge ID; counts partition by stored relation. This is not a count restricted to live endpoints.                                                                                                          |
+| `total_edges`, `edge_relations`  | Caller-visible, non-deleted edge rows, including dangling edges and edges with an `outside_scope` endpoint, deduplicated by edge ID; counts partition by stored relation. This is not a count restricted to live endpoints.                                                                  |
 | `avg_density`                    | Sum of the distinct incident non-deleted edge counts of the live entities, divided by `total_entities`. An edge between two live entities contributes once to each; a self-loop once; a dangling edge only at its live end. Zero when there are no live entities; always finite.             |
 | `density_histogram`              | Decimal nonnegative degree strings to the number of live entities at that degree. Omit empty buckets; the bucket counts sum to `total_entities`.                                                                                                                                             |
 | `property_coverage.entities`     | For every top-level property key observed on live entities, `present` is the count of entities whose properties object contains that exact key, and `total` is `total_entities`. Present null counts; absent/non-object properties contain no keys. Values and nested keys are not exported. |
