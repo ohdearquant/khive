@@ -859,6 +859,8 @@ name or an alias, the verb claims `forms/wording/<folded wording>` on that field
 none. A field keeps the claim on a wording it no longer answers to, and those four verbs do not
 give that wording to another field. `forms.replay` writes fields only into a namespace that holds
 none, and refuses, writing nothing, a document whose fields answer to one wording twice.
+`forms.replay` claims the name and the aliases the document carries and no former name, so a
+wording a field stopped answering to before the replay is free afterwards.
 
 A key's prefix then names the pack that writes it, so a reader knows whose uniqueness refused a
 clash, and neither pack writes under the other's prefix. A field name and an operation node name in
