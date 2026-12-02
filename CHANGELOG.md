@@ -123,6 +123,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `propose` help shows `metadata` on an `add_edge` changeset. The apply path already accepted it,
   checking and storing it as `link` does, but the help listed only `weight`.
 
+### Fixed
+
+- Lexical search matches canonically equivalent spellings. The text store writes each entity and
+  note document's title and body in Unicode NFC and folds every query, short-token signal and
+  `term_stats` term the same way, so the CJK compatibility ideograph U+F963 and its unified form
+  U+5317 find each other, as do a decomposed `e` plus U+0301 and the precomposed U+00E9.
+  Characters with no canonical equivalent stay distinct: simplified and traditional forms are not
+  converted. Documents indexed before this release keep their stored spelling until written again:
+  run `kkernel reindex --fts-only` in each namespace to rewrite its entity and note documents in
+  NFC.
+  The text store's `get_document` returns the folded text. `khive-db` depends on `icu_normalizer`.
+
 ### Breaking (Rust crates)
 
 - `khive_types::event::EventKind` adds `ToolSourceCorrected` and `ToolRegistrationRestored`, and

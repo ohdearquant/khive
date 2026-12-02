@@ -1,9 +1,11 @@
 //! FTS5-backed `TextSearch`: one virtual table per model, scores normalized to `(0.05, 1.0]`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
+use icu_normalizer::ComposingNormalizerBorrowed;
 use uuid::Uuid;
 
 use khive_score::DeterministicScore;
@@ -181,6 +183,10 @@ pub fn delete_document_statements(
 /// This statement alone leaves [`rowid_map_table`] out of date — pair it with
 /// [`insert_document_map_statement`] (or use [`insert_document_statements`]
 /// for the order-safe combination) so the sidecar tracks the new rowid.
+///
+/// The indexed `title` and `body` are written in Unicode NFC (see
+/// `fold_index_text`), so every caller that builds its insert here indexes
+/// the same characters a search folds its query to.
 pub fn insert_document_statement(table: &str, document: &TextDocument) -> SqlStatement {
     let tags_json = tags_to_json(&document.tags);
     let metadata_json = document.metadata.as_ref().map(|v| v.to_string());
@@ -193,8 +199,10 @@ pub fn insert_document_statement(table: &str, document: &TextDocument) -> SqlSta
         params: vec![
             SqlValue::Text(document.subject_id.to_string()),
             SqlValue::Text(document.kind.to_string()),
-            SqlValue::Text(document.title.clone().unwrap_or_default()),
-            SqlValue::Text(document.body.clone()),
+            SqlValue::Text(
+                fold_index_text(document.title.as_deref().unwrap_or_default()).into_owned(),
+            ),
+            SqlValue::Text(fold_index_text(&document.body).into_owned()),
             SqlValue::Text(tags_json),
             SqlValue::Text(document.namespace.clone()),
             match metadata_json {
@@ -490,6 +498,20 @@ fn micros_to_dt(micros: i64) -> DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
+/// Fold text to Unicode Normalization Form C before it reaches an FTS5 table
+/// or a MATCH expression.
+///
+/// The indexed columns a document writes (`title`, `body`) and every query
+/// string a search reads pass through this one function, so canonically
+/// equivalent spellings index and match as the same characters: the CJK
+/// compatibility ideograph U+F963 folds to its unified form U+5317, and a
+/// decomposed `e` followed by U+0301 matches a stored U+00E9. NFC leaves every
+/// character without a canonical equivalent unchanged, so U+53F0 and U+81FA
+/// stay distinct. Text already in NFC is returned borrowed.
+fn fold_index_text(text: &str) -> Cow<'_, str> {
+    ComposingNormalizerBorrowed::new_nfc().normalize(text)
+}
+
 /// Sanitize an FTS5 query string to prevent driver errors from special
 /// chars: replace grouping/separator chars with spaces (splitting
 /// punctuated identifiers into terms), strip remaining FTS5 operator
@@ -745,6 +767,10 @@ fn join_plain_groups(groups: &[String]) -> String {
 /// Returns `None` when the sanitized query is empty (caller short-circuits
 /// to an empty result set rather than sending an invalid MATCH expression).
 fn build_match_expr(query: &str, mode: TextQueryMode) -> Option<String> {
+    // Fold before sanitizing so token lengths and phrase literals are taken
+    // from the same characters the indexed columns were written in.
+    let folded = fold_index_text(query);
+    let query: &str = &folded;
     match mode {
         TextQueryMode::AnyTerm => {
             let groups: Vec<String> = query
@@ -1088,6 +1114,8 @@ fn batch_upsert_documents_dml(
         let result = (|| {
             conn.execute(&del_sql, rusqlite::params![namespace, &id_str])?;
 
+            let title = fold_index_text(doc.title.as_deref().unwrap_or(""));
+            let body = fold_index_text(&doc.body);
             let tags_json = tags_to_json(&doc.tags);
             let metadata_json: Option<String> = doc.metadata.as_ref().map(|v| v.to_string());
 
@@ -1096,8 +1124,8 @@ fn batch_upsert_documents_dml(
                 rusqlite::params![
                     &id_str,
                     &doc.kind.to_string(),
-                    doc.title.as_deref().unwrap_or(""),
-                    &doc.body,
+                    &*title,
+                    &*body,
                     &tags_json,
                     namespace,
                     &metadata_json,
@@ -1568,8 +1596,10 @@ impl TextSearch for Fts5TextSearch {
 
             let mut results = Vec::with_capacity(request.terms.len());
             for term in &request.terms {
-                // Keep document frequency aligned with the per-token search expression.
-                let sanitized = sanitize_fts5_token_group(term).unwrap_or_default();
+                // Keep document frequency aligned with the per-token search expression,
+                // folded as `build_match_expr` folds a query.
+                let sanitized =
+                    sanitize_fts5_token_group(&fold_index_text(term)).unwrap_or_default();
                 if sanitized.is_empty() {
                     results.push(TextTermStats {
                         term: term.clone(),
