@@ -256,6 +256,61 @@ struct AssignParams {
     context_entity_id: Option<String>,
     #[serde(default)]
     tags: Option<Vec<String>>,
+    #[serde(default)]
+    properties: Option<Value>,
+}
+
+/// The task fields `gtd.assign` takes as parameters. Inside `properties` each
+/// would be a second spelling of one field, so the verb refuses it there.
+const ASSIGN_PARAMETER_FIELDS: &[&str] = &[
+    "description",
+    "assignee",
+    "priority",
+    "status",
+    "due",
+    "timezone",
+    "start",
+    "end",
+    "depends_on",
+    "context_entity_id",
+    "tags",
+];
+
+/// The caller's `gtd.assign` properties as the stored property object, refusing
+/// a task field the verb takes as a parameter and a reserved key.
+fn assign_properties(properties: Option<Value>) -> Result<Value, RuntimeError> {
+    let properties = match properties {
+        None | Some(Value::Null) => return Ok(json!({})),
+        Some(Value::Object(properties)) => properties,
+        Some(other) => {
+            return Err(RuntimeError::InvalidInput(format!(
+                "properties must be an object or null; got {}",
+                mask_for_redaction_surface(RedactionSurface::GateProbe, &other.to_string())
+            )))
+        }
+    };
+    if let Some(field) = ASSIGN_PARAMETER_FIELDS
+        .iter()
+        .find(|field| properties.contains_key(**field))
+    {
+        return Err(RuntimeError::InvalidInput(format!(
+            "properties.{field} is a gtd.assign parameter; pass it as {field}"
+        )));
+    }
+    let properties = Value::Object(properties);
+    khive_runtime::secret_gate::reject_reserved_secret_gate_property(Some(&properties))?;
+    Ok(properties)
+}
+
+/// Whether a stored task carries every property a replayed `gtd.assign` supplies,
+/// with the same value.
+fn holds_supplied_properties(stored: Option<&Value>, supplied: &Value) -> bool {
+    let Some(supplied) = supplied.as_object() else {
+        return true;
+    };
+    supplied
+        .iter()
+        .all(|(key, value)| stored.and_then(|stored| stored.get(key)) == Some(value))
 }
 
 #[derive(Deserialize)]
@@ -1195,6 +1250,7 @@ impl GtdPack {
     ) -> Result<Value, RuntimeError> {
         fold_alias(&mut params, "description", "content")?;
         let p: AssignParams = deser(params)?;
+        let supplied_properties = assign_properties(p.properties)?;
 
         // #625/#626: `gtd.assign` and the generic `create(kind="note",
         // note_kind="task")` path (`TaskHook`, see hook.rs) share one
@@ -1214,7 +1270,7 @@ impl GtdPack {
             depends_on: p.depends_on,
             context_entity_id: p.context_entity_id,
             tags: p.tags.map(|tags| json!(tags)),
-            properties: json!({}),
+            properties: supplied_properties.clone(),
         };
         let prepared =
             crate::task_create::prepare_task_create(self.runtime(), token, input).await?;
@@ -1231,7 +1287,9 @@ impl GtdPack {
                 .into_iter()
                 .next();
             if let Some(existing) = existing {
-                if existing.content == prepared.content {
+                if existing.content == prepared.content
+                    && holds_supplied_properties(existing.properties.as_ref(), &supplied_properties)
+                {
                     (existing, true)
                 } else {
                     return Err(idempotency_conflict(key, existing.id));
@@ -1270,7 +1328,13 @@ impl GtdPack {
                             .into_iter()
                             .next();
                         match raced {
-                            Some(existing) if existing.content == prepared.content => {
+                            Some(existing)
+                                if existing.content == prepared.content
+                                    && holds_supplied_properties(
+                                        existing.properties.as_ref(),
+                                        &supplied_properties,
+                                    ) =>
+                            {
                                 (existing, true)
                             }
                             Some(existing) => {

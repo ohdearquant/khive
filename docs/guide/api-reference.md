@@ -1573,9 +1573,11 @@ Create a GTD task (note with `kind=task`).
 | `context_entity_id` | uuid            | no       | Full UUID of a related KG entity. Prefixes are rejected because the stored relationship is an explicit stable reference; Agent responses preserve it canonically.    |
 | `tags`              | array\<string\> | no       | Tag list.                                                                                                                                                            |
 | `idempotency_key`   | string          | no       | Key scoped to the caller's namespace, at most 512 UTF-8 bytes, no NUL. See the replay rule below.                                                                    |
+| `properties`        | object          | no       | Further task properties, written with the task. A field this verb takes as a parameter, or a reserved key, is refused there.                                         |
 
-With `idempotency_key`, a replay whose stored content matches the original returns the original
-task with `replayed=true` and records no new dependency edges. Different content under the same
+With `idempotency_key`, a replay whose stored content matches the original, and whose
+`properties` carry the values stored for them, returns the original task with `replayed=true`
+and records no new dependency edges. Different content under the same
 key is refused with the conflict error `idempotency_key_conflict`; its details carry `reason`,
 `key` and `existing_id` (the task that holds the key).
 
