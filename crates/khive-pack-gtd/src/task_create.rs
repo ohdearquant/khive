@@ -23,8 +23,8 @@ use crate::schema::{
 
 /// Task-create fields, already extracted from either `gtd.assign`'s top-level
 /// params or the generic create path's args. `properties` carries the
-/// generic path's nested-properties object (empty for `gtd.assign`, which has
-/// no nested-properties calling convention) — [`prepare_task_create`] falls
+/// generic path's nested-properties object, or the properties a `gtd.assign`
+/// caller supplied less the fields it takes as parameters — [`prepare_task_create`] falls
 /// back to recognized nested GTD fields when their top-level form is absent,
 /// so `create(kind="note", note_kind="task",
 /// properties={"priority": "p1"})` keeps working without a second type policy.
