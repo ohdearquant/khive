@@ -1872,3 +1872,83 @@ Mutation expectations, stated before running: treating exit 1 as clean turns 141
 call then commits a tree holding conflict markers; dropping the remote-tracking tip check turns the
 first three cases of 142 red while 140 and 143 stay green; letting an ancestor `expected_head`
 fast-forward turns 143 red.
+
+## Amendment 28 (2026-12-01): opening a pull request as a draft and marking it ready
+
+**Status**: Proposed (2026-12-01). The ADR's Accepted status and every amendment above stand unchanged
+except where this amendment names a sentence it replaces.
+
+### The gap
+
+`git.pr_open` always opens a pull request ready for review. A caller that wants a pull request
+visible before it asks for review, or whose repository defers its heavier checks until a pull
+request leaves draft, has no way to open one as a draft, and nothing in the pack turns a draft
+ready. Amendment 17 lists draft state among what its verbs do not cover; for draft state, and for
+nothing else on that list, this amendment replaces that sentence.
+
+### A28.1 `draft` on `git.pr_open`
+
+- `git.pr_open` takes an optional `draft`, a boolean, default false. Any other JSON type, `null`
+  included, refuses `invalid_params` before any platform request.
+- With `draft: true` the create request carries `"draft": true`. With `draft` absent or false the
+  request is unchanged from today, so every existing `git.pr_open` arm holds as written.
+- The reply must report `draft` equal to what was asked. A reply that reports otherwise leaves the
+  receipt unknown with `remote_response`: a pull request exists, in a state the caller did not ask
+  for. The result gains `draft`.
+- A platform that refuses a draft for the repository is reported as any refused open is.
+
+### A28.2 `git.pr_ready`
+
+```
+git.pr_ready(repo, number, expected_head)
+    -> {number, head_sha, draft, authority, receipt_id}
+```
+
+- Gated and credentialed as Amendment 17 item 3 gates `git.pr_edit` and `git.pr_close`, in the same
+  order, and bound to `expected_head` the same way.
+- Only the opener marks a pull request ready, unless the `git.pr_ready.others` policy row allows the
+  caller, decided as Amendment 17 item 4 decides; `authority` says which evidence admitted the call.
+- An open draft only. A closed or merged pull request refuses `pull_request_closed`; one that is
+  already ready refuses `pull_request_not_draft` before any write. There is no successful no-op, so a
+  success always means the pull request left draft through this call.
+- The platform has no REST call for this change, so the write is the GraphQL mutation
+  `markPullRequestReadyForReview`, given the pull request's node id from the read. The reply must
+  show the same number, `isDraft` false and a head equal to `expected_head`. Otherwise the receipt is
+  unknown with `remote_response`, or with `changed_head_mismatch` when only the head differs, as in
+  Amendment 17 item 5.
+- `git.reconcile` leaves a `git.pr_ready` receipt unknown, for Amendment 17 item 6's reason: anyone
+  can mark a draft ready, so reading the pull request cannot show this receipt did it.
+- It is a write. It writes a receipt and an audit row, ADR-108 Amendment 2 item 2's table lists it
+  with the other pull request writes, and the operation classifier lists it with `git.pr_edit`.
+
+### A28.3 What this does not do
+
+It does not turn a ready pull request back into a draft, request reviewers, or change any other
+field. It changes no existing verb's behaviour when `draft` is not sent.
+
+### Acceptance
+
+147. **Draft open.** `draft: true` sends `"draft": true` in the create request, the platform then
+     reports the pull request as a draft, the result carries `draft: true`, and the receipt is
+     committed. Control: the same call without `draft` sends a request with no `draft` key and the
+     result carries `draft: false`.
+148. **Shape.** `draft` given as a string, a number or null refuses `invalid_params` with no platform
+     request.
+149. **Reply mismatch.** A reply reporting a ready pull request to a draft request leaves the receipt
+     unknown with `remote_response`.
+150. **Ready.** The opener's `git.pr_ready` on its draft sends one `markPullRequestReadyForReview`
+     mutation carrying the node id as a variable, the platform then reports the pull request ready,
+     and `authority` is `platform_login`.
+151. **Only a draft.** A ready pull request refuses `pull_request_not_draft` and a closed or merged one
+     refuses `pull_request_closed`, each with no mutation sent.
+152. **Opener.** A caller that did not open the pull request refuses `not_opener` with the decision on
+     the receipt and no write; the same call succeeds once `git.pr_ready.others` allows it (control).
+153. **Head and reply.** A stale `expected_head` refuses `expected_head_mismatch` with no write; a
+     reply still reporting a draft, or another number, leaves the receipt unknown with
+     `remote_response`; a reply whose head moved leaves it unknown with `changed_head_mismatch`.
+154. **Reconcile.** `git.reconcile` returns a `git.pr_ready` receipt unchanged with no credential
+     resolved and no platform request.
+
+Mutation expectations, stated before running: removing the not-draft check turns 151's first case
+red, because the mutation is then sent; sending `"draft": false` when `draft` is absent turns 147's
+control red; dropping the opener check turns 152's refusal red while its control stays green.
