@@ -285,6 +285,42 @@ async fn a_key_another_live_entity_holds_refuses_without_naming_the_holder() {
 }
 
 #[tokio::test]
+async fn held_entity_keys_lists_each_held_key_once_under_its_current_holder() {
+    let rt = rt();
+    let other = tok("archive-names-held-other");
+    let empty = tok("archive-names-held-empty");
+    let tok = tok("archive-names-held");
+    let second = keyed(&rt, &tok, "k:b", "Second", &[]).await;
+    let first = keyed(&rt, &tok, "k:a", "First", &[]).await;
+    let former = keyed(&rt, &tok, "k:moved", "Former holder", &[]).await;
+    let dropped = keyed(&rt, &tok, "k:dropped", "Dropped", &[]).await;
+    keyed(&rt, &other, "k:elsewhere", "Elsewhere", &[]).await;
+    assert!(rt.delete_entity(&tok, former.id, false).await.unwrap());
+    assert!(rt.delete_entity(&tok, dropped.id, false).await.unwrap());
+    let current = keyed(&rt, &tok, "k:moved", "Current holder", &[]).await;
+
+    let held = |id: Uuid, key: &str| HeldEntityKey {
+        entity_id: id,
+        kind: "concept".to_owned(),
+        key: key.to_owned(),
+    };
+    assert_eq!(
+        rt.held_entity_keys(&tok).await.unwrap(),
+        vec![
+            held(first.id, "k:a"),
+            held(second.id, "k:b"),
+            held(current.id, "k:moved"),
+        ],
+        "released keys are not listed, a key taken again is listed once under its new holder, \
+         and the order is kind then key"
+    );
+    // The released rows are still stored: the full read sees them.
+    let all = rt.namespace_keys(&tok).await.unwrap();
+    assert_eq!(all.rows.values().map(Vec::len).sum::<usize>(), 5);
+    assert_eq!(rt.held_entity_keys(&empty).await.unwrap(), Vec::new());
+}
+
+#[tokio::test]
 async fn a_key_whose_only_holder_is_deleted_is_free() {
     let rt = rt();
     let tok = tok("archive-names-released");

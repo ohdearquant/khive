@@ -276,6 +276,12 @@ pub const ENTITY_KEY_HOLDER_SQL: &str = "SELECT entity_id FROM entity_keys \
 pub const NAMESPACE_KEY_ROWS_SQL: &str = "SELECT entity_id, kind, key, released_at \
      FROM entity_keys WHERE namespace = ?1 ORDER BY entity_id, kind, key";
 
+/// Every key held in one namespace, as `(entity_id, kind, key)` rows ordered by
+/// kind then key. A key a soft delete released is not read, so the read is bounded
+/// by the held keys. Parameter: `?1` namespace.
+pub const NAMESPACE_HELD_KEYS_SQL: &str = "SELECT entity_id, kind, key FROM entity_keys \
+     WHERE namespace = ?1 AND released_at IS NULL ORDER BY kind, key";
+
 /// Hand a held key of `from_id` to `into_id` under `into_kind`, as a merge does
 /// before it tombstones `from_id`: the tombstone releases every key its row
 /// still holds (ADR-221 section 3). Affects one row while the key is held.
