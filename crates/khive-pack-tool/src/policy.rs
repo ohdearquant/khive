@@ -211,6 +211,19 @@ fn required_timestamp(row: &SqlRow, kind: &str, id: &str, col: &str) -> Result<i
     })
 }
 
+// A counted grant's remaining uses: NULL for an uncounted grant, otherwise a
+// non-negative integer. Any other stored value is a malformed row, never a
+// count: a grant whose count cannot be read must not allow.
+fn uses_left(row: &SqlRow, id: &str) -> Result<Option<i64>, RuntimeError> {
+    match row.get("uses_left") {
+        Some(SqlValue::Null) => Ok(None),
+        Some(SqlValue::Integer(value)) if *value >= 0 => Ok(Some(*value)),
+        _ => Err(RuntimeError::Internal(format!(
+            "invalid tool_grants row {id}: SQL column uses_left must be a non-negative integer or NULL"
+        ))),
+    }
+}
+
 // SQLite evaluates activity before Rust sees a row. Rank malformed
 // timestamps first so an invalid inactive row cannot disappear into a default
 // allow. The bounds match `timestamp` and keep the upper endpoint exclusive.
@@ -397,6 +410,7 @@ pub(crate) struct GrantRow {
     pub definition_digest: Option<String>,
     pub invalidated_by_registry_id: Option<String>,
     pub invalidated_at: Option<i64>,
+    pub uses_left: Option<i64>,
 }
 
 impl GrantRow {
@@ -443,6 +457,7 @@ impl GrantRow {
                 row.text("id").unwrap_or("<unreadable id>"),
                 "invalidated_at",
             )?,
+            uses_left: uses_left(row, row.text("id").unwrap_or("<unreadable id>"))?,
         })
     }
 
@@ -476,6 +491,7 @@ impl GrantRow {
             definition_digest: text(row, "definition_digest"),
             invalidated_by_registry_id: text(row, "invalidated_by_registry_id"),
             invalidated_at: timestamp(row, "tool_grants", &id, "invalidated_at")?,
+            uses_left: uses_left(row, &id)?,
         })
     }
 
@@ -496,11 +512,12 @@ impl GrantRow {
             "definition_digest": self.definition_digest,
             "invalidated_by_registry_id": self.invalidated_by_registry_id,
             "invalidated_at": iso(self.invalidated_at),
+            "uses_left": self.uses_left,
         })
     }
 }
 
-const GRANT_COLUMNS: &str = "id, actor, tool, scope, reason, status, requested_at, decided_at, decided_by, expires_at, decision_note, registry_id, definition_digest, invalidated_by_registry_id, invalidated_at";
+const GRANT_COLUMNS: &str = "id, actor, tool, scope, reason, status, requested_at, decided_at, decided_by, expires_at, decision_note, registry_id, definition_digest, invalidated_by_registry_id, invalidated_at, uses_left";
 const POLICY_COLUMNS: &str = "id, actor, tool, decision, note, created_at, created_by, updated_at, updated_by, history, deleted_at, deleted_by";
 
 pub(crate) async fn list_policies(
@@ -810,6 +827,7 @@ async fn select_grant_on(
          AND {actor_match} AND {tool_match} \
          AND (expires_at IS NULL OR expires_at > ?4) \
          AND invalidated_by_registry_id IS NULL AND invalidated_at IS NULL \
+         AND (uses_left IS NULL OR uses_left > 0) \
          AND {pinned}"
     );
     let invalid = malformed_grant_timestamp_sql();
@@ -1132,6 +1150,7 @@ pub(crate) async fn insert_grant_request(
         definition_digest: None,
         invalidated_by_registry_id: None,
         invalidated_at: None,
+        uses_left: None,
     };
     let mut writer = rt.sql().writer().await?;
     writer
@@ -1163,6 +1182,7 @@ tokio::task_local! {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn set_grant_status(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
@@ -1170,6 +1190,7 @@ pub(crate) async fn set_grant_status(
     status: &str,
     decided_by: &str,
     expires_at: Option<i64>,
+    uses: Option<i64>,
     note: Option<&str>,
 ) -> Result<GrantRow, RuntimeError> {
     let now = now_micros();
@@ -1236,15 +1257,18 @@ pub(crate) async fn set_grant_status(
                 } else {
                     (current.invalidated_by_registry_id, current.invalidated_at)
                 };
+                // A grant decision sets the count; a deny or revoke keeps it.
+                let uses_left = if status == "granted" { uses } else { current.uses_left };
                 writer.execute(SqlStatement {
                     sql: "UPDATE tool_grants SET status = ?1, decided_at = ?2, decided_by = ?3, \
                           expires_at = ?4, decision_note = ?5, registry_id = ?6, definition_digest = ?7, \
-                          invalidated_by_registry_id = ?8, invalidated_at = ?9 \
-                          WHERE namespace = ?10 AND id = ?11".into(),
+                          invalidated_by_registry_id = ?8, invalidated_at = ?9, uses_left = ?10 \
+                          WHERE namespace = ?11 AND id = ?12".into(),
                     params: vec![SqlValue::Text(status.clone()), SqlValue::Integer(now),
                         SqlValue::Text(decided_by.clone()), opt_int(expires_at), opt_text(note.as_deref()),
                         opt_text(registry_id.as_deref()), opt_text(definition_digest.as_deref()),
                         opt_text(invalidated_by_registry_id.as_deref()), opt_int(invalidated_at),
+                        opt_int(uses_left),
                         SqlValue::Text(ns.clone()), SqlValue::Text(prepared.id.clone())],
                     label: Some("tool_grants_decide".into()),
                 }).await?;
@@ -1306,18 +1330,25 @@ pub struct Decision {
     pub policy_id: Option<String>,
     pub expires_at: Option<i64>,
     pub side_effect: Option<String>,
+    /// Uses left on the counted grant that allowed, as of the decision. `None`
+    /// for an uncounted grant and for a policy or default decision.
+    pub uses_left: Option<i64>,
 }
 
 impl Decision {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "decision": self.decision,
             "source": self.source,
             "grant_id": self.grant_id,
             "policy_id": self.policy_id,
             "expires_at": iso(self.expires_at),
             "side_effect": self.side_effect,
-        })
+        });
+        if let Some(uses_left) = self.uses_left {
+            value["uses_left"] = json!(uses_left);
+        }
+        value
     }
 }
 
@@ -1477,6 +1508,7 @@ pub async fn decide(
             policy_id: None,
             expires_at: g.expires_at,
             side_effect: side_effect.map(str::to_string),
+            uses_left: g.uses_left,
         });
     }
     let best = select_deciding_policy(rt, ns, actor, tool).await?;
@@ -1488,6 +1520,7 @@ pub async fn decide(
             policy_id: Some(p.id.clone()),
             expires_at: None,
             side_effect: side_effect.map(str::to_string),
+            uses_left: None,
         });
     }
     let decision = if side_effect == Some("read") {
@@ -1502,6 +1535,7 @@ pub async fn decide(
         policy_id: None,
         expires_at: None,
         side_effect: side_effect.map(str::to_string),
+        uses_left: None,
     })
 }
 
@@ -1539,6 +1573,73 @@ pub fn effective_side_effect(
         Some("read") if !target_reads => Some("write".to_string()),
         row => row.map(str::to_string),
     }
+}
+
+/// What spending one use of a decision's grant found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantSpend {
+    /// The grant was live and counted: one use was consumed, this many remain.
+    Consumed { uses_left: i64 },
+    /// The grant was live and uncounted: nothing was consumed.
+    Uncounted,
+    /// The grant was not live: its last use was spent, or it was revoked,
+    /// expired or invalidated after the decision. The caller refuses with
+    /// `grant_spent` and does not decide again.
+    NotLive,
+}
+
+/// Spend one use of the grant a decision cited, before the call it allowed runs.
+///
+/// One writer unit: `now` is sampled once after the unit is admitted to the
+/// writer, [`grant_is_active_on`] checks `grant_id` on that writer, and when it
+/// answers `true` a counted grant's `uses_left` is decremented in the same unit,
+/// so of two calls racing for the last use exactly one is `Consumed`. The caller
+/// passes the registration pin its decision was evaluated against. A use is
+/// never returned, including when the call then fails. This unit is listed in
+/// ADR-091's write-transaction audit; see ADR-180 Amendment 9 item 7.
+pub async fn spend_grant_use(
+    rt: &KhiveRuntime,
+    ns: &str,
+    grant_id: &str,
+    actor: &str,
+    tool: &str,
+    registration: Option<&RegistryPin>,
+) -> Result<GrantSpend, RuntimeError> {
+    let ns = ns.to_string();
+    let grant_id = grant_id.to_string();
+    let actor = actor.to_string();
+    let tool = tool.to_string();
+    let registration = registration.cloned();
+    let result = rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
+        let outcome: Result<GrantSpend, RuntimeError> = async {
+            let now = now_micros();
+            if !grant_is_active_on(writer, &ns, &grant_id, &actor, &tool, now, registration.as_ref()).await? {
+                return Ok(GrantSpend::NotLive);
+            }
+            let changed = writer.execute(SqlStatement {
+                sql: "UPDATE tool_grants SET uses_left = uses_left - 1 \
+                      WHERE namespace = ?1 AND id = ?2 AND uses_left IS NOT NULL AND uses_left > 0".into(),
+                params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(grant_id.clone())],
+                label: Some("tool_grants_spend".into()),
+            }).await?;
+            if changed == 0 {
+                return Ok(GrantSpend::Uncounted);
+            }
+            let row = writer.query_row(SqlStatement {
+                sql: "SELECT id, uses_left FROM tool_grants WHERE namespace = ?1 AND id = ?2".into(),
+                params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(grant_id.clone())],
+                label: Some("tool_grants_spent".into()),
+            }).await?;
+            match row.as_ref().map(|row| uses_left(row, &grant_id)).transpose()?.flatten() {
+                Some(uses_left) => Ok(GrantSpend::Consumed { uses_left }),
+                None => Err(RuntimeError::Internal(format!("tool grant {grant_id} lost its count while spending a use"))),
+            }
+        }.await;
+        Ok(Box::new(outcome) as Box<dyn Any + Send>)
+    }))).await?;
+    *result
+        .downcast::<Result<GrantSpend, RuntimeError>>()
+        .map_err(|_| RuntimeError::Internal("unexpected tool grant spend result".into()))?
 }
 
 #[cfg(test)]
@@ -1707,6 +1808,7 @@ mod tests {
                 ("decided_at", SqlValue::Null),
                 ("expires_at", SqlValue::Null),
                 ("invalidated_at", SqlValue::Null),
+                ("uses_left", SqlValue::Null),
             ]
             .into_iter()
             .map(|(name, value)| SqlColumn {
@@ -1832,6 +1934,7 @@ mod tests {
             "status",
             "requested_at",
             "expires_at",
+            "uses_left",
         ] {
             for replacement in [None, Some(SqlValue::Blob(vec![0]))] {
                 let mut row = active_row();
@@ -1974,6 +2077,7 @@ mod tests {
                 "status",
                 "requested_at",
                 "expires_at",
+                "uses_left",
             ] {
                 for replacement in [None, Some(SqlValue::Blob(vec![0]))] {
                     let missing = replacement.is_none();

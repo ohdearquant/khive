@@ -128,8 +128,9 @@ pub(super) fn settle_pack_tables(
 /// soft-deleted, and a grant row while it is granted, not invalidated by a
 /// registration and not expired. Both tests restate what the tool pack reads
 /// (`deleted_at IS NULL` for a policy; for a grant `status = 'granted'`,
-/// `expires_at IS NULL OR expires_at > now` and both invalidation columns
-/// NULL) because this crate cannot depend on the pack; `khive-pack-tool` pins
+/// `expires_at IS NULL OR expires_at > now`, both invalidation columns NULL,
+/// and `uses_left` NULL or above zero where the table has that column) because
+/// this crate cannot depend on the pack; `khive-pack-tool` pins
 /// them against the pack's own writers and readers. The pack also matches a
 /// grant's registry pin against the tool's current registration, which this
 /// crate cannot read, so a pinned grant that no longer matches still counts.
@@ -164,11 +165,26 @@ fn leave_authorization_behind(
         let left = count_in_namespace(conn, GRANTS, source)?;
         if left > 0 {
             counts.left_behind.insert(GRANTS.to_string(), left);
+            // A table from before counted grants has no `uses_left` until the
+            // tool pack's schema adds it, and every grant in it is uncounted.
+            let counted: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tool_grants') \
+                 WHERE name = 'uses_left')",
+                [],
+                |row| row.get(0),
+            )?;
+            let uses_term = if counted {
+                " AND (uses_left IS NULL OR uses_left > 0)"
+            } else {
+                ""
+            };
             let in_force = conn.query_row(
-                "SELECT COUNT(*) FROM tool_grants \
-                 WHERE namespace = ?1 AND status = 'granted' \
-                 AND (expires_at IS NULL OR expires_at > ?2) \
-                 AND invalidated_by_registry_id IS NULL AND invalidated_at IS NULL",
+                &format!(
+                    "SELECT COUNT(*) FROM tool_grants \
+                     WHERE namespace = ?1 AND status = 'granted' \
+                     AND (expires_at IS NULL OR expires_at > ?2) \
+                     AND invalidated_by_registry_id IS NULL AND invalidated_at IS NULL{uses_term}"
+                ),
                 rusqlite::params![source, now_micros],
                 |row| row.get::<_, i64>(0),
             )? as u64;

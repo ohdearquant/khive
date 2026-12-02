@@ -1,0 +1,399 @@
+//! Counted grants (ADR-180 Amendment 9 item 7) through the verb registry and
+//! the spend unit.
+
+use khive_pack_kg::KgPack;
+use khive_pack_tool::policy::{spend_grant_use, GrantSpend};
+use khive_pack_tool::{RegistryPin, ToolPack};
+use khive_runtime::{
+    KhiveRuntime, Namespace, RequestIdentity, RuntimeError, VerbRegistry, VerbRegistryBuilder,
+};
+use khive_storage::{Entity, SqlStatement, SqlValue};
+use serde_json::{json, Value};
+
+const ACTOR: &str = "agent:requester";
+const TOOL: &str = "send_mail";
+
+struct Fixture {
+    rt: KhiveRuntime,
+    registry: VerbRegistry,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::on(KhiveRuntime::memory().expect("memory runtime"))
+    }
+
+    /// The pack loaded over an existing store, as a daemon boot loads it.
+    fn on(rt: KhiveRuntime) -> Self {
+        let mut builder = VerbRegistryBuilder::new();
+        builder.with_actor_id(Some("agent:approver".into()));
+        builder.register(KgPack::new(rt.clone()));
+        builder.register(ToolPack::new(rt.clone()));
+        let registry = builder.build().unwrap();
+        registry.apply_schema_plans(rt.backend());
+        rt.install_edge_rules(registry.all_edge_rules());
+        Self { rt, registry }
+    }
+
+    async fn call(&self, verb: &str, args: Value) -> Value {
+        self.registry
+            .dispatch(verb, args)
+            .await
+            .unwrap_or_else(|error| panic!("{verb}: {error}"))
+    }
+
+    async fn call_err(&self, verb: &str, args: Value) -> String {
+        match self.registry.dispatch(verb, args).await {
+            Ok(value) => panic!("{verb} unexpectedly succeeded: {value}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    async fn register(&self, name: &str) -> Entity {
+        let tool = self
+            .call(
+                "tool.register",
+                json!({"name":name, "source":"mcp:fixture", "side_effect":"write"}),
+            )
+            .await["tool"]
+            .clone();
+        let token = self.rt.authorize(Namespace::local()).unwrap();
+        self.rt
+            .get_entity(&token, tool["full_id"].as_str().unwrap().parse().unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn request(&self, name: &str, actor: &str) -> String {
+        self.call("tool.request", json!({"tool":name, "actor":actor}))
+            .await["request_id"]
+            .as_str()
+            .expect("request row")
+            .to_string()
+    }
+
+    async fn check(&self, name: &str, actor: &str) -> Value {
+        self.call("tool.check", json!({"tool":name, "actor":actor}))
+            .await
+    }
+
+    async fn row(&self, id: &str) -> Value {
+        self.call("tool.requests", json!({})).await["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .expect("grant row")
+            .clone()
+    }
+
+    async fn write(&self, sql: &str, params: Vec<SqlValue>) {
+        self.rt
+            .sql()
+            .writer()
+            .await
+            .unwrap()
+            .execute(SqlStatement {
+                sql: sql.into(),
+                params,
+                label: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn spend(&self, id: &str, actor: &str, pin: &RegistryPin) -> GrantSpend {
+        spend_grant_use(&self.rt, "local", id, actor, TOOL, Some(pin))
+            .await
+            .expect("spend unit")
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_counted_grant_reports_uses_left_and_a_check_spends_nothing() {
+    let f = Fixture::new();
+    f.register(TOOL).await;
+    let id = f.request(TOOL, ACTOR).await;
+    let granted = f.call("tool.grant", json!({"id":id, "uses":2})).await;
+    assert_eq!(granted["grant"]["status"], "granted");
+    assert_eq!(granted["grant"]["uses_left"], 2);
+    for _ in 0..3 {
+        let checked = f.check(TOOL, ACTOR).await;
+        assert_eq!(checked["decision"], "allow", "{checked}");
+        assert_eq!(checked["source"], "grant");
+        assert_eq!(checked["grant_id"], id);
+        assert_eq!(checked["uses_left"], 2, "{checked}");
+    }
+    assert_eq!(f.row(&id).await["uses_left"], 2);
+
+    // An uncounted grant keeps the decision object it had: no uses_left key.
+    let other = f.request("other_tool", ACTOR).await;
+    f.call("tool.grant", json!({"id":other})).await;
+    let checked = f.check("other_tool", ACTOR).await;
+    assert_eq!(checked["grant_id"], other);
+    assert!(checked.get("uses_left").is_none(), "{checked}");
+    assert!(f.row(&other).await["uses_left"].is_null());
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn uses_must_be_a_positive_integer() {
+    let f = Fixture::new();
+    f.register(TOOL).await;
+    let id = f.request(TOOL, ACTOR).await;
+    for uses in [json!(0), json!(-1), json!(1.5), json!("2")] {
+        let error = f
+            .call_err("tool.grant", json!({"id":id, "uses":uses}))
+            .await;
+        assert!(
+            error.contains("uses must be a positive integer")
+                || error.contains("uses must be an integer"),
+            "{uses}: {error}"
+        );
+        assert_eq!(f.row(&id).await["status"], "requested");
+    }
+    let checked = f.check(TOOL, ACTOR).await;
+    assert_eq!(checked["source"], "default", "{checked}");
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn one_use_is_spent_once_and_the_spent_grant_stays_granted_but_not_live() {
+    let f = Fixture::new();
+    let entity = f.register(TOOL).await;
+    let pin = RegistryPin::from_entity(&entity).unwrap();
+    let id = f.request(TOOL, ACTOR).await;
+    f.call("tool.grant", json!({"id":id, "uses":1})).await;
+
+    // Of two units racing for the one use, exactly one consumes it.
+    let (first, second) = tokio::join!(f.spend(&id, ACTOR, &pin), f.spend(&id, ACTOR, &pin));
+    let mut outcomes = vec![first, second];
+    outcomes.sort_by_key(|outcome| format!("{outcome:?}"));
+    assert_eq!(
+        outcomes,
+        vec![GrantSpend::Consumed { uses_left: 0 }, GrantSpend::NotLive]
+    );
+
+    let row = f.row(&id).await;
+    assert_eq!(row["status"], "granted");
+    assert_eq!(row["uses_left"], 0);
+    let checked = f.check(TOOL, ACTOR).await;
+    assert_eq!(checked["decision"], "ask", "{checked}");
+    assert_eq!(checked["source"], "default");
+    assert_eq!(f.spend(&id, ACTOR, &pin).await, GrantSpend::NotLive);
+    assert_eq!(f.row(&id).await["uses_left"], 0);
+
+    // A further call needs a new request.
+    let again = f.request(TOOL, ACTOR).await;
+    assert_ne!(again, id);
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_spend_checks_the_named_grant_for_the_caller_and_the_pin() {
+    let f = Fixture::new();
+    let entity = f.register(TOOL).await;
+    let pin = RegistryPin::from_entity(&entity).unwrap();
+    let id = f.request(TOOL, ACTOR).await;
+    f.call("tool.grant", json!({"id":id, "uses":1})).await;
+
+    assert_eq!(
+        f.spend(&id, "agent:someone-else", &pin).await,
+        GrantSpend::NotLive
+    );
+    let other = f.register("another_tool").await;
+    let other_pin = RegistryPin::from_entity(&other).unwrap();
+    assert_eq!(f.spend(&id, ACTOR, &other_pin).await, GrantSpend::NotLive);
+    assert_eq!(
+        spend_grant_use(&f.rt, "local", &id, ACTOR, TOOL, None)
+            .await
+            .unwrap(),
+        GrantSpend::NotLive,
+        "a None pin reads a pinned grant as not live"
+    );
+    assert_eq!(f.row(&id).await["uses_left"], 1, "nothing was spent");
+    assert_eq!(
+        f.spend(&id, ACTOR, &pin).await,
+        GrantSpend::Consumed { uses_left: 0 }
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn an_uncounted_grant_spends_nothing() {
+    let f = Fixture::new();
+    let entity = f.register(TOOL).await;
+    let pin = RegistryPin::from_entity(&entity).unwrap();
+    let id = f.request(TOOL, ACTOR).await;
+    f.call("tool.grant", json!({"id":id})).await;
+    for _ in 0..2 {
+        assert_eq!(f.spend(&id, ACTOR, &pin).await, GrantSpend::Uncounted);
+    }
+    assert!(f.row(&id).await["uses_left"].is_null());
+    assert_eq!(f.check(TOOL, ACTOR).await["source"], "grant");
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn revoking_a_counted_grant_keeps_its_count_and_ends_it() {
+    let f = Fixture::new();
+    let entity = f.register(TOOL).await;
+    let pin = RegistryPin::from_entity(&entity).unwrap();
+    let id = f.request(TOOL, ACTOR).await;
+    f.call("tool.grant", json!({"id":id, "uses":3})).await;
+    f.call("tool.revoke", json!({"id":id})).await;
+    let row = f.row(&id).await;
+    assert_eq!(row["status"], "revoked");
+    assert_eq!(row["uses_left"], 3);
+    assert_eq!(f.spend(&id, ACTOR, &pin).await, GrantSpend::NotLive);
+    assert_eq!(f.check(TOOL, ACTOR).await["source"], "default");
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_stored_count_that_is_not_a_count_does_not_allow() {
+    let f = Fixture::new();
+    f.register(TOOL).await;
+    let id = f.request(TOOL, ACTOR).await;
+    f.call("tool.grant", json!({"id":id})).await;
+    // A negative count is not live: the decision falls through.
+    f.write(
+        "UPDATE tool_grants SET uses_left = -1 WHERE id = ?1",
+        vec![SqlValue::Text(id.clone())],
+    )
+    .await;
+    assert_eq!(f.check(TOOL, ACTOR).await["source"], "default");
+    // Text passes the SQL comparison, so the selected row must fail to decode
+    // instead of allowing.
+    f.write(
+        "UPDATE tool_grants SET uses_left = 'many' WHERE id = ?1",
+        vec![SqlValue::Text(id.clone())],
+    )
+    .await;
+    let error = f
+        .call_err("tool.check", json!({"tool":TOOL, "actor":ACTOR}))
+        .await;
+    assert!(error.contains("uses_left"), "{error}");
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_counted_grant_does_not_admit_correct_source() {
+    const CORRECTOR: &str = "agent:corrector";
+    let f = Fixture::new();
+    let tool = f
+        .call(
+            "tool.register",
+            json!({"name":"fixture-skill", "kind":"skill", "source":"skills:old", "side_effect":"write"}),
+        )
+        .await;
+    let id = f.request("tool.correct_source", CORRECTOR).await;
+    f.call("tool.grant", json!({"id":id, "uses":1})).await;
+    let identity = RequestIdentity {
+        namespace: "local".into(),
+        actor_id: Some(CORRECTOR.into()),
+        ..Default::default()
+    };
+    let error = f
+        .registry
+        .dispatch_with_identity(
+            "tool.correct_source",
+            json!({"tool":"fixture-skill", "source":"skills:new"}),
+            Some(identity),
+        )
+        .await
+        .expect_err("a counted grant does not admit the correction");
+    assert!(matches!(error, RuntimeError::Khive(_)), "{error:?}");
+    assert!(error.to_string().contains("counted grant"), "{error}");
+    assert_eq!(f.row(&id).await["uses_left"], 1);
+    let described = f
+        .call("tool.describe", json!({"tool":tool["tool"]["full_id"]}))
+        .await;
+    assert_eq!(described["tool"]["source"], "skills:old", "{described}");
+}
+
+/// `sql/002-grants.sql` as it stood before counted grants: the table a store
+/// that has already run the tool pack holds.
+const GRANTS_BEFORE_COUNTS: &str = "CREATE TABLE IF NOT EXISTS tool_grants (
+    id TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    scope TEXT,
+    reason TEXT,
+    status TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    decided_by TEXT,
+    expires_at INTEGER,
+    decision_note TEXT,
+    registry_id TEXT,
+    definition_digest TEXT,
+    invalidated_by_registry_id TEXT,
+    invalidated_at INTEGER
+);";
+
+async fn has_uses_left(rt: &KhiveRuntime) -> bool {
+    let rows = rt
+        .sql()
+        .reader()
+        .await
+        .unwrap()
+        .query_all(SqlStatement {
+            sql: "SELECT name FROM pragma_table_info('tool_grants') WHERE name = 'uses_left'"
+                .into(),
+            params: vec![],
+            label: None,
+        })
+        .await
+        .unwrap();
+    rows.len() == 1
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_store_whose_grants_table_predates_counts_gains_the_column_and_counts() {
+    let rt = KhiveRuntime::memory().expect("memory runtime");
+    rt.backend()
+        .apply_pack_ddl_statements(&[GRANTS_BEFORE_COUNTS])
+        .unwrap();
+    rt.sql()
+        .writer()
+        .await
+        .unwrap()
+        .execute(SqlStatement {
+            sql: "INSERT INTO tool_grants \
+                  (id, namespace, actor, tool, status, requested_at, decided_at, decided_by) \
+                  VALUES ('grant-before', 'local', ?1, 'legacy_tool', 'granted', 1, 1, 'agent:approver')"
+                .into(),
+            params: vec![SqlValue::Text(ACTOR.into())],
+            label: None,
+        })
+        .await
+        .unwrap();
+    assert!(!has_uses_left(&rt).await);
+
+    let f = Fixture::on(rt);
+    assert!(
+        has_uses_left(&f.rt).await,
+        "the pack's schema adds the column"
+    );
+    assert!(f.row("grant-before").await["uses_left"].is_null());
+    let before = f.check("legacy_tool", ACTOR).await;
+    assert_eq!(before["decision"], "allow", "{before}");
+    assert_eq!(before["grant_id"], "grant-before");
+    assert!(before.get("uses_left").is_none(), "{before}");
+
+    let entity = f.register(TOOL).await;
+    let pin = RegistryPin::from_entity(&entity).unwrap();
+    let id = f.request(TOOL, ACTOR).await;
+    let granted = f.call("tool.grant", json!({"id":id, "uses":1})).await;
+    assert_eq!(granted["grant"]["uses_left"], 1, "{granted}");
+    assert_eq!(f.check(TOOL, ACTOR).await["uses_left"], 1);
+    assert_eq!(
+        f.spend(&id, ACTOR, &pin).await,
+        GrantSpend::Consumed { uses_left: 0 }
+    );
+    assert_eq!(f.check(TOOL, ACTOR).await["source"], "default");
+}

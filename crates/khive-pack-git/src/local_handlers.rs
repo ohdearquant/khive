@@ -400,6 +400,12 @@ pub(crate) async fn checked_policy(
     if !id.is_null() && !id.is_string() {
         return Err(RuntimeError::Internal("policy_unavailable".into()));
     }
+    // No git verb spends a counted grant's use (ADR-180 Amendment 9 item 7), so an
+    // allow from a counted grant does not admit one: admitting would allow calls past
+    // the count. The decision recorded names the grant.
+    if decision == "allow" && result.get("uses_left").is_some_and(|uses| !uses.is_null()) {
+        return Ok(json!({"decision":"deny","source":"counted_grant","id":id}));
+    }
     Ok(json!({"decision":decision,"source":source,"id":id}))
 }
 

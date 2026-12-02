@@ -14,5 +14,6 @@ CREATE TABLE IF NOT EXISTS tool_grants (
     registry_id TEXT,
     definition_digest TEXT,
     invalidated_by_registry_id TEXT,
-    invalidated_at INTEGER
+    invalidated_at INTEGER,
+    uses_left INTEGER
 );
