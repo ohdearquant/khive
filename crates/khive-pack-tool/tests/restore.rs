@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use khive_gate::{classify_operation, Gate, GateDecision, GateError, GateRequest, OperationAccess};
 use khive_pack_kg::KgPack;
-use khive_pack_tool::ToolPack;
+use khive_pack_tool::{policy::grant_is_active_on, RegistryPin, ToolPack};
 use khive_runtime::pack::PackRuntime;
 use khive_runtime::{
     KhiveRuntime, Namespace, NamespaceToken, RequestIdentity, RuntimeError, VerbRegistry,
@@ -230,6 +230,41 @@ impl Fixture {
             .await
     }
 
+    /// Whether the grant named by id is active through the by-id check, at the
+    /// registry row's current pin.
+    async fn grant_active(
+        &self,
+        ns: &str,
+        grant: &str,
+        actor: &str,
+        tool: &str,
+        row: Uuid,
+    ) -> bool {
+        let pin = RegistryPin::from_entity(&self.entity("owner", row).await).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        let mut reader = self.rt.sql().reader().await.unwrap();
+        grant_is_active_on(
+            reader.as_mut(),
+            ns,
+            grant,
+            actor,
+            tool,
+            i64::try_from(now).unwrap(),
+            Some(&pin),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn restored_at(&self, row: Uuid) -> Value {
+        let stamp = self.entity("owner", row).await.properties.unwrap()["restored_at"].clone();
+        assert!(stamp.is_i64(), "{stamp}");
+        stamp
+    }
+
     async fn listed(&self, id: Uuid) -> bool {
         self.call("tool.list", json!({}))
             .await
@@ -390,6 +425,10 @@ async fn restore_ends_foreign_pins_decided_before_it() {
         f.call_for(&viewer, "tool.check", earlier.clone()).await["grant_id"],
         request
     );
+    assert!(
+        f.grant_active("viewer", &request, "agent:earlier", "shared-skill", target)
+            .await
+    );
     f.grant("owner", VERB, RESTORER).await;
     f.call_for(&owner, "tool.unregister", json!({"tool":target}))
         .await;
@@ -408,6 +447,11 @@ async fn restore_ends_foreign_pins_decided_before_it() {
     assert_eq!(after["registered"], true, "{after}");
     assert_ne!(after["grant_id"], request, "{after}");
     assert_ne!(after["source"], "grant", "{after}");
+    // The by-id check answers the same for the same row.
+    assert!(
+        !f.grant_active("viewer", &request, "agent:earlier", "shared-skill", target)
+            .await
+    );
 
     std::thread::sleep(Duration::from_millis(2));
     let later = json!({"tool":"shared-skill", "actor":"agent:later"});
@@ -420,6 +464,124 @@ async fn restore_ends_foreign_pins_decided_before_it() {
     let answered = f.call_for(&viewer, "tool.check", later).await;
     assert_eq!(answered["grant_id"], later_request, "{answered}");
     assert_eq!(answered["source"], "grant");
+    assert!(
+        f.grant_active(
+            "viewer",
+            &later_request,
+            "agent:later",
+            "shared-skill",
+            target
+        )
+        .await
+    );
+}
+
+/// The decision a check reports, without the fields a later call may change.
+fn answer(check: &Value) -> Value {
+    json!([
+        check["decision"],
+        check["source"],
+        check["grant_id"],
+        check["policy_id"]
+    ])
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn restore_cut_off_survives_register_and_source_corrections() {
+    let f = Fixture::new(None);
+    let owner = f.token("owner");
+    let viewer =
+        f.rt.authorize_with_visibility(
+            Namespace::parse("viewer").unwrap(),
+            vec![Namespace::parse("owner").unwrap()],
+        )
+        .unwrap();
+    let target = f.register("owner", "shared-skill").await;
+    let earlier = json!({"tool":"shared-skill", "actor":"agent:earlier"});
+    let request = f.call_for(&viewer, "tool.request", earlier.clone()).await["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.call_for(&viewer, "tool.grant", json!({"id":request}))
+        .await;
+    f.grant("owner", VERB, RESTORER).await;
+    f.grant("owner", "tool.correct_source", RESTORER).await;
+    f.call_for(&owner, "tool.unregister", json!({"tool":target}))
+        .await;
+    f.restore("owner", json!({"tool":target, "namespace":"owner"}))
+        .await
+        .unwrap();
+    let stamp = f.restored_at(target).await;
+    let after_restore = answer(&f.call_for(&viewer, "tool.check", earlier.clone()).await);
+    assert_ne!(after_restore[1], "grant", "{after_restore}");
+
+    let registered = f
+        .call(
+            "tool.register",
+            json!({"namespace":"owner", "name":"shared-skill", "kind":"skill",
+                "source":"skills:dir", "side_effect":"write",
+                "description":"restore witness, described again"}),
+        )
+        .await;
+    assert_eq!(
+        registered["tool"]["full_id"],
+        target.to_string(),
+        "{registered}"
+    );
+    assert_eq!(f.restored_at(target).await, stamp);
+
+    let correct = |source: &str| {
+        f.registry.dispatch_with_identity(
+            "tool.correct_source",
+            json!({"tool":target, "source":source, "namespace":"owner"}),
+            Some(identity("owner", RESTORER)),
+        )
+    };
+    let away = correct("skills:moved").await.unwrap();
+    assert_eq!(away["updated"], true, "{away}");
+    assert_eq!(f.restored_at(target).await, stamp);
+    let back = correct("skills:dir").await.unwrap();
+    assert_eq!(back["updated"], true, "{back}");
+    assert_eq!(f.restored_at(target).await, stamp);
+
+    assert_eq!(
+        answer(&f.call_for(&viewer, "tool.check", earlier.clone()).await),
+        after_restore
+    );
+    assert!(
+        !f.grant_active("viewer", &request, "agent:earlier", "shared-skill", target)
+            .await
+    );
+
+    // Control: the definition is back at the pinned digest, so the stamp is the
+    // only thing refusing the earlier grant. Without it the grant answers.
+    f.write(
+        "UPDATE entities SET properties = json_remove(properties, '$.restored_at'), \
+         version = version + 1 WHERE id = ?1",
+        vec![SqlValue::Text(target.to_string())],
+    )
+    .await;
+    let unstamped = f.call_for(&viewer, "tool.check", earlier).await;
+    assert_eq!(unstamped["source"], "grant", "{unstamped}");
+    assert_eq!(unstamped["grant_id"], request, "{unstamped}");
+
+    // A registration that rewrites a policy input keeps the stamp as well.
+    let other = f.register("owner", "tightened-skill").await;
+    f.unregister("owner", other).await;
+    f.restore("owner", json!({"tool":other, "namespace":"owner"}))
+        .await
+        .unwrap();
+    let other_stamp = f.restored_at(other).await;
+    f.call(
+        "tool.register",
+        json!({"namespace":"owner", "name":"tightened-skill", "kind":"skill",
+            "source":"skills:dir", "side_effect":"irreversible", "description":"restore witness"}),
+    )
+    .await;
+    let properties = f.entity("owner", other).await.properties.unwrap();
+    assert_eq!(properties["side_effect"], "irreversible", "{properties}");
+    assert_eq!(properties["restored_at"], other_stamp, "{properties}");
 }
 
 #[tokio::test]
