@@ -157,7 +157,8 @@ pub struct NodeSealRequest<'a> {
     pub address: &'a str,
     /// Durable identity chosen for this message before any write.
     pub logical_message_id: Uuid,
-    /// Actor label of the sender.
+    /// Actor label of the sender; [`KhiveRuntime::seal_node_send`] refuses a label that is not the
+    /// actor of its token.
     pub from_actor: &'a str,
     /// Message body.
     pub content: &'a str,
@@ -313,19 +314,21 @@ impl KhiveRuntime {
     /// Seal one node-addressed send through the installed route, for the send `token`
     /// authorizes.
     ///
-    /// A request whose namespace is not the token's is refused as a sender binding mismatch, and
-    /// without an installed route the send is refused as disabled; neither reaches the route. So
-    /// holding the runtime grants nothing beyond what a `comm.send` in that namespace grants.
+    /// A request whose namespace is not the token's namespace, or whose sender label is not the
+    /// token's actor, is refused as a sender binding mismatch, and without an installed route the
+    /// send is refused as disabled; none of these reaches the route. So holding the runtime grants
+    /// nothing beyond what a `comm.send` by that actor in that namespace grants.
     ///
-    /// The returned envelope must carry the request's namespace, logical message identifier and
-    /// recipient address; an envelope that names another send is refused as a seal failure, so
-    /// nothing the route returns for the wrong send is stored.
+    /// The returned envelope is checked on three fields only: its namespace, logical message
+    /// identifier and recipient address must equal the request's, or it is refused as a seal
+    /// failure before anything is stored. No other field of the envelope is compared.
     pub async fn seal_node_send(
         &self,
         token: &NamespaceToken,
         request: NodeSealRequest<'_>,
     ) -> Result<SenderEnvelope, NodeSendRefusal> {
-        if request.namespace != token.namespace().as_str() {
+        if request.namespace != token.namespace().as_str() || request.from_actor != token.actor().id
+        {
             return Err(NodeSendRefusal::SenderBindingMismatch);
         }
         let Some(route) = self.config().node_send_route.route.clone() else {
@@ -387,11 +390,11 @@ mod node_send_route_tests {
         }
     }
 
-    fn request(namespace: &str) -> NodeSealRequest<'_> {
+    fn request<'a>(namespace: &'a str, from_actor: &'a str) -> NodeSealRequest<'a> {
         NodeSealRequest {
             address: "khive1:realm/agent",
             logical_message_id: Uuid::from_u128(5),
-            from_actor: "actor:sender",
+            from_actor,
             content: "hello node",
             subject: None,
             thread_id: None,
@@ -418,8 +421,9 @@ mod node_send_route_tests {
         assert!(runtime.has_node_send_route());
         let token = runtime.authorize(crate::Namespace::local()).expect("token");
         let local = token.namespace().as_str().to_owned();
+        let actor = token.actor().id.clone();
         let refused = runtime
-            .seal_node_send(&token, request("elsewhere"))
+            .seal_node_send(&token, request("elsewhere", &actor))
             .await
             .expect_err("a request for another namespace is refused");
         assert_eq!(refused, NodeSendRefusal::SenderBindingMismatch);
@@ -429,10 +433,37 @@ mod node_send_route_tests {
             "the route is never reached"
         );
         let sealed = runtime
-            .seal_node_send(&token, request(&local))
+            .seal_node_send(&token, request(&local, &actor))
             .await
             .expect("a request in the token's namespace seals");
         assert_eq!(sealed.namespace, local);
+        assert_eq!(route.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_seal_is_bound_to_the_sender_label_of_its_send() {
+        let route = Arc::new(StandInRoute::default());
+        let runtime = runtime_with(Some(route.clone()));
+        let token = runtime.authorize(crate::Namespace::local()).expect("token");
+        let local = token.namespace().as_str().to_owned();
+        let actor = token.actor().id.clone();
+        let other = format!("{actor}-other");
+        for label in [other.as_str(), ""] {
+            let refused = runtime
+                .seal_node_send(&token, request(&local, label))
+                .await
+                .expect_err("a request labelled with another sender is refused");
+            assert_eq!(refused, NodeSendRefusal::SenderBindingMismatch);
+        }
+        assert_eq!(
+            route.calls.load(Ordering::SeqCst),
+            0,
+            "the route is never reached"
+        );
+        runtime
+            .seal_node_send(&token, request(&local, &actor))
+            .await
+            .expect("a request labelled with the token's actor seals");
         assert_eq!(route.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -442,9 +473,10 @@ mod node_send_route_tests {
         assert!(!runtime.has_node_send_route());
         let token = runtime.authorize(crate::Namespace::local()).expect("token");
         let local = token.namespace().as_str().to_owned();
+        let actor = token.actor().id.clone();
         assert_eq!(
             runtime
-                .seal_node_send(&token, request(&local))
+                .seal_node_send(&token, request(&local, &actor))
                 .await
                 .unwrap_err(),
             NodeSendRefusal::Disabled
