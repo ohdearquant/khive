@@ -60,7 +60,12 @@ decision is refused.
    attributed one. A stored event without the field reads as `false`.
 8. **Apply is unchanged.** The apply worker still applies on status `approved` with no rejection. With the setting
    on, a proposal reaches that status only through a verified approval of a verified proposal, so no second check is
-   added there.
+   added there. At the grounding commit a review is the only way into `approved`: the only production writer of a
+   `proposal_reviewed` event is `handle_review` (`crates/khive-pack-kg/src/handlers/proposal.rs`, line 435), whose
+   new status comes from `review_decision_effect` (`crates/khive-pack-kg/src/projection_worker/mod.rs`, line 31, which
+   maps `approve` to `approved`), and `maybe_apply_with_report` (`crates/khive-pack-kg/src/apply_worker/worker.rs`,
+   line 171) applies only a row whose status is `approved` with no rejection. The worker's one other write of
+   `approved` returns a row it had moved from `approved` to `applying` when that apply fails.
 
 ## Consequences
 
