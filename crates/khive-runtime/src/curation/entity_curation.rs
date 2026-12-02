@@ -30,6 +30,82 @@ struct PreparedEntityUpdate {
     original: Entity,
 }
 
+/// One read and at most one update that an entity update runs on its own
+/// writer, inside its own transaction (ADR-091 Amendment 26).
+///
+/// What a check may do is fixed by this shape. After the unit's replacement,
+/// companions and events have run, the unit samples `now` once and passes it
+/// to `read`, which returns the one read statement. The unit runs that read on
+/// its writer and passes the first row, or `None`, to `decide`. `decide`
+/// refuses the whole unit with `Err`, or returns at most one update and the
+/// value the caller receives. The unit runs that update on the same writer and
+/// requires it to affect exactly one row; any other count refuses the unit as
+/// a conflict naming `label`. A refusal rolls back the replacement, every
+/// companion and every event. Both closures are synchronous, so a check cannot
+/// await another store, a service or a channel while the writer is held. The
+/// read and the update each name one row by its id; keeping them to that row
+/// is the caller's part of the contract.
+pub struct UnitCheck<T> {
+    /// Names the check in a refusal.
+    pub label: &'static str,
+    /// Builds the read from the unit's `now`, in Unix microseconds.
+    pub read: Box<dyn FnOnce(i64) -> SqlStatement + Send>,
+    /// Decides from the row the read returned.
+    #[allow(clippy::type_complexity)]
+    pub decide: Box<
+        dyn FnOnce(Option<khive_storage::types::SqlRow>) -> RuntimeResult<UnitCheckDecision<T>>
+            + Send,
+    >,
+}
+
+/// What a [`UnitCheck`] decided: at most one update, and the caller's value.
+pub struct UnitCheckDecision<T> {
+    /// The one update to run on the unit's writer, required to affect one row.
+    pub update: Option<SqlStatement>,
+    /// Returned to the caller when the unit commits.
+    pub value: T,
+}
+
+/// Why an entity update's unit rolled back: its own plan, or its check.
+enum EntityUnitFailure {
+    Plan(crate::atomic_runner::AtomicOpFailure),
+    Check(RuntimeError),
+}
+
+impl<T> UnitCheck<T> {
+    async fn run(
+        self,
+        writer: &mut dyn khive_storage::SqlWriter,
+    ) -> Result<T, crate::atomic_runner::PreparedAtomicError<EntityUnitFailure>> {
+        use crate::atomic_runner::PreparedAtomicError;
+        let Self {
+            label,
+            read,
+            decide,
+        } = self;
+        let refused = |error: RuntimeError| PreparedAtomicError::Refused {
+            message: format!("unit check {label} refused the unit"),
+            failure: EntityUnitFailure::Check(error),
+        };
+        // Sampled once, after the unit was admitted to the writer.
+        let now = chrono::Utc::now().timestamp_micros();
+        let row = writer.query_row(read(now)).await?;
+        let UnitCheckDecision { update, value } = decide(row).map_err(&refused)?;
+        if let Some(update) = update {
+            let affected = writer.execute(update).await?;
+            if affected != 1 {
+                return Err(refused(RuntimeError::Khive(
+                    khive_types::KhiveError::conflict(format!(
+                        "unit check {label} updated {affected} rows where 1 was prepared; \
+                         the row it read changed; retry with fresh state"
+                    )),
+                )));
+            }
+        }
+        Ok(value)
+    }
+}
+
 impl KhiveRuntime {
     pub(crate) async fn validate_canonical_entity_patch(
         &self,
@@ -706,6 +782,70 @@ impl KhiveRuntime {
         required_events: Vec<khive_storage::Event>,
         companions: Vec<crate::atomic_plan::PlanStatement>,
     ) -> RuntimeResult<(Entity, EntityUpdateReport)> {
+        let (entity, report, _) = self
+            .update_entity_if_unchanged_in_unit::<()>(
+                token,
+                expected,
+                patch,
+                remove_properties,
+                required_events,
+                companions,
+                None,
+            )
+            .await?;
+        Ok((entity, report))
+    }
+
+    /// The unit of [`Self::update_entity_if_unchanged_with_unit_writes`] with
+    /// one [`UnitCheck`] run on its writer after the replacement, the
+    /// companions and the events, and before commit.
+    ///
+    /// The check's value is returned with the entity when the unit commits. A
+    /// check that refuses, or whose update does not affect exactly one row,
+    /// rolls back the whole unit. A patch that changes nothing is refused
+    /// before the unit opens, and its check never runs. See ADR-091
+    /// Amendment 26.
+    // REASON: the unit-writes arguments plus the check.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_entity_if_unchanged_with_unit_check<T: Send + 'static>(
+        &self,
+        token: &NamespaceToken,
+        expected: &Entity,
+        patch: EntityPatch,
+        remove_properties: &[&str],
+        required_events: Vec<khive_storage::Event>,
+        companions: Vec<crate::atomic_plan::PlanStatement>,
+        check: UnitCheck<T>,
+    ) -> RuntimeResult<(Entity, EntityUpdateReport, T)> {
+        let (entity, report, value) = self
+            .update_entity_if_unchanged_in_unit(
+                token,
+                expected,
+                patch,
+                remove_properties,
+                required_events,
+                companions,
+                Some(check),
+            )
+            .await?;
+        let value = value.ok_or_else(|| {
+            RuntimeError::Internal("a committed unit check returned no value".into())
+        })?;
+        Ok((entity, report, value))
+    }
+
+    // REASON: the unit-writes arguments plus the optional check.
+    #[allow(clippy::too_many_arguments)]
+    async fn update_entity_if_unchanged_in_unit<T: Send + 'static>(
+        &self,
+        token: &NamespaceToken,
+        expected: &Entity,
+        patch: EntityPatch,
+        remove_properties: &[&str],
+        required_events: Vec<khive_storage::Event>,
+        companions: Vec<crate::atomic_plan::PlanStatement>,
+        check: Option<UnitCheck<T>>,
+    ) -> RuntimeResult<(Entity, EntityUpdateReport, Option<T>)> {
         let (
             mut entity,
             mut reindex_required,
@@ -740,12 +880,18 @@ impl KhiveRuntime {
                     "guarded companion writes require a change to the entity".into(),
                 ));
             }
+            if check.is_some() {
+                return Err(RuntimeError::InvalidInput(
+                    "a unit check requires a change to the entity".into(),
+                ));
+            }
             return Ok((
                 entity,
                 EntityUpdateReport::complete(
                     crate::retrieval::EmbeddingTruncationReport::default(),
                     false,
                 ),
+                None,
             ));
         }
         self.persist_prepared_entity_update_with_required_event(
@@ -760,6 +906,7 @@ impl KhiveRuntime {
             companions,
             alias_statements,
             Some(expected.name.clone()),
+            check,
         )
         .await
     }
@@ -777,24 +924,27 @@ impl KhiveRuntime {
         alias_statements: Vec<khive_storage::types::SqlStatement>,
         previous_name: Option<String>,
     ) -> RuntimeResult<(Entity, EntityUpdateReport)> {
-        self.persist_prepared_entity_update_with_required_event(
-            token,
-            entity,
-            reindex_required,
-            changed_fields,
-            expected_updated_at,
-            expected_deleted_at,
-            expected_version,
-            Vec::new(),
-            Vec::new(),
-            alias_statements,
-            previous_name,
-        )
-        .await
+        let (entity, report, _) = self
+            .persist_prepared_entity_update_with_required_event::<()>(
+                token,
+                entity,
+                reindex_required,
+                changed_fields,
+                expected_updated_at,
+                expected_deleted_at,
+                expected_version,
+                Vec::new(),
+                Vec::new(),
+                alias_statements,
+                previous_name,
+                None,
+            )
+            .await?;
+        Ok((entity, report))
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn persist_prepared_entity_update_with_required_event(
+    async fn persist_prepared_entity_update_with_required_event<T: Send + 'static>(
         &self,
         token: &NamespaceToken,
         mut entity: Entity,
@@ -807,7 +957,8 @@ impl KhiveRuntime {
         companions: Vec<crate::atomic_plan::PlanStatement>,
         alias_statements: Vec<khive_storage::types::SqlStatement>,
         previous_name: Option<String>,
-    ) -> RuntimeResult<(Entity, EntityUpdateReport)> {
+        check: Option<UnitCheck<T>>,
+    ) -> RuntimeResult<(Entity, EntityUpdateReport, Option<T>)> {
         // This final whole-object replacement must reserve the complete
         // candidate, even if a future caller bypasses the patch preparer.
         crate::secret_gate::reject_reserved_secret_gate_property(entity.properties.as_ref())?;
@@ -880,8 +1031,11 @@ impl KhiveRuntime {
         let pending_at = chrono::Utc::now().timestamp_micros();
         let namespace = entity.namespace.clone();
         let op: PreparedAtomicOp<
-            Option<khive_db::pending_index::PendingEntityIndex>,
-            AtomicOpFailure,
+            (
+                Option<khive_db::pending_index::PendingEntityIndex>,
+                Option<T>,
+            ),
+            EntityUnitFailure,
         > = Box::new(move |writer| {
             Box::pin(async move {
                 let plan = AtomicOpPlan::Update(Box::new(plan));
@@ -890,13 +1044,17 @@ impl KhiveRuntime {
                     Err(PlanExecutionFailure::Operation(failure)) => {
                         return Err(PreparedAtomicError::Refused {
                             message: "entity update guard refused".into(),
-                            failure,
+                            failure: EntityUnitFailure::Plan(failure),
                         });
                     }
                     Err(PlanExecutionFailure::Storage { source, .. }) => {
                         return Err(PreparedAtomicError::Storage(source));
                     }
                 }
+                let checked = match check {
+                    Some(check) => Some(check.run(writer).await?),
+                    None => None,
+                };
                 let pending = if reindex_required {
                     Some(
                         khive_db::pending_index::enqueue(
@@ -913,22 +1071,29 @@ impl KhiveRuntime {
                 } else {
                     None
                 };
-                Ok((pending, Vec::new()))
+                Ok(((pending, checked), Vec::new()))
             })
         });
-        let pending = match run_prepared_atomic_unit(self.sql().as_ref(), op).await {
+        let (pending, checked) = match run_prepared_atomic_unit(self.sql().as_ref(), op).await {
             Ok(PreparedAtomicOutcome::Committed { value, .. }) => {
                 entity.version = next_version;
                 value
             }
-            Ok(PreparedAtomicOutcome::RolledBack(AtomicOpFailure::EntityConflict(conflict))) => {
+            Ok(PreparedAtomicOutcome::RolledBack(EntityUnitFailure::Check(error))) => {
+                return Err(error);
+            }
+            Ok(PreparedAtomicOutcome::RolledBack(EntityUnitFailure::Plan(
+                AtomicOpFailure::EntityConflict(conflict),
+            ))) => {
                 return Err(conflict.into_error().into());
             }
-            Ok(PreparedAtomicOutcome::RolledBack(AtomicOpFailure::GuardFailed {
-                statement_label: Some(label),
-                expected,
-                observed,
-            })) if companion_labels.contains(&label) => {
+            Ok(PreparedAtomicOutcome::RolledBack(EntityUnitFailure::Plan(
+                AtomicOpFailure::GuardFailed {
+                    statement_label: Some(label),
+                    expected,
+                    observed,
+                },
+            ))) if companion_labels.contains(&label) => {
                 return Err(RuntimeError::Khive(khive_types::KhiveError::conflict(
                     format!(
                         "{label} affected {observed} rows where {expected:?} was prepared; \
@@ -936,10 +1101,12 @@ impl KhiveRuntime {
                     ),
                 )));
             }
-            Ok(PreparedAtomicOutcome::RolledBack(AtomicOpFailure::GuardFailed { .. })) => {
+            Ok(PreparedAtomicOutcome::RolledBack(EntityUnitFailure::Plan(
+                AtomicOpFailure::GuardFailed { .. },
+            ))) => {
                 return Err(stale_entity_snapshot_error(id));
             }
-            Ok(PreparedAtomicOutcome::RolledBack(failure)) => {
+            Ok(PreparedAtomicOutcome::RolledBack(EntityUnitFailure::Plan(failure))) => {
                 return Err(RuntimeError::Internal(format!(
                     "entity update rolled back: {failure:?}"
                 )));
@@ -994,7 +1161,7 @@ impl KhiveRuntime {
                         .into(),
                 });
         }
-        Ok((entity, report))
+        Ok((entity, report, checked))
     }
 
     /// Merge `from_id` into `into_id`.

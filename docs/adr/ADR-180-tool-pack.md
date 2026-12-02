@@ -1922,3 +1922,12 @@ decision.
     correction changed the row first, arm 4) leaves `uses_left` at 1. The same arms hold for
     `tool.restore`, with `restored: false` in place of `unchanged: true`. Mutation control: dropping
     the spend fails the further-call arm for each verb.
+
+    Correction (2026-12-02): the clause "a correction that changes the source commits and
+    `tool.check` then reports `uses_left` 0" cannot hold.
+    [Amendment 9](#amendment-9-2026-11-14-toolcall-runs-a-registered-tool-and-an-mcp-source-runs-only-through-a-mount)
+    item 7 keeps a spent grant at status `granted` with `uses_left` 0 and makes it not live, and
+    `tool.check` answers only from a live grant. That clause is replaced by: a correction that
+    changes the source commits; `tool.requests` then shows the grant with status `granted` and
+    `uses_left` 0, and `tool.check` for the caller on `tool.correct_source` answers without that
+    grant. Every other clause of this arm stands as written.

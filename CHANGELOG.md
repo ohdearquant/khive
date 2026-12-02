@@ -69,8 +69,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run refused before launch spends none and a run that starts and then fails does not get its use
   back. Of two runs racing for the last use, one runs and the other is refused with `grant_spent`,
   naming the grant. A spent grant keeps status `granted` with `uses_left` 0. `tool.check` reports
-  `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count. A counted grant
-  does not admit `tool.correct_source`.
+  `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count.
+  `tool.correct_source` admitted by a counted grant spends one use in the transaction that changes
+  the source, so the use and the change commit together; a refused or unchanged correction spends
+  none, and a grant that is no longer live inside that transaction refuses it with `grant_spent`.
+- `KhiveRuntime::update_entity_if_unchanged_with_unit_check` runs one `UnitCheck` inside a guarded
+  entity update's transaction: one read built from the transaction's own clock, then at most one
+  update that must affect exactly one row. A check that refuses, or an update that misses its row,
+  rolls back the whole update, its companion statements and its events.
 
 ### Changed
 

@@ -6,7 +6,10 @@ use std::any::Any;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use khive_runtime::{micros_to_iso, secret_gate, KhiveRuntime, NamespaceToken, RuntimeError};
+use khive_runtime::{
+    micros_to_iso, secret_gate, KhiveRuntime, NamespaceToken, RuntimeError, UnitCheck,
+    UnitCheckDecision,
+};
 use khive_storage::types::{SqlColumnError, SqlRow, SqlStatement, SqlValue};
 use khive_storage::SqlReader;
 use khive_types::{EventKind, SubstrateKind, ToolCheckDecidedPayload};
@@ -801,6 +804,21 @@ async fn select_grant_on(
     registration: Option<&RegistryPin>,
     selector: GrantSelector<'_>,
 ) -> Result<Option<(GrantRow, bool)>, RuntimeError> {
+    let (statement, by_id) = grant_select_statement(ns, actor, tool, now, registration, selector);
+    let rows = reader.query_all(statement).await?;
+    grant_from_row(rows.first(), by_id)
+}
+
+/// The grant read [`select_grant_on`] runs, and whether it names one grant by
+/// id. The activity term is written here and nowhere else.
+fn grant_select_statement(
+    ns: &str,
+    actor: &str,
+    tool: &str,
+    now: i64,
+    registration: Option<&RegistryPin>,
+    selector: GrantSelector<'_>,
+) -> (SqlStatement, bool) {
     let actor_match = pattern_match_sql("actor", 2);
     let tool_match = pattern_match_sql("lower(tool)", 3);
     let mut params = vec![
@@ -857,14 +875,24 @@ async fn select_grant_on(
             )
         }
     };
-    let rows = reader
-        .query_all(SqlStatement {
+    (
+        SqlStatement {
             sql,
             params,
             label: Some(label.into()),
-        })
-        .await?;
-    let Some(row) = rows.first() else {
+        },
+        by_id,
+    )
+}
+
+/// Decode the first row of a grant read with its `grant_active` term. A
+/// by-actor read answers only an active grant; a by-id read answers the named
+/// grant either way.
+fn grant_from_row(
+    row: Option<&SqlRow>,
+    by_id: bool,
+) -> Result<Option<(GrantRow, bool)>, RuntimeError> {
+    let Some(row) = row else {
         return Ok(None);
     };
     // Parse the named row even when an activity term fails. A malformed grant
@@ -1600,6 +1628,84 @@ pub async fn spend_grant_use(
     *result
         .downcast::<Result<GrantSpend, RuntimeError>>()
         .map_err(|_| RuntimeError::Internal("unexpected tool grant spend result".into()))?
+}
+
+/// The refusal a call gets when the counted grant its decision cited is no
+/// longer live inside the unit that would spend it.
+pub(crate) fn grant_spent(grant_id: &str, tool: &str) -> RuntimeError {
+    RuntimeError::Khive(
+        khive_types::KhiveError::unauthorized(format!(
+            "grant_spent: grant {grant_id} no longer admits {tool}: its uses are spent, or it was revoked or expired after the decision"
+        ))
+        .with_details(khive_types::Details::new_owned([
+            ("code", "grant_spent".to_string()),
+            ("grant_id", grant_id.to_string()),
+        ])),
+    )
+}
+
+/// Spend one use of the grant a decision cited, inside a registry row's own
+/// write unit (ADR-180 Amendment 13, Who is authorized).
+///
+/// The returned check runs on that unit's writer, after `now` is sampled once
+/// inside it, with the same by-id read as [`grant_is_active_on`]. A grant that
+/// is not live there refuses the whole unit with `grant_spent`, naming the
+/// grant. A live counted grant is decremented by one, guarded on the count the
+/// read returned, so of two units racing for the last use exactly one commits.
+/// A live uncounted grant writes nothing. See ADR-091 Amendment 26.
+pub(crate) fn grant_spend_check(
+    ns: &str,
+    grant_id: &str,
+    actor: &str,
+    tool: &str,
+    registration: Option<&RegistryPin>,
+) -> UnitCheck<GrantSpend> {
+    let (read_ns, read_id) = (ns.to_string(), grant_id.to_string());
+    let (actor, read_tool) = (actor.to_string(), tool.to_string());
+    let registration = registration.cloned();
+    let (ns, grant_id, tool) = (ns.to_string(), grant_id.to_string(), tool.to_string());
+    UnitCheck {
+        label: "tool_grants_spend",
+        read: Box::new(move |now| {
+            grant_select_statement(
+                &read_ns,
+                &actor,
+                &read_tool,
+                now,
+                registration.as_ref(),
+                GrantSelector::Id(&read_id),
+            )
+            .0
+        }),
+        decide: Box::new(move |row| {
+            let live = grant_from_row(row.as_ref(), true)?.filter(|(_, active)| *active);
+            let Some((grant, _)) = live else {
+                return Err(grant_spent(&grant_id, &tool));
+            };
+            let Some(uses_left) = grant.uses_left else {
+                return Ok(UnitCheckDecision {
+                    update: None,
+                    value: GrantSpend::Uncounted,
+                });
+            };
+            Ok(UnitCheckDecision {
+                update: Some(SqlStatement {
+                    sql: "UPDATE tool_grants SET uses_left = uses_left - 1 \
+                          WHERE namespace = ?1 AND id = ?2 AND uses_left = ?3 AND uses_left > 0"
+                        .into(),
+                    params: vec![
+                        SqlValue::Text(ns),
+                        SqlValue::Text(grant_id),
+                        SqlValue::Integer(uses_left),
+                    ],
+                    label: Some("tool_grants_spend".into()),
+                }),
+                value: GrantSpend::Consumed {
+                    uses_left: uses_left - 1,
+                },
+            })
+        }),
+    }
 }
 
 #[cfg(test)]

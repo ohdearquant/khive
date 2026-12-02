@@ -2090,3 +2090,34 @@ at most one row, and an uncounted grant affects none and writes nothing. The clo
 non-SQL await, service call, filesystem, process or network I/O, or unbounded computation while
 holding the writer. `exec.run` calls it before it materializes the tree or starts the sandbox, so
 no run work is inside the transaction.
+
+### 2026-12-02 amendment (Amendment 26): a unit check inside a guarded entity update
+
+This entry adds one capability to an existing transaction owner, the runtime atomic runner unit that
+`KhiveRuntime::update_entity_if_unchanged_with_unit_writes` opens, and records its one caller under
+Amendment 11's review guard. The caller is `tool.correct_source` admitted by a counted grant, which
+ADR-180 Amendment 13 (Who is authorized) and Amendment 9 item 7 require to spend its use inside the
+verb's own write transaction.
+
+| Transaction owner                       | Production scopes/callers                                                                                                                                                     | Work inside the transaction                                                                                                                                                  | Verdict  |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| Guarded entity update with a unit check | `khive-runtime::KhiveRuntime::update_entity_if_unchanged_with_unit_check` (`tool.correct_source` under a counted grant, through `khive-pack-tool::policy::grant_spend_check`) | The unit's existing replacement, companion and event statements; then one clock read, one read statement and at most one update statement, which must affect exactly one row | SQL-only |
+
+**Unit check boundary.** What a check may do is closed by its type, `UnitCheck`: a label, a
+synchronous `read` closure that turns the unit's `now` into one statement, and a synchronous `decide`
+closure that turns the first row of that statement into a refusal, or into at most one update and a
+value for the caller. The runtime samples `now` once, after the unit is admitted to the writer and
+after its replacement, companions and events have run. It runs the read on that writer, then the
+update on the same writer. An update that affects any number of rows other than one refuses the unit
+as a conflict naming the label. A refusal from `decide` or from that count rolls back the whole
+unit: the replacement, every companion and every event. Neither closure is async, so a check cannot
+await another store, a service or a channel while it holds the writer, and the unit's first-poll
+driver still refuses any suspension. The read and the update each name one row by its id; keeping
+them to that row is the caller's part of the contract, held at review like every other statement in
+this table. A patch that changes nothing refuses a check before the unit opens, so no check runs.
+
+`grant_spend_check` reads the grant by id with the statement `grant_is_active_on` runs, so the
+activity term keeps its one home. A grant that is not live refuses the unit with `grant_spent`,
+naming the grant. A live counted grant is decremented guarded on the count the read returned, so of
+two units racing for the last use exactly one commits. A live uncounted grant writes nothing. The
+policy decision and the registration pin are computed before the unit.

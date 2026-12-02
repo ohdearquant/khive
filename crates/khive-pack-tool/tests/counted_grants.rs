@@ -279,7 +279,7 @@ async fn a_stored_count_that_is_not_a_count_does_not_allow() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-async fn a_counted_grant_does_not_admit_correct_source() {
+async fn a_counted_grant_admits_one_correction_and_is_spent_by_it() {
     const CORRECTOR: &str = "agent:corrector";
     let f = Fixture::new();
     let tool = f
@@ -290,27 +290,56 @@ async fn a_counted_grant_does_not_admit_correct_source() {
         .await;
     let id = f.request("tool.correct_source", CORRECTOR).await;
     f.call("tool.grant", json!({"id":id, "uses":1})).await;
-    let identity = RequestIdentity {
-        namespace: "local".into(),
-        actor_id: Some(CORRECTOR.into()),
-        ..Default::default()
-    };
-    let error = f
-        .registry
-        .dispatch_with_identity(
+    let correct = |source: &str| {
+        f.registry.dispatch_with_identity(
             "tool.correct_source",
-            json!({"tool":"fixture-skill", "source":"skills:new"}),
-            Some(identity),
+            json!({"tool":"fixture-skill", "source":source}),
+            Some(RequestIdentity {
+                namespace: "local".into(),
+                actor_id: Some(CORRECTOR.into()),
+                ..Default::default()
+            }),
         )
+    };
+    let source = || async {
+        f.call("tool.describe", json!({"tool":tool["tool"]["full_id"]}))
+            .await["tool"]["source"]
+            .clone()
+    };
+
+    // Refused before the write unit: no use is spent.
+    let scheme = correct("mcp:other")
         .await
-        .expect_err("a counted grant does not admit the correction");
-    assert!(matches!(error, RuntimeError::Khive(_)), "{error:?}");
-    assert!(error.to_string().contains("counted grant"), "{error}");
+        .expect_err("a different scheme is refused");
+    assert!(scheme.to_string().contains("scheme"), "{scheme}");
     assert_eq!(f.row(&id).await["uses_left"], 1);
-    let described = f
-        .call("tool.describe", json!({"tool":tool["tool"]["full_id"]}))
-        .await;
-    assert_eq!(described["tool"]["source"], "skills:old", "{described}");
+    // A correction that changes nothing spends nothing.
+    let unchanged = correct("skills:old").await.unwrap();
+    assert_eq!(unchanged["unchanged"], true, "{unchanged}");
+    assert_eq!(f.row(&id).await["uses_left"], 1);
+
+    // The change and the use commit together.
+    let corrected = correct("skills:new").await.unwrap();
+    assert_eq!(corrected["updated"], true, "{corrected}");
+    assert_eq!(source().await, "skills:new");
+    let row = f.row(&id).await;
+    assert_eq!(row["status"], "granted", "{row}");
+    assert_eq!(row["uses_left"], 0, "{row}");
+    // The spent grant no longer answers tool.check for the caller.
+    let check = f.check("tool.correct_source", CORRECTOR).await;
+    assert_ne!(check["source"], "grant", "{check}");
+    assert!(check.get("uses_left").is_none(), "{check}");
+
+    // The next correction is refused with the decision object and changes nothing.
+    let further = correct("skills:newer")
+        .await
+        .expect_err("the grant's one use is spent");
+    assert!(matches!(further, RuntimeError::Khive(_)), "{further:?}");
+    let message = further.to_string();
+    assert!(message.contains("requires an active grant"), "{message}");
+    assert!(message.contains("\"decision\""), "{message}");
+    assert_eq!(source().await, "skills:new");
+    assert_eq!(f.row(&id).await["uses_left"], 0);
 }
 
 /// `sql/002-grants.sql` as it stood before counted grants: the table a store
