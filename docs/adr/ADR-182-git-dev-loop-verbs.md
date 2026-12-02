@@ -1749,7 +1749,7 @@ Acceptance arms use a stand-in remote for all three cases:
 
 ## Amendment 27 (2026-12-01): merging a published base into a branch
 
-**Status**: Proposed (2026-12-01). The ADR's Accepted status and every amendment above stand unchanged
+**Status**: Accepted 2026-12-02 (#7146). The ADR's Accepted status and every amendment above stand unchanged
 except where this amendment names a sentence it replaces.
 
 ### The gap
@@ -1901,7 +1901,7 @@ fast-forward turns 143 red.
 
 ## Amendment 28 (2026-12-01): opening a pull request as a draft and marking it ready
 
-**Status**: Proposed (2026-12-01). The ADR's Accepted status and every amendment above stand unchanged
+**Status**: Accepted 2026-12-02 (#7146). The ADR's Accepted status and every amendment above stand unchanged
 except where this amendment names a sentence it replaces.
 
 ### The gap
