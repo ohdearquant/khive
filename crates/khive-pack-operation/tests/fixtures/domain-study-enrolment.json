@@ -87,13 +87,284 @@
       }
     ]
   },
-  "cases": [],
-  "waiting": [
+  "cases": [
     {
       "row": "6892-4.9-10",
-      "item": 11,
-      "reason": "Runs in tests/check.rs, which declares the eligibility fact after both consent steps; this document declares no facts, so the row has no case here."
-    },
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "ENROL-1",
+              "revision": "2030-01",
+              "title": "Enrolment checks",
+              "source": {
+                "url": "https://forms.example/ENROL-1.pdf",
+                "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+              },
+              "terms": {
+                "kinds": [
+                  "person"
+                ],
+                "roles": [
+                  "investigator"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "investigator",
+                  "kind": "person",
+                  "role": "investigator"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "eligibility",
+                  "definition": "Whether the participant is eligible for the study.",
+                  "value_type": "text"
+                },
+                {
+                  "name": "representative-required-by-age",
+                  "definition": "Whether the participant's age requires a legal representative.",
+                  "value_type": "text"
+                },
+                {
+                  "name": "participant-cannot-read",
+                  "definition": "Whether the participant cannot read the consent.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Eligible",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "about": "investigator",
+                  "field": "eligibility",
+                  "filled_by": "investigator"
+                },
+                {
+                  "label": "Representative required by age",
+                  "page": 1,
+                  "order": 2,
+                  "item_kind": "text",
+                  "about": "investigator",
+                  "field": "representative-required-by-age",
+                  "filled_by": "investigator"
+                },
+                {
+                  "label": "Participant cannot read",
+                  "page": 1,
+                  "order": 3,
+                  "item_kind": "text",
+                  "about": "investigator",
+                  "field": "participant-cannot-read",
+                  "filled_by": "investigator"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "study-enrolment",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "participant"
+                    },
+                    {
+                      "name": "legal-representative",
+                      "required": false
+                    },
+                    {
+                      "name": "investigator"
+                    },
+                    {
+                      "name": "site"
+                    },
+                    {
+                      "name": "study"
+                    },
+                    {
+                      "name": "witness",
+                      "required": false
+                    }
+                  ],
+                  "facts": [
+                    {
+                      "field": "eligibility",
+                      "json_type": "boolean",
+                      "after": [
+                        "participant-signs-consent",
+                        "representative-signs-consent"
+                      ]
+                    },
+                    {
+                      "field": "representative-required-by-age",
+                      "json_type": "boolean"
+                    },
+                    {
+                      "field": "participant-cannot-read",
+                      "json_type": "boolean"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "participant-signs-consent",
+                      "by": "participant",
+                      "act": "sign",
+                      "unless": [
+                        [
+                          {
+                            "fact": {
+                              "field": "representative-required-by-age",
+                              "equals": true
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "name": "representative-signs-consent",
+                      "by": "legal-representative",
+                      "act": "sign",
+                      "activated_by": [
+                        [
+                          {
+                            "fact": {
+                              "field": "representative-required-by-age",
+                              "equals": true
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "name": "witness-signs-consent",
+                      "by": "witness",
+                      "act": "sign",
+                      "activated_by": [
+                        [
+                          {
+                            "fact": {
+                              "field": "participant-cannot-read",
+                              "equals": true
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "name": "sign-eligibility",
+                      "by": "investigator",
+                      "act": "sign"
+                    },
+                    {
+                      "name": "issue-enrolment-number",
+                      "by": "site",
+                      "act": "issue",
+                      "outcome": true
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "study-enrolment",
+            "bindings": {
+              "participant": {
+                "kind": "person",
+                "key": "p1"
+              },
+              "investigator": {
+                "kind": "person",
+                "key": "inv-1"
+              },
+              "site": {
+                "kind": "person",
+                "key": "site-1"
+              },
+              "study": {
+                "kind": "study",
+                "key": "study-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "fact",
+                "key": "eligible-1",
+                "field": "eligibility",
+                "value": true,
+                "observed_at": "2030-01-01T09:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "consent-1",
+                "step": "participant-signs-consent",
+                "observed_at": "2030-01-02T09:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.check",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-09T09:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "findings": [
+                {
+                  "kind": "fact_before_step",
+                  "field": "eligibility",
+                  "step": "participant-signs-consent",
+                  "identity": {
+                    "kind": "person",
+                    "key": "p1"
+                  },
+                  "fact": {
+                    "key": "eligible-1"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "waiting": [
     {
       "row": "6892-4.9-11",
       "item": 11,

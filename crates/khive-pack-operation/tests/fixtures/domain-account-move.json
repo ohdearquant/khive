@@ -4,6 +4,14 @@
       {
         "id": "account-move",
         "version": 1,
+        "status_words": [
+          "rejected"
+        ],
+        "reopens": {
+          "rejected": [
+            "sign-transfer-form"
+          ]
+        },
         "slots": [
           {
             "name": "owner",
@@ -571,6 +579,251 @@
           }
         ]
       }
+    },
+    {
+      "row": "6892-4.9-7",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "TR-1",
+              "revision": "2030-01",
+              "title": "Account transfer form",
+              "source": {
+                "url": "https://forms.example/TR-1.pdf",
+                "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "document_type": {
+                "id": "account-transfer-form",
+                "name": "Account transfer form",
+                "origin": "applicant"
+              },
+              "terms": {
+                "kinds": [
+                  "party",
+                  "account",
+                  "institution"
+                ],
+                "roles": [
+                  "owner",
+                  "delivering-account",
+                  "receiving-account",
+                  "delivering-institution",
+                  "receiving-institution"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "owner",
+                  "kind": "party",
+                  "role": "owner"
+                },
+                {
+                  "id": "delivering-account",
+                  "kind": "account",
+                  "role": "delivering-account"
+                },
+                {
+                  "id": "receiving-account",
+                  "kind": "account",
+                  "role": "receiving-account"
+                },
+                {
+                  "id": "delivering-institution",
+                  "kind": "institution",
+                  "role": "delivering-institution"
+                },
+                {
+                  "id": "receiving-institution",
+                  "kind": "institution",
+                  "role": "receiving-institution"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "legal-name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                },
+                {
+                  "name": "account-number",
+                  "definition": "The number an account is held under.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Owner legal name",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "about": "owner",
+                  "field": "legal-name",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Delivering account number",
+                  "page": 1,
+                  "order": 2,
+                  "item_kind": "text",
+                  "about": "delivering-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Receiving account number",
+                  "page": 1,
+                  "order": 3,
+                  "item_kind": "text",
+                  "about": "receiving-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        }
+      ],
+      "given": {
+        "bindings": {
+          "owner": {
+            "kind": "person",
+            "key": "owner-1"
+          },
+          "delivering-institution": {
+            "kind": "institution",
+            "key": "bank-a"
+          },
+          "delivering-account": {
+            "kind": "account",
+            "key": "a-1"
+          },
+          "receiving-institution": {
+            "kind": "institution",
+            "key": "bank-b"
+          },
+          "receiving-account": {
+            "kind": "account",
+            "key": "b-1"
+          }
+        },
+        "records": [
+          {
+            "kind": "fact",
+            "key": "owner-name",
+            "field": "legal-name",
+            "value": "Example Owner",
+            "identity": {
+              "kind": "person",
+              "key": "owner-1"
+            }
+          },
+          {
+            "kind": "fact",
+            "key": "delivering-number",
+            "field": "account-number",
+            "value": "A-1",
+            "identity": {
+              "kind": "account",
+              "key": "a-1"
+            }
+          },
+          {
+            "kind": "fact",
+            "key": "receiving-number",
+            "field": "account-number",
+            "value": "B-1",
+            "identity": {
+              "kind": "account",
+              "key": "b-1"
+            }
+          },
+          {
+            "kind": "act",
+            "key": "fill-1",
+            "step": "fill-transfer-form",
+            "identity": {
+              "kind": "person",
+              "key": "owner-1"
+            },
+            "observed_at": "2030-01-01T09:00:00Z"
+          },
+          {
+            "kind": "act",
+            "key": "sign-1",
+            "step": "sign-transfer-form",
+            "identity": {
+              "kind": "person",
+              "key": "owner-1"
+            },
+            "observed_at": "2030-01-02T09:00:00Z"
+          },
+          {
+            "kind": "observation",
+            "key": "signature-rejected",
+            "word": "rejected",
+            "producer": "delivering-institution",
+            "observed_at": "2030-01-03T09:00:00Z"
+          }
+        ],
+        "as_of": "2030-01-09T09:00:00Z"
+      },
+      "expected": {
+        "items": [
+          {
+            "kind": "act_owed",
+            "step": "sign-transfer-form"
+          },
+          {
+            "kind": "act_owed",
+            "step": "attach-delivering-account-statement"
+          },
+          {
+            "kind": "act_owed",
+            "step": "acknowledge-transfer"
+          },
+          {
+            "kind": "act_owed",
+            "step": "release-account"
+          }
+        ],
+        "steps": [
+          {
+            "step": "fill-transfer-form",
+            "status": "done"
+          },
+          {
+            "step": "sign-transfer-form",
+            "status": "owed",
+            "void": [
+              {
+                "identity": {
+                  "kind": "person",
+                  "key": "owner-1"
+                }
+              }
+            ]
+          },
+          {
+            "step": "attach-delivering-account-statement"
+          },
+          {
+            "step": "acknowledge-transfer"
+          },
+          {
+            "step": "release-account"
+          }
+        ]
+      }
     }
   ],
   "waiting": [
@@ -593,11 +846,6 @@
       "row": "6892-4.9-6",
       "item": 11,
       "reason": "Reporting the receiving institution's outstanding outcome after the acts are complete requires an external outcome observation."
-    },
-    {
-      "row": "6892-4.9-7",
-      "item": 4,
-      "reason": "Reopening the signature while preserving the previous act as void requires rejected observations and step reopening."
     },
     {
       "row": "6892-4.9-12",

@@ -1196,6 +1196,39 @@ async fn a_step_term_cites_the_units_first_act_in_apply_order() {
     }
 }
 
+/// #6892 section 4.9 row 13: a caller that reads only the namespace the types are published in
+/// reads no operation opened under them. Each verb that names an operation refuses it as not
+/// found, with the words an operation id that does not exist gets, and writes nothing.
+#[tokio::test]
+async fn a_caller_that_reads_only_the_types_reads_no_operation() {
+    let store = Store::new();
+    let operation = store.opened().await;
+    store
+        .record(&operation, json!([act("request-1", "request", None)]))
+        .await;
+    let before = store.frontier(&operation, json!({})).await;
+    let unknown = "00000000-0000-4000-8000-000000000000";
+    let calls = |id: &str| {
+        [
+            ("operation.frontier", json!({"operation": id})),
+            ("operation.check", json!({"operation": id})),
+            (
+                "operation.record",
+                json!({"operation": id, "items": [act("sign-a1", "sign", Some("a1"))]}),
+            ),
+        ]
+    };
+    for ((verb, params), (_, missing)) in calls(&operation).into_iter().zip(calls(unknown)) {
+        let refused = store.refused(author(), verb, params).await;
+        let absent = store.refused(author(), verb, missing).await;
+        assert!(refused.contains("not found"), "{verb}: {refused}");
+        assert_eq!(refused, absent.replace(unknown, &operation), "{verb}");
+    }
+    let after = store.frontier(&operation, json!({})).await;
+    assert_eq!(after["records_applied"], before["records_applied"]);
+    assert_eq!(after["items"], before["items"]);
+}
+
 #[tokio::test]
 async fn without_the_online_channel_the_issue_waits_on_the_submission() {
     let store = Store::new();
