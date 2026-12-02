@@ -1054,7 +1054,8 @@ such as a single call.
 2. **Decision first.** The decision is computed by the same function as `tool.check`, which appends Amendment 6's
    `tool_check_decided` event with `caller_verb` `tool.call`. A `deny` or `ask` refuses the call before anything
    runs, and the error carries the decision object `{decision, source, id}`, so the caller can file `tool.request`
-   with it. An unregistered name is refused with `ask` from `default`, as `tool.check` answers it.
+   with it, and the decision event's id (item 11). An unregistered name is refused with `ask` from `default`, as
+   `tool.check` answers it.
 
 3. **Effective side effect.** The default decision depends on `side_effect`, and a row's `side_effect` is whatever
    its registrant wrote. `tool.check` and `tool.call` therefore both decide with the stricter of the row's value and
@@ -1097,8 +1098,8 @@ such as a single call.
 
 6. **Order of checks, and the refusal each one gives.**
    1. Arguments (item 1): `invalid_input`, and nothing is recorded.
-   2. The decision (items 2 and 3), including counted grants: `deny` or `ask` with the decision object. The decision
-      event is recorded.
+   2. The decision (items 2 and 3), including counted grants: `deny` or `ask` with the decision object and the
+      decision event's id. The decision event is recorded.
    3. The source (item 4): `exec.run` named, the source named, `mount_not_configured` or `tool_not_in_catalog`.
       Catalog membership is read from the mount's current catalog snapshot.
    4. The use of a counted grant (item 7): `grant_spent`.
@@ -1165,6 +1166,22 @@ such as a single call.
     call that needs a live grant or another decision. Any of these ends on a tool whose effect is `read` records
     `failed`.
 
+11. **Receipt.** A call's receipt is its `tool_called` event (item 9). `tool.call` mints that event's id before
+    dispatch and writes the event under it. The op's entry in the request response carries the id beside `result`,
+    as `receipt: {"kind": "tool_called", "id": "<event id>"}`, and `result` stays the target's result unchanged
+    (item 8), so `|` and `$prev` chain as before and `$prev` never resolves to the receipt. A caller reads the
+    receipt back with `get(id=<receipt id>)`, which already reads an event by its id. A refusal at steps 3 to 5
+    is recorded too (item 9), so its error details carry the same id as `receipt_id`. A refusal at step 2 writes no
+    `tool_called` event, so its error details carry the decision event's id as `decision_event_id`, beside the
+    decision object, and `get` reads that event back. A refusal at step 1 records nothing and carries neither id.
+    The id is reported only once its event is written. If the append fails after the target ran, the result is
+    still returned, the entry carries `receipt: null`, and its `advisories` name the failed append.
+
+    The request layer has no channel today from a handler to its op entry that bypasses `result`: `usage`,
+    `reason` and `advisories` are added by the layer itself. The implementation adds one, for `receipt` only.
+    A caller that dispatches through the verb registry directly, without the request layer, gets the result and no
+    receipt. Its receipt is still in the event log, found by `list(kind="event", event_kinds=["tool_called"])`.
+
 **Decision line: khive holds no sign-in for an `mcp:` source.** An `mcp:` tool runs only through a
 deployment-configured mount. A mount's credential is the name of an environment variable, resolved in the daemon's
 environment when the mount starts (the existing mount configuration rule refuses an inline value), and it is never a
@@ -1173,6 +1190,13 @@ store of third-party secrets, and the store takes none. Also rejected: a separat
 prefix, with its own command or socket protocol (the sketch in #6590). That would be a second way to start and call
 an external tool server beside mounts, without the mount's pinned catalog and digests. A host that already holds the
 connectors' sign-in can serve as a stdio server and be mounted.
+
+What this closes, and what it leaves open. It closes the call through an already authorized host session when the
+session is the deployment's own, as in a deployment with one owner: the host is mounted, and every call that
+reaches the mount runs under that session. It does not close the case where the host session belongs to one caller
+of a shared deployment, so that a call must run under that caller's session and under no other caller's. Nothing in
+this amendment selects a credential by caller (next paragraph). That case stays open and needs the decision for the
+hosted deployment.
 
 The credential a mount starts with is the deployment's identity toward that server, and it is the same for every
 caller whose call reaches the mount. Tool policy and the gate decide who reaches it; nothing about the caller selects
@@ -1191,6 +1215,14 @@ no dry run; `tool.check` is the answer before a call. Acceptance item 12 names t
 - `tool.check`, `tool.request` and `exec.run` keep their responses, apart from `uses_left` (item 7) and the
   effective side effect (item 3).
 - Amendment 7's by-id entry keeps its signature; its predicate gains the one term in item 7.
+
+### Known rough edge
+
+A use is spent when the gate refuses the inner dispatch (item 6, step 5), although that refusal could be known
+before the spend. Asking the gate before the consume unit needs a way to evaluate the gate for a verb and its
+arguments without dispatching it, and the verb registry has none: the gate is evaluated only inside dispatch.
+Adding one changes the ADR-018 surface and is left out of this amendment. Until it exists, a counted grant is spent
+even when the caller's gate would refuse the target verb.
 
 ### Acceptance for Amendment 9
 
@@ -1231,6 +1263,11 @@ no dry run; `tool.check` is the answer before a call. Acceptance item 12 names t
     Across a successful call, a `deny`, a `mount_down`, a timeout and a `tool.check`, no event payload, no gate or
     mount audit row, no error body and no `tool.check` answer contains the sentinel.
 13. Chaining: `tool.call(...) | get(id=$prev.id)` reads a record the called verb returned.
+14. Receipt: the `receipt.id` on item 1's call, read with `get`, returns that call's `tool_called` event with
+    outcome `ok`, and the call's `result` equals the direct call's. The `decision_event_id` on item 2's deny, read
+    with `get`, returns its `tool_check_decided` event with `caller_verb` `tool.call`. The `receipt_id` on item 6's
+    `mount_not_configured` refusal, read with `get`, returns a `tool_called` event with outcome `refused`. Control:
+    item 8's refusal at step 1 carries neither id.
 
 ## Amendment 10 (2026-11-14): correcting an existing registration
 
