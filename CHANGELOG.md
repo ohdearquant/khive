@@ -66,11 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count is stored on the grant as `uses_left`, and a counted grant is live only while `uses_left` is
   above zero, in `tool.check`, in the by-id grant check and in a namespace move's count of grants in
   force. `exec.run` spends one use in one writer transaction after its pre-launch checks pass, so a
-  run refused before launch spends none and a run that starts and then fails does not get its use
-  back. Of two runs racing for the last use, one runs and the other is refused with `grant_spent`,
+  run refused before launch spends none. A spent use is not given back: not to a run that fails
+  after those checks and before its process starts (materializing its tree, preparing its sandbox
+  directory or profile, spawning), and not to a run that starts and then fails. Of two runs racing for the last use, one runs and the other is refused with `grant_spent`,
   naming the grant. A spent grant keeps status `granted` with `uses_left` 0. `tool.check` reports
   `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count. A counted grant
-  does not admit `tool.correct_source`.
+  does not admit `tool.correct_source` or any `git` verb, none of which spends a use: such a git
+  call is refused as `policy_denied`, and its receipt's policy reads `deny` from `counted_grant`,
+  naming the grant.
 
 ### Changed
 
