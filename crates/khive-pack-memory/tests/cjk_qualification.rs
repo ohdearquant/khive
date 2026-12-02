@@ -311,3 +311,76 @@ async fn no_simplified_traditional_conversion() {
 async fn no_traditional_simplified_conversion() {
     qualify("臺北", &[A_TRAD], &[A_SIMPL]).await;
 }
+
+const S_OLD: u128 = 20;
+const S_NEW: u128 = 21;
+
+async fn recall_with_short_bound(registry: &VerbRegistry, query: &str, rows: u32) -> Value {
+    registry
+        .dispatch(
+            "memory.recall",
+            json!({
+                "query": query,
+                "limit": 50,
+                "config": {"fts_gather": {"short_term_scan_rows": rows}},
+            }),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("recall rejected for {query:?} rows {rows}: {err}"))
+}
+
+/// A short query whose only match is older than the scan's row bound returns
+/// no rows and says why; a bound that reaches the match finds it; 0 turns the
+/// scan off and the response is a plain no-match. With a newer match inside
+/// the bound, each returned row carries the stop.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn short_scan_bound_stop_is_reported_as_degraded() {
+    let (runtime, registry) = fixture();
+    seed(&runtime, "local", S_OLD, "京剧").await;
+    for index in 0..4u128 {
+        seed(
+            &runtime,
+            "local",
+            100 + index,
+            &format!("newer unrelated note {index}"),
+        )
+        .await;
+    }
+
+    let stopped = recall_with_short_bound(&registry, "京", 4).await;
+    assert_eq!(stopped["results"], json!([]), "{stopped}");
+    assert_eq!(stopped["degraded"], json!(true), "{stopped}");
+    let reason = stopped["degraded_reason"].as_str().unwrap_or_default();
+    assert!(reason.starts_with("short_term_scan_bound"), "{stopped}");
+
+    let reached = recall_with_short_bound(&registry, "京", 5).await;
+    let rows = reached
+        .as_array()
+        .unwrap_or_else(|| panic!("bare array expected: {reached}"));
+    assert!(contains(rows, S_OLD), "{reached}");
+    assert!(
+        rows.iter().all(|row| row.get("degraded").is_none()),
+        "{reached}"
+    );
+
+    let off = recall_with_short_bound(&registry, "京", 0).await;
+    assert_eq!(off, json!([]), "{off}");
+
+    seed(&runtime, "local", S_NEW, "京城").await;
+    let partial = recall_with_short_bound(&registry, "京", 4).await;
+    let rows = partial
+        .as_array()
+        .unwrap_or_else(|| panic!("bare array expected: {partial}"));
+    assert!(contains(rows, S_NEW) && !contains(rows, S_OLD), "{partial}");
+    for row in rows {
+        assert_eq!(row["degraded"], json!("short_term_scan_bound"), "{partial}");
+        assert!(
+            row["degraded_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("short_term_scan_bound"),
+            "{partial}"
+        );
+    }
+}

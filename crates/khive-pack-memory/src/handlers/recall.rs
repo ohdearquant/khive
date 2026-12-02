@@ -770,12 +770,28 @@ impl MemoryPack {
 
         // #836: at least one embedding model's vector leg hit the bounded
         // ANN readiness wait and was served FTS-only for this recall.
-        let ann_degraded = candidates.ann_degraded;
+        // The text leg's short-term scan stopping at its row bound with older
+        // rows unread degrades the result the same way: an older match may be
+        // missing. It rides this channel with its own stamp and reason; an ANN
+        // degradation in the same recall keeps its stamp and reason.
+        let text_scan_stop = candidates
+            .text_short_term_scan
+            .filter(|scan| scan.stopped_at_bound);
+        let ann_degraded = candidates.ann_degraded || text_scan_stop.is_some();
+        let degraded_stamp = if candidates.ann_degraded {
+            super::common::ANN_DEGRADED_REASON
+        } else {
+            super::common::SHORT_TERM_SCAN_DEGRADED
+        };
         // #1657: the third state needs a machine-readable marker even when the
         // degraded result set is empty; keep the failure-site reason so an
         // empty degraded response can cite it verbatim (a genuine no-match
         // carries neither).
-        let ann_degraded_reason: Option<String> = candidates.ann_degraded_reason.clone();
+        let ann_degraded_reason: Option<String> = if candidates.ann_degraded {
+            candidates.ann_degraded_reason.clone()
+        } else {
+            text_scan_stop.map(super::common::short_term_scan_stop_reason)
+        };
 
         if prof {
             if let Some(ref t) = t_stage {
@@ -1386,7 +1402,7 @@ impl MemoryPack {
                 }
                 if ann_degraded {
                     // Per-result stamp keeps degradation visible without verbose output.
-                    result["degraded"] = json!("ann_unavailable");
+                    result["degraded"] = json!(degraded_stamp);
                     // #1477: additive, non-empty failure-site reason so a
                     // caller can distinguish why serving degraded (e.g. an
                     // exceptional fresh-tail skip) without breaking the
@@ -1571,8 +1587,8 @@ impl MemoryPack {
             // response changes shape to {results: [], degraded: true,
             // degraded_reason} because a bare [] would be indistinguishable
             // from a genuine no-match. Non-empty degraded responses keep the
-            // bare-array shape with per-item "degraded": "ann_unavailable"
-            // stamps (load-bearing for callers that index the top-level
+            // bare-array shape with per-item "degraded" stamps,
+            // "ann_unavailable" or "short_term_scan_bound" (load-bearing for callers that index the top-level
             // array).
             let reason = ann_degraded_reason
                 .unwrap_or_else(|| super::common::ANN_DEGRADED_REASON.to_string());

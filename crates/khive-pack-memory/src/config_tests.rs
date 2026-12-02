@@ -451,6 +451,7 @@ fn fts_gather_config_wire_modes_preserve_search_options() {
                 "gather_limit": null,
                 "gather_cap_multiplier": 4,
                 "cjk_bypass_ranked": true,
+                "short_term_scan_rows": 20000,
             })
         );
 
@@ -490,6 +491,21 @@ fn fts_gather_config_wire_modes_preserve_search_options() {
 }
 
 #[test]
+fn fts_gather_short_term_scan_rows_defaults_to_the_store_bound_and_takes_zero() {
+    let defaults: RecallFtsGatherConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(
+        defaults.short_term_scan_rows,
+        khive_storage::types::DEFAULT_SHORT_TERM_SCAN_ROWS
+    );
+    assert_eq!(defaults.short_term_scan_rows, 20_000);
+    let off: RecallFtsGatherConfig =
+        serde_json::from_value(serde_json::json!({"short_term_scan_rows": 0})).unwrap();
+    off.validate().unwrap();
+    assert_eq!(off.short_term_scan_rows, 0);
+    assert!(!off.enabled, "the setting does not turn the gather on");
+}
+
+#[test]
 fn recall_config_default_has_fts_gather() {
     let cfg = RecallConfig::default();
     assert!(!cfg.fts_gather.enabled);
@@ -506,6 +522,7 @@ fn recall_config_roundtrip_with_fts_gather() {
             gather_limit: Some(600),
             gather_cap_multiplier: 4,
             cjk_bypass_ranked: true,
+            short_term_scan_rows: 500,
         },
         ..RecallConfig::default()
     };
@@ -513,6 +530,7 @@ fn recall_config_roundtrip_with_fts_gather() {
     let back: RecallConfig = serde_json::from_str(&json).expect("deserialize");
     assert!(back.fts_gather.enabled);
     assert_eq!(back.fts_gather.term_k, 5);
+    assert_eq!(back.fts_gather.short_term_scan_rows, 500);
     assert_eq!(
         back.fts_gather.gather_mode,
         RecallFtsGatherMode::RankWithinCap

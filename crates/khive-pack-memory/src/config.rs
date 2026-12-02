@@ -163,6 +163,11 @@ pub struct RecallFtsGatherConfig {
     pub gather_cap_multiplier: u32,
     /// When true, CJK queries bypass term selection and use the existing ranked all-term path.
     pub cjk_bypass_ranked: bool,
+    /// Rows the text store's short-term scan reads, newest first, when every
+    /// query term is shorter than three characters (the trigram index holds no
+    /// term for them). Applies whether or not `enabled` is set. 0 turns the
+    /// scan off. Default 20,000 (`DEFAULT_SHORT_TERM_SCAN_ROWS`).
+    pub short_term_scan_rows: u32,
 }
 
 impl Default for RecallFtsGatherConfig {
@@ -175,6 +180,7 @@ impl Default for RecallFtsGatherConfig {
             gather_limit: None,
             gather_cap_multiplier: 4,
             cjk_bypass_ranked: true,
+            short_term_scan_rows: khive_storage::types::DEFAULT_SHORT_TERM_SCAN_ROWS,
         }
     }
 }

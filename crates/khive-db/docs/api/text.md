@@ -68,7 +68,8 @@ answers it with a bounded substring scan after MATCH has run
   NFC fold. A token that sanitizes to nothing is dropped, as MATCH drops it. A
   punctuated token is one term with its punctuation (`GB/s` is four
   characters, so that query is not short). ASCII letters match without case,
-  as SQLite's `lower` folds them. `AnyTerm` keeps a row holding any term;
+  as SQLite's `lower` folds them. Both `lower` and the term fold are
+  ASCII-only, so a short non-ASCII term matches case-sensitively. `AnyTerm` keeps a row holding any term;
   `Plain` and `Phrase` keep a row holding every term.
 - **Bound.** The scan reads at most a fixed number of the newest rows of the
   table, counted across every namespace, so its cost does not depend on the

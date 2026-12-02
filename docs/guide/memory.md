@@ -180,6 +180,15 @@ present, and content alone for a healthy complete hit. No false or null marker
 is added, even when its name is selected. Existing outer diagnostics and timing
 reports remain intact, with no new wrapper.
 
+A query whose every term is shorter than three characters (a one- or
+two-character CJK word, `kv`) is answered by scanning the newest rows of the
+text index, at most `fts_gather.short_term_scan_rows` of them (default 20,000;
+0 turns the scan off). When the scan stops at that bound with older rows
+unread, each hit carries `degraded: "short_term_scan_bound"` and a
+`degraded_reason` saying so, and an empty result comes back as
+`{results: [], degraded: true, degraded_reason}`. A vector failure in the same
+recall keeps its own `ann_unavailable` marker.
+
 Projection changes rows only, after serving evidence and hit/miss bookkeeping.
 Matching, ranking, visibility, budgets and stored data are unchanged. `$prev`
 sees the projected row: selecting only content removes `$prev[0].full_id`.
