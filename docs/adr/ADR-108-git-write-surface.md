@@ -499,8 +499,8 @@ no shell met this when it asked to read a repository that had no row.
    `git.checkout`, `git.diff`, `git.status`, `git.log`, `git.gates`, `git.pr_state` and
    `git.reconcile`, the verbs that change neither the repository nor its remote. Write: every
    other verb that consults the allowlist (`git.init`, `git.branch`, `git.commit`,
-   `git.update_ref`, `git.push`, `git.fetch`, `git.pr_open`, `git.pr_review`,
-   `git.pr_merge`, `git.pr_edit`, `git.pr_close`). A verb the table does not name needs write,
+   `git.update_ref`, `git.merge`, `git.push`, `git.fetch`, `git.pr_open`, `git.pr_review`,
+   `git.pr_merge`, `git.pr_edit`, `git.pr_close`, `git.pr_ready`). A verb the table does not name needs write,
    so a verb added later is refused on a read row until it is classified. This is a different
    axis from the operation classifier (ADR-182 Amendment 16 item 5), which counts effects on
    khive's own store, where a checkout writes trees; this one asks whether the repository or
