@@ -9,7 +9,8 @@ use std::collections::{hash_map::Entry, BTreeSet, HashMap};
 
 use khive_db::stores::entity::{
     entity_alias_insert_statement, entity_key_claim_statement, entity_name_alias_delete_statement,
-    entity_upsert_statement, ENTITY_KEY_HOLDER_SQL, NAMESPACE_KEY_ROWS_SQL,
+    entity_upsert_statement, ENTITY_KEY_HOLDER_SQL, NAMESPACE_HELD_KEYS_SQL,
+    NAMESPACE_KEY_ROWS_SQL,
 };
 use khive_storage::entity::EntityAlias;
 use khive_storage::types::SqlRow;
@@ -155,6 +156,17 @@ impl NamespaceKeys {
     }
 }
 
+/// One key an entity holds in a namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldEntityKey {
+    /// The entity that holds the key.
+    pub entity_id: Uuid,
+    /// The kind the key is held under, which is the holder's kind.
+    pub kind: String,
+    /// The key.
+    pub key: String,
+}
+
 /// The writes that add an archive entity's keys and aliases to its row.
 pub(super) struct ArchiveNameWrites {
     /// Key claims first, then alias writes.
@@ -229,6 +241,35 @@ pub(super) fn archive_name_writes(
 }
 
 impl KhiveRuntime {
+    /// Every key held in the token's namespace, ordered by kind then key.
+    ///
+    /// A key a soft delete released is not listed, and the released rows are filtered in the
+    /// read itself, so its cost follows the held keys rather than every key the namespace ever
+    /// held. Each `(kind, key)` appears once, under the entity that holds it now.
+    pub async fn held_entity_keys(
+        &self,
+        token: &NamespaceToken,
+    ) -> RuntimeResult<Vec<HeldEntityKey>> {
+        let statement = SqlStatement::new(
+            NAMESPACE_HELD_KEYS_SQL,
+            vec![SqlValue::Text(token.namespace().as_str().to_owned())],
+        )
+        .labelled("namespace-held-keys");
+        let rows = {
+            let mut reader = self.sql().reader().await?;
+            reader.query_all(statement).await?
+        };
+        rows.iter()
+            .map(|row| {
+                Ok(HeldEntityKey {
+                    entity_id: row.uuid("entity_id").map_err(column_error)?,
+                    kind: row.text("kind").map_err(column_error)?.to_owned(),
+                    key: row.text("key").map_err(column_error)?.to_owned(),
+                })
+            })
+            .collect()
+    }
+
     /// Every key row in the token's namespace.
     pub(super) async fn namespace_keys(
         &self,
