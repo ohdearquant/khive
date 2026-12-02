@@ -167,6 +167,7 @@ async fn assert_refusal_evidence(
             | "git.diff"
             | "git.branch"
             | "git.update_ref"
+            | "git.merge"
             | "git.branch_delete"
             | "git.reconcile"
             | "git.push"
@@ -176,12 +177,14 @@ async fn assert_refusal_evidence(
             | "git.pr_merge"
             | "git.pr_edit"
             | "git.pr_close"
+            | "git.pr_ready"
     ) || (verb == "git.commit" && params.get("tree").is_some());
     let has_audit = matches!(
         verb,
         "git.commit"
             | "git.branch"
             | "git.update_ref"
+            | "git.merge"
             | "git.branch_delete"
             | "git.push"
             | "git.fetch"
@@ -190,6 +193,7 @@ async fn assert_refusal_evidence(
             | "git.pr_merge"
             | "git.pr_edit"
             | "git.pr_close"
+            | "git.pr_ready"
     );
     let after = refusal_evidence(rt, actor, verb).await;
     assert!(
@@ -355,6 +359,11 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             "expected",
         ),
         (
+            "git.merge",
+            json!({"repo":repo,"branch":"main","expected_head":head,"base":head,"message":"fixture"}),
+            "base",
+        ),
+        (
             "git.branch_delete",
             json!({"repo":repo,"name":"candidate","expected":head}),
             "expected",
@@ -402,6 +411,16 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             "git.pr_close",
             json!({"repo":repo,"number":1,"expected_head":head}),
             "expected_head",
+        ),
+        (
+            "git.pr_ready",
+            json!({"repo":repo,"number":1,"expected_head":head}),
+            "number",
+        ),
+        (
+            "git.pr_open",
+            json!({"repo":repo,"head":"work","base":"main","title":"fixture","body":"","expected_head":head,"draft":true}),
+            "draft",
         ),
         ("git.init", json!({"repo":blank,"branch":"main"}), "branch"),
         ("git.checkout", json!({"repo":repo,"ref":"HEAD"}), "ref"),

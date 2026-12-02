@@ -111,6 +111,10 @@ struct State {
     open_pulls_reply: Option<Value>,
     pull_request_list_reply: Option<Value>,
     issue_list_reply: Option<Value>,
+    /// The draft state an open reports in place of the one asked for.
+    open_draft_reply: Option<bool>,
+    /// A reply to the ready mutation in place of the platform's own.
+    graphql_reply: Option<Value>,
 }
 /// Whether a query is the one the listing verbs send. The branch delete asks the same
 /// resource for open pull requests filtered by head, which this must not answer.
@@ -257,6 +261,34 @@ impl RemoteTransport for Recording {
             }
             return Ok(json!({"login":Self::login(token)}));
         }
+        if path == "graphql" && request.method == "POST" {
+            // The platform finds the pull request by the node id the mutation names.
+            let id = request
+                .body
+                .as_ref()
+                .map(|body| body["variables"]["id"].clone())
+                .unwrap_or(Value::Null);
+            let n = s
+                .prs
+                .iter()
+                .find(|(_, pr)| pr["node_id"] == id)
+                .map(|(n, _)| *n)
+                .ok_or(RemoteError::Refused)?;
+            if let Some(sha) = s.merge_race.take() {
+                s.prs.get_mut(&n).unwrap()["head"]["sha"] = json!(sha);
+            }
+            let pr = s.prs.get_mut(&n).unwrap();
+            pr["draft"] = json!(false);
+            let head = pr["head"]["sha"].clone();
+            s.writes += 1;
+            if s.lost_ack {
+                return Err(RemoteError::Unknown);
+            }
+            return Ok(s.graphql_reply.take().unwrap_or_else(|| {
+                json!({"data":{"markPullRequestReadyForReview":{"pullRequest":{
+                    "number":n,"isDraft":false,"headRefOid":head}}}})
+            }));
+        }
         if path == format!("repos/{SLUG}") {
             return Ok(
                 json!({"full_name":if s.mismatch==Some("slug"){"wrong/repo"}else{SLUG},"visibility":if s.mismatch==Some("visibility"){"public"}else{"private"}}),
@@ -322,8 +354,9 @@ impl RemoteTransport for Recording {
         if path == format!("repos/{SLUG}/pulls") && request.method == "POST" {
             let n = s.prs.len() as u64 + 1;
             let opened = request.body.clone().unwrap_or(Value::Null);
-            let pr = json!({
+            let mut pr = json!({
                 "number":n,
+                "node_id":format!("PR_fixture_{n}"),
                 "html_url":format!("https://github.com/{SLUG}/pull/{n}"),
                 "state":"open",
                 "merged":false,
@@ -337,6 +370,12 @@ impl RemoteTransport for Recording {
                 "base":{"repo":{"full_name":SLUG}},
                 "user":{"login":s.author}
             });
+            if opened["draft"] == true {
+                pr["draft"] = json!(true);
+            }
+            if let Some(draft) = s.open_draft_reply {
+                pr["draft"] = json!(draft);
+            }
             s.prs.insert(n, pr.clone());
             s.writes += 1;
             return Ok(pr);
@@ -687,6 +726,8 @@ impl Fixture {
                 open_pulls_reply: None,
                 pull_request_list_reply: None,
                 issue_list_reply: None,
+                open_draft_reply: None,
+                graphql_reply: None,
             }),
         });
         let mut builder = VerbRegistryBuilder::new();
@@ -726,6 +767,7 @@ impl Fixture {
                 "git.pr_merge",
                 "git.pr_edit",
                 "git.pr_close",
+                "git.pr_ready",
                 "git.reconcile",
             ] {
                 f.policy(actor, verb, "allow").await;
@@ -859,6 +901,8 @@ include!("remote_tests/outcome_reconciliation_tests.rs");
 include!("remote_tests/schema_and_effect_controls_tests.rs");
 
 include!("remote_tests/pull_request_change_tests.rs");
+
+include!("remote_tests/pull_request_ready_tests.rs");
 
 include!("remote_tests/fetch_credential_tests.rs");
 

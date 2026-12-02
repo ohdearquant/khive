@@ -81,6 +81,43 @@
     ],
     "additionalProperties": false
   },
+  "git.merge": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "branch": {
+        "type": "string",
+        "minLength": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "message": {
+        "type": "string",
+        "minLength": 1
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "branch",
+      "expected_head",
+      "base",
+      "message"
+    ],
+    "additionalProperties": false
+  },
   "git.update_ref": {
     "type": "object",
     "properties": {
@@ -415,6 +452,9 @@
         "type": "string",
         "pattern": "^[a-fA-F0-9]{40}$"
       },
+      "draft": {
+        "type": "boolean"
+      },
       "session_id": {
         "type": "string",
         "minLength": 1
@@ -559,6 +599,33 @@
     "additionalProperties": false
   },
   "git.pr_close": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "expected_head"
+    ],
+    "additionalProperties": false
+  },
+  "git.pr_ready": {
     "type": "object",
     "properties": {
       "repo": {
