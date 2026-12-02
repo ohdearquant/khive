@@ -42,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resident stops for good or the daemon shuts down. A start the host refuses leaves the resident
   permanently failed with a reason naming it and its channel. Two residents for one channel are
   refused at boot, and a host carrying such a resident must be the daemon or dispatch locally.
+- `ServeRegistrations::install_node_send_route` installs the route that seals a `comm.send` to a
+  `khive1:` address, once per boot; a second install is refused. The boot passes it to the runtime
+  configuration before the runtime is built, so on a multi-backend boot it reaches the runtime the
+  comm pack is bound to. The configuration's slot shows in `Debug` only as whether a route is
+  installed and does not change `config_id`. A host carrying the route must be the daemon or
+  dispatch locally, and `serve_server_with_registrations` refuses it, naming
+  `run_with_registrations`. `khive1` stays reserved for custom send routes.
+- `KhiveRuntime::seal_node_send` seals a node-addressed send through the installed route and takes
+  the namespace token of the send; a request for another namespace is refused as a sender binding
+  mismatch, and a runtime without a route refuses it as disabled.
 
 ### Changed
 
@@ -61,6 +71,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `khive_mcp::serve::MultiBackendRegistry` carries the claimed recipient-ingress authority in a
   crate-private field, so code outside `khive-mcp` can no longer build one with a struct literal.
   Build it with the `build_registry_for_multi_backend*` functions.
+- `NodeSendRoute`, `NodeSealRequest`, `NodeSendRefusal` and `SealFuture` now live in
+  `khive_runtime::channel_send`; `khive_pack_comm::node_route` re-exports them under the old paths.
+- `CommPack::with_node_route` is removed. Install the route with
+  `ServeRegistrations::install_node_send_route`, or, when building a runtime directly, with
+  `RuntimeConfig::node_send_route.install` before the runtime is constructed.
+- `RuntimeConfig` has a new public field, `node_send_route`; a struct literal that names every field
+  needs it (`..RuntimeConfig::default()` or another constructor covers it).
 
 ## [0.25.0] - 2026-12-01
 

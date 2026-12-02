@@ -453,6 +453,9 @@ pub struct RuntimeConfig {
     /// Trusted host routes for custom communication address kinds. These
     /// process-local callbacks must be installed in the dispatching host.
     pub channel_send_routes: crate::channel_send::ChannelSendRoutes,
+    /// The node send route a host installed for node-addressed `comm.send` recipients. It has no
+    /// accessor; the comm pack reaches it only through `KhiveRuntime::seal_node_send`.
+    pub node_send_route: crate::channel_send::NodeSendRouteSlot,
 
     /// Path to the SQLite database file. `None` = in-memory (tests).
     ///
@@ -771,6 +774,7 @@ impl Default for RuntimeConfig {
             channel: crate::channel_section::ChannelSectionConfig::default(),
             channel_config_validators: crate::channel_section::ChannelConfigValidators::default(),
             channel_send_routes: crate::channel_send::ChannelSendRoutes::default(),
+            node_send_route: crate::channel_send::NodeSendRouteSlot::default(),
             display_timezone: resolve_default_display_timezone(),
             events_split: None,
             web: crate::engine_config::WebSectionConfig::default(),
