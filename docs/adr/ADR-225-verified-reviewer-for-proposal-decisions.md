@@ -29,7 +29,7 @@ turns the setting on when its transport already supplies verified actors. At thi
 repository calls `dispatch_as`; outside tests its only occurrence is its definition
 (`crates/khive-runtime/src/pack/dispatch.rs`). So only an embedding host that calls `dispatch_as` can satisfy the
 setting. The stdio and daemon transports cannot, and on a daemon started with the setting on every proposal and every
-decision is refused.
+decision that changes a proposal's status is refused.
 
 ## Decision
 
@@ -48,21 +48,26 @@ decision is refused.
 4. **With it on, every decision that changes a proposal needs a verified actor.** `review` with decision `approve`,
    `reject` or `request_changes`, and `withdraw`, refuse a caller whose `verified_actor()` is `None` with
    `permission_denied`, naming the setting and the decision, before any event is written. The recorded reviewer or
-   withdrawer is the verified id. A `comment` is still accepted from an unverified caller; it changes no status.
+   withdrawer is the verified id. `withdraw` also requires that verified id to equal the stored proposer: the rule
+   that holds today, compared on the verified id instead of the attributed one. A `comment` is still accepted from an
+   unverified caller; it changes no status.
 5. **With it on, only a verified proposal can be approved.** An `approve` of a proposal whose `proposer_verified` is
    `false` is refused with `permission_denied`, naming the setting, before any event is written, whoever the reviewer
    is. `reject` and `request_changes` of such a proposal stay allowed to a verified reviewer, and `withdraw` stays
-   allowed to a verified actor whose id is the stored proposer, so an operator can clear proposals made before the
-   setting was turned on.
+   allowed to its proposer under the rule in Decision 4. So a proposal made before the setting was turned on can
+   still be cleared: an `open` one by a verified reviewer's `reject`, and an `open` or `approved` one by its proposer's
+   `withdraw`. No other actor can withdraw it. An `approved` row whose proposer never calls as a verified actor stays
+   `approved`, and under Decision 8 it is never applied while the setting is on.
 6. **Self-approval compares verified identities, with no exemption.** With the setting on, an `approve` whose verified
    reviewer equals the stored proposer is refused, `local` included. With it off, today's check and its `local`
    exemption stand.
 7. **The event says whether the reviewer was verified.** `ProposalReviewedPayload` gains `reviewer_verified: bool` on
    every review, with the setting on or off, so a reader of the log can tell an authenticated decision from an
    attributed one. A stored event without the field reads as `false`. The projection gains the column
-   `approval_verified INTEGER NOT NULL DEFAULT 0`; the `approve` that moves a proposal to `approved` writes its
-   `reviewer_verified` there in the same statement that sets the status. A row approved before the column existed
-   carries `0`.
+   `approval_verified INTEGER NOT NULL DEFAULT 0`. Each statement that moves a proposal to `approved` on a review
+   (`proposals_update_pending_review_status`, and `proposals_update_review_status` behind the public
+   `on_proposal_reviewed`) writes the approving review's `reviewer_verified` there in the same statement. A row
+   approved before the column existed carries `0`.
 8. **With it on, apply needs both values true.** The apply worker reads `proposer_verified` and `approval_verified`
    with the row it already reads (`proposals_read_projection`). With the setting on, a row whose status is `approved`
    and whose `proposer_verified` or `approval_verified` is `0` is not applied: before the pre-apply claim the worker
@@ -76,13 +81,20 @@ decision is refused.
    `crates/khive-pack-kg/src/apply_worker/worker.rs`, lines 175 to 233, and the return from `applying` at line 297).
    No production code applies that row again today, because `review` refuses a proposal that is already `approved`
    (`proposal.rs`, line 389). The check keeps the rule true for any later caller of the worker, without depending on
-   that.
+   that. The writers of `approved` at the grounding commit, from a search of `crates/*/sql` and `crates/*/src` for the
+   status and for `EventKind::ProposalReviewed`: the two review statements named in Decision 7; `handle_review`
+   (`proposal.rs`, line 435), the only production code that builds a `proposal_reviewed` event and the only production
+   caller of either statement; `on_proposal_reviewed` (`crates/khive-pack-kg/src/projection_worker/mod.rs`, line 79),
+   public and called only from tests; `proposals_revert_to_approved`, which returns a row from `applying` after a
+   failed apply and leaves both columns as they were; and the namespace move (`crates/khive-db/src/namespace_move.rs`),
+   which rewrites only the `namespace` column. None of them can raise either column to `1` without a verified
+   decision.
 
 ## Consequences
 
 - A deployment whose transport supplies no verified actors leaves the setting off; at this commit that is every
-  transport this repository ships. Turning it on there refuses every proposal and every decision, and each refusal
-  names the setting.
+  transport this repository ships. Turning it on there refuses every proposal and every decision that changes a
+  proposal's status, and each refusal names the setting; a `comment` is still accepted.
 - Turning the setting on does not change the status of a proposal already `approved`, and such a proposal does not
   apply while the setting is on unless both of its values are true. Every row approved through ordinary dispatch, and
   every row written before the columns existed, is refused at apply and stays `approved`; its proposer can withdraw
@@ -126,3 +138,7 @@ Each arm names its must-fail control, stated before the run.
    setting off and left `approved` the same way, is applied when the worker is called with the setting on. A row
    inserted with the two columns at their defaults is refused like the first. Control: remove the check from the
    worker; the first arm applies the entity and goes red.
+9. Withdraw. With the setting on, a `withdraw` through `dispatch_as` by verified `gateway:b` of a proposal whose stored
+   proposer is `agent:a` is refused, and the proposal keeps its status. A `withdraw` through `dispatch_as` by verified
+   `agent:a` of the `approved` row from arm 8 moves it to `withdrawn`. Control: drop the comparison with the stored proposer;
+   the `gateway:b` withdraw then succeeds, and the arm goes red.
