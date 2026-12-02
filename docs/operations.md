@@ -32,6 +32,7 @@ explicitly and describes what the code does.
 | `kg commit`                          | yes (a separate local-only git repo)       | Validate + git-commit a staged tier-2 change-set (ADR-102 Amendment to ADR-020)         |
 | `db migrate` / `db check`            | `migrate` yes, `check` no                  | Apply or report pending schema migrations                                               |
 | `engine list` / `status`             | no                                         | Inspect the `_embedding_models` table                                                   |
+| `engine retire`                      | yes (only with `--apply`)                  | Remove the vectors of engines the configuration no longer lists (see §3)                |
 | `engine migrate` / `drift-check`     | n/a                                        | **Not implemented**, always return an error (see §3)                                    |
 | `vector capabilities`                | no                                         | Print the sqlite-vec backend's static capability set                                    |
 | `vector sweep`                       | yes (no vector deletions with `--dry-run`) | Remove orphan vectors from the selected engines' model stores (see §3)                  |
@@ -611,7 +612,7 @@ vectors match the currently configured engine set, `reindex.rs:543-556`); and to
 Vamana ANN snapshot rebuild, since reindex explicitly invalidates ANN snapshots so the next
 warm-load rebuilds against the freshly re-embedded vectors (`reindex.rs:699-703`).
 
-### `kkernel engine`: read-only inspection only, today
+### `kkernel engine`: inspection, and retiring dropped engines
 
 `engine list [--human] [--db <path>]` and `engine status <name> [--human] [--db <path>]` are the
 only implemented subcommands; both open a **read-only** runtime (`new_readonly`) and never
@@ -625,6 +626,34 @@ implemented (... deferred to follow-up #2873)", regardless of which options are 
 are accepted by clap and even mutually validated (`--to`/`--resume`/`--abort` are pairwise
 `conflicts_with`), but the handlers do nothing: no DB mutation, no re-embedding, no drift
 computation happens today. Do not script against these as if they perform work.
+
+`engine retire [<name>...] [--apply] [--db <path>] [--config <path>] [--busy-timeout-ms <ms>]
+[--human]` removes what an embedding engine left in the store after it was dropped from
+`[[engines]]`. With no names it reports every built-in engine the store registers that is still in
+service and that the configuration does not list; `--apply` with no names is refused, writes
+nothing, and lists those engines, so an apply always names what it removes. A configured name is
+read in its canonical spelling, so `Multilingual_E5_Small` in `[[engines]]` keeps
+`multilingual-e5-small`. It refuses an engine the configuration still
+lists (remove it from `[[engines]]` first) and a registered name that is not a built-in model,
+because those vector identities belong to a pack. `--db` and `--config` resolve as they do for
+`reindex`.
+
+Without `--apply` it writes nothing. It reports, per engine, the vector table and its row count,
+and the vector provenance, ANN write-log and consumer rows a retirement would remove. With
+`--apply` it does all of it in one write transaction: it drops the vector table, deletes those
+rows, and marks the engine's `_embedding_models` rows `archived`. Write-log and consumer rows under
+a model name that an engine still in service also uses are kept and listed as
+`shared_model_names`. A request is refused before anything is written when it names an engine
+twice, names an unknown or already retired engine, or names an engine whose vector table name an
+engine still in service maps to as well.
+
+The vector provenance rows are found through that table's primary key and the write-log rows
+through its `embedding_model` index. The two consumer tables are scanned, because their keys lead
+with the consumer name; they hold one row per consumer, namespace and model.
+
+The applied report gives the store's page counts before and after and the pages freed. Freed pages
+go on SQLite's free list and are reused by later writes; the file itself shrinks only after
+`VACUUM`. Files outside the database, such as an ANN snapshot on disk, are not touched.
 
 ### `kkernel vector`: capabilities and orphan cleanup
 

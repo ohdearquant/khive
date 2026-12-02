@@ -745,6 +745,7 @@ kkernel backend list --human               # registered backends
 kkernel backend info main --human
 kkernel engine list                        # embedding engines + model history
 kkernel engine status                      # active model + migration status
+kkernel engine retire                      # engines the config dropped; --apply <name>... removes
 kkernel vector --help                      # vector store capabilities, orphan sweep
 kkernel blob ownerless-rows --help         # read-only attachment ownership report
 kkernel kg --help                          # KG validation, init, pre-commit hook
