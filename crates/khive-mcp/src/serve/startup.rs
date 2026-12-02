@@ -21,6 +21,10 @@ pub struct MultiBackendRegistry {
     /// callers — chiefly boot-wiring tests — can assert on its installed
     /// state (e.g. `has_note_write_validator()`) without re-deriving it.
     pub default_runtime: KhiveRuntime,
+    /// The comm runtime's recipient-ingress authority, claimed before pack
+    /// loading. Only `run_with_registrations` keeps it, for a resident with
+    /// recipient ingress; every other server built from this registry drops it.
+    pub(crate) recipient_ingress: Option<Arc<crate::components::RecipientIngressHost>>,
 }
 
 /// Stable machine code for a concrete database override that conflicts with
@@ -139,7 +143,9 @@ pub async fn run(args: Args, registry: &TransportRegistry) -> anyhow::Result<()>
 /// Component validators run before runtime construction, regardless of loaded packs.
 /// On Unix, a host with validators or send routes, over any transport, must be the daemon or
 /// explicitly select local dispatch with `KHIVE_NO_DAEMON=1`; otherwise its requests would be
-/// forwarded to a daemon that has none of its callbacks.
+/// forwarded to a daemon that has none of its callbacks. A resident with recipient ingress makes
+/// this boot claim the recipient-ingress authority on the runtime the comm pack is bound to,
+/// before packs load, and binds the host to the same local-dispatch rule.
 pub async fn run_with_registrations(
     args: Args,
     registry: &TransportRegistry,
@@ -170,6 +176,7 @@ pub async fn run_with_registrations(
         resolve_cli_namespace(&args).map_err(|error| anyhow::anyhow!("{error}"))?;
     let mut prepared = prepare_server_boot(&args, cli_ns, cli_ns_explicit, cli_ns_explicit)?;
     registrations.install_runtime_config(&mut prepared.config)?;
+    prepared.claim_recipient_ingress = registrations.has_recipient_ingress();
     #[cfg(unix)]
     let store_plan = if args.daemon {
         Some(prepare_preflighted_daemon_store_plan(

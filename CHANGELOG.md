@@ -28,6 +28,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `annotates` counts only notes with a live `annotates` edge to one record, each note once; an
   anchor that does not resolve to a record the caller can read is refused, never counted as empty.
   Message notes are never counted. A store without grouped note counts refuses by name.
+- `KhiveRuntime::ingest_verified_recipient` is public and commits an inbound node delivery only
+  under a `RecipientIngress` handle. A host claims the runtime's `IngressAuthority` once, before it
+  loads packs (pack loading seals it), and `register_recipient_ingress` returns the handle for one
+  channel's `(kind, slug)`, enrolled recipient, actor and write namespace. Unregistering, registering
+  again, or another runtime instance ends a handle, and a stale handle commits nothing. A message
+  the secret gate refuses is committed once as quarantined (`invalid_message`) with no plaintext.
+- `ResidentComponentRegistration::with_recipient_ingress` starts a resident that commits inbound
+  deliveries for one channel. A boot through `run_with_registrations` that registers such a resident
+  claims the recipient-ingress authority, before it loads packs, on the runtime the comm pack is
+  bound to; no other boot holds it, and `serve_server_with_registrations` refuses the resident.
+  Before every start, the first and each restart, the host validates the component's configuration
+  value, runs the resident's enrollment function on it, and registers the channel's `(kind, slug)`
+  with the enrolled recipient, the host's actor and its default namespace. The start receives the
+  new `RecipientIngress` handle and a handle from an earlier start commits nothing; the resident
+  commits through `KhiveMcpServer::recipient_ingress_runtime`. The registration ends when the
+  resident stops for good or the daemon shuts down. A start the host refuses leaves the resident
+  permanently failed with a reason naming it and its channel. Two residents for one channel are
+  refused at boot, and a host carrying such a resident must be the daemon or dispatch locally.
 - `tool.correct_source(tool, source, namespace)` changes the source of an existing registration in
   place and keeps its id, within the stored source's scheme. Only an active grant on the verb admits
   it. In one transaction it retires the namespace's live `allow` policies naming that tool exactly,
@@ -64,6 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust crates)
 
+- `khive_mcp::serve::MultiBackendRegistry` carries the claimed recipient-ingress authority in a
+  crate-private field, so code outside `khive-mcp` can no longer build one with a struct literal.
+  Build it with the `build_registry_for_multi_backend*` functions.
 - `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
   adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
   The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
