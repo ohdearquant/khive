@@ -120,7 +120,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no line of its group met, with its group on a one_of line, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step on every item of that type and supplier, in place of its own item; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them, or, for a unit no activate rule fires for, why: each active activate rule of its step with each alternative of its when and the fact terms of that alternative that do not hold because no fact is held for the unit (rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}], an alternative missing no fact kept with absent empty). A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no member of its group met, a one_of group being one item whose line carries group and members, the group's asked lines in printed order, each {item, document_type, supplier}, and whose document_type, line item and supplier are the first member's, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step on every item of that type and supplier, in place of its own item, on the member's entry for a group; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a group's item under each member's supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them, or, for a unit no activate rule fires for, why: each active activate rule of its step with each alternative of its when and the fact terms of that alternative that do not hold because no fact is held for the unit (rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}], an alternative missing no fact kept with absent empty). A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}, a one_of group whose every asked member waits being counted once, under its first printed member; an asked requiring line that owes no document, optional or with no necessity, gives no item and, while no document record meets it, is counted in lines_not_owed {optional, no_necessity}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -1778,7 +1778,8 @@ impl OperationPack {
             )
             .await?;
             let mut items = HashMap::new();
-            outline_items(&node["outline"], &mut items);
+            let mut printed = HashMap::new();
+            outline_items(&node["outline"], &mut items, &mut printed);
             let mut check = FormCheck {
                 form: form_id.to_owned(),
                 revision: revision.to_owned(),
@@ -1800,6 +1801,7 @@ impl OperationPack {
                     })
                     .collect(),
                 items,
+                printed,
                 ..FormCheck::default()
             };
             let answers = form_answers(&loaded.definition, applied, &check, id);
@@ -2476,12 +2478,19 @@ async fn read_requiring(
     Ok((requiring, read, forms_of))
 }
 
-/// Every printed item of a form's outline by id, however deep its sections nest.
-fn outline_items(outline: &Value, items: &mut HashMap<String, Value>) {
+/// Every printed item of a form's outline by id, however deep its sections nest, and each
+/// one's place in printed order, the order the outline lists them in.
+fn outline_items(
+    outline: &Value,
+    items: &mut HashMap<String, Value>,
+    printed: &mut HashMap<String, usize>,
+) {
     for entry in outline.as_array().into_iter().flatten() {
         if entry.get("section").is_some() {
-            outline_items(&entry["contents"], items);
+            outline_items(&entry["contents"], items, printed);
         } else if let Some(id) = entry["id"].as_str() {
+            let place = printed.len();
+            printed.entry(id.to_owned()).or_insert(place);
             items.insert(id.to_owned(), entry.clone());
         }
     }

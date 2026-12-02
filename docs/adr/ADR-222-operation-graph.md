@@ -3060,6 +3060,10 @@ Arms:
   and `line.item` from the group's first printed line whether or not it waits turns the
   `title-deed` waiting arm red.
 
+As of 2026-12-01 the arms run on a lease application fixture in the operation pack's
+`tests/documents.rs` that uses the type names above, and the shipped `domain-building-permit.json`
+is unchanged.
+
 ### A13.5 Digests, admission and landing
 
 No definition's bytes change, so no digest moves. No verb is added, so no admission list changes.

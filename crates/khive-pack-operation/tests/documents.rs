@@ -882,19 +882,47 @@ async fn either_proof() -> Store {
     .await
 }
 
-/// With no document of a one_of group held, each of its lines is listed, naming the group.
+/// With no document of a one_of group held, the group is one item naming its lines as members
+/// in printed order: the certificate's line is printed first and sorts second by label. The
+/// owed issue act is carried on the certificate's member entry (ADR-222 A13.2).
 #[tokio::test]
-async fn each_line_of_an_unmet_one_of_group_is_listed_with_its_group() {
+async fn an_unmet_one_of_group_is_one_item_naming_its_lines() {
     let store = either_proof().await;
     let open = store.permit().await;
     store.record(&open, json!([act("fill-1", FILL)])).await;
     let frontier = store.frontier(&open).await;
     let listed = missing(&frontier);
-    assert_eq!(listed.len(), 2, "{frontier}");
-    for item in &listed {
-        assert_eq!(item["line"]["necessity"], "one_of", "{item}");
-        assert_eq!(item["line"]["group"], PROOF, "{item}");
-    }
+    assert_eq!(listed.len(), 1, "{frontier}");
+    let item = &listed[0];
+    assert_eq!(item["line"]["necessity"], "one_of", "{item}");
+    assert_eq!(item["line"]["group"], PROOF, "{item}");
+    assert_eq!(
+        member_items(item),
+        [json!(LINE), json!(SURVEY_LINE)],
+        "{item}"
+    );
+    assert_eq!(item["document_type"], CERTIFICATE, "{item}");
+    assert_eq!(item["line"]["item"], LINE, "{item}");
+    let members = &item["line"]["members"];
+    assert_eq!(
+        members[0]["supplier"],
+        json!({"slot": "municipality", "identity": city()}),
+        "{item}"
+    );
+    assert_eq!(
+        members[1]["supplier"],
+        json!({"issuer_class": "surveyor"}),
+        "{item}"
+    );
+    assert_eq!(
+        members[0]["issued_by_step"]["step"], ISSUE_CERTIFICATE,
+        "{item}"
+    );
+    assert!(members[1].get("issued_by_step").is_none(), "{item}");
+    assert!(
+        of_step(&frontier, "act_owed", ISSUE_CERTIFICATE).is_empty(),
+        "{frontier}"
+    );
 }
 
 /// A one_of group owes one document: a document for either line meets the whole group.
@@ -939,8 +967,8 @@ async fn an_optional_requiring_line_holds_no_submission_back() {
     );
 }
 
-/// An unmet one_of group holds the submission back with one entry per line of the group, and
-/// a document for either line releases it.
+/// An unmet one_of group holds the submission back with one entry for the group, naming both
+/// lines, and a document for either line releases it.
 #[tokio::test]
 async fn an_unmet_one_of_group_holds_submission_back_until_either_document() {
     let store = either_proof().await;
@@ -952,10 +980,13 @@ async fn an_unmet_one_of_group_holds_submission_back_until_either_document() {
     let unmet = blocked[0]["documents_unmet"]
         .as_array()
         .unwrap_or_else(|| panic!("documents_unmet: {frontier}"));
-    assert_eq!(unmet.len(), 2, "{frontier}");
-    for entry in unmet {
-        assert_eq!(entry["line"]["group"], PROOF, "{entry}");
-    }
+    assert_eq!(unmet.len(), 1, "{frontier}");
+    assert_eq!(unmet[0]["line"]["group"], PROOF, "{frontier}");
+    assert_eq!(
+        member_items(&unmet[0]),
+        [json!(LINE), json!(SURVEY_LINE)],
+        "{frontier}"
+    );
 
     store
         .record(&operation, json!([document("survey-1", SURVEY)]))
@@ -1255,8 +1286,8 @@ async fn without_an_issuer_slot_any_record_of_the_type_meets_the_line() {
     assert!(missing(&frontier).is_empty(), "{frontier}");
 }
 
-/// A one_of group is met through another of its lines only when that line is met: a
-/// certificate naming the applicant leaves both lines of the group missing.
+/// A one_of group is met only by a member that is met: a certificate naming the applicant
+/// leaves the group's one item, which lists the certificate as unattested.
 #[tokio::test]
 async fn a_one_of_group_is_not_met_through_an_unattested_record() {
     let store = either_proof().await;
@@ -1272,27 +1303,475 @@ async fn a_one_of_group_is_not_met_through_an_unattested_record() {
         .await;
     let frontier = store.frontier(&operation).await;
     let listed = missing(&frontier);
-    assert_eq!(listed.len(), 2, "{frontier}");
-    let certificate = listed
-        .iter()
-        .find(|item| item["document_type"] == CERTIFICATE)
-        .unwrap_or_else(|| panic!("certificate line: {frontier}"));
+    assert_eq!(listed.len(), 1, "{frontier}");
     assert_eq!(
-        certificate["unattested"],
+        listed[0]["unattested"],
         json!([unattested(4, applicant())]),
         "{frontier}"
     );
-    let survey = listed
-        .iter()
-        .find(|item| item["document_type"] == SURVEY)
-        .unwrap_or_else(|| panic!("survey line: {frontier}"));
-    assert!(survey.get("unattested").is_none(), "{frontier}");
 
     store
         .record(&operation, json!([document("survey-1", SURVEY)]))
         .await;
     let frontier = store.frontier(&operation).await;
     assert!(missing(&frontier).is_empty(), "{frontier}");
+}
+
+// ADR-222 Amendment 13, on a lease application: a site photograph, which is optional, and a
+// title deed or a lease agreement, one `one_of` group whose deed line is printed first and sorts
+// second by label. The deed's subject is the owner; the lease's and the photograph's is the
+// landlord, whose slot holds the lease's issuer class. A second form of the application's type,
+// loaded without subjects, requires a site plan and states no necessity.
+
+const LEASE_APPLICATION: &str = "lease-application";
+const PHOTO: &str = "site-photograph";
+const DEED: &str = "title-deed";
+const LEASE: &str = "lease-agreement";
+const SITE_PLAN: &str = "site-plan";
+const DEED_LINE: &str = "Title deed";
+const LEASE_LINE: &str = "Lease agreement";
+const TENURE: &str = "tenure";
+const TENANT: &str = "applicant is a tenant";
+const FILL_LEASE: &str = "fill-lease-application";
+const SUBMIT_LEASE: &str = "submit-lease-application";
+
+/// A form for a document type, with its issuer class when it has one.
+fn held_form(
+    form_id: &str,
+    digit: &str,
+    id: &str,
+    name: &str,
+    issuer_class: Option<&str>,
+) -> Value {
+    let mut form = json!({
+        "form_id": form_id,
+        "revision": "2030-01",
+        "title": name,
+        "source": {"url": format!("https://forms.example/{form_id}.pdf"), "sha256": digit.repeat(64)},
+        "document_type": {"id": id, "name": name, "origin": "applicant"},
+        "subjects": [{"id": "holder", "kind": "party", "role": "holder"}],
+        "fields": fields(),
+        "items": [{"label": "Parcel", "page": 1, "order": 1, "item_kind": "text",
+            "relation": "states", "about": "holder", "field": "parcel number"}]
+    });
+    if let Some(class) = issuer_class {
+        form["document_type"]["origin"] = json!("third_party");
+        form["document_type"]["issuer_class"] = json!(class);
+    }
+    form
+}
+
+fn lease_application_type() -> Value {
+    json!({"id": LEASE_APPLICATION, "name": "Lease application", "origin": "applicant"})
+}
+
+/// The lease application. With `rule`, the lease line sits in a section the form asks only of a
+/// tenant, so with no answer its rules leave the line out.
+fn lease_application(rule: bool) -> Value {
+    let mut form = json!({
+        "form_id": "LA-1",
+        "revision": "2030-01",
+        "title": "Lease application",
+        "source": {"url": "https://forms.example/LA-1.pdf", "sha256": "a".repeat(64)},
+        "document_type": lease_application_type(),
+        "subjects": [
+            {"id": "applicant", "kind": "party", "role": "applicant"},
+            {"id": "owner", "kind": "party", "role": "owner"},
+            {"id": "landlord", "kind": "party", "role": "landlord"}
+        ],
+        "fields": fields(),
+        "items": [
+            {"label": "Parcel number", "page": 1, "order": 1, "item_kind": "text",
+                "filled_by": "applicant", "about": "applicant", "field": "parcel number"},
+            requiring_line("Photograph of the site", 2, PHOTO,
+                json!({"necessity": "optional", "about": "landlord"})),
+            requiring_line(DEED_LINE, 3, DEED,
+                json!({"necessity": "one_of", "group": TENURE, "about": "owner"})),
+            requiring_line(LEASE_LINE, 4, LEASE,
+                json!({"necessity": "one_of", "group": TENURE, "about": "landlord"}))
+        ]
+    });
+    if rule {
+        form["fields"].as_array_mut().expect("fields").push(json!({
+            "name": TENANT,
+            "definition": "Whether the applicant rents the site.",
+            "value_type": "choice",
+            "exclusive": true,
+            "values": [
+                {"name": "yes", "definition": "The applicant rents the site."},
+                {"name": "no", "definition": "The applicant does not rent the site."}
+            ]
+        }));
+        let items = form["items"].as_array_mut().expect("items");
+        items[3]["order"] = json!(6);
+        items[3]["section"] = json!("Tenancy");
+        items.push(
+            json!({"label": "Applicant is a tenant", "page": 1, "order": 5,
+            "item_kind": "choice", "filled_by": "applicant", "about": "applicant",
+            "field": TENANT, "necessity": "required"}),
+        );
+        form["sections"] = json!([{"label": "Tenancy", "order": 5}]);
+        form["rules"] = json!([{
+            "text": "If the applicant is a tenant, complete Tenancy",
+            "page": 1,
+            "depends_on": [{"field": TENANT, "value": "yes"}],
+            "enables": [{"section": "Tenancy"}]
+        }]);
+    }
+    form
+}
+
+/// A second form of the application's type, loaded without subjects: its site plan line states
+/// no necessity, which `forms.load` keeps on such a form.
+fn lease_annex() -> Value {
+    json!({
+        "form_id": "LA-2",
+        "revision": "2030-01",
+        "title": "Lease application annex",
+        "source": {"url": "https://forms.example/LA-2.pdf", "sha256": "b".repeat(64)},
+        "document_type": lease_application_type(),
+        "fields": fields(),
+        "items": [{"label": "Site plan", "page": 1, "order": 1, "item_kind": "attachment",
+            "relation": "requires", "filled_by": "applicant", "document_type": SITE_PLAN}]
+    })
+}
+
+/// The applicant fills the application and submits it with the documents it requires, then the
+/// council grants the lease permit.
+fn lease_type() -> Value {
+    json!({
+        "id": "lease",
+        "version": 1,
+        "slots": [
+            {"name": "applicant", "kind": "party", "role": "applicant"},
+            {"name": "owner", "kind": "party", "role": "owner"},
+            {"name": "landlord", "kind": "party", "role": "landlord", "issuer_classes": ["landlord"]},
+            {"name": "council"}
+        ],
+        "steps": [
+            {"name": FILL_LEASE, "by": "applicant", "act": "fill", "document_type": LEASE_APPLICATION},
+            {"name": SUBMIT_LEASE, "by": "applicant", "act": "submit", "after": [FILL_LEASE], "document_type": LEASE_APPLICATION, "documents_required": true},
+            {"name": "grant-lease-permit", "by": "council", "act": "issue", "after": [SUBMIT_LEASE], "outcome": true}
+        ]
+    })
+}
+
+fn owner() -> Value {
+    json!({"kind": "person", "key": "o1"})
+}
+
+fn landlord() -> Value {
+    json!({"kind": "person", "key": "l1"})
+}
+
+fn deed_supplier() -> Value {
+    json!({"issuer_class": "land-registry"})
+}
+
+fn landlord_supplier() -> Value {
+    json!({"slot": "landlord", "identity": landlord()})
+}
+
+impl Store {
+    /// A store with the lease's document types and both forms of its application loaded and the
+    /// lease type defined.
+    async fn lease(rule: bool) -> Self {
+        let store = Self::empty();
+        let mut deed = held_form("TD-1", "6", DEED, "Title deed", Some("land-registry"));
+        deed["terms"] =
+            json!({"kinds": ["party"], "roles": ["holder", "applicant", "owner", "landlord"]});
+        for document in [
+            deed,
+            held_form("LE-1", "7", LEASE, "Lease agreement", Some("landlord")),
+            held_form("PH-1", "8", PHOTO, "Site photograph", None),
+            held_form("SP-1", "9", SITE_PLAN, "Site plan", None),
+            lease_application(rule),
+            lease_annex(),
+        ] {
+            let loaded = store
+                .call(author(), "forms.load", json!({"document": document}))
+                .await;
+            assert_eq!(loaded["loaded"], true, "{loaded}");
+        }
+        store
+            .define(json!({"operation_types": [lease_type()]}))
+            .await;
+        store
+    }
+
+    /// A lease with every slot bound but `unbound`, and the application filled.
+    async fn filled_lease(&self, unbound: &[&str]) -> String {
+        let mut bindings = json!({"applicant": applicant(), "owner": owner(),
+            "landlord": landlord(), "council": city()});
+        for slot in unbound {
+            bindings.as_object_mut().expect("bindings").remove(*slot);
+        }
+        let operation = self.open("lease", bindings).await;
+        self.record(&operation, json!([act("fill-1", FILL_LEASE)]))
+            .await;
+        operation
+    }
+}
+
+/// The `document_missing` items of the tenure group.
+fn tenure_items(frontier: &Value) -> Vec<Value> {
+    missing(frontier)
+        .into_iter()
+        .filter(|item| item["line"]["group"] == TENURE)
+        .collect()
+}
+
+/// The labels of the lines a group's item or `documents_unmet` entry names as members.
+fn member_items(owed: &Value) -> Vec<Value> {
+    owed["line"]["members"]
+        .as_array()
+        .unwrap_or_else(|| panic!("members: {owed}"))
+        .iter()
+        .map(|member| member["item"].clone())
+        .collect()
+}
+
+/// A13.1: the site plan line, which states no necessity, and the optional photograph line give
+/// no item and hold nothing back, and are counted apart in `lines_not_owed`; a record of each
+/// type takes its count away.
+#[tokio::test]
+async fn lines_that_owe_no_document_are_counted_apart_until_a_record_meets_them() {
+    let store = Store::lease(false).await;
+    let operation = store.filled_lease(&[]).await;
+    let frontier = store.frontier(&operation).await;
+    let listed = missing(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    assert_eq!(listed[0]["line"]["group"], TENURE, "{frontier}");
+    assert_eq!(
+        frontier["lines_not_owed"],
+        json!({"optional": 1, "no_necessity": 1}),
+        "{frontier}"
+    );
+    let blocked = of_step(&frontier, "act_blocked", SUBMIT_LEASE);
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    assert_eq!(
+        blocked[0]["documents_unmet"].as_array().map(Vec::len),
+        Some(1),
+        "{frontier}"
+    );
+    assert_eq!(
+        blocked[0]["documents_unmet"][0]["line"]["group"], TENURE,
+        "{frontier}"
+    );
+
+    store
+        .record(
+            &operation,
+            json!([
+                issued("photo-1", PHOTO, None),
+                issued("plan-1", SITE_PLAN, None)
+            ]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert_eq!(missing(&frontier).len(), 1, "{frontier}");
+    assert_eq!(
+        frontier["lines_not_owed"],
+        json!({"optional": 0, "no_necessity": 0}),
+        "{frontier}"
+    );
+}
+
+/// A13.1: an optional line whose subject sits on an unbound required slot is counted as
+/// optional, since binding the slot would not make it owed, while the lease line on that slot
+/// waits.
+#[tokio::test]
+async fn an_optional_line_on_an_unbound_slot_is_counted_as_optional() {
+    let store = Store::lease(false).await;
+    let operation = store.filled_lease(&["landlord"]).await;
+    let frontier = store.frontier(&operation).await;
+    assert_eq!(frontier["lines_not_owed"]["optional"], 1, "{frontier}");
+    assert_eq!(frontier["lines_waiting"]["slot_unbound"], 1, "{frontier}");
+}
+
+/// A13.2: the group with no document is one item naming both lines in printed order, the deed
+/// first though it sorts second by label, and taking its type, line and supplier from the deed.
+/// It names the submission once in `steps`, and the held-back submission has one entry for it.
+#[tokio::test]
+async fn an_unmet_group_is_one_item_with_its_members_in_printed_order() {
+    let store = Store::lease(false).await;
+    let operation = store.filled_lease(&[]).await;
+    let frontier = store.frontier(&operation).await;
+    let listed = tenure_items(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    let item = &listed[0];
+    assert_eq!(item["line"]["necessity"], "one_of", "{item}");
+    assert_eq!(
+        item["line"]["members"],
+        json!([
+            {"item": DEED_LINE, "document_type": DEED, "supplier": deed_supplier()},
+            {"item": LEASE_LINE, "document_type": LEASE, "supplier": landlord_supplier()}
+        ]),
+        "{item}"
+    );
+    assert_eq!(item["document_type"], DEED, "{item}");
+    assert_eq!(item["line"]["item"], DEED_LINE, "{item}");
+    assert_eq!(item["supplier"], deed_supplier(), "{item}");
+    assert_eq!(item["steps"], json!([SUBMIT_LEASE]), "{item}");
+    let blocked = of_step(&frontier, "act_blocked", SUBMIT_LEASE);
+    assert_eq!(blocked.len(), 1, "{frontier}");
+    assert_eq!(
+        blocked[0]["documents_unmet"],
+        json!([{"document_type": DEED, "line": item["line"].clone(), "supplier": deed_supplier()}]),
+        "{frontier}"
+    );
+}
+
+/// A13.2: a lease from the bound landlord meets the group, so its item and the submission's
+/// entry go and no item is given for the deed.
+#[tokio::test]
+async fn a_record_of_either_member_meets_the_group() {
+    let store = Store::lease(false).await;
+    let operation = store.filled_lease(&[]).await;
+    store
+        .record(
+            &operation,
+            json!([issued("lease-1", LEASE, Some(landlord()))]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+    assert!(
+        of_step(&frontier, "act_blocked", SUBMIT_LEASE).is_empty(),
+        "{frontier}"
+    );
+    assert_eq!(
+        of_step(&frontier, "act_owed", SUBMIT_LEASE).len(),
+        1,
+        "{frontier}"
+    );
+}
+
+/// A13.2 and A11.3: a lease naming the applicant as its issuer meets no member, so the group's
+/// item stays and lists it as unattested.
+#[tokio::test]
+async fn an_unattested_lease_leaves_the_group_item_listing_it() {
+    let store = Store::lease(false).await;
+    let operation = store.filled_lease(&[]).await;
+    store
+        .record(
+            &operation,
+            json!([issued("lease-1", LEASE, Some(applicant()))]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    let listed = tenure_items(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    let unattested = listed[0]["unattested"]
+        .as_array()
+        .unwrap_or_else(|| panic!("unattested: {frontier}"));
+    assert_eq!(unattested.len(), 1, "{frontier}");
+    assert_eq!(unattested[0]["issued_by"], applicant(), "{frontier}");
+    assert_eq!(unattested[0]["recorded_by"], OFFICE, "{frontier}");
+}
+
+/// A13.2: grouped by supplier, the group's one item, and the submission it holds back, sit once
+/// under the deed's issuer class and once under the landlord.
+#[tokio::test]
+async fn grouped_by_supplier_the_group_sits_once_under_each_member_supplier() {
+    let store = Store::lease(false).await;
+    let operation = store.filled_lease(&[]).await;
+    let frontier = store
+        .call(
+            office(),
+            "operation.frontier",
+            json!({"operation": operation, "group_by": "supplier"}),
+        )
+        .await;
+    assert_eq!(missing(&frontier).len(), 1, "{frontier}");
+    for supplier in [deed_supplier(), landlord_supplier()] {
+        let group = frontier["groups"]
+            .as_array()
+            .unwrap_or_else(|| panic!("groups: {frontier}"))
+            .iter()
+            .find(|group| group["supplier"] == supplier)
+            .unwrap_or_else(|| panic!("group {supplier}: {frontier}"));
+        let items = group["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("items under {supplier}: {frontier}"));
+        let owed = items
+            .iter()
+            .filter(|item| item["kind"] == "document_missing" && item["line"]["group"] == TENURE)
+            .count();
+        assert_eq!(owed, 1, "{supplier}: {frontier}");
+        let held = items
+            .iter()
+            .filter(|item| item["kind"] == "act_blocked" && item["step"] == SUBMIT_LEASE)
+            .count();
+        assert_eq!(held, 1, "{supplier}: {frontier}");
+    }
+}
+
+/// A13.2: a member the form's rules leave out is counted under `rule` and is no member, so the
+/// deed alone gives the item; a lease recorded then meets nothing and is not listed.
+#[tokio::test]
+async fn a_member_the_rules_leave_out_is_no_member_and_its_record_meets_nothing() {
+    let store = Store::lease(true).await;
+    let operation = store.filled_lease(&[]).await;
+    let frontier = store.frontier(&operation).await;
+    let listed = tenure_items(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    assert_eq!(member_items(&listed[0]), [json!(DEED_LINE)], "{frontier}");
+    assert_eq!(frontier["lines_not_asked"]["rule"], 1, "{frontier}");
+
+    store
+        .record(
+            &operation,
+            json!([issued("lease-1", LEASE, Some(landlord()))]),
+        )
+        .await;
+    let frontier = store.frontier(&operation).await;
+    let listed = tenure_items(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    assert_eq!(member_items(&listed[0]), [json!(DEED_LINE)], "{frontier}");
+    assert!(listed[0].get("unattested").is_none(), "{frontier}");
+}
+
+/// A13.2: with both members on unbound required slots the group owes nothing yet: no item, no
+/// entry holding the submission back, and one count in `lines_waiting`.
+#[tokio::test]
+async fn a_group_whose_every_member_waits_is_counted_once_and_holds_nothing_back() {
+    let store = Store::lease(false).await;
+    let operation = store.filled_lease(&["owner", "landlord"]).await;
+    let frontier = store.frontier(&operation).await;
+    assert!(tenure_items(&frontier).is_empty(), "{frontier}");
+    assert!(
+        of_step(&frontier, "act_blocked", SUBMIT_LEASE)
+            .iter()
+            .all(|blocked| blocked.get("documents_unmet").is_none()),
+        "{frontier}"
+    );
+    assert_eq!(frontier["lines_waiting"]["slot_unbound"], 1, "{frontier}");
+}
+
+/// A13.2: a member on an unbound slot is counted on its own beside the item of the member that
+/// does not wait, and the item takes its type, line and supplier from that member, even when the
+/// waiting one is printed first.
+#[tokio::test]
+async fn a_waiting_member_is_counted_beside_the_item_of_the_other() {
+    let store = Store::lease(false).await;
+    let deed_only = store.filled_lease(&["landlord"]).await;
+    let frontier = store.frontier(&deed_only).await;
+    let listed = tenure_items(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    assert_eq!(member_items(&listed[0]), [json!(DEED_LINE)], "{frontier}");
+    assert_eq!(frontier["lines_waiting"]["slot_unbound"], 1, "{frontier}");
+
+    let lease_only = store.filled_lease(&["owner"]).await;
+    let frontier = store.frontier(&lease_only).await;
+    let listed = tenure_items(&frontier);
+    assert_eq!(listed.len(), 1, "{frontier}");
+    let item = &listed[0];
+    assert_eq!(member_items(item), [json!(LEASE_LINE)], "{item}");
+    assert_eq!(item["document_type"], LEASE, "{item}");
+    assert_eq!(item["line"]["item"], LEASE_LINE, "{item}");
+    assert_eq!(item["supplier"], landlord_supplier(), "{item}");
+    assert_eq!(frontier["lines_waiting"]["slot_unbound"], 1, "{frontier}");
 }
 
 const SECOND_LINE: &str = "Zoning certificate for the access road";
