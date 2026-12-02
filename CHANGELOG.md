@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `neighbors` takes an alias one entity holds as its anchor, matched case-sensitively as `resolve`
+  matches it, and returns what the entity's id returns. An alias two or more entities hold is
+  refused, naming each holder, and none is picked. A name still resolves first.
+- `neighbors` with `projection: "full"` carries a note neighbor's `content` as `get` returns it,
+  beside its `properties` (where its source is kept); an entity neighbor's `content` is null. The
+  page stays bounded by `limit` and continues by `next_after`.
+- `kkernel mcp --catalog-verbosity index` advertises one row per pack instead of one per verb:
+  the pack, how many verbs it serves, and the `verbs(pack=...)` call that lists them. The text
+  before the catalog is unchanged, `verb(help=true)` still returns full help, and the default stays
+  `full`. With every linked pack loaded the catalog section is at most 1,536 bytes.
+- `count` takes `kind="note"` with `group_by="note_kind"`: live notes in any status, counted per
+  stored note kind over the caller's visible namespaces in one grouped query, without listing rows.
+  `annotates` counts only notes with a live `annotates` edge to one record, each note once; an
+  anchor that does not resolve to a record the caller can read is refused, never counted as empty.
+  Message notes are never counted. A store without grouped note counts refuses by name.
+
+### Changed
+
+- `context` keeps the newest neighbours when more neighbours share a weight than `fanout` admits:
+  within a stratum it orders by edge weight, then the record's stored `created_at` (newest first),
+  then UUID. A superseded note is shown as its newest replacement the caller can read, with
+  `via_supersedes` and `superseded`; its edge row still names the stored edge. A top-level
+  `recency_incomplete` lists the expanded nodes where a group of equal weights may run past the
+  read window. `neighbors` and its cursor keep the storage order.
+- A `forms` verb that loads the forms graph now reads only the edges that leave a forms node,
+  through an index seek by source id. Before, it read every edge of the forms relations in the
+  namespace, so its cost grew with the whole graph rather than with the forms in it. The graph it
+  builds, and every reply, is unchanged. `KhiveRuntime::list_edges_from_sources` is the new read.
+
 ## [0.25.0] - 2026-12-01
 
 ### Added

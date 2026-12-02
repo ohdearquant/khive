@@ -99,7 +99,7 @@ The `edges` section is assembled from the same candidate relationships already s
 
 Every `edges` row is the edge that discovered the corresponding neighbor record already present in an anchor's `neighbors` list. An `edges` row and its neighbor record are therefore the same underlying assembly step viewed from two response locations, not two independently selected pieces of data.
 
-`edges` rows serialize in exactly the deterministic order ADR-089 already establishes for `neighbors`: anchors in selection order; within an anchor, hop-1 before hop-2; within a stratum, edge weight descending; ties broken by UUID. (Source: [ADR-089](ADR-089-context-verb.md), §Semantics and the 2026-07-04 neighbor-ordering amendment.)
+`edges` rows serialize in exactly the deterministic order ADR-089 already establishes for `neighbors`: anchors in selection order; within an anchor, hop-1 before hop-2; within a stratum, edge weight descending; ties broken by UUID. (Source: [ADR-089](ADR-089-context-verb.md), §Semantics and the 2026-07-04 neighbor-ordering amendment.) ADR-089 Amendment 4 puts `created_at` descending before the UUID tie-break for `context`.
 
 Emission is atomic per discovered node: the budget walk appends a neighbor record and its corresponding `edges` row together, as one unit, in that walk position. A neighbor is never emitted without its edge, and an edge is never emitted without its neighbor. Consequently `dropped.edges` is defined to equal `dropped.neighbors` under this rule — both count the same set of budget-cut discovery steps — and a client can rely on the two counts staying equal without reconciling them independently.
 

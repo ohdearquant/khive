@@ -1,14 +1,15 @@
-//! `stats` and grouped event `count` verb handlers.
+//! `stats` and grouped `count` verb handlers (events and notes).
 
 use std::collections::BTreeMap;
 
 use khive_storage::event::EventGroupBy;
-use khive_storage::EventFilter;
+use khive_storage::{EventFilter, NoteStore};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
+use uuid::Uuid;
 
 use khive_runtime::operations::{EdgeStatsCounts, EntityStatsCounts};
-use khive_runtime::{NamespaceToken, RuntimeError};
+use khive_runtime::{NamespaceToken, RuntimeError, VerbRegistry};
 
 use super::common::{
     deser, parse_event_kind, parse_event_outcome, parse_event_substrate, StatsParams,
@@ -40,17 +41,38 @@ struct EventCountParams {
     until: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteCountParams {
+    #[allow(dead_code)]
+    kind: String,
+    group_by: String,
+    #[serde(default)]
+    annotates: Option<String>,
+}
+
+const NOTE_COUNTS_UNSUPPORTED: &str = "count: grouped note counts are not supported by this store";
+
 impl KgPack {
-    /// Aggregate stored event counts over only the caller's visible namespaces.
+    /// Aggregate stored event counts, or live note counts by note kind, over
+    /// only the caller's visible namespaces.
     pub(crate) async fn handle_count(
         &self,
         token: &NamespaceToken,
         params: Value,
+        registry: &VerbRegistry,
     ) -> Result<Value, RuntimeError> {
+        let is_note = params
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("note"));
+        if is_note {
+            return self.handle_note_count(token, params, registry).await;
+        }
         let p: EventCountParams = deser(params)?;
         if !p.kind.trim().eq_ignore_ascii_case("event") {
             return Err(RuntimeError::InvalidInput(
-                "count: kind must be event".into(),
+                "count: kind must be event or note".into(),
             ));
         }
         let filter = EventFilter {
@@ -92,6 +114,83 @@ impl KgPack {
             }
         }
         super::common::to_json(&counts)
+    }
+
+    /// Count live notes per stored note kind (message notes excluded) over the
+    /// token's visible namespaces, optionally only notes annotating one anchor.
+    /// An explicit `namespace` has already narrowed the token at dispatch, under
+    /// the Gate, as for every other verb.
+    async fn handle_note_count(
+        &self,
+        token: &NamespaceToken,
+        params: Value,
+        registry: &VerbRegistry,
+    ) -> Result<Value, RuntimeError> {
+        let p: NoteCountParams = deser(params)?;
+        if p.group_by != "note_kind" {
+            return Err(RuntimeError::InvalidInput(
+                "count: group_by must be note_kind for kind note".into(),
+            ));
+        }
+        let anchor = match p.annotates.as_deref() {
+            Some(reference) => Some(
+                self.resolve_count_anchor(token, reference, registry)
+                    .await?,
+            ),
+            None => None,
+        };
+        let notes = self.runtime.notes(token)?;
+        if anchor.is_some() {
+            // The anchor filter reads the graph's edge table in the notes
+            // database; opening the graph store creates it when this store has
+            // never held an edge, so an anchor with no annotations counts {}.
+            self.runtime.graph(token)?;
+        }
+        let namespaces: Vec<String> = token
+            .visible_namespaces()
+            .iter()
+            .map(|namespace| namespace.as_str().to_owned())
+            .collect();
+        grouped_note_counts(notes.as_ref(), &namespaces, anchor).await
+    }
+
+    /// Resolve `annotates` through `get`'s by-ID read contract and its read
+    /// check. Every way of not reaching a readable record gives one refusal
+    /// naming the reference, never an empty count.
+    async fn resolve_count_anchor(
+        &self,
+        token: &NamespaceToken,
+        reference: &str,
+        registry: &VerbRegistry,
+    ) -> Result<Uuid, RuntimeError> {
+        let refusal = || {
+            RuntimeError::InvalidInput(format!(
+                "count: annotates anchor not found or not readable: {reference}"
+            ))
+        };
+        let record = match self
+            .handle_get(token, token, json!({ "id": reference }), registry)
+            .await
+        {
+            Ok(record) => record,
+            Err(RuntimeError::NotFound(_) | RuntimeError::PermissionDenied { .. }) => {
+                return Err(refusal())
+            }
+            Err(error) => return Err(error),
+        };
+        let id = record
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(refusal)?;
+        match registry
+            .authorize_effective_kg_read(token, "get", json!({ "id": id.to_string() }), id)
+            .await
+        {
+            Ok(()) => Ok(id),
+            Err(RuntimeError::PermissionDenied { .. }) => Err(refusal()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Aggregate KG substrate counts (entities, edges, notes).
@@ -148,6 +247,32 @@ impl KgPack {
         add_entity_counts(&mut result, entity_counts);
         Ok(result)
     }
+}
+
+/// Build the note-kind response from the store's grouped report. An
+/// unavailable report is refused by name; nothing falls back to reading rows.
+async fn grouped_note_counts(
+    store: &dyn NoteStore,
+    namespaces: &[String],
+    anchor: Option<Uuid>,
+) -> Result<Value, RuntimeError> {
+    let groups = store
+        .count_notes_by_kind(namespaces, anchor)
+        .await?
+        .ok_or_else(|| RuntimeError::InvalidInput(NOTE_COUNTS_UNSUPPORTED.into()))?;
+    let mut counts = BTreeMap::<String, u64>::new();
+    for (kind, count) in groups {
+        // Message notes are mailbox records; the store excludes them and this
+        // keeps the wire contract if a store does not.
+        if count == 0 || kind == "message" {
+            continue;
+        }
+        let total = counts.entry(kind).or_default();
+        *total = total
+            .checked_add(count)
+            .ok_or_else(|| RuntimeError::Internal("grouped note count overflow".into()))?;
+    }
+    super::common::to_json(&counts)
 }
 
 fn add_entity_counts(result: &mut Value, counts: EntityStatsCounts) {

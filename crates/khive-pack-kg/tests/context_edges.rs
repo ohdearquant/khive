@@ -67,6 +67,8 @@ impl Fixture {
     async fn stored_entity(&self, id: Uuid, name: &str) {
         let mut entity = Entity::new("local", "concept", name);
         entity.id = id;
+        // One date for every fixed-id entity, so equal weights fall to the UUID order.
+        entity.created_at = 1_700_000_000_000_000;
         let token = self.runtime.authorize(Namespace::local()).unwrap();
         self.runtime
             .entities(&token)
@@ -725,6 +727,7 @@ enum Topology {
 }
 
 struct MailboxFixture {
+    main: KhiveRuntime,
     registry: VerbRegistry,
     anchor: Uuid,
     outbound: Note,
@@ -822,6 +825,7 @@ async fn mailbox_fixture(topology: Topology, unnamed: bool) -> MailboxFixture {
         .await;
     }
     MailboxFixture {
+        main,
         registry,
         anchor: anchor.id,
         outbound,
@@ -908,6 +912,77 @@ async fn actual_shared_and_split_mailboxes_filter_the_whole_paired_payload() {
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_message_replacement_is_shown_only_to_an_actor_who_can_read_it() {
+    for topology in [Topology::Shared, Topology::Split] {
+        let f = mailbox_fixture(topology, false).await;
+        let token = f.main.authorize(Namespace::local()).unwrap();
+        let anchor = Entity::new("local", "concept", "Superseded mailbox anchor");
+        f.main
+            .entities(&token)
+            .unwrap()
+            .upsert_entity(anchor.clone())
+            .await
+            .unwrap();
+        let original = Note::new("local", "observation", "Original observation body.")
+            .with_name("Original observation");
+        f.main
+            .notes(&token)
+            .unwrap()
+            .upsert_note(original.clone())
+            .await
+            .unwrap();
+        stored_edge(
+            &f.main,
+            "local",
+            original.id,
+            anchor.id,
+            EdgeRelation::Annotates,
+            0.5,
+        )
+        .await;
+        // The recipient's copy of the message supersedes the observation.
+        stored_edge(
+            &f.main,
+            "local",
+            f.inbound.id,
+            original.id,
+            EdgeRelation::Supersedes,
+            1.0,
+        )
+        .await;
+        let args =
+            json!({"entity_ids": [anchor.id], "hops": 1, "direction": "incoming", "budget": 65536});
+        for actor in ["observer", "sender"] {
+            let response = actor_read(&f.registry, actor, "context", args.clone()).await;
+            assert_paired(&response);
+            let neighbor = &response["anchors"][0]["neighbors"][0];
+            assert_eq!(neighbor["id"], json!(original.id), "{actor}: {response}");
+            assert!(
+                neighbor.get("via_supersedes").is_none(),
+                "{actor}: {response}"
+            );
+            assert!(neighbor.get("superseded").is_none(), "{actor}: {response}");
+            assert_absent(
+                &response,
+                &[f.inbound.id],
+                &["Recipient message label", "Authorized mailbox body."],
+            );
+        }
+        let response = actor_read(&f.registry, "recipient", "context", args).await;
+        let neighbor = &response["anchors"][0]["neighbors"][0];
+        assert_eq!(neighbor["id"], json!(f.inbound.id), "{response}");
+        assert_eq!(neighbor["name"], "Recipient message label");
+        assert_eq!(neighbor["via_supersedes"], json!(original.id));
+        assert_eq!(neighbor["superseded"], json!([original.id]));
+        assert_eq!(response["edges"].as_array().unwrap().len(), 1);
+        assert_eq!(response["edges"][0]["source_id"], json!(original.id));
+        assert_eq!(response["edges"][0]["source_name"], "Original observation");
+        assert_eq!(response["edges"][0]["target_id"], json!(anchor.id));
     }
 }
 

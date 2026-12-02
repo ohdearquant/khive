@@ -1,4 +1,4 @@
-use super::super::StorageBackend;
+use super::super::{StorageBackend, StoreSchemaKind};
 use super::map_open_error;
 use async_trait::async_trait;
 use khive_storage::note::{
@@ -294,6 +294,24 @@ impl NoteStore for StorageBackend {
             .map_err(|error| map_open_error(error, StorageCapability::Notes, "notes"))?
             .count_notes_in_namespaces(namespaces, kind)
             .await
+    }
+
+    async fn count_notes_by_kind(
+        &self,
+        namespaces: &[String],
+        annotates: Option<Uuid>,
+    ) -> StorageResult<Option<Vec<(String, u64)>>> {
+        let notes = self
+            .notes()
+            .map_err(|error| map_open_error(error, StorageCapability::Notes, "notes"))?;
+        // The anchor filter reads graph_edges in the notes database. A store
+        // that has not opened its graph yet holds no edges, and creating the
+        // table answers that truthfully instead of reporting unavailable.
+        if annotates.is_some() {
+            self.ensure_store_schema(StoreSchemaKind::Graph)
+                .map_err(|error| map_open_error(error, StorageCapability::Graph, "graph"))?;
+        }
+        notes.count_notes_by_kind(namespaces, annotates).await
     }
 
     async fn try_insert_note(&self, note: Note) -> StorageResult<bool> {

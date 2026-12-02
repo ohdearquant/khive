@@ -8,8 +8,8 @@ use khive_changeset::{
     LinkOp, NoteCreateFields, Op, UpdateOp, UpdatePatch, UpdatePreimage,
 };
 use khive_runtime::{
-    AtomicOpFailure, AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError,
-    VerbRegistry, ENTITY_KEY_ADD_HELD_LABEL,
+    AtomicOpFailure, AtomicRunOutcome, KhiveRuntime, NamespaceToken, RuntimeError, VerbRegistry,
+    ENTITY_KEY_ADD_HELD_LABEL,
 };
 use khive_storage::Entity;
 use khive_types::{
@@ -32,7 +32,6 @@ use crate::vocab::{
 mod tests;
 
 const ENTITY_PAGE: u32 = 500;
-const EDGE_PAGE: u32 = 1000;
 
 /// The relations the forms graph is drawn with.
 pub(crate) const GRAPH_RELATIONS: [EdgeRelation; 8] = [
@@ -329,6 +328,14 @@ impl Graph {
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
     ) -> Result<Self, RuntimeError> {
+        Ok(Self::load_with_receipt(runtime, token).await?.0)
+    }
+
+    /// [`Self::load`], with the number of edge rows the store returned.
+    async fn load_with_receipt(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+    ) -> Result<(Self, usize), RuntimeError> {
         let mut nodes = HashMap::new();
         for entity_type in vocab::ALL_TYPES {
             let mut after = None;
@@ -357,36 +364,24 @@ impl Graph {
                 after = next;
             }
         }
-        let mut edges = Vec::new();
-        let mut after = None;
-        loop {
-            let filter = EdgeListFilter {
-                relations: GRAPH_RELATIONS.to_vec(),
-                ..Default::default()
-            };
-            let (page, next) = runtime
-                .list_edges_after(token, filter, after, EDGE_PAGE)
-                .await?;
-            for edge in page {
-                if edge.deleted_at.is_none()
+        // An edge joins two forms nodes only if it leaves one, so the read
+        // seeks the nodes as sources and never visits the namespace's other
+        // edges. Rows arrive in (creation time, ID) order.
+        let sources: Vec<Uuid> = nodes.keys().copied().collect();
+        let rows = runtime
+            .list_edges_from_sources(token, &sources, &GRAPH_RELATIONS)
+            .await?;
+        let received = rows.len();
+        let edges = rows
+            .into_iter()
+            .filter(|edge| {
+                edge.deleted_at.is_none()
                     && nodes.contains_key(&edge.source_id)
                     && nodes.contains_key(&edge.target_id)
-                {
-                    edges.push((
-                        (edge.created_at, Uuid::from(edge.id)),
-                        (edge.source_id, edge.relation, edge.target_id),
-                    ));
-                }
-            }
-            if next.is_none() {
-                break;
-            }
-            after = next;
-        }
-        // The cursor follows insertion sequence. Keep the snapshot's (creation time, ID) order.
-        edges.sort_unstable_by_key(|(order, _)| *order);
-        let edges = edges.into_iter().map(|(_, edge)| edge).collect();
-        Ok(Self::from_parts(nodes, edges))
+            })
+            .map(|edge| (edge.source_id, edge.relation, edge.target_id))
+            .collect();
+        Ok((Self::from_parts(nodes, edges), received))
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Option<&Entity> {

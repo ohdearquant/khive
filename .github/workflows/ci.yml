@@ -2184,8 +2184,9 @@ jobs:
     # cancels the job, and a cancelled job is neither success nor skipped, so
     # the gate would read the timeout as a cancellation while the
     # no-measurement step never ran and never reported why. This job-level
-    # value only bounds setup around the step, so it stays above it.
-    timeout-minutes: 90
+    # value only bounds setup around the step, so it stays above it, by the
+    # same 15 minutes it kept over the step's earlier 75-minute budget.
+    timeout-minutes: 118
     outputs:
       available: ${{ steps.compute_coverage.outcome == 'success' }}
       current: ${{ steps.compute_coverage.outputs.current }}
@@ -2273,12 +2274,14 @@ jobs:
         # (#3808), giving ceil(39 x 1.37) = 54 minutes. They then reached 53m18s
         # on main, and a 54m04s run was cut 0.1 s after printing its coverage
         # value (#6363). Preserve the same margin against that measurement:
-        # ceil(54.07 x 1.37) = ceil(74.07) = 75 minutes.
+        # ceil(54.07 x 1.37) = ceil(74.07) = 75 minutes. Main then measured
+        # 73.0 and 74.5 minutes against that budget (#7144), so the same margin
+        # against the larger gives ceil(74.5 x 1.37) = ceil(102.07) = 103 minutes.
         #
         # A miss is a red required check rather than a silent skip. The step
-        # must still expire before the 90-minute job budget so the reporting and
+        # must still expire before the 118-minute job budget so the reporting and
         # failing steps below can run; the job continues to bound genuine hangs.
-        timeout-minutes: 75
+        timeout-minutes: 103
         working-directory: crates
         # Keep #705's instrumented replay-test margin local to that test.
         # A global checkout override made unrelated recall tests wait 300s
