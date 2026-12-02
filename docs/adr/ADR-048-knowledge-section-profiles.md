@@ -4,6 +4,35 @@
 **Date**: 2026-05-27
 **Authors**: khive maintainers
 
+## Amendment (2026-12-02): lint scope and dangling-edge endpoint states (#7137)
+
+**Status: Accepted (2026-12-02).** Acceptance of the text is not implementation
+acceptance; the dependent implementation lands on its own gates. The public
+contract is specified in the revised
+[section 9](#9-kg-lint--configurable-graph-hygiene-rules-deferred).
+
+A lint report did not name the namespaces it read, and a `dangling-edge` row did
+not say which endpoint failed or how. A request that names `namespace` reads only
+that namespace, so an edge whose other endpoint lives in a namespace the caller
+reads by default left the report without a trace. This amendment makes four
+changes:
+
+1. Every response, stats-only included, carries `scope: { namespaces: [...] }`:
+   the namespaces the request token reads, in token order.
+2. Each `dangling-edge` row carries `endpoints: { source, target }`. Each state is
+   one of `live`, `soft_deleted`, `absent` or `outside_scope`.
+3. An endpoint that no registered store holds (`absent`) produces a
+   `dangling-edge` row at `error` with `auto_fixable: false`, and `fix=true` skips
+   it. An unavailable endpoint owner still fails the inspection.
+4. `outside_scope` is reported only when the request named `namespace` and the
+   endpoint's namespace is inside the caller's default read set: the namespaces
+   the same request reads without that argument, namely the configured or
+   per-request visible namespaces, the actor's own namespace, and `local`. The
+   edge stays in the report and the statistics. Its row is at `warn`, is not
+   fixable, and discloses only the state. Every other endpoint the caller cannot
+   read keeps its edge out of the report and the statistics, and a mailbox-hidden
+   note stays hidden.
+
 ## Amendment (2026-10-09): graph lint contract (#4813)
 
 **Status: Accepted (2026-10-09).** Acceptance of the text is not implementation
@@ -964,7 +993,8 @@ for #4813 below. `knowledge.lint` implements the built-in contract. Custom rules
 
 Wrong parameter types, explicit nulls, and unknown severity spellings are
 `InvalidInput`. `stats-only` cannot be combined with another rule or `fix=true`;
-its response is exactly `{ "stats": LintStats }`. A valid severity has no effect
+its response is exactly `{ "stats": LintStats, "scope": LintScope }`. A valid
+severity has no effect
 in stats-only mode. Selectors and severity filter violations and fix candidates,
 not the statistics population.
 
@@ -981,12 +1011,17 @@ edges are distinct from the knowledge corpus tables: corpus atoms and sections d
 not enter these counts unless they independently exist as graph records. Apply
 normal namespace and mailbox visibility before reports, counts, endpoint
 inspection, or error text can disclose a record. An edge hidden by endpoint
-visibility cannot contribute to the visible report or aggregates.
+visibility cannot contribute to the visible report or aggregates, with one
+exception: when the request named `namespace` and the hidden endpoint's namespace
+is in the caller's default read set (the namespaces the same request reads
+without that argument), the endpoint is `outside_scope`. Its edge stays in the
+report and aggregates, and its row discloses only that state.
 
 Walk every page using existing cancellation/deadline checks. A read error,
 unavailable endpoint owner, or deadline failure returns an error, never a
 successful truncated report. An absent endpoint is distinct from a confirmed
-soft-deleted endpoint. This walk is a captured observation, not a promised
+soft-deleted endpoint: both are `dangling-edge` states, and only the soft-deleted
+one has a fix. This walk is a captured observation, not a promised
 cross-table or cross-backend snapshot.
 
 Keep backend identity together with namespace and record identity during capture
@@ -1007,21 +1042,21 @@ edge counts at its live end only. The degree rules and density statistics use th
 raw incidence population. Positive semantic relation witnesses have the separate
 liveness requirement described after the table.
 
-| Rule ID                  | Severity | Predicate                                                                                                                                                                                                                                                                       |
-| ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `orphan-entity`          | error    | A live entity has degree zero.                                                                                                                                                                                                                                                  |
-| `dangling-edge`          | error    | A non-deleted edge has a confirmed soft-deleted source or target; report once per edge even if both endpoints are deleted. A hard-missing or unavailable endpoint is not evidence of this predicate.                                                                            |
-| `min-edge-density`       | error    | A live concept has degree below 4, project below 3, or person below 1. Other kinds have no invented minimum.                                                                                                                                                                    |
-| `direction-violation`    | error    | The resolved `(source_kind, relation, target_kind)` fails the current ADR-002 contract or loaded pack `EDGE_RULES`, including applicable subtype and annotates endpoint rules. Use the shared link-contract validation; absence or deletion alone is not a direction violation. |
-| `missing-entity-type`    | warn     | A live project/resource has canonical `Entity.entity_type` equal to `None` or the empty string. A type stored only in `properties.entity_type` does not satisfy this rule; the message identifies that legacy property-only case.                                               |
-| `missing-introduced-by`  | warn     | A live concept whose `properties.type` is the string `"paper"` lacks an outgoing `introduced_by` witness.                                                                                                                                                                       |
-| `missing-implements`     | warn     | A live project lacks an outgoing `implements` witness to a live concept.                                                                                                                                                                                                        |
-| `duplicate-name`         | warn     | Two or more live entities share `(namespace, kind, exact name)`. One violation per group, with all observed member IDs. Names compare exactly, without case folding or whitespace normalization.                                                                                |
-| `superseded-not-marked`  | warn     | A live entity has an incoming `supersedes` witness from a live source, but `properties.status` is not the string `"deprecated"`.                                                                                                                                                |
-| `concept-no-parent`      | warn     | A live concept lacks an outgoing `instance_of`, `extends`, or `variant_of` witness.                                                                                                                                                                                             |
-| `paper-missing-metadata` | info     | A live concept whose `properties.type` is the string `"paper"` lacks one or more of the object members `authors`, `year`, and `source`. Report once per entity and name the missing members.                                                                                    |
-| `low-weight-edge`        | info     | A non-deleted edge has weight strictly below `0.3`; equality does not violate the rule.                                                                                                                                                                                         |
-| `note-no-annotates`      | info     | A live note lacks an outgoing `annotates` witness. Valid targets include entity, note, edge, and event substrates under the current link contract.                                                                                                                              |
+| Rule ID                  | Severity | Predicate                                                                                                                                                                                                                                                                                     |
+| ------------------------ | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `orphan-entity`          | error    | A live entity has degree zero.                                                                                                                                                                                                                                                                |
+| `dangling-edge`          | error    | A non-deleted edge has a source or target that is soft-deleted, absent from every registered store, or `outside_scope`; report once per edge with both endpoint states. The row is `warn` when `outside_scope` is the only failing state. An unavailable endpoint owner fails the inspection. |
+| `min-edge-density`       | error    | A live concept has degree below 4, project below 3, or person below 1. Other kinds have no invented minimum.                                                                                                                                                                                  |
+| `direction-violation`    | error    | The resolved `(source_kind, relation, target_kind)` fails the current ADR-002 contract or loaded pack `EDGE_RULES`, including applicable subtype and annotates endpoint rules. Use the shared link-contract validation; absence or deletion alone is not a direction violation.               |
+| `missing-entity-type`    | warn     | A live project/resource has canonical `Entity.entity_type` equal to `None` or the empty string. A type stored only in `properties.entity_type` does not satisfy this rule; the message identifies that legacy property-only case.                                                             |
+| `missing-introduced-by`  | warn     | A live concept whose `properties.type` is the string `"paper"` lacks an outgoing `introduced_by` witness.                                                                                                                                                                                     |
+| `missing-implements`     | warn     | A live project lacks an outgoing `implements` witness to a live concept.                                                                                                                                                                                                                      |
+| `duplicate-name`         | warn     | Two or more live entities share `(namespace, kind, exact name)`. One violation per group, with all observed member IDs. Names compare exactly, without case folding or whitespace normalization.                                                                                              |
+| `superseded-not-marked`  | warn     | A live entity has an incoming `supersedes` witness from a live source, but `properties.status` is not the string `"deprecated"`.                                                                                                                                                              |
+| `concept-no-parent`      | warn     | A live concept lacks an outgoing `instance_of`, `extends`, or `variant_of` witness.                                                                                                                                                                                                           |
+| `paper-missing-metadata` | info     | A live concept whose `properties.type` is the string `"paper"` lacks one or more of the object members `authors`, `year`, and `source`. Report once per entity and name the missing members.                                                                                                  |
+| `low-weight-edge`        | info     | A non-deleted edge has weight strictly below `0.3`; equality does not violate the rule.                                                                                                                                                                                                       |
+| `note-no-annotates`      | info     | A live note lacks an outgoing `annotates` witness. Valid targets include entity, note, edge, and event substrates under the current link contract.                                                                                                                                            |
 
 A positive semantic relation witness is a visible, non-deleted edge with live
 endpoints and the required direction and endpoint kind. It must pass the existing
@@ -1037,7 +1072,9 @@ does not change its endpoint type. A stored edge can therefore have both a
 direction violation and a dangling-edge violation. Missing kind information does
 not invent a direction failure. Tombstone resolution still applies caller-visible
 namespace and mailbox policy before any report or aggregate can disclose it;
-a successful by-ID storage lookup alone is not permission to reveal the row.
+a successful by-ID storage lookup alone is not permission to reveal the row. An
+`outside_scope` endpoint reveals only that state: none of its kind, name,
+namespace or liveness enters a report, an aggregate or error text.
 
 The two legacy paper rules apply literally to `kind=concept` plus the string
 `properties.type="paper"`; document-kind papers are outside this amendment.
@@ -1073,7 +1110,12 @@ type LintViolation = LintSubject & {
   suggestion: string;
   auto_fixable: boolean;
   member_ids?: Uuid[]; // Required only for duplicate-name; absent for other rules.
+  endpoints?: LintEndpoints; // Present exactly on dangling-edge rows.
 };
+
+type EndpointState = "live" | "soft_deleted" | "absent" | "outside_scope";
+type LintEndpoints = { source: EndpointState; target: EndpointState };
+type LintScope = { namespaces: string[] }; // The namespaces the request read, in token order.
 
 type LintSummary = {
   total: Count;
@@ -1104,8 +1146,9 @@ type LintReport = {
 };
 
 type LintResponse =
-  | { stats: LintStats } // stats-only
+  | { stats: LintStats; scope: LintScope } // stats-only
   | (LintReport & {
+    scope: LintScope;
     fixes?: FixReceipt[]; // Present exactly when fix=true, including an empty array.
   });
 ```
@@ -1122,8 +1165,10 @@ lexicographically. `summary.total = errors + warnings + infos` counts this
 filtered, pre-fix array, and `by_rule` partitions the same array. Fixes never erase
 or rewrite reported violations or recompute the report's statistics.
 `auto_fixable` describes the rule's fix family: true for the three families below,
-false otherwise. It does not promise that the current backend can execute the
-particular action; that is the receipt's job.
+false otherwise. A `dangling-edge` row is fixable only when an endpoint is
+`soft_deleted`; a row whose failing endpoints are only `absent` or `outside_scope`
+is not. It does not promise that the current backend can execute the particular
+action; that is the receipt's job.
 
 | Statistic                        | Population and meaning                                                                                                                                                                                                                                                                       |
 | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
