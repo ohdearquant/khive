@@ -235,11 +235,13 @@ pub(super) fn subject_props(spec: &SubjectSpec, form_key: &str) -> Map<String, V
     props
 }
 
-/// A subject as the lines of its form name it: the id as declared, the rows
-/// it repeats when it does, and the subject it names under each relation.
+/// A subject as the lines of its form name it: the id as declared, its role,
+/// the rows it repeats when it does, and the subject it names under each
+/// relation.
 #[derive(Clone)]
 pub(super) struct DeclaredSubject {
     id: String,
+    role: String,
     rows: Option<u64>,
     relations: Vec<(String, String)>,
 }
@@ -255,6 +257,7 @@ pub(super) fn declared_in(specs: &[SubjectSpec]) -> Declared {
                 normalize(&s.id),
                 DeclaredSubject {
                     id: s.id.clone(),
+                    role: s.role.clone(),
                     rows: s.repeats,
                     relations: s.relations.clone(),
                 },
@@ -284,12 +287,64 @@ pub(super) fn declared_on(subjects: &HashMap<String, &Entity>) -> Declared {
                 folded.clone(),
                 DeclaredSubject {
                     id: prop_text(subject, "subject_id").unwrap_or_else(|| subject.name.clone()),
+                    role: prop_text(subject, "role").unwrap_or_default(),
                     rows: prop(subject, "repeats").and_then(Value::as_u64),
                     relations,
                 },
             )
         })
         .collect()
+}
+
+/// The roles a field is declared for, as a reply names them: `any role` when
+/// it is declared for none.
+pub(super) fn roles_text(roles: &[String]) -> String {
+    if roles.is_empty() {
+        "any role".to_owned()
+    } else {
+        roles
+            .iter()
+            .map(|role| format!("\"{role}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Refuse a line that binds a field declared for some roles when the subject
+/// the line is about holds none of them, naming the line, the field and the
+/// subject's role. A line about no subject, or about a subject its form does
+/// not declare, holds no role and is refused the same way. A field declared
+/// for no role binds as before.
+pub(super) fn refuse_role(
+    declared: &Declared,
+    label: &str,
+    about: Option<&str>,
+    field: &str,
+    roles: &[String],
+) -> Result<(), RuntimeError> {
+    if roles.is_empty() {
+        return Ok(());
+    }
+    let Some(subject) = about.and_then(|id| declared.get(&normalize(id))) else {
+        let about = match about {
+            Some(id) => format!("is about \"{id}\", which its form does not declare"),
+            None => "is about no subject".to_owned(),
+        };
+        return Err(invalid(format!(
+            "field_role_refused: item \"{label}\" {about}; field \"{field}\" is declared for {}",
+            roles_text(roles)
+        )));
+    };
+    let role = normalize(&subject.role);
+    if roles.iter().any(|r| normalize(r) == role) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "field_role_refused: item \"{label}\" is about \"{}\", whose role is \"{}\"; field \"{field}\" is declared for {}",
+        subject.id,
+        subject.role,
+        roles_text(roles)
+    )))
 }
 
 /// The line properties of a printed item beyond its label, page and order:
