@@ -15,8 +15,9 @@ pub(crate) fn value_reply(value: &Entity) -> Value {
     })
 }
 
-/// A field with its definition, value type, aliases, item count, values and,
-/// for a general field, the narrower fields it may mean.
+/// A field with its definition, value type, aliases, the roles it is declared
+/// for when it is declared for some, item count, values and, for a general
+/// field, the narrower fields it may mean.
 pub(crate) fn field_reply(graph: &Graph, field: &Entity) -> Value {
     let mut reply = json!({
         "id": field.id.to_string(),
@@ -28,6 +29,9 @@ pub(crate) fn field_reply(graph: &Graph, field: &Entity) -> Value {
     });
     if let Some(known_as) = prop(field, "known_as") {
         reply["known_as"] = known_as.clone();
+    }
+    if let Some(roles) = prop(field, "roles") {
+        reply["roles"] = roles.clone();
     }
     if is_general(field) {
         reply["general"] = json!(true);
