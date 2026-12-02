@@ -244,6 +244,7 @@ The same head-binding governs review: a verdict authorizes only the exact commit
 | [ADR-222](ADR-222-operation-graph.md)                                   | Operation Graph                                                                                            |
 | [ADR-223](ADR-223-forms-document-types.md)                              | Forms Document Types                                                                                       |
 | [ADR-224](ADR-224-model-judgment-verb.md)                               | Model Judgment Verb                                                                                        |
+| [ADR-225](ADR-225-verified-reviewer-for-proposal-decisions.md)          | Verified Reviewer for Proposal Decisions                                                                   |
 
 <!-- END GENERATED ADR CATALOG -->
 
