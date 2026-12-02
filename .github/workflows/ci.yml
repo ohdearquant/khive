@@ -2210,6 +2210,10 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force || true
           df -h /
+          # Runner speed varies between runs; name the machine so a slow coverage run can be read.
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+          free -g
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: llvm-tools-preview
