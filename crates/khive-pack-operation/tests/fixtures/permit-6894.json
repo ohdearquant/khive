@@ -1582,15 +1582,18 @@
                 "steps": [
                   {
                     "step": "check boundary",
-                    "reason": "not_activated"
+                    "reason": "not_activated",
+                    "rules": [{ "rule": 0, "alternatives": [{ "index": 0, "absent": [] }] }]
                   },
                   {
                     "step": "review zoning",
-                    "reason": "not_activated"
+                    "reason": "not_activated",
+                    "rules": [{ "rule": 1, "alternatives": [{ "index": 0, "absent": [] }] }]
                   },
                   {
                     "step": "issue permit",
-                    "reason": "not_activated"
+                    "reason": "not_activated",
+                    "rules": [{ "rule": 2, "alternatives": [{ "index": 0, "absent": [] }] }]
                   }
                 ]
               }

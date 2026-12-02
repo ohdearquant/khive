@@ -651,6 +651,53 @@ impl Context<'_> {
         }
     }
 
+    /// Why no `activate` rule fires for a unit (ADR-222 A14.2): one entry per active
+    /// `activate` rule of the step in the type's rule order, each with one entry per
+    /// alternative of its `when` listing the alternative's own fact terms that do not hold
+    /// because no fact is held for them. A term that holds with its fact absent is not listed,
+    /// and an alternative missing no fact keeps its entry with `absent: []`.
+    fn not_activated_rules(
+        &self,
+        rules: &[(usize, &Rule)],
+        by: &str,
+        unit: Option<&Identity>,
+    ) -> Vec<Value> {
+        rules
+            .iter()
+            .filter(|(_, rule)| rule.action == Action::Activate)
+            .map(|(index, rule)| {
+                let alternatives: Vec<Value> = rule
+                    .when
+                    .iter()
+                    .enumerate()
+                    .map(|(alternative, terms)| {
+                        let absent: Vec<Value> = terms
+                            .iter()
+                            .filter_map(|term| match term {
+                                Term::Fact(fact) => Some(fact),
+                                _ => None,
+                            })
+                            .filter(|fact| {
+                                let subject = self.subject(&fact.slot, Some(by), unit);
+                                self.fact(&fact.field, &subject).is_none()
+                                    && !Self::fact_passes(fact, None)
+                            })
+                            .map(|fact| {
+                                let mut entry = json!({"field": fact.field});
+                                if let Some(slot) = &fact.slot {
+                                    entry["slot"] = json!(slot);
+                                }
+                                entry
+                            })
+                            .collect();
+                        json!({"index": alternative, "absent": absent})
+                    })
+                    .collect();
+                json!({"rule": index, "alternatives": alternatives})
+            })
+            .collect()
+    }
+
     /// One term of a requirement, judged for one unit at `as_of_us`.
     fn judge(
         &self,
@@ -1515,8 +1562,9 @@ fn document_holds(
 /// The `document_missing` items (A8.3): one per requiring line that [`unmet_lines`] gives,
 /// naming every step that led to it, under the slot whose `issuer_classes` holds the required
 /// type's issuer class, else under that class. An `act_owed` item of a step that issues the
-/// missing type, owed by the same supplier, is folded into the item as `issued_by_step` and
-/// taken out of `items` (A8.4); an `act_blocked` or `input_missing` item never is.
+/// missing type, owed by the same supplier, names itself as `issued_by_step` on every item of
+/// that type and supplier, and is taken out of `items` once (A8.4 as A14.1 words it); an
+/// `act_blocked` or `input_missing` item never is.
 fn document_items(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
@@ -1539,6 +1587,9 @@ fn document_items(
         }
     }
     let mut out = Vec::with_capacity(missing.len());
+    // The `act_owed` items already folded, by document type and supplier, with the
+    // `issued_by_step` each gives every later item of that type and supplier.
+    let mut folded: Vec<(&str, Value, Value)> = Vec::new();
     for (line, steps) in missing {
         let supplier = line_supplier(definition, state, requiring, line);
         let mut item = json!({
@@ -1552,7 +1603,11 @@ fn document_items(
         if !others.is_empty() {
             item["unattested"] = json!(others);
         }
-        if supplier.get("identity").is_some() {
+        if let Some((_, _, issued)) = folded.iter().find(|(document_type, held, _)| {
+            *document_type == line.document_type.as_str() && *held == supplier
+        }) {
+            item["issued_by_step"] = issued.clone();
+        } else if supplier.get("identity").is_some() {
             let issues = |owed: &Value| {
                 owed["kind"] == "act_owed"
                     && owed["supplier"] == supplier
@@ -1564,10 +1619,12 @@ fn document_items(
             };
             if let Some(index) = items.iter().position(issues) {
                 let owed = items.remove(index);
-                item["issued_by_step"] = json!({
+                let issued = json!({
                     "step": owed["step"],
                     "identity": supplier["identity"],
                 });
+                item["issued_by_step"] = issued.clone();
+                folded.push((line.document_type.as_str(), supplier.clone(), issued));
             }
         }
         out.push(item);
@@ -2252,7 +2309,15 @@ pub(crate) fn evaluate(
                     "rule": rule,
                     "alternative": alternative,
                 }),
-                Asked::NotActivated => json!({"step": step.name, "reason": "not_activated"}),
+                Asked::NotActivated => json!({
+                    "step": step.name,
+                    "reason": "not_activated",
+                    "rules": context.not_activated_rules(
+                        rules,
+                        &step_type.by,
+                        unit.identity.as_ref(),
+                    ),
+                }),
             };
             if let Some(identity) = &unit.identity {
                 entry["identity"] = json!(identity);

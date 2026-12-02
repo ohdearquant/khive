@@ -815,6 +815,188 @@ async fn a_hold_applies_only_to_the_applicant_its_fact_names() {
     assert!(owed[0].get("held_by").is_none());
 }
 
+const CONSENT: &str = "representative-signs-consent";
+
+/// A study whose representative signs consent for a participant who is a minor or cannot
+/// consent. The activate rule is the type's rule 3.
+fn consent_type() -> Value {
+    json!({
+        "id": "consent", "version": 1, "slots": [{"name": "participant", "repeats": true}],
+        "steps": [{"name": "enrol", "by": "participant"},
+                  {"name": CONSENT, "by": "participant", "outcome": true}],
+        "rules": [
+            {"step": "enrol", "action": "skip",
+             "when": [[{"fact": {"field": "withdrawn", "slot": "participant", "equals": true}}]]},
+            {"step": "enrol", "action": "hold", "owner": "reviewer",
+             "when": [[{"fact": {"field": "paused", "present": true}}]]},
+            {"step": CONSENT, "action": "skip",
+             "when": [[{"fact": {"field": "declined", "slot": "participant", "equals": true}}]]},
+            {"step": CONSENT, "action": "activate", "when": [
+                [{"fact": {"field": "age_band", "slot": "participant", "equals": "minor"}}],
+                [{"fact": {"field": "cannot_consent", "slot": "participant", "equals": true}}]
+            ]}
+        ]
+    })
+}
+
+fn not_asked_of<'a>(frontier: &'a Value, step: &str) -> Vec<&'a Value> {
+    frontier["not_asked"]["steps"]
+        .as_array()
+        .expect("not asked steps")
+        .iter()
+        .filter(|entry| entry["step"] == step)
+        .collect()
+}
+
+fn participant_fact(key: &str, participant: &str, field: &str, value: Value) -> Value {
+    json!({"kind": "fact", "key": key, "field": field, "identity": person(participant), "value": value})
+}
+
+/// ADR-222 A14.2: a unit not activated names, per activate rule and alternative, the fact
+/// terms no fact is held for; an alternative missing none stays with `absent: []`.
+#[tokio::test]
+async fn a_unit_not_activated_names_the_facts_its_alternatives_lack() {
+    let store = Store::new();
+    let operation = open_rule_case(
+        &store,
+        consent_type(),
+        json!({"participant": [person("p1")]}),
+    )
+    .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(
+        not_asked_of(&frontier, CONSENT),
+        [
+            &json!({"step": CONSENT, "reason": "not_activated", "identity": person("p1"),
+            "rules": [{"rule": 3, "alternatives": [
+                {"index": 0, "absent": [{"field": "age_band", "slot": "participant"}]},
+                {"index": 1, "absent": [{"field": "cannot_consent", "slot": "participant"}]}
+            ]}]})
+        ],
+        "{frontier}"
+    );
+
+    store
+        .record(
+            &operation,
+            json!([
+                participant_fact("age-p1", "p1", "age_band", json!("adult")),
+                participant_fact("can-p1", "p1", "cannot_consent", json!(false))
+            ]),
+        )
+        .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    let entries = not_asked_of(&frontier, CONSENT);
+    assert_eq!(entries.len(), 1, "{frontier}");
+    assert_eq!(
+        entries[0]["rules"],
+        json!([{"rule": 3, "alternatives": [
+            {"index": 0, "absent": []},
+            {"index": 1, "absent": []}
+        ]}]),
+        "{frontier}"
+    );
+
+    store
+        .record(
+            &operation,
+            json!([participant_fact(
+                "can-p1-again",
+                "p1",
+                "cannot_consent",
+                json!(true)
+            )]),
+        )
+        .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert!(not_asked_of(&frontier, CONSENT).is_empty(), "{frontier}");
+}
+
+/// ADR-222 A14.2: with two identities in a repeating slot and one activated, the entry is the
+/// other identity's, naming what it lacks.
+#[tokio::test]
+async fn only_the_identity_not_activated_is_listed_with_its_own_absent_facts() {
+    let store = Store::new();
+    let operation = open_rule_case(
+        &store,
+        consent_type(),
+        json!({"participant": [person("p1"), person("p2")]}),
+    )
+    .await;
+    store
+        .record(
+            &operation,
+            json!([
+                participant_fact("can-p1", "p1", "cannot_consent", json!(true)),
+                participant_fact("age-p2", "p2", "age_band", json!("adult"))
+            ]),
+        )
+        .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    let entries = not_asked_of(&frontier, CONSENT);
+    assert_eq!(entries.len(), 1, "{frontier}");
+    assert_eq!(entries[0]["identity"], person("p2"), "{frontier}");
+    assert_eq!(
+        entries[0]["rules"],
+        json!([{"rule": 3, "alternatives": [
+            {"index": 0, "absent": []},
+            {"index": 1, "absent": [{"field": "cannot_consent", "slot": "participant"}]}
+        ]}]),
+        "{frontier}"
+    );
+}
+
+/// ADR-222 A14.2: a step with two activate rules gives two entries in the type's rule order;
+/// a term about the operation names no slot, and a term that holds with its fact absent is
+/// never listed.
+#[tokio::test]
+async fn each_activate_rule_of_the_step_is_listed_in_rule_order() {
+    let store = Store::new();
+    let operation = open_rule_case(
+        &store,
+        json!({
+            "id": "escalation", "version": 1, "slots": [{"name": "clerk"}],
+            "steps": [{"name": "review", "by": "clerk", "outcome": true}],
+            "rules": [
+                {"step": "review", "action": "activate",
+                 "when": [[{"fact": {"field": "opened", "present": true}}]]},
+                {"step": "review", "action": "skip",
+                 "when": [[{"fact": {"field": "withdrawn", "present": true}}]]},
+                {"step": "review", "action": "activate",
+                 "when": [[{"fact": {"field": "escalated", "equals": true}},
+                           {"fact": {"field": "closed", "present": false}}]]}
+            ]
+        }),
+        json!({"clerk": person(PREPARER)}),
+    )
+    .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    let entries = not_asked_of(&frontier, "review");
+    assert_eq!(entries.len(), 1, "{frontier}");
+    assert_eq!(
+        entries[0]["rules"],
+        json!([
+            {"rule": 0, "alternatives": [{"index": 0, "absent": [{"field": "opened"}]}]},
+            {"rule": 2, "alternatives": [{"index": 0, "absent": [{"field": "escalated"}]}]}
+        ]),
+        "{frontier}"
+    );
+
+    store
+        .record(
+            &operation,
+            json!([{"kind": "fact", "key": "escalated", "field": "escalated", "value": false}]),
+        )
+        .await;
+    let frontier = store.frontier(&operation, json!({})).await;
+    let entries = not_asked_of(&frontier, "review");
+    assert_eq!(
+        entries[0]["rules"][1],
+        json!({"rule": 2, "alternatives": [{"index": 0, "absent": []}]}),
+        "{frontier}"
+    );
+}
+
 #[tokio::test]
 async fn require_matches_the_same_applicant_the_whole_operation_or_all_other_identities() {
     let store = Store::new();

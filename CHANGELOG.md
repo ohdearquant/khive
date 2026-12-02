@@ -188,6 +188,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source digest refuses as `form_revision_source_mismatch`, naming both digests, and writes
   nothing; it answered "already loaded" before. The same document, its digest compared without
   regard to case, still answers "already loaded". A changed document loads under a new revision.
+- A `not_activated` entry of `operation.frontier`'s `not_asked` gives `rules`: each active
+  `activate` rule of the step, by its index in the type's rules, with each alternative of its
+  `when` and the fact terms of that alternative that do not hold because no fact is held for the
+  unit (`absent`, each `{field, slot?}`). An alternative missing no fact is kept with `absent: []`
+  (#7042).
 - The default Agent JSON display of `memory.recall` shows each hit as `id`, `full_id`, `content`,
   `name` and `score`, with `source_id`, `breakdown`, `degraded`, `degraded_reason` and `truncated`
   when present. The other row keys, such as `rank_score`, stay in the value a chain reads through
@@ -252,6 +257,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A read-only stdio bridge refuses a plan request it cannot annotate, with the same read-only
   reason, where it would have panicked on a plan that is not a JSON object (#7058).
 - Concurrent `forms.load` calls create at most one form entity per revision in a namespace (#6863).
+- `operation.frontier` names the owed step that issues a missing document type as
+  `issued_by_step` on every `document_missing` item of that type and supplier, where it named it
+  on the first item only and a second line requiring the same type gave its item without it
+  (#7081).
 - `forms.load` of a revision that is already loaded stakes the revision's claim when the form
   holds none, as a revision loaded by 0.24.0 does, and still answers that it is already loaded
   (#7093). A revision that 0.24.0 loaded and that is not loaded again keeps no claim: no read

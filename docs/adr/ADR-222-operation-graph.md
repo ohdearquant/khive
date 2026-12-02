@@ -3128,7 +3128,8 @@ that unit. This amendment adds to that entry:
   never listed.
 - An alternative with `absent: []` is missing no fact: a held fact fails its test, a step term or
   a named condition term does not hold, or the alternative holds and the rule's `unless` holds. It
-  stays in the list and is never dropped, so each rule gives one entry per alternative.
+  stays in the list and is never dropped, so each rule gives one entry per alternative. An
+  observation term or a check term that does not hold also leaves its alternative with `absent: []`.
 
 Since a unit is `not_activated` only when its step has an `activate` rule, every such entry gives
 `rules` with at least one element. The `skipped` and `optional_slot_unbound` entries are unchanged,
