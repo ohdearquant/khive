@@ -861,10 +861,10 @@ prints every description, and `compact` prints one row per verb. Measured on
 main at 53f5a759 with a host built by `build_server` (`--no-embed`), reading the
 `request` tool description from an actual `tools/list`:
 
-| Packs loaded | Verbs | `full` description | `compact` description |
-| --- | --- | --- | --- |
-| default set, 14 packs | 177 | 84,696 bytes | 37,466 bytes |
-| every linked pack, 17 packs | 209 | 109,711 bytes | 43,813 bytes |
+| Packs loaded                | Verbs | `full` description | `compact` description |
+| --------------------------- | ----- | ------------------ | --------------------- |
+| default set, 14 packs       | 177   | 84,696 bytes       | 37,466 bytes          |
+| every linked pack, 17 packs | 209   | 109,711 bytes      | 43,813 bytes          |
 
 In every row 4,913 bytes are the text before the catalog heading (ops syntax,
 response shape, bridge control note), the same in both modes; the catalogs
