@@ -116,13 +116,14 @@ pub struct EngineDriftCheckArgs {
 /// CLI arguments for `kkernel engine retire`.
 #[derive(clap::Parser, Debug)]
 pub struct EngineRetireArgs {
-    /// Engines to retire, by the names `kkernel engine list` prints. Omit to
-    /// retire every built-in engine the store registers and the configuration
-    /// no longer lists.
+    /// Engines to retire, by the names `kkernel engine list` prints. Omit them
+    /// to list every built-in engine the store registers and the configuration
+    /// no longer lists; `--apply` needs them named.
     pub engines: Vec<String>,
 
-    /// Retire them. Without this flag the command only reports what it would
-    /// remove and writes nothing.
+    /// Retire the named engines. Without this flag the command only reports
+    /// what it would remove and writes nothing. Refused when no engine is
+    /// named; the refusal lists the engines the report would select.
     #[arg(long)]
     pub apply: bool,
 
@@ -352,6 +353,17 @@ fn retire_output(
 ) -> Result<serde_json::Value> {
     let registered = engine_retire::registered_engines(db)?;
     let engines = select_engines(&registered, configured, &args.engines)?;
+    if args.apply && args.engines.is_empty() {
+        let selected = if engines.is_empty() {
+            "none".to_string()
+        } else {
+            engines.join(" ")
+        };
+        bail!(
+            "engine retire --apply needs the engines named; nothing was written. \
+             Without names it selects: {selected}"
+        );
+    }
     let mut output = serde_json::json!({
         "db": db,
         "configured": configured,

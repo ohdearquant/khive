@@ -157,6 +157,51 @@ fn built_in_engine_names_round_trip_and_pack_identities_do_not() {
     }
 }
 
+/// The names the configuration keeps are the registry spellings: every
+/// built-in model, written in `[[engines]]` in another case and with
+/// underscores, resolves to the name its registry rows carry.
+#[test]
+fn configured_engine_names_are_the_registry_spelling_of_every_built_in_model() {
+    use khive_runtime::engine_config::EngineConfig;
+    use lattice_embed::EmbeddingModel;
+    let models = [
+        EmbeddingModel::BgeSmallEnV15,
+        EmbeddingModel::BgeBaseEnV15,
+        EmbeddingModel::BgeLargeEnV15,
+        EmbeddingModel::MultilingualE5Small,
+        EmbeddingModel::MultilingualE5Base,
+        EmbeddingModel::Qwen3Embedding0_6B,
+        EmbeddingModel::Qwen3Embedding4B,
+        EmbeddingModel::EmbeddingGemma2,
+        EmbeddingModel::AllMiniLmL6V2,
+        EmbeddingModel::ParaphraseMultilingualMiniLmL12V2,
+        EmbeddingModel::TextEmbedding3Small,
+    ];
+    let config = RuntimeConfig {
+        engines: Some(
+            models
+                .iter()
+                .map(|model| EngineConfig {
+                    name: model.to_string().to_uppercase().replace('-', "_"),
+                    weight: 1.0,
+                    dims: None,
+                })
+                .collect(),
+        ),
+        ..RuntimeConfig::no_embeddings()
+    };
+    let configured: Vec<String> = config
+        .configured_engines()
+        .into_iter()
+        .map(|engine| engine.name)
+        .collect();
+    let registry: Vec<String> = models.iter().map(ToString::to_string).collect();
+    assert_eq!(configured, registry);
+    for name in &registry {
+        assert!(builtin_engine(name), "{name:?}");
+    }
+}
+
 #[test]
 fn retire_selects_unconfigured_built_in_engines_and_refuses_configured_or_pack_ones() {
     use lattice_embed::EmbeddingModel;
@@ -198,20 +243,16 @@ fn retire_selects_unconfigured_built_in_engines_and_refuses_configured_or_pack_o
     );
 }
 
-#[tokio::test]
-async fn retire_removes_the_engine_the_configuration_dropped_and_keeps_the_rest() {
-    use lattice_embed::EmbeddingModel;
-    let tmp = TempDir::new().expect("temp dir");
+/// A store registering `models`, each with its vector table.
+fn retire_store(tmp: &TempDir, models: &[lattice_embed::EmbeddingModel]) -> PathBuf {
     let path = tmp.path().join("retire.db");
-    let kept = EmbeddingModel::MultilingualE5Small;
-    let dropped = EmbeddingModel::AllMiniLmL6V2;
     let runtime = KhiveRuntime::new(RuntimeConfig {
         db_path: Some(path.clone()),
         volume_lock_dir: Some(tmp.path().join("volume-locks")),
         ..RuntimeConfig::no_embeddings()
     })
     .expect("create store");
-    for model in [kept, dropped] {
+    for model in models {
         let name = model.to_string();
         runtime
             .backend()
@@ -233,82 +274,165 @@ async fn retire_removes_the_engine_the_configuration_dropped_and_keeps_the_rest(
             .expect("vector table");
     }
     drop(runtime);
+    path
+}
+
+fn retire_args(db: &Path, config: &Path, apply: bool, engines: &[String]) -> EngineRetireArgs {
+    EngineRetireArgs {
+        engines: engines.to_vec(),
+        apply,
+        busy_timeout_ms: 5_000,
+        human: false,
+        db: Some(db.to_string_lossy().into_owned()),
+        config: Some(config.to_path_buf()),
+    }
+}
+
+/// Every engine the registry records, with whether it is retired.
+fn retired_engines(db: &Path) -> Vec<(String, bool)> {
+    engine_retire::registered_engines(db)
+        .unwrap()
+        .into_iter()
+        .map(|engine| (engine.engine_name.clone(), engine.retired()))
+        .collect()
+}
+
+fn vector_table(model: lattice_embed::EmbeddingModel) -> String {
+    format!(
+        "vec_{}",
+        khive_runtime::config::sanitize_key(&model.to_string())
+    )
+}
+
+/// The vector tables of `models` the store holds.
+fn vector_tables(
+    db: &Path,
+    models: &[lattice_embed::EmbeddingModel],
+) -> std::collections::BTreeSet<String> {
+    khive_db::extension::ensure_extensions_loaded();
+    let conn = rusqlite::Connection::open(db).unwrap();
+    models
+        .iter()
+        .map(|model| vector_table(*model))
+        .filter(|table| {
+            conn.query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn retire_removes_the_engine_the_configuration_dropped_and_keeps_the_rest() {
+    use lattice_embed::EmbeddingModel;
+    let tmp = TempDir::new().expect("temp dir");
+    let kept = EmbeddingModel::MultilingualE5Small;
+    let dropped = EmbeddingModel::AllMiniLmL6V2;
+    let path = retire_store(&tmp, &[kept, dropped]);
     let config = tmp.path().join("config.toml");
     std::fs::write(
         &config,
         format!("[[engines]]\nname = {:?}\ndims = 384\n", kept.to_string()),
     )
     .unwrap();
-    let args = |apply| EngineRetireArgs {
-        engines: Vec::new(),
-        apply,
-        busy_timeout_ms: 5_000,
-        human: false,
-        db: Some(path.to_string_lossy().into_owned()),
-        config: Some(config.clone()),
-    };
-    let statuses = || {
-        engine_retire::registered_engines(&path)
-            .unwrap()
-            .into_iter()
-            .map(|engine| (engine.engine_name.clone(), engine.retired()))
-            .collect::<Vec<_>>()
-    };
-    let tables = || {
-        khive_db::extension::ensure_extensions_loaded();
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?1, ?2)")
-            .unwrap();
-        let names = stmt
-            .query_map(
-                [
-                    format!(
-                        "vec_{}",
-                        khive_runtime::config::sanitize_key(&kept.to_string())
-                    ),
-                    format!(
-                        "vec_{}",
-                        khive_runtime::config::sanitize_key(&dropped.to_string())
-                    ),
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap()
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()
-            .unwrap();
-        names
-    };
-    let both = tables();
+    let both = vector_tables(&path, &[kept, dropped]);
     assert_eq!(both.len(), 2, "{both:?}");
 
-    let (db, configured) = resolve_retire_target(&args(false)).expect("resolve");
+    let (db, configured) =
+        resolve_retire_target(&retire_args(&path, &config, false, &[])).expect("resolve");
     assert_eq!(
         std::fs::canonicalize(&db).unwrap(),
         std::fs::canonicalize(&path).unwrap()
     );
     assert_eq!(configured, vec![kept.to_string()]);
-    let plan = retire_output(&args(false), &db, &configured).expect("dry run");
+    let plan =
+        retire_output(&retire_args(&path, &config, false, &[]), &db, &configured).expect("dry run");
     assert_eq!(plan["applied"], false);
     assert_eq!(plan["engines"][0]["engine_name"], dropped.to_string());
     assert_eq!(plan["engines"].as_array().unwrap().len(), 1);
-    assert_eq!(tables(), both, "the dry run writes nothing");
-
-    cmd_engine_retire(args(true)).await.expect("retire");
-    let mut expected = vec![(kept.to_string(), false), (dropped.to_string(), true)];
-    expected.sort();
-    assert_eq!(statuses(), expected);
-    let left = tables();
     assert_eq!(
-        left.into_iter().collect::<Vec<_>>(),
-        vec![format!(
-            "vec_{}",
-            khive_runtime::config::sanitize_key(&kept.to_string())
-        )]
+        vector_tables(&path, &[kept, dropped]),
+        both,
+        "the dry run writes nothing"
     );
 
-    let again = retire_output(&args(true), &db, &configured).expect("nothing left");
+    // An apply names what it removes: without names it is refused, and the
+    // refusal lists what the dry run selects.
+    let in_service = retired_engines(&path);
+    assert!(
+        in_service.iter().all(|(_, retired)| !retired),
+        "{in_service:?}"
+    );
+    let refused = cmd_engine_retire(retire_args(&path, &config, true, &[]))
+        .await
+        .expect_err("an apply naming no engine is refused");
+    let message = refused.to_string();
+    assert!(message.contains(&dropped.to_string()), "{message}");
+    assert!(!message.contains(&kept.to_string()), "{message}");
+    assert!(message.contains("nothing was written"), "{message}");
+    assert_eq!(
+        vector_tables(&path, &[kept, dropped]),
+        both,
+        "the refused apply writes nothing"
+    );
+    assert_eq!(retired_engines(&path), in_service);
+
+    cmd_engine_retire(retire_args(&path, &config, true, &[dropped.to_string()]))
+        .await
+        .expect("retire");
+    let mut expected = vec![(kept.to_string(), false), (dropped.to_string(), true)];
+    expected.sort();
+    assert_eq!(retired_engines(&path), expected);
+    assert_eq!(
+        vector_tables(&path, &[kept, dropped])
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![vector_table(kept)]
+    );
+
+    let again = retire_output(&retire_args(&path, &config, false, &[]), &db, &configured)
+        .expect("nothing left");
     assert_eq!(again["engines"].as_array().unwrap().len(), 0);
+    let none = retire_output(&retire_args(&path, &config, true, &[]), &db, &configured)
+        .expect_err("an apply naming no engine is refused with nothing to select");
+    assert!(none.to_string().contains("selects: none"), "{none}");
+}
+
+#[tokio::test]
+async fn retire_refuses_an_engine_the_configuration_lists_under_another_spelling() {
+    use lattice_embed::EmbeddingModel;
+    let tmp = TempDir::new().expect("temp dir");
+    let engine = EmbeddingModel::MultilingualE5Small;
+    let canonical = engine.to_string();
+    let path = retire_store(&tmp, &[engine]);
+    let config = tmp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[[engines]]\nname = \"Multilingual_E5_Small\"\ndims = 384\n",
+    )
+    .unwrap();
+    let named = retire_args(&path, &config, true, std::slice::from_ref(&canonical));
+    let (db, configured) = resolve_retire_target(&named).expect("resolve");
+    assert_eq!(configured, vec![canonical.clone()]);
+    let tables = vector_tables(&path, &[engine]);
+    assert_eq!(tables.len(), 1, "{tables:?}");
+
+    let refused = cmd_engine_retire(named)
+        .await
+        .expect_err("an engine in service is refused");
+    assert!(
+        refused.to_string().contains("still configured"),
+        "{refused}"
+    );
+    assert_eq!(vector_tables(&path, &[engine]), tables);
+    assert_eq!(retired_engines(&path), vec![(canonical, false)]);
+
+    let plan =
+        retire_output(&retire_args(&path, &config, false, &[]), &db, &configured).expect("dry run");
+    assert_eq!(plan["engines"].as_array().unwrap().len(), 0, "{plan}");
 }
 
 #[test]

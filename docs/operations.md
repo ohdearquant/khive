@@ -613,8 +613,11 @@ computation happens today. Do not script against these as if they perform work.
 
 `engine retire [<name>...] [--apply] [--db <path>] [--config <path>] [--busy-timeout-ms <ms>]
 [--human]` removes what an embedding engine left in the store after it was dropped from
-`[[engines]]`. With no names it selects every built-in engine the store registers that is still in
-service and that the configuration does not list. It refuses an engine the configuration still
+`[[engines]]`. With no names it reports every built-in engine the store registers that is still in
+service and that the configuration does not list; `--apply` with no names is refused, writes
+nothing, and lists those engines, so an apply always names what it removes. A configured name is
+read in its canonical spelling, so `Multilingual_E5_Small` in `[[engines]]` keeps
+`multilingual-e5-small`. It refuses an engine the configuration still
 lists (remove it from `[[engines]]` first) and a registered name that is not a built-in model,
 because those vector identities belong to a pack. `--db` and `--config` resolve as they do for
 `reindex`.
@@ -627,6 +630,10 @@ a model name that an engine still in service also uses are kept and listed as
 `shared_model_names`. A request is refused before anything is written when it names an engine
 twice, names an unknown or already retired engine, or names an engine whose vector table name an
 engine still in service maps to as well.
+
+The vector provenance rows are found through that table's primary key and the write-log rows
+through its `embedding_model` index. The two consumer tables are scanned, because their keys lead
+with the consumer name; they hold one row per consumer, namespace and model.
 
 The applied report gives the store's page counts before and after and the pages freed. Freed pages
 go on SQLite's free list and are reused by later writes; the file itself shrinks only after
