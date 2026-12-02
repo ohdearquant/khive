@@ -17,6 +17,7 @@ pub mod code_audit;
 pub mod code_ingest;
 pub mod compose;
 pub mod coordinator;
+pub mod db_move_namespace;
 pub mod dbpath;
 pub mod engine;
 pub mod entity_type_backfill;

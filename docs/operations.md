@@ -871,6 +871,36 @@ compatibility build. Do not resume its application-serving/read-write processes
 until the V20 restore is complete; never point a pre-Phase-4a process at the
 cut-over database.
 
+### `db move-namespace`
+
+```bash
+kkernel db move-namespace --source <namespace> --route <class>=<target> [--route ...] \
+  [--config <path>] [--db <path>] [--backend <name>] [--human]
+```
+
+Moves records out of one namespace by a route map (ADR-189). A class is `note:<kind>`,
+`entity:<kind>`, `edge`, `edge:<relation>`, `atom` or `domain`; a route for `edge:<relation>`
+takes precedence over `edge` for that relation. Every class with rows in the source namespace
+needs a route: a class with rows and no route is refused by name, and a class routed with no rows
+moves nothing and reports zero. A note that belongs to a stream, or a row that would take an
+identity already held in the target namespace, also refuses the move before anything is written.
+
+The command addresses backends as `db check` does: the configured topology, the one `--backend`
+names, or the implicit `main` at `--db`. It applies the same map to each backend in turn, inside
+one transaction per backend, so each backend moves whole or not at all. SQLite has no transaction
+across files, so the command stops at the first backend that refuses or fails, reports the
+backends after it as `not_run`, and exits nonzero. Running the same command again resumes: a
+backend already moved has nothing left in the source and reports zero.
+
+Each backend must already be at this build's current schema. The command checks it on the
+connection that writes, inside the move's transaction, and never creates or migrates a file
+(`db migrate` does). The JSON report gives each backend a `status` (`moved`, `refused`, `failed`
+or `not_run`). A moved backend lists the subjects moved per route, the rows written per table,
+the rows left in the source per table, and the live tool policies and in-force grants left in
+the source: authorization state never moves. A refused backend carries `refusal` (for example
+`unrouted_class`, `stream_members` or `collisions`) and the error text naming the rows. No verb,
+server or daemon request reaches this command.
+
 ### `exec --save-file` / `exec --ops-file`: daemon coexistence
 
 When they execute operations, both file-oriented `exec` modes deliberately build a local runtime
