@@ -116,6 +116,15 @@ const TOOL_GRANTS_DDL: &str = "CREATE TABLE tool_grants (\
     tool TEXT NOT NULL, scope TEXT, reason TEXT, status TEXT NOT NULL, \
     requested_at INTEGER NOT NULL, decided_at INTEGER, decided_by TEXT, \
     expires_at INTEGER, decision_note TEXT, registry_id TEXT, \
+    definition_digest TEXT, invalidated_by_registry_id TEXT, invalidated_at INTEGER, \
+    uses_left INTEGER)";
+
+/// The tool pack's grants table as it stood before counted grants.
+const TOOL_GRANTS_BEFORE_COUNTS_DDL: &str = "CREATE TABLE tool_grants (\
+    id TEXT PRIMARY KEY, namespace TEXT NOT NULL, actor TEXT NOT NULL, \
+    tool TEXT NOT NULL, scope TEXT, reason TEXT, status TEXT NOT NULL, \
+    requested_at INTEGER NOT NULL, decided_at INTEGER, decided_by TEXT, \
+    expires_at INTEGER, decision_note TEXT, registry_id TEXT, \
     definition_digest TEXT, invalidated_by_registry_id TEXT, invalidated_at INTEGER)";
 
 /// Copied from the comm pack's `topic_create.sql`. The member table keys on the
@@ -968,6 +977,42 @@ fn grants_that_are_not_in_force_stay_without_a_warning() {
     assert_eq!(counts.left_behind.get("tool_grants"), Some(&4));
     assert_eq!(counts.live_policies_left_behind, 0);
     assert_eq!(counts.grants_in_force_left_behind, 0);
+}
+
+#[test]
+fn a_counted_grant_is_in_force_only_while_it_has_uses_left() {
+    let conn = store(&[TOOL_GRANTS_DDL]);
+    for (id, uses_left) in [
+        ("grant-uncounted", None),
+        ("grant-two", Some(2)),
+        ("grant-spent", Some(0)),
+    ] {
+        grant(&conn, id, "source", None);
+        conn.execute(
+            "UPDATE tool_grants SET uses_left = ?1 WHERE id = ?2",
+            rusqlite::params![uses_left, id],
+        )
+        .expect("set the count");
+    }
+
+    let request = observation_request().at(NOW);
+    let counts = move_namespace(&conn, &request).expect("nothing is routed in this source");
+
+    assert_eq!(counts.left_behind.get("tool_grants"), Some(&3));
+    assert_eq!(counts.grants_in_force_left_behind, 2);
+}
+
+#[test]
+fn a_grants_table_from_before_counts_is_counted_without_the_column() {
+    let conn = store(&[TOOL_GRANTS_BEFORE_COUNTS_DDL]);
+    grant(&conn, "grant-open", "source", None);
+    grant(&conn, "grant-past", "source", Some(NOW - 1));
+
+    let request = observation_request().at(NOW);
+    let counts = move_namespace(&conn, &request).expect("nothing is routed in this source");
+
+    assert_eq!(counts.left_behind.get("tool_grants"), Some(&2));
+    assert_eq!(counts.grants_in_force_left_behind, 1);
 }
 
 #[test]

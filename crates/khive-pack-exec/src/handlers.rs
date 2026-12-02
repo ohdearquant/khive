@@ -23,7 +23,8 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use khive_pack_tool::policy::{
-    actor_label, decide_with_receipt, opt_u32 as opt_limit, DecisionCaller, DecisionInvocation,
+    actor_label, decide_with_receipt, opt_u32 as opt_limit, spend_grant_use, DecisionCaller,
+    DecisionInvocation, GrantSpend,
 };
 use khive_pack_tool::{registry_policy_inputs, RegistryPin};
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
@@ -1284,6 +1285,41 @@ async fn preflight(
     // a host with no backend refuses here, naming the platform, instead of
     // materializing a tree that could only ever fail at spawn.
     sandbox::check_backend(sandbox::SANDBOX_EXEC)?;
+    // A counted grant's use is spent after every pre-launch check has passed,
+    // so a run refused before launch spends none. A failure after this point
+    // and before the child starts (materialization, the run's directories and
+    // profile, spawn) does not give it back, and neither does a run that starts
+    // and then fails (ADR-180 Amendment 9 item 7).
+    if let (Some(_), Some(grant_id)) = (decision.uses_left, decision.grant_id.as_deref()) {
+        let pin = preflight_registry_pin(&entity)
+            .map_err(|e| format!("policy evaluation failed: {e}"))?;
+        let spend = spend_grant_use(
+            rt,
+            token.namespace().as_str(),
+            grant_id,
+            &req.actor,
+            &entity.name,
+            Some(&pin),
+        )
+        .await
+        .map_err(|e| format!("spending a use of grant {grant_id} failed: {e}"))?;
+        match spend {
+            GrantSpend::Consumed { uses_left } => {
+                if let Some(decision) = receipt.decision.as_mut() {
+                    decision["uses_left"] = json!(uses_left);
+                }
+            }
+            GrantSpend::Uncounted => {}
+            GrantSpend::NotLive => {
+                receipt.refusal_code = "grant_spent";
+                receipt.refusal_detail = json!({ "grant_id": grant_id });
+                return Err(format!(
+                    "grant {grant_id} no longer allows {:?}: its uses are spent, or it was revoked or expired after the decision",
+                    entity.name
+                ));
+            }
+        }
+    }
     Ok(Ready {
         binary_digest,
         registered,

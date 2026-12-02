@@ -1389,7 +1389,17 @@ pub(crate) async fn grant(
     let id = req_str(&params, "id")?;
     let note = opt_str(&params, "note")?;
     let expires_in_s = opt_i64(&params, "expires_in_s")?;
-    decide_request(rt, token, &id, note, "granted", expires_in_s).await
+    // A counted grant allows that many calls; zero or a negative count would
+    // store a grant that never allows, so it is refused.
+    let uses = match opt_i64(&params, "uses")? {
+        Some(uses) if uses < 1 => {
+            return Err(RuntimeError::InvalidInput(
+                "uses must be a positive integer".to_string(),
+            ))
+        }
+        uses => uses,
+    };
+    decide_request(rt, token, &id, note, "granted", expires_in_s, uses).await
 }
 
 pub(crate) async fn deny(
@@ -1399,7 +1409,7 @@ pub(crate) async fn deny(
 ) -> Result<Value, RuntimeError> {
     let id = req_str(&params, "id")?;
     let note = opt_str(&params, "note")?;
-    decide_request(rt, token, &id, note, "denied", None).await
+    decide_request(rt, token, &id, note, "denied", None, None).await
 }
 
 pub(crate) async fn revoke(
@@ -1409,10 +1419,11 @@ pub(crate) async fn revoke(
 ) -> Result<Value, RuntimeError> {
     let id = req_str(&params, "id")?;
     let note = opt_str(&params, "note")?;
-    decide_request(rt, token, &id, note, "revoked", None).await
+    decide_request(rt, token, &id, note, "revoked", None, None).await
 }
 
-/// Move one grant request to `status`. Only a grant carries an expiry.
+/// Move one grant request to `status`. Only a grant carries an expiry and a
+/// count of uses.
 async fn decide_request(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
@@ -1420,6 +1431,7 @@ async fn decide_request(
     note: Option<String>,
     status: &str,
     expires_in_s: Option<i64>,
+    uses: Option<i64>,
 ) -> Result<Value, RuntimeError> {
     let ns = token.namespace().as_str().to_string();
     let current = policy::get_grant(rt, &ns, id).await?;
@@ -1442,6 +1454,7 @@ async fn decide_request(
         status,
         &decider,
         expires_at,
+        uses,
         note.as_deref(),
     )
     .await?;

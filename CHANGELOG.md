@@ -110,6 +110,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roles binds a line about any subject, as before. A reused field keeps its roles, a document that
   gives it other roles is refused, and `forms.add_item` and `forms.same` refuse `roles` on a new
   field.
+- `tool.grant` takes `uses`, a positive integer, and the grant then allows that many runs. The
+  count is stored on the grant as `uses_left`, and a counted grant is live only while `uses_left` is
+  above zero, in `tool.check`, in the by-id grant check and in a namespace move's count of grants in
+  force. `exec.run` spends one use in one writer transaction after its pre-launch checks pass, so a
+  run refused before launch spends none. A spent use is not given back: not to a run that fails
+  after those checks and before its process starts (materializing its tree, preparing its sandbox
+  directory or profile, spawning), and not to a run that starts and then fails. Of two runs racing for the last use, one runs and the other is refused with `grant_spent`,
+  naming the grant. A spent grant keeps status `granted` with `uses_left` 0. `tool.check` reports
+  `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count. A grant
+  decision sets the count: granting a denied request takes the `uses` that call passes, and a
+  grant without `uses` is uncounted; a granted or revoked request cannot be granted again. A
+  counted grant does not admit `tool.correct_source`, `tool.restore` or any `git` verb, none of
+  which spends a use: such a git
+  call is refused as `policy_denied`, and its receipt's policy reads `deny` from `counted_grant`,
+  naming the grant. A decision consults an active grant before any policy row, so this holds where
+  a policy row allows the verb too; revoking the counted grant leaves the policy row to decide.
 - `kkernel db move-namespace --source <ns> --route <class>=<target>` moves records out of one
   namespace by a route map, where a class is `note:<kind>`, `entity:<kind>`, `edge`,
   `edge:<relation>`, `atom` or `domain`. It applies the map to each configured backend in turn, or
@@ -177,6 +193,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
   adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
   The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
+- `khive_pack_tool::policy::Decision` adds the public field `uses_left: Option<i64>`, so code
+  outside the crate that builds a `Decision` with a struct literal must set it.
 
 ## [0.25.0] - 2026-12-01
 

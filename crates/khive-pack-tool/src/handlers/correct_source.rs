@@ -28,6 +28,21 @@ pub(super) async fn require_verb_grant(
     let actor = actor_label(token);
     let (_, _, decision) = decision_for(rt, token, verb, &actor, Receipt::Skip).await?;
     if decision.decision == "allow" && decision.source == "grant" {
+        // This verb does not spend a counted grant's use yet, so a counted
+        // grant does not admit it: admitting would allow changes past the count.
+        if let Some(uses_left) = decision.uses_left {
+            let id = decision.grant_id.clone().unwrap_or_default();
+            return Err(RuntimeError::Khive(
+                khive_types::KhiveError::unauthorized(format!(
+                    "{verb} is not admitted by a counted grant; grant {id} has uses_left {uses_left}; request an uncounted grant with tool.request"
+                ))
+                .with_details(khive_types::Details::new_owned([
+                    ("decision", decision.decision),
+                    ("source", decision.source),
+                    ("id", id),
+                ])),
+            ));
+        }
         return Ok(());
     }
     let id = decision

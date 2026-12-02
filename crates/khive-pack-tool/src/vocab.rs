@@ -78,7 +78,7 @@ pub static TOOL_SCHEMA_PLAN_STMTS: [&str; 10] = [
 ];
 
 /// Nullable additions preserve existing policy and grant records during upgrade.
-pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 9] = [
+pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 10] = [
     PackColumnAddition {
         table: "tool_grants",
         column: "registry_id",
@@ -97,6 +97,11 @@ pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 9] = [
     PackColumnAddition {
         table: "tool_grants",
         column: "invalidated_at",
+        affinity: PackColumnAffinity::Integer,
+    },
+    PackColumnAddition {
+        table: "tool_grants",
+        column: "uses_left",
         affinity: PackColumnAffinity::Integer,
     },
     PackColumnAddition {
@@ -246,7 +251,7 @@ pub static TOOL_HANDLERS: [HandlerDef; 17] = [
     },
     HandlerDef {
         name: "tool.check",
-        description: "Policy decision for an actor calling a tool: allow, deny or ask, with its source (grant, policy or the side-effect default). Credential screening checks the actor and tool fields copied into the decision receipt; standard MCP plugin identifiers are screened by namespace and callable-name component.",
+        description: "Policy decision for an actor calling a tool: allow, deny or ask, with its source (grant, policy or the side-effect default). An allow from a counted grant also reports uses_left; checking consumes no use. Credential screening checks the actor and tool fields copied into the decision receipt; standard MCP plugin identifiers are screened by namespace and callable-name component.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[P_TOOL, P_ACTOR, P_NAMESPACE],
@@ -267,12 +272,13 @@ pub static TOOL_HANDLERS: [HandlerDef; 17] = [
     },
     HandlerDef {
         name: "tool.grant",
-        description: "Approve a grant request, optionally with an expiry.",
+        description: "Approve a grant request, optionally with an expiry and a number of uses.",
         visibility: Visibility::Verb,
         category: VerbCategory::Declaration,
         params: &[
             ParamDef { name: "id", param_type: "string", required: true, description: "Grant request id.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "expires_in_s", param_type: "integer", required: false, description: "Seconds until the grant expires (default: never).", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "uses", param_type: "integer", required: false, description: "Positive number of calls the grant allows, stored as uses_left (default: uncounted). Each exec.run it allows spends one use before the run starts, and a spent use is not returned; at zero the grant stays granted but no longer allows.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "note", param_type: "string", required: false, description: "Decision note.", resolution_mode: IdResolutionMode::NotApplicable },
             P_NAMESPACE,
         ],
