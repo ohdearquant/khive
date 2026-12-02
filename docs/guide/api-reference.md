@@ -1669,14 +1669,20 @@ request(ops="gtd.tasks(status=\"active\", assignee=\"agent:docs\")")
 
 Explicit GTD status transition with lifecycle validation.
 
-| Param    | Type   | Required | Notes                                      |
-| -------- | ------ | -------- | ------------------------------------------ |
-| `id`     | uuid   | yes      | Task to transition.                        |
-| `status` | string | yes      | Target status (same set/aliases as above). |
-| `note`   | string | no       | Note attached to the transition.           |
+| Param              | Type    | Required | Notes                                      |
+| ------------------ | ------- | -------- | ------------------------------------------ |
+| `id`               | uuid    | yes      | Task to transition.                        |
+| `status`           | string  | yes      | Target status (same set/aliases as above). |
+| `note`             | string  | no       | Note attached to the transition.           |
+| `expected_version` | integer | no       | Version the caller read; stale is refused. |
+
+With `expected_version`, a task now at another version is refused with
+`reason=version_conflict` and `expected_version`/`current_version` in the details, and nothing is
+written. The response carries `version`, the task's version after the call: one more than before
+on a transition, unchanged on a same-status call.
 
 A task already in the target status is a read assertion, not a lifecycle event: the response
-carries `transitioned=false`, `from`, `to` and `note: "already in target status"`, no lifecycle
+carries `transitioned=false`, `from`, `to` and `reason: "already in target status"`, no lifecycle
 audit row is written, and a `note` passed with the request is not persisted, reported as
 `note_recorded=false`.
 

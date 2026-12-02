@@ -43,6 +43,10 @@ async fn partner(
 }
 
 /// Prepare an optional duplicate judgment without changing the legacy API.
+///
+/// `expected_version` is the task version the caller read: a task now at another
+/// version is refused before anything is written.
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_transition(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
@@ -51,6 +55,7 @@ pub async fn prepare_transition(
     note_arg: Option<&str>,
     options: DependencyOptions,
     duplicate_of: Option<&str>,
+    expected_version: Option<i64>,
 ) -> Result<(TransitionDecision, Option<Uuid>), RuntimeError> {
     let mut decision =
         super::prepare_transition(runtime, token, raw_id, raw_status, note_arg, options).await?;
@@ -58,6 +63,11 @@ pub async fn prepare_transition(
         TransitionDecision::NoOp { note, target, .. }
         | TransitionDecision::Write { note, target, .. } => (note, target),
     };
+    if let Some(expected) = expected_version {
+        if note.version != expected {
+            return Err(super::version_conflict(expected, note.version));
+        }
+    }
     let duplicate_of = partner(runtime, token, note.id, target, duplicate_of).await?;
     if let Some(id) = duplicate_of {
         let canonical = id.to_string();
@@ -145,9 +155,14 @@ pub fn transition_statement(
         super::gtd_transition_statement(snapshot, expected_current, target, new_props, updated_at)?;
     if let Some(id) = duplicate_of {
         validate_judgment(snapshot, target, new_props, id)?;
-        let param = statement.params.len() + 1;
-        statement.sql.push_str(&format!(" AND version = ?{param}"));
-        statement.params.push(SqlValue::Integer(snapshot.version));
+    }
+    // Every lifecycle write is fenced on the snapshot's version as well as its
+    // update time, so a version checked at preparation still holds at the write
+    // even when a concurrent change left updated_at where it was.
+    let param = statement.params.len() + 1;
+    statement.sql.push_str(&format!(" AND version = ?{param}"));
+    statement.params.push(SqlValue::Integer(snapshot.version));
+    if let Some(id) = duplicate_of {
         require_partner(&mut statement, id);
     }
     Ok(statement)
