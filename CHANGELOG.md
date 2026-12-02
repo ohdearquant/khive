@@ -88,6 +88,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through an index seek by source id. Before, it read every edge of the forms relations in the
   namespace, so its cost grew with the whole graph rather than with the forms in it. The graph it
   builds, and every reply, is unchanged. `KhiveRuntime::list_edges_from_sources` is the new read.
+- `help=true` lists under `identifier_resolution.resolution_modes` only the identifier modes the
+  verb's own parameters use, where it listed all six on every verb. A verb with no identifier
+  parameter gets an empty map; the three general rules are unchanged, and each identifier
+  parameter's description still carries its mode's text. A batch of help reads no longer repeats
+  every mode's text once per verb. `khive_runtime::pack::identifier_resolution_help_for` builds
+  the object for a set of modes; `identifier_resolution_help` still lists all six.
+- Every `tool.*` verb refuses a top-level argument it does not declare, before anything is read or
+  written, as `<verb>: unknown parameter "<name>"; accepted: ...`, listing the arguments
+  `help=true` shows for that verb. Before, an undeclared argument such as `trust_origin` on
+  `tool.register` was ignored and the call went on with its default. `tool.unregister` and
+  `tool.correct_source` keep their own refusals.
+- `propose` help shows `metadata` on an `add_edge` changeset. The apply path already accepted it,
+  checking and storing it as `link` does, but the help listed only `weight`.
 
 ### Breaking (Rust crates)
 
