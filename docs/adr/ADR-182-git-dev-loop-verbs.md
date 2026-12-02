@@ -1749,7 +1749,7 @@ Acceptance arms use a stand-in remote for all three cases:
 
 ## Amendment 27 (2026-12-01): merging a published base into a branch
 
-**Status**: Proposed (2026-12-01). The ADR's Accepted status and every amendment above stand unchanged
+**Status**: Accepted 2026-12-02 (#7146). The ADR's Accepted status and every amendment above stand unchanged
 except where this amendment names a sentence it replaces.
 
 ### The gap
@@ -1901,7 +1901,7 @@ fast-forward turns 143 red.
 
 ## Amendment 28 (2026-12-01): opening a pull request as a draft and marking it ready
 
-**Status**: Proposed (2026-12-01). The ADR's Accepted status and every amendment above stand unchanged
+**Status**: Accepted 2026-12-02 (#7146). The ADR's Accepted status and every amendment above stand unchanged
 except where this amendment names a sentence it replaces.
 
 ### The gap
@@ -1984,3 +1984,57 @@ field. It changes no existing verb's behaviour when `draft` is not sent.
 Mutation expectations, stated before running: removing the not-draft check turns 151's first case
 red, because the mutation is then sent; sending `"draft": false` when `draft` is absent turns 147's
 control red; dropping the opener check turns 152's refusal red while its control stays green.
+
+## Amendment 29 (2026-12-02): reading a long discussion in parts
+
+**Status**: Accepted 2026-12-02 (#7155). The ADR's Accepted status and every amendment above stand unchanged.
+
+Adopted from a caller that bounds what one reply may carry. Under Amendment 22 one `git.issue` call
+returns up to a thousand comments of any length, and the only way to keep that under a reply limit
+would be to cut text, which Amendment 22 item 4 rules out. This amendment bounds the reply by whole
+comments and lets the caller read the rest.
+
+1. **A byte budget over whole comments.** One call returns at most 1,048,576 bytes of comment
+   bodies, counted after cleaning, and the reply carries that number as `comments_budget_bytes`. A
+   comment is returned whole or not at all: the comment that would take the total past the budget is
+   left for the next call. A first comment larger than the budget is returned alone, whole. The issue
+   body is not counted and is returned whole in every call.
+2. **Resuming.** `git.issue` takes an optional `comments_from`, the zero-based index of the first
+   comment to return, 0 when omitted; any value other than a non-negative integer refuses
+   `invalid_params` before any platform request. The reply carries `comments_from` and
+   `comments_next`, the index of the first comment not returned, or null when none is left. Passing
+   `comments_next` as the next call's `comments_from` returns the following comment. The index is a
+   position in the platform's listing, not a comment id: comments added between the calls follow it
+   and are read with none skipped or repeated, but each comment deleted before the index moves the
+   later ones down one place, and the resume then skips one comment for each deletion. Reading
+   starts at the page that holds `comments_from` and skips the comments before it on that page, so
+   a resume re-reads at most one page. The ten-page bound of Amendment 22
+   item 3 counts from that page, and a call still costs at most twelve requests.
+3. **`comments_truncated` says comments are missing.** It is true when `comments_next` is set:
+   when the budget stopped the call, or when ten pages were read, the last of them full, and the
+   platform's count is larger than the index reached. It is also true when the listing ends on a
+   short page before the index reaches the platform's count: the count and the pages disagree,
+   comments are missing, and `comments_next` stays null because no index resumes the read. This
+   replaces the definition in Amendment 22 item 3. A call from the first comment that the budget
+   does not stop gets the same value as before.
+
+Acceptance arms added:
+
+155. An issue with 150 comments of 10,000 bytes returns the first 104 after four requests, with
+     `comments_next` 104 and `comments_truncated` true. The call from 104 returns the other 46 after
+     three requests, the last the second page, with `comments_next` null. The two parts joined equal
+     the 150 comments in order, and a call from 150 returns none with `comments_next` null.
+156. Comments of one byte, 2,000,000 bytes and one byte come back in three calls, the large one
+     alone and whole with `comments_next` 2.
+157. Two comments of 262,144 two-byte characters fill the budget exactly and are both returned, and
+     a following comment of Han characters comes back whole in the next call.
+158. A negative, a string and a null `comments_from` each refuse `invalid_params` with no platform
+     request. The 1,001-comment case of arm 108 also reports `comments_next` 1000, and the two-comment
+     case of arm 107 reports `comments_from` 0, `comments_next` null and the budget.
+159. Comments of one byte and 2,000,000 bytes return the first with `comments_next` 1. After a third
+     comment is added, the call from 1 returns the large one and the call from 2 the new one, with
+     `comments_next` null. After the first comment is deleted, the call from 1 returns the third
+     alone: the large one moved to index 0 and is skipped.
+160. An issue the platform counts 5 comments on, whose listing holds 3, returns the 3 in one page
+     with `comments_next` null and `comments_truncated` true. The call from 3 returns none, with
+     the same two values.
