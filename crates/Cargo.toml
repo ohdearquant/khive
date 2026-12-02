@@ -141,6 +141,7 @@ memmap2 = "0.9.11"
 bytemuck = "1.16"
 unicode-segmentation = "1.11"
 unicode-general-category = "1.1"
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 rust-stemmers = "1.2"
 tempfile = "3"
 lru = "0.18"

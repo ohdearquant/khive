@@ -293,14 +293,12 @@ async fn short_repeated() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: a CJK compatibility ideograph is not folded to its unified form, so the compatibility and unified spellings do not match"]
 async fn compatibility_forward() {
     qualify("北京城", &[A_BASE, A_COMPAT], &[]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: a CJK compatibility ideograph is not folded to its unified form, so the compatibility and unified spellings do not match"]
 async fn compatibility_reverse() {
     qualify("\u{F963}京城", &[A_BASE, A_COMPAT], &[]).await;
 }

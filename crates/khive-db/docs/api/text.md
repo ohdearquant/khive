@@ -30,6 +30,30 @@ WriterTask when available, with the task owning the enclosing transaction. Its
 compatibility fallback alone calls `with_writer_unmanaged` and supplies the
 legacy explicit transaction; strict routing refuses before that fallback.
 
+## Unicode normalization (NFC)
+
+The text store folds text to Unicode Normalization Form C at both ends, through
+one function, `fold_index_text`:
+
+- At write, `insert_document_statement` (which every single-document insert,
+  atomic unit and index repair builds on) and the batch upsert write `title` and
+  `body` in NFC. `get_document` therefore returns the folded text.
+- At read, `build_match_expr` folds the query before it is sanitized, so token
+  lengths and phrase literals are taken from the same characters the columns
+  hold. The short-token signals and each `term_stats` term are folded the same
+  way. `count` reads no query text.
+
+NFC joins canonically equivalent spellings: the CJK compatibility ideograph
+U+F963 and its unified form U+5317 index and match as one character, as do a
+decomposed `e` followed by U+0301 and the precomposed U+00E9. A character with no
+canonical equivalent is left as it is, so simplified and traditional forms are
+not converted into each other. Compatibility (NFKC) folding is not applied:
+full-width Latin letters and ligatures keep their own spelling.
+
+Rows indexed before the fold keep their stored spelling until they are written
+again. `kkernel reindex --fts-only` rewrites every entity and note document of
+the namespace it runs in.
+
 ## FTS5 query sanitization pipeline
 
 Three private functions cooperate to turn a raw user query into a safe FTS5
