@@ -154,9 +154,13 @@ pub(crate) fn pending_premise(field: &str, value: Option<&str>) -> Value {
     }
 }
 
+/// What joins a form id to its revision in a form key and in every
+/// `form_id@revision` a caller writes.
+pub(crate) const FORM_KEY_SEPARATOR: char = '@';
+
 /// The content key of one form revision.
 pub(crate) fn form_key(form_id: &str, revision: &str) -> String {
-    format!("form:{form_id}@{revision}")
+    format!("form:{form_id}{FORM_KEY_SEPARATOR}{revision}")
 }
 
 /// The ADR-221 claim for a form's checked content key.
@@ -505,7 +509,7 @@ impl Graph {
                 .filter(|e| type_of(e) == FORM)
                 .ok_or_else(|| invalid(format!("no form has id {spec}")));
         }
-        let (form_id, revision) = match spec.rsplit_once('@') {
+        let (form_id, revision) = match spec.rsplit_once(FORM_KEY_SEPARATOR) {
             Some((form_id, revision)) => (form_id, Some(revision)),
             None => (spec, None),
         };

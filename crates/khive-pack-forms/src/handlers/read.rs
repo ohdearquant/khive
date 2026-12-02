@@ -14,7 +14,7 @@ use super::write::{DECISION, FORMAT, LOG_KEYS};
 use super::Ctx;
 use crate::store::{
     aliases, definition, invalid, is_general, is_stating, is_system, label, line_relation, prop,
-    prop_text, props, scalar, strings, type_of, wordings, Graph,
+    prop_text, props, scalar, strings, type_of, wordings, Graph, FORM_KEY_SEPARATOR,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -1011,7 +1011,7 @@ pub(crate) async fn subjects(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runt
     let args = params::args(params)?;
     let spec = params::text(&args, "form")?;
     let mut revision = params::opt_text(&args, "revision")?;
-    let form_id = match (spec.rsplit_once('@'), &revision) {
+    let form_id = match (spec.rsplit_once(FORM_KEY_SEPARATOR), &revision) {
         (Some((_, in_form)), Some(named)) => {
             return Err(invalid(format!(
                 "form {spec} names revision {in_form} and revision names {named}; name the revision once"
