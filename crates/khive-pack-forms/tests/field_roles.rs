@@ -363,6 +363,131 @@ async fn a_line_about_no_subject_cannot_bind_a_field_declared_for_roles() {
     assert_eq!(bound["status"], "bound", "{bound}");
 }
 
+/// A subject role written as an alias of a loaded role is held under the
+/// role's canonical name, so a field declared for that role, by either
+/// wording, binds a line about the subject.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subject_role_given_by_an_alias_holds_the_canonical_role() {
+    let store = Store::new();
+    let mut document = form(
+        "ROLE-I",
+        9,
+        vec![reason(Some(json!(["Applicant"])))],
+        vec![line("Reason for the request", 1, "requester", REASON)],
+    );
+    document["terms"]["roles"] = json!([
+        {"name": "requester", "aliases": ["applicant"]},
+        "reviewer"
+    ]);
+    document["subjects"][0]["role"] = json!("applicant");
+    store.load(document).await;
+
+    let subjects = store
+        .call("forms.subjects", json!({"form": "ROLE-I"}))
+        .await;
+    assert!(
+        subjects.to_string().contains("\"role\":\"requester\""),
+        "{subjects}"
+    );
+    let field = store
+        .call("forms.neighbourhood", json!({"node": REASON}))
+        .await;
+    assert_eq!(field["field"]["roles"], json!(["requester"]), "{field}");
+
+    let mut later = form(
+        "ROLE-J",
+        10,
+        vec![],
+        vec![line("Applicant's reason", 1, "requester", REASON)],
+    );
+    later["subjects"][0]["role"] = json!("Applicant");
+    store.load(later).await;
+}
+
+/// forms.split leaves the split field declared for its roles: the item it
+/// moves goes to a new field declared for no role, as every field
+/// forms.add_item, forms.same and forms.split create is, and a line about
+/// another role is still refused on the field it was split from.
+#[tokio::test(flavor = "multi_thread")]
+async fn split_keeps_the_roles_on_the_field_it_splits() {
+    let store = Store::new();
+    store
+        .load(form(
+            "ROLE-K",
+            11,
+            vec![reason(Some(json!(["requester"])))],
+            vec![line("Reason for the request", 1, "requester", REASON)],
+        ))
+        .await;
+
+    let unbound = store
+        .call(
+            "forms.add_item",
+            json!({
+                "form": "ROLE-K",
+                "item": {
+                    "label": "Reviewer's account",
+                    "page": 2,
+                    "order": 2,
+                    "item_kind": "text",
+                    "filled_by": "reviewer",
+                    "about": "reviewer",
+                },
+                "field": reason(None),
+            }),
+        )
+        .await;
+    assert_eq!(unbound["status"], "match", "{unbound}");
+    let id = unbound["item"]["id"].as_str().expect("item id").to_owned();
+    store
+        .call(
+            "forms.split",
+            json!({
+                "field": REASON,
+                "item": id,
+                "existing_name": "requester reason",
+                "new_name": "review reason",
+                "new_definition": "Why the reviewer decided as they did.",
+            }),
+        )
+        .await;
+
+    let kept = store
+        .call("forms.neighbourhood", json!({"node": "requester reason"}))
+        .await;
+    assert_eq!(kept["field"]["roles"], json!(["requester"]), "{kept}");
+    let narrow = store
+        .call("forms.neighbourhood", json!({"node": "review reason"}))
+        .await;
+    assert_eq!(narrow["field"]["roles"], Value::Null, "{narrow}");
+
+    let message = store
+        .refused(
+            "forms.add_item",
+            json!({
+                "form": "ROLE-K",
+                "item": {
+                    "label": "Reviewer's reason",
+                    "page": 2,
+                    "order": 3,
+                    "item_kind": "text",
+                    "filled_by": "reviewer",
+                    "about": "reviewer",
+                },
+                "same_as": "requester reason",
+            }),
+        )
+        .await;
+    for part in [
+        "field_role_refused",
+        "item \"Reviewer's reason\"",
+        "whose role is \"reviewer\"",
+        "is declared for \"requester\"",
+    ] {
+        assert!(message.contains(part), "{part:?} missing from: {message}");
+    }
+}
+
 /// Roles are declared by forms.load alone, with loaded roles, once each, and a
 /// reused field keeps the roles it was loaded with.
 #[tokio::test(flavor = "multi_thread")]
