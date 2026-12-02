@@ -145,6 +145,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `line_without_field`, `row_unbound`). A required slot left unbound that such a line waits on
   gives one `slot_unbound` item, holding the steps that lead to the form. A requiring line is
   no longer taken as asked whatever the form's rules say (ADR-222 Amendment 12).
+- `operation.frontier` counts a requiring line that the form asks and that owes no document, one
+  whose necessity is `optional` or that states none, in `lines_not_owed` (`optional`,
+  `no_necessity`) while no `document` record of its type meets it. Such a line gives no
+  `document_missing` and holds no step back (ADR-222 Amendment 13).
 - `forms.neighbourhood` shows an item's `filled_by` in a form's outline.
 - `forms.load` keeps a relation to a form that is not loaded yet as `relations_pending` on the
   loading form, shown by `forms.neighbourhood`, and writes it when that form loads, counted as
@@ -215,6 +219,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   order records apply, the act `operation.check` already used. It named an act naming no identity
   ahead of an earlier act naming the unit for a slot that does not repeat, and the lowest sequence
   for a unit with no identity. Which units are done is unchanged (#7078).
+- `operation.frontier` reports a `one_of` group that no record meets as one `document_missing`
+  item, and a step it holds back as one `documents_unmet` entry, where each line of the group gave
+  one. The item's `line.members` lists the group's asked lines in printed order, each with its
+  document type and supplier, and the item takes its type, line and supplier from the first. An
+  owed issue act is carried on that member's entry. Grouped by supplier, the item sits under each
+  member's supplier. A group whose every asked member waits on a slot is counted once in
+  `lines_waiting` (ADR-222 Amendment 13).
 - The default Agent JSON display of `memory.recall` shows each hit as `id`, `full_id`, `content`,
   `name` and `score`, with `source_id`, `breakdown`, `degraded`, `degraded_reason` and `truncated`
   when present. The other row keys, such as `rank_score`, stay in the value a chain reads through
