@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `KhiveRuntime::update_entity_if_unchanged_with_unit_writes` commits a guarded entity update with
   several events and guarded companion statements in one transaction. A companion that affects a
   different number of rows than prepared refuses the whole update as a conflict.
+- `forms.load` takes `roles` on a field: the roles, from the term lists, of the subjects its lines
+  may be about. A line binding the field that is about no subject, or whose subject holds another
+  role, is refused as `field_role_refused`, naming the line, the field and the role, and nothing is written;
+  `forms.add_item` with `same_as` and `forms.same` refuse such a line the same way. A field with no
+  roles binds a line about any subject, as before. A reused field keeps its roles, a document that
+  gives it other roles is refused, and `forms.add_item` and `forms.same` refuse `roles` on a new
+  field.
 
 ### Changed
 
