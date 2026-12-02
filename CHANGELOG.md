@@ -62,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roles binds a line about any subject, as before. A reused field keeps its roles, a document that
   gives it other roles is refused, and `forms.add_item` and `forms.same` refuse `roles` on a new
   field.
+- `kkernel db move-namespace --source <ns> --route <class>=<target>` moves records out of one
+  namespace by a route map, where a class is `note:<kind>`, `entity:<kind>`, `edge`,
+  `edge:<relation>`, `atom` or `domain`. It applies the map to each configured backend in turn, or
+  to the one `--backend` names, inside one transaction per backend, and reports per backend the
+  subjects moved per route, the rows written and the rows left in the source. A class with rows in
+  the source and no route, a note that belongs to a stream, or a row that would collide with one
+  already in the target refuses the move before anything is written. The command stops at the
+  first backend that refuses or fails, reports the later ones as not run and exits nonzero; the
+  same command run again resumes, and a backend already moved reports zero. Every backend must be
+  at this build's current schema; the command never creates or migrates a file. No verb reaches it.
 
 ### Changed
 
