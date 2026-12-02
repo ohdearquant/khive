@@ -1867,7 +1867,7 @@ never moves any ref except `branch`. It does not push. It adds no rebase, cherry
      `expected_head` then `base`, its tree equals the tree `git merge --no-ff` produces in a scratch
      clone of the same two commits, the branch moves to it, and `git.reconcile` settles it by its
      marker.
-140a. **Attributes and drivers.** With `.gitattributes` in the branch's tree only (absent from the
+     140a. **Attributes and drivers.** With `.gitattributes` in the branch's tree only (absent from the
      working tree) naming a `union` path, a `binary` path and a path whose driver the repository's
      configuration defines as a command that writes a marker file: changes to all three refuse
      `merge_conflict` listing the binary path as `binary` and the driver's path as `contents`, the
@@ -1891,7 +1891,7 @@ never moves any ref except `branch`. It does not push. It adds no rebase, cherry
 146. **Toolchain.** A program wrapper that answers `merge-tree -h` without `--write-tree` refuses
      `unsupported_toolchain` naming the capability, with the branch unchanged and no process
      environment modified.
-146a. **Classifier.** The operation classifier's next version lists `git.merge` as a write, and
+     146a. **Classifier.** The operation classifier's next version lists `git.merge` as a write, and
      every published verb total counts it.
 
 Mutation expectations, stated before running: treating exit 1 as clean turns 141 red, because the
@@ -1978,7 +1978,7 @@ field. It changes no existing verb's behaviour when `draft` is not sent.
      `remote_response`; a reply whose head moved leaves it unknown with `changed_head_mismatch`.
 154. **Reconcile.** `git.reconcile` returns a `git.pr_ready` receipt unchanged with no credential
      resolved and no platform request.
-154a. **Classifier.** The operation classifier's next version lists `git.pr_ready` as a write, and
+     154a. **Classifier.** The operation classifier's next version lists `git.pr_ready` as a write, and
      every published verb total counts it.
 
 Mutation expectations, stated before running: removing the not-draft check turns 151's first case
