@@ -83,9 +83,9 @@ family starting around line 298.)
 The `[gate]` keys decide who may call and who may write. None of them names a
 namespace: an enrolled caller reads any namespace it names in a request, and a
 read by id finds a record in any namespace. To keep actor A from reading actor
-B's records, give each actor its own store (its own database file and daemon, or its own backend through the
-multi-backend mounts), or install a programmatic `Gate` that refuses by
-namespace. See
+B's records, give each actor its own store (its own database file and daemon,
+or its own backend through the multi-backend mounts), or install a programmatic
+`Gate` that refuses by namespace. See
 [Namespace is not isolation](multi-backend.md#namespace-is-not-isolation).
 
 ### Brain read scope
