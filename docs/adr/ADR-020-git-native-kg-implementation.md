@@ -1089,7 +1089,7 @@ Also count distinct imported embeddable entities left without **any** vector so 
 across models. Plain sync runs without inference and therefore reports zero embedded. If the configured
 model set is empty, no model/entity pairs are due, but an imported embeddable entity without vectors still
 counts in the distinct row total. Explain whether the old target was absent, readable or unavailable.
-Adding five public fields to `SyncReport` is a Rust source break in this minor release, and `SyncReport` is
+Adding four public fields to `SyncReport` is a Rust source break in this minor release, and `SyncReport` is
 also marked `#[non_exhaustive]`, which prohibits external struct literals and requires `..` in external struct patterns.
 The later stale-only reindex reports verified skips, actual embeddings, failures and superseded results
 from its own run. A record merely queued or still missing never counts as re-embedded.

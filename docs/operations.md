@@ -215,8 +215,10 @@ kkernel kg fetch upstream --url https://github.com/org/kg-data.git --ref main \
 **Do not confuse `kg fetch`/`kg sync` with the top-level `kkernel sync`.** They share a name
 fragment but are different commands: `kkernel sync --repo . --db <path> [--namespace local]`
 rebuilds a **local** SQLite DB from the repo's own tracked `.khive/kg/*.ndjson` (no remote, no
-pin), atomically, via a `.tmp` file and rename, checkpointing the WAL first so no committed rows
-are left behind by the rename (`khive-vcs/src/sync.rs:822-882`). It runs no inference: for the
+pin), atomically: it builds the new database in a unique sibling staging directory and renames it
+over the target, checkpointing the WAL first so no committed rows are left behind by the rename.
+The derived `<db>.ann` directory is moved aside before the rename, put back if the rename fails,
+and removed once it succeeds (`run_sync_with_engines` in `khive-vcs/src/sync.rs`). It runs no inference: for the
 engines the config selects (`--config`, `KHIVE_CONFIG`, then config discovery anchored at the
 `--db` path) it carries an entity's vector from the previous target only when the namespace, model and
 prepared-input fingerprint still match the imported entity. The report's `vectors_carried` and
