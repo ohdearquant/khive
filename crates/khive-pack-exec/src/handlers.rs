@@ -1194,9 +1194,14 @@ async fn preflight(
     req: &Request,
     receipt: &mut Receipt,
 ) -> Result<Ready, String> {
-    // Identity: the actor parameter must be the authenticated caller.
+    // Identity: the actor parameter must be the authenticated caller, for
+    // every token. An anonymous token may name only itself, by its label or
+    // by its bare id, and everything after this point is decided under its
+    // label, never under the string the request carried.
     let caller = actor_label(token);
-    if !token.actor().is_anonymous() && caller != req.actor {
+    let names_itself =
+        req.actor == caller || (token.actor().is_anonymous() && req.actor == token.actor().id);
+    if !names_itself {
         return Err(format!(
             "actor {:?} does not match the authenticated caller {caller:?}",
             req.actor
@@ -1214,7 +1219,7 @@ async fn preflight(
         .chain(req.args.iter().cloned())
         .collect();
     // Policy.
-    let decision = preflight_policy(rt, token, &req.actor, &entity)
+    let decision = preflight_policy(rt, token, &caller, &entity)
         .await
         .map_err(|e| format!("policy evaluation failed: {e}"))?;
     let decision_json = json!({
@@ -1226,7 +1231,7 @@ async fn preflight(
     if decision.decision != "allow" {
         return Err(format!(
             "tool.check({:?}, {:?}) = {} from {}",
-            req.actor, entity.name, decision.decision, decision.source
+            caller, entity.name, decision.decision, decision.source
         ));
     }
     let tool_profile = honoured_tool_profile(
@@ -1301,7 +1306,7 @@ async fn preflight(
             rt,
             token.namespace().as_str(),
             grant_id,
-            &req.actor,
+            &caller,
             &entity.name,
             Some(&pin),
             None,
