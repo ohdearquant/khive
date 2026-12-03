@@ -37,6 +37,7 @@ use crate::changes;
 #[cfg(unix)]
 use crate::group_child::GroupChild;
 use crate::membership::{MembershipWork, SuppliedRefs};
+use crate::network;
 use crate::process_cleanup::{ProcessCleanup, TreeQuiescence};
 use crate::receipts;
 use crate::sandbox::{self, check_binary, render_profile_for_tool, Resolved, ToolProfile};
@@ -453,6 +454,7 @@ pub async fn events(
 
 pub fn identity(cfg: &Resolved) -> Value {
     let cache_roots = sandbox::current_cache_roots(&cfg.cache_roots);
+    let network = network::identity(cfg);
     let roots: Vec<String> = cfg
         .read_roots
         .iter()
@@ -478,6 +480,12 @@ pub fn identity(cfg: &Resolved) -> Value {
         "keep": cfg.keep,
         "limits": cfg.limits.to_json(),
         "digest": "blake3-hex",
+        "network_enabled": network["network_enabled"],
+        "network_os_builds": network["network_os_builds"],
+        "os_build": network["os_build"],
+        "network_os_build_listed": network["network_os_build_listed"],
+        "network_loopback_addresses": network["network_loopback_addresses"],
+        "network_loopback_measured": network["network_loopback_measured"],
     })
 }
 
@@ -806,10 +814,13 @@ impl std::fmt::Display for BinaryDigestError {
     }
 }
 
+/// Counters of digest reads, one per registered path a test watches. A list,
+/// so tests that run at once each keep their own.
 #[cfg(test)]
-static HASH_PROBE: std::sync::Mutex<
-    Option<(PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
-> = std::sync::Mutex::new(None);
+type HashProbe = (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+static HASH_PROBE: std::sync::Mutex<Vec<HashProbe>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 type DigestStall = (
@@ -851,7 +862,7 @@ fn hash_tool_binary(
     progress: &BinaryDigestProgress,
 ) -> Result<String, BinaryDigestError> {
     #[cfg(test)]
-    if let Some((target, count)) = HASH_PROBE.lock().unwrap().as_ref() {
+    for (target, count) in HASH_PROBE.lock().unwrap().iter() {
         if target == path {
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1233,6 +1244,18 @@ async fn preflight(
             "tool.check({:?}, {:?}) = {} from {}",
             caller, entity.name, decision.decision, decision.source
         ));
+    }
+    // A row that declares network runs only when every condition of
+    // ADR-181 Amendment 14 item 5 holds. They are read here, after the policy
+    // refusal and before the binary is read, so a denied or asked run reads
+    // none of them.
+    if network::declared(entity.properties.as_ref()) {
+        network::check(
+            cfg,
+            entity.properties.as_ref(),
+            &decision.source,
+            token.actor().is_anonymous(),
+        )?;
     }
     let tool_profile = honoured_tool_profile(
         cfg,
@@ -2370,6 +2393,10 @@ mod grant_pin_tests;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "capture_run_tests.rs"]
 mod capture_run_tests;
+
+#[cfg(test)]
+#[path = "network_tests.rs"]
+mod network_tests;
 
 #[cfg(all(test, unix))]
 #[path = "handlers/tests.rs"]
