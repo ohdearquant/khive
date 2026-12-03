@@ -33,7 +33,8 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{json, Value};
 
 use khive_runtime::engine_config::{
-    ExecSectionConfig, ExecToolProfileConfig, DEFAULT_EXEC_BINARY_DIGEST_TIMEOUT_S,
+    ExecNetworkConfig, ExecSectionConfig, ExecToolProfileConfig,
+    DEFAULT_EXEC_BINARY_DIGEST_TIMEOUT_S,
 };
 
 use crate::tree::digest_hex;
@@ -113,6 +114,9 @@ pub struct Resolved {
     pub keep: bool,
     pub limits: Limits,
     pub tool_profiles: Vec<ToolProfile>,
+    /// `[exec.network]`: whether this host runs registrations that declare
+    /// `network`, and the builds it was measured on.
+    pub network: ExecNetworkConfig,
 }
 
 /// One path an operator named in a tool profile: the spelling in the
@@ -221,6 +225,7 @@ pub fn resolve(cfg: &ExecSectionConfig) -> Resolved {
             .iter()
             .map(|profile| resolve_tool_profile(profile, user_cache_dir()))
             .collect(),
+        network: cfg.network.clone(),
     }
 }
 

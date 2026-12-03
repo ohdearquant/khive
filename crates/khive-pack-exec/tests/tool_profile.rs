@@ -114,23 +114,47 @@ impl Fixture {
         .await;
     }
 
-    /// The agent asks for the tool and the owner grants it.
+    /// The agent asks for the tool and the owner grants it. Only the macOS
+    /// run below calls it.
+    #[cfg(target_os = "macos")]
     async fn grant(&self, name: &str) {
+        self.grant_for(name, AGENT, None).await;
+    }
+
+    /// The agent asks for the tool for `actor` and the owner grants it, for
+    /// `uses` runs when given.
+    async fn grant_for(&self, name: &str, actor: &str, uses: Option<u64>) {
         let request = self
             .ok_as(
                 Some(AGENT),
                 "tool.request",
-                json!({ "tool": name, "actor": AGENT }),
+                json!({ "tool": name, "actor": actor }),
             )
             .await;
-        let granted = self
+        let mut decide = json!({ "id": request["request_id"] });
+        if let Some(uses) = uses {
+            decide["uses"] = json!(uses);
+        }
+        let granted = self.ok_as(Some(OWNER), "tool.grant", decide).await;
+        assert_eq!(granted["grant"]["status"], "granted", "{granted}");
+        assert_eq!(
+            granted["grant"]["uses_left"],
+            uses.map_or(Value::Null, |uses| json!(uses)),
+            "{granted}"
+        );
+    }
+
+    /// The uses left on the grant that decides `actor`'s use of `name`.
+    async fn uses_left(&self, name: &str, actor: &str) -> Value {
+        let checked = self
             .ok_as(
                 Some(OWNER),
-                "tool.grant",
-                json!({ "id": request["request_id"] }),
+                "tool.check",
+                json!({ "tool": name, "actor": actor }),
             )
             .await;
-        assert_eq!(granted["grant"]["status"], "granted", "{granted}");
+        assert_eq!(checked["source"], "grant", "{checked}");
+        checked["uses_left"].clone()
     }
 
     /// Only the macOS run below materializes a tree.
@@ -209,10 +233,13 @@ async fn a_profiled_tool_allowed_by_policy_and_not_by_a_grant_is_refused() {
 }
 
 #[tokio::test]
-async fn a_profiled_tool_is_refused_to_an_anonymous_caller_naming_a_granted_actor() {
+async fn an_anonymous_caller_naming_a_granted_actor_is_refused_at_the_identity_check() {
+    // The identity check holds for every token: an anonymous caller that
+    // names another actor is refused before registration and policy, so the
+    // other actor's grant neither decides the run nor loses a use.
     let f = fixture();
     f.register(PROFILED).await;
-    f.grant(PROFILED).await;
+    f.grant_for(PROFILED, AGENT, Some(1)).await;
     let error = f
         .call_as(
             None,
@@ -220,17 +247,109 @@ async fn a_profiled_tool_is_refused_to_an_anonymous_caller_naming_a_granted_acto
             json!({ "tree": "not-read-before-the-refusal", "tool": PROFILED, "actor": AGENT }),
         )
         .await
-        .expect_err("an anonymous caller does not earn the profile");
-    assert!(error.contains("tool_profile_unhonoured:"), "{error}");
-    assert!(error.contains("anonymous"), "{error}");
+        .expect_err("an anonymous caller may name only itself");
+    assert!(
+        error.contains("does not match the authenticated caller \"anonymous:local\""),
+        "{error}"
+    );
+    assert!(
+        !error.contains("tool.check("),
+        "refused before policy: {error}"
+    );
+    assert!(!error.contains("tool_profile_unhonoured"), "{error}");
     assert!(!f.root.exists(), "a refusal materializes nothing");
+    assert_eq!(f.uses_left(PROFILED, AGENT).await, 1);
+}
+
+#[tokio::test]
+async fn a_profiled_tool_is_refused_to_an_anonymous_caller_naming_itself() {
+    // A grant whose actor matches the anonymous label allows the run at the
+    // policy step, and the profile is still not given to an anonymous caller,
+    // under either of the two names it may use for itself.
+    let f = fixture();
+    f.register(PROFILED).await;
+    f.grant_for(PROFILED, "anonymous:*", Some(1)).await;
+    for actor in ["anonymous:local", "local"] {
+        let error = f
+            .call_as(
+                None,
+                "exec.run",
+                json!({ "tree": "not-read-before-the-refusal", "tool": PROFILED, "actor": actor }),
+            )
+            .await
+            .expect_err("an anonymous caller does not earn the profile");
+        assert!(
+            error.contains("tool_profile_unhonoured:"),
+            "{actor}: {error}"
+        );
+        assert!(
+            error.contains("an anonymous caller does not get"),
+            "{actor}: {error}"
+        );
+        assert!(!f.root.exists(), "a refusal materializes nothing");
+        assert_eq!(f.uses_left(PROFILED, "anonymous:local").await, 1, "{actor}");
+    }
+}
+
+#[tokio::test]
+async fn a_grant_for_the_bare_local_id_does_not_decide_an_anonymous_run() {
+    // The decision is asked under the caller's label, never under the string
+    // the request carried, so a grant written for the bare id `local` does
+    // not allow an anonymous run that names itself `local`.
+    let f = fixture();
+    f.register(PROFILED).await;
+    f.grant_for(PROFILED, "local", Some(1)).await;
+    let error = f
+        .call_as(
+            None,
+            "exec.run",
+            json!({ "tree": "not-read-before-the-refusal", "tool": PROFILED, "actor": "local" }),
+        )
+        .await
+        .expect_err("the grant names another actor");
+    assert!(
+        error.contains(&format!("tool.check(\"anonymous:local\", {PROFILED:?}) = ")),
+        "{error}"
+    );
+    assert!(!error.contains("from grant"), "{error}");
+    assert!(!error.contains("tool_profile_unhonoured"), "{error}");
+    assert!(!f.root.exists(), "a refusal materializes nothing");
+    assert_eq!(f.uses_left(PROFILED, "local").await, 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_anonymous_run_naming_its_bare_id_spends_its_grant_under_its_label() {
+    // The use is spent under the caller's label too: the grant names
+    // `anonymous:local` and the request names `local`. The spend is decided
+    // before the child starts, so the receipt shows it whatever the child
+    // then does; a spend asked under `local` finds no live grant and the run
+    // is refused instead.
+    let f = fixture();
+    f.register("sh").await;
+    f.grant_for("sh", "anonymous:local", Some(1)).await;
+    let tree = f.tree().await;
+    let run = f
+        .ok_as(
+            None,
+            "exec.run",
+            json!({
+                "tree": tree, "tool": "sh", "args": ["-c", "printf ran > marker"],
+                "actor": "local", "declared_write_paths": ["marker"],
+            }),
+        )
+        .await;
+    let receipt = &run["receipt"];
+    assert_eq!(receipt["denied"], false, "{receipt}");
+    assert_eq!(receipt["decision"]["source"], "grant", "{receipt}");
+    assert_eq!(receipt["decision"]["uses_left"], 0, "{receipt}");
 }
 
 #[tokio::test]
 async fn an_unprofiled_tool_on_the_same_host_is_not_refused_for_its_source() {
-    // Control for the two refusals above: the same policy allow and the same
-    // anonymous caller pass preflight's policy step for a tool with no
-    // profile, and the run is refused later, for its tree.
+    // Control for the profile refusals above: the same policy allow and the
+    // same anonymous caller, naming itself, pass preflight's policy step for
+    // a tool with no profile, and the run is refused later, for its tree.
     let f = fixture();
     f.register("sh").await;
     f.ok_as(
@@ -243,7 +362,7 @@ async fn an_unprofiled_tool_on_the_same_host_is_not_refused_for_its_source() {
         .call_as(
             None,
             "exec.run",
-            json!({ "tree": "intentionally-invalid-tree", "tool": "sh", "actor": AGENT }),
+            json!({ "tree": "intentionally-invalid-tree", "tool": "sh", "actor": "local" }),
         )
         .await
         .expect_err("the tree is invalid");

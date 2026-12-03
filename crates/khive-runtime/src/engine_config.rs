@@ -40,6 +40,10 @@ pub use share::{
     MAX_SHARE_FILES, MAX_SHARE_FILE_BYTES, MAX_SHARE_TOTAL_BYTES,
 };
 
+#[path = "engine_config_exec_network.rs"]
+mod exec_network;
+pub use exec_network::{is_macos_build, ExecNetworkConfig};
+
 // ---- Error type ----
 
 /// Errors produced while loading or validating a `KhiveConfig`.
@@ -1289,6 +1293,10 @@ pub struct ExecSectionConfig {
     /// (`[[exec.tool_profiles]]`). Empty by default.
     #[serde(default)]
     pub tool_profiles: Vec<ExecToolProfileConfig>,
+    /// Whether this host runs registrations that declare `network`
+    /// (`[exec.network]`). Off unless a configuration file turns it on.
+    #[serde(default)]
+    pub network: ExecNetworkConfig,
 }
 
 /// What the runs of one registered tool get on top of the sandbox every run
@@ -2495,6 +2503,7 @@ impl KhiveConfig {
                 reason: format!("must be between 1 and {MAX_EXEC_BINARY_DIGEST_TIMEOUT_S} seconds"),
             });
         }
+        self.exec.network.validate()?;
 
         if let Some(value) = self.runtime.blob_hydration_bytes {
             let min = khive_storage::MAX_BLOB_WHOLE_BYTES;

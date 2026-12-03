@@ -914,9 +914,9 @@ and tool patterns match the request and whose pin equals the row being run. It d
 exact tool name, and it does not mean an exact actor: an actor pattern such as `agent:team:*`
 matches every actor label under it.
 
-Two preflight details matter below. The check that the request's `actor` equals the caller is
-skipped for an anonymous token (`handlers.rs:1025-1031`), so an anonymous caller can name any actor
-and is decided against that actor's grants. And on the local daemon the caller is the actor label
+Two preflight details matter below. The check that the request's `actor` equals the caller was
+skipped for an anonymous token (`handlers.rs:1025-1031`), so an anonymous caller could name any actor
+and was decided against that actor's grants. And on the local daemon the caller is the actor label
 on the request frame: the connection copies the frame's `actor_id` into the request identity
 (`khive-runtime/src/daemon/connection.rs:405-450`), and any non-blank label becomes a non-anonymous
 actor (`khive-runtime/src/actor_identity.rs:18-22`). ADR-096 binds each connection to the daemon's
@@ -1004,13 +1004,13 @@ accepted by its driven arms, never by its text.
    A template ships it on only for macOS versions on which arm 59 has run every class (Scope,
    item 1).
 
-   For a non-anonymous token the request's `actor` must also equal the caller. That check exists
+   For every token the request's `actor` must also equal the caller (item 4). That check exists
    today and runs first in preflight, before registration and policy (`handlers.rs:1025-1032`); it
    keeps its position and its reason, and this amendment relies on it without moving it. A
-   `policy` or `default` allow never opens network. The anonymous condition closes the path in the
-   Context: without it, an anonymous caller naming another actor would be decided against that
-   actor's grant and run with its network. A caller-supplied actor may be removed in general later;
-   this condition is exec's own floor and does not wait for that.
+   `policy` or `default` allow never opens network. The identity check closes the path in the
+   Context, where an anonymous caller naming another actor was decided against that actor's grant;
+   the anonymous condition refuses an anonymous caller that names itself. A caller-supplied actor
+   may be removed in general later; this condition is exec's own floor and does not wait for that.
 
    A non-anonymous actor is an attributed actor, not an individually proven grant holder. On the
    local daemon a same-uid client can send the label of an actor that holds a grant, as both the
@@ -1032,10 +1032,11 @@ accepted by its driven arms, never by its text.
    item 5): `decision` as decided, `tree_out` null, no run directory, `sandbox` null (Amendment 7),
    and a `reason` that starts with `network_unhonoured:` and names the failed condition (the host
    setting, the decision source, or an anonymous caller). A stored value other than `"outbound"` is refused the
-   same way with the prefix `network_invalid:`. A non-anonymous caller whose request names another
-   actor is refused earlier by the existing identity check, with its existing reason and neither
-   prefix. Refusing is never weaker than running without network, and the reason names the real
-   cause instead of a timeout inside the tool.
+   same way with the prefix `network_invalid:`. A request whose `actor` is not the caller is refused
+   by the identity check, before registration and policy, for every token: an anonymous token may
+   name only itself, as `anonymous:local` or `local`. The anonymous condition above remains for an
+   anonymous request that names itself. Refusing is never weaker than running without network, and
+   the reason names the real cause instead of a timeout inside the tool.
 
 5. **An honoured run gets outbound rules only, under its own template.** The profile is this
    record's template with these lines appended:
@@ -1161,8 +1162,12 @@ non-anonymous caller that names itself as `actor` and holds a grant pinned to th
 46. A row carrying `network` allowed from `policy` is refused.
 47. A row carrying `network` allowed from `default` is refused.
 48. An anonymous request naming an actor that holds the grant, sent over the daemon transport with
-    no actor on the frame, is refused. Mutation control: removing
-    the anonymous condition turns this arm red and leaves 46 and 47 green.
+    no actor on the frame, is refused by the identity check with neither prefix, nothing
+    materialized and the grant's use count unchanged. An anonymous request that names itself, as
+    `anonymous:local` or as `local`, under a grant whose actor matches `anonymous:local`, is refused
+    `network_unhonoured:` naming anonymity. Mutation controls: restoring the identity check's
+    anonymous skip moves the first refusal to the policy step; removing the anonymous condition
+    turns the second red and leaves 46 and 47 green.
 49. A stored `network` value other than `"outbound"`, written through storage, is refused with
     `network_invalid:`, and the pin includes the stored value (its digest differs from the same row
     without the key).
@@ -1261,6 +1266,10 @@ three items added; acceptance arms 44, 45, 49 to 53, 56, 58, 59 and 60, with sev
 Amendment 1 item 1 for one more property, on rows that carry `network` only. A host turns networked runs on only under
 Amendment 13 as amended here. A registration that does not declare `network` is unaffected: its pin, its grants and its
 runs are unchanged byte for byte.
+
+Until the honoured run (the outbound template) is built, a run that meets every condition of Decision item 5 and whose
+staged copy matches its stored digest is refused with `network_unhonoured:` naming that the outbound profile is not in
+the build, so no row carrying `network` runs, with network or without it.
 
 ### Context
 
@@ -1964,8 +1973,17 @@ roots do, and the receipt's `rules_digest` is the record of what a run had.
     same profile without it; the rendered profile's only network rule is Amendment 16's; `superseded_keys` names
     the key. A configuration that sets it loads, and a misspelled key in an entry is refused.
 89. **Honoured.** A profiled tool allowed by policy is refused `tool_profile_unhonoured:` naming the policy, and an
-    anonymous caller naming a granted actor is refused naming anonymity, each before the tree is read and with
-    nothing materialized. Control: an unprofiled tool allowed the same way reaches the tree refusal.
+    anonymous caller naming itself, as `anonymous:local` or as `local`, under a grant whose actor matches
+    `anonymous:local` is refused naming anonymity, each before the tree is read, with nothing materialized and the
+    grant's use count unchanged. An anonymous caller naming a granted actor is refused by the identity check, before
+    policy, with neither reason and the grant's use count unchanged. A grant for the bare actor `local` does not
+    decide an anonymous run that names itself `local`: the run is refused at the policy step under
+    `anonymous:local`, and the grant keeps its use. An anonymous run naming itself `local` under a counted grant for
+    `anonymous:local` spends that grant's use. Control: an unprofiled tool allowed the same way reaches the tree
+    refusal. Mutation controls: restoring the identity check's anonymous skip moves the identity refusal to the
+    policy step; asking the decision with the request's string moves the bare-`local` refusal to the anonymous
+    condition; removing the anonymous condition moves the self-naming refusal to the tree; spending under the
+    request's string refuses the counted run as spent.
 90. **Run.** A granted run of the profiled tool writes the named file; its receipt's `tool_profile` names the tool,
     the file and a `rules_digest` equal to the one `exec.identity` reports, and its `profile_digest` differs from a
     plain tool's. The plain tool, granted the same way, cannot write the file and its receipt's `tool_profile` is
