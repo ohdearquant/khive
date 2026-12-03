@@ -208,6 +208,7 @@ fn fixture_built(
             keep,
             limits,
             tool_profiles: Vec::new(),
+            network: Default::default(),
         },
         // No embedding model: tool.register would otherwise build the default
         // embedder, which needs a model file the test host may not have.
@@ -2823,6 +2824,7 @@ fn string_refusal_fixture() -> StringRefusalFixture {
             keep: false,
             limits: ExecLimitsConfig::default(),
             tool_profiles: Vec::new(),
+            network: Default::default(),
         },
         ..RuntimeConfig::no_embeddings()
     })

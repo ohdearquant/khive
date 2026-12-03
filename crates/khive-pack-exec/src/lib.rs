@@ -14,6 +14,7 @@ mod handlers;
 mod membership;
 #[cfg(test)]
 mod membership_tests;
+mod network;
 mod pack;
 mod process_cleanup;
 mod receipts;

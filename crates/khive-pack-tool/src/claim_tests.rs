@@ -33,6 +33,7 @@ fn spec(name: &str, capabilities: &[&str]) -> RegisterSpec {
         trust: "first_party".into(),
         capabilities: capabilities.iter().map(|name| (*name).into()).collect(),
         tags: vec![],
+        declaration: None,
     }
 }
 
@@ -694,4 +695,203 @@ async fn exact_capability_lookup_finds_oldest_beyond_five_thousand() {
         .await
         .expect("count capabilities");
     assert_eq!(count, 5001);
+}
+
+const DIGEST_A: &str = "3f7a9c2e5b8d1f4a6c0e9b2d7f5a3c1e8b6d4f2a0c9e7b5d3f1a8c6e4b2d0f9a";
+const DIGEST_B: &str = "c4e2a0f8d6b4c2e0a8f6d4b2c0e8a6f4d2b0c8e6a4f2d0b8c6e4a2f0d8b6c4e2";
+
+fn shell_args(digest: Option<&str>, capabilities: &[&str]) -> Value {
+    let mut args = json!({
+        "name":"raced shell", "source":"exec:/bin/sh", "side_effect":"write",
+        "trust":"first_party", "capabilities": capabilities,
+    });
+    if let Some(digest) = digest {
+        args["network"] = json!("outbound");
+        args["executable_digest"] = json!(digest);
+    }
+    args
+}
+
+/// Two registrations of one new name, both past the name lookup before
+/// either claims; `first` claims the row and `second` loses the claim.
+///
+/// The capability a losing registration passes exists before the race, so
+/// linking it would not pass the claim seam a second time: a link written
+/// before the declaration check shows as an implements edge on the row.
+async fn claim_race(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    first: Value,
+    second: Value,
+) -> (Result<Value, RuntimeError>, Result<Value, RuntimeError>) {
+    ensure_capability(rt, token, "refused capability")
+        .await
+        .expect("capability exists before the race");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let turn = Arc::new(tokio::sync::Notify::new());
+    let winner = CLAIM_TURN.scope(
+        (None, Some(Arc::clone(&turn))),
+        BEFORE_CLAIM.scope(Arc::clone(&barrier), register(rt, token, first)),
+    );
+    let loser = CLAIM_TURN.scope(
+        (Some(turn), None),
+        BEFORE_CLAIM.scope(barrier, register(rt, token, second)),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(winner, loser)
+    })
+    .await
+    .expect("both registrations settle")
+}
+
+async fn raced_row(rt: &KhiveRuntime, token: &NamespaceToken, winner: &Value) -> Entity {
+    assert_eq!(winner["created"], true, "{winner}");
+    let id = winner["tool"]["full_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        rt.count_entities_tagged(token, Some(REGISTRY_ENTITY_KIND), Some(REGISTRY_TAG))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(capabilities_of(rt, token, id).await.unwrap().is_empty());
+    assert_eq!(
+        rt.count_entities_tagged(token, Some("concept"), Some(CAPABILITY_TAG))
+            .await
+            .unwrap(),
+        1,
+        "only the capability made before the race"
+    );
+    rt.get_entity(token, id).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_lost_claim_with_another_digest_is_refused_naming_the_winning_digest() {
+    for (won, lost) in [(DIGEST_A, DIGEST_B), (DIGEST_B, DIGEST_A)] {
+        let (rt, token) = fixture();
+        let (winner, loser) = claim_race(
+            &rt,
+            &token,
+            shell_args(Some(won), &[]),
+            shell_args(Some(lost), &["refused capability"]),
+        )
+        .await;
+        let winner = winner.unwrap();
+        let error = loser.expect_err("the losing digest is refused").to_string();
+        assert!(error.contains("executable_digest differs"), "{error}");
+        assert!(error.contains(won), "{error}");
+        let row = raced_row(&rt, &token, &winner).await;
+        let properties = row.properties.unwrap();
+        assert_eq!(properties["executable_digest"], won);
+        assert_eq!(properties["network"], "outbound");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_claim_between_networked_and_plain_follows_the_winner() {
+    // The networked registration wins: the plain one receives that row unchanged.
+    let (rt, token) = fixture();
+    let (winner, loser) = claim_race(
+        &rt,
+        &token,
+        shell_args(Some(DIGEST_A), &[]),
+        shell_args(None, &[]),
+    )
+    .await;
+    let winner = winner.unwrap();
+    let loser = loser.expect("a registration that passes no declaration takes the row");
+    assert_eq!(loser["created"], false);
+    assert_eq!(loser["updated"], false);
+    assert_eq!(loser["tool"]["full_id"], winner["tool"]["full_id"]);
+    assert_eq!(loser["tool"]["network"], "outbound");
+    let row = raced_row(&rt, &token, &winner).await;
+    assert_eq!(row.properties.unwrap()["executable_digest"], DIGEST_A);
+
+    // The plain registration wins: the networked one is refused naming network.
+    let (rt, token) = fixture();
+    let (winner, loser) = claim_race(
+        &rt,
+        &token,
+        shell_args(None, &[]),
+        shell_args(Some(DIGEST_A), &["refused capability"]),
+    )
+    .await;
+    let winner = winner.unwrap();
+    let error = loser
+        .expect_err("a networked registration cannot add network")
+        .to_string();
+    assert!(error.contains("network differs"), "{error}");
+    assert!(error.contains("which has no network"), "{error}");
+    let row = raced_row(&rt, &token, &winner).await;
+    let properties = row.properties.unwrap();
+    assert!(properties.get("network").is_none());
+    assert!(properties.get("executable_digest").is_none());
+}
+
+#[tokio::test]
+async fn a_refused_declaration_links_no_capability_and_a_matching_one_links_its_own() {
+    let (rt, token) = fixture();
+    let first = register(&rt, &token, shell_args(Some(DIGEST_A), &[]))
+        .await
+        .unwrap();
+    let id = first["tool"]["full_id"].as_str().unwrap().parse().unwrap();
+    let before = rt.get_entity(&token, id).await.unwrap();
+    let error = register(
+        &rt,
+        &token,
+        shell_args(Some(DIGEST_B), &["refused capability"]),
+    )
+    .await
+    .expect_err("another digest is refused");
+    assert!(
+        error.to_string().contains("executable_digest differs"),
+        "{error}"
+    );
+    assert!(capabilities_of(&rt, &token, id).await.unwrap().is_empty());
+    assert_eq!(
+        rt.count_entities_tagged(&token, Some("concept"), Some(CAPABILITY_TAG))
+            .await
+            .unwrap(),
+        0
+    );
+    let after = rt.get_entity(&token, id).await.unwrap();
+    assert_eq!(after.version, before.version);
+
+    // A row without network: a networked registration on its name is refused
+    // before the capability it passes is linked.
+    let plain = register(
+        &rt,
+        &token,
+        json!({"name":"plain shell", "source":"exec:/bin/sh", "side_effect":"write"}),
+    )
+    .await
+    .unwrap();
+    let plain_id = plain["tool"]["full_id"].as_str().unwrap().parse().unwrap();
+    let mut networked = shell_args(Some(DIGEST_A), &["refused capability 2"]);
+    networked["name"] = json!("plain shell");
+    let error = register(&rt, &token, networked)
+        .await
+        .expect_err("network cannot be added to a row without it");
+    assert!(error.to_string().contains("network differs"), "{error}");
+    assert!(capabilities_of(&rt, &token, plain_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        rt.count_entities_tagged(&token, Some("concept"), Some(CAPABILITY_TAG))
+            .await
+            .unwrap(),
+        0
+    );
+
+    let linked = register(
+        &rt,
+        &token,
+        shell_args(Some(DIGEST_A), &["matching capability"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(linked["created"], false);
+    let capabilities = capabilities_of(&rt, &token, id).await.unwrap();
+    assert_eq!(capabilities.len(), 1);
+    assert_eq!(capabilities[0]["name"], "matching capability");
 }

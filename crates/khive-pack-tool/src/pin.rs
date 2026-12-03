@@ -8,19 +8,33 @@ use uuid::Uuid;
 
 use crate::vocab::REGISTRY_ENTITY_KIND;
 
-/// Only these four properties affect a grant's definition pin. Missing
-/// properties are represented explicitly as JSON null, like tool.describe.
+/// The execution declarations that join a grant's definition pin only when
+/// the row carries them (ADR-181 Amendment 13 item 2, Amendment 14 item 1).
+pub(crate) const PINNED_DECLARATIONS: [&str; 2] = ["network", "executable_digest"];
+
+/// Four properties always affect a grant's definition pin, and a missing one
+/// is represented explicitly as JSON null, like tool.describe. The execution
+/// declarations are the exception: each joins the pin with its stored value,
+/// whatever that value is, only when the row carries the key. A row without
+/// them keeps the pinned bytes it had before they existed, and so keeps its
+/// grants; a row that gains one by any path has a different digest.
 pub fn registry_policy_inputs(entity: &Entity) -> Value {
     policy_inputs(entity.properties.as_ref().unwrap_or(&Value::Null))
 }
 
 fn policy_inputs(properties: &Value) -> Value {
-    json!({
+    let mut inputs = json!({
         "source": properties.get("source").unwrap_or(&Value::Null),
         "side_effect": properties.get("side_effect").unwrap_or(&Value::Null),
         "trust": properties.get("trust").unwrap_or(&Value::Null),
         "schema": properties.get("schema").unwrap_or(&Value::Null),
-    })
+    });
+    for key in PINNED_DECLARATIONS {
+        if let Some(value) = properties.get(key) {
+            inputs[key] = value.clone();
+        }
+    }
+    inputs
 }
 
 /// A registry row identity and the digest of the exact canonical policy-input

@@ -50,6 +50,13 @@ tokio::task_local! {
         std::sync::Arc<tokio::sync::Barrier>,
         std::sync::Arc<tokio::sync::Notify>,
     );
+    /// Orders registrations held at the claim seam: a registration with the
+    /// first notice waits for it before it claims, and one with the second
+    /// gives it after its own claim, so a chosen caller claims first.
+    static CLAIM_TURN: (
+        Option<std::sync::Arc<tokio::sync::Notify>>,
+        Option<std::sync::Arc<tokio::sync::Notify>>,
+    );
 }
 
 #[cfg(test)]
@@ -165,6 +172,8 @@ fn summary(e: &Entity) -> Value {
         "source": prop_str(&props, "source"),
         "side_effect": prop_str(&props, "side_effect"),
         "trust": prop_str(&props, "trust"),
+        "network": props.get("network").cloned().unwrap_or(Value::Null),
+        "executable_digest": props.get("executable_digest").cloned().unwrap_or(Value::Null),
         "tags": e.tags,
     })
 }
@@ -447,6 +456,162 @@ struct RegisterSpec {
     trust: String,
     capabilities: Vec<String>,
     tags: Vec<String>,
+    declaration: Option<Declaration>,
+}
+
+/// A networked registration's two declarations (ADR-181 Amendments 13 and 14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Declaration {
+    network: String,
+    executable_digest: String,
+}
+
+const OUTBOUND: &str = "outbound";
+
+/// 64 lowercase hexadecimal characters: the form of a receipt's
+/// `tool_binary_digest`.
+fn is_digest_text(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn refuse_declaration(message: String) -> Result<Option<Declaration>, RuntimeError> {
+    Err(RuntimeError::InvalidInput(message))
+}
+
+/// Reads `network` and `executable_digest` from a registration request. A
+/// passed key counts even when its value is null. Either one without the
+/// other is refused, and so is any value but `"outbound"` and 64 lowercase
+/// hexadecimal characters.
+fn passed_declaration(
+    network: Option<&Value>,
+    executable_digest: Option<&Value>,
+) -> Result<Option<Declaration>, RuntimeError> {
+    use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
+
+    let network = match (network, executable_digest) {
+        (None, None) => return Ok(None),
+        (None, Some(_)) => {
+            return refuse_declaration(
+                "executable_digest is accepted only with network: \"outbound\"".into(),
+            )
+        }
+        (Some(network), _) => network,
+    };
+    if network.as_str() != Some(OUTBOUND) {
+        let rendered = network.to_string();
+        let shown = mask_for_redaction_surface(RedactionSurface::GateProbe, &rendered);
+        return refuse_declaration(format!("network must be \"outbound\"; got {shown}"));
+    }
+    let Some(digest) = executable_digest else {
+        return refuse_declaration(
+            "network requires executable_digest, the BLAKE3 digest of the registered file as 64 lowercase hexadecimal characters".into(),
+        );
+    };
+    match digest.as_str() {
+        Some(text) if is_digest_text(text) => Ok(Some(Declaration {
+            network: OUTBOUND.into(),
+            executable_digest: text.into(),
+        })),
+        Some(text) => {
+            let count = text.chars().count();
+            let why = if count == 64 {
+                "a character outside 0-9 and a-f".to_string()
+            } else {
+                format!("{count} characters")
+            };
+            refuse_declaration(format!(
+                "executable_digest must be 64 lowercase hexadecimal characters; got {why}"
+            ))
+        }
+        None => refuse_declaration(format!(
+            "executable_digest must be a string of 64 lowercase hexadecimal characters; got {}",
+            json_kind(digest)
+        )),
+    }
+}
+
+/// A declaration is accepted only on an `exec:` registration.
+fn declaration_source(source: Option<&str>) -> Result<(), RuntimeError> {
+    use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
+
+    match source {
+        Some(source) if source.starts_with("exec:") => Ok(()),
+        Some(source) => Err(RuntimeError::InvalidInput(format!(
+            "network is accepted only on an exec: source; the source is {:?}",
+            mask_for_redaction_surface(RedactionSurface::GateProbe, source)
+        ))),
+        None => Err(RuntimeError::InvalidInput(
+            "network is accepted only on an exec: source; the registration has no source".into(),
+        )),
+    }
+}
+
+/// On an existing row a passed declaration must equal the stored one, an
+/// absent stored key counting as a value (ADR-181 Amendment 14 item 2). It
+/// runs on every return of an existing row, before any write or capability
+/// link.
+fn compare_declaration(existing: &Entity, passed: &Declaration) -> Result<(), RuntimeError> {
+    use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
+
+    let stored = |key: &str| {
+        existing
+            .properties
+            .as_ref()
+            .and_then(|properties| properties.get(key))
+    };
+    for (key, value) in [
+        ("network", passed.network.as_str()),
+        ("executable_digest", passed.executable_digest.as_str()),
+    ] {
+        match stored(key) {
+            Some(Value::String(text)) if text == value => {}
+            None => {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "{key} differs from the stored registration {:?}, which has no {key}; a networked registration is a new name",
+                    existing.name
+                )))
+            }
+            Some(other) => {
+                let rendered = other.to_string();
+                return Err(RuntimeError::InvalidInput(format!(
+                    "{key} differs from the stored registration {:?}: the stored {key} is {}",
+                    existing.name,
+                    mask_for_redaction_surface(RedactionSurface::GateProbe, &rendered)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks a passed declaration against a row that already holds the name,
+/// whether it was found or another registration claimed it first. It runs
+/// before any write, patch or capability link of this registration.
+fn existing_declaration(spec: &RegisterSpec, existing: &Entity) -> Result<(), RuntimeError> {
+    let Some(declaration) = &spec.declaration else {
+        return Ok(());
+    };
+    let stored_source = existing
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.get("source"))
+        .and_then(Value::as_str);
+    declaration_source(spec.source.as_deref().or(stored_source))?;
+    compare_declaration(existing, declaration)
 }
 
 fn registration_changed_event(
@@ -672,6 +837,7 @@ async fn register_with_updates(
 
     let (mut entity, created) = match find_by_name(rt, token, &spec.name).await? {
         Some(existing) => {
+            existing_declaration(&spec, &existing)?;
             #[cfg(test)]
             if let Ok((ready, resume)) = BEFORE_REGISTRATION_REINDEX.try_with(Clone::clone) {
                 ready.wait().await;
@@ -698,6 +864,9 @@ async fn register_with_updates(
                     spec.name
                 )));
             }
+            if spec.declaration.is_some() {
+                declaration_source(spec.source.as_deref())?;
+            }
             #[cfg(test)]
             pause_before_claim().await;
             let mut props = serde_json::Map::new();
@@ -710,6 +879,13 @@ async fn register_with_updates(
             if let Some(schema) = &spec.schema {
                 props.insert("schema".into(), schema.clone());
             }
+            if let Some(declaration) = &spec.declaration {
+                props.insert("network".into(), json!(declaration.network));
+                props.insert(
+                    "executable_digest".into(),
+                    json!(declaration.executable_digest),
+                );
+            }
             let mut tags = vec![REGISTRY_TAG.to_string(), spec.kind.clone()];
             for t in &spec.tags {
                 if !tags.contains(t) {
@@ -717,6 +893,10 @@ async fn register_with_updates(
                 }
             }
             let id = derived_registry_id("object", token.namespace().as_str(), &spec.name);
+            #[cfg(test)]
+            if let Ok((Some(turn), _)) = CLAIM_TURN.try_with(Clone::clone) {
+                turn.notified().await;
+            }
             let (entity, created) = rt
                 .claim_entity_if_absent(
                     token,
@@ -733,8 +913,15 @@ async fn register_with_updates(
                 )
                 .await?;
             #[cfg(test)]
+            if let Ok((_, Some(next))) = CLAIM_TURN.try_with(Clone::clone) {
+                next.notify_one();
+            }
+            #[cfg(test)]
             if let Ok(barrier) = AFTER_CLAIM.try_with(std::sync::Arc::clone) {
                 barrier.wait().await;
+            }
+            if !created {
+                existing_declaration(&spec, &entity)?;
             }
             (entity, created)
         }
@@ -813,6 +1000,7 @@ pub(crate) async fn register(
         trust: opt_str(&params, "trust")?.unwrap_or_else(|| "external".into()),
         capabilities: opt_str_list(&params, "capabilities")?,
         tags: opt_str_list(&params, "tags")?,
+        declaration: passed_declaration(params.get("network"), params.get("executable_digest"))?,
     };
     let given = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
     let supplied = SuppliedFields {
@@ -877,6 +1065,7 @@ pub(crate) async fn ingest(
                     trust: trust.clone().unwrap_or_else(|| "first_party".into()),
                     capabilities: vec![pack.clone()],
                     tags: vec![pack],
+                    declaration: None,
                 };
                 let (_, created, _) = register_one(rt, token, spec).await?;
                 if created {
@@ -916,6 +1105,7 @@ pub(crate) async fn ingest(
                     trust: trust.clone().unwrap_or_else(|| "external".into()),
                     capabilities: opt_str_list(&tool, "capabilities")?,
                     tags: vec![format!("mcp:{server}")],
+                    declaration: None,
                 };
                 let (_, created, _) = register_one(rt, token, spec).await?;
                 if created {

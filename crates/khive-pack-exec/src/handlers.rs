@@ -37,6 +37,7 @@ use crate::changes;
 #[cfg(unix)]
 use crate::group_child::GroupChild;
 use crate::membership::{MembershipWork, SuppliedRefs};
+use crate::network;
 use crate::process_cleanup::{ProcessCleanup, TreeQuiescence};
 use crate::receipts;
 use crate::sandbox::{self, check_binary, render_profile_for_tool, Resolved, ToolProfile};
@@ -44,6 +45,10 @@ use crate::tree::{self, digest_hex, Change, TreeEntry};
 
 const MAX_RUN_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TOOL_BINARY_BYTES: u64 = MAX_RUN_INPUT_BYTES;
+
+#[cfg(unix)]
+#[path = "staging.rs"]
+pub(crate) mod staging;
 #[cfg(unix)]
 const OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
 
@@ -453,6 +458,7 @@ pub async fn events(
 
 pub fn identity(cfg: &Resolved) -> Value {
     let cache_roots = sandbox::current_cache_roots(&cfg.cache_roots);
+    let network = network::identity(cfg);
     let roots: Vec<String> = cfg
         .read_roots
         .iter()
@@ -478,6 +484,12 @@ pub fn identity(cfg: &Resolved) -> Value {
         "keep": cfg.keep,
         "limits": cfg.limits.to_json(),
         "digest": "blake3-hex",
+        "network_enabled": network["network_enabled"],
+        "network_os_builds": network["network_os_builds"],
+        "os_build": network["os_build"],
+        "network_os_build_listed": network["network_os_build_listed"],
+        "network_loopback_addresses": network["network_loopback_addresses"],
+        "network_loopback_measured": network["network_loopback_measured"],
     })
 }
 
@@ -806,10 +818,13 @@ impl std::fmt::Display for BinaryDigestError {
     }
 }
 
+/// Counters of digest reads, one per registered path a test watches. A list,
+/// so tests that run at once each keep their own.
 #[cfg(test)]
-static HASH_PROBE: std::sync::Mutex<
-    Option<(PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
-> = std::sync::Mutex::new(None);
+type HashProbe = (PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+static HASH_PROBE: std::sync::Mutex<Vec<HashProbe>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 type DigestStall = (
@@ -851,7 +866,7 @@ fn hash_tool_binary(
     progress: &BinaryDigestProgress,
 ) -> Result<String, BinaryDigestError> {
     #[cfg(test)]
-    if let Some((target, count)) = HASH_PROBE.lock().unwrap().as_ref() {
+    for (target, count) in HASH_PROBE.lock().unwrap().iter() {
         if target == path {
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1194,9 +1209,14 @@ async fn preflight(
     req: &Request,
     receipt: &mut Receipt,
 ) -> Result<Ready, String> {
-    // Identity: the actor parameter must be the authenticated caller.
+    // Identity: the actor parameter must be the authenticated caller, for
+    // every token. An anonymous token may name only itself, by its label or
+    // by its bare id, and everything after this point is decided under its
+    // label, never under the string the request carried.
     let caller = actor_label(token);
-    if !token.actor().is_anonymous() && caller != req.actor {
+    let names_itself =
+        req.actor == caller || (token.actor().is_anonymous() && req.actor == token.actor().id);
+    if !names_itself {
         return Err(format!(
             "actor {:?} does not match the authenticated caller {caller:?}",
             req.actor
@@ -1214,7 +1234,7 @@ async fn preflight(
         .chain(req.args.iter().cloned())
         .collect();
     // Policy.
-    let decision = preflight_policy(rt, token, &req.actor, &entity)
+    let decision = preflight_policy(rt, token, &caller, &entity)
         .await
         .map_err(|e| format!("policy evaluation failed: {e}"))?;
     let decision_json = json!({
@@ -1226,8 +1246,21 @@ async fn preflight(
     if decision.decision != "allow" {
         return Err(format!(
             "tool.check({:?}, {:?}) = {} from {}",
-            req.actor, entity.name, decision.decision, decision.source
+            caller, entity.name, decision.decision, decision.source
         ));
+    }
+    // A row that declares network runs only when every condition of
+    // ADR-181 Amendment 14 item 5 holds. They are read here, after the policy
+    // refusal and before the binary is read, so a denied or asked run reads
+    // none of them.
+    let networked = network::declared(entity.properties.as_ref());
+    if networked {
+        network::check(
+            cfg,
+            entity.properties.as_ref(),
+            &decision.source,
+            token.actor().is_anonymous(),
+        )?;
     }
     let tool_profile = honoured_tool_profile(
         cfg,
@@ -1239,6 +1272,27 @@ async fn preflight(
     if !(1..=maximum_digest_timeout).contains(&cfg.binary_digest_timeout_s) {
         return Err(format!(
             "binary_digest_timeout_s is outside the configured 1..={maximum_digest_timeout} second range"
+        ));
+    }
+    if networked {
+        #[cfg(unix)]
+        {
+            let executable =
+                networked_executable(cfg, receipt, &registered, &binary, &entity).await?;
+            // Until the outbound profile is built, a run that meets every
+            // condition and whose executable matches its digest is still
+            // refused, so no row carrying network runs (ADR-181 Amendment 14).
+            // The staging directory goes with `executable`.
+            receipt.refusal_detail = json!({
+                "executable": executable.path.to_string_lossy(),
+                "executable_digest": executable.digest,
+            });
+            return Err(network::interim_refusal());
+        }
+        #[cfg(not(unix))]
+        return Err(format!(
+            "{} this host cannot stage the executable of a networked run",
+            network::UNHONOURED
         ));
     }
     let budget = BinaryDigestBudget {
@@ -1301,7 +1355,7 @@ async fn preflight(
             rt,
             token.namespace().as_str(),
             grant_id,
-            &req.actor,
+            &caller,
             &entity.name,
             Some(&pin),
             None,
@@ -1334,6 +1388,48 @@ async fn preflight(
         scope,
         input_sizes,
     })
+}
+
+/// A networked row's executable (ADR-181 Amendment 14 item 1): a copy staged
+/// for this run, or the registered path on the root snapshot, digested under
+/// one budget and compared with the stored `executable_digest` before the tree
+/// is loaded. Every condition of item 5 holds when this runs, so the stored
+/// digest is well formed.
+#[cfg(unix)]
+async fn networked_executable(
+    cfg: &Resolved,
+    receipt: &mut Receipt,
+    registered: &str,
+    canonical: &Path,
+    entity: &khive_storage::Entity,
+) -> Result<staging::Executable, String> {
+    let stored = entity
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.get("executable_digest"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let timeout = Duration::from_secs(cfg.binary_digest_timeout_s);
+    match staging::prepare(cfg, &receipt.id, registered, canonical, timeout).await {
+        Ok(executable) if executable.digest == stored => Ok(executable),
+        Ok(executable) => {
+            receipt.refusal_detail = json!({
+                "stored_executable_digest": stored,
+                "executable_digest": executable.digest,
+            });
+            Err(format!(
+                "{} the executable {registered:?} does not match its executable_digest: the stored digest is {stored} and the bytes this run would execute have {}",
+                network::UNHONOURED,
+                executable.digest
+            ))
+        }
+        Err(staging::Refusal::Digest(error)) => {
+            receipt.refusal_code = error.kind.code();
+            receipt.refusal_detail = error.detail();
+            Err(error.to_string())
+        }
+        Err(staging::Refusal::Staging(reason)) => Err(format!("{} {reason}", network::UNHONOURED)),
+    }
 }
 
 /// The tool profile a run gets, or the reason it is refused. A tool with no
@@ -2365,6 +2461,10 @@ mod grant_pin_tests;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "capture_run_tests.rs"]
 mod capture_run_tests;
+
+#[cfg(all(test, unix))]
+#[path = "network_tests.rs"]
+mod network_tests;
 
 #[cfg(all(test, unix))]
 #[path = "handlers/tests.rs"]

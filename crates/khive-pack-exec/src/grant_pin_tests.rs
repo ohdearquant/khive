@@ -25,11 +25,17 @@ impl Fixture {
     }
 
     fn with_digest_timeout(binary_digest_timeout_s: Option<u64>) -> Self {
+        Self::build(binary_digest_timeout_s, None)
+    }
+
+    /// A fixture whose runtime authorizes every token as `actor_id`, or as
+    /// the anonymous actor when it is `None`.
+    fn build(binary_digest_timeout_s: Option<u64>, actor_id: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("exec-root");
         let runtime = KhiveRuntime::new(RuntimeConfig {
             db_path: None,
-            actor_id: None,
+            actor_id: actor_id.map(str::to_string),
             exec: khive_runtime::engine_config::ExecSectionConfig {
                 root: Some(root.to_string_lossy().into_owned()),
                 binary_digest_timeout_s,
@@ -41,7 +47,7 @@ impl Fixture {
         let token = runtime
             .authorize(Namespace::parse("local").unwrap())
             .unwrap();
-        assert!(token.actor().is_anonymous());
+        assert_eq!(token.actor().is_anonymous(), actor_id.is_none());
         let mut builder = VerbRegistryBuilder::new();
         builder.register(KgPack::new(runtime.clone()));
         builder.register(BlobPack::new(runtime.clone()));
@@ -64,6 +70,19 @@ impl Fixture {
             .dispatch(verb, args)
             .await
             .unwrap_or_else(|error| panic!("{verb}: {error}"))
+    }
+
+    /// exec.run as the caller `agent:pin`, the actor every run here names.
+    async fn run_as_pin(&self, args: Value) -> Result<Value, String> {
+        let identity = khive_runtime::RequestIdentity {
+            namespace: "local".into(),
+            actor_id: Some("agent:pin".into()),
+            ..Default::default()
+        };
+        self.registry
+            .dispatch_with_identity("exec.run", args, Some(identity))
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn register_and_grant(&self) -> (khive_storage::Entity, Value) {
@@ -93,16 +112,11 @@ impl Fixture {
 
     async fn run_to_preflight_receipt(&self, expected_source: &str) -> Value {
         let error = self
-            .registry
-            .dispatch(
-                "exec.run",
-                json!({
-                    "tool":"pin-shell", "actor":"agent:pin", "tree":"intentionally-invalid-tree"
-                }),
-            )
+            .run_as_pin(json!({
+                "tool":"pin-shell", "actor":"agent:pin", "tree":"intentionally-invalid-tree"
+            }))
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         if expected_source == "grant" {
             assert!(
                 error.contains("tree:"),
@@ -240,7 +254,10 @@ async fn denied_tool_never_starts_binary_digest() {
     std::fs::write(&binary, b"registered tool").unwrap();
     let canonical = std::fs::canonicalize(&binary).unwrap();
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    *HASH_PROBE.lock().unwrap() = Some((canonical, attempts.clone()));
+    HASH_PROBE
+        .lock()
+        .unwrap()
+        .push((canonical.clone(), attempts.clone()));
     f.call(
         "tool.register",
         json!({
@@ -251,16 +268,14 @@ async fn denied_tool_never_starts_binary_digest() {
     )
     .await;
     let error = f
-        .registry
-        .dispatch(
-            "exec.run",
-            json!({"tool":"digest-probe", "actor":"agent:pin", "tree":"invalid-tree"}),
-        )
+        .run_as_pin(json!({"tool":"digest-probe", "actor":"agent:pin", "tree":"invalid-tree"}))
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
     let observed = attempts.load(std::sync::atomic::Ordering::SeqCst);
-    *HASH_PROBE.lock().unwrap() = None;
+    HASH_PROBE
+        .lock()
+        .unwrap()
+        .retain(|(target, _)| *target != canonical);
     assert!(error.contains("= ask from default"), "{error}");
     assert_eq!(observed, 0, "a denied tool triggered a binary digest read");
 }
@@ -295,8 +310,7 @@ async fn stalled_digest_refuses_at_deadline_without_publishing_a_digest() {
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(2),
-        f.registry.dispatch(
-            "exec.run",
+        f.run_as_pin(
             json!({"tool":"slow-digest-tool", "actor":"agent:pin", "tree":"invalid-tree"}),
         ),
     )
@@ -405,7 +419,9 @@ async fn exec_preflight_validates_the_snapshot_that_selected_its_binary() {
 
 #[tokio::test]
 async fn visible_registration_legacy_grant_still_refuses_at_execution_preflight() {
-    let f = Fixture::new();
+    // Every token here is `agent:pin`, the actor the run names, so the run
+    // passes the identity check and is decided by policy.
+    let f = Fixture::build(None, Some("agent:pin"));
     let owner = f.runtime.authorize(Namespace::parse("b").unwrap()).unwrap();
     let caller = f
         .runtime
@@ -480,5 +496,84 @@ async fn visible_registration_legacy_grant_still_refuses_at_execution_preflight(
         assert_eq!(receipt["decision"]["decision"], "ask");
         assert_eq!(receipt["decision"]["source"], "default");
         assert!(!f.root.exists(), "preflight must not materialize a run");
+    }
+}
+
+#[tokio::test]
+async fn a_declaration_written_under_an_active_grant_is_refused_until_granted_again() {
+    // The BLAKE3 digest of the registered file, computed independently here.
+    let digest = blake3::hash(&std::fs::read("/bin/sh").unwrap())
+        .to_hex()
+        .to_string();
+    // Both keys in one storage write, as a networked row carries them, and
+    // each key alone.
+    let cases = [
+        (
+            "both",
+            vec![
+                ("network", json!("outbound")),
+                ("executable_digest", json!(digest)),
+            ],
+        ),
+        ("network", vec![("network", json!("outbound"))]),
+        (
+            "executable_digest",
+            vec![("executable_digest", json!(digest))],
+        ),
+    ];
+    for (key, writes) in cases {
+        let f = Fixture::new();
+        let (entity, grant) = f.register_and_grant().await;
+        f.run_to_preflight_receipt("grant").await;
+        let mut properties = entity.properties.clone().unwrap();
+        for (name, value) in writes {
+            properties[name] = value;
+        }
+        let mut writer = f.runtime.sql().writer().await.unwrap();
+        assert_eq!(
+            writer
+                .execute(SqlStatement {
+                    sql: "UPDATE entities SET version = version + 1, properties = ?1 WHERE id = ?2"
+                        .into(),
+                    params: vec![
+                        SqlValue::Json(properties),
+                        SqlValue::Text(entity.id.to_string()),
+                    ],
+                    label: Some("test_declaration_written_by_storage".into()),
+                })
+                .await
+                .unwrap(),
+            1
+        );
+        drop(writer);
+        f.run_to_preflight_receipt("default").await;
+
+        let request = f
+            .call(
+                "tool.request",
+                json!({"tool":"pin-shell", "actor":"agent:pin"}),
+            )
+            .await;
+        let regrant = f
+            .call("tool.grant", json!({"id":request["request_id"]}))
+            .await["grant"]
+            .clone();
+        assert_ne!(
+            regrant["definition_digest"], grant["definition_digest"],
+            "{key}"
+        );
+        let check = f
+            .call(
+                "tool.check",
+                json!({"tool":"pin-shell", "actor":"agent:pin"}),
+            )
+            .await;
+        assert_eq!(check["decision"], "allow", "{key}: {check}");
+        assert_eq!(check["source"], "grant", "{key}: {check}");
+        assert_eq!(check["grant_id"], regrant["id"], "{key}: {check}");
+        if key == "executable_digest" {
+            // A row without network reads no network condition at preflight.
+            f.run_to_preflight_receipt("grant").await;
+        }
     }
 }
