@@ -179,6 +179,25 @@ async fn sync_does_not_reuse_crashed_fixed_temp_name() {
 }
 
 #[tokio::test]
+async fn sync_reports_every_entity_it_wrote_without_a_vector() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let db_path = repo.join("working.db");
+    let entities = [
+        r#"{"id":"11111111-1111-1111-1111-111111111111","kind":"concept","name":"A"}"#,
+        r#"{"id":"22222222-2222-2222-2222-222222222222","kind":"concept","name":"B"}"#,
+    ]
+    .join("\n");
+    write_repo(repo, &entities, "");
+
+    let report = run_sync(repo, &db_path, "test-ns").await.unwrap();
+    assert_eq!(report.entities, 2);
+    assert_eq!(report.entities_without_vectors, 2);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["entities_without_vectors"], 2, "{json}");
+}
+
+#[tokio::test]
 async fn sync_accepts_registered_resource_kind_and_degrades_unknown_kind() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();

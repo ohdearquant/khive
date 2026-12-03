@@ -260,3 +260,91 @@ async fn public_forwarders_refuse_oversized_events_socket_before_recovery() {
         .expect("the same launch configuration remains valid with the memory override");
     assert_eq!(launch_fixture_files(&root), before);
 }
+
+/// A pack list that omits a pack's declared dependency is refused to the
+/// client before any recovery, naming the pack and the dependency it lacks;
+/// the same launch with that dependency added passes the preflight.
+#[tokio::test(start_paused = true)]
+async fn public_forwarders_name_a_missing_pack_dependency_before_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    if isolated_launch_environment() {
+        return;
+    }
+    let _cleanup = super::test_harness::RecoveryTestGuard::new();
+    reset_counters();
+    let directory = tempfile::Builder::new()
+        .prefix("launch-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main.db");
+    let config = root.join("khive.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "engines = []\n[runtime]\npacks = [\"kg\"]\n\n[[backends]]\nname = \"main\"\nkind = \"sqlite\"\npath = {main:?}\n"
+        ),
+    )
+    .unwrap();
+    let marker = root.join("supervisor");
+    // If preflight is removed, this claim and the earlier caller deadline
+    // produce a bounded refusal without reaching the real process launcher.
+    std::fs::write(&marker, "example.preflight\n0\n10\n").unwrap();
+    for (name, path) in [
+        ("KHIVE_CONFIG", config.clone()),
+        ("KHIVE_SOCKET", root.join("daemon.sock")),
+        ("KHIVE_PID", root.join("daemon.pid")),
+        ("KHIVE_LOCK", root.join("boot.lock")),
+        ("KHIVE_RECOVERER_LOCK", root.join("recoverer.lock")),
+        ("KHIVE_SUPERVISOR_MARKER", marker.clone()),
+    ] {
+        std::env::set_var(name, path);
+    }
+    let before = launch_fixture_files(&root);
+    let frame = DaemonRequestFrame {
+        ops: "stats()".into(),
+        namespace: "local".into(),
+        config_id: "missing-pack-dependency".into(),
+        protocol_version: PROTOCOL_VERSION,
+        ..Default::default()
+    };
+    // The operation pack takes its slot terms from forms.
+    let missing = vec!["kg".to_owned(), "operation".to_owned()];
+    for strict in ["0", "1"] {
+        std::env::set_var("KHIVE_DAEMON_STRICT", strict);
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            khive_storage::scope_request_read_deadline(
+                Duration::from_millis(250),
+                forward_or_spawn_with_config_and_packs(&frame, Some(&config), None, Some(&missing)),
+            ),
+        )
+        .await
+        .expect("public forwarding settles within its deadline")
+        .expect("preflight refusal cannot fall back locally")
+        .expect_err("a pack list missing a dependency must be refused");
+        let data = error.data.as_ref().expect("structured preflight refusal");
+        assert_eq!(data["reason"], "daemon_launch_preflight");
+        assert_eq!(data["domain_disposition"], "not_committed");
+        assert!(
+            error
+                .message
+                .contains("pack \"operation\" requires \"forms\""),
+            "{error}"
+        );
+        assert_eq!(tokio::time::Instant::now(), started, "no recovery wait");
+        assert_eq!(SPAWN_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(KILL_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(SIGTERM_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(launch_fixture_files(&root), before);
+    }
+    let complete = vec!["kg".to_owned(), "forms".to_owned(), "operation".to_owned()];
+    super::launch::preflight_daemon_launch(Some(&config), Some(":memory:"), Some(&complete))
+        .expect("the same launch with the named dependency added passes the preflight");
+    assert_eq!(launch_fixture_files(&root), before);
+}

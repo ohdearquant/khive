@@ -20,7 +20,8 @@ mod sub_handlers;
 mod tests;
 
 pub(crate) use common::{
-    ann_overfetch_max_rounds, validate_memory_type, DEFAULT_DECAY_EPISODIC, DEFAULT_DECAY_SEMANTIC,
-    DEFAULT_SALIENCE_EPISODIC, DEFAULT_SALIENCE_SEMANTIC,
+    ann_overfetch_max_rounds, apply_requested_fusion_strategy, validate_memory_type,
+    DEFAULT_DECAY_EPISODIC, DEFAULT_DECAY_SEMANTIC, DEFAULT_SALIENCE_EPISODIC,
+    DEFAULT_SALIENCE_SEMANTIC,
 };
 pub use common::{recall_text_terms, TextSnippetPolicy};

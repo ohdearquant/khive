@@ -66,7 +66,7 @@ pub use event::{
     AggregateRef, ApplyResult, Event, EventBuilder, EventKind, EventOutcome, EventPayload,
     EventSink, ProposalAppliedPayload, ProposalDecision, ProposalReviewedPayload,
     ProposalWithdrawnPayload, RerankExecutedPayload, RerankerKind, ToolCheckDecidedPayload,
-    ToolRegistrationChangedPayload, ToolSourceCorrectedPayload,
+    ToolRegistrationChangedPayload, ToolRegistrationRestoredPayload, ToolSourceCorrectedPayload,
 };
 #[cfg(feature = "serde")]
 pub use event::{

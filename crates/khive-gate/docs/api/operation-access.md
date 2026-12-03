@@ -165,6 +165,10 @@ Revision `domain-effects-v42` classifies `tool.correct_source` as `Write`: it
 replaces one registry row's source and retires that name's exact `allow`
 policies in one transaction.
 
+Revision `domain-effects-v43` classifies `tool.restore` as `Write`: it clears
+one registry row's deletion marker and ends the unpinned grants on its name in
+one transaction.
+
 | Exact name                        | Access | Surface    | Registration                                                                                            |
 | --------------------------------- | ------ | ---------- | ------------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs#L101)                              |
@@ -404,6 +408,7 @@ policies in one transaction.
 | `tool.register`                   | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L123)                              |
 | `tool.request`                    | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L193)                              |
 | `tool.requests`                   | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L241)                              |
+| `tool.restore`                    | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L191)                              |
 | `tool.revoke`                     | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L230)                              |
 | `tool.suggest`                    | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L154)                              |
 | `tool.unregister`                 | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L172)                              |

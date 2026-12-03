@@ -272,49 +272,136 @@ async fn three_scalar_positive_baseline_and_namespace_isolation() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn short_two_distinct() {
     qualify("北京", &[A_BASE], &[]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn short_single() {
     qualify("京", &[A_BASE, A_SINGLE], &[]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn short_repeated() {
     qualify("人人", &[A_REPEAT], &[]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: a CJK compatibility ideograph is not folded to its unified form, so the compatibility and unified spellings do not match"]
 async fn compatibility_forward() {
     qualify("北京城", &[A_BASE, A_COMPAT], &[]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: a CJK compatibility ideograph is not folded to its unified form, so the compatibility and unified spellings do not match"]
 async fn compatibility_reverse() {
     qualify("\u{F963}京城", &[A_BASE, A_COMPAT], &[]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn no_simplified_traditional_conversion() {
     qualify("台北", &[A_SIMPL], &[A_TRAD]).await;
 }
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-#[ignore = "#1113: the trigram text index has no term for a query shorter than three characters, so this CJK query returns no lexical result"]
 async fn no_traditional_simplified_conversion() {
     qualify("臺北", &[A_TRAD], &[A_SIMPL]).await;
+}
+
+const S_OLD: u128 = 20;
+const S_NEW: u128 = 21;
+
+async fn recall_with_short_bound(registry: &VerbRegistry, query: &str, rows: u32) -> Value {
+    registry
+        .dispatch(
+            "memory.recall",
+            json!({
+                "query": query,
+                "limit": 50,
+                "config": {"fts_gather": {"short_term_scan_rows": rows}},
+            }),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("recall rejected for {query:?} rows {rows}: {err}"))
+}
+
+/// A request config whose short-term scan bound is above the ceiling is
+/// refused before the recall runs.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn short_scan_bound_above_the_ceiling_is_refused() {
+    let (_runtime, registry) = fixture();
+    let rows = khive_storage::types::MAX_SHORT_TERM_SCAN_ROWS + 1;
+    let err = registry
+        .dispatch(
+            "memory.recall",
+            json!({
+                "query": "\u{4EAC}",
+                "limit": 5,
+                "config": {"fts_gather": {"short_term_scan_rows": rows}},
+            }),
+        )
+        .await
+        .expect_err("a bound above the ceiling is refused");
+    assert!(err.to_string().contains("short_term_scan_rows"), "{err}");
+}
+
+/// A short query whose only match is older than the scan's row bound returns
+/// no rows and says why; a bound that reaches the match finds it; 0 turns the
+/// scan off and the response is a plain no-match. With a newer match inside
+/// the bound, each returned row carries the stop.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn short_scan_bound_stop_is_reported_as_degraded() {
+    let (runtime, registry) = fixture();
+    seed(&runtime, "local", S_OLD, "京剧").await;
+    for index in 0..4u128 {
+        seed(
+            &runtime,
+            "local",
+            100 + index,
+            &format!("newer unrelated note {index}"),
+        )
+        .await;
+    }
+
+    let stopped = recall_with_short_bound(&registry, "京", 4).await;
+    assert_eq!(stopped["results"], json!([]), "{stopped}");
+    assert_eq!(stopped["degraded"], json!(true), "{stopped}");
+    let reason = stopped["degraded_reason"].as_str().unwrap_or_default();
+    assert!(reason.starts_with("short_term_scan_bound"), "{stopped}");
+
+    let reached = recall_with_short_bound(&registry, "京", 5).await;
+    let rows = reached
+        .as_array()
+        .unwrap_or_else(|| panic!("bare array expected: {reached}"));
+    assert!(contains(rows, S_OLD), "{reached}");
+    assert!(
+        rows.iter().all(|row| row.get("degraded").is_none()),
+        "{reached}"
+    );
+
+    let off = recall_with_short_bound(&registry, "京", 0).await;
+    assert_eq!(off, json!([]), "{off}");
+
+    seed(&runtime, "local", S_NEW, "京城").await;
+    let partial = recall_with_short_bound(&registry, "京", 4).await;
+    let rows = partial
+        .as_array()
+        .unwrap_or_else(|| panic!("bare array expected: {partial}"));
+    assert!(contains(rows, S_NEW) && !contains(rows, S_OLD), "{partial}");
+    for row in rows {
+        assert_eq!(row["degraded"], json!("short_term_scan_bound"), "{partial}");
+        assert!(
+            row["degraded_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("short_term_scan_bound"),
+            "{partial}"
+        );
+    }
 }

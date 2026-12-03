@@ -17,7 +17,7 @@ use super::request_identity::edge_endpoint_table;
 #[cfg(doc)]
 use super::IdResolutionMode;
 use super::{
-    append_audit_event_best_effort, fold_audit_obligation, identifier_resolution_help,
+    append_audit_event_best_effort, fold_audit_obligation, identifier_resolution_help_for,
     link_audit_success_from_result, masked_audit_event, persist_git_digest_receipt,
     resolution_mode_contract, resolve_explicit_namespace, GitDigestReceiptOutcome,
     InterceptedDispatchResult, RequestIdentity, VerbRegistry, VerifiedActor,
@@ -28,7 +28,8 @@ impl VerbRegistry {
     ///
     /// Walks registered packs for the first matching `HandlerDef` and returns a
     /// structured JSON envelope. Subhandlers carry `callable_via_mcp: false`.
-    /// Every envelope carries the shared `identifier_resolution` contract.
+    /// Every envelope carries the shared `identifier_resolution` contract,
+    /// listing under `resolution_modes` the modes this verb's parameters use.
     /// `link`'s envelope additionally carries `endpoint_rules` — the composed
     /// per-relation source/target allowlist (issue #964) — so batch callers can
     /// defer to the kernel's own table instead of re-implementing it locally.
@@ -66,6 +67,9 @@ impl VerbRegistry {
                             })
                         })
                         .collect();
+                    let used_modes: Vec<_> =
+                        handler.params.iter().map(|p| p.resolution_mode).collect();
+                    let identifier_resolution = identifier_resolution_help_for(&used_modes);
                     // Subhandlers are not callable via the MCP request surface;
                     // the help payload must match the behaviour the dispatch
                     // path enforces so callers reading `help=true` before
@@ -77,7 +81,7 @@ impl VerbRegistry {
                             "description": handler.description,
                             "category": category,
                             "params": params_arr,
-                            "identifier_resolution": identifier_resolution_help(),
+                            "identifier_resolution": identifier_resolution,
                             "visibility": "internal",
                             "callable_via_mcp": false,
                             "note": "This is an internal subhandler. Calling it via the MCP \
@@ -91,7 +95,7 @@ impl VerbRegistry {
                         "description": handler.description,
                         "category": category,
                         "params": params_arr,
-                        "identifier_resolution": identifier_resolution_help(),
+                        "identifier_resolution": identifier_resolution,
                     });
                     // A pack that authored its own schema keeps it; every other
                     // verb gets one derived from the declarations the runtime

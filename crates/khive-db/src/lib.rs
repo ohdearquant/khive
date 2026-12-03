@@ -29,6 +29,10 @@ pub mod diagnostics;
 /// Physical-volume identity and bounded cooperative SQLite admission lease.
 mod disk_guard;
 mod disk_guard_config;
+/// Retiring embedding engines a store no longer serves (operator maintenance).
+pub mod engine_retire;
+#[cfg(all(test, feature = "vectors"))]
+mod engine_retire_tests;
 /// Environment readers with explicit parse/default and boolean policies.
 pub mod env;
 /// Error types for the SQLite layer.

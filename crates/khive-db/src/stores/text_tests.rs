@@ -97,6 +97,8 @@ fn ns_filter(namespace: &str) -> TextFilter {
 }
 
 include!("text_tests/basic_search_tests.rs");
+include!("text_tests/nfc_fold_tests.rs");
+include!("text_tests/short_term_scan_tests.rs");
 
 /// A stale map entry — left behind by a crash between an FTS-row delete and
 /// its own map-row delete — must not make `get_document`/`delete_document`

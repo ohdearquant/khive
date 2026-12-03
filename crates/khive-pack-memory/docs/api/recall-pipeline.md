@@ -200,6 +200,16 @@ budget-capped hit retains `truncated: true`. A healthy complete hit returns
 content alone. Absent diagnostic markers remain absent, even when named in
 `fields`; no false or null status is manufactured.
 
+A recall is also degraded when every query term is shorter than three
+characters and the text store's short-term scan stopped at its row bound
+(`fts_gather.short_term_scan_rows`) with older rows unread, so an older match
+may be missing. Each returned row then carries `degraded:
+"short_term_scan_bound"` and a `degraded_reason` that starts with
+`short_term_scan_bound`; an empty response is `{results: [], degraded: true,
+degraded_reason}`. When a vector leg degraded in the same recall, rows keep
+`ann_unavailable` and the ANN reason. The `recall_executed` event records
+either as `degraded: true` with its reason.
+
 These exceptions apply only to recall's three actual row diagnostics. Outer
 fields such as `budget_capped`, `truncated_for_budget`, degradation evidence,
 candidate diagnostics and `timings` remain unchanged when present. Projection
