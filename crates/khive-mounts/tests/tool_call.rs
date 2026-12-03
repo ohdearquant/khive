@@ -589,6 +589,54 @@ async fn a_server_that_dies_during_the_catalog_refresh_is_failed_with_its_own_re
 }
 
 #[tokio::test]
+async fn a_stored_catalog_the_host_cannot_read_is_failed_with_its_own_reason() {
+    let f = Fixture::new(3_000).await;
+    f.register("A", "mcp:demo", "write").await;
+    f.grant("A", 3).await;
+
+    // Control: the call runs while the host reads the mount's stored catalog.
+    f.tool_call("A", json!({}))
+        .await
+        .expect("the pinned tool runs");
+    let before = calls(&f.path);
+    assert_eq!(before, 1);
+
+    // The host's own table for the mount's catalog is gone.
+    f.rt.sql()
+        .writer()
+        .await
+        .unwrap()
+        .execute_script("DROP TABLE tool_source_mounts".into())
+        .await
+        .unwrap();
+
+    let error = f.tool_call("A", json!({})).await.unwrap_err();
+    assert!(
+        !matches!(error.refusal_source(), RuntimeError::RefusedWithReceipt(_)),
+        "a store the host cannot read is not a pin refusal: {error:?}"
+    );
+    let details = error_details(&error);
+    assert_eq!(details["class"], "tool_error", "{details}");
+    assert_eq!(details["reason"], "catalog_unavailable", "{details}");
+    assert_eq!(details["sent"], "false", "{details}");
+    assert!(details.get("outcome").is_none(), "{details}");
+    assert_eq!(calls(&f.path), before, "nothing reached the server");
+
+    let records = f.records().await;
+    assert!(
+        records.iter().any(|record| record[0] == "A"
+            && record[1] == "failed"
+            && record[2] == "tool_error"
+            && record[3] == "catalog_unavailable"),
+        "{records:?}"
+    );
+    assert!(
+        records.iter().all(|record| record[3] != "catalog_drift"),
+        "{records:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_call_that_expires_in_the_queue_is_failed() {
     let f = Fixture::new(3_000).await;
     f.register("A", "mcp:demo", "write").await;

@@ -4099,7 +4099,8 @@ allows only a call whose `args` have the same digest. On `allow`:
   the call, `grant_id` and `uses_left`, and the call is recorded as `unknown`. A call the mount
   refuses before the send because it cannot confirm the tool against its pinned catalog entry is
   refused with the mount's class and `catalog_drift`, recorded as `refused`, and its error carries
-  `receipt_id`. A catalog refresh that fails before that check keeps its own class and reason. Every
+  `receipt_id`. A catalog refresh that fails before that check keeps its own class and reason, and a
+  stored catalog the host cannot read ends the call with `catalog_unavailable`. Every
   other end is recorded as `failed`; after the send, `failed` means the server
   answered with an error and says nothing about what it did before answering. `tool.call` never
   retries.

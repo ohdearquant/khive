@@ -363,9 +363,11 @@ impl Connection {
         {
             return Err(Failure::error("catalog_drift"));
         }
+        // A store the host cannot read keeps its own reason; only a stored
+        // generation that moved is drift.
         let current = store::load(&sql, &config.name)
             .await
-            .map_err(|_| Failure::error("catalog_drift"))?;
+            .map_err(|_| Failure::error("catalog_unavailable"))?;
         if current.is_none_or(|(generation, _)| generation != definition.generation) {
             return Err(Failure::error("catalog_drift"));
         }

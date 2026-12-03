@@ -211,6 +211,7 @@ pub(crate) const RECORDED_ERRORS: &[(&str, &[&str])] = &[
             "invalid_arguments",
             "configured_tool_missing",
             "catalog_drift",
+            "catalog_unavailable",
             "transport_closed",
             "foreign_error",
         ],
@@ -1055,6 +1056,7 @@ mod tests {
             "mount_busy",
             "foreign_error",
             "request_too_large",
+            "catalog_unavailable",
         ] {
             assert_eq!(mount_outcome(reason, true, false), "failed", "{reason}");
         }
