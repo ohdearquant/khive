@@ -374,6 +374,7 @@ pub struct KhiveRuntime {
     /// Request-time memory/knowledge serving must never re-read the process
     /// environment because tests and embedded runtimes share one process.
     ann_fresh_tail_enabled: bool,
+    pub(crate) gql_match_tuple_limit: Option<i64>,
     /// Pack-extensible embedder registry.
     ///
     /// Shared across clones via `Arc<RwLock<_>>` so that
@@ -563,6 +564,7 @@ impl KhiveRuntime {
         open_file: impl FnOnce(&std::path::Path) -> Result<StorageBackend, khive_db::SqliteError>,
     ) -> RuntimeResult<Self> {
         let background_limits = Self::validated_background_limits(&config)?;
+        let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
         #[cfg(unix)]
         crate::events_split::socket_path::validate_configured_events_socket(&config)?;
@@ -604,6 +606,7 @@ impl KhiveRuntime {
             config,
             false,
             background,
+            gql_match_tuple_limit,
         ))
     }
 
@@ -665,6 +668,7 @@ impl KhiveRuntime {
         open_file: impl FnOnce(&std::path::Path) -> Result<StorageBackend, khive_db::SqliteError>,
     ) -> RuntimeResult<Self> {
         let background_limits = Self::validated_background_limits(&config)?;
+        let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
         #[cfg(unix)]
         crate::events_split::socket_path::validate_configured_events_socket(&config)?;
@@ -689,6 +693,7 @@ impl KhiveRuntime {
             config,
             false,
             background,
+            gql_match_tuple_limit,
         ))
     }
 
@@ -708,11 +713,11 @@ impl KhiveRuntime {
     ///
     /// # Panics
     ///
-    /// Panics if the engine configuration is invalid. Use
+    /// Panics if the runtime configuration (including engine or query tuple limits) is invalid. Use
     /// [`Self::try_from_backend`] to handle configuration errors at startup.
     pub fn from_backend(backend: Arc<StorageBackend>, config: RuntimeConfig) -> Self {
         Self::try_from_backend(backend, config)
-            .expect("from_backend requires a valid embedding engine configuration")
+            .expect("from_backend requires valid runtime configuration")
     }
 
     /// Assemble an already-opened backend after validating its engine config.
@@ -736,7 +741,7 @@ impl KhiveRuntime {
         background: crate::resource_admission::BackgroundRoot,
     ) -> Self {
         Self::try_from_backend_in_domain(backend, config, background)
-            .expect("from_backend_in_domain requires matching valid background limits")
+            .expect("from_backend_in_domain requires valid runtime configuration and matching background limits")
     }
 
     /// Validate limits and reuse a host domain without creating another worker.
@@ -754,6 +759,7 @@ impl KhiveRuntime {
         background: Option<crate::resource_admission::BackgroundRoot>,
     ) -> RuntimeResult<Self> {
         let limits = Self::validated_background_limits(&config)?;
+        let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         if background
             .as_ref()
             .is_some_and(|root| root.limits() != limits)
@@ -773,7 +779,11 @@ impl KhiveRuntime {
             None => Self::start_background_root(limits)?,
         };
         Ok(Self::assemble_from_backend(
-            backend, config, false, background,
+            backend,
+            config,
+            false,
+            background,
+            gql_match_tuple_limit,
         ))
     }
 
@@ -788,6 +798,7 @@ impl KhiveRuntime {
         mut config: RuntimeConfig,
     ) -> RuntimeResult<Self> {
         let background_limits = Self::validated_background_limits(&config)?;
+        let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
         if backend.attachment_cutover_status()?
             != khive_db::migrations::AttachmentCutoverStatus::Complete
@@ -803,7 +814,11 @@ impl KhiveRuntime {
         }
         let background = Self::start_background_root(background_limits)?;
         Ok(Self::assemble_from_backend(
-            backend, config, true, background,
+            backend,
+            config,
+            true,
+            background,
+            gql_match_tuple_limit,
         ))
     }
 
@@ -836,6 +851,7 @@ impl KhiveRuntime {
         config: RuntimeConfig,
         cutover_validated: bool,
         background: crate::resource_admission::BackgroundRoot,
+        gql_match_tuple_limit: Option<i64>,
     ) -> Self {
         if config.backend_id.as_str() == BackendId::MAIN {
             backend.pool().main_pool_generation();
@@ -873,6 +889,7 @@ impl KhiveRuntime {
             diagnostic_backends: Vec::new().into(),
             late_diagnostic_backends: Arc::new(Mutex::new(Vec::new())),
             ann_fresh_tail_enabled,
+            gql_match_tuple_limit,
             embedder_registry: Arc::new(std::sync::RwLock::new(registry)),
             default_embedder_name,
             core_embedders: None,
@@ -1066,6 +1083,7 @@ impl KhiveRuntime {
                     diagnostic_backends: self.diagnostic_backends.clone(),
                     late_diagnostic_backends: self.late_diagnostic_backends.clone(),
                     ann_fresh_tail_enabled: self.ann_fresh_tail_enabled,
+                    gql_match_tuple_limit: self.gql_match_tuple_limit,
                     embedder_registry,
                     default_embedder_name,
                     core_embedders: None,

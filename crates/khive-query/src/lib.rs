@@ -9,8 +9,8 @@ pub mod validate;
 
 pub use ast::{GqlQuery, QueryValue, ReturnItem, WhereExpr};
 pub use compilers::sql::{
-    compile, compile_with_mailbox, CompileOptions, CompiledQuery, QueryMailboxScope,
-    TruncationCheck,
+    compile, compile_with_mailbox, compile_with_mailbox_and_match_tuple_probe, CompileOptions,
+    CompiledMatchTupleProbe, CompiledQuery, QueryMailboxScope, TruncationCheck,
 };
 pub use error::QueryError;
 pub use language::{parse, parse_auto, QueryLanguage};

@@ -58,9 +58,6 @@ impl KhiveRuntime {
         query: &str,
         mut opts: khive_query::CompileOptions,
     ) -> RuntimeResult<QueryResult> {
-        use khive_query::QueryValue;
-        use khive_storage::types::SqlValue;
-
         let (language, ast) = khive_query::language::parse_auto_with_language(query)?;
         if opts.max_limit == 0 {
             return Err(RuntimeError::InvalidInput(
@@ -79,14 +76,27 @@ impl KhiveRuntime {
             delegated: false,
         }
         .note_scope(token);
-        let compiled = khive_query::compile_with_mailbox(
-            &ast,
-            &opts,
-            &khive_query::QueryMailboxScope {
-                actor_id: mailbox.actor_id,
-                legacy_local: mailbox.legacy_local,
-            },
-        )?;
+        let mailbox = khive_query::QueryMailboxScope {
+            actor_id: mailbox.actor_id,
+            legacy_local: mailbox.legacy_local,
+        };
+        let (compiled, probe) = if let Some(cap) = self
+            .gql_match_tuple_limit
+            .filter(|_| language == khive_query::QueryLanguage::Gql)
+        {
+            let (compiled, probe) = khive_query::compile_with_mailbox_and_match_tuple_probe(
+                &ast,
+                &opts,
+                &mailbox,
+                cap + 1,
+            )?;
+            (compiled, probe.map(|probe| (cap, probe)))
+        } else {
+            (
+                khive_query::compile_with_mailbox(&ast, &opts, &mailbox)?,
+                None,
+            )
+        };
         let mut warnings = compiled.warnings;
         let truncation_check = compiled.truncation_check;
 
@@ -98,27 +108,13 @@ impl KhiveRuntime {
                 .collect::<Vec<_>>()
         }));
 
-        // Convert QueryValue params (query-layer type) to SqlValue (storage-layer type)
-        // at the query–storage boundary.
-        let params: Vec<SqlValue> = compiled
-            .params
-            .into_iter()
-            .map(|qv| match qv {
-                QueryValue::Null => SqlValue::Null,
-                QueryValue::Integer(n) => SqlValue::Integer(n),
-                QueryValue::Float(f) => SqlValue::Float(f),
-                QueryValue::Text(s) => SqlValue::Text(s),
-                QueryValue::Blob(b) => SqlValue::Blob(b),
-            })
-            .collect();
-
         let mut reader = self.sql().reader().await?;
-        let stmt = SqlStatement {
-            sql: compiled.sql,
-            params,
-            label: None,
+        let stmt = crate::query_tuple_limit::compiled_statement(compiled.sql, compiled.params);
+        let mut rows = if let Some((cap, probe)) = probe {
+            crate::query_tuple_limit::read_bounded_page(reader.as_mut(), cap, probe, stmt).await?
+        } else {
+            reader.query_all(stmt).await?
         };
-        let mut rows = reader.query_all(stmt).await?;
 
         // When the effective page size was the binding constraint, the compiled
         // SQL asked for one extra (sentinel) row. Its presence in the actual

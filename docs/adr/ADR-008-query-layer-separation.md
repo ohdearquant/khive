@@ -850,3 +850,160 @@ Result bounds do not bound intermediate fanout, sorting work, CPU or memory. Exi
 cancellation qualifications and offset-paging costs remain. Acceptance also preserves the
 read-only boundary and existing successful fixed, recursive, synthetic and SPARQL cases;
 behavioral controls must fail their intended result or refusal assertions.
+
+## Amendment 4: Bound connected MATCH tuples (2026-11-28)
+
+**Status:** Proposed.
+
+[Issue #6715](https://github.com/ohdearquant/khive/issues/6715) covers the joined-row sort
+for Amendment 2's connected, comma-separated GQL `MATCH` with two or more paths. The
+compiler orders the joined rows by the query's order terms and the occurrence-identity
+suffix. A small output page can still require a large join and sort.
+
+### Count the visible bindings
+
+The limit applies to complete binding tuples after every path's kind, relationship,
+namespace, live-row and mailbox checks and after the full `WHERE` predicate. Count each
+joined occurrence once, including multiple occurrences with the same projected values.
+Apply the limit before grouping, `DISTINCT`, ordering, `SKIP`, query `LIMIT`, or the
+page-size and continuation rules. It applies even when the requested page would be empty.
+
+When enabled, the runtime probes the same joined and filtered input as the result query.
+Project a constant and stop after at most `cap + 1` tuples, without grouping, duplicate
+removal or sorting that joined input. The probe and an admitted result read share one
+read-only SQLite snapshot. Use the same compiled visibility and predicate semantics for
+both, including correlated absence filters and repeated binding identity. A probe that
+exhausts the input at or below the cap admits the existing result query with its complete
+ordering and pagination. A cap-plus-one witness refuses the whole call before the result
+query runs. The refusal returns no rows or continuation.
+
+Use the existing typed `invalid_input` error envelope with `details.reason` of
+`gql_match_tuple_limit`. The diagnostic names the cap and the number of binding tuples
+witnessed. In the existing string-valued details map, `cap` is the configured decimal
+limit and `observed_at_least` is the decimal value of `cap + 1`. The latter is a lower
+bound on the complete input, since the probe stops as soon as it can refuse.
+
+### Deployment setting
+
+`KHIVE_GQL_MATCH_TUPLE_LIMIT` defaults to **16,384** on local and shared deployments.
+Resolve and validate it once beside `KhiveRuntime::validated_background_limits` in each
+fallible preparation path, before preparing engines or starting a new background worker.
+Those paths are `new_with_file_backend`, `new_readonly_with_file_backend`,
+`from_prepared_backend`, and `try_from_backend_with_background`, which also serves the
+daemon's `from_backend_in_domain` path. Pass the validated cap to `assemble_from_backend`,
+which stores it for the runtime's lifetime. The infallible `from_backend` and
+`from_backend_in_domain` wrappers retain their documented panic on invalid configuration.
+A later environment change takes effect only for a new runtime. A positive decimal integer
+up to `i64::MAX - 1` overrides the cap, with room for the witness. The value `0`
+disables the limit and skips the probe.
+
+Existing config readers include `khive_types::env::env_parse_or` (fallback on parse errors) and
+`khive_storage::read_env_number` (trimmed number or absence). This setting must distinguish absence
+from invalid input. Read the environment once, apply the default only when absent, then strictly parse
+the trimmed value and check the range. Empty, non-Unicode, signed or out-of-range values refuse
+startup with the setting named. Neither existing fallback alone can implement this contract.
+Callers narrow a refusal by restricting the match or its predicates. Operators can
+change the cap for the deployment.
+
+For the Unreleased changelog accompanying implementation, record:
+
+> Connected comma-separated GQL MATCH queries now default to 16,384 visible binding
+> tuples before grouping, `DISTINCT`, ordering or paging. Previously successful queries
+> can now be refused with the cap and the observed lower bound. Operators can raise
+> `KHIVE_GQL_MATCH_TUPLE_LIMIT` or set it to `0` to disable the limit.
+
+### Default calibration
+
+Use a **16 MiB incremental sort-memory budget per ordinary query** for calibration. A
+standalone in-memory SQLite fixture measured two one-edge paths joined at a shared entity.
+Its node and edge tables used 36-byte UUID text, a namespace column, live-row predicates
+and an edge source-and-relation index. Each tuple carried four node occurrences, including
+the repeated shared entity, and two edges. It returned two fixed-width ASCII names and
+sorted by one name followed by the four node substrate-and-ID keys and the two edge IDs.
+The fixture generated exactly one joined tuple per source, with a nonempty-name predicate.
+It drained the complete result, so the ordered arm measured the whole sort.
+
+This is a hand-written representative join. The harness loaded the system `/usr/lib/libsqlite3.dylib`
+(SQLite 3.54.0 on arm64 macOS). The workspace locks libsqlite3-sys 0.39.1; its bundled amalgamation
+is SQLite 3.54.1. The fixture exercised the same temporary B-tree sort and identity columns. These
+measurements calibrate the default, with headroom. Their observed byte costs vary by build and
+compiler-emitted query. Repeat the calibration on the bundled build and actual
+compiled query when implementing the gate.
+
+Each ordered and unsorted sample ran in a fresh process,
+with three repetitions per width and row count. The fixture enabled allocator statistics
+before opening SQLite, set `temp_store=MEMORY` and used one thread. After fixture setup and
+statement preparation it reset the `SQLITE_STATUS_MEMORY_USED` high-water mark with
+`sqlite3_status64`. Subtracting the live baseline from the execution peak excludes resident
+fixture pages and the prepared statement. The ordered plan used a temporary B-tree and
+recorded one sort. The paired query without `ORDER BY` had the same count and no sort.
+
+| Tuples | Bytes/name | Median ordered increase (B) | Median unsorted increase (B) | Ordered B/tuple |
+| -----: | ---------: | --------------------------: | ---------------------------: | --------------: |
+|  4,096 |         48 |                   1,573,760 |                            0 |           384.2 |
+|  8,192 |         48 |                   3,146,624 |                            0 |           384.1 |
+| 16,384 |         48 |                   6,292,352 |                            0 |           384.1 |
+|  4,096 |        128 |                   2,622,336 |                            0 |           640.2 |
+|  8,192 |        128 |                   5,243,776 |                            0 |           640.1 |
+| 16,384 |        128 |                  10,486,656 |                            0 |           640.1 |
+
+The largest observed increase per tuple was 640.219 bytes. Round up to a planning
+allowance of 1 KiB per tuple, giving `16 MiB / 1 KiB = 16,384`. Retain the fixture program,
+all 36 allocator samples, statement plans and the library build ID with the calibration
+evidence. The counter covers SQLite allocator bytes and excludes process memory outside
+that allocator. The runtime enforces a tuple count. The memory budget calibrates the
+default for these ordinary sorts. Wider rows, different plans and concurrent queries can
+use more memory. Matching and filtering can also do work before a tuple reaches the probe.
+
+### Acceptance
+
+1. Through public query dispatch, prove that exactly the configured cap admits a normally ordered page and
+   continuation. At cap plus one, assert the typed reason, cap, witness, zero returned rows, and no result
+   sort. Show that reducing the page size or exhausting the offset still applies the same boundary.
+2. Add deleted, hidden, out-of-namespace and `WHERE`-filtered rows around the boundary. Only their visible,
+   matching counterparts contribute to it. Cover mailbox scope and correlated absence.
+3. Use repeated bindings with identical projected values. Prove bag multiplicity for ordinary projections,
+   `DISTINCT` and grouped counts, including cases that would return only one output row.
+4. Commit a competing change between an admitted probe and its page. The page and continuation must still
+   reflect the shared snapshot. The next query takes a fresh snapshot.
+5. Exercise the finite default, positive override, disabled probe and invalid setting. Include single-path
+   GQL and SPARQL controls with their existing limits.
+
+### Deployment default recalibration (2026-11-28)
+
+The default for `KHIVE_GQL_MATCH_TUPLE_LIMIT` is **8,192** on local and shared deployments.
+This supersedes the earlier proposed default of 16,384, which was never released. The tuple
+counter, refusal, snapshot, override range and disabled value follow the preceding rules.
+
+The repeat uses the SQL that the tuple-limited GQL `MATCH` path of this amendment emits,
+run on bundled SQLite 3.54.1 (libsqlite3-sys 0.39.1, Linux x86_64). The fixture uses the checked-in
+schema and two one-edge paths with a keyed junction and terminal. It returns two fixed-width
+ASCII names and drains every tuple. It runs each ordered arm and matched unsorted arm in a
+fresh process with in-memory temporary storage. It records 36 measurements and execution
+plans, three per row-count, name-width and order combination.
+
+The live baseline is the allocator reading after fixture setup and statement preparation.
+The table reports the increases to the high-water mark during execution. The paired column
+subtracts the unsorted median from the ordered median. Adding the result ordering can also
+change join order and index selection. The comparison covers peak memory in the full
+SQLite execution plans, including join work. It measures SQLite allocator bytes and excludes
+other process memory.
+
+| Tuples | Bytes/name | Median ordered increase (B) | Median unsorted increase (B) | Paired increase (B) |
+| -----: | ---------: | --------------------------: | ---------------------------: | ------------------: |
+|  4,096 |         48 |                   4,597,936 |                      886,120 |           3,711,816 |
+|  4,096 |        128 |                   6,848,416 |                      888,560 |           5,959,856 |
+|  8,192 |         48 |                   9,078,040 |                    1,646,152 |           7,431,888 |
+|  8,192 |        128 |                  13,582,032 |                    1,648,592 |          11,933,440 |
+| 16,384 |         48 |                  18,057,288 |                    3,148,472 |          14,908,816 |
+| 16,384 |        128 |                  27,041,760 |                    3,150,912 |          23,890,848 |
+
+The earlier 16,384 default was an engineering estimate based on the hand-written
+representative join and its 1 KiB planning allowance per tuple. The compiled-query
+repeat estimates about 0.9 to 1.4 KiB of paired peak increase per tuple for projected
+names up to 128 bytes. The 16 MiB planning budget is judged by the ordered plan's peak
+increase over its live baseline. At 16,384 tuples both ordered plans exceeded that
+budget. The 48-byte names used 18,057,288 extra bytes and the 128-byte names used
+27,041,760. At 8,192 tuples both ordered plans stayed within budget. The larger
+increase was 13,582,032 bytes, with a paired increase of 11,933,440 bytes. Longer
+names and different plans can exceed 16 MiB below the tuple cap.
