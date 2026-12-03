@@ -145,6 +145,27 @@ impl Fixture {
     }
 }
 
+/// A run that writes a marker file, so a receipt shows that its child ran.
+#[cfg(target_os = "macos")]
+fn marked_run(tree: &str) -> Value {
+    json!({
+        "tree": tree, "tool": TOOL, "args": ["-c", "printf ran > marker"],
+        "actor": AGENT, "declared_write_paths": ["marker"],
+    })
+}
+
+/// Whether a receipt is of a child that ran to a clean exit and wrote its
+/// marker. A receipt alone is not that: a run that fails to hydrate its tree
+/// or to spawn after the spend also returns one, with `success: false`.
+#[cfg(target_os = "macos")]
+fn child_ran(receipt: &Value) -> bool {
+    receipt["success"] == true
+        && receipt["exit_code"] == 0
+        && receipt["changed"]
+            .as_array()
+            .is_some_and(|changed| changed.iter().any(|change| change["path"] == "marker"))
+}
+
 #[tokio::test]
 async fn a_run_refused_before_launch_spends_no_use() {
     let f = fixture();
@@ -169,13 +190,13 @@ async fn a_grant_of_one_use_runs_once_and_the_second_run_is_decided_without_it()
     let f = fixture();
     let id = f.counted_grant().await;
     let tree = f.tree().await;
-    let run = json!({ "tree": tree, "tool": TOOL, "args": ["-c", "exit 0"], "actor": AGENT });
+    let run = marked_run(&tree);
 
-    // The first run is dispatched; its own exit status is not what the grant
-    // governs.
+    // The first run's child runs and writes its marker.
     let first = f.ok_as(Some(AGENT), "exec.run", run.clone()).await;
     let receipt = &first["receipt"];
     assert_eq!(receipt["denied"], false, "{receipt}");
+    assert!(child_ran(receipt), "{receipt}");
     assert_eq!(receipt["decision"]["source"], "grant", "{receipt}");
     assert_eq!(receipt["decision"]["id"], id, "{receipt}");
     assert_eq!(receipt["decision"]["uses_left"], 0, "{receipt}");
@@ -195,7 +216,7 @@ async fn of_two_concurrent_runs_on_one_use_exactly_one_runs() {
     let f = fixture();
     f.counted_grant().await;
     let tree = f.tree().await;
-    let run = json!({ "tree": tree, "tool": TOOL, "args": ["-c", "exit 0"], "actor": AGENT });
+    let run = marked_run(&tree);
     let (first, second) = tokio::join!(
         f.call_as(Some(AGENT), "exec.run", run.clone()),
         f.call_as(Some(AGENT), "exec.run", run.clone()),
@@ -203,6 +224,14 @@ async fn of_two_concurrent_runs_on_one_use_exactly_one_runs() {
     let results = [first, second];
     let dispatched = results.iter().filter(|result| result.is_ok()).count();
     assert_eq!(dispatched, 1, "{results:?}");
+    // Exactly one child ran: the one returned receipt is of a child that
+    // wrote its marker, and the other run returned no receipt.
+    let ran = results
+        .iter()
+        .filter_map(|result| result.as_ref().ok())
+        .filter(|out| child_ran(&out["receipt"]))
+        .count();
+    assert_eq!(ran, 1, "{results:?}");
     let refused = results
         .iter()
         .find_map(|result| result.as_ref().err())
