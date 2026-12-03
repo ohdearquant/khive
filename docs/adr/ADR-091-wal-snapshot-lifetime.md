@@ -2121,3 +2121,27 @@ activity term keeps its one home. A grant that is not live refuses the unit with
 naming the grant. A live counted grant is decremented guarded on the count the read returned, so of
 two units racing for the last use exactly one commits. A live uncounted grant writes nothing. The
 policy decision and the registration pin are computed before the unit.
+
+### 2026-12-03 amendment (Amendment 27): stored-call consume write scope
+
+This inventory entry records `khive-pack-tool::policy::consume_stored_call` under Amendment 11's
+review guard. The consume is specified by ADR-180 Amendment 14: `tool.call(request_id)` marks the
+request's stored call as run and spends its grant's use in one transaction, before the stored call
+is dispatched.
+
+| Transaction owner   | Production scopes/callers                                                                                               | Work inside the transaction                                                                                                                                                                                                                                                                                       | Verdict  |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| Stored-call consume | `khive-pack-tool::policy::consume_stored_call` (`tool.call` with `request_id`, after its row, source and target checks) | One read of the request row's status and consume columns, one clock read, one grant activity read through `grant_is_active_on` on the provided writer, one consume UPDATE guarded to affect exactly one row, one guarded decrement UPDATE and, only when it affects a row, one read of that row's remaining count | SQL-only |
+
+**Stored-call consume boundary.** The request row read, the tool's registry resolution and pin, the
+parse and digest check of the stored arguments, and the source and target checks precede
+`SqlAccess::atomic_unit`. Within `consume_stored_call`, the closure reads the row by id first. A
+missing row returns not-found and an already consumed row returns a bounded "already run" outcome,
+and neither writes anything. The closure then samples `now` once and runs the activity read on the
+writer it was handed, with the stored digest. An inactive grant returns a bounded "not live"
+outcome and writes nothing. The consume UPDATE is guarded by `call_consumed_at IS NULL`, and any
+count other than one rolls the unit back, so of two resumes racing for one row exactly one commits.
+The decrement is guarded by `uses_left > 0` and affects at most one row; an uncounted grant affects
+none. Any error rolls back both writes. The closure performs no non-SQL await, service call,
+filesystem, process or network I/O, or unbounded computation while holding the writer. The stored
+call is dispatched only after the unit commits, so no target work is inside the transaction.

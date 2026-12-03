@@ -602,6 +602,19 @@ pub struct ToolCalledPayload {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub args_digest: Option<String>,
+    /// The request whose stored call this call ran, on a call run by
+    /// `tool.call(request_id)` (ADR-180 Amendment 14 item 5).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub request_id: Option<String>,
+    /// `true` on a call run by `tool.call(request_id)`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub resumed: Option<bool>,
 }
 
 /// A correction to the four policy inputs covered by a tool registration digest.

@@ -5,7 +5,7 @@ use khive_runtime::{secret_gate, ReceiptRefusal};
 use khive_types::{EventKind, SubstrateKind, ToolCalledPayload};
 
 use super::*;
-use crate::policy::GrantSpend;
+use crate::policy::{GrantSpend, StoredCallConsume};
 
 const VERB: &str = "tool.call";
 
@@ -14,6 +14,13 @@ tokio::task_local! {
     /// Holds an allowed call between its decision and the spend of its use,
     /// so a test can decide two calls before either spends.
     pub(crate) static AFTER_DECISION: std::sync::Arc<tokio::sync::Barrier>;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Stops a resume after its consume unit commits and before the
+    /// dispatch, as a process that stopped there would.
+    pub(crate) static STOP_AFTER_CONSUME: bool;
 }
 
 /// A deny or ask at step 2: the decision object and the decision event's id.
@@ -175,6 +182,13 @@ pub(crate) const RECORDED_ERRORS: &[(&str, &[&str])] = &[
     ("tool_not_in_catalog", &[]),
     ("use_exec_run", &[]),
     ("source_not_callable", &[]),
+    // A resume's row (ADR-180 Amendment 14 item 4): it holds no call, its
+    // call already ran, or its grant does not allow the call.
+    ("no_stored_call", &[]),
+    ("call_already_run", &[]),
+    ("grant_not_live", &[]),
+    // A resume's consume unit that failed, by the error's kind.
+    ("consume_failed", ERROR_KINDS),
     // Step 4, the use: spent, refused for a target that decides its own
     // grant, or a spend that failed, by the error's kind.
     ("grant_spent", &[]),
@@ -276,7 +290,8 @@ struct Call<'a> {
     rt: &'a KhiveRuntime,
     token: &'a NamespaceToken,
     receipt_id: Uuid,
-    decision_event_id: Uuid,
+    /// The decision event, absent on a resume, which decides nothing.
+    decision_event_id: Option<Uuid>,
     payload: ToolCalledPayload,
     /// The target is a mounted verb.
     mounted: bool,
@@ -339,8 +354,13 @@ impl Call<'_> {
                     "component": "tool_called_event",
                     "reason": "append_failed",
                     "error_kind": failure_reason(error),
-                    "decision_event_id": self.decision_event_id.to_string(),
-                    "message": "the call ran and its outcome stands, but its tool_called event was not written; the decision event records the allow",
+                    "decision_event_id": self.decision_event_id.map(|id| id.to_string()),
+                    "request_id": self.payload.request_id,
+                    "message": if self.decision_event_id.is_some() {
+                        "the call ran and its outcome stands, but its tool_called event was not written; the decision event records the allow"
+                    } else {
+                        "the call ran and its outcome stands, but its tool_called event was not written; the request's call_receipt_id names the event that was not written"
+                    },
                 }),
             },
         };
@@ -565,8 +585,22 @@ pub(crate) async fn call(
     token: &NamespaceToken,
     params: Value,
 ) -> Result<Value, RuntimeError> {
-    // Step 1: arguments (item 1). Nothing is recorded. The pack has already
-    // refused any argument besides tool, args and namespace.
+    // Step 1: arguments (item 1, and ADR-180 Amendment 14 item 4 for the
+    // second form). Nothing is recorded. The pack has already refused any
+    // argument besides tool, request_id, args and namespace.
+    let given = |value: Option<&Value>| !matches!(value, None | Some(Value::Null));
+    let has_request = given(params.get("request_id"));
+    let has_tool = given(params.get("tool"));
+    if has_request || !has_tool {
+        if has_tool || given(params.get("args")) || !has_request {
+            return Err(RuntimeError::InvalidInput(format!(
+                "{VERB} takes one of two forms: {VERB}(tool, args) runs a registered tool, and \
+                 {VERB}(request_id) runs the call a granted request holds and takes no args"
+            )));
+        }
+        let request_id = req_str(&params, "request_id")?;
+        return resume(rt, registry, token, &request_id).await;
+    }
     let reference = req_str(&params, "tool")?;
     let args = match params.get("args") {
         None | Some(Value::Null) => json!({}),
@@ -637,7 +671,7 @@ pub(crate) async fn call(
         rt,
         token,
         receipt_id: Uuid::new_v4(),
-        decision_event_id,
+        decision_event_id: Some(decision_event_id),
         payload: ToolCalledPayload {
             actor: actor.clone(),
             tool: name.clone(),
@@ -654,6 +688,8 @@ pub(crate) async fn call(
             error_class: None,
             error_reason: None,
             args_digest: Some(args_digest.clone()),
+            request_id: None,
+            resumed: None,
         },
         mounted: false,
         reads: decision.side_effect.as_deref() == Some("read"),
@@ -756,6 +792,228 @@ pub(crate) async fn call(
     call.finish(outcome).await
 }
 
+/// The second form, `tool.call(request_id)`: run the call a granted request
+/// holds, at most once (ADR-180 Amendment 14 item 4). The approval is the
+/// named row, so no policy decision is computed and no decision event is
+/// appended; the consume unit's write and the `tool_called` event are the
+/// call's record.
+async fn resume(
+    rt: &KhiveRuntime,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    request_id: &str,
+) -> Result<Value, RuntimeError> {
+    // Step 2: the row. An id that names no row in this namespace records
+    // nothing: there is no tool, registry row or approval for an event to
+    // name.
+    let row = match policy::get_grant(rt, token.namespace().as_str(), request_id).await {
+        Ok(row) => row,
+        Err(RuntimeError::NotFound(_)) => {
+            return Err(RuntimeError::NotFound(format!(
+                "{VERB}: no request {request_id:?} in namespace {:?}",
+                token.namespace().as_str()
+            )))
+        }
+        Err(error) => return Err(error),
+    };
+    let actor = actor_label(token);
+    // Step 3 reads the registry row the request pinned (item 4 check 3); a
+    // row with no pin is read by its tool name.
+    let reference = row.registry_id.as_deref().unwrap_or(&row.tool);
+    let entity = match resolve_tool(rt, token, reference).await {
+        Ok(entity) => Some(entity),
+        Err(RuntimeError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    // The pin is the registry row as it is now, so a grant pinned to an
+    // earlier definition of it is not live (the entry compares the two).
+    let pin = entity.as_ref().map(RegistryPin::from_entity).transpose()?;
+    let source = entity
+        .as_ref()
+        .and_then(|entity| prop_str(&props_json(entity), "source"));
+    let name = entity
+        .as_ref()
+        .map_or_else(|| row.tool.clone(), |entity| entity.name.clone());
+    let side_effect = entity
+        .as_ref()
+        .and_then(|entity| decision_side_effect(rt, entity));
+    let mut call = Call {
+        rt,
+        token,
+        receipt_id: Uuid::new_v4(),
+        decision_event_id: None,
+        payload: ToolCalledPayload {
+            actor: actor.clone(),
+            tool: name.clone(),
+            registry_id: pin.as_ref().map(|pin| pin.registry_id().to_string()),
+            source: source.clone(),
+            target_verb: None,
+            decision_source: "request".to_string(),
+            decision_id: Some(row.id.clone()),
+            uses_left: None,
+            outcome: String::new(),
+            error_class: None,
+            error_reason: None,
+            args_digest: row.args_digest.clone(),
+            request_id: Some(row.id.clone()),
+            resumed: Some(true),
+        },
+        mounted: false,
+        reads: side_effect.as_deref() == Some("read"),
+        counted_grant: None,
+    };
+    let (Some(stored_digest), Some(stored)) = (row.args_digest.clone(), row.call_args.clone())
+    else {
+        return Err(call
+            .refuse(
+                "no_stored_call",
+                format!(
+                    "request {} holds no call; a request holds one when tool.request is \
+                     given args",
+                    row.id
+                ),
+                json!({"request_id": row.id}),
+            )
+            .await);
+    };
+    // The stored call is the call: its canonical text parses to the value
+    // that is dispatched, and that value's digest is the stored one.
+    let args: Value = serde_json::from_str(&stored).map_err(|error| {
+        RuntimeError::Internal(format!(
+            "request {}: its stored call is not JSON: {error}",
+            row.id
+        ))
+    })?;
+    if policy::args_digest(&args)? != stored_digest {
+        return Err(RuntimeError::Internal(format!(
+            "request {}: its stored call does not match its digest",
+            row.id
+        )));
+    }
+    // tool.request stores no call naming another namespace (item 5 of
+    // Amendment 9: the target runs in the call's own namespace).
+    if args
+        .get("namespace")
+        .is_some_and(|nested| nested.as_str() != Some(token.namespace().as_str()))
+    {
+        return Err(RuntimeError::Internal(format!(
+            "request {}: its stored call names another namespace",
+            row.id
+        )));
+    }
+
+    // Step 3: the source, from the registry row the request names.
+    let Some(entity) = entity.as_ref() else {
+        return Err(call
+            .refuse(
+                "not_registered",
+                format!("{name:?} is not registered, so it names nothing to run"),
+                json!({"tool": name, "request_id": row.id}),
+            )
+            .await);
+    };
+    let verb = match target(rt, registry, entity, source.as_deref()) {
+        Target::Verb(verb) => verb,
+        Target::Mounted(verb) => {
+            call.mounted = true;
+            verb
+        }
+        Target::Refused {
+            class,
+            message,
+            detail,
+        } => return Err(call.refuse(class, message, detail).await),
+    };
+    // A grant on a stored call is always counted, and a target that decides
+    // its own grant would decide it without the call's digest and refuse.
+    if decides_its_own_grant(&verb) {
+        return Err(call
+            .refuse(
+                "counted_grant_not_admitted",
+                format!(
+                    "{verb:?} decides its own grant, so a stored call is not run for it through \
+                     {VERB}"
+                ),
+                json!({"tool": name, "verb": verb, "request_id": row.id}),
+            )
+            .await);
+    }
+
+    // Step 4: one unit consumes the row and spends its use, or refuses.
+    let consume = policy::consume_stored_call(
+        rt,
+        token.namespace().as_str(),
+        &row.id,
+        &actor,
+        &name,
+        pin.as_ref(),
+        &stored_digest,
+        &call.receipt_id.to_string(),
+    )
+    .await;
+    match consume {
+        Err(error) => {
+            // The unit rolled back and nothing was dispatched.
+            let recorded = call
+                .record(
+                    "failed",
+                    Some("consume_failed"),
+                    Some(failure_reason(&error)),
+                )
+                .await;
+            if recorded.is_ok() {
+                call.report_receipt(&recorded);
+            }
+            return Err(error);
+        }
+        Ok(StoredCallConsume::AlreadyRun { call_receipt_id }) => {
+            return Err(call
+                .refuse(
+                    "call_already_run",
+                    format!(
+                        "the call request {} holds already ran, under receipt {}",
+                        row.id,
+                        call_receipt_id.as_deref().unwrap_or("(none recorded)")
+                    ),
+                    json!({"request_id": row.id, "call_receipt_id": call_receipt_id}),
+                )
+                .await);
+        }
+        Ok(StoredCallConsume::NotLive { status }) => {
+            return Err(call
+                .refuse(
+                    "grant_not_live",
+                    format!(
+                        "request {} does not allow its call for this caller now: its status is \
+                         {status:?}, or its grant was revoked, expired, spent or made for \
+                         another actor, or the tool's registration changed",
+                        row.id
+                    ),
+                    json!({"request_id": row.id, "status": status}),
+                )
+                .await);
+        }
+        Ok(StoredCallConsume::Consumed { uses_left }) => {
+            call.payload.uses_left = uses_left;
+            if uses_left.is_some() {
+                call.counted_grant = Some(row.id.clone());
+            }
+        }
+    }
+    #[cfg(test)]
+    if STOP_AFTER_CONSUME.try_with(|stop| *stop).unwrap_or(false) {
+        return Err(RuntimeError::Internal(
+            "injected stop between the consume commit and the dispatch".into(),
+        ));
+    }
+
+    // Step 5: dispatch the stored arguments under the caller's identity, in
+    // the call's own storage scope, as the first form does.
+    call.payload.target_verb = Some(verb.clone());
+    let outcome = registry.dispatch_in_scope(&verb, args, token).await;
+    call.finish(outcome).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,7 +1101,7 @@ mod tests {
             rt: &rt,
             token: &token,
             receipt_id: Uuid::new_v4(),
-            decision_event_id: Uuid::new_v4(),
+            decision_event_id: Some(Uuid::new_v4()),
             mounted: false,
             reads: true,
             counted_grant: None,
@@ -860,6 +1118,8 @@ mod tests {
                 error_class: None,
                 error_reason: None,
                 args_digest: None,
+                request_id: None,
+                resumed: None,
             },
         };
 

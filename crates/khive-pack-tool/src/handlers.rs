@@ -1373,6 +1373,16 @@ async fn call_to_store(
         ]))
         .into());
     }
+    // The held call runs in this request's namespace, as tool.call(tool, args)
+    // requires, so a call naming another one is not held.
+    if let Some(nested) = args.get("namespace") {
+        if nested.as_str() != Some(token.namespace().as_str()) {
+            return Err(RuntimeError::InvalidInput(format!(
+                "{VERB}: args.namespace must be absent or name this request's namespace {:?}",
+                token.namespace().as_str()
+            )));
+        }
+    }
     let canonical = policy::canonical_call_args(args)?;
     if canonical.len() > STORED_CALL_LIMIT_BYTES {
         return Err(khive_types::KhiveError::invalid_input(format!(
@@ -1738,6 +1748,9 @@ mod claim_tests;
 #[cfg(test)]
 #[path = "decision_receipt_tests.rs"]
 mod decision_receipt_tests;
+#[cfg(test)]
+#[path = "resume_tests.rs"]
+mod resume_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
