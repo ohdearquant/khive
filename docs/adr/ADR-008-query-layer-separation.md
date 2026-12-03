@@ -885,7 +885,8 @@ bound on the complete input, since the probe stops as soon as it can refuse.
 
 ### Deployment setting
 
-`KHIVE_GQL_MATCH_TUPLE_LIMIT` defaults to **16,384** on local and shared deployments.
+`KHIVE_GQL_MATCH_TUPLE_LIMIT` defaults to **8,192** on local and shared deployments, as set
+by the deployment default recalibration below.
 Resolve and validate it once beside `KhiveRuntime::validated_background_limits` in each
 fallible preparation path, before preparing engines or starting a new background worker.
 Those paths are `new_with_file_backend`, `new_readonly_with_file_backend`,
@@ -907,7 +908,7 @@ change the cap for the deployment.
 
 For the Unreleased changelog accompanying implementation, record:
 
-> Connected comma-separated GQL MATCH queries now default to 16,384 visible binding
+> Connected comma-separated GQL MATCH queries now default to 8,192 visible binding
 > tuples before grouping, `DISTINCT`, ordering or paging. Previously successful queries
 > can now be refused with the cap and the observed lower bound. Operators can raise
 > `KHIVE_GQL_MATCH_TUPLE_LIMIT` or set it to `0` to disable the limit.
