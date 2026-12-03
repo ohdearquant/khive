@@ -23,7 +23,9 @@ pub use embed_batch::{EmbedSectionConfig, EntityEmbeddingFields, LegacyEmbedDevi
 #[path = "engine_config_peers.rs"]
 mod peers;
 pub use peers::EngineConfig;
-pub(crate) use peers::{canonical_engine_name, validate_peer_engines};
+pub(crate) use peers::{
+    builtin_engine_name, canonical_engine_name, validate_peer_engines, width_qualified_model,
+};
 
 #[path = "engine_config_computer.rs"]
 mod computer;
@@ -121,6 +123,16 @@ pub enum ConfigError {
         name: String,
         expected: i64,
         actual: usize,
+    },
+
+    #[error("engine {name:?}: use dims to configure a built-in output width")]
+    EngineWidthInName { name: String },
+
+    #[error("engine {name:?}: unsupported dims {width}: {reason}")]
+    UnsupportedEngineWidth {
+        name: String,
+        width: i64,
+        reason: String,
     },
 
     #[error("engine {name:?}: cannot mix legacy model/default/fusion_weight entries with canonical name/weight entries")]

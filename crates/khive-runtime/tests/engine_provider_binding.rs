@@ -18,6 +18,10 @@ use serde_json::{json, Value};
 
 const CUSTOM: &str = "binding-custom";
 const BUILTIN: &str = "all-minilm-l6-v2";
+const GEMMA: &str = "embeddinggemma-2";
+const GEMMA_256: &str = "embeddinggemma-2@256";
+const GEMMA_KEY: &str = "embeddinggemma_2";
+const GEMMA_256_KEY: &str = "embeddinggemma_2_256";
 
 #[derive(Default)]
 struct Calls {
@@ -146,6 +150,406 @@ async fn schema(runtime: &KhiveRuntime) -> Value {
     serde_json::to_value(rows).unwrap()
 }
 
+fn gemma_file_config(dir: &tempfile::TempDir, peers: Vec<EngineConfig>) -> RuntimeConfig {
+    let mut config = config(peers);
+    config.db_path = Some(dir.path().join("khive.db"));
+    config.volume_lock_dir = Some(dir.path().join("volume-locks"));
+    config
+}
+
+#[tokio::test]
+async fn native_gemma_storage_survives_width_selection_and_reordering() {
+    use khive_types::SubstrateKind;
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().unwrap();
+    let native_id = Uuid::new_v4();
+    let reduced_id = Uuid::new_v4();
+    let native_vector = vec![1.0; 768];
+    let reduced_vector = vec![1.0; 256];
+    let native = peer(GEMMA, None);
+    let native_explicit = peer(GEMMA, Some(768));
+    let reduced = peer(GEMMA, Some(256));
+    let token_namespace = Namespace::local();
+
+    {
+        let runtime = KhiveRuntime::new(gemma_file_config(&dir, vec![native])).unwrap();
+        let token = runtime.authorize(token_namespace.clone()).unwrap();
+        runtime
+            .vectors_for_model(&token, GEMMA)
+            .unwrap()
+            .insert(
+                native_id,
+                SubstrateKind::Entity,
+                "local",
+                "body",
+                vec![native_vector.clone()],
+            )
+            .await
+            .unwrap();
+    }
+    for (peers, expected_names, add_reduced) in [
+        (vec![native_explicit.clone()], vec![GEMMA], false),
+        (
+            vec![native_explicit.clone(), reduced.clone()],
+            vec![GEMMA, GEMMA_256],
+            true,
+        ),
+        (
+            vec![reduced.clone(), native_explicit],
+            vec![GEMMA_256, GEMMA],
+            false,
+        ),
+    ] {
+        let runtime = KhiveRuntime::new(gemma_file_config(&dir, peers)).unwrap();
+        runtime.finalize_embedding_engines().unwrap();
+        assert_eq!(
+            runtime.bound_embedding_engine_names().unwrap(),
+            expected_names
+        );
+        let token = runtime.authorize(token_namespace.clone()).unwrap();
+        assert_eq!(runtime.embedder_dimensions(GEMMA), Some(768));
+        let native_store = runtime.vectors_for_model(&token, GEMMA).unwrap();
+        let native_rows = native_store
+            .get_vectors(&[native_id, reduced_id], "local", "body")
+            .await
+            .unwrap();
+        assert_eq!(native_rows.get(&native_id), Some(&native_vector));
+        assert!(!native_rows.contains_key(&reduced_id));
+
+        if expected_names.contains(&GEMMA_256) {
+            assert_eq!(runtime.embedder_dimensions(GEMMA_256), Some(256));
+            let store = runtime.vectors_for_model(&token, GEMMA_256).unwrap();
+            if add_reduced {
+                store
+                    .insert(
+                        reduced_id,
+                        SubstrateKind::Entity,
+                        "local",
+                        "body",
+                        vec![reduced_vector.clone()],
+                    )
+                    .await
+                    .unwrap();
+            }
+            let rows = store
+                .get_vectors(&[native_id, reduced_id], "local", "body")
+                .await
+                .unwrap();
+            assert_eq!(rows.get(&reduced_id), Some(&reduced_vector));
+            assert!(!rows.contains_key(&native_id));
+            for (name, vector, expected) in [
+                (GEMMA, reduced_vector.clone(), "expected 768"),
+                (GEMMA_256, native_vector.clone(), "expected 256"),
+            ] {
+                let error = runtime.knn_in(&token, name, vector, 1).await.unwrap_err();
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn incompatible_existing_reduced_index_is_preserved_and_refused() {
+    use khive_types::SubstrateKind;
+    use uuid::Uuid;
+
+    for (stored_model, stored_width, refusal) in [
+        (GEMMA_256, 768, "incompatible dimensions"),
+        ("previous-custom", 256, "lacks an active binding"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let original = vec![1.0; stored_width];
+        {
+            let runtime = KhiveRuntime::new(gemma_file_config(&dir, vec![])).unwrap();
+            let store = runtime
+                .backend()
+                .vectors(GEMMA_256_KEY, stored_model, stored_width)
+                .unwrap();
+            store
+                .insert(
+                    id,
+                    SubstrateKind::Entity,
+                    "local",
+                    "body",
+                    vec![original.clone()],
+                )
+                .await
+                .unwrap();
+        }
+        let error = KhiveRuntime::new(gemma_file_config(&dir, vec![peer(GEMMA, Some(256))]))
+            .err()
+            .expect("binding must refuse an incompatible preexisting table");
+        assert!(error.to_string().contains(GEMMA_256), "{error}");
+        assert!(error.to_string().contains(refusal), "{error}");
+        let runtime = KhiveRuntime::new(gemma_file_config(&dir, vec![])).unwrap();
+        let rows = runtime
+            .backend()
+            .vectors(GEMMA_256_KEY, stored_model, stored_width)
+            .unwrap()
+            .get_vectors(&[id], "local", "body")
+            .await
+            .unwrap();
+        assert_eq!(rows.get(&id), Some(&original));
+    }
+}
+
+#[tokio::test]
+async fn legacy_custom_provider_index_without_active_binding_is_preserved() {
+    use khive_types::SubstrateKind;
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_name = "embeddinggemma-2-256";
+    let config = gemma_file_config(&dir, vec![peer(legacy_name, Some(256))]);
+    let id = Uuid::new_v4();
+    let vector = vec![1.0; 256];
+    let calls = Arc::new(Calls::default());
+    {
+        let runtime = KhiveRuntime::new(config.clone()).unwrap();
+        register(&runtime, legacy_name, 256, &calls);
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        runtime
+            .vectors_for_model(&token, legacy_name)
+            .unwrap()
+            .insert(
+                id,
+                SubstrateKind::Entity,
+                "local",
+                "body",
+                vec![vector.clone()],
+            )
+            .await
+            .unwrap();
+        assert!(runtime
+            .list_embedding_models(None)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    let error = KhiveRuntime::new(gemma_file_config(&dir, vec![peer(GEMMA, Some(256))]))
+        .err()
+        .expect("an unbound legacy index must not be taken over as a reduced peer");
+    let message = error.to_string();
+    for fragment in ["lacks an active binding", GEMMA_256_KEY, GEMMA_256] {
+        assert!(message.contains(fragment), "{message}");
+    }
+
+    let runtime = KhiveRuntime::new(config).unwrap();
+    register(&runtime, legacy_name, 256, &calls);
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let rows = runtime
+        .vectors_for_model(&token, legacy_name)
+        .unwrap()
+        .get_vectors(&[id], "local", "body")
+        .await
+        .unwrap();
+    assert_eq!(rows.get(&id), Some(&vector));
+    assert!(runtime
+        .list_embedding_models(None)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn reduced_startup_checks_metadata_and_vector_reads_exclude_other_tags() {
+    use khive_types::SubstrateKind;
+    use uuid::Uuid;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = gemma_file_config(&dir, vec![peer(GEMMA, Some(256))]);
+    let own_id = Uuid::new_v4();
+    let other_id = Uuid::new_v4();
+    let vector = vec![1.0; 256];
+    {
+        let runtime = KhiveRuntime::new(config.clone()).unwrap();
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        let own_store = runtime.vectors_for_model(&token, GEMMA_256).unwrap();
+        let other_store = runtime
+            .backend()
+            .vectors(GEMMA_256_KEY, "other-tag", 256)
+            .unwrap();
+        for (store, id) in [(own_store, own_id), (other_store, other_id)] {
+            store
+                .insert(
+                    id,
+                    SubstrateKind::Entity,
+                    "local",
+                    "body",
+                    vec![vector.clone()],
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let runtime = KhiveRuntime::new(config).unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let own_rows = runtime
+        .vectors_for_model(&token, GEMMA_256)
+        .unwrap()
+        .get_vectors(&[own_id, other_id], "local", "body")
+        .await
+        .unwrap();
+    assert_eq!(own_rows.get(&own_id), Some(&vector));
+    assert!(!own_rows.contains_key(&other_id));
+    let hits = runtime
+        .knn_in(&token, GEMMA_256, vector.clone(), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|hit| hit.subject_id).collect::<Vec<_>>(),
+        [own_id]
+    );
+    let other_rows = runtime
+        .backend()
+        .vectors(GEMMA_256_KEY, "other-tag", 256)
+        .unwrap()
+        .get_vectors(&[other_id], "local", "body")
+        .await
+        .unwrap();
+    assert_eq!(other_rows.get(&other_id), Some(&vector));
+}
+
+#[test]
+fn registered_storage_identity_is_checked_even_for_an_empty_reduced_index() {
+    let model = EmbeddingModel::EmbeddingGemma2;
+    for other_name in [GEMMA_256_KEY, "EmbeddingGemma-2-256"] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let runtime = KhiveRuntime::new(gemma_file_config(&dir, vec![])).unwrap();
+            runtime
+                .backend()
+                .vectors(GEMMA_256_KEY, other_name, 256)
+                .unwrap();
+            runtime
+                .backend()
+                .register_embedding_model(other_name, "custom", "v1", 256)
+                .unwrap();
+            runtime
+                .backend()
+                .register_embedding_model(GEMMA_256, model.model_id(), model.key_version(), 256)
+                .unwrap();
+        }
+        let error = KhiveRuntime::new(gemma_file_config(&dir, vec![peer(GEMMA, Some(256))]))
+            .err()
+            .expect("another active identity reserves the physical key even without rows");
+        let message = error.to_string();
+        for fragment in ["incompatible active binding", GEMMA_256, other_name] {
+            assert!(message.contains(fragment), "{message}");
+        }
+    }
+}
+
+#[test]
+fn matching_native_provider_and_reduced_peer_bind_independently() {
+    let runtime = make_runtime(vec![peer(GEMMA, Some(256)), peer(GEMMA, None)]);
+    let calls = Arc::new(Calls::default());
+    register(&runtime, GEMMA, 768, &calls);
+    for name in [GEMMA_256, GEMMA_256_KEY] {
+        let error = runtime
+            .try_register_embedder(Provider {
+                name: name.into(),
+                dims: 256,
+                calls: Arc::clone(&calls),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
+    }
+    runtime.finalize_embedding_engines().unwrap();
+    assert_eq!(
+        runtime.bound_embedding_engine_names().unwrap(),
+        [GEMMA_256, GEMMA]
+    );
+    assert_eq!(calls.builds.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires already provisioned EmbeddingGemma 2; set LATTICE_EMBEDDINGGEMMA2_MODEL_DIR"]
+async fn real_gemma_reduced_query_and_document_prefixes_match_and_persist() {
+    use khive_types::SubstrateKind;
+    use uuid::Uuid;
+
+    let weights = std::path::PathBuf::from(
+        std::env::var_os("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR")
+            .expect("point to already provisioned EmbeddingGemma 2 files"),
+    );
+    for required in ["config.json", "model.safetensors", "tokenizer.json"] {
+        assert!(weights.join(required).is_file(), "missing local {required}");
+    }
+    let runtime = make_runtime(vec![peer(GEMMA, None), peer(GEMMA, Some(256))]);
+    runtime.finalize_embedding_engines().unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let text = "A small observatory records winter star fields on a clear night.";
+
+    for (field, order) in [
+        ("query", [GEMMA_256, GEMMA]),
+        ("document", [GEMMA, GEMMA_256]),
+    ] {
+        let mut first_pass = std::collections::BTreeMap::new();
+        for engine in order.into_iter().chain(order.into_iter().rev()) {
+            let vector = if field == "query" {
+                runtime.embed_query_with_model(engine, text).await.unwrap()
+            } else {
+                runtime
+                    .embed_document_with_model_outcome(engine, text)
+                    .await
+                    .unwrap()
+                    .vector
+            };
+            if let Some(previous) = first_pass.get(engine) {
+                assert_eq!(&vector, previous, "{field} cache hit in {engine}");
+            } else {
+                first_pass.insert(engine, vector);
+            }
+        }
+        let native = &first_pass[GEMMA];
+        let reduced = &first_pass[GEMMA_256];
+        assert_eq!(native.len(), 768);
+        assert_eq!(reduced.len(), 256);
+        let norm = native[..256]
+            .iter()
+            .map(|value| f64::from(*value).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        for (short, long) in reduced.iter().zip(native) {
+            assert!(
+                (f64::from(*short) - f64::from(*long) / norm).abs() <= 1e-5,
+                "{field}"
+            );
+        }
+
+        for (name, key) in [(GEMMA, GEMMA_KEY), (GEMMA_256, GEMMA_256_KEY)] {
+            let id = Uuid::new_v4();
+            let vector = &first_pass[name];
+            let store = runtime.vectors_for_model(&token, name).unwrap();
+            store
+                .insert(
+                    id,
+                    SubstrateKind::Entity,
+                    "local",
+                    field,
+                    vec![vector.clone()],
+                )
+                .await
+                .unwrap();
+            let persisted = runtime.backend().vectors(key, name, vector.len()).unwrap();
+            let rows = persisted.get_vectors(&[id], "local", field).await.unwrap();
+            assert_eq!(rows.get(&id), Some(vector));
+            let found = runtime
+                .knn_in(&token, name, vector.clone(), 5)
+                .await
+                .unwrap();
+            assert!(
+                found.iter().any(|hit| hit.subject_id == id),
+                "{name}/{field}: {found:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn toml_custom_first_binds_in_order_without_build_or_schema_change() {
     let dir = tempfile::tempdir().unwrap();
@@ -231,10 +635,11 @@ fn missing_later_peer_does_not_publish_partial_binding_and_retry_is_idempotent()
 }
 
 #[test]
-fn actual_dimensions_are_checked_after_registration_without_loading_models() {
-    let builtin = make_runtime(vec![peer(BUILTIN, Some(385))]);
+fn built_in_and_custom_dimensions_refuse_before_loading_models() {
     invalid(
-        builtin.finalize_embedding_engines().unwrap_err(),
+        KhiveRuntime::new(config(vec![peer(BUILTIN, Some(385))]))
+            .err()
+            .expect("unsupported built-in width must refuse during configuration"),
         &[BUILTIN, "385", "384"],
     );
     let calls = Arc::new(Calls::default());

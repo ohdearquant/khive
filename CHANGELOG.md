@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `KhiveRuntime::vector_model_metadata` resolves a registered engine's canonical storage
+  identity and effective vector width without opening its index or loading model weights (#6680).
 - `fusion_strategy` in a new `[memory]` config section sets the strategy `memory.recall` uses when a
   request names none: `rrf`, `weighted`, `union`, `vector_only` or `keyword_only`. A request naming
   its own strategy, or passing a whole `config`, still decides its own recall, and brain tuning keeps
@@ -183,6 +185,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at this build's current schema; the command never creates or migrates a file. No verb reaches it.
 
 ### Changed
+
+- Writable runtime assembly with reduced-width peers fails if embedding model registration fails.
+  The infallible Rust constructors `KhiveRuntime::from_backend` and
+  `KhiveRuntime::from_backend_in_domain` panic in that case. Use their fallible counterparts to
+  handle the startup error (#6680).
 
 - The MCP server and the computer bridge use rmcp 3.12.1. The two advisory exceptions kept for rmcp 2.2
   (RUSTSEC-2026-0457 and RUSTSEC-2026-0462) are removed, as both are fixed from rmcp 3.9. A `tools/list` reply

@@ -655,6 +655,20 @@ The applied report gives the store's page counts before and after and the pages 
 go on SQLite's free list and are reused by later writes; the file itself shrinks only after
 `VACUUM`. Files outside the database, such as an ANN snapshot on disk, are not touched.
 
+#### Recovering from a reduced-width index binding refusal
+
+An existing reduced-width vector table needs both the configured width and its active model
+identity in the database registry. For example, a previously registered custom provider may have
+created `vec_embeddinggemma_2_256` without an active registry entry for `embeddinggemma-2@256`.
+Startup preserves the table and returns an error.
+
+Remove the reduced peer from `[[engines]]` to resume serving through the remaining configured
+engines. Use `kkernel engine status embeddinggemma-2@256 --db <path>` to inspect the recorded
+identity. To recover that peer, restore a verified database backup containing the matching table
+and active model entry, or configure the peer in a separate writable database and explicitly
+re-embed the records there. Keep the original database for recovery. An index's width alone
+cannot identify the model and key version that produced it, so there is no automatic adoption.
+
 ### `kkernel vector`: capabilities and orphan cleanup
 
 `vector capabilities [--human] [--engine <name>] [--db <path>]` prints a **static** capability

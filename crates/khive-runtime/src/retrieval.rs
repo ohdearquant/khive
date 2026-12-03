@@ -242,11 +242,16 @@ async fn document_embeddings(
 
 /// Maximum document bytes accepted before the embedding service adds its model prefix.
 pub fn document_embedding_budget(model_name: &str) -> usize {
-    parse_embedding_model_alias(model_name)
+    lattice_model_for_engine(model_name)
         .and_then(|model| model.document_instruction())
         .map_or(MAX_TEXT_BYTES, |prefix| {
             MAX_TEXT_BYTES.saturating_sub(prefix.len())
         })
+}
+
+fn lattice_model_for_engine(model_name: &str) -> Option<EmbeddingModel> {
+    parse_embedding_model_alias(model_name)
+        .or_else(|| crate::engine_config::width_qualified_model(model_name))
 }
 
 /// Return the longest UTF-8-safe prefix of `text` within `max_bytes` and whether it was shortened.
@@ -305,7 +310,7 @@ impl KhiveRuntime {
     ///
     /// Returns `UnknownModel` if `model_name` is not in the embedder registry.
     pub async fn embed_with_model(&self, model_name: &str, text: &str) -> RuntimeResult<Vec<f32>> {
-        let model = parse_embedding_model_alias(model_name);
+        let model = lattice_model_for_engine(model_name);
         let service = self.embedder(model_name).await?;
         let emb_model = model.unwrap_or_default();
         // Issued-at-dispatch: count before the provider await so a call that
@@ -359,7 +364,7 @@ impl KhiveRuntime {
         model_name: &str,
         text: &str,
     ) -> RuntimeResult<DocumentEmbeddingOutcome> {
-        let model = parse_embedding_model_alias(model_name);
+        let model = lattice_model_for_engine(model_name);
         let (service, audited_document_preparation) = self
             .embedder_with_input_attestation(model_name, token)
             .await?;
@@ -434,7 +439,7 @@ impl KhiveRuntime {
         let _phase = khive_storage::request_context::enter_search_phase(
             khive_storage::request_context::SearchPhase::VectorEmbedding,
         );
-        let model = parse_embedding_model_alias(model_name);
+        let model = lattice_model_for_engine(model_name);
         let service = match token {
             Some(token) => self.embedder_with_token(token, model_name).await?,
             None => self.embedder(model_name).await?,
@@ -529,7 +534,7 @@ impl KhiveRuntime {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        let model = parse_embedding_model_alias(model_name);
+        let model = lattice_model_for_engine(model_name);
         let service = self.embedder(model_name).await?;
         let emb_model = model.unwrap_or_default();
         let out = with_embedding_admission(service.embed(texts, emb_model)).await;
@@ -602,7 +607,7 @@ impl KhiveRuntime {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        let model = parse_embedding_model_alias(model_name);
+        let model = lattice_model_for_engine(model_name);
         let (service, audited_document_preparation) = self
             .embedder_with_input_attestation(model_name, token)
             .await?;
@@ -731,7 +736,7 @@ impl KhiveRuntime {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        let model = parse_embedding_model_alias(model_name);
+        let model = lattice_model_for_engine(model_name);
         let service = self.embedder(model_name).await?;
         let emb_model = model.unwrap_or(CUSTOM_QUERY_ROLE_MODEL);
         let out = match model {
