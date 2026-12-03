@@ -112,7 +112,7 @@ This avoids a breaking change to `EventFilter` (which is a public storage type) 
 feature that personal-deployment volumes will rarely stress. When volume justifies
 index-backed filtering, `EventFilter` can be extended under a semver bump.
 
-*Superseded 2026-12-03 by the note under Tests; the paragraph stays for the record.*
+_Superseded 2026-12-03 by the note under Tests; the paragraph stays for the record._
 
 **Namespace isolation.** The handler always forces the caller's namespace into the
 filter; the wire-level `namespace` parameter (if any) is dropped before reaching the
