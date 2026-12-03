@@ -13,7 +13,7 @@ use khive_runtime::{micros_to_iso, KhiveRuntime, Namespace, RuntimeConfig};
 use khive_storage::Event;
 use khive_types::{EventKind, SubstrateKind};
 use rmcp::{
-    model::{CallToolRequestParams, ClientInfo},
+    model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
 use serde_json::{json, Value};
@@ -33,8 +33,8 @@ const CALL_COUNT: usize = 5;
 struct EventPageClient;
 
 impl ClientHandler for EventPageClient {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 
