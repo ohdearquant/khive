@@ -32,6 +32,16 @@
 # allowlist at stub-marker-allowlist.txt -- see that file's header for the
 # format.
 #
+# `--tree <dir>` scans a directory that holds exactly the tracked files, such as
+# a checkout with no repository beside it, where git cannot run. It walks the
+# directory the way the self-test fixtures are walked: directories named
+# `target` or `.cargo-target` are build output and are not entered. The mode is
+# opt-in and never chosen for the caller: with no flag the scan still refuses a
+# tree git cannot read, so scripts/ci.sh keeps judging the committed tree. The
+# self-test checks that both modes discover the same files for HEAD. In either
+# mode the default allowlist is the scanned tree's own
+# scripts/stub-marker-allowlist.txt.
+#
 # SCOPE (documented non-goal): this is a placeholder-LANGUAGE net over the
 # literal spellings `panic!`/`unreachable!` only. It does not resolve macro
 # aliases, re-exports, or wrapper macros (e.g. a local `crash!` expanding to
@@ -43,8 +53,8 @@
 # walks, and the symlink handling applied to each:
 #
 #   script self-location     | `cd $(dirname $0) && pwd`         | trusted; resolved once at startup
-#   crates/ regular .rs      | `git ls-tree -r HEAD` mode 100644/100755, self-test fallback `find -type f` | only tracked-regular/self-test-real files scanned; committed-tree, not index, state
-#   crates/ any symlink      | `git ls-tree -r HEAD` mode 120000, self-test fallback `find -type l` | HARD-FAIL, named via sanitize_for_ci, before scanning
+#   crates/ regular .rs      | `git ls-tree -r HEAD` mode 100644/100755, self-test and `--tree` walk `find -type f` | only tracked-regular/self-test-real files scanned; committed-tree, not index, state
+#   crates/ any symlink      | `git ls-tree -r HEAD` mode 120000, self-test and `--tree` walk `find -type l` | HARD-FAIL, named via sanitize_for_ci, before scanning
 #   discovered .rs reads     | per-component `os.open(O_RDONLY|O_NOFOLLOW, dir_fd=...)` walk from a root fd, in the scan loop | proves every path component from the scan root down to the file -- not just the final one -- is not a symlink at read time; a post-discovery swap of the file OR any parent directory (a build step/proc-macro racing the guard, or a working-tree entry diverging from its clean git tree entry) raises ELOOP and hard-fails that path by name, rather than silently following or reading a replacement
 #   allowlist file            | `os.open(O_RDONLY|O_NOFOLLOW)`    | symlink refused atomically; in-repo default must also resolve under the scan root; env override is containment-exempt but still symlink-refused
 #   temp transport files      | `mktemp`                          | mktemp regular files (O_EXCL); not attacker-controlled
@@ -78,6 +88,29 @@ check_ci_phase_order() {
         return 1
     fi
     return 0
+}
+
+# Prints what discover() finds under $1 in mode $2 (git or find), one
+# "file <path>" or "symlink <path>" line each, with $1 taken off the front of
+# the path, sorted. A path outside $1 is printed whole after "outside-root", so
+# it can never compare equal to a path inside.
+list_discovered() {
+    root="$1"
+    mode="$2"
+    file_list="$(mktemp)"
+    symlink_list="$(mktemp)"
+    if ! discover; then
+        return 1
+    fi
+    {
+        tr '\0' '\n' < "$file_list" | awk -v p="$root/" -v k=file \
+            '{ print k " " (substr($0, 1, length(p)) == p ? substr($0, length(p) + 1) : "outside-root " $0) }'
+        tr '\0' '\n' < "$symlink_list" | awk -v p="$root/" -v k=symlink \
+            '{ print k " " (substr($0, 1, length(p)) == p ? substr($0, length(p) + 1) : "outside-root " $0) }'
+    } | LC_ALL=C sort
+    listed_rc=$?
+    rm -f "$file_list" "$symlink_list"
+    return "$listed_rc"
 }
 
 self_test() {
@@ -792,6 +825,49 @@ LSTREEFAILFIXTURE
         fi
     fi
 
+    # --tree walks a directory where git cannot run. For the same commit it
+    # must discover exactly what git mode discovers, or a checkout judged
+    # without git could pass a file the committed tree fails. git archive
+    # writes HEAD alone (no working-tree edits, no untracked files), and the
+    # two discoveries are compared path by path. Both must be non-empty: two
+    # empty listings agree and prove nothing.
+    agree="$tmp/agree-tree"
+    mkdir -p "$agree"
+    if ! git -C "$ROOT" archive --format=tar -o "$tmp/agree.tar" HEAD crates scripts \
+        || ! tar -xf "$tmp/agree.tar" -C "$agree"; then
+        echo "self-test FAILED: could not write HEAD out with git archive for the tree-mode agreement case"
+        status=1
+    else
+        if ! list_discovered "$ROOT" git > "$tmp/agree-git.txt" \
+            || ! list_discovered "$agree" find > "$tmp/agree-tree.txt"; then
+            echo "self-test FAILED: a discovery failed in the tree-mode agreement case"
+            status=1
+        elif ! grep -q '^file ' "$tmp/agree-git.txt" || ! grep -q '^file ' "$tmp/agree-tree.txt"; then
+            echo "self-test FAILED: the tree-mode agreement case discovered no .rs file in one mode, which proves nothing"
+            status=1
+        elif ! cmp -s "$tmp/agree-git.txt" "$tmp/agree-tree.txt"; then
+            echo "self-test FAILED: --tree and git mode discover different files for HEAD (< git mode, > --tree):"
+            diff "$tmp/agree-git.txt" "$tmp/agree-tree.txt" || true
+            status=1
+        fi
+        # The whole scan in tree mode, with the tree's own allowlist.
+        if ! STUB_MARKER_ALLOWLIST= scan "$agree" find > "$tmp/agree-scan.log" 2>&1; then
+            echo "self-test FAILED: the --tree scan of HEAD failed"
+            cat "$tmp/agree-scan.log"
+            status=1
+        fi
+        # The walk is opt-in: without it, a tree git cannot read still refuses.
+        if STUB_MARKER_ALLOWLIST= scan "$agree" git > "$tmp/agree-nogit.log" 2>&1; then
+            echo "self-test FAILED: git mode on a directory that is not a git working tree should have refused"
+            cat "$tmp/agree-nogit.log"
+            status=1
+        elif ! grep -qF 'is not inside a git working tree' "$tmp/agree-nogit.log"; then
+            echo "self-test FAILED: the refusal outside a git working tree did not say why"
+            cat "$tmp/agree-nogit.log"
+            status=1
+        fi
+    fi
+
     # Security-ordering regression (#560 follow-up): the placeholder scan phase
     # must run before any cargo phase in ci.sh, so no PR-controlled build step or
     # proc-macro runs before the guard reads the tree. A guard running after cargo
@@ -985,12 +1061,12 @@ PYWF
     return "$status"
 }
 
-scan() {
-    root="$1"
-    mode="${2:-find}"
-    file_list="$(mktemp)"
-    symlink_list="$(mktemp)"
-
+# Lists the .rs files and the symlinks under $root/crates for $mode (git: the
+# committed HEAD tree; find: a walk of the directory) into $file_list and
+# $symlink_list as NUL-separated absolute paths. Every failure removes both
+# lists, reports itself and returns 1, so a caller may run it in a conditional,
+# where set -e does not apply.
+discover() {
     if [ "$mode" = "git" ]; then
         # Tracked-tree discovery (production): `git ls-tree -r HEAD` reads
         # the HEAD COMMIT's tree object, which is immutable once committed --
@@ -1038,6 +1114,7 @@ scan() {
             echo "stub-marker scan: git ls-tree -r HEAD -- crates/ failed (exit $git_rc) -- refusing to scan a partial or absent tree listing" >&2
             return 1
         fi
+        py_rc=0
         python3 -c '
 import os
 import sys
@@ -1070,11 +1147,17 @@ with open(out_symlinks, "wb") as fh:
     fh.write(b"\0".join(os.fsencode(p) for p in symlinks))
     if symlinks:
         fh.write(b"\0")
-' "$root" "$file_list" "$symlink_list" "$tree_list"
+' "$root" "$file_list" "$symlink_list" "$tree_list" || py_rc=$?
         rm -f "$tree_list"
+        if [ "$py_rc" -ne 0 ]; then
+            rm -f "$file_list" "$symlink_list"
+            echo "stub-marker scan: reading the git ls-tree listing failed (exit $py_rc) -- refusing to scan a partial listing" >&2
+            return 1
+        fi
     else
-        # find-mode discovery: self-test fixture trees only (mktemp -d
-        # trees, never git repos) -- production always uses git mode above.
+        # find-mode discovery: self-test fixture trees (mktemp -d trees,
+        # never git repos) and `--tree <dir>`, a checkout where git cannot
+        # run. scripts/ci.sh always uses git mode above.
         # NUL-delimited discovery and transport end-to-end: a filename may
         # legally contain a newline (or any byte but NUL and `/`), and this
         # scanner's own findings later echo filenames straight into CI
@@ -1084,10 +1167,14 @@ with open(out_symlinks, "wb") as fh:
         # the render side. Only `target`/`.cargo-target` (build-artifact
         # dirs, per .gitignore) are pruned here -- fixture trees have no git
         # index to consult.
-        find "$root/crates" \
+        if ! find "$root/crates" \
             \( -name 'target' -o -name '.cargo-target' \) -type d -prune \
             -o -name '*.rs' -type f -print0 \
-            > "$file_list"
+            > "$file_list"; then
+            rm -f "$file_list" "$symlink_list"
+            echo "stub-marker scan: walking $root/crates failed -- refusing to scan a partial listing" >&2
+            return 1
+        fi
 
         # Filesystem-indirection guard: collect EVERY symlink under crates/
         # (any name, file or directory), excluding the same pruned
@@ -1095,10 +1182,24 @@ with open(out_symlinks, "wb") as fh:
         # above but compiled by Cargo; a symlinked directory is not descended
         # by find (no -L) yet Cargo builds through it. The python below
         # hard-fails on any of them.
-        find "$root/crates" \
+        if ! find "$root/crates" \
             \( -name 'target' -o -name '.cargo-target' \) -type d -prune \
             -o -type l -print0 \
-            > "$symlink_list"
+            > "$symlink_list"; then
+            rm -f "$file_list" "$symlink_list"
+            echo "stub-marker scan: walking $root/crates for symlinks failed -- refusing to scan a partial listing" >&2
+            return 1
+        fi
+    fi
+}
+
+scan() {
+    root="$1"
+    mode="${2:-find}"
+    file_list="$(mktemp)"
+    symlink_list="$(mktemp)"
+    if ! discover; then
+        return 1
     fi
 
     if [ ! -s "$file_list" ] && [ ! -s "$symlink_list" ]; then
@@ -1107,7 +1208,10 @@ with open(out_symlinks, "wb") as fh:
         return 1
     fi
 
-    allowlist="${STUB_MARKER_ALLOWLIST:-$SCRIPT_DIR/stub-marker-allowlist.txt}"
+    # The default is the scanned tree's own copy: for the production scan
+    # ($ROOT) that is the file beside this script, and for --tree it is the
+    # tree's, the reviewed list for that tree.
+    allowlist="${STUB_MARKER_ALLOWLIST:-$root/scripts/stub-marker-allowlist.txt}"
     # Whether the allowlist path came from the env override (a deliberate
     # operator choice, containment-exempt) or the in-repo default (must resolve
     # under the scan root). Symlink refusal applies to BOTH; see load_allowlist.
@@ -1863,11 +1967,19 @@ case "${1:-}" in
     --self-test)
         self_test
         ;;
+    --tree)
+        # Opt-in walk of a checkout where git cannot run; see the header.
+        if [ "$#" -ne 2 ] || [ -z "$2" ] || [ ! -d "$2" ]; then
+            echo "usage: $0 [--self-test | --tree <dir>]" >&2
+            exit 2
+        fi
+        scan "$2" find
+        ;;
     "")
         scan "$ROOT" git
         ;;
     *)
-        echo "usage: $0 [--self-test]" >&2
+        echo "usage: $0 [--self-test | --tree <dir>]" >&2
         exit 2
         ;;
 esac
