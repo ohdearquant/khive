@@ -2062,18 +2062,23 @@ API. It changes no classification: which answers are refusals, and which are `re
    `message` string followed by each entry of `errors`: the entry's own `message` string, or for an
    entry without one its `resource`, `field` and `code` strings joined by spaces, or the entry itself
    when it is a string. The top-level message and the first entry are joined by a colon and a
-   space, entries by a semicolon and a space. A body that is not JSON, or holds none of these, gives
+   space, entries by a semicolon and a space. A string that is empty or only whitespace counts as
+   absent and a value that is not a string is ignored, so with no top-level message the entries stand
+   alone, joined the same way. A body that is not JSON, or holds none of these, gives
    no message, and the status stands alone. `documentation_url` and every other field of the body
    are not kept, and no response header is kept beyond the status.
 3. **Cleaned, then redacted, inside the transport.** First each run of whitespace, line breaks
-   included, becomes one space, and the characters Amendment 15 removes from platform text
-   (categories Cc, Cf, Zl and Zp) are removed; accented and Han text is kept whole. Then three things
+   included, becomes one space, whitespace at either end is dropped, and the characters Amendment 15
+   removes from platform text (categories Cc, Cf, Zl and Zp) are removed; accented and Han text is
+   kept whole. A message that cleaning leaves empty is no message: the status stands alone and the receipt's
+   `message` is null. Then three things
    are replaced with `[redacted]`: every occurrence of the credential the call used; any token in a
    shape the platform issues, a run of letters, digits and underscores that begins `ghp_`, `gho_`,
    `ghu_`, `ghs_`, `ghr_` or `github_pat_`; and the userinfo of any URL, the text after `://` up to
    an `@` that comes before any `/` or space. Redaction runs after cleaning, so a credential split by
-   a character cleaning removes is whole again when it is matched. Only then does the text leave the
-   transport.
+   a character cleaning removes is whole again when it is matched. An occurrence is the credential's
+   characters in a row in the cleaned text: a credential split by anything cleaning keeps, a space or
+   a combining mark among them, is not matched, and this amendment does not claim it. Only then does the text leave the transport.
 4. **Bounded, and the bound is reported.** At most 1,000 characters of the cleaned and redacted
    message are kept, where a character is a Unicode scalar value and the cut falls between two of
    them. `message_cut` is true when more remained, so a cut message never reads as the whole of what
@@ -2118,8 +2123,8 @@ It does not change which answers count as refusals, retry a refused request, fol
      `{status: 422, message: "Validation Failed: A pull request already exists for o:b.", message_cut: false}`.
 162. **An entry without its own message.** `{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","code":"missing_field"}, "second"]}`
      gives `Validation Failed: Issue title missing_field; second`.
-163. **Status alone.** `git.pr_close` answered 404 with an empty body, and with a body that is not
-     JSON, each returns `remote_refused; receipt_id=<id>: status 404`, with `message` null in the
+163. **Status alone.** `git.pr_close` answered 404 with an empty body, with a body that is not
+     JSON, and with a message of only whitespace and U+200B, each returns `remote_refused; receipt_id=<id>: status 404`, with `message` null in the
      receipt.
 164. **Cleaning.** A message holding the call's credential, a line break, U+202E and a bell character
      returns `[redacted]` where the credential was, one space for the break, and neither hidden
@@ -2136,6 +2141,7 @@ It does not change which answers count as refusals, retry a refused request, fol
      `remote_refused` with no status and no record.
 168. **A split credential.** A message holding the call's credential with U+200B inserted between two
      of its characters returns `[redacted]` where the credential was, and no part of the credential.
+     The same credential split by U+034F is returned as sent: this amendment does not claim that form.
 169. **A token the call did not use.** A message holding a token that is not the call's credential,
      in the platform's shape (`ghp_` followed by 36 letters and digits), returns `[redacted]` in its
      place.
