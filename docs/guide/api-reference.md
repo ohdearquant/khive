@@ -4059,9 +4059,14 @@ combine. With `include_decision=true` each row carries `decision` for `actor` (d
 
 ### `tool.check` — Assertive
 
-`tool.check(tool, actor)`: active grant, then the most specific matching policy (`deny` over `ask` over
+`tool.check(tool, actor, args)`: active grant, then the most specific matching policy (`deny` over `ask` over
 `allow` on ties), then the default (`allow` for `read` side effects, `ask` otherwise and for unregistered
 names). An `allow` from a counted grant also reports `uses_left`; checking consumes no use.
+
+With `args` the decision is for that call (`{}` describes a call with no arguments). A grant on a request
+that holds one call's arguments (`tool.request` below) answers only a check whose `args` have the same
+digest, taken over the canonical JSON of the value, so key order and whitespace do not change it. Without
+`args` no such grant answers.
 
 For a registered tool the side effect is the stricter of the row's and its target's own class: a
 `khive:<pack>` verb is `read` only when that pack serves it and the gate classifies it as a read,
@@ -4075,7 +4080,9 @@ an `mcp:<server>` tool only when its mount lists it with effect `read` (a row na
 `tool.check` gives the caller and records it as a `tool_check_decided` event; a `deny` or `ask`
 refuses with the decision object and that event's id, and nothing runs. An argument other than
 `tool`, `args` and `namespace` is refused before anything is recorded, and so is a `namespace` inside
-`args` other than the call's own; no key of `args` changes the actor the target runs as. On `allow`:
+`args` other than the call's own; no key of `args` changes the actor the target runs as. The decision is
+for the call's `args` (absent `args` are `{}`), so a grant on a request that holds one call's arguments
+allows only a call whose `args` have the same digest. On `allow`:
 
 - A `khive:<pack>` row runs the verb it names through the verb registry under the caller's identity,
   so the gate checks that verb as it checks a direct call, and in the call's own namespace and read
@@ -4110,8 +4117,8 @@ refuses with the decision object and that event's id, and nothing runs. An argum
   nothing, records the call with `spend_failed` and the error's kind, and returns the store's error.
 
 Every call allowed at its decision appends one `tool_called` event without the arguments or the
-result: the actor, the row, the verb dispatched, the decision's source and id, `uses_left`, the
-outcome, and an error class and reason from the fixed list in ADR-180 Amendment 9 item 9. A refusal
+result: the actor, the row, the verb dispatched, the digest of the arguments dispatched, the
+decision's source and id, `uses_left`, the outcome, and an error class and reason from the fixed list in ADR-180 Amendment 9 item 9. A refusal
 after the decision names that event's id as `receipt_id`.
 
 In a `request` response, the call's entry carries that event beside `result` as
@@ -4124,9 +4131,15 @@ gets the result and no `receipt`.
 
 ### `tool.request` — Directive
 
-`tool.request(tool, actor, scope, reason, notify)`: returns the decision with `request_id: null` when
+`tool.request(tool, actor, args, scope, reason, notify)`: returns the decision with `request_id: null` when
 already allowed; otherwise inserts a `requested` row and, when `notify` names an actor and the comm pack
 is loaded, mails it.
+
+With `args` the request holds that one call: a row is recorded even when policy already allows, its
+`args_digest` and `args` are listed by `tool.requests` and never change, and a grant on it allows only a
+call whose arguments have the same digest. `args` are refused for a tool `tool.call` does not run (a row
+whose source is not `khive:` or `mcp:`), above 65536 canonical bytes, or when the credential screen
+flags a value; the refusal names the value's path, never the value.
 
 ### `tool.grant` / `tool.deny` / `tool.revoke` — Declaration
 
@@ -4136,7 +4149,8 @@ current status. A requester cannot grant its own request.
 
 `uses` is optional and must be a positive integer. It is stored on the grant as `uses_left`, and a
 counted grant is active only while `uses_left` is above zero. The grant decision sets the count: a
-grant without `uses` is uncounted, whatever count the request held before. `tool.call` allowed by a
+grant without `uses` is uncounted, whatever count the request held before, except on a request that
+holds one call's `args`, where it allows one use. `tool.call` allowed by a
 counted grant spends one use before its dispatch. `exec.run` allowed by a counted grant
 spends one use after its pre-launch checks pass and before the sandbox starts; a run refused by
 those checks spends none. A spent use is not returned, whether the run then fails before its
