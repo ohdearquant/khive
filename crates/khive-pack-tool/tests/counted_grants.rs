@@ -256,6 +256,39 @@ async fn a_spend_that_fails_after_its_decrement_rolls_the_decrement_back() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+async fn a_grant_decision_that_fails_after_its_update_rolls_the_decision_back() {
+    let f = Fixture::new();
+    f.register(TOOL).await;
+    let id = f.request(TOOL, ACTOR).await;
+    // Once the status changes, the row moves to another id, so the unit's
+    // read-back of the decided grant finds nothing after its write.
+    f.rt.backend()
+        .apply_pack_ddl_statements(&[
+            "CREATE TRIGGER move_decided_grant AFTER UPDATE OF status ON tool_grants \
+             BEGIN UPDATE tool_grants SET id = NEW.id || '-moved' WHERE id = NEW.id; END",
+        ])
+        .unwrap();
+
+    let error = f.call_err("tool.grant", json!({"id":id, "uses":2})).await;
+    assert!(error.contains("disappeared"), "{error}");
+
+    // The decision and the move were rolled back together.
+    let moved = format!("{id}-moved");
+    let rows = f.call("tool.requests", json!({})).await["requests"].clone();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != moved),
+        "{rows}"
+    );
+    let row = f.row(&id).await;
+    assert_eq!(row["status"], "requested", "{row}");
+    assert!(row["uses_left"].is_null(), "{row}");
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn an_uncounted_grant_spends_nothing() {
     let f = Fixture::new();
     let entity = f.register(TOOL).await;

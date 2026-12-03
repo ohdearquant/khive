@@ -4083,18 +4083,29 @@ refuses with the decision object and that event's id, and nothing runs. An argum
 - An `mcp:<server>` row is refused: `mount_not_configured` when no mount has that name, and
   `mount_call_unavailable` when one does, because dispatch to a mount is not available yet.
 - An `exec:` row is refused with `use_exec_run` (run it with `exec.run`), any other source with
-  `source_not_callable`, an unregistered name with `not_registered`, a `khive:` row whose verb no
-  loaded pack serves with `verb_not_served`, and a row named `tool.call` with `calls_itself`.
+  `source_not_callable`, an unregistered name with `not_registered`, a `khive:<pack>` row whose verb
+  that pack does not serve, or no loaded pack serves, with `verb_not_served`, and a row named
+  `tool.call` with `calls_itself`. A row `stats` with source `khive:memory` is refused even though
+  the `kg` pack serves `stats`, since its decision was made for the `memory` pack.
 - A counted grant's use is spent before the dispatch and is not returned when the target fails. A
   call that finds the last use already spent by another call is refused with `grant_spent`, naming
   the grant. Under a counted grant, a target that decides its own grant (a `git` verb,
   `tool.correct_source` or `tool.restore`) is refused with `counted_grant_not_admitted` before any
-  use is spent: call such a verb directly.
+  use is spent: call such a verb directly. A spend that fails in the store rolls back, dispatches
+  nothing, records the call with `spend_failed` and the error's kind, and returns the store's error.
 
 Every call allowed at its decision appends one `tool_called` event without the arguments or the
 result: the actor, the row, the verb dispatched, the decision's source and id, `uses_left`, the
 outcome, and an error class and reason from the fixed list in ADR-180 Amendment 9 item 9. A refusal
 after the decision names that event's id as `receipt_id`.
+
+In a `request` response, the call's entry carries that event beside `result` as
+`receipt: {"kind": "tool_called", "id": "<event id>"}`, and `get(id=<event id>)` reads it back.
+`result` stays the target's result, so `|` and `$prev` chain as before and `$prev` never resolves to
+the receipt. When the event cannot be written after the target ran, the entry carries
+`receipt: null` and a `tool_called_record_failed` advisory whose `decision_event_id` names the
+decision event that records the allow. A caller that dispatches through the verb registry directly
+gets the result and no `receipt`.
 
 ### `tool.request` — Directive
 

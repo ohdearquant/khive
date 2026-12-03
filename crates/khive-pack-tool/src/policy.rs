@@ -1425,7 +1425,14 @@ pub(crate) async fn set_grant_status(
 
     // Only SQL and snapshot comparisons run under the writer. In particular,
     // canonicalizing caller-supplied schemas happens before atomic_unit.
+    // An error after the UPDATE (the read-back of the decided row) fails the
+    // unit so the writer rolls the decision back, and the caller gets that
+    // error. A refusal before the UPDATE has written nothing and is returned
+    // from a unit that commits nothing.
+    let failure = std::sync::Arc::new(std::sync::Mutex::new(None::<RuntimeError>));
+    let unit_failure = std::sync::Arc::clone(&failure);
     let result = rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
+        let mut wrote = false;
         let row = writer.query_row(SqlStatement {
             sql: format!("SELECT {GRANT_COLUMNS} FROM tool_grants WHERE namespace = ?1 AND id = ?2"),
             params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(prepared.id.clone())],
@@ -1471,6 +1478,7 @@ pub(crate) async fn set_grant_status(
                         SqlValue::Text(ns.clone()), SqlValue::Text(prepared.id.clone())],
                     label: Some("tool_grants_decide".into()),
                 }).await?;
+                wrote = true;
                 let row = writer.query_row(SqlStatement {
                     sql: format!("SELECT {GRANT_COLUMNS} FROM tool_grants WHERE namespace = ?1 AND id = ?2"),
                     params: vec![SqlValue::Text(ns), SqlValue::Text(prepared.id)],
@@ -1482,8 +1490,24 @@ pub(crate) async fn set_grant_status(
             Err(RuntimeError::NotFound(format!("tool grant {:?} not found", prepared.id)))
         }
         }.await;
-        Ok(Box::new(outcome) as Box<dyn Any + Send>)
-    }))).await?;
+        match outcome {
+            Err(error) if wrote => {
+                let message = format!("tool grant decision rolled back: {error}");
+                if let Ok(mut slot) = unit_failure.lock() {
+                    *slot = Some(error);
+                }
+                Err(khive_storage::StorageError::Internal(message))
+            }
+            outcome => Ok(Box::new(outcome) as Box<dyn Any + Send>),
+        }
+    }))).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let failed = failure.lock().ok().and_then(|mut slot| slot.take());
+            return Err(failed.unwrap_or_else(|| error.into()));
+        }
+    };
     *result
         .downcast::<Result<GrantRow, RuntimeError>>()
         .map_err(|_| RuntimeError::Internal("unexpected tool grant transaction result".into()))?

@@ -1181,11 +1181,16 @@ such as a single call.
    the mount, the server or the tool. The set is this list and nothing else:
 
    - a refusal at step 3: `not_registered` (an `allow` from a grant or a policy on a name with no registry row),
-     `calls_itself`, `verb_not_served` (a `khive:` row whose verb no loaded pack serves), `mount_not_configured`,
+     `calls_itself`, `verb_not_served` (a `khive:<pack>` row whose verb that pack does not serve, by the rule item 3
+     classifies with, or no loaded pack serves), `mount_not_configured`,
      `mount_call_unavailable` (an `mcp:` row whose server has a mount, while dispatch to a mount is not yet
      built), `tool_not_in_catalog`, `use_exec_run` (an `exec:` row) or `source_not_callable` (any other source),
      each with `error_reason` null;
    - a refusal at step 4: `grant_spent` or `counted_grant_not_admitted`, with `error_reason` null;
+   - a spend at step 4 that fails in the store: outcome `failed`, `spend_failed` with the error's kind from the
+     `target_failed` list below. The spend rolled back and nothing was dispatched, so `target_verb` is null, and the
+     caller gets the store's error. When this record cannot be written either, the decision event is the call's
+     only record and no receipt is reported;
    - a refusal by the gate at step 5: `permission_denied` with `gate_denied`, or `gate_unavailable` with
      `gate_unavailable`;
    - an error from a `khive:` target: `target_failed`, with the error's kind: `invalid_input`, `not_found`,
@@ -1234,7 +1239,9 @@ such as a single call.
     that has not been dispatched is never answered this way, since a failed append before dispatch refuses it.
 
     The request layer has no channel today from a handler to its op entry that bypasses `result`: `usage`,
-    `reason` and `advisories` are added by the layer itself. The implementation adds one, for `receipt` only.
+    `reason` and `advisories` are added by the layer itself. The implementation adds one, for `receipt` only:
+    `khive_runtime::op_receipt`, a per-operation slot the request layer scopes around each op and places on the
+    op's entry after dispatch.
     A caller that dispatches through the verb registry directly, without the request layer, gets the result and no
     receipt. Its receipt is still in the event log, found by `list(kind="event", event_kinds=["tool_called"])`.
 

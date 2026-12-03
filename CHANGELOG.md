@@ -134,15 +134,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses with the decision and that event's id. On `allow`, a `khive:<pack>` row runs the verb it
   names through the verb registry under the caller's identity, so the gate checks that verb as it
   checks a direct call, and the reply is that verb's result unchanged. `mcp:`, `exec:`, `skills:`
-  and other sources, an unregistered name and a verb no loaded pack serves are refused with a named
-  code. A `namespace` inside `args` is refused unless it names the call's own namespace, and no key
+  and other sources, an unregistered name, and a verb that the row's own pack does not serve or no
+  loaded pack serves are refused with a named code. A `namespace` inside `args` is refused unless it names the call's own namespace, and no key
   of `args` changes the actor the target runs as. A counted grant's use is spent before the
   dispatch and is not returned; of two calls racing for the last use, one runs and the other is
   refused with `grant_spent`. Under a counted grant, a target that decides its own grant (a `git`
   verb, `tool.correct_source` or `tool.restore`) is refused with `counted_grant_not_admitted`
-  before any use is spent. Each call allowed at its decision appends one `tool_called` event,
-  without the arguments or the result, whose error class and reason come from a fixed list, and a
-  refusal after the decision names that event as `receipt_id`.
+  before any use is spent. A spend that fails in the store dispatches nothing, is recorded as
+  `spend_failed`, and returns the store's error. Each call allowed at its decision appends one
+  `tool_called` event, without the arguments or the result, whose error class and reason come from
+  a fixed list, and a refusal after the decision names that event as `receipt_id`. In a `request`
+  response the call's entry carries that event as `receipt: {"kind": "tool_called", "id": ...}`
+  beside `result`, which stays the target's result, so `$prev` never resolves to the receipt. When
+  the event cannot be written after the target ran, the entry carries `receipt: null` and a
+  `tool_called_record_failed` advisory naming the decision event's id.
 - `KhiveRuntime::update_entity_if_unchanged_with_unit_check` runs one `UnitCheck` inside a guarded
   entity update's transaction: one read built from the transaction's own clock, then at most one
   update that must affect exactly one row. A check that refuses, or an update that misses its row,
@@ -211,6 +216,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run `kkernel reindex --fts-only` in each namespace to rewrite its entity and note documents in
   NFC.
   The text store's `get_document` returns the folded text. `khive-db` depends on `icu_normalizer`.
+- `tool.grant`, `tool.deny` and `tool.revoke` roll the decision back when reading the decided row
+  back fails after the update, so a call that reports an error leaves the grant as it was. Before,
+  the update committed while the call reported the error.
 
 ### Breaking (Rust crates)
 
