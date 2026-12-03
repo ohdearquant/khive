@@ -1029,7 +1029,7 @@ new meaning. Program rows stay refused until ADR-181 Amendment 14's staging is i
 
 ## Amendment 9 (2026-11-14): `tool.call` runs a registered tool, and an `mcp:` source runs only through a mount
 
-**Status: Proposed; this amendment requires hash sign-off before the dependent implementation merges.** It adds one
+**Status: Accepted 2026-12-03 (#7195).** It adds one
 verb, `tool.call`, adds `tool.call` to the `caller_verb` values of Amendment 6's decision event, adds one event kind,
 `tool_called`, puts Amendment 8 item 6's registry id and definition digest on the decision event of a call (item
 2), and adds counted grants. It does not change the status of the base ADR or of earlier amendments.
