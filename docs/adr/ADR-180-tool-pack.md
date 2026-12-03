@@ -1048,7 +1048,11 @@ such as a single call.
 1. **Signature.** `tool.call(tool, args)` runs one registered tool for the authenticated caller. `tool` is resolved
    exactly as `tool.check` resolves its `tool` argument: a registry row id, an id prefix of at least eight
    characters, or a name among the namespaces the caller can read (Amendments 1 and 5). `args` is a JSON object and
-   defaults to empty. Any other argument is refused, and the error names the two accepted ones. There is no `actor`
+   defaults to empty. Any other argument is refused, and the error names the accepted ones. `args` may hold a
+   `namespace` key only when it names the call's own namespace: the verb registry reads that key as the target's
+   routing key, so another value would run the target in another namespace under a decision made in this one, and
+   the call is refused at step 1. No key of `args` selects the actor: the target runs under the caller's identity
+   (item 5). There is no `actor`
    (the actor evaluated is always the caller), no `timeout_s` (item 8) and no `scope`: a policy row with a scope
    (Amendment 4) is never consulted for `tool.call`, as for a `tool.check` that names no scope.
 
@@ -1075,7 +1079,8 @@ such as a single call.
 
 4. **Dispatch by source, and the target is closed.** Dispatch happens only after an `allow`:
    - `khive:<pack>`: the verb whose name is the row's name. A row named `tool.call` is refused, so a call cannot
-     dispatch itself.
+     dispatch itself. A row naming a verb a loaded pack serves only as an internal handler (a subhandler, which the
+     MCP wire refuses by name) is refused with `verb_not_served`, so `tool.call` reaches no verb the wire refuses.
    - `mcp:<server>`: the verb `<server>.<tool>` of the mount whose configured name is `<server>`, where `<tool>` is
      the row's name, or the row's name itself when it already begins with `<server>.`. A mount is named by its
      configured name and by nothing else: no row, grant or argument can create a mount, change its command or
@@ -1095,7 +1100,9 @@ such as a single call.
 
 5. **The gate still applies, and `tool.call` never widens it.** The target verb is dispatched through the verb
    registry under the caller's identity, so the ADR-018 gate checks it exactly as it checks a direct call, with the
-   target verb's name and arguments. `tool.call` reaches only what the caller could call directly. Tool policy
+   target verb's name and arguments. The target also runs in the call's own storage scope: with no `namespace` in
+   `args` (item 1), it reads and writes the namespace the call was made in, with the call's read set, and nothing
+   is added to the target's arguments. `tool.call` reaches only what the caller could call directly. Tool policy
    narrows that and adds nothing. `tool.call` itself is classified as a read at the gate: it writes its own record
    (item 9) and the use of the caller's own grant (item 7), and any other write it causes is the target verb's,
    gated as that verb. A caller denied writes can therefore call a `read` khive verb through `tool.call`, and the
@@ -1110,7 +1117,8 @@ such as a single call.
       the store's error, whatever the decision (item 2).
    3. The source (item 4): `exec.run` named, the source named, `mount_not_configured` or `tool_not_in_catalog`.
       Catalog membership is read from the mount's current catalog snapshot.
-   4. The use of a counted grant (item 7): `grant_spent`.
+   4. The use of a counted grant (item 7): `grant_spent`, or `counted_grant_not_admitted` for a target that
+      decides its own grant.
    5. Dispatch: the ADR-018 gate on the target verb refuses as the gate refuses; for a mounted verb the mount then
       checks that its persisted pin generation is current immediately before forwarding (`tool_error` with reason
       `catalog_drift`), and the call itself can end in `tool_error`, `tool_timeout`, `tool_malformed` or `mount_down`.
@@ -1134,14 +1142,20 @@ such as a single call.
 
    This unit is a new `atomic_unit` caller, and the implementation adds it to ADR-091's write-transaction audit
    table. `exec.run` also runs on a decision, so it consumes a use from a counted grant the same way before it
-   starts the sandbox; without that, a grant of one use would allow any number of runs. `tool.correct_source` and
-   `tool.restore` spend a use the same way, inside their own write transactions
+   starts the sandbox; without that, a grant of one use would allow any number of runs. `tool.correct_source`
+   spends a use the same way, inside its own write transaction
    ([Amendment 13](#amendment-13-2026-12-01-correcting-a-source-in-place-and-restoring-a-retired-registration),
-   Who is authorized). `exec.run` consumes after its
+   Who is authorized); `tool.restore` spends none yet and refuses a counted grant (Amendment 13, the correction to
+   its acceptance arm 14). `exec.run` consumes after its
    pre-launch checks pass (the policy decision, Amendment 8 item 4's program checks and ADR-181's other preflight
    checks), so a run refused before launch spends no use, and a use spent on a run that then fails, before or after
    its process starts, is not returned. A verb that admits on a decision and spends no use refuses an allow from a
-   counted grant; the git verbs do. `tool.check` reports
+   counted grant; the git verbs do. A target that decides a grant on its own name, a git verb,
+   `tool.correct_source` or `tool.restore`, spends or refuses a counted grant itself, so `tool.call` under a counted
+   grant refuses such a target at step 4 with `counted_grant_not_admitted`, before any use is spent: a use spent
+   there would be charged twice, or spent on a call the target then refuses. A grant decision sets the count:
+   `tool.grant` on a denied request takes the `uses` that call passes, and a grant without `uses` is uncounted,
+   whatever count the request held before. `tool.check` reports
    `uses_left` for a counted grant and consumes nothing. Argument-bound grants, the other form #6606 names, are not
    part of this amendment: they need the grant predicate and `tool.check` to take the call's arguments, and a
    counted grant already lets an approver allow a single call.
@@ -1167,7 +1181,30 @@ such as a single call.
    refusal at step 2 reports the event's id as `decision_event_id` (items 2 and 11). The event carries neither the arguments nor the result.
    `error_reason` is text the dispatcher writes itself, from a closed set per `error_class`, with only identifiers
    the call already records, such as the grant id or the mount name; it never holds a body, a message or stderr from
-   the mount, the server or the tool. The event is written through the same event store as `tool_check_decided`,
+   the mount, the server or the tool. The set is this list and nothing else:
+
+   - a refusal at step 3: `not_registered` (an `allow` from a grant or a policy on a name with no registry row),
+     `calls_itself`, `verb_not_served` (a `khive:<pack>` row whose verb that pack does not serve, by the rule item 3
+     classifies with, or no loaded pack serves, or a loaded pack serves only as an internal handler, item 4),
+     `mount_not_configured`, `tool_not_in_catalog`,
+     `use_exec_run` (an `exec:` row) or `source_not_callable` (any other source), each with `error_reason` null;
+   - a refusal at step 4: `grant_spent` or `counted_grant_not_admitted`, with `error_reason` null;
+   - a spend at step 4 that fails in the store: outcome `failed`, `spend_failed` with the error's kind from the
+     `target_failed` list below. The spend rolled back and nothing was dispatched, so `target_verb` is null, and the
+     caller gets the store's error. When this record cannot be written either, the decision event is the call's
+     only record and no receipt is reported;
+   - a refusal by the gate at step 5: `permission_denied` with `gate_denied`, or `gate_unavailable` with
+     `gate_unavailable`;
+   - an error from a `khive:` target: `target_failed`, with the error's kind: `invalid_input`, `not_found`,
+     `unknown_verb`, `domain_error`, `storage`, `secret_detected`, `audit_obligation`, `internal` or `other`;
+   - an error from a mounted target: the class and reason the mount's error carries, both constants of the mount
+     client: `tool_error` with `mount_down`, `mount_busy`, `caller_cancelled`, `credential_unavailable`,
+     `request_too_large`, `invalid_arguments`, `configured_tool_missing`, `catalog_drift`, `transport_closed` or
+     `foreign_error`; `tool_malformed` with `invalid_response` or `response_too_large`; `tool_timeout` with
+     `deadline_exceeded`.
+
+   The tool pack holds the list as one constant, and a pair outside it is refused as a failed append is.
+   The event is written through the same event store as `tool_check_decided`,
    the whole record passes the same secret check as Amendment 6 applies before the append, and a hit refuses the
    append the same way a failed append is refused (item 11). It takes the same ADR-168 class, `age_archivable`. A refusal at step 1 records nothing, and a
    refusal at step 2 leaves only the decision event. A call whose `tool_called` append fails after dispatch has no
@@ -1178,7 +1215,12 @@ such as a single call.
     it ends in `tool_timeout`, in `transport_closed` (the server's output closed before the reply), or in
     `invalid_response` or `response_too_large` (a reply that is oversized or does not parse). An end before the
     send records `failed`: `mount_down`, a timeout that expired while the call was still queued, and
-    `request_too_large`. The use is spent either way. For `unknown`, the caller gets the mount's error with
+    `request_too_large`. A refusal by the pin check (`catalog_drift`) also comes before the send, and records
+    `refused` (item 9), with its receipt id in the error's details (item 11). A catalog refresh that fails
+    before the pin check keeps the refresh's own class and reason (`transport_closed` when the server's output
+    closes, for one) and records `failed`. Any other end after the send records
+    `failed`, which says only that the server answered with an error; it says nothing about what the server did
+    before answering. The use is spent either way. For `unknown`, the caller gets the mount's error with
     `outcome: "unknown"`, and, when a counted grant allowed the call, the grant id and `uses_left` in its details,
     and the `tool_called` event records `unknown`. `tool.call` never retries, and a retry by the caller is a new
     call that needs a live grant or another decision. Any of these ends on a tool whose effect is `read` records
@@ -1204,7 +1246,9 @@ such as a single call.
     that has not been dispatched is never answered this way, since a failed append before dispatch refuses it.
 
     The request layer has no channel today from a handler to its op entry that bypasses `result`: `usage`,
-    `reason` and `advisories` are added by the layer itself. The implementation adds one, for `receipt` only.
+    `reason` and `advisories` are added by the layer itself. The implementation adds one, for `receipt` only:
+    `khive_runtime::op_receipt`, a per-operation slot the request layer scopes around each op and places on the
+    op's entry after dispatch.
     A caller that dispatches through the verb registry directly, without the request layer, gets the result and no
     receipt. Its receipt is still in the event log, found by `list(kind="event", event_kinds=["tool_called"])`.
 
@@ -1272,7 +1316,7 @@ even when the caller's gate would refuse the target verb.
    naming the mount. A row named `<server>.<tool>` dispatches that verb, not `<server>.<server>.<tool>`.
 7. `exec:` and `skills:` rows are refused, and the errors name `exec.run` and the source. A row named `tool.call` is
    refused.
-8. A call with an argument other than `tool` and `args`, such as `timeout_s`, is refused, and the error names the two
+8. A call with an argument other than `tool` and `args`, such as `timeout_s`, is refused, and the error names the
    accepted arguments.
 9. A grant with `uses=1` allows exactly one call. Of two concurrent calls on it, exactly one dispatches and the other
    is refused with `grant_spent` naming the grant; the log then holds two decision events and two `tool_called`
@@ -1308,6 +1352,21 @@ even when the caller's gate would refuse the target verb.
     target's result returns with `receipt: null`, the advisory names the failed append and the decision event's
     id, and `get` on that id returns the `tool_check_decided` event naming the actor, the tool, the registry id
     and `allow`. Control: the same call with no injected failure returns a receipt.
+16. Identity: for an actor the gate denies writes, `tool.call` on a `create` row with an `allow` policy is refused by
+    the gate on the inner dispatch when `args` names another actor, and when `args` names the call's own namespace;
+    both `tool_called` events name the caller in the calling namespace. With `args` naming another namespace the
+    call is refused at step 1, and no decision event and no `tool_called` event exist.
+17. A counted grant of two uses on a `tool.correct_source` row: `tool.call` on that row is refused with
+    `counted_grant_not_admitted` naming the grant, its `tool_called` event records `refused` with no `target_verb`,
+    and `tool.check` still reports `uses_left` 2.
+18. Internal handlers, on the MCP wire: `tool.call` on a `khive:comm` row naming `comm.cursor_get` (a read, allowed
+    by default) and on a `khive:kg` row naming `kg.proposal_cleanup` under a counted grant of one use are each
+    refused with `verb_not_served`, record `refused` with no `target_verb`, and `tool.check` still reports
+    `uses_left` 1. Control: the wire refuses `comm.cursor_get` called by name.
+19. Namespace: under a gate that denies the caller every request in `local`, `tool.call` with `namespace` `team-a`
+    on a `create` row with an `allow` policy in `team-a` stores the created row in `team-a`, the gate decides the
+    inner `create` in `team-a` with the target's own arguments, and the `tool_called` event is in `team-a`.
+    Control: the caller's direct `create` in `local` is denied.
 
 ## Amendment 10 (2026-11-14): correcting an existing registration
 
@@ -1999,6 +2058,17 @@ decision.
     correction changed the row first, arm 4) leaves `uses_left` at 1. The same arms hold for
     `tool.restore`, with `restored: false` in place of `unchanged: true`. Mutation control: dropping
     the spend fails the further-call arm for each verb.
+
+    Correction (2026-12-02): the clause "a correction that changes the source commits and
+    `tool.check` then reports `uses_left` 0" cannot hold.
+    [Amendment 9](#amendment-9-2026-11-14-toolcall-runs-a-registered-tool-and-an-mcp-source-runs-only-through-a-mount)
+    item 7 keeps a spent grant at status `granted` with `uses_left` 0 and makes it not live, and
+    `tool.check` answers only from a live grant. That clause is replaced by: a correction that
+    changes the source commits; `tool.requests` then shows the grant with status `granted` and
+    `uses_left` 0, and `tool.check` for the caller on `tool.correct_source` answers without that
+    grant. Every other clause of this arm stands as written. The `tool.restore` half of this arm is
+    not met yet: the restore's write unit has no grant check to spend a use in, so a counted grant
+    does not admit `tool.restore` and the restore is refused before any write.
 
 ## Amendment 14 (2026-12-02): a grant can bind one call's arguments, and an approved call is kept and run once
 

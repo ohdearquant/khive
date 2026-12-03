@@ -123,6 +123,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roles binds a line about any subject, as before. A reused field keeps its roles, a document that
   gives it other roles is refused, and `forms.add_item` and `forms.same` refuse `roles` on a new
   field.
+- `tool.grant` takes `uses`, a positive integer, and the grant then allows that many runs. The
+  count is stored on the grant as `uses_left`, and a counted grant is live only while `uses_left` is
+  above zero, in `tool.check`, in the by-id grant check and in a namespace move's count of grants in
+  force. `exec.run` spends one use in one writer transaction after its pre-launch checks pass, so a
+  run refused by those checks spends none. A spent use is not returned, whether the run then fails
+  before its process starts (materializing its tree, preparing its sandbox directory or profile,
+  spawning) or after it starts. Of two runs racing for the last use, one runs and the other is
+  refused with `grant_spent`, naming the grant. A spent grant keeps status `granted` with `uses_left` 0. `tool.check` reports
+  `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count. A grant
+  decision sets the count: granting a denied request takes the `uses` that call passes, and a
+  grant without `uses` is uncounted; a granted or revoked request cannot be granted again.
+  `tool.correct_source` admitted by a counted grant spends one use in the transaction that changes
+  the source, so the use and the change commit together; a refused or unchanged correction spends
+  none, and a grant that is no longer live inside that transaction refuses it with `grant_spent`.
+  A counted grant does not admit `tool.restore` or any `git` verb, none of which spends a use: such
+  a git call is refused as `policy_denied`, and its receipt's policy reads `deny` from
+  `counted_grant`, naming the grant. A decision consults an active grant before any policy row, so
+  this holds where a policy row allows the verb too; revoking the counted grant leaves the policy
+  row to decide.
+- `tool.call(tool, args)` runs one registered tool for the caller. It records the decision
+  `tool.check` gives as a `tool_check_decided` event before anything runs, and a `deny` or `ask`
+  refuses with the decision and that event's id. On `allow`, a `khive:<pack>` row runs the verb it
+  names through the verb registry under the caller's identity, so the gate checks that verb as it
+  checks a direct call, and the reply is that verb's result unchanged. An `mcp:<server>` row runs
+  its tool through the mount of that name and returns the mounted tool's result; a server with no
+  mount is refused with `mount_not_configured`, and a tool the mount's pinned catalog does not list
+  with `tool_not_in_catalog`, naming the mount. A mounted call that was sent to the server and ends
+  in a timeout, a closed transport, or an unparsable or oversized reply may have been applied, so
+  unless the tool is a read its error carries `outcome: "unknown"` and, for a counted grant, the
+  grant id and `uses_left`, and it is recorded as `unknown`; every other end is recorded as
+  `failed`. `exec:`, `skills:` and other sources, an unregistered name, and a verb that the row's
+  own pack does not serve or no loaded pack serves are refused with a named code. A `namespace` inside `args` is refused unless it names the call's own namespace, and no key
+  of `args` changes the actor the target runs as. A counted grant's use is spent before the
+  dispatch and is not returned; of two calls racing for the last use, one runs and the other is
+  refused with `grant_spent`. Under a counted grant, a target that decides its own grant (a `git`
+  verb, `tool.correct_source` or `tool.restore`) is refused with `counted_grant_not_admitted`
+  before any use is spent. A spend that fails in the store dispatches nothing, is recorded as
+  `spend_failed`, and returns the store's error. Each call allowed at its decision appends one
+  `tool_called` event, without the arguments or the result, whose error class and reason come from
+  a fixed list, and a refusal after the decision names that event as `receipt_id`. In a `request`
+  response the call's entry carries that event as `receipt: {"kind": "tool_called", "id": ...}`
+  beside `result`, which stays the target's result, so `$prev` never resolves to the receipt. When
+  the event cannot be written after the target ran, the entry carries `receipt: null` and a
+  `tool_called_record_failed` advisory naming the decision event's id.
+- `KhiveRuntime::update_entity_if_unchanged_with_unit_check` runs one `UnitCheck` inside a guarded
+  entity update's transaction: one read built from the transaction's own clock, then at most one
+  update that must affect exactly one row. A check that refuses, or an update that misses its row,
+  rolls back the whole update, its companion statements and its events.
 - `kkernel db move-namespace --source <ns> --route <class>=<target>` moves records out of one
   namespace by a route map, where a class is `note:<kind>`, `entity:<kind>`, `edge`,
   `edge:<relation>`, `atom` or `domain`. It applies the map to each configured backend in turn, or
@@ -136,6 +184,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A mounted tool's error names in its details whether the request was sent to the server:
+  `sent` is `true` once the request was written. An oversized response is refused with reason
+  `response_too_large` instead of `invalid_response`, and it and an oversized request
+  (`request_too_large`) carry `limit_bytes`, 4194304.
 - `git.issue` returns at most 1,048,576 bytes of comment bodies per call (`comments_budget_bytes`),
   whole comments only, and `comments_next` names the comment to continue from; pass it back as the
   new `comments_from` argument. A comment larger than the budget comes back alone and whole, and no
@@ -151,6 +203,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through an index seek by source id. Before, it read every edge of the forms relations in the
   namespace, so its cost grew with the whole graph rather than with the forms in it. The graph it
   builds, and every reply, is unchanged. `KhiveRuntime::list_edges_from_sources` is the new read.
+- `tool.check`, `tool.describe`, `tool.list` with decisions and `tool.suggest` decide a registered
+  tool with the stricter of its row's `side_effect` and its target's own class, and report that
+  value as the decision's `side_effect`. A `khive:<pack>` row is `read` only when the gate
+  classifies the verb as a read, and an `mcp:<server>` row only when that mount's configuration
+  lists the tool with effect `read`; a verb the gate does not classify, or a server with no mount,
+  counts as `write`. A row that claims `read` for such a target now gets `ask` from the default
+  instead of `allow`. The stored row keeps the value its registrant wrote, and rows from other
+  sources are decided as before.
+- A `khive:<pack>` row is decided as `read` only for a verb that pack serves: a bare verb or a
+  `stream.` verb under `khive:kg`, and a dotted verb under the pack its prefix names. A row naming
+  another pack's verb counts as `write`.
 - `help=true` lists under `identifier_resolution.resolution_modes` only the identifier modes the
   verb's own parameters use, where it listed all six on every verb. A verb with no identifier
   parameter gets an empty map; the three general rules are unchanged, and each identifier
@@ -176,17 +239,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run `kkernel reindex --fts-only` in each namespace to rewrite its entity and note documents in
   NFC.
   The text store's `get_document` returns the folded text. `khive-db` depends on `icu_normalizer`.
+- `tool.grant`, `tool.deny` and `tool.revoke` roll the decision back when reading the decided row
+  back fails after the update, so a call that reports an error leaves the grant as it was. Before,
+  the update committed while the call reported the error.
 
 ### Breaking (Rust crates)
 
-- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `ToolRegistrationRestored`, and
-  `khive_types::event::EventPayload` adds `ToolSourceCorrected(ToolSourceCorrectedPayload)` and
-  `ToolRegistrationRestored(ToolRegistrationRestoredPayload)`, so an exhaustive match must handle
-  them. The variants are declared last, so no existing discriminant moves. `EventKind::ALL` holds
-  46 kinds.
+- `khive_types::event::EventKind` adds `ToolSourceCorrected`, `ToolRegistrationRestored` and
+  `ToolCalled`, and `khive_types::event::EventPayload` adds
+  `ToolSourceCorrected(ToolSourceCorrectedPayload)`,
+  `ToolRegistrationRestored(ToolRegistrationRestoredPayload)` and `ToolCalled(ToolCalledPayload)`,
+  so an exhaustive match must handle them. The variants are declared last, so no existing
+  discriminant moves. `EventKind::ALL` holds 47 kinds.
+- `khive_types::event::ToolCheckDecidedPayload` adds the public fields `registry_id` and
+  `definition_digest`, so code that builds one with a struct literal must set them. An event written
+  before reads both as absent.
 - `khive_mcp::serve::MultiBackendRegistry` carries the claimed recipient-ingress authority in a
   crate-private field, so code outside `khive-mcp` can no longer build one with a struct literal.
   Build it with the `build_registry_for_multi_backend*` functions.
+- `khive_pack_tool::policy::Decision` adds the public field `uses_left: Option<i64>`, so code
+  outside the crate that builds a `Decision` with a struct literal must set it.
 - `NodeSendRoute`, `NodeSealRequest`, `NodeSendRefusal` and `SealFuture` now live in
   `khive_runtime::channel_send`; `khive_pack_comm::node_route` re-exports them under the old paths.
 - `CommPack::with_node_route` is removed. Install the route with

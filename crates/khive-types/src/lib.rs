@@ -65,8 +65,9 @@ pub use error::{TypeError, UnknownVariant};
 pub use event::{
     AggregateRef, ApplyResult, Event, EventBuilder, EventKind, EventOutcome, EventPayload,
     EventSink, ProposalAppliedPayload, ProposalDecision, ProposalReviewedPayload,
-    ProposalWithdrawnPayload, RerankExecutedPayload, RerankerKind, ToolCheckDecidedPayload,
-    ToolRegistrationChangedPayload, ToolRegistrationRestoredPayload, ToolSourceCorrectedPayload,
+    ProposalWithdrawnPayload, RerankExecutedPayload, RerankerKind, ToolCalledPayload,
+    ToolCheckDecidedPayload, ToolRegistrationChangedPayload, ToolRegistrationRestoredPayload,
+    ToolSourceCorrectedPayload,
 };
 #[cfg(feature = "serde")]
 pub use event::{

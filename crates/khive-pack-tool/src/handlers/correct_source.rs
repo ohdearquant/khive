@@ -14,21 +14,31 @@ fn scheme(source: &str) -> &str {
     source.split_once(':').map_or(source, |(scheme, _)| scheme)
 }
 
-/// Admit the caller only on an active grant on `verb` itself.
+/// Admit the caller only on an active grant on `verb` itself, and return the
+/// decision with the registration pin it was evaluated against.
 ///
 /// The decision is the one `tool.check` computes for the caller and the verb's
 /// name, without a decision receipt, so a refusal leaves the event log as it
 /// was. Only an `allow` whose source is `grant` admits: an actor can write a
 /// policy that allows itself, and a grant needs a second actor to decide it.
+/// A counted grant that admits is spent later, inside the verb's own write
+/// unit, so a call refused before that unit spends nothing.
 pub(super) async fn require_verb_grant(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
     verb: &str,
-) -> Result<(), RuntimeError> {
+) -> Result<(Decision, Option<RegistryPin>), RuntimeError> {
     let actor = actor_label(token);
-    let (_, _, decision) = decision_for(rt, token, verb, &actor, Receipt::Skip).await?;
+    let (_, registered, decision) = decision_for(rt, token, verb, &actor, Receipt::Skip).await?;
     if decision.decision == "allow" && decision.source == "grant" {
-        return Ok(());
+        let pin = if registered {
+            Some(RegistryPin::from_entity(
+                &resolve_tool(rt, token, verb).await?,
+            )?)
+        } else {
+            None
+        };
+        return Ok((decision, pin));
     }
     let id = decision
         .grant_id
@@ -103,7 +113,7 @@ pub(crate) async fn correct_source(
     let source = req_str(&params, "source")?;
     opt_str(&params, "namespace")?;
     khive_runtime::secret_gate::check_at(&source, VERB, "source")?;
-    require_verb_grant(rt, token, VERB).await?;
+    let (decision, pin) = require_verb_grant(rt, token, VERB).await?;
 
     let entity = resolve_owned(rt, token, &reference).await?;
     let id = entity.id;
@@ -168,16 +178,39 @@ pub(crate) async fn correct_source(
         ready.wait().await;
         resume.notified().await;
     }
-    let (_, report) = rt
-        .update_entity_if_unchanged_with_unit_writes(
-            token,
-            &entity,
-            patch,
-            &[],
-            vec![changed, corrected],
-            companions,
-        )
-        .await?;
+    // A counted grant spends one use in this unit, so the use and the change
+    // commit together or not at all (ADR-180 Amendment 13, Who is authorized).
+    let report = match (decision.uses_left, decision.grant_id.as_deref()) {
+        (Some(_), Some(grant_id)) => {
+            let check =
+                policy::grant_spend_check(ns, grant_id, &actor_label(token), VERB, pin.as_ref());
+            let (_, report, _) = rt
+                .update_entity_if_unchanged_with_unit_check(
+                    token,
+                    &entity,
+                    patch,
+                    &[],
+                    vec![changed, corrected],
+                    companions,
+                    check,
+                )
+                .await?;
+            report
+        }
+        _ => {
+            let (_, report) = rt
+                .update_entity_if_unchanged_with_unit_writes(
+                    token,
+                    &entity,
+                    patch,
+                    &[],
+                    vec![changed, corrected],
+                    companions,
+                )
+                .await?;
+            report
+        }
+    };
 
     let mut degradations: Vec<Value> = report
         .post_commit_degradations
@@ -227,6 +260,12 @@ mod tests {
     }
 
     async fn fixture() -> VerbRegistry {
+        fixture_with_uses(None).await.0
+    }
+
+    /// The fixture with the corrector's grant on the verb counted when `uses`
+    /// is set, and that grant's id.
+    async fn fixture_with_uses(uses: Option<u32>) -> (VerbRegistry, String) {
         let rt = KhiveRuntime::memory().unwrap();
         let mut builder = khive_runtime::VerbRegistryBuilder::new();
         builder.with_actor_id(Some("seat:reviewer".into()));
@@ -249,11 +288,24 @@ mod tests {
             )
             .await
             .unwrap();
-        registry
-            .dispatch("tool.grant", json!({"id": requested["request_id"]}))
-            .await
-            .unwrap();
-        registry
+        let grant = requested["request_id"].as_str().unwrap().to_owned();
+        let mut decided = json!({ "id": grant });
+        if let Some(uses) = uses {
+            decided["uses"] = json!(uses);
+        }
+        registry.dispatch("tool.grant", decided).await.unwrap();
+        (registry, grant)
+    }
+
+    async fn uses_left(registry: &VerbRegistry, grant: &str) -> Value {
+        let listed = registry.dispatch("tool.requests", json!({})).await.unwrap();
+        listed["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == grant)
+            .expect("the grant row")["uses_left"]
+            .clone()
     }
 
     async fn correct(registry: &VerbRegistry, source: &str) -> Result<Value, RuntimeError> {
@@ -383,5 +435,53 @@ mod tests {
         let mut expected = vec![listed.as_str(), late.as_str()];
         expected.sort_unstable();
         assert_eq!(retired, expected);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_ledger)]
+    async fn a_correction_refused_after_the_decision_spends_no_use() {
+        let (registry, grant) = fixture_with_uses(Some(2)).await;
+        let outcome = paused_correction(&registry, async {
+            let first = correct(&registry, "skills:winner").await.unwrap();
+            assert_eq!(first["updated"], true);
+        })
+        .await;
+        let refusal = outcome.expect_err("the prepared row is stale");
+        assert!(
+            refusal.to_string().contains("changed concurrently"),
+            "{refusal}"
+        );
+        assert_eq!(stored_source(&registry).await, "skills:winner");
+        assert_eq!(
+            uses_left(&registry, &grant).await,
+            1,
+            "only the correction that committed spent a use"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_ledger)]
+    async fn a_grant_revoked_after_the_decision_refuses_the_correction_as_spent() {
+        let (registry, grant) = fixture_with_uses(Some(1)).await;
+        let listed = allow(&registry, "agent:listed").await;
+        let outcome = paused_correction(&registry, async {
+            registry
+                .dispatch("tool.revoke", json!({ "id": grant }))
+                .await
+                .unwrap();
+        })
+        .await;
+        let refusal = outcome.expect_err("the grant is not live inside the unit");
+        let message = refusal.to_string();
+        assert!(
+            message.contains("grant_spent") && message.contains(&grant),
+            "{message}"
+        );
+        assert_eq!(stored_source(&registry).await, "skills:first");
+        assert!(
+            live(&registry, &listed).await,
+            "the policy retirement rolled back with the refused unit"
+        );
+        assert_eq!(uses_left(&registry, &grant).await, 1);
     }
 }

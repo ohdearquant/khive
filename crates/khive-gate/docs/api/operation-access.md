@@ -169,6 +169,16 @@ Revision `domain-effects-v43` classifies `tool.restore` as `Write`: it clears
 one registry row's deletion marker and ends the unpinned grants on its name in
 one transaction.
 
+Revision `domain-effects-v44` classifies `tool.call` as `Read`, as ADR-180
+Amendment 9 item 5 decides. Its own writes are its decision receipt, its
+`tool_called` record and the use it spends of the caller's own counted grant.
+Every other effect is the target's: the target is dispatched through the verb
+registry under the caller's identity, so the gate checks it under its own name
+exactly as it checks a direct call. A caller denied writes can reach a read verb
+through `tool.call` and is refused a write verb on that inner dispatch. A mounted
+tool has no classification here, so a restricting gate denies it on that
+dispatch.
+
 | Exact name                        | Access | Surface    | Registration                                                                                            |
 | --------------------------------- | ------ | ---------- | ------------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs#L101)                              |
@@ -395,6 +405,7 @@ one transaction.
 | `telemetry.counts`                | Read   | Verb       | [khive-pack-telemetry/src/pack.rs](../../../khive-pack-telemetry/src/pack.rs#L113)                      |
 | `telemetry.emit`                  | Write  | Verb       | [khive-pack-telemetry/src/pack.rs](../../../khive-pack-telemetry/src/pack.rs#L18)                       |
 | `telemetry.read`                  | Read   | Verb       | [khive-pack-telemetry/src/pack.rs](../../../khive-pack-telemetry/src/pack.rs#L60)                       |
+| `tool.call`                       | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                                   |
 | `tool.check`                      | Read   | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L186)                              |
 | `tool.correct_source`             | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs)                                   |
 | `tool.deny`                       | Write  | Verb       | [khive-pack-tool/src/vocab.rs](../../../khive-pack-tool/src/vocab.rs#L219)                              |

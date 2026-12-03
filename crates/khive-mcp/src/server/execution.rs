@@ -643,13 +643,15 @@ impl KhiveMcpServer {
                         // per op; the entry is stamped with the frozen usage
                         // snapshot after dispatch resolves.
                         let usage_ctx = khive_runtime::usage::UsageContext::new();
+                        // ADR-180 Amendment 9 item 11: the op's receipt channel.
+                        let receipt_slot = khive_runtime::op_receipt::ReceiptSlot::new();
                         let operation = khive_types::OperationAttribution {
                             op_index: u32::try_from(i).expect("parser bounds operation count"),
                             ref_resolution: khive_types::RefResolution::Literal,
                         };
                         let mut entry = khive_storage::operation_context::scope_operation_attribution(
                             operation,
-                            khive_runtime::usage::scope(usage_ctx.clone(), async {
+                            khive_runtime::usage::scope(usage_ctx.clone(), khive_runtime::op_receipt::scope(receipt_slot.clone(), async {
                         let tool = op.tool.clone();
                         // Conflicting ops get a per-op error; skip dispatch.
                         if let Some(msg) = conflict_with {
@@ -795,9 +797,10 @@ impl KhiveMcpServer {
                                 DispatchFailure::from_dispatch(&tool, error).into_entry()
                             }
                         }
-                        }))
+                        })))
                         .await;
                         stamp_usage(&mut entry, &usage_ctx);
+                        receipt_slot.stamp(&mut entry);
                         entry
                         }),
                     })
@@ -846,6 +849,7 @@ impl KhiveMcpServer {
                     );
                     effective_modes[i] = Some(effective_mode);
                     let usage_ctx = khive_runtime::usage::UsageContext::new();
+                    let receipt_slot = khive_runtime::op_receipt::ReceiptSlot::new();
                     let operation = khive_types::OperationAttribution {
                         op_index: u32::try_from(i).expect("parser bounds operation count"),
                         ref_resolution: if op
@@ -862,13 +866,17 @@ impl KhiveMcpServer {
                         operation,
                         khive_runtime::usage::scope(
                             usage_ctx.clone(),
-                            self.dispatch_op(op, prev_result.as_ref(), from_wire, identity),
+                            khive_runtime::op_receipt::scope(
+                                receipt_slot.clone(),
+                                self.dispatch_op(op, prev_result.as_ref(), from_wire, identity),
+                            ),
                         ),
                     )
                     .await
                     {
                         Ok(mut result_obj) => {
                             stamp_usage(&mut result_obj, &usage_ctx);
+                            receipt_slot.stamp(&mut result_obj);
                             // Guard against a pathologically deep handler result
                             // (e.g. `traverse`/`context`) before it is ever cloned
                             // into `$prev` context or handed to presentation/
@@ -908,6 +916,7 @@ impl KhiveMcpServer {
                         Err(failure) => {
                             let mut entry = failure.into_entry();
                             stamp_usage(&mut entry, &usage_ctx);
+                            receipt_slot.stamp(&mut entry);
                             results.push(entry);
                             aborted_from = Some(i + 1);
                         }
@@ -1104,6 +1113,7 @@ impl KhiveMcpServer {
                                 mode: effective_mode,
                             });
                             let usage_ctx = khive_runtime::usage::UsageContext::new();
+                            let receipt_slot = khive_runtime::op_receipt::ReceiptSlot::new();
                             let operation = khive_types::OperationAttribution {
                                 op_index: u32::try_from(global_index)
                                     .expect("parser bounds operation count"),
@@ -1121,13 +1131,22 @@ impl KhiveMcpServer {
                                 operation,
                                 khive_runtime::usage::scope(
                                     usage_ctx.clone(),
-                                    self.dispatch_op(op, prev_result.as_ref(), from_wire, identity),
+                                    khive_runtime::op_receipt::scope(
+                                        receipt_slot.clone(),
+                                        self.dispatch_op(
+                                            op,
+                                            prev_result.as_ref(),
+                                            from_wire,
+                                            identity,
+                                        ),
+                                    ),
                                 ),
                             )
                             .await
                             {
                                 Ok(mut result_obj) => {
                                     stamp_usage(&mut result_obj, &usage_ctx);
+                                    receipt_slot.stamp(&mut result_obj);
                                     match chain_aggregation_depth_reject(result_obj) {
                                         Err(error_entry) => {
                                             budget.record(&error_entry);
@@ -1158,6 +1177,7 @@ impl KhiveMcpServer {
                                 Err(failure) => {
                                     let mut entry = failure.into_entry();
                                     stamp_usage(&mut entry, &usage_ctx);
+                                    receipt_slot.stamp(&mut entry);
                                     budget.record(&entry);
                                     entries.push(entry);
                                     aborted_from = Some(step_index + 1);

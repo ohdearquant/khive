@@ -300,17 +300,28 @@ const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
     ),
 ];
 
-// The lexical scanner also sees the Rust `ImportConflictMode::Update {` conditions
-// (the entity and edge identity checks) as UPDATEs of `{`. Pin these two non-SQL
-// occurrences without excluding their function or changing detection of actual
-// dynamic-table SQL.
-const LEXICAL_FALSE_POSITIVES: &[(&str, &str, &str, &str, usize)] = &[(
-    "khive-runtime/src/portability/conflicts.rs",
-    "prepare_import",
-    "UPDATE",
-    "{",
-    2,
-)];
+// The lexical scanner also sees Rust code as UPDATEs of `{`: the
+// `ImportConflictMode::Update {` conditions (the entity and edge identity checks)
+// and the unit check's `if let Some(update) = update {`, which executes the one
+// statement a unit check's decision prepared and holds no SQL text of its own. Pin
+// these non-SQL occurrences without excluding their function or changing detection
+// of actual dynamic-table SQL.
+const LEXICAL_FALSE_POSITIVES: &[(&str, &str, &str, &str, usize)] = &[
+    (
+        "khive-runtime/src/portability/conflicts.rs",
+        "prepare_import",
+        "UPDATE",
+        "{",
+        2,
+    ),
+    (
+        "khive-runtime/src/curation/entity_curation.rs",
+        "run",
+        "UPDATE",
+        "{",
+        1,
+    ),
+];
 
 const TEST_SUPPORT: &[(&str, &str, &str, &str, usize)] = &[
     (

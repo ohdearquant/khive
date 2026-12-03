@@ -78,7 +78,7 @@ pub static TOOL_SCHEMA_PLAN_STMTS: [&str; 10] = [
 ];
 
 /// Nullable additions preserve existing policy and grant records during upgrade.
-pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 9] = [
+pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 10] = [
     PackColumnAddition {
         table: "tool_grants",
         column: "registry_id",
@@ -97,6 +97,11 @@ pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 9] = [
     PackColumnAddition {
         table: "tool_grants",
         column: "invalidated_at",
+        affinity: PackColumnAffinity::Integer,
+    },
+    PackColumnAddition {
+        table: "tool_grants",
+        column: "uses_left",
         affinity: PackColumnAffinity::Integer,
     },
     PackColumnAddition {
@@ -150,7 +155,7 @@ const P_TOOL: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub static TOOL_HANDLERS: [HandlerDef; 17] = [
+pub static TOOL_HANDLERS: [HandlerDef; 18] = [
     HandlerDef {
         name: "tool.register",
         description: "Create a registry object or update supplied fields on its existing name. Returns created, updated and unchanged for the registry row; capability links are additive and may change when the row is unchanged.",
@@ -246,10 +251,21 @@ pub static TOOL_HANDLERS: [HandlerDef; 17] = [
     },
     HandlerDef {
         name: "tool.check",
-        description: "Policy decision for an actor calling a tool: allow, deny or ask, with its source (grant, policy or the side-effect default). Credential screening checks the actor and tool fields copied into the decision receipt; standard MCP plugin identifiers are screened by namespace and callable-name component.",
+        description: "Policy decision for an actor calling a tool: allow, deny or ask, with its source (grant, policy or the side-effect default). An allow from a counted grant also reports uses_left; checking consumes no use. Credential screening checks the actor and tool fields copied into the decision receipt; standard MCP plugin identifiers are screened by namespace and callable-name component.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[P_TOOL, P_ACTOR, P_NAMESPACE],
+    },
+    HandlerDef {
+        name: "tool.call",
+        description: "Run one registered tool for the caller after the same decision tool.check gives, recorded first. A deny or ask refuses with the decision object and the decision event's id. A khive: row runs the verb it names through the verb registry under the caller's identity, so the gate checks that verb as it checks a direct call. An mcp: row runs its tool through the mount of that server, and is refused when no mount has that name or the mount's pinned catalog does not list the tool; a mounted call that was sent and may have been applied before it failed reports outcome unknown. exec:, skills: and other sources are refused. A namespace inside args must be absent or name this call's namespace. A counted grant's use is spent before the dispatch and is not returned; under a counted grant a target that decides its own grant (a git verb, tool.correct_source or tool.restore) is refused before any use is spent. Each allowed call appends a tool_called event, without the arguments or the result, and a refusal after the decision carries that event's id as receipt_id. The result is the target's result, unchanged.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[
+            P_TOOL,
+            ParamDef { name: "args", param_type: "object", required: false, description: "Arguments passed to the target verb unchanged; a namespace key must be absent or name this call's namespace. Defaults to {}.", resolution_mode: IdResolutionMode::NotApplicable },
+            P_NAMESPACE,
+        ],
     },
     HandlerDef {
         name: "tool.request",
@@ -267,12 +283,13 @@ pub static TOOL_HANDLERS: [HandlerDef; 17] = [
     },
     HandlerDef {
         name: "tool.grant",
-        description: "Approve a grant request, optionally with an expiry.",
+        description: "Approve a grant request, optionally with an expiry and a number of uses.",
         visibility: Visibility::Verb,
         category: VerbCategory::Declaration,
         params: &[
             ParamDef { name: "id", param_type: "string", required: true, description: "Grant request id.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "expires_in_s", param_type: "integer", required: false, description: "Seconds until the grant expires (default: never).", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "uses", param_type: "integer", required: false, description: "Positive number of calls the grant allows, stored as uses_left (default: uncounted). Each exec.run it allows spends one use before the run starts, each tool.call it allows spends one before the dispatch, and each tool.correct_source it allows spends one in the transaction that changes the source; a spent use is not returned; at zero the grant stays granted but no longer allows. The grant decision sets the count: a grant without uses is uncounted, whatever count the request held before.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "note", param_type: "string", required: false, description: "Decision note.", resolution_mode: IdResolutionMode::NotApplicable },
             P_NAMESPACE,
         ],

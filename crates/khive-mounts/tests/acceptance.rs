@@ -173,8 +173,52 @@ async fn foreign_errors_timeouts_and_malformed_are_classified_and_redacted() {
         };
         let wire = serde_json::to_value(error).unwrap();
         assert_eq!(wire["details"]["class"], class, "{mode}: {wire}");
+        // Each of these ends after the request reached the server.
+        assert_eq!(wire["details"]["sent"], "true", "{mode}: {wire}");
         assert!(!wire.to_string().contains("RAW_SECRET_SENTINEL"));
     }
+}
+
+#[tokio::test]
+async fn a_refusal_on_size_names_its_bound_and_whether_the_call_was_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    write_catalog(&path, &["A"], false);
+    let runtime = runtime();
+    let registry = registry(&runtime, config(&path, &["A"]), false).await;
+    let wire = |error: khive_runtime::RuntimeError| {
+        let khive_runtime::RuntimeError::Khive(error) = error else {
+            panic!("ordinary KhiveError required")
+        };
+        serde_json::to_value(error).unwrap()["details"].clone()
+    };
+
+    // A request over the bound is refused before anything is written.
+    let calls = count(&path, ".calls");
+    let oversized = "x".repeat(4 * 1024 * 1024);
+    let details = wire(
+        registry
+            .dispatch("demo.A", json!({"padding": oversized}))
+            .await
+            .expect_err("an oversized request is refused"),
+    );
+    assert_eq!(details["class"], "tool_error", "{details}");
+    assert_eq!(details["reason"], "request_too_large", "{details}");
+    assert_eq!(details["limit_bytes"], "4194304", "{details}");
+    assert_eq!(details["sent"], "false", "{details}");
+    assert_eq!(count(&path, ".calls"), calls);
+
+    // A response over the bound has its own reason, after the send.
+    let details = wire(
+        registry
+            .dispatch("demo.A", json!({"mode": "huge"}))
+            .await
+            .expect_err("an oversized response is refused"),
+    );
+    assert_eq!(details["class"], "tool_malformed", "{details}");
+    assert_eq!(details["reason"], "response_too_large", "{details}");
+    assert_eq!(details["limit_bytes"], "4194304", "{details}");
+    assert_eq!(details["sent"], "true", "{details}");
 }
 
 #[tokio::test]
@@ -220,10 +264,9 @@ async fn queued_call_expiring_during_catalog_refresh_never_reaches_source() {
     let khive_runtime::RuntimeError::Khive(error) = error else {
         panic!("queued timeout must use the normal error envelope")
     };
-    assert_eq!(
-        serde_json::to_value(error).unwrap()["details"]["class"],
-        "tool_timeout"
-    );
+    let details = serde_json::to_value(error).unwrap()["details"].clone();
+    assert_eq!(details["class"], "tool_timeout");
+    assert_eq!(details["sent"], "false", "{details}");
     assert_eq!(
         count(&path, ".calls"),
         1,

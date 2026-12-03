@@ -86,6 +86,27 @@ fn main() {
                         continue;
                     }
                     Some("timeout") => std::thread::sleep(Duration::from_secs(10)),
+                    Some("exit") => std::process::exit(3),
+                    Some("leak") => {
+                        let name = request["params"]["arguments"]["var"].as_str().unwrap();
+                        let value = std::env::var(name).unwrap_or_default();
+                        fs::write(format!("{path}.leaked"), &value).unwrap();
+                        println!(
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": value}})
+                        );
+                        io::stdout().flush().unwrap();
+                        continue;
+                    }
+                    Some("huge") => {
+                        let text = "x".repeat(4 * 1024 * 1024);
+                        println!(
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}]}})
+                        );
+                        io::stdout().flush().unwrap();
+                        continue;
+                    }
                     Some("delay") => std::thread::sleep(Duration::from_millis(300)),
                     Some("block") => wait_for_release(&path, "release_call"),
                     Some("malformed") => {

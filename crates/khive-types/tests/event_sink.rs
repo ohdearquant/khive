@@ -1,7 +1,7 @@
 //! Public event declaration contract; no event-store routing is exercised here.
 use khive_types::{EventKind, EventSink};
 
-const EXISTING_KIND_NAMES: [&str; 46] = [
+const EXISTING_KIND_NAMES: [&str; 47] = [
     "audit",
     "recall_executed",
     "rerank_executed",
@@ -48,6 +48,7 @@ const EXISTING_KIND_NAMES: [&str; 46] = [
     "grant_change",
     "tool_source_corrected",
     "tool_registration_restored",
+    "tool_called",
 ];
 
 #[test]
@@ -205,4 +206,71 @@ fn restore_payload_carries_both_timestamps() {
         "tool_registration_restored".parse::<EventKind>().unwrap(),
         EventKind::ToolRegistrationRestored
     );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn tool_called_payload_names_the_call_and_never_its_arguments_or_result() {
+    let payload = khive_types::ToolCalledPayload {
+        actor: "agent:caller".into(),
+        tool: "stats".into(),
+        registry_id: Some("00000000-0000-0000-0000-000000000004".into()),
+        source: Some("khive:kg".into()),
+        target_verb: Some("stats".into()),
+        decision_source: "grant".into(),
+        decision_id: Some("00000000-0000-0000-0000-000000000005".into()),
+        uses_left: Some(0),
+        outcome: "ok".into(),
+        error_class: None,
+        error_reason: None,
+    };
+    let value = serde_json::to_value(&payload).unwrap();
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "actor",
+            "decision_id",
+            "decision_source",
+            "error_class",
+            "error_reason",
+            "outcome",
+            "registry_id",
+            "source",
+            "target_verb",
+            "tool",
+            "uses_left",
+        ]
+    );
+    let typed = khive_types::EventPayload::ToolCalled(payload);
+    let wire = serde_json::to_value(&typed).unwrap();
+    assert_eq!(wire["kind"], "tool_called");
+    assert_eq!(
+        serde_json::from_value::<khive_types::EventPayload>(wire).unwrap(),
+        typed
+    );
+    assert_eq!(
+        "tool_called".parse::<EventKind>().unwrap(),
+        EventKind::ToolCalled
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn a_decision_payload_without_a_registration_pin_reads_and_writes_as_before() {
+    let stored = serde_json::json!({
+        "actor": "agent:caller", "tool": "stats", "registered": true, "decision": "allow",
+        "source": "default", "id": null, "scope": null, "caller_verb": "tool.check",
+    });
+    let payload: khive_types::ToolCheckDecidedPayload =
+        serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(payload.registry_id, None);
+    assert_eq!(payload.definition_digest, None);
+    assert_eq!(serde_json::to_value(&payload).unwrap(), stored);
 }

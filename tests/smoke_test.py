@@ -331,8 +331,8 @@ def main():
         # check_log, branch_delete, fetch, update_ref, merge;
         # ADR-182) plus git.ingest_cursor
         # (ADR-088 Amendment 1, the persisted ingest cursor read);
-        # tool contributes seventeen verbs, including tool.policy_delete,
-        # tool.correct_source and tool.restore, and
+        # tool contributes eighteen verbs, including tool.policy_delete,
+        # tool.correct_source, tool.restore and tool.call, and
         # exec nine (the tool registry with use policy and sandboxed runs over trees);
         # knowledge contributes knowledge.lint for graph hygiene inspection;
         # comm contributes comm.withheld_body, the recipient's or maintainer's
@@ -348,8 +348,8 @@ def main():
         # (ADR-040, forum topics amendment).
         # Update this number when the pack set or verb surface changes; a
         # silent drift here is the bug this assertion exists to catch.
-        assert verbs_result["total"] == 181, (
-            f"expected 181 user-facing verbs from the 14 default packs "
+        assert verbs_result["total"] == 182, (
+            f"expected 182 user-facing verbs from the 14 default packs "
             f"(session contributes 4 T1 verbs promoted to Visibility::Verb per "
             f"ADR-083 plus dependency-gated transcript search, stats and vacuum; "
             f"context is the 17th kg-substrate bare verb per ADR-089; "
@@ -373,9 +373,9 @@ def main():
             f"(ADR-174); "
             f"git contributes twenty-eight verbs with the ADR-182 dev-loop surface "
             f"and git.ingest_cursor; "
-            f"tool contributes seventeen verbs including tool.policy_delete "
-            f"(ADR-180 Amendment 3) and tool.correct_source and tool.restore "
-            f"(ADR-180 Amendment 13), and exec nine; "
+            f"tool contributes eighteen verbs including tool.policy_delete "
+            f"(ADR-180 Amendment 3), tool.correct_source and tool.restore "
+            f"(ADR-180 Amendment 13) and tool.call (ADR-180 Amendment 9), and exec nine; "
             f"knowledge contributes knowledge.lint; "
             f"kg contributes attach, which records a rendition of a record and "
             f"hydrates the selected roles; "

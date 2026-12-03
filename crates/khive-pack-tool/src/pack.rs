@@ -138,6 +138,7 @@ impl PackRuntime for ToolPack {
             "tool.describe" => handlers::describe(rt, token, params).await,
             "tool.list" => handlers::list(rt, token, params).await,
             "tool.check" => handlers::check(rt, token, params).await,
+            "tool.call" => handlers::call(rt, registry, token, params).await,
             "tool.request" => handlers::request(rt, registry, token, params).await,
             "tool.grant" => handlers::grant(rt, token, params).await,
             "tool.deny" => handlers::deny(rt, token, params).await,

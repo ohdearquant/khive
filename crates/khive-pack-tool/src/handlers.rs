@@ -25,9 +25,11 @@ use crate::vocab::{
 };
 use crate::RegistryPin;
 
+mod call;
 mod correct_source;
 mod restore;
 mod unregister;
+pub(crate) use call::call;
 pub(crate) use correct_source::correct_source;
 pub(crate) use restore::restore;
 pub(crate) use unregister::unregister;
@@ -177,8 +179,16 @@ fn full(e: &Entity) -> Value {
     v
 }
 
-fn side_effect_of(e: &Entity) -> Option<String> {
-    prop_str(&props_json(e), "side_effect")
+/// The side effect a decision on this registration uses: the stricter of the
+/// row's `side_effect` and its target's own class (ADR-180 Amendment 9 item 3).
+fn decision_side_effect(rt: &KhiveRuntime, e: &Entity) -> Option<String> {
+    let props = props_json(e);
+    policy::effective_side_effect(
+        &rt.config().mounts,
+        prop_str(&props, "source").as_deref(),
+        &e.name,
+        prop_str(&props, "side_effect").as_deref(),
+    )
 }
 
 fn registry_filter(kind: Option<&str>) -> EntityFilter {
@@ -1046,7 +1056,7 @@ pub(crate) async fn suggest(
             &ns,
             &actor,
             &entity.name,
-            side_effect_of(&entity).as_deref(),
+            decision_side_effect(rt, &entity).as_deref(),
             Some(&registration),
         )
         .await?;
@@ -1083,7 +1093,7 @@ pub(crate) async fn describe(
         &ns,
         &actor,
         &entity.name,
-        side_effect_of(&entity).as_deref(),
+        decision_side_effect(rt, &entity).as_deref(),
         Some(&registration),
     )
     .await?;
@@ -1213,7 +1223,7 @@ async fn list_rows(
                 &ns,
                 actor,
                 &entity.name,
-                side_effect_of(entity).as_deref(),
+                decision_side_effect(rt, entity).as_deref(),
                 Some(&registration),
             )
             .await?;
@@ -1244,7 +1254,7 @@ async fn decision_for(
     match resolve_tool(rt, token, reference).await {
         Ok(entity) => {
             let registration = RegistryPin::from_entity(&entity)?;
-            let side_effect = side_effect_of(&entity);
+            let side_effect = decision_side_effect(rt, &entity);
             let d = if receipt == Receipt::Record {
                 policy::decide_with_receipt(
                     rt,
@@ -1389,7 +1399,17 @@ pub(crate) async fn grant(
     let id = req_str(&params, "id")?;
     let note = opt_str(&params, "note")?;
     let expires_in_s = opt_i64(&params, "expires_in_s")?;
-    decide_request(rt, token, &id, note, "granted", expires_in_s).await
+    // A counted grant allows that many calls; zero or a negative count would
+    // store a grant that never allows, so it is refused.
+    let uses = match opt_i64(&params, "uses")? {
+        Some(uses) if uses < 1 => {
+            return Err(RuntimeError::InvalidInput(
+                "uses must be a positive integer".to_string(),
+            ))
+        }
+        uses => uses,
+    };
+    decide_request(rt, token, &id, note, "granted", expires_in_s, uses).await
 }
 
 pub(crate) async fn deny(
@@ -1399,7 +1419,7 @@ pub(crate) async fn deny(
 ) -> Result<Value, RuntimeError> {
     let id = req_str(&params, "id")?;
     let note = opt_str(&params, "note")?;
-    decide_request(rt, token, &id, note, "denied", None).await
+    decide_request(rt, token, &id, note, "denied", None, None).await
 }
 
 pub(crate) async fn revoke(
@@ -1409,10 +1429,11 @@ pub(crate) async fn revoke(
 ) -> Result<Value, RuntimeError> {
     let id = req_str(&params, "id")?;
     let note = opt_str(&params, "note")?;
-    decide_request(rt, token, &id, note, "revoked", None).await
+    decide_request(rt, token, &id, note, "revoked", None, None).await
 }
 
-/// Move one grant request to `status`. Only a grant carries an expiry.
+/// Move one grant request to `status`. Only a grant carries an expiry and a
+/// count of uses.
 async fn decide_request(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
@@ -1420,6 +1441,7 @@ async fn decide_request(
     note: Option<String>,
     status: &str,
     expires_in_s: Option<i64>,
+    uses: Option<i64>,
 ) -> Result<Value, RuntimeError> {
     let ns = token.namespace().as_str().to_string();
     let current = policy::get_grant(rt, &ns, id).await?;
@@ -1442,6 +1464,7 @@ async fn decide_request(
         status,
         &decider,
         expires_at,
+        uses,
         note.as_deref(),
     )
     .await?;
@@ -1572,6 +1595,9 @@ pub(crate) async fn policies(
 #[path = "parameter_helpers_tests.rs"]
 mod parameter_helpers_tests;
 
+#[cfg(test)]
+#[path = "call_tests.rs"]
+mod call_tests;
 #[cfg(test)]
 #[path = "claim_tests.rs"]
 mod claim_tests;

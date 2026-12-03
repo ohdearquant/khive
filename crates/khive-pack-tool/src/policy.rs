@@ -6,7 +6,11 @@ use std::any::Any;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use khive_runtime::{micros_to_iso, secret_gate, KhiveRuntime, NamespaceToken, RuntimeError};
+use khive_runtime::mount_config::{MountConfig, MountEffect};
+use khive_runtime::{
+    classify_operation, micros_to_iso, secret_gate, KhiveRuntime, NamespaceToken, OperationAccess,
+    RuntimeError, UnitCheck, UnitCheckDecision,
+};
 use khive_storage::types::{SqlColumnError, SqlRow, SqlStatement, SqlValue};
 use khive_storage::SqlReader;
 use khive_types::{EventKind, SubstrateKind, ToolCheckDecidedPayload};
@@ -377,6 +381,19 @@ fn required_timestamp(row: &SqlRow, kind: &str, id: &str, col: &str) -> Result<i
     })
 }
 
+// A counted grant's remaining uses: NULL for an uncounted grant, otherwise a
+// non-negative integer. Any other stored value is a malformed row, never a
+// count: a grant whose count cannot be read must not allow.
+fn uses_left(row: &SqlRow, id: &str) -> Result<Option<i64>, RuntimeError> {
+    match row.get("uses_left") {
+        Some(SqlValue::Null) => Ok(None),
+        Some(SqlValue::Integer(value)) if *value >= 0 => Ok(Some(*value)),
+        _ => Err(RuntimeError::Internal(format!(
+            "invalid tool_grants row {id}: SQL column uses_left must be a non-negative integer or NULL"
+        ))),
+    }
+}
+
 // SQLite evaluates activity before Rust sees a row. Rank malformed
 // timestamps first so an invalid inactive row cannot disappear into a default
 // allow. The bounds match `timestamp` and keep the upper endpoint exclusive.
@@ -563,6 +580,7 @@ pub(crate) struct GrantRow {
     pub definition_digest: Option<String>,
     pub invalidated_by_registry_id: Option<String>,
     pub invalidated_at: Option<i64>,
+    pub uses_left: Option<i64>,
 }
 
 impl GrantRow {
@@ -609,6 +627,7 @@ impl GrantRow {
                 row.text("id").unwrap_or("<unreadable id>"),
                 "invalidated_at",
             )?,
+            uses_left: uses_left(row, row.text("id").unwrap_or("<unreadable id>"))?,
         })
     }
 
@@ -642,6 +661,7 @@ impl GrantRow {
             definition_digest: text(row, "definition_digest"),
             invalidated_by_registry_id: text(row, "invalidated_by_registry_id"),
             invalidated_at: timestamp(row, "tool_grants", &id, "invalidated_at")?,
+            uses_left: uses_left(row, &id)?,
         })
     }
 
@@ -662,11 +682,12 @@ impl GrantRow {
             "definition_digest": self.definition_digest,
             "invalidated_by_registry_id": self.invalidated_by_registry_id,
             "invalidated_at": iso(self.invalidated_at),
+            "uses_left": self.uses_left,
         })
     }
 }
 
-const GRANT_COLUMNS: &str = "id, actor, tool, scope, reason, status, requested_at, decided_at, decided_by, expires_at, decision_note, registry_id, definition_digest, invalidated_by_registry_id, invalidated_at";
+const GRANT_COLUMNS: &str = "id, actor, tool, scope, reason, status, requested_at, decided_at, decided_by, expires_at, decision_note, registry_id, definition_digest, invalidated_by_registry_id, invalidated_at, uses_left";
 const POLICY_COLUMNS: &str = "id, actor, tool, decision, note, created_at, created_by, updated_at, updated_by, history, deleted_at, deleted_by";
 
 pub(crate) async fn list_policies(
@@ -954,6 +975,21 @@ async fn select_grant_on(
     registration: Option<&RegistryPin>,
     selector: GrantSelector<'_>,
 ) -> Result<Option<(GrantRow, bool)>, RuntimeError> {
+    let (statement, by_id) = grant_select_statement(ns, actor, tool, now, registration, selector);
+    let rows = reader.query_all(statement).await?;
+    grant_from_row(rows.first(), by_id)
+}
+
+/// The grant read [`select_grant_on`] runs, and whether it names one grant by
+/// id. The activity term is written here and nowhere else.
+fn grant_select_statement(
+    ns: &str,
+    actor: &str,
+    tool: &str,
+    now: i64,
+    registration: Option<&RegistryPin>,
+    selector: GrantSelector<'_>,
+) -> (SqlStatement, bool) {
     let actor_match = pattern_match_sql("actor", 2);
     let tool_match = pattern_match_sql("lower(tool)", 3);
     let mut params = vec![
@@ -980,6 +1016,7 @@ async fn select_grant_on(
          AND {actor_match} AND {tool_match} \
          AND (expires_at IS NULL OR expires_at > ?4) \
          AND invalidated_by_registry_id IS NULL AND invalidated_at IS NULL \
+         AND (uses_left IS NULL OR uses_left > 0) \
          AND {pinned}"
     );
     let invalid = malformed_grant_timestamp_sql();
@@ -1013,14 +1050,24 @@ async fn select_grant_on(
             )
         }
     };
-    let rows = reader
-        .query_all(SqlStatement {
+    (
+        SqlStatement {
             sql,
             params,
             label: Some(label.into()),
-        })
-        .await?;
-    let Some(row) = rows.first() else {
+        },
+        by_id,
+    )
+}
+
+/// Decode the first row of a grant read with its `grant_active` term. A
+/// by-actor read answers only an active grant; a by-id read answers the named
+/// grant either way.
+fn grant_from_row(
+    row: Option<&SqlRow>,
+    by_id: bool,
+) -> Result<Option<(GrantRow, bool)>, RuntimeError> {
+    let Some(row) = row else {
         return Ok(None);
     };
     // Parse the named row even when an activity term fails. A malformed grant
@@ -1302,6 +1349,7 @@ pub(crate) async fn insert_grant_request(
         definition_digest: None,
         invalidated_by_registry_id: None,
         invalidated_at: None,
+        uses_left: None,
     };
     let mut writer = rt.sql().writer().await?;
     writer
@@ -1333,6 +1381,7 @@ tokio::task_local! {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn set_grant_status(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
@@ -1340,6 +1389,7 @@ pub(crate) async fn set_grant_status(
     status: &str,
     decided_by: &str,
     expires_at: Option<i64>,
+    uses: Option<i64>,
     note: Option<&str>,
 ) -> Result<GrantRow, RuntimeError> {
     let now = now_micros();
@@ -1375,7 +1425,14 @@ pub(crate) async fn set_grant_status(
 
     // Only SQL and snapshot comparisons run under the writer. In particular,
     // canonicalizing caller-supplied schemas happens before atomic_unit.
+    // An error after the UPDATE (the read-back of the decided row) fails the
+    // unit so the writer rolls the decision back, and the caller gets that
+    // error. A refusal before the UPDATE has written nothing and is returned
+    // from a unit that commits nothing.
+    let failure = std::sync::Arc::new(std::sync::Mutex::new(None::<RuntimeError>));
+    let unit_failure = std::sync::Arc::clone(&failure);
     let result = rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
+        let mut wrote = false;
         let row = writer.query_row(SqlStatement {
             sql: format!("SELECT {GRANT_COLUMNS} FROM tool_grants WHERE namespace = ?1 AND id = ?2"),
             params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(prepared.id.clone())],
@@ -1406,18 +1463,22 @@ pub(crate) async fn set_grant_status(
                 } else {
                     (current.invalidated_by_registry_id, current.invalidated_at)
                 };
+                // A grant decision sets the count; a deny or revoke keeps it.
+                let uses_left = if status == "granted" { uses } else { current.uses_left };
                 writer.execute(SqlStatement {
                     sql: "UPDATE tool_grants SET status = ?1, decided_at = ?2, decided_by = ?3, \
                           expires_at = ?4, decision_note = ?5, registry_id = ?6, definition_digest = ?7, \
-                          invalidated_by_registry_id = ?8, invalidated_at = ?9 \
-                          WHERE namespace = ?10 AND id = ?11".into(),
+                          invalidated_by_registry_id = ?8, invalidated_at = ?9, uses_left = ?10 \
+                          WHERE namespace = ?11 AND id = ?12".into(),
                     params: vec![SqlValue::Text(status.clone()), SqlValue::Integer(now),
                         SqlValue::Text(decided_by.clone()), opt_int(expires_at), opt_text(note.as_deref()),
                         opt_text(registry_id.as_deref()), opt_text(definition_digest.as_deref()),
                         opt_text(invalidated_by_registry_id.as_deref()), opt_int(invalidated_at),
+                        opt_int(uses_left),
                         SqlValue::Text(ns.clone()), SqlValue::Text(prepared.id.clone())],
                     label: Some("tool_grants_decide".into()),
                 }).await?;
+                wrote = true;
                 let row = writer.query_row(SqlStatement {
                     sql: format!("SELECT {GRANT_COLUMNS} FROM tool_grants WHERE namespace = ?1 AND id = ?2"),
                     params: vec![SqlValue::Text(ns), SqlValue::Text(prepared.id)],
@@ -1429,8 +1490,24 @@ pub(crate) async fn set_grant_status(
             Err(RuntimeError::NotFound(format!("tool grant {:?} not found", prepared.id)))
         }
         }.await;
-        Ok(Box::new(outcome) as Box<dyn Any + Send>)
-    }))).await?;
+        match outcome {
+            Err(error) if wrote => {
+                let message = format!("tool grant decision rolled back: {error}");
+                if let Ok(mut slot) = unit_failure.lock() {
+                    *slot = Some(error);
+                }
+                Err(khive_storage::StorageError::Internal(message))
+            }
+            outcome => Ok(Box::new(outcome) as Box<dyn Any + Send>),
+        }
+    }))).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let failed = failure.lock().ok().and_then(|mut slot| slot.take());
+            return Err(failed.unwrap_or_else(|| error.into()));
+        }
+    };
     *result
         .downcast::<Result<GrantRow, RuntimeError>>()
         .map_err(|_| RuntimeError::Internal("unexpected tool grant transaction result".into()))?
@@ -1476,26 +1553,34 @@ pub struct Decision {
     pub policy_id: Option<String>,
     pub expires_at: Option<i64>,
     pub side_effect: Option<String>,
+    /// Uses left on the counted grant that allowed, as of the decision. `None`
+    /// for an uncounted grant and for a policy or default decision.
+    pub uses_left: Option<i64>,
 }
 
 impl Decision {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "decision": self.decision,
             "source": self.source,
             "grant_id": self.grant_id,
             "policy_id": self.policy_id,
             "expires_at": iso(self.expires_at),
             "side_effect": self.side_effect,
-        })
+        });
+        if let Some(uses_left) = self.uses_left {
+            value["uses_left"] = json!(uses_left);
+        }
+        value
     }
 }
 
-/// The two call sites that produce decision receipts.
+/// The call sites that produce decision receipts.
 #[derive(Clone, Copy)]
 pub enum DecisionCaller {
     ToolCheck,
     ExecRun,
+    ToolCall,
 }
 
 impl DecisionCaller {
@@ -1503,6 +1588,7 @@ impl DecisionCaller {
         match self {
             Self::ToolCheck => "tool.check",
             Self::ExecRun => "exec.run",
+            Self::ToolCall => "tool.call",
         }
     }
 }
@@ -1523,12 +1609,31 @@ pub async fn decide_with_receipt(
     side_effect: Option<&str>,
     registration: Option<&RegistryPin>,
 ) -> Result<Decision, RuntimeError> {
+    decide_and_record(rt, invocation, side_effect, registration)
+        .await
+        .map(|(decision, _)| decision)
+}
+
+/// [`decide_with_receipt`], also returning the id of the decision event it wrote.
+///
+/// The decision is returned only after its event is appended, and a failed
+/// append is an error, so no caller acts on a decision that left no record
+/// (ADR-180 Amendment 9 item 2). For `tool.call` the event also names the
+/// registry row the decision was evaluated against.
+pub(crate) async fn decide_and_record(
+    rt: &KhiveRuntime,
+    invocation: DecisionInvocation<'_>,
+    side_effect: Option<&str>,
+    registration: Option<&RegistryPin>,
+) -> Result<(Decision, Uuid), RuntimeError> {
     // The receipt copies both strings into the namespace event log, so screen
     // both before persisting the decision.
     let record = invocation.caller.verb();
     secret_gate::check_at(invocation.actor, record, "actor")?;
     match invocation.caller {
-        DecisionCaller::ToolCheck => check_tool_reference_at(invocation.tool, record)?,
+        DecisionCaller::ToolCheck | DecisionCaller::ToolCall => {
+            check_tool_reference_at(invocation.tool, record)?
+        }
         DecisionCaller::ExecRun => secret_gate::check_at(invocation.tool, record, "tool")?,
     }
     let decision = decide(
@@ -1552,6 +1657,16 @@ pub async fn decide_with_receipt(
             .or_else(|| decision.policy_id.clone()),
         scope: None,
         caller_verb: invocation.caller.verb().to_string(),
+        registry_id: None,
+        definition_digest: None,
+    };
+    let payload = match (invocation.caller, registration) {
+        (DecisionCaller::ToolCall, Some(pin)) => ToolCheckDecidedPayload {
+            registry_id: Some(pin.registry_id().to_string()),
+            definition_digest: Some(pin.definition_digest().to_string()),
+            ..payload
+        },
+        _ => payload,
     };
     let event = khive_storage::Event::new(
         invocation.token.namespace().as_str(),
@@ -1561,11 +1676,39 @@ pub async fn decide_with_receipt(
         actor_label(invocation.token),
     )
     .with_payload(json!(payload));
-    rt.events(invocation.token)?.append_event(event).await?;
-    Ok(decision)
+    let id = event.id;
+    append_event(rt, invocation.token, event).await?;
+    Ok((decision, id))
 }
 
-fn check_tool_reference_at(tool: &str, record: &str) -> Result<(), RuntimeError> {
+#[cfg(test)]
+tokio::task_local! {
+    /// Event kinds whose append fails inside this scope. Tests of ADR-180
+    /// Amendment 9's record-before-dispatch rule inject the failures here.
+    pub(crate) static FAIL_APPEND: &'static [EventKind];
+}
+
+/// Append one decision or call event to the caller's namespace event log.
+pub(crate) async fn append_event(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    event: khive_storage::Event,
+) -> Result<(), RuntimeError> {
+    #[cfg(test)]
+    if FAIL_APPEND
+        .try_with(|kinds| kinds.contains(&event.kind))
+        .unwrap_or(false)
+    {
+        return Err(RuntimeError::Internal(format!(
+            "injected append failure for a {} event",
+            event.kind
+        )));
+    }
+    rt.events(token)?.append_event(event).await?;
+    Ok(())
+}
+
+pub(crate) fn check_tool_reference_at(tool: &str, record: &str) -> Result<(), RuntimeError> {
     if let Some((prefix, name)) = mcp_plugin_identifier_parts(tool) {
         // Keep the repeated plugin namespace from extending a provider-looking
         // prefix across the separator into an ordinary callable name. Each
@@ -1647,6 +1790,7 @@ pub async fn decide(
             policy_id: None,
             expires_at: g.expires_at,
             side_effect: side_effect.map(str::to_string),
+            uses_left: g.uses_left,
         });
     }
     let best = select_deciding_policy(rt, ns, actor, tool).await?;
@@ -1658,6 +1802,7 @@ pub async fn decide(
             policy_id: Some(p.id.clone()),
             expires_at: None,
             side_effect: side_effect.map(str::to_string),
+            uses_left: None,
         });
     }
     let decision = if side_effect == Some("read") {
@@ -1672,7 +1817,233 @@ pub async fn decide(
         policy_id: None,
         expires_at: None,
         side_effect: side_effect.map(str::to_string),
+        uses_left: None,
     })
+}
+
+/// What spending one use of a decision's grant found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantSpend {
+    /// The grant was live and counted: one use was consumed, this many remain.
+    Consumed { uses_left: i64 },
+    /// The grant was live and uncounted: nothing was consumed.
+    Uncounted,
+    /// The grant was not live: its last use was spent, or it was revoked,
+    /// expired or invalidated after the decision. The caller refuses with
+    /// `grant_spent` and does not decide again.
+    NotLive,
+}
+
+/// Spend one use of the grant a decision cited, before the call it allowed runs.
+///
+/// One writer unit: `now` is sampled once after the unit is admitted to the
+/// writer, [`grant_is_active_on`] checks `grant_id` on that writer, and when it
+/// answers `true` a counted grant's `uses_left` is decremented in the same unit,
+/// so of two calls racing for the last use exactly one is `Consumed`. The caller
+/// passes the registration pin its decision was evaluated against. A use is
+/// never returned, including when the call then fails. An error inside the
+/// unit fails it, so a decrement made before the error is rolled back with
+/// it and the caller gets that error. This unit is listed in
+/// ADR-091's write-transaction audit; see ADR-180 Amendment 9 item 7.
+pub async fn spend_grant_use(
+    rt: &KhiveRuntime,
+    ns: &str,
+    grant_id: &str,
+    actor: &str,
+    tool: &str,
+    registration: Option<&RegistryPin>,
+) -> Result<GrantSpend, RuntimeError> {
+    let ns = ns.to_string();
+    let grant_id = grant_id.to_string();
+    let actor = actor.to_string();
+    let tool = tool.to_string();
+    let registration = registration.cloned();
+    // An error inside the unit, the read-back after the decrement included,
+    // fails the unit so the writer rolls the decrement back; the caller gets
+    // that error, not the writer's.
+    let failure = std::sync::Arc::new(std::sync::Mutex::new(None::<RuntimeError>));
+    let unit_failure = std::sync::Arc::clone(&failure);
+    let result = rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
+        let outcome: Result<GrantSpend, RuntimeError> = async {
+            let now = now_micros();
+            if !grant_is_active_on(writer, &ns, &grant_id, &actor, &tool, now, registration.as_ref()).await? {
+                return Ok(GrantSpend::NotLive);
+            }
+            let changed = writer.execute(SqlStatement {
+                sql: "UPDATE tool_grants SET uses_left = uses_left - 1 \
+                      WHERE namespace = ?1 AND id = ?2 AND uses_left IS NOT NULL AND uses_left > 0".into(),
+                params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(grant_id.clone())],
+                label: Some("tool_grants_spend".into()),
+            }).await?;
+            if changed == 0 {
+                return Ok(GrantSpend::Uncounted);
+            }
+            let row = writer.query_row(SqlStatement {
+                sql: "SELECT id, uses_left FROM tool_grants WHERE namespace = ?1 AND id = ?2".into(),
+                params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(grant_id.clone())],
+                label: Some("tool_grants_spent".into()),
+            }).await?;
+            match row.as_ref().map(|row| uses_left(row, &grant_id)).transpose()?.flatten() {
+                Some(uses_left) => Ok(GrantSpend::Consumed { uses_left }),
+                None => Err(RuntimeError::Internal(format!("tool grant {grant_id} lost its count while spending a use"))),
+            }
+        }.await;
+        match outcome {
+            Ok(spend) => Ok(Box::new(spend) as Box<dyn Any + Send>),
+            Err(error) => {
+                let message = format!("tool grant spend rolled back: {error}");
+                if let Ok(mut slot) = unit_failure.lock() {
+                    *slot = Some(error);
+                }
+                Err(khive_storage::StorageError::Internal(message))
+            }
+        }
+    }))).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let failed = failure.lock().ok().and_then(|mut slot| slot.take());
+            return Err(failed.unwrap_or_else(|| error.into()));
+        }
+    };
+    result
+        .downcast::<GrantSpend>()
+        .map(|spend| *spend)
+        .map_err(|_| RuntimeError::Internal("unexpected tool grant spend result".into()))
+}
+
+/// The refusal a call gets when the counted grant its decision cited is no
+/// longer live inside the unit that would spend it.
+pub(crate) fn grant_spent(grant_id: &str, tool: &str) -> RuntimeError {
+    RuntimeError::Khive(
+        khive_types::KhiveError::unauthorized(format!(
+            "grant_spent: grant {grant_id} no longer admits {tool}: its uses are spent, or it was revoked or expired after the decision"
+        ))
+        .with_details(khive_types::Details::new_owned([
+            ("code", "grant_spent".to_string()),
+            ("grant_id", grant_id.to_string()),
+        ])),
+    )
+}
+
+/// Spend one use of the grant a decision cited, inside a registry row's own
+/// write unit (ADR-180 Amendment 13, Who is authorized).
+///
+/// The returned check runs on that unit's writer, after `now` is sampled once
+/// inside it, with the same by-id read as [`grant_is_active_on`]. A grant that
+/// is not live there refuses the whole unit with `grant_spent`, naming the
+/// grant. A live counted grant is decremented by one, guarded on the count the
+/// read returned, so of two units racing for the last use exactly one commits.
+/// A live uncounted grant writes nothing. See ADR-091 Amendment 26.
+pub(crate) fn grant_spend_check(
+    ns: &str,
+    grant_id: &str,
+    actor: &str,
+    tool: &str,
+    registration: Option<&RegistryPin>,
+) -> UnitCheck<GrantSpend> {
+    let (read_ns, read_id) = (ns.to_string(), grant_id.to_string());
+    let (actor, read_tool) = (actor.to_string(), tool.to_string());
+    let registration = registration.cloned();
+    let (ns, grant_id, tool) = (ns.to_string(), grant_id.to_string(), tool.to_string());
+    UnitCheck {
+        label: "tool_grants_spend",
+        read: Box::new(move |now| {
+            grant_select_statement(
+                &read_ns,
+                &actor,
+                &read_tool,
+                now,
+                registration.as_ref(),
+                GrantSelector::Id(&read_id),
+            )
+            .0
+        }),
+        decide: Box::new(move |row| {
+            let live = grant_from_row(row.as_ref(), true)?.filter(|(_, active)| *active);
+            let Some((grant, _)) = live else {
+                return Err(grant_spent(&grant_id, &tool));
+            };
+            let Some(uses_left) = grant.uses_left else {
+                return Ok(UnitCheckDecision {
+                    update: None,
+                    value: GrantSpend::Uncounted,
+                });
+            };
+            Ok(UnitCheckDecision {
+                update: Some(SqlStatement {
+                    sql: "UPDATE tool_grants SET uses_left = uses_left - 1 \
+                          WHERE namespace = ?1 AND id = ?2 AND uses_left = ?3 AND uses_left > 0"
+                        .into(),
+                    params: vec![
+                        SqlValue::Text(ns),
+                        SqlValue::Text(grant_id),
+                        SqlValue::Integer(uses_left),
+                    ],
+                    label: Some("tool_grants_spend".into()),
+                }),
+                value: GrantSpend::Consumed {
+                    uses_left: uses_left - 1,
+                },
+            })
+        }),
+    }
+}
+
+/// The side effect a decision on a registered tool uses: the stricter of the
+/// row's `side_effect` and the target's own class (ADR-180 Amendment 9 item 3).
+///
+/// A `khive:<pack>` target is `read` only when the verb is one that pack can
+/// serve (`served_by_pack`) and the gate's operation classification lists it
+/// as a read. An `mcp:<server>` target is `read` only when the mount configured
+/// under that name lists the tool (`mount_tool_name`) with effect `read`. A
+/// target with no class, such as an unclassified verb, another pack's verb or a
+/// server with no mount, counts as `write`. Other sources keep the row's value.
+pub fn effective_side_effect(
+    mounts: &[MountConfig],
+    source: Option<&str>,
+    name: &str,
+    row: Option<&str>,
+) -> Option<String> {
+    let target_reads = match source.and_then(|source| source.split_once(':')) {
+        Some(("khive", pack)) => {
+            served_by_pack(pack, name) && classify_operation(name) == Some(OperationAccess::Read)
+        }
+        Some(("mcp", server)) => {
+            let tool = mount_tool_name(server, name);
+            mounts
+                .iter()
+                .find(|mount| mount.name == server)
+                .and_then(|mount| mount.tools.iter().find(|listed| listed.name == tool))
+                .is_some_and(|listed| listed.effect == MountEffect::Read)
+        }
+        _ => return row.map(str::to_string),
+    };
+    match row {
+        Some("read") if !target_reads => Some("write".to_string()),
+        row => row.map(str::to_string),
+    }
+}
+
+/// Whether `pack` can serve the verb `name`, by the registry's own naming
+/// rule: a bare name and `stream.<name>` only from `kg`, and a dotted name only
+/// under the declaring pack's prefix. A `khive:<pack>` row naming another
+/// pack's verb is not that pack's read.
+pub(crate) fn served_by_pack(pack: &str, name: &str) -> bool {
+    match name.split_once('.') {
+        None | Some(("stream", _)) => pack == "kg",
+        Some((owner, _)) => owner == pack,
+    }
+}
+
+/// The tool a row names on the mount `server`: the rest of the row's name when
+/// it begins with `<server>.`, and the whole name otherwise. The decision and
+/// `tool.call`'s dispatch both resolve the tool through this one function
+/// (ADR-180 Amendment 9 items 3 and 4).
+pub(crate) fn mount_tool_name<'a>(server: &str, name: &'a str) -> &'a str {
+    name.strip_prefix(server)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(name)
 }
 
 #[cfg(test)]
@@ -1841,6 +2212,7 @@ mod tests {
                 ("decided_at", SqlValue::Null),
                 ("expires_at", SqlValue::Null),
                 ("invalidated_at", SqlValue::Null),
+                ("uses_left", SqlValue::Null),
             ]
             .into_iter()
             .map(|(name, value)| SqlColumn {
@@ -1966,6 +2338,7 @@ mod tests {
             "status",
             "requested_at",
             "expires_at",
+            "uses_left",
         ] {
             for replacement in [None, Some(SqlValue::Blob(vec![0]))] {
                 let mut row = active_row();
@@ -2108,6 +2481,7 @@ mod tests {
                 "status",
                 "requested_at",
                 "expires_at",
+                "uses_left",
             ] {
                 for replacement in [None, Some(SqlValue::Blob(vec![0]))] {
                     let missing = replacement.is_none();

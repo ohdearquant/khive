@@ -897,3 +897,11 @@ mod audit_success_rows_usage_tests;
 #[cfg(test)]
 #[path = "nested_usage_tests.rs"]
 mod nested_usage_tests;
+
+#[cfg(test)]
+#[path = "server/op_receipt_tests.rs"]
+mod op_receipt_tests;
+
+#[cfg(test)]
+#[path = "server/tool_call_internal_tests.rs"]
+mod tool_call_internal_tests;

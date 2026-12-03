@@ -150,11 +150,12 @@ async fn every_tool_verb_accepts_help_false_and_namespace() {
 /// The handler sources the dispatch match reaches. A handler is looked up here
 /// by name, so a handler moved to another file fails the lookup rather than
 /// being skipped.
-const HANDLER_SOURCES: [&str; 4] = [
+const HANDLER_SOURCES: [&str; 5] = [
     include_str!("handlers.rs"),
     include_str!("handlers/unregister.rs"),
     include_str!("handlers/correct_source.rs"),
     include_str!("handlers/restore.rs"),
+    include_str!("handlers/call.rs"),
 ];
 
 fn is_word(c: char) -> bool {
@@ -312,7 +313,7 @@ fn own_argument_list(body: &str) -> Option<BTreeSet<String>> {
 }
 
 /// The arguments a tool verb accepts are the ones its declaration lists, and
-/// they are the ones its handler reads. For each of the 17 verbs this finds the
+/// they are the ones its handler reads. For each of the 18 verbs this finds the
 /// handler the dispatch match calls and collects every key it reads from the
 /// request, then checks that each key read is declared, that each declared key
 /// other than `namespace` (resolved by the registry before dispatch) is read,
@@ -320,7 +321,7 @@ fn own_argument_list(body: &str) -> Option<BTreeSet<String>> {
 /// the declared set.
 #[test]
 fn every_tool_verb_reads_exactly_its_declared_arguments() {
-    assert_eq!(TOOL_HANDLERS.len(), 17);
+    assert_eq!(TOOL_HANDLERS.len(), 18);
     for handler in TOOL_HANDLERS.iter() {
         let verb = handler.name;
         let body = handler_body(&dispatched_handler(verb));

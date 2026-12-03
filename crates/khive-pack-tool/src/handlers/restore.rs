@@ -67,7 +67,23 @@ pub(crate) async fn restore(
     }
     let reference = req_str(&params, "tool")?;
     opt_str(&params, "namespace")?;
-    require_verb_grant(rt, token, VERB).await?;
+    let (decision, _) = require_verb_grant(rt, token, VERB).await?;
+    // The restore's write unit does not spend a counted grant's use yet, so a
+    // counted grant does not admit it: admitting would allow restores past the
+    // count.
+    if let Some(uses_left) = decision.uses_left {
+        let id = decision.grant_id.clone().unwrap_or_default();
+        return Err(RuntimeError::Khive(
+            khive_types::KhiveError::unauthorized(format!(
+                "{VERB} is not admitted by a counted grant; grant {id} has uses_left {uses_left}; request an uncounted grant with tool.request"
+            ))
+            .with_details(khive_types::Details::new_owned([
+                ("decision", decision.decision),
+                ("source", decision.source),
+                ("id", id),
+            ])),
+        ));
+    }
 
     let entity = resolve_owned(rt, token, &reference).await?;
     let id = entity.id;

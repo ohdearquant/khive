@@ -426,10 +426,12 @@ async fn tool_list_filters_by_source_and_reports_decisions() {
     );
     assert_eq!(prefixed["actor"], "agent:lister", "{prefixed}");
     for row in prefixed["tools"].as_array().expect("tools array") {
+        // No mount is configured, so a row's `read` claim for an `mcp:` source
+        // is decided as `write` and falls to `ask` from the default.
         let expected = if row["name"] == "src_beta" {
             "deny"
         } else {
-            "allow"
+            "ask"
         };
         assert_eq!(row["decision"]["decision"], expected, "{row}");
     }
