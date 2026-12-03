@@ -23,6 +23,7 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 khive-pack-kg = { version = "0.25.0", path = "../khive-pack-kg" }
+khive-pack-tool = { version = "0.25.0", path = "../khive-pack-tool" }
 khive-gate = { version = "0.25.0", path = "../khive-gate" }
 
 [[test]]

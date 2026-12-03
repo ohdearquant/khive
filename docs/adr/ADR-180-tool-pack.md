@@ -1182,10 +1182,8 @@ such as a single call.
 
    - a refusal at step 3: `not_registered` (an `allow` from a grant or a policy on a name with no registry row),
      `calls_itself`, `verb_not_served` (a `khive:<pack>` row whose verb that pack does not serve, by the rule item 3
-     classifies with, or no loaded pack serves), `mount_not_configured`,
-     `mount_call_unavailable` (an `mcp:` row whose server has a mount, while dispatch to a mount is not yet
-     built), `tool_not_in_catalog`, `use_exec_run` (an `exec:` row) or `source_not_callable` (any other source),
-     each with `error_reason` null;
+     classifies with, or no loaded pack serves), `mount_not_configured`, `tool_not_in_catalog`,
+     `use_exec_run` (an `exec:` row) or `source_not_callable` (any other source), each with `error_reason` null;
    - a refusal at step 4: `grant_spent` or `counted_grant_not_admitted`, with `error_reason` null;
    - a spend at step 4 that fails in the store: outcome `failed`, `spend_failed` with the error's kind from the
      `target_failed` list below. The spend rolled back and nothing was dispatched, so `target_verb` is null, and the

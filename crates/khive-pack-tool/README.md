@@ -81,8 +81,11 @@ within the embedder's trust boundary.
 `tool.call(tool, args)` takes the decision `tool.check` gives the caller,
 records it, and on `allow` runs the row's target. A `khive:` row runs its verb
 through the verb registry under the caller's identity, so the gate checks that
-verb as it checks a direct call. `mcp:`, `exec:` and `skills:` rows are refused
-with a named code. A counted grant's use is spent before the dispatch. Each call
+verb as it checks a direct call. An `mcp:` row runs its tool through the mount
+of that server; a server with no mount, or a tool the mount's pinned catalog does
+not list, is refused, and a mounted call that was sent and may have been applied
+before it failed reports `outcome: "unknown"`. `exec:` and `skills:` rows are
+refused with a named code. A counted grant's use is spent before the dispatch. Each call
 allowed at its decision appends one `tool_called` event that carries neither
 the arguments nor the result, and a refusal after the decision names that event
 as `receipt_id`.

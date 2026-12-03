@@ -4080,8 +4080,16 @@ refuses with the decision object and that event's id, and nothing runs. An argum
 - A `khive:<pack>` row runs the verb it names through the verb registry under the caller's identity,
   so the gate checks that verb as it checks a direct call. The reply is that verb's result, unchanged.
   A denial by the gate refuses the call with `permission_denied`.
-- An `mcp:<server>` row is refused: `mount_not_configured` when no mount has that name, and
-  `mount_call_unavailable` when one does, because dispatch to a mount is not available yet.
+- An `mcp:<server>` row runs its tool through the mount of that name as the verb `<server>.<tool>`
+  (a row named `<server>.<tool>` runs that verb), and the reply is the mounted tool's result. It is
+  refused with `mount_not_configured` when no mount has that name, and with `tool_not_in_catalog`,
+  naming the mount and the verb, when the mount's pinned catalog does not list the tool; nothing
+  reaches the server either way. A mounted call that ends in an error returns the mount's error.
+  When the request was sent to the server and the call ended in `tool_timeout`, `transport_closed`,
+  `invalid_response` or `response_too_large`, a tool whose side effect is not `read` may have been
+  applied: the error's details then carry `outcome: "unknown"` and, when a counted grant allowed
+  the call, `grant_id` and `uses_left`, and the call is recorded as `unknown`. Every other end is
+  recorded as `failed`. `tool.call` never retries.
 - An `exec:` row is refused with `use_exec_run` (run it with `exec.run`), any other source with
   `source_not_callable`, an unregistered name with `not_registered`, a `khive:<pack>` row whose verb
   that pack does not serve, or no loaded pack serves, with `verb_not_served`, and a row named

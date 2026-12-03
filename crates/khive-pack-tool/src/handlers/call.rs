@@ -40,6 +40,8 @@ fn decision_refusal(tool: &str, decision: Decision, decision_event_id: Uuid) -> 
 /// Where an allowed call goes (item 4), or why it goes nowhere.
 enum Target {
     Verb(String),
+    /// A mounted verb, `<server>.<tool>`, listed in its mount's catalog.
+    Mounted(String),
     Refused {
         class: &'static str,
         message: String,
@@ -94,13 +96,24 @@ fn target(
         Some(("khive", _)) => Target::Verb(name.to_string()),
         Some(("mcp", server)) => {
             // The same resolution the decision used for the mount's effect.
-            let verb = format!("{server}.{}", policy::mount_tool_name(server, name));
+            let tool = policy::mount_tool_name(server, name);
+            let verb = format!("{server}.{tool}");
             if rt.config().mounts.iter().any(|mount| mount.name == server) {
-                refused(
-                    "mount_call_unavailable",
-                    format!("{VERB} does not yet dispatch {verb:?} to the mount {server:?}"),
-                    json!({"tool": name, "server": server, "verb": verb}),
-                )
+                // Membership is read from the mount's current catalog
+                // snapshot; a mount that did not start lists nothing.
+                let listed = registry
+                    .mounted_verb_snapshot()
+                    .iter()
+                    .any(|described| described["verb"] == verb.as_str());
+                if listed {
+                    Target::Mounted(verb)
+                } else {
+                    refused(
+                        "tool_not_in_catalog",
+                        format!("the mount {server:?} lists no tool {tool:?} in its catalog"),
+                        json!({"tool": name, "mount": server, "verb": verb}),
+                    )
+                }
             } else {
                 refused(
                     "mount_not_configured",
@@ -152,7 +165,6 @@ pub(crate) const RECORDED_ERRORS: &[(&str, &[&str])] = &[
     ("calls_itself", &[]),
     ("verb_not_served", &[]),
     ("mount_not_configured", &[]),
-    ("mount_call_unavailable", &[]),
     ("tool_not_in_catalog", &[]),
     ("use_exec_run", &[]),
     ("source_not_callable", &[]),
@@ -218,12 +230,48 @@ fn failure_reason(error: &RuntimeError) -> &'static str {
     }
 }
 
+/// The class, the reason and whether the request was sent, for an error a
+/// mount returned (item 9): the pair only when [`RECORDED_ERRORS`] lists it.
+fn mount_end(error: &RuntimeError) -> Option<(&'static str, &'static str, bool)> {
+    let RuntimeError::Khive(error) = error.refusal_source() else {
+        return None;
+    };
+    let details = error.details()?;
+    let (wire_class, wire_reason) = (details.get("class")?, details.get("reason")?);
+    let &(class, reasons) = RECORDED_ERRORS.iter().find(|(listed, _)| {
+        matches!(*listed, "tool_error" | "tool_malformed" | "tool_timeout") && *listed == wire_class
+    })?;
+    let reason = *reasons.iter().find(|listed| **listed == wire_reason)?;
+    Some((class, reason, details.get("sent") == Some("true")))
+}
+
+/// The outcome a mounted call that ended in an error records (item 10): a
+/// request the server may have applied ends `unknown`, unless the tool only
+/// reads; anything else, and any end before the send, is `failed`.
+fn mount_outcome(reason: &str, sent: bool, reads: bool) -> &'static str {
+    let ambiguous = matches!(
+        reason,
+        "deadline_exceeded" | "transport_closed" | "invalid_response" | "response_too_large"
+    );
+    if sent && ambiguous && !reads {
+        "unknown"
+    } else {
+        "failed"
+    }
+}
+
 struct Call<'a> {
     rt: &'a KhiveRuntime,
     token: &'a NamespaceToken,
     receipt_id: Uuid,
     decision_event_id: Uuid,
     payload: ToolCalledPayload,
+    /// The target is a mounted verb.
+    mounted: bool,
+    /// The decision was made for a tool whose effect is `read`.
+    reads: bool,
+    /// The counted grant whose use this call spent.
+    counted_grant: Option<String>,
 }
 
 impl Call<'_> {
@@ -380,17 +428,71 @@ impl Call<'_> {
                 })))
             }
             Err(error) => {
-                let recorded = self
-                    .record(
-                        "failed",
-                        Some("target_failed"),
-                        Some(failure_reason(&error)),
-                    )
-                    .await;
+                let ended = if self.mounted {
+                    mount_end(&error)
+                } else {
+                    None
+                };
+                let Some((class, reason, sent)) = ended else {
+                    let recorded = self
+                        .record(
+                            "failed",
+                            Some("target_failed"),
+                            Some(failure_reason(&error)),
+                        )
+                        .await;
+                    self.report_receipt(&recorded);
+                    return Err(error);
+                };
+                // A mounted target's error is recorded by the mount's own
+                // class and reason, and an end the server may have applied
+                // is `unknown` (item 10).
+                let outcome = mount_outcome(reason, sent, self.reads);
+                let recorded = self.record(outcome, Some(class), Some(reason)).await;
                 self.report_receipt(&recorded);
+                if outcome == "unknown" {
+                    return Err(self.unknown_outcome(&error, class, reason));
+                }
                 Err(error)
             }
         }
+    }
+
+    /// The mount's error for an `unknown` end (item 10), carrying the outcome
+    /// and, when a counted grant allowed the call, its id and the uses left.
+    fn unknown_outcome(
+        &self,
+        error: &RuntimeError,
+        class: &'static str,
+        reason: &'static str,
+    ) -> RuntimeError {
+        let details = match error.refusal_source() {
+            RuntimeError::Khive(error) => error.details(),
+            _ => None,
+        };
+        let kept = |key: &'static str| {
+            details
+                .and_then(|details| details.get(key))
+                .map(|value| (key, value.to_string()))
+        };
+        let mut pairs = vec![("class", class.to_string()), ("reason", reason.to_string())];
+        pairs.extend(kept("mount"));
+        pairs.extend(kept("sent"));
+        pairs.extend(kept("limit_bytes"));
+        pairs.push(("outcome", "unknown".to_string()));
+        if let Some(grant_id) = &self.counted_grant {
+            pairs.push(("grant_id", grant_id.clone()));
+            pairs.extend(
+                self.payload
+                    .uses_left
+                    .map(|uses_left| ("uses_left", uses_left.to_string())),
+            );
+        }
+        khive_types::KhiveError::unavailable(format!(
+            "{class}: the mounted call may have been applied, so its outcome is unknown"
+        ))
+        .with_details(khive_types::Details::new_owned(pairs))
+        .into()
     }
 }
 
@@ -484,6 +586,9 @@ pub(crate) async fn call(
             error_class: None,
             error_reason: None,
         },
+        mounted: false,
+        reads: decision.side_effect.as_deref() == Some("read"),
+        counted_grant: None,
     };
 
     // Step 3: the source.
@@ -498,6 +603,10 @@ pub(crate) async fn call(
     };
     let verb = match target(rt, registry, entity, source.as_deref()) {
         Target::Verb(verb) => verb,
+        Target::Mounted(verb) => {
+            call.mounted = true;
+            verb
+        }
         Target::Refused {
             class,
             message,
@@ -548,7 +657,10 @@ pub(crate) async fn call(
             }
         };
         match spend {
-            GrantSpend::Consumed { uses_left } => call.payload.uses_left = Some(uses_left),
+            GrantSpend::Consumed { uses_left } => {
+                call.payload.uses_left = Some(uses_left);
+                call.counted_grant = Some(grant_id.to_string());
+            }
             GrantSpend::Uncounted => {}
             GrantSpend::NotLive => {
                 return Err(call
@@ -598,6 +710,54 @@ mod tests {
         .items
     }
 
+    #[test]
+    fn a_mounted_end_is_unknown_only_after_the_send_on_an_ambiguous_reason() {
+        for reason in [
+            "deadline_exceeded",
+            "transport_closed",
+            "invalid_response",
+            "response_too_large",
+        ] {
+            assert_eq!(mount_outcome(reason, true, false), "unknown", "{reason}");
+            assert_eq!(mount_outcome(reason, false, false), "failed", "{reason}");
+            assert_eq!(mount_outcome(reason, true, true), "failed", "{reason}");
+        }
+        for reason in [
+            "mount_down",
+            "mount_busy",
+            "foreign_error",
+            "request_too_large",
+            "catalog_drift",
+        ] {
+            assert_eq!(mount_outcome(reason, true, false), "failed", "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_mount_error_is_read_only_for_a_listed_pair() {
+        let wire = |class: &str, reason: &str, sent: &str| -> RuntimeError {
+            khive_types::KhiveError::unavailable(class.to_string())
+                .with_details(khive_types::Details::new_owned([
+                    ("class", class.to_string()),
+                    ("reason", reason.to_string()),
+                    ("mount", "demo".to_string()),
+                    ("sent", sent.to_string()),
+                ]))
+                .into()
+        };
+        assert_eq!(
+            mount_end(&wire("tool_timeout", "deadline_exceeded", "true")),
+            Some(("tool_timeout", "deadline_exceeded", true))
+        );
+        assert_eq!(
+            mount_end(&wire("tool_error", "mount_down", "false")),
+            Some(("tool_error", "mount_down", false))
+        );
+        // An unlisted pair, and a class that is not a mount's, are not read.
+        assert_eq!(mount_end(&wire("tool_error", "made_up", "true")), None);
+        assert_eq!(mount_end(&wire("target_failed", "internal", "true")), None);
+    }
+
     #[tokio::test]
     async fn a_record_writes_only_a_listed_error_pair() {
         let rt = KhiveRuntime::memory().expect("memory runtime");
@@ -607,6 +767,9 @@ mod tests {
             token: &token,
             receipt_id: Uuid::new_v4(),
             decision_event_id: Uuid::new_v4(),
+            mounted: false,
+            reads: true,
+            counted_grant: None,
             payload: ToolCalledPayload {
                 actor: "agent:caller".into(),
                 tool: "get".into(),

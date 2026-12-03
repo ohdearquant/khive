@@ -402,10 +402,12 @@ async fn a_mount_row_resolves_its_tool_as_the_decision_does() {
     assert_eq!(checked["decision"], "allow", "{checked}");
     assert_eq!(checked["side_effect"], "read", "{checked}");
 
+    // The mount is configured but this registry runs no mounted process, so
+    // its catalog lists nothing and the call is refused naming the mount.
     let error = f.tool_call("demo.echo", json!({})).await.unwrap_err();
     let (class, _, detail) = receipt_of(&error);
-    assert_eq!(class, "mount_call_unavailable");
-    assert_eq!(detail["server"], "demo");
+    assert_eq!(class, "tool_not_in_catalog");
+    assert_eq!(detail["mount"], "demo");
     assert_eq!(detail["verb"], "demo.echo", "{detail}");
 }
 

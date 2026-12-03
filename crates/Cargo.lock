@@ -2331,6 +2331,7 @@ dependencies = [
  "jsonschema",
  "khive-gate",
  "khive-pack-kg",
+ "khive-pack-tool",
  "khive-runtime",
  "khive-storage",
  "khive-types",

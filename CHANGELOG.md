@@ -133,9 +133,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tool.check` gives as a `tool_check_decided` event before anything runs, and a `deny` or `ask`
   refuses with the decision and that event's id. On `allow`, a `khive:<pack>` row runs the verb it
   names through the verb registry under the caller's identity, so the gate checks that verb as it
-  checks a direct call, and the reply is that verb's result unchanged. `mcp:`, `exec:`, `skills:`
-  and other sources, an unregistered name, and a verb that the row's own pack does not serve or no
-  loaded pack serves are refused with a named code. A `namespace` inside `args` is refused unless it names the call's own namespace, and no key
+  checks a direct call, and the reply is that verb's result unchanged. An `mcp:<server>` row runs
+  its tool through the mount of that name and returns the mounted tool's result; a server with no
+  mount is refused with `mount_not_configured`, and a tool the mount's pinned catalog does not list
+  with `tool_not_in_catalog`, naming the mount. A mounted call that was sent to the server and ends
+  in a timeout, a closed transport, or an unparsable or oversized reply may have been applied, so
+  unless the tool is a read its error carries `outcome: "unknown"` and, for a counted grant, the
+  grant id and `uses_left`, and it is recorded as `unknown`; every other end is recorded as
+  `failed`. `exec:`, `skills:` and other sources, an unregistered name, and a verb that the row's
+  own pack does not serve or no loaded pack serves are refused with a named code. A `namespace` inside `args` is refused unless it names the call's own namespace, and no key
   of `args` changes the actor the target runs as. A counted grant's use is spent before the
   dispatch and is not returned; of two calls racing for the last use, one runs and the other is
   refused with `grant_spent`. Under a counted grant, a target that decides its own grant (a `git`
@@ -165,6 +171,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A mounted tool's error names in its details whether the request was sent to the server:
+  `sent` is `true` once the request was written. An oversized response is refused with reason
+  `response_too_large` instead of `invalid_response`, and it and an oversized request
+  (`request_too_large`) carry `limit_bytes`, 4194304.
 - `git.issue` returns at most 1,048,576 bytes of comment bodies per call (`comments_budget_bytes`),
   whole comments only, and `comments_next` names the comment to continue from; pass it back as the
   new `comments_from` argument. A comment larger than the budget comes back alone and whole, and no

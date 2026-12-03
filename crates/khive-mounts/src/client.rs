@@ -1,4 +1,12 @@
-use std::{collections::BTreeSet, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use khive_runtime::{mount_config::MountConfig, mounted_verb::MountedVerb};
 use khive_storage::SqlAccess;
@@ -11,9 +19,12 @@ use tokio::{
     time::{timeout, timeout_at, Instant},
 };
 
-use crate::{catalog, error::Failure, store};
+use crate::{
+    catalog,
+    error::{Failure, MAX_FRAME},
+    store,
+};
 
-const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_TOOLS: usize = 1024;
 
 pub(crate) struct Client {
@@ -39,6 +50,9 @@ struct Job {
     operation: Operation,
     reply: oneshot::Sender<Result<Value, Failure>>,
     deadline: Instant,
+    /// Set once writing the call's request begins. The caller reads it when
+    /// its own deadline expires first.
+    sent: Arc<AtomicBool>,
 }
 
 impl Job {
@@ -46,6 +60,7 @@ impl Job {
         let fence = CallFence {
             reply: &self.reply,
             deadline: self.deadline,
+            sent: &self.sent,
         };
         match fence.check() {
             Ok(()) => Some(self),
@@ -61,9 +76,21 @@ impl Job {
 struct CallFence<'a> {
     reply: &'a oneshot::Sender<Result<Value, Failure>>,
     deadline: Instant,
+    sent: &'a AtomicBool,
 }
 
 impl CallFence<'_> {
+    /// Mark the request sent, then check the fence. The mark comes first, so
+    /// a caller whose deadline has passed and who reads it unmarked knows the
+    /// check after it refuses the write.
+    fn begin_send(self) -> Result<(), Failure> {
+        self.sent.store(true, Ordering::SeqCst);
+        self.check()
+            .inspect_err(|_| self.sent.store(false, Ordering::SeqCst))
+    }
+    fn sent(self) -> bool {
+        self.sent.load(Ordering::SeqCst)
+    }
     fn check(self) -> Result<(), Failure> {
         if self.reply.is_closed() {
             Err(Failure::error("caller_cancelled"))
@@ -90,17 +117,26 @@ impl Client {
     async fn request(&self, operation: Operation) -> Result<Value, Failure> {
         let (reply, receiver) = oneshot::channel();
         let deadline = Instant::now() + Duration::from_millis(self.timeout_ms);
+        let sent = Arc::new(AtomicBool::new(false));
         self.sender
             .try_send(Job {
                 operation,
                 reply,
                 deadline,
+                sent: Arc::clone(&sent),
             })
             .map_err(|_| Failure::error("mount_busy"))?;
+        let sent = || sent.load(Ordering::SeqCst);
         timeout_at(deadline, receiver)
             .await
-            .map_err(|_| Failure::timeout())?
-            .map_err(|_| Failure::error("mount_down"))?
+            .map_err(|_| Failure {
+                sent: sent(),
+                ..Failure::timeout()
+            })?
+            .map_err(|_| Failure {
+                sent: sent(),
+                ..Failure::error("mount_down")
+            })?
     }
     pub async fn catalog(&self) -> Result<Vec<Value>, Failure> {
         let value = self.request(Operation::Catalog).await?;
@@ -136,8 +172,9 @@ async fn supervise(config: MountConfig, connection: Connection, mut receiver: mp
             job = receiver.recv() => {
                 let Some(job) = job else { return };
                 let Some(job) = job.into_ready() else { continue };
-                let fence = CallFence { reply: &job.reply, deadline: job.deadline };
+                let fence = CallFence { reply: &job.reply, deadline: job.deadline, sent: &job.sent };
                 let result = timeout_at(job.deadline, current.perform(&config, job.operation, fence)).await.unwrap_or_else(|_| Err(Failure::timeout()));
+                let result = result.map_err(|error| Failure { sent: error.sent || fence.sent(), ..error });
                 let fatal = result.as_ref().err().is_some_and(|error| error.fatal);
                 let _ = job.reply.send(result);
                 fatal
@@ -194,7 +231,7 @@ impl Connection {
         }
         bytes.push(b'\n');
         if let Some(fence) = fence {
-            fence.check()?;
+            fence.begin_send()?;
         }
         self.stdin
             .write_all(&bytes)
@@ -214,7 +251,7 @@ impl Connection {
                 .position(|byte| *byte == b'\n')
                 .map_or(buffer.len(), |pos| pos + 1);
             if bytes.len() + take > MAX_FRAME {
-                return Err(Failure::malformed());
+                return Err(Failure::response_too_large());
             }
             bytes.extend_from_slice(&buffer[..take]);
             self.stdout.consume(take);

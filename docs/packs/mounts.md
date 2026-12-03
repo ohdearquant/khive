@@ -44,16 +44,19 @@ Every call refreshes the published catalog and checks its pinned definition and 
 generation before forwarding. A changed or missing definition returns `tool_error`
 with `reason = "catalog_drift"`. Foreign errors, deadline expiry and malformed results
 return `tool_error`, `tool_timeout` and `tool_malformed` respectively, in the normal
-KhiveError operation envelope. JSON frames are bounded to 4 MiB; discovery is bounded
-to 1,024 tools and 32 pages. Schemas must use local fragment references only.
+KhiveError operation envelope. The details name the mount, the reason and `sent`, which is
+`true` once the request was written to the source. JSON frames are bounded to 4 MiB: an
+oversized request is refused with `tool_error` and reason `request_too_large`, an oversized
+response with `tool_malformed` and reason `response_too_large`, and both carry `limit_bytes`
+(4194304). Discovery is bounded to 1,024 tools and 32 pages. Schemas must use local fragment references only.
 
 Each subprocess starts at boot, restarts once after a failure, and is terminated when
 its runtime registry is dropped. A second failure returns `tool_error` with
 `reason = "mount_down"` until the runtime restarts. Calls are never automatically
 retried. A queued call whose deadline expires is not forwarded to the source.
-Once a mutating `tools/call` has been sent, `tool_timeout` is an ambiguous
-outcome: the source may have applied it before the timeout, so callers must
-check its effect before retrying. Enrollment and audit apply exactly as for native
+Once a mutating `tools/call` has been sent, `tool_timeout`, `transport_closed`,
+`invalid_response` and `response_too_large` are ambiguous outcomes: the source may
+have applied the call before it ended, so callers must check its effect before retrying. Enrollment and audit apply exactly as for native
 verbs. Pinned effect class and generation appear under `mounted_tool` on the
 ordinary audit row.
 
