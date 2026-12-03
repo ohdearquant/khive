@@ -60,8 +60,8 @@ const SHORT_PREFIX_IDENTIFIER_HELP: &str = "A short UUID prefix is at least 8 he
     characters without dashes that do not parse as a complete UUID. It is a resolution, not a \
     direct identifier; a 32-character compact UUID is complete input instead. Its lookup scope \
     belongs to the consuming parameter — see `identifier_resolution.resolution_modes` for the \
-    exhaustive per-mode rule, and each `uuid`/`array of uuid` parameter's own description for \
-    which mode it uses. A prefix can be missing or ambiguous.";
+    rule of each mode this operation's parameters use, and each `uuid`/`array of uuid` \
+    parameter's own description for which mode it uses. A prefix can be missing or ambiguous.";
 const IDENTIFIER_PARAMETER_HELP: &str = "A parameter that requires a full UUID rejects prefixes \
     and explains the resolution consequence. Its corresponding response field remains a \
     canonical full UUID so the value can be submitted again.";
@@ -73,9 +73,9 @@ const IDENTIFIER_PARAMETER_HELP: &str = "A parameter that requires a full UUID r
 /// [`VerbRegistry::describe_verb`] renders the SAME text in two places: once
 /// per matching parameter's description, and once in the top-level
 /// `identifier_resolution.resolution_modes` map — so the wording can never
-/// drift between the two call sites, and a caller reading only the top-level
-/// envelope still sees every mode that exists on the wire, not just the ones
-/// this particular verb happens to use.
+/// drift between the two call sites. A verb's help lists only the modes its
+/// own parameters declare ([`identifier_resolution_help_for`]), so a batch of
+/// help reads does not carry every mode's text once per verb.
 ///
 /// `None` for [`IdResolutionMode::NotApplicable`]: nothing is appended to a
 /// non-identifier parameter's description, and it is never listed in
@@ -141,28 +141,43 @@ fn resolution_mode_key(mode: IdResolutionMode) -> &'static str {
     }
 }
 
-/// Shared identifier-resolution contract included in every operation help schema.
+/// Every identifier mode with contract text, in the order `resolution_modes`
+/// lists them.
+const IDENTIFIER_MODES: [IdResolutionMode; 6] = [
+    IdResolutionMode::UnscopedById,
+    IdResolutionMode::PrefixScopedToPrimary,
+    IdResolutionMode::FullAndPrefixScopedToPrimary,
+    IdResolutionMode::FullUuidOnlyScopedToPrimary,
+    IdResolutionMode::UnscopedFullUuidOnly,
+    IdResolutionMode::EdgeOrEventTarget,
+];
+
+/// Shared identifier-resolution contract with every mode listed under
+/// `resolution_modes`.
 pub fn identifier_resolution_help() -> Value {
-    let modes: serde_json::Map<String, Value> = [
-        IdResolutionMode::UnscopedById,
-        IdResolutionMode::PrefixScopedToPrimary,
-        IdResolutionMode::FullAndPrefixScopedToPrimary,
-        IdResolutionMode::FullUuidOnlyScopedToPrimary,
-        IdResolutionMode::UnscopedFullUuidOnly,
-        IdResolutionMode::EdgeOrEventTarget,
-    ]
-    .into_iter()
-    .map(|mode| {
-        (
-            resolution_mode_key(mode).to_string(),
-            Value::String(
-                resolution_mode_contract(mode)
-                    .expect("every non-NotApplicable mode has contract text")
-                    .to_string(),
-            ),
-        )
-    })
-    .collect();
+    identifier_resolution_help_for(&IDENTIFIER_MODES)
+}
+
+/// Shared identifier-resolution contract included in an operation's help
+/// schema: the three general rules, and under `resolution_modes` the contract
+/// of each mode in `used`, once. `NotApplicable` and repeated modes add
+/// nothing, so an operation with no identifier parameter gets an empty
+/// `resolution_modes`.
+pub fn identifier_resolution_help_for(used: &[IdResolutionMode]) -> Value {
+    let modes: serde_json::Map<String, Value> = IDENTIFIER_MODES
+        .into_iter()
+        .filter(|mode| used.contains(mode))
+        .map(|mode| {
+            (
+                resolution_mode_key(mode).to_string(),
+                Value::String(
+                    resolution_mode_contract(mode)
+                        .expect("every non-NotApplicable mode has contract text")
+                        .to_string(),
+                ),
+            )
+        })
+        .collect();
 
     serde_json::json!({
         "full_uuid": FULL_UUID_IDENTIFIER_HELP,

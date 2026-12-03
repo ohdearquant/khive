@@ -247,6 +247,10 @@ fn parse_ts_micros(s: Option<&str>, fallback: chrono::DateTime<Utc>) -> Result<i
 pub struct SyncReport {
     pub entities: usize,
     pub edges: usize,
+    /// Entities written without a vector. Sync embeds nothing, so this is
+    /// every entity: vector search does not find them until `kkernel reindex
+    /// --stale-only` (or `kkernel sync --embed`) gives them vectors.
+    pub entities_without_vectors: usize,
     pub db_path: String,
 }
 
@@ -1505,6 +1509,7 @@ pub async fn run_sync(repo_root: &Path, db_path: &Path, namespace: &str) -> Resu
     Ok(SyncReport {
         entities: entity_count,
         edges: edge_count,
+        entities_without_vectors: entity_count,
         db_path: db_path.to_string_lossy().into_owned(),
     })
 }

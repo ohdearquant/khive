@@ -152,6 +152,16 @@ const NON_VEC0: &[(&str, &str, &str, &str, usize)] = &[
         "{state}",
         1,
     ),
+    // Engine retirement deletes a retired engine's rows from the ANN write
+    // log and the two consumer tables, by model name. The table name comes
+    // from a fixed list of those three; the vector table itself is dropped.
+    (
+        "khive-db/src/engine_retire.rs",
+        "apply",
+        "DELETE",
+        "{table}",
+        1,
+    ),
     // Database identity bootstrap writes one fixed metadata table, never a
     // vec0 or note table. Keep the dynamic DML site visible to this census.
     (

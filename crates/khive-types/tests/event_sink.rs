@@ -1,7 +1,7 @@
 //! Public event declaration contract; no event-store routing is exercised here.
 use khive_types::{EventKind, EventSink};
 
-const EXISTING_KIND_NAMES: [&str; 45] = [
+const EXISTING_KIND_NAMES: [&str; 46] = [
     "audit",
     "recall_executed",
     "rerank_executed",
@@ -47,6 +47,7 @@ const EXISTING_KIND_NAMES: [&str; 45] = [
     "refusal",
     "grant_change",
     "tool_source_corrected",
+    "tool_registration_restored",
 ];
 
 #[test]
@@ -171,5 +172,37 @@ fn source_correction_payload_carries_both_sources_and_retired_policies() {
     assert_eq!(
         "tool_source_corrected".parse::<EventKind>().unwrap(),
         EventKind::ToolSourceCorrected
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn restore_payload_carries_both_timestamps() {
+    let payload = khive_types::ToolRegistrationRestoredPayload {
+        actor: "actor:restorer".into(),
+        id: "00000000-0000-0000-0000-000000000004".into(),
+        retired_at: 1_700_000_000_000_000,
+        restored_at: 1_700_000_000_000_001,
+    };
+    let value = serde_json::to_value(&payload).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "actor": "actor:restorer",
+            "id": "00000000-0000-0000-0000-000000000004",
+            "retired_at": 1_700_000_000_000_000_i64,
+            "restored_at": 1_700_000_000_000_001_i64,
+        })
+    );
+    let typed = khive_types::EventPayload::ToolRegistrationRestored(payload);
+    let wire = serde_json::to_value(&typed).unwrap();
+    assert_eq!(wire["kind"], "tool_registration_restored");
+    assert_eq!(
+        serde_json::from_value::<khive_types::EventPayload>(wire).unwrap(),
+        typed
+    );
+    assert_eq!(
+        "tool_registration_restored".parse::<EventKind>().unwrap(),
+        EventKind::ToolRegistrationRestored
     );
 }

@@ -392,6 +392,11 @@ async fn bulk_created_notes_skip_embedding() {
         "bulk create must not call the embedder"
     );
     assert_eq!(embedding_counts(&rt).await, vec![0, 0]);
+    assert_eq!(response["vectors_pending"]["count"], 2, "{response}");
+    assert!(response["vectors_pending"]["remedy"]
+        .as_str()
+        .unwrap()
+        .contains("kkernel reindex --stale-only"));
 
     registry
         .dispatch(
@@ -404,4 +409,54 @@ async fn bulk_created_notes_skip_embedding() {
         calls.load(Ordering::SeqCst) > before,
         "a singleton note create must reach the embedder, or the bulk assertion proves nothing"
     );
+}
+
+/// `atomic: false` counts only the items it created: a refused item is not
+/// pending.
+#[tokio::test]
+async fn best_effort_bulk_create_counts_only_created_rows_as_vectors_pending() {
+    let (_rt, registry, _calls) = embedding_surface().await;
+    let response = registry
+        .dispatch(
+            "create",
+            json!({"atomic": false, "items": [
+                {"kind": "concept", "name": "a bulk entity"},
+                {"kind": "concept"},
+                {"kind": "observation", "content": "a bulk note"}
+            ]}),
+        )
+        .await
+        .expect("best-effort bulk create answers per item");
+    assert_eq!(response["created"], 2, "{response}");
+    assert_eq!(response["failed"], 1, "{response}");
+    assert_eq!(response["vectors_pending"]["count"], 2, "{response}");
+}
+
+/// With no engine configured nothing is owed a vector, so the field is absent.
+#[tokio::test]
+async fn bulk_create_without_engines_owes_no_vectors() {
+    let rt = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        packs: vec!["kg".to_string()],
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    assert!(rt.registered_embedding_model_names().is_empty());
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(crate::KgPack::new(rt.clone()));
+    let registry = builder.build().unwrap();
+    for atomic in [true, false] {
+        let response = registry
+            .dispatch(
+                "create",
+                json!({"atomic": atomic, "items": [
+                    {"kind": "concept", "name": format!("engineless entity {atomic}")},
+                    {"kind": "observation", "content": "engineless note"}
+                ]}),
+            )
+            .await
+            .expect("bulk create");
+        assert_eq!(response["created"], 2, "{response}");
+        assert!(response.get("vectors_pending").is_none(), "{response}");
+    }
 }

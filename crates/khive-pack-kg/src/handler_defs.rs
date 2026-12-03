@@ -383,7 +383,10 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                               presentation shortens `id`, while `full_id` stays the whole \
                               UUID to pass to traverse or context. Bulk-created entities \
                               skip vector embedding and are not vector-searchable until \
-                              a subsequent `reindex` call. An entity item may carry `key` and \
+                              a subsequent `reindex` call; the response's `vectors_pending` \
+                              counts the created rows the configured engines would embed \
+                              and names that remedy, and is absent when there are none. \
+                              An entity item may carry `key` and \
                               `on_key` (see those parameters); items are judged in order, and \
                               a key an earlier item of the same request used is judged \
                               against that item's payload, as if it were stored. Under \
@@ -1466,7 +1469,7 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                     Variants (all fields are structured objects, not JSON strings): \
                     add_entity — {kind: \"add_entity\", entity: {kind: <entity-kind>, name: <string>, description?: <string>, properties?: <object>, tags?: [<string>]}}; \
                     update_entity — {kind: \"update_entity\", id: <full UUID>, patch: {name?: <string>, description?: <string|null>, properties?: <object>, tags?: [<string>]}}; \
-                    add_edge — {kind: \"add_edge\", source: <full UUID>, target: <full UUID>, relation: <EdgeRelation>, weight?: <float>}; \
+                    add_edge — {kind: \"add_edge\", source: <full UUID>, target: <full UUID>, relation: <EdgeRelation>, weight?: <float>, metadata?: <object>}: metadata is checked and stored as link checks and stores it; \
                     retire_edge — {kind: \"retire_edge\", source: <full UUID>, target: <full UUID>, relation: <EdgeRelation>}: soft-deletes the live edge with that key, which restore brings back; \
                     supersede_edge — {kind: \"supersede_edge\", old: {source, target, relation}, new: {source, target, relation, weight?, metadata?}}: retires old and adds new in one unit, both or neither; \
                     add_note — {kind: \"add_note\", note: {kind: <note-kind>, content: <string>, name?: <string>, properties?: <object>}}; \

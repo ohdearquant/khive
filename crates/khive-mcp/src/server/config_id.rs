@@ -621,13 +621,24 @@ pub(crate) fn compute_config_id_with_runtime_policies(
         hasher.update(serde_json::to_vec(&config.code_ingest.roots).expect("paths serialize"));
         format!(";code_ingest_roots={:x}", hasher.finalize())
     };
+    // No configured strategy keeps the established identity. A daemon must not
+    // serve a caller whose recall default differs from its own.
+    let memory_fusion_strategy = match config.memory.fusion_strategy.as_deref() {
+        None => String::new(),
+        Some(name) => {
+            let mut hasher = Sha256::new();
+            hasher.update(b"khive.memory-fusion-strategy.v1");
+            hasher.update(name.as_bytes());
+            format!(";memory_fusion_strategy={:x}", hasher.finalize())
+        }
+    };
     let disk_guard = disk_guard_policy_fingerprint(config, khive_cfg, storage_read_only);
     // Operator policy applies with implicit main as well as declared backends.
     let disabled_verbs = khive_cfg
         .map(disabled_verb_policy_suffix)
         .unwrap_or_default();
     format!(
-        "{base}{topology}{blob_file_transfers}{knowledge_import_roots}{git_digest_sources}{code_ingest_roots}{disk_guard}{disabled_verbs}"
+        "{base}{topology}{blob_file_transfers}{knowledge_import_roots}{git_digest_sources}{code_ingest_roots}{memory_fusion_strategy}{disk_guard}{disabled_verbs}"
     )
 }
 

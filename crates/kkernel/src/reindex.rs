@@ -55,7 +55,7 @@ pub struct ReindexArgs {
     /// missing kind-eligible model vectors, preserving healthy indexes.
     #[arg(long, value_name = "UUID", conflicts_with_all = [
         "model", "batch_size", "knowledge_only", "no_sections", "sections_only", "rebuild_fts",
-        "fts_only"
+        "fts_only", "stale_only"
     ])]
     pub id: Option<Uuid>,
 
@@ -88,6 +88,15 @@ pub struct ReindexArgs {
     /// Keep existing vectors instead of dropping before re-embedding.
     #[arg(long)]
     pub keep_existing: bool,
+
+    /// Re-embed only the entities and notes whose vector for a model is
+    /// missing, carries no input fingerprint, or was written from different
+    /// text than the record now holds. Current vectors are kept without an
+    /// embedding call; FTS documents are still rebuilt for every record, and
+    /// the knowledge pass fills missing vectors only, as `--keep-existing`.
+    /// The report's `stale_selection` counts each case.
+    #[arg(long, conflicts_with_all = ["keep_existing", "fts_only"])]
+    pub stale_only: bool,
 
     /// Namespace to operate on. When omitted, the config file `[actor] id` (if
     /// any) is honored — matching the same precedence as `kkernel mcp`. An
@@ -278,6 +287,10 @@ struct ReindexReport {
     /// section embedding fails.
     knowledge_sections_failed: u64,
     models_used: Vec<String>,
+    /// Present only under `--stale-only`: how each record and model pair was
+    /// judged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_selection: Option<StaleSelectionReport>,
     /// Actual per-model input bounding observed at the embedding seam.
     truncation_by_model: BTreeMap<String, EmbeddingTruncationReport>,
     elapsed_ms: u64,
@@ -297,6 +310,34 @@ struct ReindexReport {
     epoch_bump_failed: bool,
     /// Namespace Vamana snapshots could not be invalidated after graph writes.
     vamana_snapshot_invalidation_failed: bool,
+}
+
+/// Which staged records one model re-embeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VectorSelection {
+    /// Every staged record, replacing its vector.
+    All,
+    /// Records with no vector for the model (`--keep-existing`).
+    Missing,
+    /// Records with no vector, a vector of unknown input, or a vector
+    /// written from different text (`--stale-only`).
+    Stale,
+}
+
+/// Counts of record and model pairs judged under `--stale-only`. Every pair
+/// but `current` was re-embedded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+struct StaleSelectionReport {
+    /// The stored vector was written from the record's current text; kept.
+    current: u64,
+    /// No vector for the model.
+    missing: u64,
+    /// The stored vector was written from different text.
+    changed: u64,
+    /// The stored vector carries no input fingerprint (written outside this
+    /// command, or by a provider that does not attest its input), so whether
+    /// it is current cannot be read.
+    unknown: u64,
 }
 
 impl ReindexReport {
@@ -341,10 +382,13 @@ fn note_has_embedding_text(note: &Note) -> bool {
 /// permanently absent (not just stale) if the embed call or the insert itself
 /// then failed. `insert_batch` fails a record no worse than leaving the prior
 /// vector in place. With `--keep-existing`, existing vectors are preserved and
-/// ids already embedded are skipped.
+/// ids already embedded are skipped. With `--stale-only`, a record is skipped
+/// only when its stored vector's input fingerprint equals the one its current
+/// text would produce; the rest are replaced as under `All`, and each
+/// judgement is counted in `stale`.
 // REASON: each argument is a distinct embed dimension (runtime, token, models,
-// namespace, batch, substrate kind, field, drop flag); a struct would add
-// indirection without grouping anything cohesive.
+// namespace, batch, substrate kind, field, selection, two report sinks); a
+// struct would add indirection without grouping anything cohesive.
 #[allow(clippy::too_many_arguments)]
 async fn embed_and_store_batch(
     rt: &KhiveRuntime,
@@ -354,7 +398,8 @@ async fn embed_and_store_batch(
     staged: &[(Uuid, String)],
     kind: SubstrateKind,
     field: &str,
-    drop_existing: bool,
+    selection: VectorSelection,
+    stale: &mut StaleSelectionReport,
     truncation_by_model: &mut BTreeMap<String, EmbeddingTruncationReport>,
 ) -> u64 {
     let mut errors: u64 = 0;
@@ -369,20 +414,37 @@ async fn embed_and_store_batch(
             }
         };
 
-        // Narrow to the records this model still needs when keeping existing vectors.
-        let subset: Vec<&(Uuid, String)> = if drop_existing {
-            staged.iter().collect()
-        } else {
-            let ids: Vec<Uuid> = staged.iter().map(|(id, _)| *id).collect();
-            match filter_unembedded(vectors.as_ref(), &ids, namespace).await {
-                Ok(unembedded) => {
-                    let keep: HashSet<Uuid> = unembedded.into_iter().collect();
-                    staged.iter().filter(|(id, _)| keep.contains(id)).collect()
+        // Narrow to the records this model still needs unless replacing all.
+        let subset: Vec<&(Uuid, String)> = match selection {
+            VectorSelection::All => staged.iter().collect(),
+            VectorSelection::Missing => {
+                let ids: Vec<Uuid> = staged.iter().map(|(id, _)| *id).collect();
+                match filter_unembedded(vectors.as_ref(), &ids, namespace).await {
+                    Ok(unembedded) => {
+                        let keep: HashSet<Uuid> = unembedded.into_iter().collect();
+                        staged.iter().filter(|(id, _)| keep.contains(id)).collect()
+                    }
+                    Err(e) => {
+                        tracing::error!(model = %model_name, error = %e, "filter_unembedded failed; skipping batch for this model");
+                        errors += staged.len() as u64;
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(model = %model_name, error = %e, "filter_unembedded failed; skipping batch for this model");
-                    errors += staged.len() as u64;
-                    continue;
+            }
+            VectorSelection::Stale => {
+                match filter_stale(rt, vectors.as_ref(), model_name, staged).await {
+                    Ok((keep, counts)) => {
+                        stale.current += counts.current;
+                        stale.missing += counts.missing;
+                        stale.changed += counts.changed;
+                        stale.unknown += counts.unknown;
+                        staged.iter().filter(|(id, _)| keep.contains(id)).collect()
+                    }
+                    Err(e) => {
+                        tracing::error!(model = %model_name, error = %e, "filter_stale failed; skipping batch for this model");
+                        errors += staged.len() as u64;
+                        continue;
+                    }
                 }
             }
         };
@@ -573,6 +635,58 @@ async fn filter_unembedded(
     }
 }
 
+/// Return the ids in `staged` whose vector in `vectors` is not current for
+/// `model_name`, and how each record was judged. A vector is current only when
+/// its stored input fingerprint equals the fingerprint the record's text would
+/// be stored with now. A backend without a provenance read, a vector without a
+/// fingerprint, and a provider that does not attest its input all count as
+/// unknown and are re-embedded: currency is never assumed.
+async fn filter_stale(
+    rt: &KhiveRuntime,
+    vectors: &dyn VectorStore,
+    model_name: &str,
+    staged: &[(Uuid, String)],
+) -> Result<(HashSet<Uuid>, StaleSelectionReport)> {
+    let texts: Vec<String> = staged.iter().map(|(_, text)| text.clone()).collect();
+    let expected = rt
+        .prepared_document_fingerprints(model_name, &texts)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut stale = HashSet::new();
+    let mut counts = StaleSelectionReport::default();
+    for (index, (id, _)) in staged.iter().enumerate() {
+        let provenance = match vectors.provenance(*id).await {
+            Ok(provenance) => provenance,
+            Err(StorageError::Unsupported { .. }) => {
+                counts.unknown += 1;
+                stale.insert(*id);
+                continue;
+            }
+            Err(e) => return Err(anyhow::anyhow!("{e}")),
+        };
+        let Some(provenance) = provenance else {
+            counts.missing += 1;
+            stale.insert(*id);
+            continue;
+        };
+        match (
+            provenance.text_fingerprint,
+            expected.as_ref().map(|all| &all[index]),
+        ) {
+            (Some(stored), Some(current)) if &stored == current => counts.current += 1,
+            (Some(_), Some(_)) => {
+                counts.changed += 1;
+                stale.insert(*id);
+            }
+            _ => {
+                counts.unknown += 1;
+                stale.insert(*id);
+            }
+        }
+    }
+    Ok((stale, counts))
+}
+
 /// Re-embed entities, notes, and the knowledge corpus using each substrate's
 /// embedding policy. Engines, db path, and config are resolved with
 /// the same precedence as `kkernel mcp` so reindex writes the SAME vectors the
@@ -677,7 +791,14 @@ async fn run_reindex_with_setup(
         }
     };
 
-    let drop_existing = !args.keep_existing;
+    let selection = if args.stale_only {
+        VectorSelection::Stale
+    } else if args.keep_existing {
+        VectorSelection::Missing
+    } else {
+        VectorSelection::All
+    };
+    let mut stale_selection = StaleSelectionReport::default();
     let ns_str = token.namespace().as_str().to_owned();
     let start = std::time::Instant::now();
 
@@ -751,7 +872,8 @@ async fn run_reindex_with_setup(
                         &staged,
                         SubstrateKind::Entity,
                         "entity.body",
-                        drop_existing,
+                        selection,
+                        &mut stale_selection,
                         &mut truncation_by_model,
                     )
                     .await;
@@ -837,7 +959,8 @@ async fn run_reindex_with_setup(
                         &staged,
                         SubstrateKind::Note,
                         "note.content",
-                        drop_existing,
+                        selection,
+                        &mut stale_selection,
                         &mut truncation_by_model,
                     )
                     .await;
@@ -917,7 +1040,9 @@ async fn run_reindex_with_setup(
         let opts = khive_pack_knowledge::KnowledgeReindexOptions {
             atoms: do_atoms,
             sections: do_sections,
-            drop_existing,
+            // The knowledge pass has no stale read: `--stale-only` fills its
+            // missing vectors, as `--keep-existing` does.
+            drop_existing: selection == VectorSelection::All,
             rebuild_ann: true,
             batch_size: Some(batch_size),
         };
@@ -1013,6 +1138,7 @@ async fn run_reindex_with_setup(
         knowledge_ann_failed,
         knowledge_sections_failed,
         models_used: model_names,
+        stale_selection: args.stale_only.then_some(stale_selection),
         truncation_by_model,
         elapsed_ms,
         errors_skipped,
@@ -1345,6 +1471,12 @@ fn render_human_report(report: &ReindexReport) -> String {
     }
     if !report.models_used.is_empty() {
         output.push_str(&format!("Models: {}\n", report.models_used.join(", ")));
+    }
+    if let Some(stale) = &report.stale_selection {
+        output.push_str(&format!(
+            "Stale selection: {} current (kept), {} missing, {} changed, {} unknown (re-embedded)\n",
+            stale.current, stale.missing, stale.changed, stale.unknown
+        ));
     }
     for (model, truncation) in &report.truncation_by_model {
         let input_label = if truncation.truncated == 1 {

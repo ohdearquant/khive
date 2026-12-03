@@ -86,7 +86,7 @@ impl EventSink {
     }
 }
 
-/// Discriminant for the 45 typed event variants produced by the verb dispatch path
+/// Discriminant for the 46 typed event variants produced by the verb dispatch path
 /// and by lifecycle telemetry producers (channel polling/backoff, config-lock,
 /// checkpoint outcome, background phase spans).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -187,11 +187,15 @@ pub enum EventKind {
     /// Retention: `pinned_while_referenced`, as for `ToolRegistrationChanged`;
     /// the payload/target registry row is the referent.
     ToolSourceCorrected,
+    /// A retired registry row was given back its identity (ADR-180 Amendment 13).
+    /// Retention: `pinned_while_referenced`, as for `ToolRegistrationChanged`;
+    /// the payload/target registry row is the referent.
+    ToolRegistrationRestored,
 }
 
 impl EventKind {
-    /// All 45 event kind variants in declaration order.
-    pub const ALL: [Self; 45] = [
+    /// All 46 event kind variants in declaration order.
+    pub const ALL: [Self; 46] = [
         Self::Audit,
         Self::RecallExecuted,
         Self::RerankExecuted,
@@ -237,6 +241,7 @@ impl EventKind {
         Self::Refusal,
         Self::GrantChange,
         Self::ToolSourceCorrected,
+        Self::ToolRegistrationRestored,
     ];
 
     /// Return this class's explicitly declared persistence destination.
@@ -290,6 +295,7 @@ impl EventKind {
             Self::Refusal => EventSink::CallerEventStore,
             Self::GrantChange => EventSink::CallerEventStore,
             Self::ToolSourceCorrected => EventSink::CallerEventStore,
+            Self::ToolRegistrationRestored => EventSink::CallerEventStore,
         }
     }
 
@@ -341,6 +347,7 @@ impl EventKind {
             Self::Refusal => "refusal",
             Self::GrantChange => "grant_change",
             Self::ToolSourceCorrected => "tool_source_corrected",
+            Self::ToolRegistrationRestored => "tool_registration_restored",
         }
     }
 }
@@ -397,6 +404,7 @@ const EVENT_KIND_VALID: &[&str] = &[
     "refusal",
     "grant_change",
     "tool_source_corrected",
+    "tool_registration_restored",
 ];
 
 impl core::str::FromStr for EventKind {
@@ -449,6 +457,7 @@ impl core::str::FromStr for EventKind {
             "refusal" => Ok(Self::Refusal),
             "grant_change" => Ok(Self::GrantChange),
             "tool_source_corrected" => Ok(Self::ToolSourceCorrected),
+            "tool_registration_restored" => Ok(Self::ToolRegistrationRestored),
             other => Err(crate::error::UnknownVariant::new(
                 "event_kind",
                 other,
@@ -493,6 +502,8 @@ pub enum EventPayload {
     ToolRegistrationChanged(ToolRegistrationChangedPayload),
     /// An in-place source correction of a registry row.
     ToolSourceCorrected(ToolSourceCorrectedPayload),
+    /// The restore of a retired registry row.
+    ToolRegistrationRestored(ToolRegistrationRestoredPayload),
     /// Structured payload for a proposal-created event (requires `serde` feature).
     #[cfg(feature = "serde")]
     ProposalCreated(ProposalCreatedPayload),
@@ -553,6 +564,20 @@ pub struct ToolSourceCorrectedPayload {
     pub source_after: String,
     /// Ids of the exact-name `allow` policies the correction retired.
     pub policies_retired: Vec<String>,
+}
+
+/// The restore of a retired registry row (ADR-180 Amendment 13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ToolRegistrationRestoredPayload {
+    /// Authenticated actor stamped into the event row.
+    pub actor: String,
+    /// Canonical full UUID of the registry row.
+    pub id: String,
+    /// The row's retirement time, in microseconds since the Unix epoch.
+    pub retired_at: i64,
+    /// The time the restore recorded on the row, in microseconds since the Unix epoch.
+    pub restored_at: i64,
 }
 
 /// Implementation that produced a rerank event (ADR-042 Amendment 1).

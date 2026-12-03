@@ -160,6 +160,176 @@ pub(crate) async fn granted_on_digest(
     u64::try_from(count).map_err(|_| RuntimeError::Internal("grant count is negative".into()))
 }
 
+/// One reported row: its id and actor label, with its decision for a policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReportedRow {
+    pub id: String,
+    pub actor: String,
+    pub decision: Option<String>,
+}
+
+impl ReportedRow {
+    fn from_row(row: &SqlRow, with_decision: bool) -> Result<Self, RuntimeError> {
+        let column = |name: &str| {
+            row.text(name)
+                .map(str::to_owned)
+                .map_err(|error| RuntimeError::Internal(format!("reported row {name}: {error}")))
+        };
+        Ok(Self {
+            id: column("id")?,
+            actor: column("actor")?,
+            decision: if with_decision {
+                Some(column("decision")?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+async fn reported_rows(
+    reader: &mut dyn SqlReader,
+    statement: SqlStatement,
+    with_decision: bool,
+) -> Result<Vec<ReportedRow>, RuntimeError> {
+    let rows = reader.query_all(statement).await?;
+    rows.iter()
+        .map(|row| ReportedRow::from_row(row, with_decision))
+        .collect()
+}
+
+/// Unpinned granted rows a restore ends (ADR-180 Amendment 13 item 2): the rows
+/// the first-registration invalidation ends for `name` in the namespace.
+pub(crate) async fn restore_invalidated_grants(
+    rt: &KhiveRuntime,
+    namespace: &str,
+    name: &str,
+) -> Result<Vec<ReportedRow>, RuntimeError> {
+    let mut reader = rt.sql().reader().await?;
+    reported_rows(
+        reader.as_mut(),
+        SqlStatement::new(
+            khive_runtime::sql!("restore-grants-invalidate-select"),
+            vec![
+                SqlValue::Text(namespace.into()),
+                SqlValue::Text(name.to_ascii_lowercase()),
+            ],
+        )
+        .labelled("tool-restore-grants-select"),
+        false,
+    )
+    .await
+}
+
+/// The guarded statements that invalidate exactly the `listed` grants in the
+/// restore's transaction, stamped with the restored row's id and `restored_at`.
+/// The first must touch every listed row; the second covers every matching
+/// grant still active and must touch none, so a grant decided after the read
+/// refuses the unit.
+pub(crate) fn restore_invalidation_statements(
+    namespace: &str,
+    registry_id: Uuid,
+    name: &str,
+    listed: &[String],
+    restored_at: i64,
+) -> Result<Vec<khive_runtime::atomic_plan::PlanStatement>, RuntimeError> {
+    use khive_runtime::atomic_plan::{AffectedRowGuard, PlanStatement};
+
+    let listed_json = serde_json::to_string(listed)
+        .map_err(|error| RuntimeError::Internal(format!("grant id list: {error}")))?;
+    let count = u64::try_from(listed.len())
+        .map_err(|_| RuntimeError::Internal("grant id list is too long".into()))?;
+    let invalidate = |ids: SqlValue, label: &str| {
+        SqlStatement::new(
+            khive_runtime::sql!("restore-grants-invalidate"),
+            vec![
+                SqlValue::Text(registry_id.to_string()),
+                SqlValue::Integer(restored_at),
+                SqlValue::Text(namespace.into()),
+                SqlValue::Text(name.to_ascii_lowercase()),
+                ids,
+            ],
+        )
+        .labelled(label)
+    };
+    Ok(vec![
+        PlanStatement {
+            statement: invalidate(SqlValue::Text(listed_json), "tool-restore-grants"),
+            guard: Some(AffectedRowGuard::exactly(count)),
+        },
+        PlanStatement {
+            statement: invalidate(SqlValue::Null, "tool-restore-unlisted-grants"),
+            guard: Some(AffectedRowGuard::exactly(0)),
+        },
+    ])
+}
+
+/// What a restore reports and does not change: the policies and grants the
+/// retirement stamped (matched on its own time and, for grants, its note), and
+/// the live exact-name policies that decide the restored name.
+pub(crate) struct RestoreReport {
+    pub policies_not_reinstated: Vec<ReportedRow>,
+    pub grants_not_reinstated: Vec<ReportedRow>,
+    pub policies_in_force: Vec<ReportedRow>,
+}
+
+pub(crate) async fn restore_report(
+    rt: &KhiveRuntime,
+    namespace: &str,
+    registry_id: Uuid,
+    name: &str,
+    retired_at: i64,
+) -> Result<RestoreReport, RuntimeError> {
+    let mut reader = rt.sql().reader().await?;
+    let policies_not_reinstated = reported_rows(
+        reader.as_mut(),
+        SqlStatement::new(
+            khive_runtime::sql!("restore-policies-not-reinstated"),
+            vec![
+                SqlValue::Text(namespace.into()),
+                SqlValue::Integer(retired_at),
+                SqlValue::Text(name.into()),
+            ],
+        )
+        .labelled("tool-restore-policies-not-reinstated"),
+        true,
+    )
+    .await?;
+    let grants_not_reinstated = reported_rows(
+        reader.as_mut(),
+        SqlStatement::new(
+            khive_runtime::sql!("restore-grants-not-reinstated"),
+            vec![
+                SqlValue::Text(namespace.into()),
+                SqlValue::Integer(retired_at),
+                SqlValue::Text(registry_id.to_string()),
+                SqlValue::Text(name.into()),
+            ],
+        )
+        .labelled("tool-restore-grants-not-reinstated"),
+        false,
+    )
+    .await?;
+    let policies_in_force = reported_rows(
+        reader.as_mut(),
+        SqlStatement::new(
+            khive_runtime::sql!("restore-policies-in-force"),
+            vec![
+                SqlValue::Text(namespace.into()),
+                SqlValue::Text(name.to_ascii_lowercase()),
+            ],
+        )
+        .labelled("tool-restore-policies-in-force"),
+        true,
+    )
+    .await?;
+    Ok(RestoreReport {
+        policies_not_reinstated,
+        grants_not_reinstated,
+        policies_in_force,
+    })
+}
+
 /// The caller's actor as one label, `kind:id`, except that the plain `actor`
 /// kind collapses to its id so a configured `lambda:khive` reads back as
 /// itself.
@@ -797,7 +967,11 @@ async fn select_grant_on(
         Some(pin) => {
             params.push(SqlValue::Text(pin.registry_id().to_string()));
             params.push(SqlValue::Text(pin.definition_digest().to_string()));
-            "registry_id = ?5 AND definition_digest = ?6"
+            // ADR-180 Amendment 13: a grant decided at or before the row's
+            // restore answers for none of it, in any namespace.
+            "registry_id = ?5 AND definition_digest = ?6 \
+             AND NOT EXISTS (SELECT 1 FROM entities AS restored WHERE restored.id = ?5 \
+             AND json_extract(restored.properties, '$.restored_at') >= tool_grants.decided_at)"
         }
     };
     let scope = "namespace = ?1";

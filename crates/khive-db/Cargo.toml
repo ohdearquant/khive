@@ -38,6 +38,7 @@ tempfile = { workspace = true }
 futures = { workspace = true }
 object_store = { workspace = true, optional = true }
 bytes = "1"
+icu_normalizer = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

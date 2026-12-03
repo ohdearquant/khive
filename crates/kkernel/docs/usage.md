@@ -553,7 +553,13 @@ kkernel db check --integrity --strict                # also run PRAGMA integrity
 kkernel db migrate --config ~/.khive/khive.toml       # secondaries, then main
 kkernel db migrate --backend archive                  # migrate one named secondary
 kkernel db migrate --dry-run                          # read-only topology check
+kkernel db move-namespace --source local --route note:observation=team --route edge=team
 ```
+
+`db move-namespace` moves records out of one namespace by a route map, applied to the same
+backends `db check` addresses, one transaction per backend. It stops at the first backend that
+refuses or fails and exits nonzero; running the same command again resumes. The operator guide
+(`docs/operations.md`) describes the route classes, the refusals and the report.
 
 The consolidated baseline is a single migration (V1, from `khive-db/sql/schema.sql`).
 Both commands load an explicit `--config`/`KHIVE_CONFIG` or use normal khive
@@ -745,6 +751,7 @@ kkernel backend list --human               # registered backends
 kkernel backend info main --human
 kkernel engine list                        # embedding engines + model history
 kkernel engine status                      # active model + migration status
+kkernel engine retire                      # engines the config dropped; --apply <name>... removes
 kkernel vector --help                      # vector store capabilities, orphan sweep
 kkernel blob ownerless-rows --help         # read-only attachment ownership report
 kkernel kg --help                          # KG validation, init, pre-commit hook

@@ -30,6 +30,79 @@ WriterTask when available, with the task owning the enclosing transaction. Its
 compatibility fallback alone calls `with_writer_unmanaged` and supplies the
 legacy explicit transaction; strict routing refuses before that fallback.
 
+## Unicode normalization (NFC)
+
+The text store folds text to Unicode Normalization Form C at both ends, through
+one function, `fold_index_text`:
+
+- At write, `insert_document_statement` (which every single-document insert,
+  atomic unit and index repair builds on) and the batch upsert write `title` and
+  `body` in NFC. `get_document` therefore returns the folded text.
+- At read, `build_match_expr` folds the query before it is sanitized, so token
+  lengths and phrase literals are taken from the same characters the columns
+  hold. The short-token signals and each `term_stats` term are folded the same
+  way. `count` reads no query text.
+
+NFC joins canonically equivalent spellings: the CJK compatibility ideograph
+U+F963 and its unified form U+5317 index and match as one character, as do a
+decomposed `e` followed by U+0301 and the precomposed U+00E9. A character with no
+canonical equivalent is left as it is, so simplified and traditional forms are
+not converted into each other. Compatibility (NFKC) folding is not applied:
+full-width Latin letters and ligatures keep their own spelling.
+
+Rows indexed before the fold keep their stored spelling until they are written
+again. `kkernel reindex --fts-only` rewrites every entity and note document of
+the namespace it runs in.
+
+## Short-term scan
+
+The production tokenizer, `trigram`, indexes no term shorter than three
+characters, so a query such as a one- or two-character CJK word, or `kv`, matches no row
+through MATCH.
+When every term of a query is shorter than three characters, the text store
+answers it with a bounded substring scan after MATCH has run
+(`stores/text/short_term_scan.rs`):
+
+- **Terms.** A term is the literal MATCH quotes for it: the whole query in
+  `Phrase` mode, each whitespace token in `AnyTerm` and `Plain` mode, after the
+  NFC fold. A token that sanitizes to nothing is dropped, as MATCH drops it. A
+  punctuated token is one term with its punctuation (`GB/s` is four
+  characters, so that query is not short). ASCII letters match without case,
+  as SQLite's `lower` folds them. Both `lower` and the term fold are
+  ASCII-only, so a short non-ASCII term matches case-sensitively. `AnyTerm` keeps a row holding any term;
+  `Plain` and `Phrase` keep a row holding every term.
+- **Bound.** The scan reads at most a fixed number of the newest rows of the
+  table, counted across every namespace, so its cost does not depend on the
+  filter. The default is `DEFAULT_SHORT_TERM_SCAN_ROWS` (20,000);
+  `TextSearch::search_report` takes the bound per call, and 0 turns the scan
+  off. A matching row older than the bound is not found.
+- **Report.** `search_report` returns `TextSearchReport { hits,
+  short_term_scan }`. `short_term_scan` is `None` when the scan did not run and
+  otherwise names `rows_examined`, `row_bound` and `stopped_at_bound`.
+  `stopped_at_bound` is true when older rows exist beyond the ones read and the
+  scan returned fewer hits than it was asked for, so a caller can tell an
+  incomplete answer from an empty one. `search` and `search_with_options` run
+  the scan with the default bound and return the hits alone.
+- **Filter and order.** The scan applies the request's filter (namespaces,
+  kinds, record kinds) with the same clause the MATCH arm uses, skips rows
+  MATCH already returned, and fills only the room left under `top_k`. Its hits
+  come after every MATCH hit, newest first, with scores that fall from 0.04 and
+  stay above zero, below the 0.05 floor of a MATCH hit, and carry no snippet.
+- **Mixed queries.** A query with any term of three or more characters is
+  answered by MATCH alone. Under `trigram` a shorter term in it has no trigram
+  and contributes nothing to the match.
+- **Other tokenizers.** The scan runs only when the table's own definition
+  names the `trigram` tokenizer. Under any other tokenizer short terms are
+  indexed and MATCH answers them.
+
+Which MATCH paths take the scan: the three gather modes of a search (ranked,
+unranked, and ranked within a cap) all run it, through `search_report`.
+`count` takes no query text; its only MATCH is the record-kind classifier, so
+there is nothing to scan. `term_stats` reports what the index holds for each
+term, and a short term holds nothing under `trigram`; a bounded scan count
+beside index counts would mix a sample with a census, so it reports the index
+only.
+
 ## FTS5 query sanitization pipeline
 
 Three private functions cooperate to turn a raw user query into a safe FTS5

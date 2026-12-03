@@ -39,6 +39,7 @@ fn candidates(
         visible_namespaces: vec!["local".to_owned()],
         ann_degraded: false,
         ann_degraded_reason: None,
+        text_short_term_scan: None,
         session_unmet_models: Vec::new(),
         timings: RecallStageTimings::default(),
     }

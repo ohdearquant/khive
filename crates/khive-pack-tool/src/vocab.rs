@@ -150,7 +150,7 @@ const P_TOOL: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub static TOOL_HANDLERS: [HandlerDef; 16] = [
+pub static TOOL_HANDLERS: [HandlerDef; 17] = [
     HandlerDef {
         name: "tool.register",
         description: "Create a registry object or update supplied fields on its existing name. Returns created, updated and unchanged for the registry row; capability links are additive and may change when the row is unchanged.",
@@ -171,7 +171,7 @@ pub static TOOL_HANDLERS: [HandlerDef; 16] = [
     },
     HandlerDef {
         name: "tool.unregister",
-        description: "Soft-delete one registry object in the selected write namespace and atomically retire its literal non-pattern exact-name policies and local pinned or exact-name unpinned grants. Shared rules and foreign grants stay stored; foreign pins become inactive. An already-retired row is unchanged. Returns retired, full_id, name_retired, policies_retired, grants_revoked and post_commit_degradations; this does not uninstall an executable or deny every future request for the name. The name is retired for good: registering it again in this namespace is refused, so a registration whose source needs correcting is registered under a new name (name_retired is always true).",
+        description: "Soft-delete one registry object in the selected write namespace and atomically retire its literal non-pattern exact-name policies and local pinned or exact-name unpinned grants. Shared rules and foreign grants stay stored; foreign pins become inactive. An already-retired row is unchanged. Returns retired, full_id, name_retired, policies_retired, grants_revoked and post_commit_degradations; this does not uninstall an executable or deny every future request for the name. Registering the name again in this namespace is refused, so a registration whose source needs correcting is corrected with tool.correct_source before retirement or registered under a new name; tool.restore, admitted by a grant on that verb, gives the retired row back its identity (name_retired is always true).",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[P_TOOL, P_NAMESPACE],
@@ -186,6 +186,13 @@ pub static TOOL_HANDLERS: [HandlerDef; 16] = [
             ParamDef { name: "source", param_type: "string", required: true, description: "The corrected source, with the stored scheme, for example skills:<dir>.", resolution_mode: IdResolutionMode::NotApplicable },
             P_NAMESPACE,
         ],
+    },
+    HandlerDef {
+        name: "tool.restore",
+        description: "Give one retired registry row in the selected write namespace back its identity: the same id, name, properties, tags and creation time, with restored_at recorded. Admitted only when the caller holds an active grant on tool.restore; a policy or default allow does not admit. A live row returns restored false and changes nothing; a live row holding the same name refuses. Nothing is reinstated: grants pinned to the row and decided at or before the restore stay inactive in every namespace, unpinned grants on the name end as a first registration ends them, and retired policies and revoked grants stay as they are. Returns id, full_id, restored, policies_not_reinstated, grants_not_reinstated, grants_invalidated, policies_in_force and post_commit_degradations.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Commissive,
+        params: &[P_TOOL, P_NAMESPACE],
     },
     HandlerDef {
         name: "tool.ingest",
