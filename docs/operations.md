@@ -32,6 +32,7 @@ explicitly and describes what the code does.
 | `kg commit`                          | yes (a separate local-only git repo)       | Validate + git-commit a staged tier-2 change-set (ADR-102 Amendment to ADR-020)         |
 | `db migrate` / `db check`            | `migrate` yes, `check` no                  | Apply or report pending schema migrations                                               |
 | `engine list` / `status`             | no                                         | Inspect the `_embedding_models` table                                                   |
+| `engine retire`                      | yes (only with `--apply`)                  | Remove the vectors of engines the configuration no longer lists (see §3)                |
 | `engine migrate` / `drift-check`     | n/a                                        | **Not implemented**, always return an error (see §3)                                    |
 | `vector capabilities`                | no                                         | Print the sqlite-vec backend's static capability set                                    |
 | `vector sweep`                       | yes (no vector deletions with `--dry-run`) | Remove orphan vectors from the selected engines' model stores (see §3)                  |
@@ -215,7 +216,11 @@ kkernel kg fetch upstream --url https://github.com/org/kg-data.git --ref main \
 fragment but are different commands: `kkernel sync --repo . --db <path> [--namespace local]`
 rebuilds a **local** SQLite DB from the repo's own tracked `.khive/kg/*.ndjson` (no remote, no
 pin), atomically, via a `.tmp` file and rename, checkpointing the WAL first so no committed rows
-are left behind by the rename (`khive-vcs/src/sync.rs:822-882`). `kg fetch`/`kg sync` instead
+are left behind by the rename (`khive-vcs/src/sync.rs:822-882`). It writes no vectors: the report's
+`entities_without_vectors` counts the entities vector search cannot find yet, and stderr names
+`kkernel reindex --stale-only` for them. `--embed` runs that reindex (entities and notes, no
+knowledge pass) on the rebuilt database after the rename and prints its report as a second JSON
+line. `kg fetch`/`kg sync` instead
 populate a **remote cache directory** with pin verification; it does not touch any SQLite file by
 itself. Both validate NDJSON before writing anything (fail-closed): blank names, malformed entity
 or edge timestamps, duplicate ids, dangling endpoints, out-of-range edge weights, unsorted files,
@@ -502,6 +507,7 @@ Engine resolution is the same one `kkernel mcp` uses (§1). Full flag reference
 | `--model <name>`                  | unset → every registered model              | Restrict the graph (entity/note) pass to one embedding model                            |
 | `--batch-size <n>`                | `128`                                       | Clamped at runtime to `[1, 500]`, **silently**, no warning printed on clamp             |
 | `--keep-existing`                 | off                                         | See below                                                                               |
+| `--stale-only`                    | off                                         | See below                                                                               |
 | `--knowledge-only`                | off                                         | Skip the entity/note graph pass entirely; run only the knowledge corpus pass            |
 | `--no-knowledge`                  | off                                         | Skip the knowledge corpus pass (atoms + sections) entirely                              |
 | `--sections-only`                 | off                                         | Narrowest scope: skip the graph pass AND atom re-embedding, only knowledge sections run |
@@ -552,6 +558,17 @@ falls back to the conservative "assume nothing is embedded, re-embed everything"
 re-embed. In both modes the selected graph pass still backfills FTS. There is no
 `--embeds-only` mode.
 
+**`--stale-only`**: each record and model pair is judged by the stored vector's input fingerprint,
+the hash of the exact text (after bounding and the passage prefix) the vector was computed from. A
+pair whose fingerprint equals the one the record's current text gives is kept, with no embedding
+call. A pair with no vector (`missing`), a fingerprint from different text (`changed`), or no
+fingerprint at all (`unknown`: a vector written by `create` or `update`, or by a provider that does
+not attest its input) is re-embedded and replaced as in the default mode, and carries a
+fingerprint afterwards. The report's `stale_selection` gives the four counts. FTS documents are
+rebuilt for every record, and the knowledge pass fills missing vectors only, as under
+`--keep-existing`. The flag conflicts with `--keep-existing`, `--fts-only` and `--id`. After
+`kkernel sync` every entity is `missing`, so this is the incremental fill for a rebuilt database.
+
 The default JSON report includes `truncation_by_model`. Each model entry reports `truncated`
 (the number of inputs that were bounded) and `discarded_bytes` (source bytes not sent to that
 embedder). These counters come from the embedding result itself; entity, note, atom, and section
@@ -595,7 +612,7 @@ vectors match the currently configured engine set, `reindex.rs:543-556`); and to
 Vamana ANN snapshot rebuild, since reindex explicitly invalidates ANN snapshots so the next
 warm-load rebuilds against the freshly re-embedded vectors (`reindex.rs:699-703`).
 
-### `kkernel engine`: read-only inspection only, today
+### `kkernel engine`: inspection, and retiring dropped engines
 
 `engine list [--human] [--db <path>]` and `engine status <name> [--human] [--db <path>]` are the
 only implemented subcommands; both open a **read-only** runtime (`new_readonly`) and never
@@ -609,6 +626,34 @@ implemented (... deferred to follow-up #2873)", regardless of which options are 
 are accepted by clap and even mutually validated (`--to`/`--resume`/`--abort` are pairwise
 `conflicts_with`), but the handlers do nothing: no DB mutation, no re-embedding, no drift
 computation happens today. Do not script against these as if they perform work.
+
+`engine retire [<name>...] [--apply] [--db <path>] [--config <path>] [--busy-timeout-ms <ms>]
+[--human]` removes what an embedding engine left in the store after it was dropped from
+`[[engines]]`. With no names it reports every built-in engine the store registers that is still in
+service and that the configuration does not list; `--apply` with no names is refused, writes
+nothing, and lists those engines, so an apply always names what it removes. A configured name is
+read in its canonical spelling, so `Multilingual_E5_Small` in `[[engines]]` keeps
+`multilingual-e5-small`. It refuses an engine the configuration still
+lists (remove it from `[[engines]]` first) and a registered name that is not a built-in model,
+because those vector identities belong to a pack. `--db` and `--config` resolve as they do for
+`reindex`.
+
+Without `--apply` it writes nothing. It reports, per engine, the vector table and its row count,
+and the vector provenance, ANN write-log and consumer rows a retirement would remove. With
+`--apply` it does all of it in one write transaction: it drops the vector table, deletes those
+rows, and marks the engine's `_embedding_models` rows `archived`. Write-log and consumer rows under
+a model name that an engine still in service also uses are kept and listed as
+`shared_model_names`. A request is refused before anything is written when it names an engine
+twice, names an unknown or already retired engine, or names an engine whose vector table name an
+engine still in service maps to as well.
+
+The vector provenance rows are found through that table's primary key and the write-log rows
+through its `embedding_model` index. The two consumer tables are scanned, because their keys lead
+with the consumer name; they hold one row per consumer, namespace and model.
+
+The applied report gives the store's page counts before and after and the pages freed. Freed pages
+go on SQLite's free list and are reused by later writes; the file itself shrinks only after
+`VACUUM`. Files outside the database, such as an ANN snapshot on disk, are not touched.
 
 ### `kkernel vector`: capabilities and orphan cleanup
 
@@ -825,6 +870,36 @@ restoring the matched V20 database/blob snapshot, and returning to the Phase-4a
 compatibility build. Do not resume its application-serving/read-write processes
 until the V20 restore is complete; never point a pre-Phase-4a process at the
 cut-over database.
+
+### `db move-namespace`
+
+```bash
+kkernel db move-namespace --source <namespace> --route <class>=<target> [--route ...] \
+  [--config <path>] [--db <path>] [--backend <name>] [--human]
+```
+
+Moves records out of one namespace by a route map (ADR-189). A class is `note:<kind>`,
+`entity:<kind>`, `edge`, `edge:<relation>`, `atom` or `domain`; a route for `edge:<relation>`
+takes precedence over `edge` for that relation. Every class with rows in the source namespace
+needs a route: a class with rows and no route is refused by name, and a class routed with no rows
+moves nothing and reports zero. A note that belongs to a stream, or a row that would take an
+identity already held in the target namespace, also refuses the move before anything is written.
+
+The command addresses backends as `db check` does: the configured topology, the one `--backend`
+names, or the implicit `main` at `--db`. It applies the same map to each backend in turn, inside
+one transaction per backend, so each backend moves whole or not at all. SQLite has no transaction
+across files, so the command stops at the first backend that refuses or fails, reports the
+backends after it as `not_run`, and exits nonzero. Running the same command again resumes: a
+backend already moved has nothing left in the source and reports zero.
+
+Each backend must already be at this build's current schema. The command checks it on the
+connection that writes, inside the move's transaction, and never creates or migrates a file
+(`db migrate` does). The JSON report gives each backend a `status` (`moved`, `refused`, `failed`
+or `not_run`). A moved backend lists the subjects moved per route, the rows written per table,
+the rows left in the source per table, and the live tool policies and in-force grants left in
+the source: authorization state never moves. A refused backend carries `refusal` (for example
+`unrouted_class`, `stream_members` or `collisions`) and the error text naming the rows. No verb,
+server or daemon request reaches this command.
 
 ### `exec --save-file` / `exec --ops-file`: daemon coexistence
 

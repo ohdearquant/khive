@@ -9,7 +9,8 @@ use crate::capability::StorageCapability;
 use crate::error::StorageError;
 use crate::types::{
     BatchWriteSummary, IndexRebuildScope, StorageResult, TextDocument, TextFilter, TextIndexStats,
-    TextSearchHit, TextSearchOptions, TextSearchRequest, TextTermStats, TextTermStatsRequest,
+    TextSearchHit, TextSearchOptions, TextSearchReport, TextSearchRequest, TextTermStats,
+    TextTermStatsRequest,
 };
 
 /// Opens a full-text store for one table and tokenizer binding.
@@ -64,6 +65,24 @@ pub trait TextSearch: Send + Sync + 'static {
                 message: "this backend does not implement non-default gather options".into(),
             })
         }
+    }
+
+    /// Search with explicit gather options and report how the hits were gathered.
+    ///
+    /// `short_term_scan_rows` bounds the rows a backend may read for a query
+    /// whose every term is too short for its index; 0 turns that scan off. The
+    /// default returns [`Self::search_with_options`]'s hits and reports no scan.
+    async fn search_report(
+        &self,
+        request: TextSearchRequest,
+        options: TextSearchOptions,
+        short_term_scan_rows: u32,
+    ) -> StorageResult<TextSearchReport> {
+        let _ = short_term_scan_rows;
+        Ok(TextSearchReport {
+            hits: self.search_with_options(request, options).await?,
+            short_term_scan: None,
+        })
     }
 
     /// Return per-term document frequency and IDF for a set of query terms.

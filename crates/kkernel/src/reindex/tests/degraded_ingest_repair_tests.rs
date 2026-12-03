@@ -145,6 +145,7 @@ async fn reindex_restores_the_fts_document_a_degraded_conditional_insert_lacks()
         model: None,
         batch_size: Some(100),
         keep_existing: true,
+        stale_only: false,
         namespace: Some("local".to_string()),
         knowledge_only: false,
         no_knowledge: true,

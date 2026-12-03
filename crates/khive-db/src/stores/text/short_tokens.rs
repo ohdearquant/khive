@@ -4,7 +4,10 @@ use khive_storage::usage::UsageContext;
 use rusqlite::Connection;
 use uuid::Uuid;
 
-use super::{build_filter_clause, count_fts_pass, sanitize_fts5_token_group, LEXICAL_BM25_RANK};
+use super::{
+    build_filter_clause, count_fts_pass, fold_index_text, sanitize_fts5_token_group,
+    LEXICAL_BM25_RANK,
+};
 
 pub(super) struct Signals(Vec<String>);
 
@@ -14,6 +17,7 @@ impl Signals {
             return None;
         }
         let mut signals = Vec::new();
+        let query = fold_index_text(query);
         for token in query.split_whitespace() {
             if !(1..=2).contains(&token.len())
                 || !token.bytes().all(|byte| byte.is_ascii_alphanumeric())

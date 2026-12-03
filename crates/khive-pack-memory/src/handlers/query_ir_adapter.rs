@@ -7,7 +7,7 @@ use khive_retrieval::hybrid::executor::{
 };
 use khive_retrieval::QueryNode;
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
-use khive_storage::types::{TextQueryMode, TextSearchHit, VectorSearchHit};
+use khive_storage::types::{ShortTermScan, TextQueryMode, TextSearchHit, VectorSearchHit};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -20,7 +20,8 @@ pub(super) enum RawHit {
 }
 
 pub(super) enum Evidence {
-    Text,
+    /// The text store's short-term scan report for this leaf, when it ran.
+    Text(Option<ShortTermScan>),
     Vector(PerModelAnnHits),
     WithheldEmbedding,
 }
@@ -100,18 +101,25 @@ pub(super) fn model_evidence(leaf: &MemoryLeaf) -> Result<&PerModelAnnHits, Runt
     }
 }
 
-pub(super) type RawStreams = (Vec<TextSearchHit>, Vec<(String, Vec<VectorSearchHit>)>);
+/// Text hits, the text leaf's short-term scan report, and per-model vector hits.
+pub(super) type RawStreams = (
+    Vec<TextSearchHit>,
+    Option<ShortTermScan>,
+    Vec<(String, Vec<VectorSearchHit>)>,
+);
 
 pub(super) fn raw_streams(collected: MemoryArms) -> Result<RawStreams, RuntimeError> {
     let mut text = Vec::new();
+    let mut text_scan = None;
     let mut vectors = Vec::new();
     for (rows, report) in collected.arms.into_iter().zip(collected.reports) {
         match report.state {
             ArmState::Skipped => {}
             ArmState::Completed {
-                evidence: Evidence::Text,
+                evidence: Evidence::Text(scan),
                 ..
             } => {
+                text_scan = scan;
                 for (_, _, label) in rows {
                     let RawHit::Text(hit) = label else {
                         return Err(RuntimeError::Internal(
@@ -143,7 +151,7 @@ pub(super) fn raw_streams(collected: MemoryArms) -> Result<RawStreams, RuntimeEr
             }
         }
     }
-    Ok((text, vectors))
+    Ok((text, text_scan, vectors))
 }
 
 enum Provider<'a> {
@@ -221,7 +229,7 @@ impl ExecutorArm for MemoryArm<'_> {
                         chars: *snippet_chars,
                     }
                 };
-                let hits = pack
+                let (hits, short_term_scan) = pack
                     .collect_recall_text_hits(
                         token,
                         query,
@@ -239,7 +247,7 @@ impl ExecutorArm for MemoryArm<'_> {
                         .map(|hit| (hit.subject_id, hit.score, RawHit::Text(hit)))
                         .collect(),
                     route: ArmRoute::Primary,
-                    evidence: Evidence::Text,
+                    evidence: Evidence::Text(short_term_scan),
                 }
             }
             (

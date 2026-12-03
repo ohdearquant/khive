@@ -2127,6 +2127,7 @@ dependencies = [
  "crossbeam-queue",
  "fs4",
  "futures",
+ "icu_normalizer",
  "khive-db",
  "khive-fs",
  "khive-score",
