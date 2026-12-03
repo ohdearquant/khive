@@ -284,7 +284,7 @@ impl StreamableHttpClient for PipeClient {
     async fn get_stream(
         &self,
         uri: Arc<str>,
-        session_id: Arc<str>,
+        session_id: Option<Arc<str>>,
         last_event_id: Option<String>,
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
@@ -292,7 +292,7 @@ impl StreamableHttpClient for PipeClient {
         let mut builder = request_to(
             Method::GET,
             &uri,
-            Some(&session_id),
+            session_id.as_deref(),
             auth_header,
             custom_headers,
         );

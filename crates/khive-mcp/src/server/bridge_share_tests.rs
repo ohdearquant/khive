@@ -25,7 +25,8 @@ use khive_runtime::{
 use khive_types::{Pack, VerbCategory, Visibility};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ErrorData as McpError, ServerInfo,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData as McpError,
+    ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -164,7 +165,7 @@ struct Recorder {
 }
 
 impl ServerHandler for Recorder {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         self.inner.get_info()
     }
 
@@ -172,7 +173,7 @@ impl ServerHandler for Recorder {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         let ops = arguments["ops"].as_str().unwrap_or_default().to_owned();
         self.calls
@@ -189,7 +190,7 @@ impl ServerHandler for Recorder {
             .await?;
         let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
         mark_all_failed_request_result(&mut result);
-        Ok(result)
+        Ok(result.into())
     }
 }
 

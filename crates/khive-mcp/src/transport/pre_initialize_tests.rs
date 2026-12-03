@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rmcp::model::{
     ClientCapabilities, ClientJsonRpcMessage, ClientRequest, Implementation,
-    InitializeRequestParams,
+    InitializeRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::serve_server;
 use rmcp::transport::{async_rw::AsyncRwTransport, Transport};
@@ -23,7 +23,13 @@ type Tracker = Arc<Mutex<OutstandingRequests>>;
 
 struct TestServer;
 
-impl ServerHandler for TestServer {}
+// rmcp answers tools/list only for a server that declares tools, as khive's
+// own server does; the routing below lists them.
+impl ServerHandler for TestServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+}
 
 struct WirePeer {
     read: BufReader<ReadHalf<DuplexStream>>,
@@ -185,7 +191,7 @@ async fn initialize_first_preserves_handshake_and_post_initialize_routing() {
         client.send(initialize(json!("first"))).await;
         assert_initialized(&client.receive().await, json!("first"));
 
-        // No initialized notification is required by rmcp 2.2.0 here.
+        // No initialized notification is required by rmcp here.
         client.send(request(json!(2), "tools/list")).await;
         let tools = client.receive().await;
         assert_eq!(tools["id"], 2);

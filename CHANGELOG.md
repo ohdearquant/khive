@@ -184,6 +184,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The MCP server and the computer bridge use rmcp 3.12.1. The two advisory exceptions kept for rmcp 2.2
+  (RUSTSEC-2026-0457 and RUSTSEC-2026-0462) are removed, as both are fixed from rmcp 3.9. A `tools/list` reply
+  carries `resultType: "complete"` to a client on protocol version 2026-07-28, and the bridge's HTTP client
+  sends no session header when it reopens an event stream that has no session.
 - A mounted tool's error names in its details whether the request was sent to the server:
   `sent` is `true` once the request was written. An oversized response is refused with reason
   `response_too_large` instead of `invalid_response`, and it and an oversized request

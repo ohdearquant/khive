@@ -33,7 +33,7 @@ use khive_types::{
     SubstrateKind, VerbCategory, Visibility,
 };
 use rmcp::{
-    model::{CallToolRequestParams, CallToolResult, ClientInfo, ErrorCode},
+    model::{CallToolRequestParams, CallToolResult, ClientConfig, ErrorCode},
     ClientHandler, ServerHandler, ServiceError, ServiceExt,
 };
 use serde_json::{json, Value};
@@ -61,8 +61,8 @@ fn make_server() -> KhiveMcpServer {
 struct DummyClient;
 
 impl ClientHandler for DummyClient {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 
