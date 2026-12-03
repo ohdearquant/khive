@@ -473,6 +473,7 @@ pub fn identity(cfg: &Resolved) -> Value {
         "cache_roots_digest": sandbox::cache_roots_digest(&cache_roots),
         "tool_profiles": cfg.tool_profiles.iter().map(sandbox::tool_profile_json).collect::<Vec<_>>(),
         "profile_template_digest": sandbox::template_digest(),
+        "profile_template_digest_outbound": sandbox::template_digest_outbound(),
         "system_read_roots": sandbox::SYSTEM_READ_ROOTS,
         "system_root_links": sandbox::SYSTEM_ROOT_LINKS,
         "env_keys": cfg.env_keys,
@@ -1117,6 +1118,18 @@ struct Ready {
     /// The input tree's scope, which `tree_out` keeps (ADR-182 Amendment 24, item 3).
     scope: Option<Vec<String>>,
     input_sizes: BTreeMap<String, u64>,
+    /// Whether the registry row carries `network` (ADR-181 Amendment 13
+    /// Decision item 6).
+    network_declared: bool,
+    /// Whether every condition of Amendment 14 item 5 held and the staged
+    /// executable matched its digest: the decision the profile renders.
+    network_honoured: bool,
+    /// What an honoured networked run executes: its staged copy, or its
+    /// registered path on the root snapshot. `None` for every other run, which
+    /// executes the registered path. The staging directory goes when this is
+    /// dropped, on every return.
+    #[cfg(unix)]
+    executable: Option<staging::Executable>,
 }
 
 fn checked_input_total(total: u64, next: u64, ceiling: u64) -> Result<u64, String> {
@@ -1274,61 +1287,31 @@ async fn preflight(
             "binary_digest_timeout_s is outside the configured 1..={maximum_digest_timeout} second range"
         ));
     }
+    // A networked run executes its staged copy, whose digest is the binary
+    // digest (ADR-181 Amendment 14 item 1). Its staging directory goes with
+    // `executable` on every later return, a refusal below included.
+    #[cfg(unix)]
+    let executable = if networked {
+        Some(networked_executable(cfg, receipt, &registered, &binary, &entity).await?)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
     if networked {
-        #[cfg(unix)]
-        {
-            let executable =
-                networked_executable(cfg, receipt, &registered, &binary, &entity).await?;
-            // Until the outbound profile is built, a run that meets every
-            // condition and whose executable matches its digest is still
-            // refused, so no row carrying network runs (ADR-181 Amendment 14).
-            // The staging directory goes with `executable`.
-            receipt.refusal_detail = json!({
-                "executable": executable.path.to_string_lossy(),
-                "executable_digest": executable.digest,
-            });
-            return Err(network::interim_refusal());
-        }
-        #[cfg(not(unix))]
         return Err(format!(
             "{} this host cannot stage the executable of a networked run",
             network::UNHONOURED
         ));
     }
-    let budget = BinaryDigestBudget {
-        started: Instant::now(),
-        timeout: Duration::from_secs(cfg.binary_digest_timeout_s),
-        max_bytes: MAX_TOOL_BINARY_BYTES,
-    };
-    let progress = Arc::new(BinaryDigestProgress::default());
-    let worker_progress = Arc::clone(&progress);
-    let digest_result = match tokio::time::timeout_at(
-        tokio::time::Instant::from_std(budget.started + budget.timeout),
-        tokio::task::spawn_blocking(move || hash_tool_binary(&binary, budget, &worker_progress)),
-    )
-    .await
-    {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => Err(BinaryDigestError::new(
-            BinaryDigestErrorKind::Worker,
-            budget,
-            &progress,
-            Some(error.to_string()),
-        )),
-        Err(_) => Err(BinaryDigestError::new(
-            BinaryDigestErrorKind::TimeLimit,
-            budget,
-            &progress,
-            None,
-        )),
-    };
-    let binary_digest = match digest_result {
-        Ok(digest) => digest,
-        Err(error) => {
-            receipt.refusal_code = error.kind.code();
-            receipt.refusal_detail = error.detail();
-            return Err(error.to_string());
-        }
+    #[cfg(unix)]
+    let staged_digest = executable
+        .as_ref()
+        .map(|executable| executable.digest.clone());
+    #[cfg(not(unix))]
+    let staged_digest: Option<String> = None;
+    let binary_digest = match staged_digest {
+        Some(digest) => digest,
+        None => registered_binary_digest(cfg, receipt, binary).await?,
     };
     // Tree and cwd.
     let tree::Tree { entries, scope } = tree::load_tree(rt, &req.tree_in)
@@ -1387,6 +1370,53 @@ async fn preflight(
         entries,
         scope,
         input_sizes,
+        network_declared: networked,
+        // Every condition held and the executable matched: a declaration
+        // that would not be honoured was refused above.
+        network_honoured: networked,
+        #[cfg(unix)]
+        executable,
+    })
+}
+
+/// The digest of a registered binary run by path, read under the Amendment
+/// 10 budget (a run without network).
+async fn registered_binary_digest(
+    cfg: &Resolved,
+    receipt: &mut Receipt,
+    binary: PathBuf,
+) -> Result<String, String> {
+    let budget = BinaryDigestBudget {
+        started: Instant::now(),
+        timeout: Duration::from_secs(cfg.binary_digest_timeout_s),
+        max_bytes: MAX_TOOL_BINARY_BYTES,
+    };
+    let progress = Arc::new(BinaryDigestProgress::default());
+    let worker_progress = Arc::clone(&progress);
+    let digest_result = match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(budget.started + budget.timeout),
+        tokio::task::spawn_blocking(move || hash_tool_binary(&binary, budget, &worker_progress)),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(BinaryDigestError::new(
+            BinaryDigestErrorKind::Worker,
+            budget,
+            &progress,
+            Some(error.to_string()),
+        )),
+        Err(_) => Err(BinaryDigestError::new(
+            BinaryDigestErrorKind::TimeLimit,
+            budget,
+            &progress,
+            None,
+        )),
+    };
+    digest_result.map_err(|error| {
+        receipt.refusal_code = error.kind.code();
+        receipt.refusal_detail = error.detail();
+        error.to_string()
     })
 }
 
@@ -1827,14 +1857,33 @@ async fn execute(
         append_failure_reason(receipt, format!("materialized event write failed: {error}"));
     }
 
+    // A networked run executes its staged copy, and the profile grants the
+    // staging directory as a read-only root (ADR-181 Amendment 14 item 1);
+    // a file on the root snapshot runs at its path. Every other run executes
+    // the registered path.
+    let mut read_roots = cfg.read_roots.clone();
+    let program: &Path = match &ready.executable {
+        Some(executable) => {
+            if let Some(staging) = executable.staging_dir() {
+                read_roots.push(staging.to_path_buf());
+            }
+            &executable.path
+        }
+        None => Path::new(&ready.registered),
+    };
+    // The template the run gets follows the honoured decision (ADR-181
+    // Amendment 13 Decision item 5), and the receipt records that decision
+    // beside the row's declaration (item 6).
+    let outbound = ready.network_honoured;
     // Profile: rendered per run, stored as a blob, written beside the run
     // directory for sandbox-exec to read, removed with it.
     let profile = render_profile_for_tool(
         &run_dir,
-        &cfg.read_roots,
+        &read_roots,
         &cache_roots,
         &cfg.never,
         ready.tool_profile.as_ref(),
+        outbound,
     );
     let profile_ref = store.put(profile.clone().into_bytes()).await?;
     let profile_path = root.join(format!("{}.sb", receipt.id));
@@ -1849,6 +1898,8 @@ async fn execute(
         "read_roots_digest": sandbox::read_roots_digest(&cfg.read_roots),
         "cache_roots_digest": sandbox::cache_roots_digest(&cache_roots),
         "tool_profile": ready.tool_profile.as_ref().map(sandbox::tool_profile_json),
+        "network_declared": ready.network_declared,
+        "network_honoured": outbound,
     }));
     receipt.profile_ref = Some(profile_ref.as_str().to_string());
 
@@ -1879,7 +1930,7 @@ async fn execute(
     command
         .arg("-f")
         .arg(&profile_path)
-        .arg(&ready.registered)
+        .arg(program)
         .args(&req.args)
         .env_clear()
         .envs(&env)
@@ -1887,6 +1938,17 @@ async fn execute(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // A test seam holds the run here, after the digest comparison and before
+    // the spawn, or fails the spawn.
+    #[cfg(test)]
+    staging::seams::before_spawn(cfg, program)
+        .await
+        .map_err(|error| {
+            RuntimeError::Unconfigured(format!(
+                "spawning sandbox-exec for {}: {error}",
+                ready.registered
+            ))
+        })?;
     let prepared_limits = PreparedLimits::new(&cfg.limits);
     let (limit_reader, limit_writer) = limit_pipe()?;
     // SAFETY: the forked child uses fixed-size stack storage and only calls

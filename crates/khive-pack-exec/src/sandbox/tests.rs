@@ -991,6 +991,32 @@ fn named(tool: &str) -> ExecToolProfileConfig {
     }
 }
 
+/// ADR-181 Amendment 13 arm 54: the outbound template equals, line for
+/// line, a fixture written from the template as it rendered before the
+/// outbound template existed and the five lines of Decision item 5, as amended, copied
+/// from the ADR. The template without network is unchanged, and the two
+/// template digests differ.
+#[test]
+fn the_outbound_template_is_the_template_and_the_five_outbound_rules() {
+    let run = Path::new("/private/tmp/run-1");
+    let fixture = include_str!("../../tests/fixtures/outbound_template.sb");
+    let rendered = render_template(run, &[], &[], &[], true);
+    assert_eq!(
+        rendered.lines().collect::<Vec<_>>(),
+        fixture.lines().collect::<Vec<_>>()
+    );
+    assert_eq!(rendered, fixture);
+    assert_eq!(
+        render_template(run, &[], &[], &[], false),
+        render_profile(run, &[], &[], &[])
+    );
+    assert_eq!(
+        render_profile_for_tool(run, &[], &[], &[], None, true),
+        rendered
+    );
+    assert_ne!(template_digest(), template_digest_outbound());
+}
+
 #[test]
 fn a_run_with_no_tool_profile_gets_the_template_byte_for_byte() {
     let run = Path::new("/private/tmp/run-1");
@@ -998,14 +1024,14 @@ fn a_run_with_no_tool_profile_gets_the_template_byte_for_byte() {
     let cache = [PathBuf::from("/Volumes/work/cache")];
     let template = render_profile(run, &roots, &cache, &[]);
     assert_eq!(
-        render_profile_for_tool(run, &roots, &cache, &[], None),
+        render_profile_for_tool(run, &roots, &cache, &[], None, false),
         template
     );
     // A profile that turns nothing on adds nothing either.
     let empty = tool_profile(named("sh-empty"), Some("/private/var/folders/aa/bb/C"));
     assert_eq!(render_tool_rules(&empty), "");
     assert_eq!(
-        render_profile_for_tool(run, &roots, &cache, &[], Some(&empty)),
+        render_profile_for_tool(run, &roots, &cache, &[], Some(&empty), false),
         template
     );
 }
@@ -1078,7 +1104,7 @@ fn the_unix_sockets_key_adds_no_rule_and_is_reported_superseded() {
     );
     assert_eq!(render_tool_rules(&with), render_tool_rules(&without));
     assert_eq!(tool_rules_digest(&with), tool_rules_digest(&without));
-    let rendered = render_profile_for_tool(run, &[], &cache, &[], Some(&with));
+    let rendered = render_profile_for_tool(run, &[], &cache, &[], Some(&with), false);
     assert_eq!(network_rules(&rendered), vec![RUN_1_SOCKETS]);
     assert!(!rendered.contains("unix-socket"), "{rendered}");
     assert!(!rendered.contains("network-inbound"), "{rendered}");
@@ -1287,7 +1313,7 @@ fn sandboxed_run_reaches_a_named_file_and_directory_and_nothing_beside_them() {
         },
         None,
     );
-    let with_tool = render_profile_for_tool(&run_dir, &[], &[], &[], Some(&profile));
+    let with_tool = render_profile_for_tool(&run_dir, &[], &[], &[], Some(&profile), false);
     let template = render_profile(&run_dir, &[], &[], &[]);
     let path = |p: &Path| p.to_string_lossy().to_string();
     let run_with = |program: &str, target: &Path| {
@@ -1367,7 +1393,7 @@ fn sandboxed_run_computes_on_the_gpu_only_with_the_metal_profile() {
         },
         Some(cache),
     );
-    let with_tool = render_profile_for_tool(&run_dir, &reads, &[], &[], Some(&gpu));
+    let with_tool = render_profile_for_tool(&run_dir, &reads, &[], &[], Some(&gpu), false);
     assert!(
         output(Some(with_tool)).contains("METAL-OK"),
         "the Metal profile must reach the device"

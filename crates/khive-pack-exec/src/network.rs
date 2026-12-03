@@ -1,9 +1,8 @@
 //! Registrations that declare `network` (ADR-181 Amendments 13 and 14): the
 //! conditions a run of such a row must meet, checked in their decided order
 //! after the policy decision, and the host state `exec.identity` reports.
-//!
-//! This build has no outbound profile. A row that meets every condition, and
-//! whose executable matches its digest, is still refused, naming that, so a
+//! A row that meets every condition, and whose executable matches its
+//! digest, runs under the outbound template; any other is refused, so a
 //! declaration is never run without network.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -115,15 +114,6 @@ pub(crate) fn check(
         ));
     }
     Ok(())
-}
-
-/// The refusal of a run that meets every condition and whose executable
-/// matches its digest. The outbound profile arrives in a later build; until
-/// then the row is refused rather than run without network.
-pub(crate) fn interim_refusal() -> String {
-    format!(
-        "{UNHONOURED} the outbound profile is not in this build, so a registration that declares network is not run"
-    )
 }
 
 fn shown(value: Option<&Value>) -> String {

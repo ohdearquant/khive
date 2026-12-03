@@ -1056,6 +1056,16 @@ accepted by its driven arms, never by its text.
    `profile_template_digest_outbound`. The receipt's `profile_digest` already digests the profile
    that ran, so every receipt names which one it was.
 
+   _Amended 2026-12-03._ The first appended line names `ip4` in place of `ip`, as
+   `(allow network-outbound (remote ip4 "*:*"))`, so honoured egress is IPv4 only: an IPv6 destination, the IPv4-mapped
+   forms included, matches no allow rule and the template's default deny refuses it. Arm 59 measured an honoured run
+   reaching the host's own listeners over the IPv4-mapped IPv6 form of a host address (`::ffff:127.0.0.1` and the
+   mapped form of a LAN address), which the `localhost` deny does not cover, and the profile language has no filter
+   that names the mapped prefix. The `ip4` allow replaces an earlier form, an `ip` allow followed by
+   `(deny network-outbound (remote ip6 "*:*"))`, because of measured behaviour on macOS 27.3 under `sandbox-exec`:
+   after the `ip` allow, that deny also refused an IPv4 connect to a public address by its A record, while the
+   `ip4` allow alone reached it. IPv6 egress returns once a mapped destination can be refused on its own.
+
 6. **The receipt names the declaration and the profile separately.** The `sandbox` object gains
    two additive fields (Amendment 7): `network_declared`, read from the registry row, and
    `network_honoured`, read from the template the renderer used. Under this amendment a prepared
@@ -1180,6 +1190,15 @@ An honoured run (a grant pinned to the row, a non-anonymous caller naming itself
     turns this arm red.
 52. Is refused a connection to a unix socket under the run's temporary directory and under
     `/private/tmp`.
+
+    _Amended 2026-12-03._ This arm reads: "Is refused a connection to a unix socket under the host's temporary
+    directory outside the run and under `/private/tmp`. A socket under the run directory or the run's own temporary
+    directory is reachable, as for every run (Amendment 16 item 3); arm 80 covers that connect." Each refused socket
+    has a live listener that the same client, run outside the sandbox, reaches first; the verdict is what the listener
+    received, never the client's exit code. The host-temporary socket is asserted to lie outside the exec root, where
+    every run directory and every `<run id>.tmp` is made, before the connect. A second test records the allowed side
+    under the outbound template: an honoured run binds a socket in its own `<run id>.tmp`, connects to it, and its
+    listener receives the token.
 53. Is refused bind and listen on a TCP port on `127.0.0.1` and on `0.0.0.0`.
 54. Records `network_declared` and `network_honoured` both true, and a `profile_digest` whose
     profile re-renders from the outbound template; `exec.identity` reports two different template
@@ -1232,6 +1251,11 @@ Identity, approval, the remaining address forms and the host setting:
     class not run, and a multicast outcome other than refused, leaves networked runs
     unsupported on that macOS version, so no configuration template ships the setting on for it,
     until the class is run or an accepted scope change covers it.
+
+    _Amended 2026-12-03._ Every IPv6 form is refused, the IPv4-mapped forms included (Decision item 5 as amended). An
+    interface whose unsandboxed control cannot connect, such as a point-to-point tunnel on a hosted runner, is recorded
+    as not run and does not fail the arm, provided the arm ran at least one loopback and one non-loopback interface with
+    a passing control; the arm prints which interfaces ran and which cases did not.
 60. With the host setting off, a row carrying `network: "outbound"`, a grant pinned to it and a
     non-anonymous caller naming itself as `actor` is refused with `network_unhonoured:` naming the
     host setting, before the binary digest and with no run directory; the same holds for such a row
@@ -1266,10 +1290,6 @@ three items added; acceptance arms 44, 45, 49 to 53, 56, 58, 59 and 60, with sev
 Amendment 1 item 1 for one more property, on rows that carry `network` only. A host turns networked runs on only under
 Amendment 13 as amended here. A registration that does not declare `network` is unaffected: its pin, its grants and its
 runs are unchanged byte for byte.
-
-Until the honoured run (the outbound template) is built, a run that meets every condition of Decision item 5 and whose
-staged copy matches its stored digest is refused with `network_unhonoured:` naming that the outbound profile is not in
-the build, so no row carrying `network` runs, with network or without it.
 
 ### Context
 
@@ -1576,14 +1596,22 @@ Added arms:
     - **The in-place exception.** A row at a path on the root snapshot (every ancestor directory and the file reporting
       mount point `/`, read-only, from a snapshot) runs in place: its receipt names that path and the profile lists no
       staging directory. Each of these is staged instead, and its outcome is recorded: a row whose path reaches a
-      root-snapshot file through a symbolic link; a row naming that file through a `..` component whose every directory
-      is on the root snapshot (for `/usr/bin/nc`, the path `/usr/bin/../bin/nc`); a row whose path reaches a
+      root-snapshot file through a symbolic link; a row naming an executable on the root snapshot through a `..`
+      component whose every directory is on the root snapshot (the test uses `/usr/bin/true`, through the path
+      `/usr/bin/../bin/true`); a row whose path reaches a
       root-snapshot file through a `..` component after a prefix inside a directory the run can write; and a row whose
       file is on the Data volume at a path under the user's home directory, and, on a host where `/usr/local` holds a
       file, at that path. For the writable-prefix `..` row, the pause seam holds the run after the comparison, the test
       replaces a directory in the path's prefix, inside a directory the run itself can write, with a symbolic link under
       which the same path string reaches a program that prints another marker, and resumes; that marker is absent from
       the run's output.
+
+      _Amended 2026-12-03._ The `..` row names the property it needs, an executable on the root snapshot, and the
+      file the test uses, in place of `/usr/bin/nc`. The Data-volume rows are a unit test of the predicate:
+      `/Users`, the directory that holds every home directory, and `/usr/local` where the host has it, each asserted to
+      exist and to be no link. A stored `executable_digest` changed through storage from one digest to another under an
+      active grant ends that grant: `tool.check` answers the default and a run is refused as asked from default, before
+      the file is read.
     - **Copy bounds.** With clones unavailable (a test seam), the copy is a byte copy and the run is honoured with the
       same digest. A source larger than the byte budget plus one byte, and a source that a writer extends well past the
       budget plus one byte while a test seam holds the copy, are refused with `binary_digest_byte_limit`, `bytes_read`
