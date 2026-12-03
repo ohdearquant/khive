@@ -193,6 +193,57 @@ pub(crate) fn check(value: &Value) -> RuntimeResult<()> {
     Ok(())
 }
 
+/// [`check`], with the refusal's location set to the JSON path of the string
+/// that matched (see [`json_path`]).
+pub(crate) fn check_naming_path(value: &Value) -> RuntimeResult<()> {
+    let context = PropertyContext::new(value)?;
+    for scanned in context.scan_atoms()? {
+        let scanned = scanned?;
+        if let Some(mut matched) = scanned.matches.into_iter().next() {
+            matched.location = Some(json_path(scanned.atom));
+            return Err(RuntimeError::SecretDetected(matched));
+        }
+    }
+    Ok(())
+}
+
+/// The path of an atom inside the scanned value: `.name` for an object member
+/// whose key is letters, digits, `_` or `-`, `["..."]` with the key quoted for
+/// any other member, and `[n]` for an array element. A matched key is named by
+/// its parent's path followed by ` (an object key)`, so the key is never
+/// echoed. A key on the path to a matched value was scanned before it and did
+/// not match.
+pub(crate) fn json_path(atom: &PropertyAtom) -> String {
+    let segments = match atom.role {
+        AtomRole::Value => &atom.path[..],
+        AtomRole::Key => &atom.path[..atom.path.len().saturating_sub(1)],
+    };
+    let mut rendered = String::new();
+    for segment in segments {
+        match segment {
+            PathSegment::Key(key)
+                if !key.is_empty()
+                    && key.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+                    }) =>
+            {
+                rendered.push('.');
+                rendered.push_str(key);
+            }
+            PathSegment::Key(key) => {
+                rendered.push('[');
+                rendered.push_str(&Value::String(key.clone()).to_string());
+                rendered.push(']');
+            }
+            PathSegment::Index(index) => rendered.push_str(&format!("[{index}]")),
+        }
+    }
+    if atom.role == AtomRole::Key {
+        rendered.push_str(" (an object key)");
+    }
+    rendered
+}
+
 #[cfg(test)]
 #[path = "property_context_tests.rs"]
 mod tests;

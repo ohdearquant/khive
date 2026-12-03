@@ -254,6 +254,7 @@ impl Fixture {
             tool,
             i64::try_from(now).unwrap(),
             Some(&pin),
+            None,
         )
         .await
         .unwrap()

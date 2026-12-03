@@ -99,6 +99,10 @@ async fn tool_schema_is_absent_until_the_pack_is_loaded() {
             ["invalidated_by_registry_id", "TEXT", 0, null, 0, 0],
             ["invalidated_at", "INTEGER", 0, null, 0, 0],
             ["uses_left", "INTEGER", 0, null, 0, 0],
+            ["args_digest", "TEXT", 0, null, 0, 0],
+            ["call_args", "TEXT", 0, null, 0, 0],
+            ["call_consumed_at", "INTEGER", 0, null, 0, 0],
+            ["call_receipt_id", "TEXT", 0, null, 0, 0],
         ])
     );
 }

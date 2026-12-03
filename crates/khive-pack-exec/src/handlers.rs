@@ -1174,6 +1174,10 @@ async fn preflight_policy(
             tool: &entity.name,
             registered: true,
             caller: DecisionCaller::ExecRun,
+            // exec.run's argument vector is not bound, so a grant bound to
+            // one call's arguments never admits a run (ADR-180 Amendment 14
+            // item 3).
+            args_digest: None,
         },
         side_effect,
         Some(&pin),
@@ -1300,6 +1304,7 @@ async fn preflight(
             &req.actor,
             &entity.name,
             Some(&pin),
+            None,
         )
         .await
         .map_err(|e| format!("spending a use of grant {grant_id} failed: {e}"))?;

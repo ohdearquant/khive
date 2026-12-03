@@ -15,5 +15,9 @@ CREATE TABLE IF NOT EXISTS tool_grants (
     definition_digest TEXT,
     invalidated_by_registry_id TEXT,
     invalidated_at INTEGER,
-    uses_left INTEGER
+    uses_left INTEGER,
+    args_digest TEXT,
+    call_args TEXT,
+    call_consumed_at INTEGER,
+    call_receipt_id TEXT
 );

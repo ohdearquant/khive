@@ -78,7 +78,7 @@ pub static TOOL_SCHEMA_PLAN_STMTS: [&str; 10] = [
 ];
 
 /// Nullable additions preserve existing policy and grant records during upgrade.
-pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 10] = [
+pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 14] = [
     PackColumnAddition {
         table: "tool_grants",
         column: "registry_id",
@@ -103,6 +103,27 @@ pub static TOOL_SCHEMA_COLUMN_ADDITIONS: [PackColumnAddition; 10] = [
         table: "tool_grants",
         column: "uses_left",
         affinity: PackColumnAffinity::Integer,
+    },
+    // ADR-180 Amendment 14 item 6: a request's stored call and its consumption.
+    PackColumnAddition {
+        table: "tool_grants",
+        column: "args_digest",
+        affinity: PackColumnAffinity::Text,
+    },
+    PackColumnAddition {
+        table: "tool_grants",
+        column: "call_args",
+        affinity: PackColumnAffinity::Text,
+    },
+    PackColumnAddition {
+        table: "tool_grants",
+        column: "call_consumed_at",
+        affinity: PackColumnAffinity::Integer,
+    },
+    PackColumnAddition {
+        table: "tool_grants",
+        column: "call_receipt_id",
+        affinity: PackColumnAffinity::Text,
     },
     PackColumnAddition {
         table: "tool_policy",
@@ -251,14 +272,19 @@ pub static TOOL_HANDLERS: [HandlerDef; 18] = [
     },
     HandlerDef {
         name: "tool.check",
-        description: "Policy decision for an actor calling a tool: allow, deny or ask, with its source (grant, policy or the side-effect default). An allow from a counted grant also reports uses_left; checking consumes no use. Credential screening checks the actor and tool fields copied into the decision receipt; standard MCP plugin identifiers are screened by namespace and callable-name component.",
+        description: "Policy decision for an actor calling a tool: allow, deny or ask, with its source (grant, policy or the side-effect default). An allow from a counted grant also reports uses_left; checking consumes no use. With args the decision is for that call, and a grant approved for one call's arguments answers only a check whose args have the same digest; without args no such grant answers. Credential screening checks the actor and tool fields copied into the decision receipt; standard MCP plugin identifiers are screened by namespace and callable-name component.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
-        params: &[P_TOOL, P_ACTOR, P_NAMESPACE],
+        params: &[
+            P_TOOL,
+            P_ACTOR,
+            ParamDef { name: "args", param_type: "object", required: false, description: "The call's arguments, as tool.call would pass them; {} describes a call with no arguments. Omitted, the check describes no call.", resolution_mode: IdResolutionMode::NotApplicable },
+            P_NAMESPACE,
+        ],
     },
     HandlerDef {
         name: "tool.call",
-        description: "Run one registered tool for the caller after the same decision tool.check gives, recorded first. A deny or ask refuses with the decision object and the decision event's id. A khive: row runs the verb it names through the verb registry under the caller's identity, so the gate checks that verb as it checks a direct call. An mcp: row runs its tool through the mount of that server, and is refused when no mount has that name or the mount's pinned catalog does not list the tool; a mounted call that was sent and may have been applied before it failed reports outcome unknown. exec:, skills: and other sources are refused. A namespace inside args must be absent or name this call's namespace. A counted grant's use is spent before the dispatch and is not returned; under a counted grant a target that decides its own grant (a git verb, tool.correct_source or tool.restore) is refused before any use is spent. Each allowed call appends a tool_called event, without the arguments or the result, and a refusal after the decision carries that event's id as receipt_id. The result is the target's result, unchanged.",
+        description: "Run one registered tool for the caller after the same decision tool.check gives, recorded first. A deny or ask refuses with the decision object and the decision event's id. A khive: row runs the verb it names through the verb registry under the caller's identity, so the gate checks that verb as it checks a direct call. An mcp: row runs its tool through the mount of that server, and is refused when no mount has that name or the mount's pinned catalog does not list the tool; a mounted call that was sent and may have been applied before it failed reports outcome unknown. exec:, skills: and other sources are refused. A namespace inside args must be absent or name this call's namespace. A counted grant's use is spent before the dispatch and is not returned; under a counted grant a target that decides its own grant (a git verb, tool.correct_source or tool.restore) is refused before any use is spent. The decision is for the call's args (absent args are {}), so a grant approved for one call's arguments allows only a call whose args have the same digest. Each allowed call appends a tool_called event that carries the args digest, without the arguments or the result, and a refusal after the decision carries that event's id as receipt_id. The result is the target's result, unchanged.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -269,12 +295,13 @@ pub static TOOL_HANDLERS: [HandlerDef; 18] = [
     },
     HandlerDef {
         name: "tool.request",
-        description: "Ask for approval to call a tool. Returns allow at once when policy already allows; otherwise records a grant request (and optionally notifies an approver) and returns ask or deny.",
+        description: "Ask for approval to call a tool. Returns allow at once when policy already allows; otherwise records a grant request (and optionally notifies an approver) and returns ask or deny. With args the request holds that one call: a row is recorded even when policy already allows, its args_digest and args are listed by tool.requests, and a grant on it allows only a call with the same argument digest. args are refused for a tool tool.call does not run (a row whose source is not khive: or mcp:), above 65536 canonical bytes, or when the credential screen flags a value, and the refusal names the value's path, never the value.",
         visibility: Visibility::Verb,
         category: VerbCategory::Directive,
         params: &[
             P_TOOL,
             P_ACTOR,
+            ParamDef { name: "args", param_type: "object", required: false, description: "The one call to approve: the arguments tool.call will pass. Stored with the request and never changed.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "scope", param_type: "string", required: false, description: "What the grant should cover (free text, stored with the request).", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "reason", param_type: "string", required: false, description: "Why the caller needs it.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "notify", param_type: "string", required: false, description: "Approver actor label to mail through comm.send when the comm pack is loaded.", resolution_mode: IdResolutionMode::NotApplicable },
@@ -289,7 +316,7 @@ pub static TOOL_HANDLERS: [HandlerDef; 18] = [
         params: &[
             ParamDef { name: "id", param_type: "string", required: true, description: "Grant request id.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "expires_in_s", param_type: "integer", required: false, description: "Seconds until the grant expires (default: never).", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "uses", param_type: "integer", required: false, description: "Positive number of calls the grant allows, stored as uses_left (default: uncounted). Each exec.run it allows spends one use before the run starts, each tool.call it allows spends one before the dispatch, and each tool.correct_source it allows spends one in the transaction that changes the source; a spent use is not returned; at zero the grant stays granted but no longer allows. The grant decision sets the count: a grant without uses is uncounted, whatever count the request held before.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "uses", param_type: "integer", required: false, description: "Positive number of calls the grant allows, stored as uses_left (default: uncounted). Each exec.run it allows spends one use before the run starts, each tool.call it allows spends one before the dispatch, and each tool.correct_source it allows spends one in the transaction that changes the source; a spent use is not returned; at zero the grant stays granted but no longer allows. The grant decision sets the count: a grant without uses is uncounted, whatever count the request held before, except on a request that holds one call's args, where it allows one use.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "note", param_type: "string", required: false, description: "Decision note.", resolution_mode: IdResolutionMode::NotApplicable },
             P_NAMESPACE,
         ],

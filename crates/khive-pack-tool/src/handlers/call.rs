@@ -527,6 +527,10 @@ pub(crate) async fn call(
             )));
         }
     }
+    // The digest of the value that is dispatched, so the call that is
+    // approved and the call that runs are one value (ADR-180 Amendment 14
+    // item 1).
+    let args_digest = policy::args_digest(&args)?;
 
     // Step 2: the decision, recorded before anything runs.
     let entity = match resolve_tool(rt, token, &reference).await {
@@ -549,6 +553,7 @@ pub(crate) async fn call(
             tool: &name,
             registered: entity.is_some(),
             caller: DecisionCaller::ToolCall,
+            args_digest: Some(&args_digest),
         },
         side_effect.as_deref(),
         pin.as_ref(),
@@ -585,6 +590,7 @@ pub(crate) async fn call(
             outcome: String::new(),
             error_class: None,
             error_reason: None,
+            args_digest: Some(args_digest.clone()),
         },
         mounted: false,
         reads: decision.side_effect.as_deref() == Some("read"),
@@ -638,6 +644,7 @@ pub(crate) async fn call(
             &actor,
             &name,
             pin.as_ref(),
+            Some(&args_digest),
         )
         .await
         {
@@ -782,6 +789,7 @@ mod tests {
                 outcome: String::new(),
                 error_class: None,
                 error_reason: None,
+                args_digest: None,
             },
         };
 
