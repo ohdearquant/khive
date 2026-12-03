@@ -508,38 +508,17 @@ impl ComputerClient {
             ),
             drop_session,
         };
-        // rmcp ends the transport when an event stream fails, so a call whose
-        // event was refused for size sees the transport close, or waits out
-        // its timeout. It is told which bound stopped the read.
-        let stream_failed = !matches!(
-            &answer,
-            Ok(Ok(_) | Err(ServiceError::TransportSend(_) | ServiceError::McpError(_)))
-        );
-        if let Some(refused) = stream_failed
-            .then(|| session.connection.refused_event())
-            .flatten()
-        {
-            return CallOutcome::Failed {
-                failure: failure(
-                    COMPUTER_PROTOCOL,
+        match answer {
+            Err(_) => self.refused_event(session).unwrap_or_else(|| {
+                unreachable(
                     format!(
-                        "computer {} {refused}; the request may have run",
-                        self.label
+                        "did not answer within {} s; the request may have run",
+                        self.call_timeout.as_secs()
                     ),
                     DomainDisposition::Unknown,
-                ),
-                drop_session: true,
-            };
-        }
-        match answer {
-            Err(_) => unreachable(
-                format!(
-                    "did not answer within {} s; the request may have run",
-                    self.call_timeout.as_secs()
-                ),
-                DomainDisposition::Unknown,
-                false,
-            ),
+                    false,
+                )
+            }),
             Ok(Ok(result)) => match result_text(result) {
                 Some(text) => CallOutcome::Text(text),
                 None => CallOutcome::Failed {
@@ -585,12 +564,33 @@ impl ComputerClient {
                 failure: self.refusal(error, &session.key),
                 drop_session: false,
             },
-            Ok(Err(other)) => unreachable(
-                format!("failed after the request was sent: {other}; it may have run"),
-                DomainDisposition::Unknown,
-                true,
-            ),
+            Ok(Err(other)) => self.refused_event(session).unwrap_or_else(|| {
+                unreachable(
+                    format!("failed after the request was sent: {other}; it may have run"),
+                    DomainDisposition::Unknown,
+                    true,
+                )
+            }),
         }
+    }
+
+    /// The failure of a call whose transport ended, or whose wait ran out,
+    /// after the client refused an event for size: rmcp ends the transport
+    /// when an event stream fails, so the call is told which bound stopped
+    /// the read. `None` when the client refused no event.
+    fn refused_event(&self, session: &Session) -> Option<CallOutcome> {
+        let refused = session.connection.refused_event()?;
+        Some(CallOutcome::Failed {
+            failure: failure(
+                COMPUTER_PROTOCOL,
+                format!(
+                    "computer {} {refused}; the request may have run",
+                    self.label
+                ),
+                DomainDisposition::Unknown,
+            ),
+            drop_session: true,
+        })
     }
 
     /// A JSON-RPC error from the computer, for every operation of the request.
