@@ -1181,7 +1181,7 @@ An honoured run (a grant pinned to the row, a non-anonymous caller naming itself
 52. Is refused a connection to a unix socket under the run's temporary directory and under
     `/private/tmp`.
 
-    *Amended 2026-12-03.* This arm reads: "Is refused a connection to a unix socket under the host's temporary
+    _Amended 2026-12-03._ This arm reads: "Is refused a connection to a unix socket under the host's temporary
     directory outside the run and under `/private/tmp`. A socket under the run directory or the run's own temporary
     directory is reachable, as for every run (Amendment 16 item 3); arm 80 covers that connect." Each refused socket
     has a live listener that the same client, run outside the sandbox, reaches first; the verdict is what the listener
@@ -1591,7 +1591,7 @@ Added arms:
       which the same path string reaches a program that prints another marker, and resumes; that marker is absent from
       the run's output.
 
-      *Amended 2026-12-03.* The `..` row names the property it needs, an executable on the root snapshot, and the
+      _Amended 2026-12-03._ The `..` row names the property it needs, an executable on the root snapshot, and the
       file the test uses, in place of `/usr/bin/nc`. The Data-volume rows are a unit test of the predicate:
       `/Users`, the directory that holds every home directory, and `/usr/local` where the host has it, each asserted to
       exist and to be no link. A stored `executable_digest` changed through storage from one digest to another under an
