@@ -358,11 +358,11 @@ that is not enrolled in an enforced charter is not affected by this amendment.
 
 `.github/workflows/automerge.yml`, the workflow section 2 describes, is deleted. It enabled
 auto-merge only for pull requests opened by one GitHub App identity, and that identity no longer
-opens pull requests in this repository, so the workflow armed nothing: each of its runs ended at
-workflow startup without running a job. Nothing in this repository now enables GitHub auto-merge. A
-pull request merges when a maintainer merges it, after the required checks of section 1 pass on its
-head and a review approves that head. Squash is no longer the only merge method: a pull request that
-integrates other pull requests lands by merge commit, so each of them reads as merged from its own
-head. Section 2's description of the workflow and the auto-merge check in the activation order
-record the earlier design only. The gate wall of section 1 and the release gate of section 3 are
-unchanged.
+opens pull requests in this repository, so the workflow armed nothing: in each of its runs the job's
+condition was false and GitHub reported the job as skipped. Nothing in this repository now enables
+GitHub auto-merge. A pull request merges when a maintainer merges it, after the required checks of
+section 1 pass on its head and a review approves that head. Squash is no longer the only merge
+method: a pull request that integrates other pull requests lands by merge commit, so each of them
+reads as merged from its own head. Section 2's description of the workflow and the auto-merge check
+in the activation order record the earlier design only. The gate wall of section 1 and the release
+gate of section 3 are unchanged.
