@@ -167,7 +167,7 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
     },
     HandlerDef {
         name: "apply_changeset",
-        description: "Apply one bounded canonical NDJSON change-set atomically, preserving staged identifiers and checking each captured preimage immediately before its operation in the writer transaction. A refused operation rolls back the whole unit and names its index and field. Merge is KnownUnimplemented and refused before preparation. A committed post-commit failure requires reconciliation and must not be replayed.",
+        description: "Apply one bounded canonical NDJSON change-set atomically, preserving staged identifiers and checking each captured preimage immediately before its operation in the writer transaction. A refused operation rolls back the whole unit and names its index and field. Merge is KnownUnimplemented and refused before preparation. A committed post-commit failure requires reconciliation and must not be replayed. An entity patch's aliases are the whole alias set, written with the origins it gives; an alias it writes with an origin other than caller is out of reach of update's remove_aliases, and leaves only by a rename onto it or another change set.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
