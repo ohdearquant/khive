@@ -714,12 +714,19 @@ fn shell_args(digest: Option<&str>, capabilities: &[&str]) -> Value {
 
 /// Two registrations of one new name, both past the name lookup before
 /// either claims; `first` claims the row and `second` loses the claim.
+///
+/// The capability a losing registration passes exists before the race, so
+/// linking it would not pass the claim seam a second time: a link written
+/// before the declaration check shows as an implements edge on the row.
 async fn claim_race(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
     first: Value,
     second: Value,
 ) -> (Result<Value, RuntimeError>, Result<Value, RuntimeError>) {
+    ensure_capability(rt, token, "refused capability")
+        .await
+        .expect("capability exists before the race");
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let turn = Arc::new(tokio::sync::Notify::new());
     let winner = CLAIM_TURN.scope(
@@ -751,7 +758,8 @@ async fn raced_row(rt: &KhiveRuntime, token: &NamespaceToken, winner: &Value) ->
         rt.count_entities_tagged(token, Some("concept"), Some(CAPABILITY_TAG))
             .await
             .unwrap(),
-        0
+        1,
+        "only the capability made before the race"
     );
     rt.get_entity(token, id).await.unwrap()
 }
@@ -847,6 +855,33 @@ async fn a_refused_declaration_links_no_capability_and_a_matching_one_links_its_
     );
     let after = rt.get_entity(&token, id).await.unwrap();
     assert_eq!(after.version, before.version);
+
+    // A row without network: a networked registration on its name is refused
+    // before the capability it passes is linked.
+    let plain = register(
+        &rt,
+        &token,
+        json!({"name":"plain shell", "source":"exec:/bin/sh", "side_effect":"write"}),
+    )
+    .await
+    .unwrap();
+    let plain_id = plain["tool"]["full_id"].as_str().unwrap().parse().unwrap();
+    let mut networked = shell_args(Some(DIGEST_A), &["refused capability 2"]);
+    networked["name"] = json!("plain shell");
+    let error = register(&rt, &token, networked)
+        .await
+        .expect_err("network cannot be added to a row without it");
+    assert!(error.to_string().contains("network differs"), "{error}");
+    assert!(capabilities_of(&rt, &token, plain_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        rt.count_entities_tagged(&token, Some("concept"), Some(CAPABILITY_TAG))
+            .await
+            .unwrap(),
+        0
+    );
 
     let linked = register(
         &rt,

@@ -115,6 +115,14 @@ fn shell(name: &str) -> Value {
     json!({"name":name, "source":"exec:/bin/sh", "side_effect":"write", "trust":"first_party"})
 }
 
+/// The BLAKE3 digest of the registered file, computed here independently of
+/// the code under test.
+fn shell_digest() -> String {
+    blake3::hash(&std::fs::read("/bin/sh").expect("read /bin/sh"))
+        .to_hex()
+        .to_string()
+}
+
 fn networked(name: &str, digest: &str) -> Value {
     let mut args = shell(name);
     args["network"] = json!("outbound");
@@ -143,12 +151,13 @@ async fn a_row_without_network_keeps_its_pin_and_its_grants() {
 #[tokio::test]
 async fn a_networked_row_pins_both_declarations() {
     let f = Fixture::new();
-    let tool = f.register(networked("pinned", DIGEST_A)).await.unwrap()["tool"].clone();
+    let digest = shell_digest();
+    let tool = f.register(networked("pinned", &digest)).await.unwrap()["tool"].clone();
     let pin = RegistryPin::from_entity(&f.entity(&tool).await).unwrap();
     assert_eq!(
         std::str::from_utf8(pin.canonical_bytes()).unwrap(),
         format!(
-            r#"{{"executable_digest":"{DIGEST_A}","network":"outbound","schema":null,"side_effect":"write","source":"exec:/bin/sh","trust":"first_party"}}"#
+            r#"{{"executable_digest":"{digest}","network":"outbound","schema":null,"side_effect":"write","source":"exec:/bin/sh","trust":"first_party"}}"#
         )
     );
     assert_ne!(pin.definition_digest(), GOLDEN_DIGEST);
@@ -156,17 +165,43 @@ async fn a_networked_row_pins_both_declarations() {
 
 #[tokio::test]
 async fn a_declaration_written_under_an_active_grant_ends_that_grant() {
-    for (key, value) in [
-        ("network", json!("outbound")),
-        ("executable_digest", json!(DIGEST_A)),
-    ] {
+    let digest = shell_digest();
+    // Both keys in one storage write, as a networked row carries them, and
+    // each key alone.
+    let cases = [
+        (
+            "both",
+            vec![
+                ("network", json!("outbound")),
+                ("executable_digest", json!(digest)),
+            ],
+        ),
+        ("network", vec![("network", json!("outbound"))]),
+        (
+            "executable_digest",
+            vec![("executable_digest", json!(digest))],
+        ),
+    ];
+    for (key, writes) in cases {
         let f = Fixture::new();
         let tool = f.register(shell("granted")).await.unwrap()["tool"].clone();
         let old = f.grant("granted").await;
         assert_eq!(f.check("granted").await["source"], "grant");
         let mut properties = f.entity(&tool).await.properties.unwrap();
-        properties[key] = value;
+        for (name, value) in &writes {
+            properties[*name] = value.clone();
+        }
         f.properties(&tool, properties).await;
+        let pinned = RegistryPin::from_entity(&f.entity(&tool).await).unwrap();
+        let pinned = std::str::from_utf8(pinned.canonical_bytes())
+            .unwrap()
+            .to_string();
+        for (name, value) in &writes {
+            assert!(
+                pinned.contains(&format!("\"{name}\":{value}")),
+                "{key}: {pinned}"
+            );
+        }
         let check = f.check("granted").await;
         assert_eq!(check["source"], "default", "{key}: {check}");
         assert_eq!(check["decision"], "ask", "{key}: {check}");
@@ -184,13 +219,14 @@ async fn a_declaration_written_under_an_active_grant_ends_that_grant() {
 #[tokio::test]
 async fn register_accepts_outbound_on_an_exec_source_and_refuses_every_other_network() {
     let f = Fixture::new();
-    let accepted = f.register(networked("accepted", DIGEST_A)).await.unwrap();
+    let digest = shell_digest();
+    let accepted = f.register(networked("accepted", &digest)).await.unwrap();
     assert_eq!(accepted["created"], true);
     assert_eq!(accepted["tool"]["network"], "outbound");
-    assert_eq!(accepted["tool"]["executable_digest"], DIGEST_A);
+    assert_eq!(accepted["tool"]["executable_digest"], digest.as_str());
     let stored = f.entity(&accepted["tool"]).await.properties.unwrap();
     assert_eq!(stored["network"], "outbound");
-    assert_eq!(stored["executable_digest"], DIGEST_A);
+    assert_eq!(stored["executable_digest"], digest.as_str());
     let plain = f.register(shell("plain")).await.unwrap();
     assert!(plain["tool"]["network"].is_null());
     assert!(plain["tool"]["executable_digest"].is_null());
@@ -237,7 +273,9 @@ async fn register_accepts_outbound_on_an_exec_source_and_refuses_every_other_net
 async fn register_refuses_either_declaration_alone_and_a_malformed_digest() {
     let f = Fixture::new();
     assert_eq!(
-        f.register(networked("control", DIGEST_A)).await.unwrap()["created"],
+        f.register(networked("control", &shell_digest()))
+            .await
+            .unwrap()["created"],
         true
     );
 

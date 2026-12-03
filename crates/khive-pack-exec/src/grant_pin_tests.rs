@@ -501,16 +501,34 @@ async fn visible_registration_legacy_grant_still_refuses_at_execution_preflight(
 
 #[tokio::test]
 async fn a_declaration_written_under_an_active_grant_is_refused_until_granted_again() {
-    let digest = "3f7a9c2e5b8d1f4a6c0e9b2d7f5a3c1e8b6d4f2a0c9e7b5d3f1a8c6e4b2d0f9a";
-    for (key, value) in [
-        ("network", json!("outbound")),
-        ("executable_digest", json!(digest)),
-    ] {
+    // The BLAKE3 digest of the registered file, computed independently here.
+    let digest = blake3::hash(&std::fs::read("/bin/sh").unwrap())
+        .to_hex()
+        .to_string();
+    // Both keys in one storage write, as a networked row carries them, and
+    // each key alone.
+    let cases = [
+        (
+            "both",
+            vec![
+                ("network", json!("outbound")),
+                ("executable_digest", json!(digest)),
+            ],
+        ),
+        ("network", vec![("network", json!("outbound"))]),
+        (
+            "executable_digest",
+            vec![("executable_digest", json!(digest))],
+        ),
+    ];
+    for (key, writes) in cases {
         let f = Fixture::new();
         let (entity, grant) = f.register_and_grant().await;
         f.run_to_preflight_receipt("grant").await;
         let mut properties = entity.properties.clone().unwrap();
-        properties[key] = value;
+        for (name, value) in writes {
+            properties[name] = value;
+        }
         let mut writer = f.runtime.sql().writer().await.unwrap();
         assert_eq!(
             writer
