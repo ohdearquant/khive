@@ -61,3 +61,15 @@ regexes = ['''^d2d67828c8bc9fa661cf15a31b3ebf1febe0cafef7abfaaca580aaf6d471e3eb$
 paths = [
   '''^crates/khive-channel-node/tests/fixtures/rfc9180-auth-x25519-chacha\.json$''',
 ]
+
+# The computer configuration's tests build a URL that carries a user name and a password and check
+# that the refusal repeats neither. The password is a fixed fixture value, not a credential.
+# Exempted by value and by path, as above.
+[[rules.allowlists]]
+description = "The fixture password in the computer configuration's URL refusal test"
+condition = "AND"
+regexTarget = "secret"
+regexes = ['''^fixture-pass-7$''']
+paths = [
+  '''^crates/khive-runtime/src/engine_config_computer_tests\.rs$''',
+]
