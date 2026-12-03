@@ -1212,7 +1212,7 @@ mod catalog_tests {
     use crate::coordinator::tests::MockCoordinator;
     use khive_runtime::{AllowAllGate, Namespace, PackConfig};
     use rmcp::{
-        model::{CallToolRequestParams, ClientInfo},
+        model::{CallToolRequestParams, ClientConfig},
         ClientHandler, ServiceExt,
     };
     use serde_json::{json, Value};
@@ -1234,8 +1234,8 @@ mod catalog_tests {
     struct Client;
 
     impl ClientHandler for Client {
-        fn get_info(&self) -> ClientInfo {
-            ClientInfo::default()
+        fn get_info(&self) -> ClientConfig {
+            ClientConfig::default()
         }
     }
 

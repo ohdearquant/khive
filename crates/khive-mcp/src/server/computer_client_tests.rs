@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use khive_runtime::{ComputerSectionConfig, DomainDisposition};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ErrorData as McpError, JsonObject,
-    ServerCapabilities, ServerInfo,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData as McpError,
+    JsonObject, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_client::StreamableHttpError;
@@ -43,15 +43,15 @@ struct FakeComputer {
 }
 
 impl ServerHandler for FakeComputer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let arguments = request.arguments.unwrap_or_default();
         let ops = arguments
             .get("ops")
@@ -70,9 +70,7 @@ impl ServerHandler for FakeComputer {
             "summary": { "total": 1, "succeeded": 1, "failed": 0, "aborted": 0 },
             "status": "success",
         });
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            envelope.to_string(),
-        )]))
+        Ok(CallToolResult::success(vec![ContentBlock::text(envelope.to_string())]).into())
     }
 }
 

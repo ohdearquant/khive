@@ -3,7 +3,7 @@ use clap::Parser;
 use khive_mcp::{serve, server::KhiveMcpServer};
 use khive_runtime::KhiveConfig;
 use rmcp::{
-    model::{CallToolRequestParams, ClientInfo},
+    model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
 use serde_json::{json, Value};
@@ -25,8 +25,8 @@ impl Drop for RestoreDirectory {
 struct Client;
 
 impl ClientHandler for Client {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 
