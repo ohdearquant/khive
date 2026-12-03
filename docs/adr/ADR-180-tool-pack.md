@@ -1199,8 +1199,8 @@ such as a single call.
      `unknown_verb`, `domain_error`, `storage`, `secret_detected`, `audit_obligation`, `internal` or `other`;
    - an error from a mounted target: the class and reason the mount's error carries, both constants of the mount
      client: `tool_error` with `mount_down`, `mount_busy`, `caller_cancelled`, `credential_unavailable`,
-     `request_too_large`, `invalid_arguments`, `configured_tool_missing`, `catalog_drift`, `transport_closed` or
-     `foreign_error`; `tool_malformed` with `invalid_response` or `response_too_large`; `tool_timeout` with
+     `request_too_large`, `invalid_arguments`, `configured_tool_missing`, `catalog_drift`, `catalog_unavailable`,
+     `transport_closed` or `foreign_error`; `tool_malformed` with `invalid_response` or `response_too_large`; `tool_timeout` with
      `deadline_exceeded`.
 
    The tool pack holds the list as one constant, and a pair outside it is refused as a failed append is.
@@ -1218,7 +1218,9 @@ such as a single call.
     `request_too_large`. A refusal by the pin check (`catalog_drift`) also comes before the send, and records
     `refused` (item 9), with its receipt id in the error's details (item 11). A catalog refresh that fails
     before the pin check keeps the refresh's own class and reason (`transport_closed` when the server's output
-    closes, for one) and records `failed`. Any other end after the send records
+    closes, for one) and records `failed`. A call whose host cannot read the mount's stored catalog ends before
+    the send with `tool_error` and `catalog_unavailable` and records `failed`: `catalog_drift` is the pin check's
+    reason alone. Any other end after the send records
     `failed`, which says only that the server answered with an error; it says nothing about what the server did
     before answering. The use is spent either way. For `unknown`, the caller gets the mount's error with
     `outcome: "unknown"`, and, when a counted grant allowed the call, the grant id and `uses_left` in its details,
@@ -2238,8 +2240,9 @@ Each arm names its must-fail control, stated before the run.
    `{}` on legacy rows; the B arm goes red.
 4. The receipt identifies the approved call. The `tool_called` event of the A call, read with `get` from its receipt
    id, carries `args_digest` equal to the digest of A and to the grant row's stored digest, and a `decision_id` equal
-   to the grant id; it carries neither A nor the result. Control: digest the request's raw argument text instead of
-   the dispatched value, with a call whose keys are in a different order from the request's; the arm goes red.
+   to the grant id; it carries neither A nor the result. Control: write the digest of `{}` into the `tool_called`
+   event instead of the digest of the dispatched value; the arm goes red. A control on raw argument text cannot be
+   built: no code past the request parser holds that text, and arm 1 already covers key order.
 5. Resume runs the approved call once. `tool.request(tool, args=A)` on a `write` tool inserts a row; another actor
    grants it; `tool.call(request_id)` dispatches A exactly (a marker verb records the arguments it received) and
    returns its result. Its receipt carries `request_id`, `resumed: true` and the digest of A, and the row's

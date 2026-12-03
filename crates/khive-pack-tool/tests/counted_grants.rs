@@ -103,7 +103,7 @@ impl Fixture {
     }
 
     async fn spend(&self, id: &str, actor: &str, pin: &RegistryPin) -> GrantSpend {
-        spend_grant_use(&self.rt, "local", id, actor, TOOL, Some(pin))
+        spend_grant_use(&self.rt, "local", id, actor, TOOL, Some(pin), None)
             .await
             .expect("spend unit")
     }
@@ -206,7 +206,7 @@ async fn a_spend_checks_the_named_grant_for_the_caller_and_the_pin() {
     let other_pin = RegistryPin::from_entity(&other).unwrap();
     assert_eq!(f.spend(&id, ACTOR, &other_pin).await, GrantSpend::NotLive);
     assert_eq!(
-        spend_grant_use(&f.rt, "local", &id, ACTOR, TOOL, None)
+        spend_grant_use(&f.rt, "local", &id, ACTOR, TOOL, None, None)
             .await
             .unwrap(),
         GrantSpend::NotLive,
@@ -236,7 +236,7 @@ async fn a_spend_that_fails_after_its_decrement_rolls_the_decrement_back() {
         ])
         .unwrap();
 
-    let error = spend_grant_use(&f.rt, "local", &id, ACTOR, TOOL, Some(&pin))
+    let error = spend_grant_use(&f.rt, "local", &id, ACTOR, TOOL, Some(&pin), None)
         .await
         .expect_err("the read-back finds no grant");
     assert!(error.to_string().contains("lost its count"), "{error}");
@@ -516,6 +516,26 @@ async fn has_uses_left(rt: &KhiveRuntime) -> bool {
     rows.len() == 1
 }
 
+async fn columns_named(rt: &KhiveRuntime, names: &[&str]) -> usize {
+    let mut found = 0;
+    for name in names {
+        let rows = rt
+            .sql()
+            .reader()
+            .await
+            .unwrap()
+            .query_all(SqlStatement {
+                sql: "SELECT name FROM pragma_table_info('tool_grants') WHERE name = ?1".into(),
+                params: vec![SqlValue::Text((*name).into())],
+                label: None,
+            })
+            .await
+            .unwrap();
+        found += rows.len();
+    }
+    found
+}
+
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn a_store_whose_grants_table_predates_counts_gains_the_column_and_counts() {
@@ -545,6 +565,16 @@ async fn a_store_whose_grants_table_predates_counts_gains_the_column_and_counts(
         "the pack's schema adds the column"
     );
     assert!(f.row("grant-before").await["uses_left"].is_null());
+    // The table also predates calls held by a request: it gains those
+    // columns, and its rows hold no call.
+    let held = [
+        "args_digest",
+        "call_args",
+        "call_consumed_at",
+        "call_receipt_id",
+    ];
+    assert_eq!(columns_named(&f.rt, &held).await, held.len());
+    assert!(f.row("grant-before").await["args_digest"].is_null());
     let before = f.check("legacy_tool", ACTOR).await;
     assert_eq!(before["decision"], "allow", "{before}");
     assert_eq!(before["grant_id"], "grant-before");

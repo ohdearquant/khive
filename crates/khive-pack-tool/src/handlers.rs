@@ -1243,11 +1243,15 @@ enum Receipt {
     Skip,
 }
 
+/// The decision for `actor` on `reference`. `args_digest` is the digest of
+/// the call being asked about, `None` when no call is described (ADR-180
+/// Amendment 14 item 3).
 async fn decision_for(
     rt: &KhiveRuntime,
     token: &NamespaceToken,
     reference: &str,
     actor: &str,
+    args_digest: Option<&str>,
     receipt: Receipt,
 ) -> Result<(String, bool, Decision), RuntimeError> {
     let ns = token.namespace().as_str().to_string();
@@ -1264,19 +1268,21 @@ async fn decision_for(
                         tool: &entity.name,
                         registered: true,
                         caller: DecisionCaller::ToolCheck,
+                        args_digest,
                     },
                     side_effect.as_deref(),
                     Some(&registration),
                 )
                 .await?
             } else {
-                policy::decide(
+                policy::decide_for_call(
                     rt,
                     &ns,
                     actor,
                     &entity.name,
                     side_effect.as_deref(),
                     Some(&registration),
+                    args_digest,
                 )
                 .await?
             };
@@ -1292,18 +1298,112 @@ async fn decision_for(
                         tool: reference,
                         registered: false,
                         caller: DecisionCaller::ToolCheck,
+                        args_digest,
                     },
                     None,
                     None,
                 )
                 .await?
             } else {
-                policy::decide(rt, &ns, actor, reference, None, None).await?
+                policy::decide_for_call(rt, &ns, actor, reference, None, None, args_digest).await?
             };
             Ok((reference.to_string(), false, d))
         }
         Err(e) => Err(e),
     }
+}
+
+/// The call a `tool.check` or `tool.request` describes in `args`, or `None`
+/// when `args` is absent or null (ADR-180 Amendment 14 items 2 and 3).
+fn described_call(args: Option<&Value>, verb: &str) -> Result<Option<Value>, RuntimeError> {
+    match args {
+        None | Some(Value::Null) => Ok(None),
+        Some(args @ Value::Object(_)) => Ok(Some(args.clone())),
+        Some(_) => Err(RuntimeError::InvalidInput(format!(
+            "{verb}: args must be a JSON object"
+        ))),
+    }
+}
+
+/// The largest canonical argument text a request stores (ADR-180 Amendment
+/// 14 item 2). Nothing is shortened: larger arguments are refused.
+pub(crate) const STORED_CALL_LIMIT_BYTES: usize = 65536;
+
+/// Check that `args` can be held as the request's one call, and return the
+/// call to store: its digest and canonical arguments. Refused, with the reason
+/// named, for a tool `tool.call` does not run, for arguments over
+/// [`STORED_CALL_LIMIT_BYTES`] canonical bytes, and for a value the credential
+/// screen flags, named by its path and never by its value.
+async fn call_to_store(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    reference: &str,
+    args: &Value,
+) -> Result<policy::StoredCall, RuntimeError> {
+    const VERB: &str = "tool.request";
+    let source = match resolve_tool(rt, token, reference).await {
+        Ok(entity) => prop_str(&props_json(&entity), "source"),
+        Err(RuntimeError::NotFound(_)) => {
+            return Err(RuntimeError::InvalidInput(format!(
+                "{VERB}: args are held only for a registered tool that tool.call runs; \
+                 {reference:?} is not registered"
+            )))
+        }
+        Err(error) => return Err(error),
+    };
+    let scheme = source
+        .as_deref()
+        .and_then(|source| source.split_once(':'))
+        .map(|(scheme, _)| scheme);
+    if !matches!(scheme, Some("khive" | "mcp")) {
+        let shown = source.as_deref().unwrap_or("");
+        let hint = if scheme == Some("exec") {
+            "; an exec: row runs through exec.run"
+        } else {
+            ""
+        };
+        return Err(khive_types::KhiveError::invalid_input(format!(
+            "{VERB}: args are held only for a tool tool.call runs, a row whose source is \
+             khive:<pack> or mcp:<server>; {reference:?} has source {shown:?}{hint}"
+        ))
+        .with_details(khive_types::Details::new_owned([
+            ("code", "args_not_callable".to_string()),
+            ("source", shown.to_string()),
+            ("callable_sources", "khive:, mcp:".to_string()),
+        ]))
+        .into());
+    }
+    // The held call runs in this request's namespace, as tool.call(tool, args)
+    // requires, so a call naming another one is not held.
+    if let Some(nested) = args.get("namespace") {
+        if nested.as_str() != Some(token.namespace().as_str()) {
+            return Err(RuntimeError::InvalidInput(format!(
+                "{VERB}: args.namespace must be absent or name this request's namespace {:?}",
+                token.namespace().as_str()
+            )));
+        }
+    }
+    let canonical = policy::canonical_call_args(args)?;
+    if canonical.len() > STORED_CALL_LIMIT_BYTES {
+        return Err(khive_types::KhiveError::invalid_input(format!(
+            "{VERB}: args are {} canonical bytes, over the limit of {STORED_CALL_LIMIT_BYTES}; \
+             nothing is shortened",
+            canonical.len()
+        ))
+        .with_details(khive_types::Details::new_owned([
+            ("code", "args_too_large".to_string()),
+            ("limit_bytes", STORED_CALL_LIMIT_BYTES.to_string()),
+            ("size_bytes", canonical.len().to_string()),
+        ]))
+        .into());
+    }
+    khive_runtime::secret_gate::check_json_path_at(args, VERB, "args")?;
+    let call_args = String::from_utf8(canonical.clone())
+        .map_err(|error| RuntimeError::Internal(format!("canonical args are not text: {error}")))?;
+    Ok(policy::StoredCall {
+        args_digest: policy::call_args_digest(&canonical),
+        call_args,
+    })
 }
 
 pub(crate) async fn check(
@@ -1313,8 +1413,18 @@ pub(crate) async fn check(
 ) -> Result<Value, RuntimeError> {
     let reference = req_str(&params, "tool")?;
     let actor = opt_str(&params, "actor")?.unwrap_or_else(|| actor_label(token));
-    let (name, registered, decision) =
-        decision_for(rt, token, &reference, &actor, Receipt::Record).await?;
+    let args_digest = described_call(params.get("args"), "tool.check")?
+        .map(|args| policy::args_digest(&args))
+        .transpose()?;
+    let (name, registered, decision) = decision_for(
+        rt,
+        token,
+        &reference,
+        &actor,
+        args_digest.as_deref(),
+        Receipt::Record,
+    )
+    .await?;
     let mut v = decision.to_json();
     v["ok"] = json!(true);
     v["tool"] = json!(name);
@@ -1335,10 +1445,26 @@ pub(crate) async fn request(
     let reason = opt_str(&params, "reason")?;
     let notify = opt_str(&params, "notify")?;
     let ns = token.namespace().as_str().to_string();
+    // A request that carries args holds that one call (ADR-180 Amendment 14
+    // item 2); a refused call stores nothing.
+    let call = match described_call(params.get("args"), "tool.request")? {
+        Some(args) => Some(call_to_store(rt, token, &reference, &args).await?),
+        None => None,
+    };
+    let args_digest = call.as_ref().map(|call| call.args_digest.clone());
 
-    let (name, registered, decision) =
-        decision_for(rt, token, &reference, &actor, Receipt::Skip).await?;
-    if decision.decision == "allow" {
+    let (name, registered, decision) = decision_for(
+        rt,
+        token,
+        &reference,
+        &actor,
+        args_digest.as_deref(),
+        Receipt::Skip,
+    )
+    .await?;
+    // The caller asked for this call to be held, so a request with args
+    // inserts a row even when the decision already allows.
+    if decision.decision == "allow" && call.is_none() {
         let mut v = decision.to_json();
         v["ok"] = json!(true);
         v["tool"] = json!(name);
@@ -1348,15 +1474,30 @@ pub(crate) async fn request(
         return Ok(v);
     }
 
-    let row =
-        policy::insert_grant_request(rt, &ns, &actor, &name, scope.as_deref(), reason.as_deref())
-            .await?;
+    let row = policy::insert_grant_request(
+        rt,
+        &ns,
+        &actor,
+        &name,
+        scope.as_deref(),
+        reason.as_deref(),
+        call,
+    )
+    .await?;
 
     let mut notified = false;
     if let Some(to) = notify {
         if registry.has_verb("comm.send") {
+            // The mail names the held call by its digest, never its arguments;
+            // the approver reads them with tool.requests.
+            let held = match row.args_digest.as_deref() {
+                Some(digest) => format!(
+                    " It holds one call, args digest {digest}; read the arguments with tool.requests."
+                ),
+                None => String::new(),
+            };
             let content = format!(
-                "Tool-use approval requested: actor {actor} asks for {name} (request {}). Reason: {}. Scope: {}. Decide with tool.grant(id=\"{}\") or tool.deny(id=\"{}\").",
+                "Tool-use approval requested: actor {actor} asks for {name} (request {}).{held} Reason: {}. Scope: {}. Decide with tool.grant(id=\"{}\") or tool.deny(id=\"{}\").",
                 &row.id[..8],
                 reason.as_deref().unwrap_or("none given"),
                 scope.as_deref().unwrap_or("unspecified"),
@@ -1388,6 +1529,9 @@ pub(crate) async fn request(
     v["request_id"] = json!(row.id);
     v["status"] = json!(row.status);
     v["notified"] = json!(notified);
+    if let Some(digest) = row.args_digest.as_deref() {
+        v["args_digest"] = json!(digest);
+    }
     Ok(v)
 }
 
@@ -1604,6 +1748,9 @@ mod claim_tests;
 #[cfg(test)]
 #[path = "decision_receipt_tests.rs"]
 mod decision_receipt_tests;
+#[cfg(test)]
+#[path = "resume_tests.rs"]
+mod resume_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

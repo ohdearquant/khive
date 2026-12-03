@@ -395,3 +395,52 @@ fn property_context_quoted_keys_and_refusal_siblings_do_not_create_context() {
         );
     }
 }
+
+#[test]
+fn a_path_naming_refusal_names_where_the_value_sits_and_never_the_value() {
+    let token = contextual_token();
+    for (value, path) in [
+        (
+            json!({"query": "ordinary", "secret": [{"child": token}]}),
+            "tool.request.args.secret[0].child",
+        ),
+        (
+            json!({"odd key": {"password": token}}),
+            "tool.request.args[\"odd key\"].password",
+        ),
+    ] {
+        let error = crate::secret_gate::check_json_path_at(&value, "tool.request", "args")
+            .expect_err("the labelled value is refused");
+        let RuntimeError::SecretDetected(matched) = &error else {
+            panic!("a secret refusal: {error:?}");
+        };
+        assert_eq!(matched.location.as_deref(), Some(path), "{value}");
+        assert!(!error.to_string().contains(&token), "{error}");
+        // The same value refuses without a path through the field-level check.
+        assert!(crate::secret_gate::check_json(&value).is_err());
+    }
+    assert!(crate::secret_gate::check_json_path_at(
+        &json!({"query": token}),
+        "tool.request",
+        "args"
+    )
+    .is_ok());
+}
+
+#[test]
+fn a_matched_key_is_named_by_its_parent_path_and_never_echoed() {
+    let atom = PropertyAtom {
+        value: "flagged-name".into(),
+        role: AtomRole::Key,
+        path: vec![key("outer"), PathSegment::Index(2), key("flagged-name")],
+        span: 0..0,
+        digest: [0; 32],
+    };
+    assert_eq!(json_path(&atom), ".outer[2] (an object key)");
+    // Control: the same path as a value names its last key.
+    let value = PropertyAtom {
+        role: AtomRole::Value,
+        ..atom
+    };
+    assert_eq!(json_path(&value), ".outer[2].flagged-name");
+}

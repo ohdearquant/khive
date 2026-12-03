@@ -1190,6 +1190,7 @@ async fn tool_grant_matches_registry_name_folding() {
                     stored_name,
                     khive_pack_tool::policy::now_micros(),
                     Some(&pin),
+                    None,
                 )
                 .await
                 .unwrap(),

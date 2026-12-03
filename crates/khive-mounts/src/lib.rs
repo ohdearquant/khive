@@ -131,11 +131,20 @@ impl PackRuntime for MountedPack {
             .clone()
     }
     async fn mounted_catalog(&self) -> Result<Vec<MountedVerb>, RuntimeError> {
-        let (generation, tools) = store::load(&self.runtime.sql(), &self.config.name)
-            .await.ok().flatten().ok_or_else(|| {
+        // A mount with no stored catalog has lost its definition, which is
+        // drift. A store the host cannot read is the host's own failure and
+        // keeps its own reason: the pin check never ran.
+        let (generation, tools) = match store::load(&self.runtime.sql(), &self.config.name).await {
+            Ok(Some(stored)) => stored,
+            Ok(None) => {
                 tracing::warn!(mount = %self.config.name, reason = "catalog_drift", "mounted catalog unavailable");
-                Failure::error("catalog_drift").wire(&self.config.name)
-            })?;
+                return Err(Failure::error("catalog_drift").wire(&self.config.name));
+            }
+            Err(_) => {
+                tracing::warn!(mount = %self.config.name, reason = "catalog_unavailable", "mounted catalog unreadable");
+                return Err(Failure::error("catalog_unavailable").wire(&self.config.name));
+            }
+        };
         self.refresh_snapshot(generation, tools.clone());
         Ok(tools)
     }

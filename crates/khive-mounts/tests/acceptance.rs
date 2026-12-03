@@ -495,6 +495,75 @@ async fn old_generation_is_denied_and_repin_is_one_audited_transaction() {
 }
 
 #[tokio::test]
+async fn a_stored_catalog_the_host_cannot_read_is_not_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    write_catalog(&path, &["A"], false);
+    let runtime = runtime();
+    let token = runtime
+        .authorize(khive_runtime::Namespace::local())
+        .unwrap();
+    let empty = VerbRegistryBuilder::new().build().unwrap();
+    let details = |error: khive_runtime::RuntimeError| {
+        let khive_runtime::RuntimeError::Khive(error) = error else {
+            panic!("a typed mount error: {error:?}")
+        };
+        serde_json::to_value(error).unwrap()["details"].clone()
+    };
+
+    // Control: with its row in place the stored catalog reads and the call runs.
+    let pack = MountedPack::start(config(&path, &["A"]), runtime.clone())
+        .await
+        .unwrap();
+    let pinned = pack.mounted_catalog().await.unwrap().remove(0);
+    pack.dispatch_mounted(&pinned, "demo.A", json!({}), &empty, &token)
+        .await
+        .unwrap();
+    assert_eq!(count(&path, ".calls"), 1);
+
+    // A mount with no stored row has lost its definition: drift, at both reads.
+    runtime
+        .sql()
+        .writer()
+        .await
+        .unwrap()
+        .execute_script("DELETE FROM tool_source_mounts".into())
+        .await
+        .unwrap();
+    let missing = details(pack.mounted_catalog().await.unwrap_err());
+    assert_eq!(missing["reason"], "catalog_drift", "{missing}");
+    let missing = details(
+        pack.dispatch_mounted(&pinned, "demo.A", json!({}), &empty, &token)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(missing["reason"], "catalog_drift", "{missing}");
+
+    // A table the host cannot read is its own failure, at both reads.
+    runtime
+        .sql()
+        .writer()
+        .await
+        .unwrap()
+        .execute_script("DROP TABLE tool_source_mounts".into())
+        .await
+        .unwrap();
+    let unreadable = details(pack.mounted_catalog().await.unwrap_err());
+    assert_eq!(unreadable["class"], "tool_error", "{unreadable}");
+    assert_eq!(unreadable["reason"], "catalog_unavailable", "{unreadable}");
+    assert_eq!(unreadable["sent"], "false", "{unreadable}");
+    let unreadable = details(
+        pack.dispatch_mounted(&pinned, "demo.A", json!({}), &empty, &token)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(unreadable["class"], "tool_error", "{unreadable}");
+    assert_eq!(unreadable["reason"], "catalog_unavailable", "{unreadable}");
+    assert_eq!(unreadable["sent"], "false", "{unreadable}");
+    assert_eq!(count(&path, ".calls"), 1, "nothing reached the server");
+}
+
+#[tokio::test]
 async fn second_process_death_stays_down_and_missing_mount_is_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
