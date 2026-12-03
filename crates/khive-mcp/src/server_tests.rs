@@ -3284,17 +3284,31 @@ fn save_to_write_failure_retains_known_operation_outcomes() {
             {"ok": true, "tool": "create", "result": {"id": "created-id"}},
             {"ok": false, "tool": "link", "domain_disposition": "not_committed",
              "error": {"kind": "invalid_input", "message": "missing endpoint"}},
+            {"ok": true, "tool": "tool.call", "result": {"id": "target-id"}, "receipt": null,
+             "advisories": [{"code": "tool_called_record_failed",
+                             "decision_event_id": "decision-id"}]},
         ],
-        "summary": {"total": 2, "succeeded": 1, "failed": 1, "aborted": 0},
+        "summary": {"total": 3, "succeeded": 2, "failed": 1, "aborted": 0},
     });
     let error = super::save_to_write_error("save_to: disk full".to_string(), &result);
     let details = error.data.as_ref().expect("save error details");
     assert_eq!(details["domain_disposition"], "unknown");
-    assert_eq!(details["summary"]["succeeded"], 1);
+    assert_eq!(details["summary"]["succeeded"], 2);
     assert_eq!(details["results"][0]["domain_disposition"], "committed");
     assert_eq!(details["results"][0]["result"]["id"], "created-id");
     assert_eq!(details["results"][1]["domain_disposition"], "not_committed");
     assert_eq!(details["results"][1]["error"]["kind"], "invalid_input");
+    // An op that ran without its receipt keeps the advisory naming the
+    // record that stands in for it.
+    assert_eq!(details["results"][2]["receipt"], Value::Null);
+    assert_eq!(
+        details["results"][2]["advisories"][0]["code"],
+        "tool_called_record_failed"
+    );
+    assert_eq!(
+        details["results"][2]["advisories"][0]["decision_event_id"],
+        "decision-id"
+    );
 }
 
 #[tokio::test]

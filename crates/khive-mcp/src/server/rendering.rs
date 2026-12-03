@@ -164,7 +164,9 @@ pub(super) fn save_to_write_error(message: String, result: &Value) -> McpError {
                     }
                 }
             }
-            for field in ["reason", "aborted", "receipt"] {
+            // An op whose receipt could not be written reports `receipt: null`
+            // and names the record that stands in for it in `advisories`.
+            for field in ["reason", "aborted", "receipt", "advisories"] {
                 if let Some(value) = row.get(field) {
                     outcome[field] = value.clone();
                 }
