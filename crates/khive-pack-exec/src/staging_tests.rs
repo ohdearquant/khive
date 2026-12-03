@@ -157,13 +157,15 @@ async fn a_source_extended_during_the_copy_is_refused_at_the_budget() {
 }
 
 /// The points the work can be held at, with clones available or not.
-const HELD: [(Point, bool); 7] = [
+const HELD: [(Point, bool); 9] = [
     (Point::Open, true),
     (Point::Clone, true),
     (Point::CopyRead, false),
-    (Point::FinalStagedRead, true),
     (Point::FinalStagedRead, false),
+    (Point::FinalStagedRead, true),
+    (Point::Finalize, false),
     (Point::Finalize, true),
+    (Point::Handoff, false),
     (Point::Handoff, true),
 ];
 
@@ -194,6 +196,10 @@ async fn the_owner_refuses_at_the_deadline_wherever_the_work_is_held() {
         hold.release();
         let detail = assert_budget_refusal(&f, &error, TIME_LIMIT).await;
         assert_eq!(detail["time_cap_ms"], 10_000, "{point:?}: {detail}");
+        assert!(
+            detail["elapsed_ms"].as_u64().unwrap() >= 10_000,
+            "{point:?}: {detail}"
+        );
     }
 }
 
@@ -224,17 +230,19 @@ async fn the_worker_refuses_a_step_that_ends_past_the_deadline() {
     }
 }
 
-/// A result handed over before the deadline is admitted only when the
-/// owner's own read of the clock is before the deadline: at the deadline it
-/// is refused, a millisecond before it the run goes on to the interim
-/// refusal.
+/// A result handed over before the deadline, by a clone or a byte copy, is
+/// admitted only when the owner's own read of the clock is before the
+/// deadline: at the deadline it is refused, a millisecond before it the run
+/// goes on to the interim refusal.
 #[tokio::test]
 async fn a_ready_result_is_admitted_only_before_the_deadline() {
-    for (at, admitted) in [
-        (DEADLINE, false),
-        (DEADLINE - Duration::from_millis(1), true),
+    for (at, admitted, clones) in [
+        (DEADLINE, false, true),
+        (DEADLINE, false, false),
+        (DEADLINE - Duration::from_millis(1), true, true),
+        (DEADLINE - Duration::from_millis(1), true, false),
     ] {
-        let (f, clock) = on_manual_clock(true).await;
+        let (f, clock) = on_manual_clock(clones).await;
         *f.staging.owner_until.lock().unwrap() = Some(at);
         f.staging.owner_waits_for_worker.store(true, SeqCst);
         let (error, ()) = tokio::join!(f.refused(Some(AGENT), AGENT), async {
