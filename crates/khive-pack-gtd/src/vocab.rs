@@ -312,7 +312,7 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 9] = [
                 name: "properties",
                 param_type: "object",
                 required: false,
-                description: "Further task properties, written with the task in one transaction. A field this verb takes as a parameter (description, assignee, priority, status, due, timezone, depends_on, context_entity_id, tags) is refused here, and so is a reserved key. With idempotency_key, a replay must carry the same values for these properties.",
+                description: "Further task properties, written with the task in one transaction. A field this verb takes as a parameter (description, assignee, priority, status, due, revisit_at, timezone, depends_on, context_entity_id, tags) is refused here, and so is a reserved key. With idempotency_key, a replay must carry the same values for these properties.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
         ],

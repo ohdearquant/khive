@@ -1292,8 +1292,8 @@ next page exists, `next_offset` is the supplied offset plus the number returned.
 page carries null. Preserve the existing clamp and default-filter notes where applicable.
 On both verbs, offset counts positions in the current order, so a task changed between
 two page calls can repeat or be missed. Without `paged=true`, `gtd.tasks` honors its
-existing offset and `gtd.next` refuses a supplied offset. The envelope carries clamp
-metadata in `requested_limit`, `effective_limit` and `limit_clamped`, and carries the
+existing offset and `gtd.next` refuses a supplied offset. When the limit is clamped, the
+envelope carries `requested_limit`, `effective_limit` and `limit_clamped`. It also carries the
 existing `gtd.tasks` default-filter explanation in `filter_excluded` and `hint`.
 `gtd.tasks` uses its filtered limit-plus-one read. `gtd.next` takes the lookahead from
 its dependency-filtered, priority-ordered candidates before truncation and retains its

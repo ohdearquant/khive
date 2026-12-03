@@ -280,6 +280,7 @@ const ASSIGN_PARAMETER_FIELDS: &[&str] = &[
     "priority",
     "status",
     "due",
+    "revisit_at",
     "timezone",
     "start",
     "end",
