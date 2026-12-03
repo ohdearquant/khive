@@ -1056,11 +1056,15 @@ accepted by its driven arms, never by its text.
    `profile_template_digest_outbound`. The receipt's `profile_digest` already digests the profile
    that ran, so every receipt names which one it was.
 
-   _Amended 2026-12-03._ The appended lines gain `(deny network-outbound (remote ip6 "*:*"))` after the `localhost`
-   deny, so honoured egress is IPv4 only. Arm 59 measured an honoured run reaching the host's own listeners over the
-   IPv4-mapped IPv6 form of a host address (`::ffff:127.0.0.1` and the mapped form of a LAN address), which the
-   `localhost` deny does not cover, and the profile language has no filter that names the mapped prefix. IPv6 egress
-   returns once a mapped destination can be refused on its own.
+   _Amended 2026-12-03._ The first appended line names `ip4` in place of `ip`, as
+   `(allow network-outbound (remote ip4 "*:*"))`, so honoured egress is IPv4 only: an IPv6 destination, the IPv4-mapped
+   forms included, matches no allow rule and the template's default deny refuses it. Arm 59 measured an honoured run
+   reaching the host's own listeners over the IPv4-mapped IPv6 form of a host address (`::ffff:127.0.0.1` and the
+   mapped form of a LAN address), which the `localhost` deny does not cover, and the profile language has no filter
+   that names the mapped prefix. The `ip4` allow replaces an earlier form, an `ip` allow followed by
+   `(deny network-outbound (remote ip6 "*:*"))`, because of measured behaviour on macOS 27.3 under `sandbox-exec`:
+   after the `ip` allow, that deny also refused an IPv4 connect to a public address by its A record, while the
+   `ip4` allow alone reached it. IPv6 egress returns once a mapped destination can be refused on its own.
 
 6. **The receipt names the declaration and the profile separately.** The `sandbox` object gains
    two additive fields (Amendment 7): `network_declared`, read from the registry row, and

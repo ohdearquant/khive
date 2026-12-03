@@ -345,11 +345,25 @@ async fn refused_in_an_honoured_run(
 
 /// Arm 50: an honoured run resolves the endpoint's public name and reaches
 /// it over HTTPS with `/usr/bin/curl`, beside the same call unsandboxed.
+/// Both print the addresses curl tried and how each connect ended.
 #[tokio::test]
 async fn arm_50_an_honoured_run_reaches_the_configured_https_endpoint() {
     let url = endpoint();
+    let connects = |stderr: &str| {
+        stderr
+            .lines()
+            .filter(|line| {
+                line.contains("Trying")
+                    || line.contains("Connected to")
+                    || line.contains("connect fail")
+                    || line.contains("connect to")
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
     let args = [
         "-sS",
+        "-v",
         "-o",
         "/dev/null",
         "-w",
@@ -371,20 +385,22 @@ async fn arm_50_an_honoured_run_reaches_the_configured_https_endpoint() {
     let receipt = honoured_run(&f, json!(args), None).await;
     let reached = f.blob_text(&receipt["stdout_ref"]).await;
     let error = f.blob_text(&receipt["stderr_ref"]).await;
+    let control_connects = connects(&String::from_utf8_lossy(&control.stderr));
+    let run_connects = connects(&error);
     eprintln!(
         "arm 50 {url}: control {answered}, run {reached}, exit {}",
         receipt["exit_code"]
     );
+    eprintln!("arm 50 control connects: {control_connects}");
+    eprintln!("arm 50 run connects: {run_connects}");
     assert_eq!(
         receipt["exit_code"],
         0,
-        "the run did not reach {url}: error {}; {receipt}",
-        error.trim()
+        "the run did not reach {url}: connects {run_connects}; control connects {control_connects}; {receipt}"
     );
     assert!(
         !reached.is_empty() && !reached.starts_with('0'),
-        "the run did not reach {url}: answered {reached:?}, error {}",
-        error.trim()
+        "the run did not reach {url}: answered {reached:?}, connects {run_connects}"
     );
 }
 
