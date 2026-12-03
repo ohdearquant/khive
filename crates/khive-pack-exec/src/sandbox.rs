@@ -804,12 +804,15 @@ pub fn render_tool_rules(profile: &ToolProfile) -> String {
 
 /// The rules the outbound template appends to the template (ADR-181
 /// Amendment 13 Decision item 5): outbound traffic to any remote address and
-/// to the resolver's socket, never to `localhost`, and the reads name
-/// resolution needs. Nothing allows bind, listen or inbound traffic, so the
-/// template's default deny keeps refusing them.
+/// to the resolver's socket, never to `localhost` and never over IPv6, and
+/// the reads name resolution needs. The `localhost` deny does not cover the
+/// IPv4-mapped IPv6 form of a host address, and no filter can name that
+/// prefix, so IPv6 is refused whole. Nothing allows bind, listen or inbound
+/// traffic, so the template's default deny keeps refusing them.
 pub const OUTBOUND_RULES: &str = "(allow network-outbound (remote ip \"*:*\"))\n\
 (allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n\
 (deny network-outbound (remote ip \"localhost:*\"))\n\
+(deny network-outbound (remote ip6 \"*:*\"))\n\
 (allow file-read-metadata (literal \"/etc\") (literal \"/var\") (literal \"/private/var/run\"))\n\
 (allow file-read* (literal \"/private/var/run/resolv.conf\"))\n";
 

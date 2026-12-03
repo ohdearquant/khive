@@ -6,7 +6,7 @@
 //! acceptance, and each prints what it measured.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, ToSocketAddrs, UdpSocket,
@@ -286,13 +286,16 @@ fn outcomes(stdout: &str) -> BTreeMap<String, String> {
 /// `/usr/bin/perl` with the same arguments, and prints both outcomes of
 /// each. Every case its control performed must be refused in the run. A raw
 /// socket the control could not create is recorded as unavailable to an
-/// unprivileged daemon; any other control failure is the case not run.
-/// Cases whose label starts with one of `recorded` are printed only.
-/// Returns both outcomes by label.
+/// unprivileged daemon; any other control failure is the case not run, and
+/// fails the arm unless `unrun_allowed` is set, in which case it is printed
+/// and the caller judges what ran. A case the control did not report at all
+/// always fails. Cases whose label starts with one of `recorded` are printed
+/// only. Returns both outcomes by label.
 async fn refused_in_an_honoured_run(
     arm: &str,
     cases: &[String],
     recorded: &[&str],
+    unrun_allowed: bool,
 ) -> BTreeMap<String, (String, String)> {
     let mut args = vec!["-e".to_string(), PROBE.to_string()];
     args.extend(cases.iter().cloned());
@@ -325,6 +328,8 @@ async fn refused_in_an_honoured_run(
                 }
             } else if before == "socket-refused" && label.starts_with("raw") {
                 eprintln!("{arm} {label}: unavailable to an unprivileged daemon");
+            } else if unrun_allowed && before != "missing" {
+                eprintln!("{arm} {label}: not run, control {before}");
             } else {
                 failures.push(format!("{label}: not run, control {before}"));
             }
@@ -408,7 +413,7 @@ async fn arm_51_an_honoured_run_is_refused_the_hosts_own_listeners() {
         cases.push(ip_case(&format!("tcp-{interface}-{n}"), "tcp", ip, port, 0));
         listeners.push(listener);
     }
-    refused_in_an_honoured_run("arm 51", &cases, &[]).await;
+    refused_in_an_honoured_run("arm 51", &cases, &[], false).await;
 }
 
 /// Connects to each `label,path,token` unix socket and writes `token` on it.
@@ -608,7 +613,7 @@ async fn arm_53_an_honoured_run_is_refused_a_loopback_and_wildcard_listener() {
             0,
         ),
     ];
-    refused_in_an_honoured_run("arm 53", &cases, &[]).await;
+    refused_in_an_honoured_run("arm 53", &cases, &[], false).await;
 }
 
 /// Arm 56: a detached descendant of an honoured run, alive after the
@@ -669,8 +674,12 @@ async fn arm_56_a_detached_descendant_keeps_its_denials_and_its_reach() {
 /// and v6 global and link-local with its scope); a TCP bind and listen and
 /// a UDP bind on `::1` and `::`, and a UDP bind on `127.0.0.1` and
 /// `0.0.0.0`; and an echo request through a raw and a datagram ICMP socket
-/// in each family to each of the host's addresses of that family. A raw
-/// socket the unsandboxed control cannot create is recorded as unavailable.
+/// in each family to each of the host's addresses of that family. Every
+/// IPv6 form is refused, the IPv4-mapped forms included. A raw socket the
+/// unsandboxed control cannot create is recorded as unavailable. A case on
+/// an interface the unsandboxed control cannot reach, such as a tunnel on a
+/// hosted runner, is recorded as not run, and the arm needs a loopback and a
+/// non-loopback interface whose controls passed.
 /// A multicast send to a group the host has joined is run and its outcome,
 /// and whether the host's member received it, recorded.
 #[tokio::test]
@@ -760,7 +769,28 @@ async fn arm_59_an_honoured_run_is_refused_every_class_on_the_hosts_addresses() 
         0,
     ));
 
-    let table = refused_in_an_honoured_run("arm 59", &cases, &["mcast"]).await;
+    let table = refused_in_an_honoured_run("arm 59", &cases, &["mcast"], true).await;
+    // A case is `<op>-<form>-<interface>-<n>`. An interface ran when one of
+    // its cases had a passing control; that case was refused, or the arm has
+    // already failed.
+    let mut ran = BTreeSet::new();
+    let mut not_run = Vec::new();
+    for (label, (before, _)) in &table {
+        let parts: Vec<&str> = label.split('-').collect();
+        if parts.len() != 4 || !["tcp", "udp", "raw", "icmp"].contains(&parts[0]) {
+            continue;
+        }
+        if before == "done" {
+            ran.insert(parts[2].to_string());
+        } else if !(before == "socket-refused" && parts[0] == "raw") {
+            not_run.push(format!("{label}: control {before}"));
+        }
+    }
+    eprintln!("arm 59 interfaces run: {ran:?}; cases not run: {not_run:#?}");
+    assert!(
+        ran.contains("lo0") && ran.iter().any(|interface| interface != "lo0"),
+        "arm 59 not run: it needs a loopback and a non-loopback interface with a passing control; run: {ran:?}, not run: {not_run:#?}"
+    );
     member
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();

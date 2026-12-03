@@ -993,11 +993,11 @@ fn named(tool: &str) -> ExecToolProfileConfig {
 
 /// ADR-181 Amendment 13 arm 54: the outbound template equals, line for
 /// line, a fixture written from the template as it rendered before the
-/// outbound template existed and the five lines of Decision item 5 copied
+/// outbound template existed and the six lines of Decision item 5, as amended, copied
 /// from the ADR. The template without network is unchanged, and the two
 /// template digests differ.
 #[test]
-fn the_outbound_template_is_the_template_and_the_five_outbound_rules() {
+fn the_outbound_template_is_the_template_and_the_six_outbound_rules() {
     let run = Path::new("/private/tmp/run-1");
     let fixture = include_str!("../../tests/fixtures/outbound_template.sb");
     let rendered = render_template(run, &[], &[], &[], true);

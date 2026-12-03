@@ -17,5 +17,6 @@
 (allow network-outbound (remote ip "*:*"))
 (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 (deny network-outbound (remote ip "localhost:*"))
+(deny network-outbound (remote ip6 "*:*"))
 (allow file-read-metadata (literal "/etc") (literal "/var") (literal "/private/var/run"))
 (allow file-read* (literal "/private/var/run/resolv.conf"))

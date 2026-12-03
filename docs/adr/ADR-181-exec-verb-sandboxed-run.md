@@ -1056,6 +1056,12 @@ accepted by its driven arms, never by its text.
    `profile_template_digest_outbound`. The receipt's `profile_digest` already digests the profile
    that ran, so every receipt names which one it was.
 
+   _Amended 2026-12-03._ The appended lines gain `(deny network-outbound (remote ip6 "*:*"))` after the `localhost`
+   deny, so honoured egress is IPv4 only. Arm 59 measured an honoured run reaching the host's own listeners over the
+   IPv4-mapped IPv6 form of a host address (`::ffff:127.0.0.1` and the mapped form of a LAN address), which the
+   `localhost` deny does not cover, and the profile language has no filter that names the mapped prefix. IPv6 egress
+   returns once a mapped destination can be refused on its own.
+
 6. **The receipt names the declaration and the profile separately.** The `sandbox` object gains
    two additive fields (Amendment 7): `network_declared`, read from the registry row, and
    `network_honoured`, read from the template the renderer used. Under this amendment a prepared
@@ -1241,6 +1247,11 @@ Identity, approval, the remaining address forms and the host setting:
     class not run, and a multicast outcome other than refused, leaves networked runs
     unsupported on that macOS version, so no configuration template ships the setting on for it,
     until the class is run or an accepted scope change covers it.
+
+    _Amended 2026-12-03._ Every IPv6 form is refused, the IPv4-mapped forms included (Decision item 5 as amended). An
+    interface whose unsandboxed control cannot connect, such as a point-to-point tunnel on a hosted runner, is recorded
+    as not run and does not fail the arm, provided the arm ran at least one loopback and one non-loopback interface with
+    a passing control; the arm prints which interfaces ran and which cases did not.
 60. With the host setting off, a row carrying `network: "outbound"`, a grant pinned to it and a
     non-anonymous caller naming itself as `actor` is refused with `network_unhonoured:` naming the
     host setting, before the binary digest and with no run directory; the same holds for such a row
