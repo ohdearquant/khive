@@ -679,6 +679,9 @@ pub(crate) mod seams {
     }
 
     impl Pause {
+        // Only the macOS tests hold a run: a run on another host is refused
+        // before it reaches the seam.
+        #[cfg(target_os = "macos")]
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 entered: AtomicBool::new(false),
@@ -686,10 +689,12 @@ pub(crate) mod seams {
             })
         }
 
+        #[cfg(target_os = "macos")]
         pub(crate) fn entered(&self) -> bool {
             self.entered.load(Ordering::SeqCst)
         }
 
+        #[cfg(target_os = "macos")]
         pub(crate) fn release(&self) {
             self.released.send_replace(true);
         }

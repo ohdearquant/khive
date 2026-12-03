@@ -1,17 +1,26 @@
 //! Honoured networked runs (ADR-181 Amendment 13 Decision items 5 and 6,
-//! Amendment 14 item 1). The first tests hold or fail the launch through the
-//! staging seam, so they need no sandbox; the macOS tests spawn the run under
-//! `sandbox-exec`, and the hosted macOS job is their acceptance.
+//! Amendment 14 item 1). The first test reads the host's identity and runs on
+//! every host. Every other test runs a tool, and a run checks for the sandbox
+//! backend before it reaches the staging seam, so a run on a host without
+//! `sandbox-exec` is refused there; those tests are macOS only, including the
+//! ones that hold or fail the launch through the seam, and the hosted macOS
+//! job is their acceptance.
 
+#[cfg(target_os = "macos")]
 use super::super::staging::seams::Pause;
 use super::*;
-use crate::sandbox::{self as profiles, OUTBOUND_RULES};
+use crate::sandbox as profiles;
+#[cfg(target_os = "macos")]
+use crate::sandbox::OUTBOUND_RULES;
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 /// A shell script that prints `marker`, then tries a write into its own
 /// directory and one into its working directory, the run directory, and
 /// prints which passed.
+#[cfg(target_os = "macos")]
 fn script(marker: &str) -> String {
     format!(
         "#!/bin/sh\n\
@@ -22,6 +31,7 @@ fn script(marker: &str) -> String {
 }
 
 /// The `(subpath "...")` roots a profile line names.
+#[cfg(target_os = "macos")]
 fn subpaths(line: &str) -> Vec<PathBuf> {
     line.split("(subpath \"")
         .skip(1)
@@ -30,6 +40,7 @@ fn subpaths(line: &str) -> Vec<PathBuf> {
 }
 
 /// Wait until a run reaches `pause`.
+#[cfg(target_os = "macos")]
 async fn reached(pause: &Pause) {
     for _ in 0..3000 {
         if pause.entered() {
@@ -40,6 +51,7 @@ async fn reached(pause: &Pause) {
     panic!("the run never reached the pause before the spawn");
 }
 
+#[cfg(target_os = "macos")]
 impl Fixture {
     /// Make `path` an executable file holding `text`; returns its digest.
     fn write_program(&self, path: &Path, text: &str) -> String {
@@ -155,6 +167,7 @@ async fn identity_reports_the_digest_of_each_template() {
 /// handed to `sandbox-exec` is the staged copy. The launch fails through the
 /// seam, and nothing is left under the exec root, the staging directory
 /// included.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn an_honoured_run_renders_the_outbound_template_over_its_staged_copy() {
     let f = Fixture::new(on());
@@ -209,6 +222,7 @@ async fn an_honoured_run_renders_the_outbound_template_over_its_staged_copy() {
 /// Arm 55: a granted row without `network` gets the template without
 /// network, records both fields false, and its registered path is the
 /// program `sandbox-exec` is given.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_run_without_network_renders_the_template_without_network() {
     let f = Fixture::new(on());
@@ -234,6 +248,7 @@ async fn a_run_without_network_renders_the_template_without_network() {
 /// Cleanup on a cancelled run: a run held after the comparison and before
 /// the spawn, whose request is dropped there, leaves no staging directory.
 /// The directory existed while the run was held (the control).
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_cancelled_run_leaves_no_staging_directory() {
     let f = Fixture::new(on());
