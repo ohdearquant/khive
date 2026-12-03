@@ -37,7 +37,9 @@ All interaction goes through a single MCP tool: `request(ops="verb(args)")`.
 ## What khive is not
 
 khive is not a general-purpose database, a vector DB, or a chat memory system.
-It has opinions: closed taxonomies, a fixed edge ontology, namespace isolation.
+It has opinions: closed taxonomies, a fixed edge ontology, and namespaces that
+scope reads and writes. A namespace is not isolation: records are kept apart by
+store ([multi-backend.md](../multi-backend.md#namespace-is-not-isolation)).
 If your data does not fit the schema, reconsider how you model it before
 requesting schema changes.
 
