@@ -25,11 +25,17 @@ impl Fixture {
     }
 
     fn with_digest_timeout(binary_digest_timeout_s: Option<u64>) -> Self {
+        Self::build(binary_digest_timeout_s, None)
+    }
+
+    /// A fixture whose runtime authorizes every token as `actor_id`, or as
+    /// the anonymous actor when it is `None`.
+    fn build(binary_digest_timeout_s: Option<u64>, actor_id: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("exec-root");
         let runtime = KhiveRuntime::new(RuntimeConfig {
             db_path: None,
-            actor_id: None,
+            actor_id: actor_id.map(str::to_string),
             exec: khive_runtime::engine_config::ExecSectionConfig {
                 root: Some(root.to_string_lossy().into_owned()),
                 binary_digest_timeout_s,
@@ -41,7 +47,7 @@ impl Fixture {
         let token = runtime
             .authorize(Namespace::parse("local").unwrap())
             .unwrap();
-        assert!(token.actor().is_anonymous());
+        assert_eq!(token.actor().is_anonymous(), actor_id.is_none());
         let mut builder = VerbRegistryBuilder::new();
         builder.register(KgPack::new(runtime.clone()));
         builder.register(BlobPack::new(runtime.clone()));
@@ -64,6 +70,19 @@ impl Fixture {
             .dispatch(verb, args)
             .await
             .unwrap_or_else(|error| panic!("{verb}: {error}"))
+    }
+
+    /// exec.run as the caller `agent:pin`, the actor every run here names.
+    async fn run_as_pin(&self, args: Value) -> Result<Value, String> {
+        let identity = khive_runtime::RequestIdentity {
+            namespace: "local".into(),
+            actor_id: Some("agent:pin".into()),
+            ..Default::default()
+        };
+        self.registry
+            .dispatch_with_identity("exec.run", args, Some(identity))
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn register_and_grant(&self) -> (khive_storage::Entity, Value) {
@@ -93,16 +112,11 @@ impl Fixture {
 
     async fn run_to_preflight_receipt(&self, expected_source: &str) -> Value {
         let error = self
-            .registry
-            .dispatch(
-                "exec.run",
-                json!({
-                    "tool":"pin-shell", "actor":"agent:pin", "tree":"intentionally-invalid-tree"
-                }),
-            )
+            .run_as_pin(json!({
+                "tool":"pin-shell", "actor":"agent:pin", "tree":"intentionally-invalid-tree"
+            }))
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
         if expected_source == "grant" {
             assert!(
                 error.contains("tree:"),
@@ -251,14 +265,9 @@ async fn denied_tool_never_starts_binary_digest() {
     )
     .await;
     let error = f
-        .registry
-        .dispatch(
-            "exec.run",
-            json!({"tool":"digest-probe", "actor":"agent:pin", "tree":"invalid-tree"}),
-        )
+        .run_as_pin(json!({"tool":"digest-probe", "actor":"agent:pin", "tree":"invalid-tree"}))
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
     let observed = attempts.load(std::sync::atomic::Ordering::SeqCst);
     *HASH_PROBE.lock().unwrap() = None;
     assert!(error.contains("= ask from default"), "{error}");
@@ -295,8 +304,7 @@ async fn stalled_digest_refuses_at_deadline_without_publishing_a_digest() {
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(2),
-        f.registry.dispatch(
-            "exec.run",
+        f.run_as_pin(
             json!({"tool":"slow-digest-tool", "actor":"agent:pin", "tree":"invalid-tree"}),
         ),
     )
@@ -405,7 +413,9 @@ async fn exec_preflight_validates_the_snapshot_that_selected_its_binary() {
 
 #[tokio::test]
 async fn visible_registration_legacy_grant_still_refuses_at_execution_preflight() {
-    let f = Fixture::new();
+    // Every token here is `agent:pin`, the actor the run names, so the run
+    // passes the identity check and is decided by policy.
+    let f = Fixture::build(None, Some("agent:pin"));
     let owner = f.runtime.authorize(Namespace::parse("b").unwrap()).unwrap();
     let caller = f
         .runtime
