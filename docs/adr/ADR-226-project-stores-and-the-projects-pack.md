@@ -45,7 +45,7 @@ Facts at the grounding commit that this record builds on:
 - Proposals: `propose`, `review` and `withdraw` (ADR-046), and atomic change-set apply, `apply_changeset` (ADR-099),
   are kg verbs (`crates/khive-pack-kg/src/handler_defs.rs` lines 169, 1439, 1506, 1538). Repository history is
   digested by `git.digest` and `git.ingest_cursor` (`crates/khive-pack-git/src/vocab.rs` lines 85, 107).
-- The kg note kinds are `observation`, `insight`, `question`, `decision` and `reference`
+- The kg note kinds are `observation`, `insight`, `question`, `decision`, `reference` and `head`
   (`crates/khive-pack-kg/src/vocab.rs` lines 124-130). There is no `friction` kind.
 - No transport dispatches as a verified actor. `dispatch_as` exists (`crates/khive-runtime/src/pack/dispatch.rs`
   line 1451), but on stdio and daemon dispatch the actor is the attribution the caller supplies (ADR-225, Context).
