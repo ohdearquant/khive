@@ -540,7 +540,7 @@ async fn define_names_only_loaded_fields_by_their_canonical_name_and_value_type(
         (
             flow_document("t", ID, "identifier", "ghost field"),
             "unknown_field",
-            "ghost field",
+            "(forms.neighbourhood: no form, field or term is named \"ghost field\")",
         ),
         (
             flow_document("t", ID, "text", ID),
@@ -633,7 +633,10 @@ async fn a_source_order_names_loaded_document_types_and_its_version_holds_one_or
         .refused("operation.define", order(1, json!([A, B])))
         .await;
     assert!(
-        message.contains("unknown_place") && message.contains(B),
+        message.contains("unknown_place")
+            && message.contains(&format!(
+                "(forms.neighbourhood: no document type \"{B}\" is loaded)"
+            )),
         "{message}"
     );
     for (places, what) in [

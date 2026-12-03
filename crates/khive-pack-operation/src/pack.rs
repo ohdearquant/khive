@@ -2496,8 +2496,12 @@ fn outline_items(
     }
 }
 
-/// A field's `forms.neighbourhood` reply, or null when the forms pack holds no field by that
-/// name for the caller.
+/// A field's `forms.neighbourhood` reply, read in `namespace`, or null when the forms pack holds
+/// no form, field or term by that name there. Only the forms pack's own answer for a name it
+/// holds no node of means null, so a field it cannot read is never taken as one no line states;
+/// a reply that is not a field node is an error, and any other refusal of the read (a malformed
+/// namespace, a namespace the caller may not read) is returned as an error naming the field and
+/// the namespace.
 async fn field_lines(
     registry: &VerbRegistry,
     token: &NamespaceToken,
@@ -2513,9 +2517,24 @@ async fn field_lines(
     .await
     {
         Ok(reply) if reply["node"]["type"].as_str() == Some("field") => Ok(reply),
-        Ok(_) | Err(RuntimeError::InvalidInput(_)) => Ok(Value::Null),
+        Ok(reply) => Err(RuntimeError::Internal(format!(
+            "forms.neighbourhood on field \"{field}\" in {namespace} answered a node of type {}",
+            reply["node"]["type"]
+        ))),
+        Err(RuntimeError::InvalidInput(message)) if message == not_named(field.trim()) => {
+            Ok(Value::Null)
+        }
+        Err(RuntimeError::InvalidInput(message)) => Err(RuntimeError::Internal(format!(
+            "forms.neighbourhood refused the read of field \"{field}\" in {namespace}: {message}"
+        ))),
         Err(error) => Err(error),
     }
+}
+
+/// The refusal `forms.neighbourhood` gives when it holds no form, field or term by `name` in
+/// the namespace read (khive-pack-forms `find_node`).
+fn not_named(name: &str) -> String {
+    format!("no form, field or term is named \"{name}\"")
 }
 
 /// The lines a field reply says state the field (ADR-222 A2.8).
@@ -2608,8 +2627,10 @@ async fn read_fields(
         .await
         {
             Ok(reply) => reply,
-            Err(RuntimeError::InvalidInput(_)) => {
-                return Err(unknown("is not a field of this namespace"))
+            Err(RuntimeError::InvalidInput(message)) => {
+                return Err(unknown(&format!(
+                    "is not a field of this namespace (forms.neighbourhood: {message})"
+                )))
             }
             Err(error) => return Err(error),
         };
@@ -2699,8 +2720,10 @@ async fn check_places(
         .await
         {
             Ok(reply) => reply,
-            Err(RuntimeError::InvalidInput(_)) => {
-                return Err(unknown("is not a document type of this namespace"))
+            Err(RuntimeError::InvalidInput(message)) => {
+                return Err(unknown(&format!(
+                    "is not a document type of this namespace (forms.neighbourhood: {message})"
+                )))
             }
             Err(error) => return Err(error),
         };
