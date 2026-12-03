@@ -1,6 +1,6 @@
 # ADR-222: Operation Graph
 
-- **Status:** Proposed
+- **Status:** accepted 2026-12-03
 - **Date:** 2026-11-27
 - **Grounding commit:** `fe344bd5789a84f5255100b494b6b8df103fa814`
 - **Relates to:** [ADR-221](ADR-221-entity-keys-and-aliases.md) (entity keys carry the names of
