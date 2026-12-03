@@ -27,6 +27,175 @@ pub enum RemoteError {
     InvalidResponse,
 }
 
+/// The longest platform message a refusal keeps, in Unicode scalar values (ADR-182 Amendment 30).
+pub const REFUSAL_MESSAGE_LIMIT: usize = 1000;
+
+/// What the platform said when it refused a request (ADR-182 Amendment 30): the HTTP status and
+/// its message, cleaned, redacted and bounded before it leaves the transport. It travels beside
+/// `RemoteError`, which stays as published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiRefusal {
+    pub status: u16,
+    /// None when the body was not JSON or held no message.
+    pub message: Option<String>,
+    /// True when the cleaned message ran past `REFUSAL_MESSAGE_LIMIT` and was cut there.
+    pub message_cut: bool,
+}
+
+/// A platform request that did not succeed: a refusal with what the platform said, or a remote
+/// error as `api` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiFailure {
+    Refused(ApiRefusal),
+    Remote(RemoteError),
+}
+
+impl From<RemoteError> for ApiFailure {
+    fn from(error: RemoteError) -> Self {
+        Self::Remote(error)
+    }
+}
+
+impl From<ApiFailure> for RemoteError {
+    fn from(failure: ApiFailure) -> Self {
+        match failure {
+            ApiFailure::Refused(_) => RemoteError::Refused,
+            ApiFailure::Remote(error) => error,
+        }
+    }
+}
+
+/// Prefixes of the credentials the platform issues. A run of letters, digits and underscores
+/// starting with one is redacted from a refusal's message whatever credential the call used.
+const TOKEN_PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+
+/// The platform's message in a refused response's body: the top-level `message`, then each entry
+/// of `errors` (its own `message`, else its `resource`, `field` and `code`, else the entry when it
+/// is a string). The first entry follows the message after a colon, the rest after semicolons.
+fn refusal_message(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let object = value.as_object()?;
+    let top = object.get("message").and_then(Value::as_str);
+    let entries: Vec<String> = object
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|errors| errors.iter().filter_map(error_entry).collect())
+        .unwrap_or_default();
+    match (top, entries.is_empty()) {
+        (None, true) => None,
+        (Some(top), true) => Some(top.to_string()),
+        (None, false) => Some(entries.join("; ")),
+        (Some(top), false) => Some(format!("{top}: {}", entries.join("; "))),
+    }
+}
+
+fn error_entry(entry: &Value) -> Option<String> {
+    match entry {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(fields) => {
+            if let Some(message) = fields.get("message").and_then(Value::as_str) {
+                return Some(message.to_string());
+            }
+            let parts: Vec<&str> = ["resource", "field", "code"]
+                .iter()
+                .filter_map(|name| fields.get(*name).and_then(Value::as_str))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// Each run of whitespace, line breaks included, becomes one space, and the characters
+/// `git.pr_state` removes from platform text are removed. Accented and Han text is kept whole.
+fn clean_refusal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = true;
+        } else if !crate::remote_handlers::hidden(c) {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+        }
+    }
+    if space {
+        out.push(' ');
+    }
+    out
+}
+
+/// The call's credential, any token in a shape the platform issues and the userinfo of every URL,
+/// each replaced with `[redacted]`. It runs on cleaned text, so a credential split by a character
+/// cleaning removes is whole again when it is matched.
+fn redact_refusal(text: &str, token: &str) -> String {
+    let text = if token.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(token, "[redacted]")
+    };
+    let mut shaped = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some((at, len)) = TOKEN_PREFIXES
+        .iter()
+        .filter_map(|prefix| rest.find(prefix).map(|at| (at, prefix.len())))
+        .min_by_key(|(at, _)| *at)
+    {
+        shaped.push_str(&rest[..at]);
+        shaped.push_str("[redacted]");
+        let tail = &rest[at + len..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    shaped.push_str(rest);
+    let mut out = String::with_capacity(shaped.len());
+    let mut rest = shaped.as_str();
+    while let Some(at) = rest.find("://") {
+        let (scheme, tail) = rest.split_at(at + 3);
+        out.push_str(scheme);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("[redacted]");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A refusal as the transport reports it: the status, and the body's message cleaned, then
+/// redacted, then cut at `REFUSAL_MESSAGE_LIMIT` scalar values.
+fn api_refusal(status: u16, body: &[u8], token: &str) -> ApiRefusal {
+    let message = std::str::from_utf8(body)
+        .ok()
+        .and_then(refusal_message)
+        .map(|text| redact_refusal(&clean_refusal(&text), token));
+    match message {
+        Some(text) if text.chars().count() > REFUSAL_MESSAGE_LIMIT => ApiRefusal {
+            status,
+            message: Some(text.chars().take(REFUSAL_MESSAGE_LIMIT).collect()),
+            message_cut: true,
+        },
+        message => ApiRefusal {
+            status,
+            message,
+            message_cut: false,
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApiRequest {
     pub method: &'static str,
@@ -84,6 +253,11 @@ pub enum Fetched {
 #[async_trait]
 pub trait RemoteTransport: Send + Sync {
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError>;
+    /// `api`, with the status and message of a refusal (ADR-182 Amendment 30). A transport
+    /// without this report refuses exactly as its `api` does, with no record.
+    async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
+        self.api(token, request).await.map_err(ApiFailure::Remote)
+    }
     /// Read the platform's aggregate review decision and the head it describes.
     async fn review_decision(
         &self,
@@ -117,6 +291,19 @@ pub trait RemoteTransport: Send + Sync {
     ) -> Result<Download, RemoteError> {
         let _ = (token, path, limit);
         Err(RemoteError::Unavailable)
+    }
+    /// `download`, with the status and message of a refusal at the redirect or the download
+    /// (ADR-182 Amendment 30). A transport without this report refuses exactly as its `download`
+    /// does, with no record.
+    async fn download_reported(
+        &self,
+        token: &str,
+        path: String,
+        limit: u64,
+    ) -> Result<Download, ApiFailure> {
+        self.download(token, path, limit)
+            .await
+            .map_err(ApiFailure::Remote)
     }
     /// Read the GraphQL `viewer`, the account the credential acts as. An app installation
     /// credential answers here where `GET /user` refuses it. A transport without this read
@@ -339,19 +526,20 @@ fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// A response that is neither the expected success nor a redirect, read as
-/// `parse_api_response` reads one: a spent allowance names itself, a refusal is the platform's,
-/// and anything else is unavailable.
-fn status_failure(status: Option<u16>, headers: &str) -> RemoteError {
+/// `parse_api_response` reads one: a spent allowance names itself, a refusal is the platform's
+/// and keeps its status and message, and anything else is unavailable.
+fn status_failure(status: Option<u16>, headers: &str, body: &[u8], token: &str) -> ApiFailure {
     if matches!(status, Some(403 | 429)) {
         if let Some(reset) = spent_allowance(headers) {
-            return RemoteError::RateLimited { reset };
+            return ApiFailure::Remote(RemoteError::RateLimited { reset });
         }
     }
     // A log the platform no longer keeps answers 410.
-    if matches!(status, Some(400 | 401 | 403 | 404 | 410 | 422)) {
-        RemoteError::Refused
-    } else {
-        RemoteError::Unavailable
+    match status {
+        Some(status @ (400 | 401 | 403 | 404 | 410 | 422)) => {
+            ApiFailure::Refused(api_refusal(status, body, token))
+        }
+        _ => ApiFailure::Remote(RemoteError::Unavailable),
     }
 }
 
@@ -361,11 +549,12 @@ fn parse_download(
     headers: &[u8],
     kept: Vec<u8>,
     total: u64,
-) -> Result<Download, RemoteError> {
+    token: &str,
+) -> Result<Download, ApiFailure> {
     let headers = std::str::from_utf8(headers).map_err(|_| RemoteError::InvalidResponse)?;
     let status = status_code(headers);
     if !success || !status.is_some_and(|status| (200..300).contains(&status)) {
-        return Err(status_failure(status, headers));
+        return Err(status_failure(status, headers, &kept, token));
     }
     Ok(Download { kept, total })
 }
@@ -382,19 +571,19 @@ fn plain(text: &str) -> bool {
 /// The location the platform's reply to the log request redirects to. The platform answers that
 /// request with a redirect to a short-lived location on another host, and the redirect is never
 /// followed by the process that holds the credential.
-fn parse_redirect(success: bool, reply: &[u8]) -> Result<String, RemoteError> {
-    let end = header_end(reply).map_or(reply.len(), |(end, _)| end);
+fn parse_redirect(success: bool, reply: &[u8], token: &str) -> Result<String, ApiFailure> {
+    let (end, start) = header_end(reply).unwrap_or((reply.len(), reply.len()));
     let headers = std::str::from_utf8(&reply[..end]).map_err(|_| RemoteError::InvalidResponse)?;
     if !success {
-        return Err(RemoteError::Unavailable);
+        return Err(RemoteError::Unavailable.into());
     }
     match status_code(headers) {
-        Some(301 | 302 | 303 | 307 | 308) => header_value(headers, "location")
+        Some(301 | 302 | 303 | 307 | 308) => Ok(header_value(headers, "location")
             .filter(|location| location.starts_with("https://") && plain(location))
             .map(str::to_string)
-            .ok_or(RemoteError::InvalidResponse),
-        Some(status) if (200..300).contains(&status) => Err(RemoteError::InvalidResponse),
-        status => Err(status_failure(status, headers)),
+            .ok_or(RemoteError::InvalidResponse)?),
+        Some(status) if (200..300).contains(&status) => Err(RemoteError::InvalidResponse.into()),
+        status => Err(status_failure(status, headers, &reply[start..], token)),
     }
 }
 
@@ -456,6 +645,17 @@ impl GhTransport {
         request: ApiRequest,
         effect: bool,
     ) -> Result<Value, RemoteError> {
+        self.call_api_reported(token, request, effect)
+            .await
+            .map_err(RemoteError::from)
+    }
+
+    async fn call_api_reported(
+        &self,
+        token: &str,
+        request: ApiRequest,
+        effect: bool,
+    ) -> Result<Value, ApiFailure> {
         let dir = tempfile::tempdir().map_err(|_| RemoteError::Unavailable)?;
         let mut command = isolated("gh");
         command
@@ -492,6 +692,11 @@ impl RemoteTransport for GhTransport {
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError> {
         let effect = request.method != "GET";
         self.call_api(token, request, effect).await
+    }
+
+    async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
+        let effect = request.method != "GET";
+        self.call_api_reported(token, request, effect).await
     }
 
     async fn review_decision(
@@ -603,9 +808,20 @@ impl RemoteTransport for GhTransport {
         path: String,
         limit: u64,
     ) -> Result<Download, RemoteError> {
+        self.download_reported(token, path, limit)
+            .await
+            .map_err(RemoteError::from)
+    }
+
+    async fn download_reported(
+        &self,
+        token: &str,
+        path: String,
+        limit: u64,
+    ) -> Result<Download, ApiFailure> {
         let config = curl_config(&format!("{API_ORIGIN}{path}"), Some(token))?;
         let (success, reply) = run(curl(), Some(config.as_bytes().to_vec()), false).await?;
-        let location = parse_redirect(success, &reply)?;
+        let location = parse_redirect(success, &reply, token)?;
         let config = curl_config(&location, None).map_err(|_| RemoteError::InvalidResponse)?;
         let mut command = curl();
         let mut child = khive_runtime::process_retry::spawn_retrying_executable_busy_async(
@@ -631,7 +847,7 @@ impl RemoteTransport for GhTransport {
             .await
             .map_err(|_| RemoteError::Unavailable)?
             .map_err(|_| RemoteError::Unavailable)?;
-        parse_download(success, &headers, kept, total)
+        parse_download(success, &headers, kept, total, token)
     }
 
     async fn fetch(
@@ -965,7 +1181,7 @@ fn parse_api_response(
     bytes: Vec<u8>,
     token: &str,
     effect: bool,
-) -> Result<Value, RemoteError> {
+) -> Result<Value, ApiFailure> {
     let raw = Zeroizing::new(bytes);
     let text = std::str::from_utf8(&raw).map_err(|_| {
         if effect {
@@ -993,20 +1209,18 @@ fn parse_api_response(
         // missing permission and has no reason to stop asking.
         if matches!(status, Some(403 | 429)) {
             if let Some(reset) = spent_allowance(headers) {
-                return Err(RemoteError::RateLimited { reset });
+                return Err(RemoteError::RateLimited { reset }.into());
             }
         }
         // Only explicit platform refusals prove there was no effect. Server or
         // transport failures can follow a committed write.
-        return Err(
-            if matches!(status, Some(400 | 401 | 403 | 404 | 405 | 409 | 422)) {
-                RemoteError::Refused
-            } else if effect {
-                RemoteError::Unknown
-            } else {
-                RemoteError::Unavailable
-            },
-        );
+        return Err(match status {
+            Some(status @ (400 | 401 | 403 | 404 | 405 | 409 | 422)) => {
+                ApiFailure::Refused(api_refusal(status, body.as_bytes(), token))
+            }
+            _ if effect => RemoteError::Unknown.into(),
+            _ => RemoteError::Unavailable.into(),
+        });
     }
     // No native diagnostics are exposed, and echoed token material cannot
     // enter typed results or receipts even when a platform response is hostile.

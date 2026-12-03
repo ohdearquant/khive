@@ -26,7 +26,7 @@ const REVIEW_PAGES: u64 = 10;
 /// library answers only Cc, so the Cf, Zl and Zp code points are listed here as Unicode 15.0
 /// assigns them; a code point a later version adds to those categories passes until the list
 /// is updated.
-pub(super) fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             u32::from(c),
@@ -69,10 +69,11 @@ pub(super) fn clean(value: Option<&Value>, limit: usize, altered: &mut bool) -> 
 }
 
 pub(super) fn refuse(failure: Failure) -> RuntimeError {
-    // A spent allowance is the one refusal whose detail the caller needs: when to ask again.
+    // A spent allowance says when to ask again; a platform refusal names its status and what the
+    // platform said (ADR-182 Amendment 30).
     match (failure.reason, failure.detail) {
-        ("remote_rate_limited", Some(detail)) => {
-            RuntimeError::InvalidInput(format!("remote_rate_limited: {detail}"))
+        (reason @ ("remote_rate_limited" | "remote_refused"), Some(detail)) => {
+            RuntimeError::InvalidInput(format!("{reason}: {detail}"))
         }
         (reason, _) => RuntimeError::InvalidInput(reason.into()),
     }

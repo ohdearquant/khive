@@ -20,6 +20,9 @@ pub(crate) struct Failure {
     pub(crate) reason: &'static str,
     pub(crate) ambiguous: bool,
     pub(crate) detail: Option<String>,
+    /// What the platform said when it refused a request: `{status, message, message_cut}`
+    /// (ADR-182 Amendment 30). A write verb's receipt keeps it unless the refusal is ambiguous.
+    pub(crate) refusal: Option<Value>,
 }
 
 impl Failure {
@@ -28,6 +31,7 @@ impl Failure {
             reason: "invalid_params",
             ambiguous: false,
             detail: Some(detail.into()),
+            refusal: None,
         }
     }
 
@@ -36,6 +40,7 @@ impl Failure {
             reason,
             ambiguous: false,
             detail: None,
+            refusal: None,
         }
     }
 }
@@ -56,6 +61,7 @@ impl From<LocalGitError> for Failure {
             reason: error.code(),
             ambiguous: error.is_ambiguous(),
             detail: None,
+            refusal: None,
         }
     }
 }
@@ -66,6 +72,7 @@ impl From<RuntimeError> for Failure {
             reason: "receipt_storage",
             ambiguous: true,
             detail: None,
+            refusal: None,
         }
     }
 }
@@ -120,6 +127,7 @@ fn path_refusal(reason: &'static str, detail: String) -> Failure {
         reason,
         ambiguous: false,
         detail: Some(detail),
+        refusal: None,
     }
 }
 
@@ -1115,6 +1123,11 @@ impl GitPack {
             }
             Err(failure) => {
                 detail = failure.detail;
+                // A refusal read after the platform may have acted describes the last request,
+                // not the write's outcome, so only an unambiguous one joins the receipt.
+                if let (false, Some(refusal)) = (failure.ambiguous, failure.refusal) {
+                    receipt.result["remote_refusal"] = refusal;
+                }
                 receipt.disposition = if failure.ambiguous {
                     Disposition::Unknown
                 } else {

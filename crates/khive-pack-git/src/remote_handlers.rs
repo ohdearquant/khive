@@ -12,7 +12,9 @@ use crate::local_handlers::{
     checked_policy, denied, gate_reason, oid, optional, required, validate_keys, Failure,
 };
 use crate::receipts::{self, Disposition, Receipt};
-use crate::remote_transport::{ApiRequest, FetchRequest, Fetched, PushRequest, RemoteError};
+use crate::remote_transport::{
+    ApiFailure, ApiRequest, FetchRequest, Fetched, PushRequest, RemoteError,
+};
 use crate::sql::sql;
 use crate::write_argv::{reject_force, validate_ref_name, validate_repo_path};
 use crate::{credentials, local_git, GitPack};
@@ -23,6 +25,36 @@ impl Failure {
             reason,
             ambiguous: true,
             detail: None,
+            refusal: None,
+        }
+    }
+}
+
+impl From<ApiFailure> for Failure {
+    /// A refusal keeps the platform's status and message (ADR-182 Amendment 30): the reply reads
+    /// `status <N>`, then the message, and the record goes to the receipt.
+    fn from(failure: ApiFailure) -> Self {
+        let refusal = match failure {
+            ApiFailure::Remote(error) => return error.into(),
+            ApiFailure::Refused(refusal) => refusal,
+        };
+        let mut detail = format!("status {}", refusal.status);
+        if let Some(message) = &refusal.message {
+            detail.push_str(": ");
+            detail.push_str(message);
+            if refusal.message_cut {
+                detail.push_str(&format!(
+                    " [cut at {} characters]",
+                    crate::remote_transport::REFUSAL_MESSAGE_LIMIT
+                ));
+            }
+        }
+        Self {
+            reason: "remote_refused",
+            ambiguous: false,
+            detail: Some(detail),
+            refusal: Some(json!({"status":refusal.status, "message":refusal.message,
+                "message_cut":refusal.message_cut})),
         }
     }
 }
@@ -35,6 +67,7 @@ impl From<RemoteError> for Failure {
                 reason: "remote_rate_limited",
                 ambiguous: false,
                 detail: reset.map(|at| format!("the allowance returns at epoch second {at}")),
+                refusal: None,
             },
             RemoteError::Unavailable => Self::refused("remote_unavailable"),
             RemoteError::InvalidResponse => Self::refused("remote_response"),
@@ -123,6 +156,7 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
             reason: "force_denied",
             ambiguous: false,
             detail: Some(error.to_string()),
+            refusal: None,
         })?;
     }
     validate_repo_path(Path::new(required(params, "repo")?))
@@ -464,7 +498,7 @@ impl GitPack {
         body: Option<Value>,
     ) -> Result<Value, Failure> {
         self.remote_transport()
-            .api(secret, ApiRequest { method, path, body })
+            .api_reported(secret, ApiRequest { method, path, body })
             .await
             .map_err(Failure::from)
     }
@@ -1249,6 +1283,7 @@ impl GitPack {
 
 #[path = "pr_state.rs"]
 mod pr_state;
+pub(crate) use pr_state::hidden;
 
 #[path = "issue.rs"]
 mod issue;

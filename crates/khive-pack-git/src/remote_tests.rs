@@ -4,7 +4,8 @@
 
 use crate::receipts::{self, Disposition, Receipt};
 use crate::remote_transport::{
-    ApiRequest, Download, FetchRequest, Fetched, PushRequest, RemoteError, RemoteTransport,
+    ApiFailure, ApiRefusal, ApiRequest, Download, FetchRequest, Fetched, PushRequest, RemoteError,
+    RemoteTransport,
 };
 use crate::GitPack;
 use async_trait::async_trait;
@@ -98,6 +99,9 @@ struct State {
     merge_race: Option<String>,
     lost_ack: bool,
     api_failure: bool,
+    /// A refusal the platform gives to a request of this method whose path ends this way, in
+    /// place of answering it.
+    api_refusal: Option<(&'static str, String, ApiRefusal)>,
     rate_limited: Option<u64>,
     malformed_merge_reply: bool,
     patch_reply: Option<Value>,
@@ -243,6 +247,28 @@ impl RemoteTransport for Recording {
         }
         request.remote = self.bare.display().to_string();
         crate::remote_transport::fetch_native(Path::new("git"), None, request, true).await
+    }
+    async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
+        let refused = {
+            let mut s = self.state.lock().unwrap();
+            let refused = s
+                .api_refusal
+                .as_ref()
+                .filter(|(method, suffix, _)| {
+                    *method == request.method && request.path.ends_with(suffix.as_str())
+                })
+                .map(|(_, _, refusal)| refusal.clone());
+            if let Some(refusal) = &refused {
+                s.calls
+                    .push(json!({"method":request.method,"path":request.path,
+                    "refused":refusal.status}));
+            }
+            refused
+        };
+        match refused {
+            Some(refusal) => Err(ApiFailure::Refused(refusal)),
+            None => self.api(token, request).await.map_err(ApiFailure::Remote),
+        }
     }
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError> {
         let mut s = self.state.lock().unwrap();
@@ -713,6 +739,7 @@ impl Fixture {
                 merge_race: None,
                 lost_ack: false,
                 api_failure: false,
+                api_refusal: None,
                 rate_limited: None,
                 malformed_merge_reply: false,
                 patch_reply: None,
@@ -911,3 +938,5 @@ include!("remote_tests/check_log_tests.rs");
 include!("remote_tests/identity_proof_tests.rs");
 
 include!("remote_tests/branch_delete_tests.rs");
+
+include!("remote_tests/refusal_detail_tests.rs");

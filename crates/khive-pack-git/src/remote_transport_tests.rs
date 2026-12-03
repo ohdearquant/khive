@@ -188,6 +188,244 @@ async fn graphql_viewer_read_returns_the_account_and_rejects_partial_errors() {
     }
 }
 
+// The readings as `api`, `download` and the redirect report them to a caller of the published
+// methods: a refusal is `RemoteError::Refused` there, whatever record travels beside it.
+fn parse_api_response(
+    success: bool,
+    bytes: Vec<u8>,
+    token: &str,
+    effect: bool,
+) -> Result<Value, RemoteError> {
+    super::parse_api_response(success, bytes, token, effect).map_err(RemoteError::from)
+}
+fn parse_download(
+    success: bool,
+    headers: &[u8],
+    kept: Vec<u8>,
+    total: u64,
+) -> Result<Download, RemoteError> {
+    super::parse_download(success, headers, kept, total, "secret").map_err(RemoteError::from)
+}
+fn parse_redirect(success: bool, reply: &[u8]) -> Result<String, RemoteError> {
+    super::parse_redirect(success, reply, "secret").map_err(RemoteError::from)
+}
+
+/// The refusal record a response reads as, through the transport's own reading.
+fn refusal(status: &str, body: &str, token: &str) -> ApiRefusal {
+    let response = format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{body}");
+    match super::parse_api_response(false, response.into_bytes(), token, true) {
+        Err(ApiFailure::Refused(refusal)) => refusal,
+        other => panic!("{status} {body}: {other:?}"),
+    }
+}
+
+#[test]
+fn api_refusal_keeps_the_status_and_the_platform_message() {
+    // 161: the message and the entry's own message.
+    assert_eq!(
+        refusal(
+            "422 Unprocessable Entity",
+            r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"A pull request already exists for o:b."}],"documentation_url":"https://docs.example.invalid/x"}"#,
+            "secret"
+        ),
+        ApiRefusal {
+            status: 422,
+            message: Some("Validation Failed: A pull request already exists for o:b.".into()),
+            message_cut: false,
+        }
+    );
+    // 162: an entry without a message, and a string entry.
+    assert_eq!(
+        refusal(
+            "422 Unprocessable Entity",
+            r#"{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","code":"missing_field"}, "second"]}"#,
+            "secret"
+        )
+        .message
+        .as_deref(),
+        Some("Validation Failed: Issue title missing_field; second")
+    );
+    // 171: a head that does not exist reads differently from 161, under the same status.
+    assert_eq!(
+        refusal(
+            "422 Unprocessable Entity",
+            r#"{"message":"Validation Failed","errors":[{"resource":"PullRequest","field":"head","code":"invalid"}]}"#,
+            "secret"
+        ),
+        ApiRefusal {
+            status: 422,
+            message: Some("Validation Failed: PullRequest head invalid".into()),
+            message_cut: false,
+        }
+    );
+    // 172: a credential that cannot reach the repository.
+    assert_eq!(
+        refusal(
+            "403 Forbidden",
+            r#"{"message":"Resource not accessible by integration"}"#,
+            "secret"
+        ),
+        ApiRefusal {
+            status: 403,
+            message: Some("Resource not accessible by integration".into()),
+            message_cut: false,
+        }
+    );
+    // 163: no body, a body that is not JSON, and JSON with neither field give the status alone.
+    for body in [
+        "",
+        "<html>gone</html>",
+        "{\"documentation_url\":\"x\"}",
+        "[1]",
+    ] {
+        assert_eq!(
+            refusal("404 Not Found", body, "secret"),
+            ApiRefusal {
+                status: 404,
+                message: None,
+                message_cut: false,
+            },
+            "{body}"
+        );
+    }
+    for status in [400_u16, 401, 405, 409] {
+        assert_eq!(
+            refusal(&format!("{status} X"), "{}", "secret").status,
+            status
+        );
+    }
+}
+
+#[test]
+fn api_refusal_message_is_cleaned_then_redacted() {
+    let credential = "synthetic-credential-value";
+    let message = |text: &str| {
+        refusal("422 X", &json!({ "message": text }).to_string(), credential)
+            .message
+            .unwrap()
+    };
+    // 164: the credential, a line break, a direction override and a bell.
+    assert_eq!(
+        message(&format!("bad {credential}\nnext\u{202E}line\u{7}  end")),
+        "bad [redacted] nextline end"
+    );
+    let kept = "\u{4E2D}\u{6587} caf\u{E9} na\u{EF}ve";
+    assert_eq!(message(kept), kept);
+    // 168: a credential split by a character cleaning removes is whole again when matched.
+    let (front, back) = credential.split_at(9);
+    assert_eq!(
+        message(&format!("x {front}\u{200B}{back} y")),
+        "x [redacted] y"
+    );
+    // 169: a token in the platform's shape that the call did not use; built from parts.
+    let shaped = format!("{}{}{}", "gh", "p_", "A1b2".repeat(9));
+    assert_eq!(
+        message(&format!("leaked {shaped}, more")),
+        "leaked [redacted], more"
+    );
+    let fine = format!("{}{}{}", "github", "_pat_", "Z9_y8".repeat(8));
+    assert_eq!(message(&format!("({fine})")), "([redacted])");
+    // 170: URL userinfo, with the host and path kept.
+    assert_eq!(
+        message("see https://name:hidden@host.invalid/o/r.git now"),
+        "see https://[redacted]@host.invalid/o/r.git now"
+    );
+    assert_eq!(
+        message("see https://host.invalid/a@b now"),
+        "see https://host.invalid/a@b now"
+    );
+}
+
+#[test]
+fn api_refusal_message_is_cut_by_scalar_values_and_says_so() {
+    let message =
+        |text: String| refusal("422 X", &json!({ "message": text }).to_string(), "secret");
+    // 165
+    let long = message("a".repeat(5_000));
+    assert_eq!(long.message.as_deref(), Some("a".repeat(1_000).as_str()));
+    assert!(long.message_cut);
+    let exact = message("b".repeat(1_000));
+    assert_eq!(exact.message.as_deref(), Some("b".repeat(1_000).as_str()));
+    assert!(!exact.message_cut);
+    let han = message("\u{6F22}".repeat(1_001));
+    assert_eq!(
+        han.message.as_deref(),
+        Some("\u{6F22}".repeat(1_000).as_str())
+    );
+    assert!(han.message_cut);
+}
+
+#[test]
+fn log_refusals_keep_their_status_at_the_redirect_and_the_download() {
+    // 166: a log the platform no longer keeps.
+    assert_eq!(
+        super::parse_redirect(true, b"HTTP/2 410 \r\n\r\n", "secret"),
+        Err(ApiFailure::Refused(ApiRefusal {
+            status: 410,
+            message: None,
+            message_cut: false,
+        }))
+    );
+    assert_eq!(
+        super::parse_redirect(
+            true,
+            b"HTTP/2 404 \r\n\r\n{\"message\":\"Not Found\"}",
+            "secret"
+        ),
+        Err(ApiFailure::Refused(ApiRefusal {
+            status: 404,
+            message: Some("Not Found".into()),
+            message_cut: false,
+        }))
+    );
+    assert_eq!(
+        super::parse_download(
+            false,
+            b"HTTP/2.0 403 Forbidden",
+            b"{\"message\":\"no secret here\"}".to_vec(),
+            28,
+            "secret"
+        ),
+        Err(ApiFailure::Refused(ApiRefusal {
+            status: 403,
+            message: Some("no [redacted] here".into()),
+            message_cut: false,
+        }))
+    );
+}
+
+#[test]
+fn unchanged_answers_carry_no_record() {
+    // 167: a server failure to a write is unknown, to a read unavailable, a spent allowance names
+    // its reset, and none of them is a refusal.
+    let read = |status: &str, headers: &str, effect: bool| {
+        super::parse_api_response(
+            false,
+            format!("HTTP/2.0 {status}\n{headers}\n\n{{}}").into_bytes(),
+            "secret",
+            effect,
+        )
+    };
+    assert_eq!(
+        read("500 X", "A: b", true),
+        Err(ApiFailure::Remote(RemoteError::Unknown))
+    );
+    assert_eq!(
+        read("500 X", "A: b", false),
+        Err(ApiFailure::Remote(RemoteError::Unavailable))
+    );
+    assert_eq!(
+        read(
+            "403 X",
+            "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 9",
+            false
+        ),
+        Err(ApiFailure::Remote(RemoteError::RateLimited {
+            reset: Some(9)
+        }))
+    );
+}
+
 #[test]
 fn api_redacts_json_escaped_credentials_in_keys_and_values() {
     let response = b"HTTP/2.0 200 OK\r\n\r\n{\"s\\u0065cret\": [\"prefix secret suffix\", {\"nested\": \"s\\u0065cret\"}]}";
