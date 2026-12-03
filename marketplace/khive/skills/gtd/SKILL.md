@@ -4,8 +4,9 @@ description: Manage work with the GTD pack — capture tasks, process and triage
 
 # Manage work over GTD
 
-khive GTD has eight verbs: `gtd.assign`, `gtd.next`, `gtd.tasks`, `gtd.transition`,
-`gtd.complete`, the read-only `gtd.census` and `gtd.counts`, and explicit `gtd.repair`. The thing worth learning is the workflow pattern, not the individual verbs.
+khive GTD has nine verbs: `gtd.assign`, `gtd.next`, `gtd.tasks`, `gtd.transition`,
+`gtd.complete`, `gtd.revisit`, the read-only `gtd.census` and `gtd.counts`, and explicit
+`gtd.repair`.
 Per-verb param detail is one call away: `request(ops="gtd.assign(help=true)")`.
 
 Use `gtd.repair` only for explicit historical task corrections after inspecting exact
@@ -13,6 +14,10 @@ source values with `gtd.census(include_candidates=true)`. It previews by default
 `apply=true` writes each accepted row with a mandatory audit record. It does not
 infer timestamp units or replace ordinary lifecycle transitions. See the
 [repair contract](https://github.com/ohdearquant/khive/blob/main/crates/khive-pack-gtd/docs/api/task-repair.md).
+
+Waiting and someday tasks can carry a revisit date. Set it on assignment or transition,
+edit it in place with `gtd.revisit`, and find elapsed dates with `gtd.tasks(revisit_due=true)`.
+The task stays parked until you act.
 
 ## The pattern
 

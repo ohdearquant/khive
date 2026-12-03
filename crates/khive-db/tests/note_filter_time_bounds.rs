@@ -6,7 +6,7 @@ use khive_db::stores::note::SqlNoteStore;
 use khive_storage::note::{FilterOp, Note, NoteFilter, NoteSeekAfter, PropertyFilter};
 use khive_storage::types::{PageRequest, SqlValue};
 use khive_storage::{NoteStore, StorageCapability, StorageError, WriterTaskRequestState};
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 fn setup() -> (Arc<ConnectionPool>, SqlNoteStore) {
@@ -165,6 +165,43 @@ async fn assert_reads(store: &SqlNoteStore, filter: &NoteFilter, want: &[u128]) 
         }
         assert_eq!(keyed_ids, expected(want));
     }
+}
+
+#[tokio::test]
+async fn strict_rfc3339_predicates_agree_across_note_reads_and_match_equal_offset_instants() {
+    let (_pool, store) = setup();
+    let dates = [
+        Some(json!("2026-01-02T14:00:00.123456789+05:30")),
+        Some(json!("2026-01-02T08:30:00.123456790Z")),
+        Some(json!("2026-01-02T08:30:00.123456788Z")),
+        Some(json!("2026-01-02T08:30:00.123456789")),
+        Some(json!("2026-02-30T08:30:00Z")),
+        Some(Value::Null),
+        None,
+        Some(json!(1767342600)),
+        Some(json!(" 2026-01-02T08:30:00Z ")),
+    ];
+    for (offset, date) in dates.into_iter().enumerate() {
+        let mut row = note((offset + 1) as u128, "one", offset as i64, None, false);
+        if let Some(date) = date {
+            row.properties.as_mut().unwrap()["revisit_at"] = date;
+        }
+        store.upsert_note(row).await.unwrap();
+    }
+    let limit = "2026-01-02T08:30:00.123456789Z".parse().unwrap();
+    let mut filter = filter();
+    filter.property_filters.push(PropertyFilter {
+        json_path: "$.revisit_at".into(),
+        op: FilterOp::StrictRfc3339Lte,
+        value: SqlValue::Timestamp(limit),
+    });
+    assert_reads(&store, &filter, &[1, 3]).await;
+    *filter.property_filters.last_mut().unwrap() = PropertyFilter {
+        json_path: "$.revisit_at".into(),
+        op: FilterOp::StrictRfc3339Valid,
+        value: SqlValue::Null,
+    };
+    assert_reads(&store, &filter, &[1, 2, 3]).await;
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! pack-gtd — GTD (Getting Things Done) verb pack for khive.
 //!
-//! Adds the `task` note kind, five task-management verbs, and a read-only
-//! timestamp census plus explicit repairs over the notes substrate.
+//! Adds the `task` note kind, task management and reads, and explicit
+//! timestamp repair over the notes substrate.
 
 mod census;
 mod counts;
@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod hook;
 mod pack;
 mod repair;
+mod revisit;
 pub mod schema;
 pub(crate) mod task_create;
 pub(crate) mod vocab;

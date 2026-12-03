@@ -1141,3 +1141,165 @@ its clamp metadata only reports a requested limit above 200. A full
 `gtd.next` result is not evidence that all actionable candidates were returned.
 Use paged `gtd.tasks` for a task inventory, retaining its different ordering
 and dependency-diagnostic semantics.
+
+## Amendment 9 (2026-11-28): revisit dates for parked tasks (#6697)
+
+**Status**: Accepted 2026-11-28. Issue [#6697](https://github.com/ohdearquant/khive/issues/6697).
+
+The issue asks for revisit dates on assignment and transition, a way to find
+due parked tasks, and counts of parked tasks with and without a date.
+A caller can ask when to reconsider a task in `waiting` or `someday`. Store the
+optional `revisit_at` instant on the task separately from its due date. It has
+no effect on task status or deadlines. A parked task may remain undated.
+
+**Writing a date.** `gtd.assign` accepts `revisit_at` when the initial status
+is parked. `gtd.transition` accepts it on a real transition into either parked
+status. Validate a supplied date before writing, require a timezone-bearing
+RFC 3339 instant, and compare instants in UTC. Persist the date together with
+the task change. Include it in the existing assignment replay comparison.
+An explicit null on a transition between parked states clears the date, as it
+does on `gtd.revisit`.
+Moving between parked statuses preserves the date when the argument is
+omitted. Leaving the parked states clears it in the same write, including on
+completion or cancellation. Supplying a date for an unparked status is an
+input error. The task-kind hook enforces the same parked-state invariant
+where shared creation is supported.
+
+**Editing a parked task.** `gtd.revisit(id, revisit_at, expected_status)`
+sets the date in place. `revisit_at` is required and accepts either an instant
+or an explicit null to clear it. `expected_status` is required and names one
+of the two parked states. Resolve and authorize the task under its usual GTD
+scope. The writer compares the live task with the expected status the caller supplied
+and the revision read when the task was resolved. The caller passes no
+revision. On a match the writer changes only the revisit date. A stale observation,
+a terminal task, or a different status refuses the update. An equal date is
+an idempotent success after the same guard. The receipt identifies the task
+and its resulting date. This edit counts as zero status transitions.
+
+The existing verbs cannot express that write safely. Assignment creates a
+task. Transition to the same status is a read assertion under ADR-099. Adding
+a date mutation to that assertion would make existing atomic plans advance
+the revision at a point where callers rely on a read. A general property
+patch has no required parked-status precondition. The new pack-owned verb
+provides that precondition and gives a Gate policy a distinct operation to
+authorize. The existing atomic verb allowlist continues to govern admission.
+
+A passed revisit date never changes the task's status by itself. The due query
+surfaces it for a caller to act.
+
+**Finding parked tasks.** `gtd.tasks(revisit_due=true)` captures one UTC
+instant per request and selects live parked tasks whose valid date is at or
+before that instant. Apply this condition and the existing visibility,
+assignee, status, and tag filters before ordering, offset, limit and
+continuation. An undated task stays parked until a caller acts. With
+`gtd.counts(include_revisit=true)`, add the counts with and without a usable
+date for each parked status, using the same snapshot and scope as the
+existing status counts. The two buckets sum to the status count. Missing,
+null or malformed legacy values fall in the undated bucket and never match
+the due query. The read leaves their stored properties intact. Existing
+calls with the new read flags omitted retain their current results. The
+optional namespace requirement for a date remains deferred.
+
+**Acceptance.** Exercise assignment and replay, park-to-park preservation,
+departure and completion, set/clear, an intervening status change, an
+unchanged-date retry, an equal deadline with an input UTC offset, legacy
+undated rows, and scoped counts and pagination. Retain the existing atomic
+same-status transition assertion including rollback on a stale snapshot.
+On the reviewed base the eight public GTD verbs become nine and the default
+14-pack MCP surface grows from 173 to 174. When implementing, verify the
+increment against live conformance and update the published counts together.
+
+## Amendment 10 (2026-11-28): committed GTD transition evidence (#6698)
+
+**Status**: Proposed. Issue [#6698](https://github.com/ohdearquant/khive/issues/6698).
+
+Every committed GTD write event (assignment, replay, transition, completion,
+revisit edit, or repair) carries the resolved `task_id` and calling actor.
+Only a real status change contributes the transition status pair.
+A GTD write that changes lifecycle state records the resolved full `task_id`,
+the authenticated calling actor when available, the event link, and the
+actual `from_status` and `to_status` observed by the writer. Evidence for a
+new assignment carries its initial status and omits `from_status`. An
+assignment replay and a same-status assertion produce no lifecycle evidence.
+A historical repair records its own kind, `repair`, and the status facts the
+writer can establish. A date-only edit does not produce a transition.
+
+**Commit boundary.** For a canonical write, capture the typed evidence and a
+stable event link in the same writer transaction as the task mutation. A
+failure rolls back both. For an admitted atomic unit, bind each real change
+to the calling actor and the batch event, distinguishing members by their
+operation position. A rollback, including a later member's refusal, leaves
+no committed evidence for any member. Preserve the existing snapshot guards for operations that touch the same
+task. Each successfully committed member carries its own status evidence in
+operation order.
+
+The core event plane may live on another database. Capture the source
+facts durably with the write and project them only after the commit. Use
+stable event/member identity so a retried projection cannot double count a
+change or lose the link to its batch. A delayed projection is recoverable
+from that committed evidence. A best-effort write to the existing auxiliary
+table alone cannot establish this guarantee. Ordinary refusal and request
+diagnostics remain available according to their existing policies. They do
+not represent a committed lifecycle change.
+Projection between separately placed `packs.gtd` and `packs.brain` files is deferred,
+so both event readers report that placement as uncovered.
+
+**Uncertain settlement and visibility.** When the writer reports that the domain effects are
+unknown, a new GTD write diagnostic records `settlement_unknown` with no status pair or
+transition. It has its own count. For coverage, both unknown settlement and missing
+evidence mean that a committed change has yet to be established. A later read of the
+task cannot distinguish this operation from a concurrent change. When the writer confirms an
+event in a different namespace, the local diagnostic reports only the number of such
+events withheld, including confirmed repair rows committed before a later failure.
+Record that number separately from missing evidence and unknown settlement. It discloses
+neither event identifiers nor a namespace name.
+
+**Reading and grouping.** `brain.event_page` returns the typed facts on
+eligible GTD write events where recorded. Keep evidence scoped to its event
+namespace and to the existing authorized read. Offer an opt-in
+`brain.event_counts` grouping by from-status, to-status and actor, counting
+each committed status change once. Assignments have a distinct absent prior.
+Repairs are excluded from ordinary transition counts. Preserve the present
+time window, sampling, truncation and page-coverage indicators. These counts
+describe observed events in that selection. A workflow's current lifecycle
+rules determine which pairs it can produce.
+
+Historical records retain missing fields. A change with a known status pair
+and no recorded actor goes in the unattributed bucket. A legacy
+event that lacks the evidence to establish a transition must be reported
+as missing transition evidence for that selection. It cannot supply a
+status pair or be counted as a known transition. Readers must not fill
+gaps from a task's current state, its current assignee, or an unlinked
+auxiliary audit row. This extends the event producers described in ADR-022.
+
+**Acceptance.** Cover a canonical assignment and transition to completion,
+two tasks changing within one atomic batch, rollback on the final member,
+idempotent replay, repair exclusion, a no-op, split event-store projection
+retry, and two namespaces with different actors. Pin the distinction
+between an unattributed change and an event with an unknown status pair.
+Compare grouped totals and coverage flags against the same filtered page,
+including a truncated sample and a historical row without typed evidence.
+
+## Amendment 11 (2026-11-28): opt-in task page envelopes (#6695)
+
+**Status**: Accepted 2026-11-28. Issue [#6695](https://github.com/ohdearquant/khive/issues/6695).
+
+Callers can request `paged=true` on either `gtd.tasks` or `gtd.next` to receive
+`{items, has_more, next_offset}` in every presentation. Both accept an `offset` starting
+at zero in this mode. Return at most the effective limit in `items`, including an empty
+array for an empty page. Inspect one additional eligible item to set `has_more`. When a
+next page exists, `next_offset` is the supplied offset plus the number returned. A terminal
+page carries null. Preserve the existing clamp and default-filter notes where applicable.
+On both verbs, offset counts positions in the current order, so a task changed between
+two page calls can repeat or be missed. Without `paged=true`, `gtd.tasks` honors its
+existing offset and `gtd.next` refuses a supplied offset. The envelope carries clamp
+metadata in `requested_limit`, `effective_limit` and `limit_clamped`, and carries the
+existing `gtd.tasks` default-filter explanation in `filter_excluded` and `hint`.
+`gtd.tasks` uses its filtered limit-plus-one read. `gtd.next` takes the lookahead from
+its dependency-filtered, priority-ordered candidates before truncation and retains its
+20,000-candidate refusal. The ordinary paged response performs no count query. On either
+verb, `include_total=true` requires `paged=true` and adds `total`, the number of eligible
+items before offset and limit. Compute it from the same page selection and disclose in help
+that a count can require visiting all matches. Omitting both arguments preserves the
+default response and cost specified in Amendment 8, including the existing `gtd.next`
+behavior described there. A mandatory envelope and always-on total remain an open question.

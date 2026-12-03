@@ -25,6 +25,22 @@ const IGNORE_DEPENDENCIES_PARAM: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
+const PAGED_PARAM: ParamDef = ParamDef {
+    name: "paged",
+    param_type: "boolean",
+    required: false,
+    description: "Return items, has_more and next_offset on every page, including an empty terminal page. next_offset is null at the end. Advance with the same filters and order. Tasks can move between calls.",
+    resolution_mode: IdResolutionMode::NotApplicable,
+};
+
+const INCLUDE_TOTAL_PARAM: ParamDef = ParamDef {
+    name: "include_total",
+    param_type: "boolean",
+    required: false,
+    description: "With paged=true, add the number of eligible tasks before offset and limit from the same selection. Counting can require visiting all matches.",
+    resolution_mode: IdResolutionMode::NotApplicable,
+};
+
 /// GTD opts task notes into `depends_on` between tasks. The base contract keeps
 /// `depends_on` as entity→entity for KG semantics; this rule additively extends
 /// it to task→task so blockers are graph-traversable.
@@ -106,7 +122,7 @@ pub(crate) static GTD_SCHEMA_PLAN_STMTS: [&str; 2] = [
 ///   Directive  — attempts to get hearer to do something
 ///   Assertive  — retrieves/presents state of affairs
 ///   Declaration — changes institutional status by fiat
-pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
+pub(crate) static GTD_HANDLERS: [HandlerDef; 9] = [
     HandlerDef {
         name: "gtd.census",
         description: "Count live task created_at and archived_at values by numeric magnitude in the visible namespaces. Reports null, nonnumeric, zero, 10/13/16-digit magnitude, and other buckets. Magnitude does not establish timestamp units; the raw greater-than count is NOT temporal ordering. Optional candidates expose bounded structural anomalies as exact JSON source text evidence. Read-only: no repair or conversion; candidate output is bounded but may scan the scoped population.",
@@ -161,6 +177,13 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                 param_type: "integer",
                 required: false,
                 description: "Maximum tag rows, default 50, range 1..=200; values outside the range are rejected, not clamped. Only used when tag is given.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "include_revisit",
+                param_type: "boolean",
+                required: false,
+                description: "Add revisit counts with and without a valid date for waiting and someday, using the same snapshot and scope as the status counts.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
         ],
@@ -256,6 +279,13 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
+                name: "revisit_at",
+                param_type: "string",
+                required: false,
+                description: "A timezone-bearing RFC 3339 revisit instant for a task assigned to waiting or someday. It is stored separately from due.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
                 name: "depends_on",
                 param_type: "array of uuid",
                 required: false,
@@ -294,6 +324,8 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
+            PAGED_PARAM,
+            INCLUDE_TOTAL_PARAM,
             ParamDef {
                 name: "fields",
                 param_type: "array of string",
@@ -309,7 +341,7 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                 description: "Maximum tasks to return (default 10). A `limit` above 200 is \
                               capped to 200; when that happens the response becomes an \
                               object carrying `requested_limit`, `effective_limit`, and \
-                              `limit_clamped: true` instead of the usual bare task array.",
+                              `limit_clamped: true`. With paged=true the same clamp report is included alongside the page fields.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -324,6 +356,13 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                 param_type: "boolean",
                 required: false,
                 description: "Include status=next/active tasks that are blocked. Returned tasks carry actionable, dependency_state, and blocked_by diagnostics (default false).",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "offset",
+                param_type: "integer",
+                required: false,
+                description: "Starting position (default 0) in the priority-ordered eligible tasks. Requires paged=true. Pass the preceding page's next_offset.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
         ],
@@ -378,12 +417,14 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                        exist; the response carries `filter_excluded` when the default filter \
                        is the reason the result is empty. Inspect legacy records \
                        through list(kind=\"task\"); they are not silently rewritten. \
-                       If more matching tasks exist, returns {tasks: [...], has_more: true}; \
+                       Without paged=true, if more matching tasks exist, returns {tasks: [...], has_more: true}; \
                        exhausted pages retain their existing array or metadata-object shape. \
                        Continuation includes blocked and broken tasks, not only actionable work.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
+            PAGED_PARAM,
+            INCLUDE_TOTAL_PARAM,
             ParamDef {
                 name: "fields",
                 param_type: "array of string",
@@ -451,7 +492,7 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                               200; when that happens the response becomes an object \
                               carrying `requested_limit`, `effective_limit`, and \
                               `limit_clamped: true` (including a `filter_excluded`/`hint` object). \
-                              Independently, any page with more matching rows returns an object \
+                              Without paged=true, a page with more matching rows returns an object \
                               with `tasks` and `has_more: true`, even at or below 200. \
                               No `has_more` field means no further match in that page's query snapshot.",
                 resolution_mode: IdResolutionMode::NotApplicable,
@@ -468,6 +509,13 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                 param_type: "boolean",
                 required: false,
                 description: "Return only id, title, status, priority, assignee, tags, updated_at, and description_length in UTF-8 bytes. Defaults to false. Filters, ordering, and pagination are unchanged.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "revisit_due",
+                param_type: "boolean",
+                required: false,
+                description: "Select only waiting and someday tasks with a valid revisit date at or before the request's UTC instant. Combines with other filters before pagination.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
         ],
@@ -518,7 +566,43 @@ pub(crate) static GTD_HANDLERS: [HandlerDef; 8] = [
                               reply carries the task's version after the call.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
+            ParamDef {
+                name: "revisit_at",
+                param_type: "JSON value",
+                required: false,
+                description: "Set a timezone-bearing RFC 3339 date on a real transition into waiting or someday, or pass null to clear it. Omission preserves the date between parked statuses. Leaving them clears it. Use gtd.revisit to edit without a status change.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
             IGNORE_DEPENDENCIES_PARAM,
+        ],
+    },
+    HandlerDef {
+        name: "gtd.revisit",
+        description: "Set or clear the revisit date of a waiting or someday task in its current status. The writer checks the expected status and resolved revision. An equal date succeeds without a mutation.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Declaration,
+        params: &[
+            ParamDef {
+                name: "id",
+                param_type: "uuid",
+                required: true,
+                description: "Full UUID or unique 8+ hex prefix of a task. By-ID resolution is namespace-agnostic.",
+                resolution_mode: IdResolutionMode::UnscopedById,
+            },
+            ParamDef {
+                name: "revisit_at",
+                param_type: "JSON value",
+                required: true,
+                description: "A timezone-bearing RFC 3339 instant, or null to clear the date.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "expected_status",
+                param_type: "string",
+                required: true,
+                description: "The task's existing parked status, waiting or someday.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
         ],
     },
 ];

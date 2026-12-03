@@ -1,10 +1,11 @@
 # Optional event-count cross
 
 `brain.event_counts(group_by=["verb","actor"], since=..., until=...)` adds
-`counts_by_verb_and_actor`, a nested `{verb: {actor: count}}` map. Only that
-ordered pair is accepted. Omission or null emits no cross; a requested empty
-window emits `{}`. Reversed, duplicate or other dimensions, unknown names,
-wrong lengths and non-array values are invalid.
+`counts_by_verb_and_actor`, a nested `{verb: {actor: count}}` map in that
+dimension order. Omission or null emits no grouping, and an empty window
+for the verb-and-actor view emits `{}`. The supported ordered arrays are
+`["verb","actor"]` and `["from_status","to_status","actor"]`. Reversed, repeated,
+unknown, or other dimensions, wrong lengths, and non-array values are invalid.
 
 The outer key is the event verb. Inner actor keys follow `counts_by_actor`:
 default caller scope coalesces its permitted historical aliases, while explicit
@@ -56,6 +57,30 @@ An older version-6 client still imposes its fixed 10-second page timeout, even
 against an updated daemon. The page deadline change therefore requires updating
 the caller. Page/window/frame caps, admission waits and settlement bounds remain
 independent limits.
+
+## GTD lifecycle groups
+
+`group_by=["from_status","to_status","actor"]` returns
+`counts_by_transition_and_actor`, an array of rows with those three fields and
+`count`. A new assignment has `from_status: null` and an initial `to_status`.
+A known change with no recorded actor has `actor: null`. Each committed
+status change contributes once from its typed event. Replays, same-status
+assertions, date-only edits and repairs add zero transitions.
+
+`missing_transition_evidence` reports the count of selected historical GTD
+audit rows with unknown commit and transition facts. The reader leaves the
+status pair unknown for these rows. A confirmed denial before the handler
+does not contribute. Request diagnostics that link to committed evidence do
+not count a second time. `settlement_unknown_count` counts current diagnostics
+where a writer could not confirm settlement. Missing evidence and unknown
+settlement both leave a committed change unestablished.
+`withheld_gtd_write_event_count` separately counts confirmed events outside the
+diagnostic namespace. Those diagnostics retain no foreign event IDs or
+namespace names. When truncated, all GTD grouping keys use the `_page_scoped`
+suffix and describe the fetched event sample.
+
+`scope.gtd_write_coverage: "uncovered_separate_gtd_store"` means the loaded GTD
+pack writes to a separate store outside the authorized Brain reader's coverage.
 
 ## Failed audit classes
 

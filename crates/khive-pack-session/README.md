@@ -13,7 +13,8 @@ over the notes substrate (ADR-083).
 - `session.list(limit?, offset?, provider?, agent_id?, since?)` — browse
   stored sessions, newest first. `agent_id` matches the legacy
   `properties.agent_id` field and `since` is an inclusive RFC 3339 creation
-  timestamp. Summaries omit `content`.
+  timestamp. The top-level `sessions` array is empty when no records match.
+  Summaries omit `content`.
 - `session.resume(id)` — fetch one session's full content by full UUID or
   8+ hex short prefix.
 - `session.export(id, format?)` — serialize a session as `json` (default) or

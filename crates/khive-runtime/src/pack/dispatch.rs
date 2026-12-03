@@ -7,6 +7,9 @@ use khive_types::{EventKind, EventOutcome, Namespace, Visibility};
 use serde_json::Value;
 
 use crate::error::{AuditObligationFailure, DispatchError, RuntimeError};
+use crate::gtd_audit::{
+    capture_dispatch_evidence, is_gtd_write_verb, GtdDispatchCapture, DIAGNOSTIC_KEY,
+};
 use crate::runtime::NamespaceToken;
 
 use super::audit::{
@@ -1083,20 +1086,28 @@ impl VerbRegistry {
                 let capture_recall_hook = verb == "memory.recall"
                     && self.dispatch_hook.is_some()
                     && params.get("fields").is_some_and(|fields| !fields.is_null());
-                let ((mut result, recall_evidence), search_arms) = crate::search_audit::capture(
+                let ((result, recall_evidence), search_arms) = crate::search_audit::capture(
                     verb == "search",
                     crate::recall_hook::capture(capture_recall_hook, async {
-                        match definition {
-                            Ok(Some(definition)) => {
-                                pack.dispatch_mounted(&definition, verb, params, self, &token)
-                                    .await
+                        let handler = async {
+                            match definition {
+                                Ok(Some(definition)) => {
+                                    pack.dispatch_mounted(&definition, verb, params, self, &token)
+                                        .await
+                                }
+                                Ok(None) => pack.dispatch(verb, params, self, &token).await,
+                                Err(error) => Err(error),
                             }
-                            Ok(None) => pack.dispatch(verb, params, self, &token).await,
-                            Err(error) => Err(error),
+                        };
+                        if pack.name() == "gtd" && is_gtd_write_verb(verb) {
+                            capture_dispatch_evidence(handler).await
+                        } else {
+                            (handler.await, GtdDispatchCapture::default())
                         }
                     }),
                 )
                 .await;
+                let (mut result, gtd_evidence) = result;
                 let domain_succeeded = result.is_ok();
                 let dispatch_us = dispatch_start.elapsed().as_micros() as i64;
 
@@ -1304,6 +1315,12 @@ impl VerbRegistry {
                                         &mut storage_event,
                                         error.audit_error_class(),
                                     );
+                                }
+                                if let Some(diagnostic) =
+                                    gtd_evidence.diagnostic(&gate_req.namespace)
+                                {
+                                    storage_event.payload[DIAGNOSTIC_KEY] =
+                                        serde_json::json!(diagnostic);
                                 }
                                 if let Some(metadata) = &mounted_audit {
                                     storage_event.payload["mounted_tool"] = metadata.clone();

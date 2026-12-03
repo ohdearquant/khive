@@ -823,3 +823,15 @@ two `annotates` edges to A, a note that annotates only B, and a note whose only
   less the fixture's message notes.
 - Every existing grouped event count test passes unchanged, and the `count` verb help
   describes both substrates.
+
+## Amendment: committed GTD write evidence (2026-11-28, #6698)
+
+**Status: Proposed (2026-11-28).**
+
+Committed GTD writes carry typed evidence as specified by [ADR-019 Amendment 10][gtd-write-evidence].
+The earlier statement about missing task IDs and prior and new statuses describes rows written before that amendment.
+The rule above that the reader does not reconstruct those fields from current task state or join an unlinked lifecycle
+table stands unchanged.
+ADR-019 Amendment 10 supplies the GTD success-audit enrichment deferred in the event-page decision above.
+
+[gtd-write-evidence]: ADR-019-gtd-pack.md#amendment-10-2026-11-28-committed-gtd-transition-evidence-6698

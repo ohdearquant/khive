@@ -256,9 +256,13 @@ pub enum VerbPresentationPolicy {
     /// Preserve `created_at` and `updated_at` strings on immediate `results`
     /// array members in Agent mode.
     StreamBatchReceipts,
+    /// Preserve required root fields of an opted-in GTD page in Agent mode.
+    GtdTaskPage,
     /// Preserve the root agenda continuation and empty event array in Agent mode.
     /// Event rows retain the ordinary metadata transform.
     AgendaContinuation,
+    /// Keep the root sessions array on an empty session list in Agent mode.
+    SessionList,
     /// Compact direct recall rows in Agent presentation while retaining the
     /// full canonical response for chains and Verbose/Human presentation.
     RecallCompact,
@@ -290,7 +294,9 @@ impl HandlerDef {
             | "schema" => VerbPresentationPolicy::AlwaysVerbose,
             "stream.append" => VerbPresentationPolicy::StreamAppendReceipt,
             "stream.batch" => VerbPresentationPolicy::StreamBatchReceipts,
+            "gtd.tasks" | "gtd.next" => VerbPresentationPolicy::GtdTaskPage,
             "schedule.agenda" => VerbPresentationPolicy::AgendaContinuation,
+            "session.list" => VerbPresentationPolicy::SessionList,
             "memory.recall" => VerbPresentationPolicy::RecallCompact,
             _ => VerbPresentationPolicy::Standard,
         }

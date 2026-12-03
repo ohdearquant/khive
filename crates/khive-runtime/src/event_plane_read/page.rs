@@ -78,11 +78,19 @@ impl KhiveRuntime {
                 },
             )
             .await?;
-        event_page_json(result)
+        event_page_json_with_coverage(result, self.gtd_event_coverage_gap)
     }
 }
 
+#[cfg(test)]
 pub(super) fn event_page_json(result: EventReadPageResult) -> RuntimeResult<Value> {
+    event_page_json_with_coverage(result, false)
+}
+
+fn event_page_json_with_coverage(
+    result: EventReadPageResult,
+    gtd_event_coverage_gap: bool,
+) -> RuntimeResult<Value> {
     let single_row = match (result.events.as_slice(), result.single_row_cursor) {
         ([event], Some(cursor)) => Some((event.id, cursor)),
         _ => None,
@@ -96,7 +104,7 @@ pub(super) fn event_page_json(result: EventReadPageResult) -> RuntimeResult<Valu
         value["created_at"] = json!(micros_to_iso(created_at));
         events.push(value);
     }
-    let value = json!({
+    let mut value = json!({
         "count": events.len(),
         "events": events,
         "has_more": result.has_more,
@@ -106,6 +114,9 @@ pub(super) fn event_page_json(result: EventReadPageResult) -> RuntimeResult<Valu
         "scope": { "namespaces": result.namespaces },
         "consistency": "live_ordered_window",
     });
+    if gtd_event_coverage_gap {
+        value["scope"]["gtd_write_coverage"] = json!(crate::gtd_audit::GTD_COVERAGE_GAP);
+    }
     let encoded = serde_json::to_vec(&value).map_err(|_| {
         RuntimeError::InvalidInput("event page response serialization failed".into())
     })?;

@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Waiting and someday tasks accept a revisit date. Use `gtd.revisit` to edit it in place,
+  `gtd.tasks(revisit_due=true)` to find elapsed dates, and
+  `gtd.counts(include_revisit=true)` to count dated and undated parked tasks (#6697).
+- `gtd.tasks` and `gtd.next` accept `paged=true` for an explicit page envelope
+  with a continuation offset. A separate `include_total=true` adds a count (#6695).
+- Committed GTD writes record task, actor, and lifecycle facts in `payload.gtd_write`.
+  Request audit rows carry `payload.gtd_write_diagnostic`, including links to committed
+  events and evidence of unknown settlement or withheld events. In `brain.event_counts`,
+  `group_by=["from_status","to_status","actor"]` returns `counts_by_transition_and_actor`,
+  `missing_transition_evidence`, `settlement_unknown_count`, and
+  `withheld_gtd_write_event_count`. The counts and event page report
+  `scope.gtd_write_coverage` when GTD writes to a separate store (#6698).
+- `khive-runtime` adds public `note_write::GtdAssignment` and
+  `KhiveRuntime::create_gtd_assignment` for writing a task with its event. The doc-hidden public
+  `KhiveRuntime::mark_gtd_event_coverage_gap` and `gtd_audit` module support pack
+  and server integration (#6698).
 - `fusion_strategy` in a new `[memory]` config section sets the strategy `memory.recall` uses when a
   request names none: `rrf`, `weighted`, `union`, `vector_only` or `keyword_only`. A request naming
   its own strategy, or passing a whole `config`, still decides its own recall, and brain tuning keeps
@@ -766,6 +782,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `session.list` retains `sessions: []` on empty pages in Agent presentation (#6696).
 - A routed computer call that fails before connecting (a name that does not resolve, a refused
   connection, a failed TLS handshake) is reported as not sent, and a computer that answers a
   request with JSON that is not a JSON-RPC message is refused as an unusable answer that may have
