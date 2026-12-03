@@ -54,8 +54,10 @@ decision that changes a proposal's status is refused.
    Decision 8 can rely on the value alone.
 3. **The proposal records whether its proposer was verified.** `ProposalCreatedPayload` gains
    `proposer_verified: bool`, written on every proposal with the setting on or off. The open-proposal projection
-   (`proposals_open`) gains the column `proposer_verified INTEGER NOT NULL DEFAULT 0`, written from the payload when
-   the row is inserted. A stored event without the field reads as `false`, and a row written before the column existed
+   (`proposals_open`) gains the column `proposer_verified INTEGER NOT NULL DEFAULT 0`, written when the row is
+   inserted. The insert computes it from the call's own token, never from a value the caller supplies: `1` only when
+   `verified_actor()` is `Some` and equals the stored proposer. This holds for the public `on_proposal_created` as well
+   as for `propose`. A stored event without the field reads as `false`, and a row written before the column existed
    carries `0`.
 4. **With it on, every decision that changes a proposal needs a verified actor.** `review` with decision `approve`,
    `reject` or `request_changes`, and `withdraw`, refuse a caller whose `verified_actor()` is `None` with
@@ -68,10 +70,11 @@ decision that changes a proposal's status is refused.
    is. `reject` and `request_changes` of such a proposal stay allowed to a verified reviewer, and `withdraw` stays
    allowed to its proposer under the rule in Decision 4. So a proposal made before the setting was turned on can
    still be cleared: an `open` one by a verified reviewer's `reject`, and an `open` or `approved` one by its proposer's
-   `withdraw`. No other actor can withdraw it. Each of these is a decision under Decision 4, so it needs a transport
-   that supplies verified actors, as every decision does while the setting is on. An `approved` row whose proposer
-   never calls as a verified actor stays `approved`, and under Decision 8 it is never applied while the setting is
-   on.
+   `withdraw`. No other actor can withdraw it. For a row whose `proposer_verified` is `0` the stored proposer is an
+   attributed name, and `withdraw` matches the caller's verified id against that name alone. Each of these is a
+   decision under Decision 4, so it needs a transport that supplies verified actors, as every decision does while
+   the setting is on. An `approved` row whose proposer never calls as a verified actor stays `approved`, and under
+   Decision 8 it is never applied while the setting is on.
 6. **Self-approval compares verified identities, with no exemption.** With the setting on, an `approve` whose verified
    reviewer equals the stored proposer is refused, `local` included. With it off, today's check and its `local`
    exemption stand.
@@ -80,8 +83,11 @@ decision that changes a proposal's status is refused.
    attributed one. A stored event without the field reads as `false`. The projection gains the column
    `approval_verified INTEGER NOT NULL DEFAULT 0`. Each statement that moves a proposal to `approved` on a review
    (`proposals_update_pending_review_status`, and `proposals_update_review_status` behind the public
-   `on_proposal_reviewed`) writes the approving review's `reviewer_verified` there in the same statement. A row
-   approved before the column existed carries `0`.
+   `on_proposal_reviewed`) writes it in the same statement, computed from the call's own token: `1` only when
+   `verified_actor()` is `Some` and equals the payload's reviewer, `0` otherwise. The payload's `reviewer_verified`
+   is not trusted. `reviewed_and_emit` and `on_proposal_reviewed` are public and take a payload the caller builds, so
+   each refuses with `invalid_input`, before anything is written, a payload whose `reviewer_verified` differs from
+   the value its token gives. A row approved before the column existed carries `0`.
 8. **With it on, apply needs both values true.** The apply worker reads `proposer_verified` and `approval_verified`
    with the row it already reads (`proposals_read_projection`). With the setting on, a row whose status is `approved`
    and whose `proposer_verified` or `approval_verified` is `0` is not applied: before the pre-apply claim the worker
@@ -90,10 +96,10 @@ decision that changes a proposal's status is refused.
    setting off, apply is unchanged. The setting is read by the process that applies, so this guarantee covers applies
    made by a process with the setting on, and no other: a process with it off that opens the same store approves and
    applies as it does today (see Consequences). With the setting on, Decisions 4 and 5 already make every new
-   approval carry both values true, so this check refuses only rows approved before the setting was turned on, or
-   before the columns existed. At the grounding commit such a row can still be `approved` after the switch: the only
-   production call to
-   `maybe_apply_with_report` is inside the approving `review` (`crates/khive-pack-kg/src/handlers/proposal.rs`, line
+   approval carry both values true, so this check refuses only rows approved before the setting was turned on, by a
+   process with the setting off, or before the columns existed. At the grounding commit such a row can still be
+   `approved` after the switch: the only production call to `maybe_apply_with_report` is inside the approving
+   `review` (`crates/khive-pack-kg/src/handlers/proposal.rs`, line
    465), and an apply that fails leaves the row `approved` (the pre-commit refusals in
    `crates/khive-pack-kg/src/apply_worker/worker.rs`, lines 175 to 233, and the return from `applying` at line 297).
    No production code applies that row again today, because `review` refuses a proposal that is already `approved`
@@ -105,7 +111,7 @@ decision that changes a proposal's status is refused.
    public and called only from tests; `proposals_revert_to_approved`, which returns a row from `applying` after a
    failed apply and leaves both columns as they were; and the namespace move (`crates/khive-db/src/namespace_move.rs`),
    which rewrites only the `namespace` column. None of them can raise either column to `1` without a verified
-   decision.
+   decision, because Decisions 3 and 7 compute both values from the call's token.
 
 ## Consequences
 
@@ -113,8 +119,9 @@ decision that changes a proposal's status is refused.
   transport this repository ships. Turning it on there refuses every proposal and every decision that changes a
   proposal's status, and each refusal names the setting; a `comment` is still accepted.
 - Turning the setting on does not change the status of a proposal already `approved`, and such a proposal does not
-  apply while the setting is on unless both of its values are true. Every row approved through ordinary dispatch, and
-  every row written before the columns existed, is refused at apply and stays `approved`; its proposer can withdraw
+  apply while the setting is on unless both of its values are true. Such a row whose apply did not complete, if it
+  was approved through ordinary dispatch or written before the columns existed, is refused at apply and stays
+  `approved`; its proposer can withdraw
   it, as a verified actor, through a transport that supplies verified actors. An `open` proposal made before the
   setting was turned on cannot be approved afterwards; it can be rejected, sent back with `request_changes`, or
   withdrawn by its proposer.
@@ -154,7 +161,8 @@ Each arm names its must-fail control, stated before the run.
    `proposal_created` event without `proposer_verified` reads as `false`.
 8. Approved before the switch. With the setting off, a proposal by `agent:a` that creates one entity is approved by
    `agent:b` through ordinary dispatch with `max_new_entries` 0, so its apply is refused before commit and it stays
-   `approved`. With the setting on, the apply worker is called on it directly: it writes a `ProposalApplied` event
+   `approved`. With the setting on, the apply worker is called on it directly with no cap (`max_new_entries` `None`,
+   here and in every direct call of this arm): it writes a `ProposalApplied` event
    with result `Failed` naming `review_requires_verified_actor`, the status stays `approved`, and the entity does not
    exist. A second proposal by verified `gateway:a`, approved through `dispatch_as` by verified `gateway:b` with the
    setting off and left `approved` the same way, is applied when the worker is called with the setting on. A row
@@ -170,3 +178,8 @@ Each arm names its must-fail control, stated before the run.
     `gateway:b` with `reviewer_verified: true`, and the row's `approval_verified` is `1`. Neither `agent:x` nor
     `agent:y` appears in the events or the row. Control: store the parameters' `actor` in place of the token's; the
     arm goes red.
+11. Caller-built payload. Through the public `on_proposal_reviewed` with an unverified token, an `approve` payload
+    whose `reviewer_verified` is `true` is refused with `invalid_input`, and the row keeps its status and an
+    `approval_verified` of `0`; `reviewed_and_emit` refuses it the same way. With a token verified as the payload's
+    reviewer, the same payload is accepted and the row reads `1`. Control: copy the payload's value into the column;
+    the first call is accepted and the arm goes red.
