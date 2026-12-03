@@ -42,7 +42,8 @@ Changes to command, arguments or environment names require restarting serving ru
 
 Every call refreshes the published catalog and checks its pinned definition and current
 generation before forwarding. A changed or missing definition returns `tool_error`
-with `reason = "catalog_drift"`. Foreign errors, deadline expiry and malformed results
+with `reason = "catalog_drift"`; a refresh that fails returns the refresh's own class and
+reason. Foreign errors, deadline expiry and malformed results
 return `tool_error`, `tool_timeout` and `tool_malformed` respectively, in the normal
 KhiveError operation envelope. The details name the mount, the reason and `sent`, which is
 `true` once the request was written to the source. JSON frames are bounded to 4 MiB: an

@@ -1216,7 +1216,9 @@ such as a single call.
     `invalid_response` or `response_too_large` (a reply that is oversized or does not parse). An end before the
     send records `failed`: `mount_down`, a timeout that expired while the call was still queued, and
     `request_too_large`. A refusal by the pin check (`catalog_drift`) also comes before the send, and records
-    `refused` (item 9), with its receipt id in the error's details (item 11). Any other end after the send records
+    `refused` (item 9), with its receipt id in the error's details (item 11). A catalog refresh that fails
+    before the pin check keeps the refresh's own class and reason (`transport_closed` when the server's output
+    closes, for one) and records `failed`. Any other end after the send records
     `failed`, which says only that the server answered with an error; it says nothing about what the server did
     before answering. The use is spent either way. For `unknown`, the caller gets the mount's error with
     `outcome: "unknown"`, and, when a counted grant allowed the call, the grant id and `uses_left` in its details,

@@ -286,14 +286,6 @@ impl Fixture {
         for _ in 0..20 {
             let error = self.tool_call(tool, json!({})).await.unwrap_err();
             seen.push(rendered(&error));
-            // A catalog refresh that fails while the server goes down is the
-            // pin check's `catalog_drift`, a refusal with its receipt.
-            if let RuntimeError::RefusedWithReceipt(refused) = error.refusal_source() {
-                assert_eq!(refused.reason, "catalog_drift", "{error}");
-                assert_eq!(refused.detail["sent"], false, "{error}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                continue;
-            }
             details = error_details(&error);
             assert!(details.get("outcome").is_none(), "{details}");
             assert_eq!(details["sent"], "false", "{details}");
@@ -549,6 +541,51 @@ async fn a_pin_refusal_is_refused_and_returned_with_its_receipt() {
     assert_eq!(payload["error_class"], "tool_error", "{payload}");
     assert_eq!(payload["error_reason"], "catalog_drift", "{payload}");
     assert_eq!(payload["target_verb"], "demo.A", "{payload}");
+}
+
+#[tokio::test]
+async fn a_server_that_dies_during_the_catalog_refresh_is_failed_with_its_own_reason() {
+    let f = Fixture::new(3_000).await;
+    f.register("A", "mcp:demo", "write").await;
+    f.grant("A", 3).await;
+
+    // Control: the call runs while the server answers its catalog refresh.
+    f.tool_call("A", json!({}))
+        .await
+        .expect("the pinned tool runs");
+    let before = calls(&f.path);
+    assert_eq!(before, 1);
+
+    // The server exits while it answers the next refresh, before the call is
+    // written to it.
+    let mut state = read_state(&f.path);
+    state["exit_once_during_catalog"] = json!(true);
+    write_state(&f.path, &state);
+
+    let error = f.tool_call("A", json!({})).await.unwrap_err();
+    assert!(
+        !matches!(error.refusal_source(), RuntimeError::RefusedWithReceipt(_)),
+        "a server that stopped answering is not a pin refusal: {error:?}"
+    );
+    let details = error_details(&error);
+    assert_eq!(details["class"], "tool_error", "{details}");
+    assert_eq!(details["reason"], "transport_closed", "{details}");
+    assert_eq!(details["sent"], "false", "{details}");
+    assert!(details.get("outcome").is_none(), "{details}");
+    assert_eq!(calls(&f.path), before, "nothing reached the server");
+
+    let records = f.records().await;
+    assert!(
+        records.iter().any(|record| record[0] == "A"
+            && record[1] == "failed"
+            && record[2] == "tool_error"
+            && record[3] == "transport_closed"),
+        "{records:?}"
+    );
+    assert!(
+        records.iter().all(|record| record[3] != "catalog_drift"),
+        "{records:?}"
+    );
 }
 
 #[tokio::test]

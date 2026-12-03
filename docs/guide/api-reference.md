@@ -4092,7 +4092,8 @@ refuses with the decision object and that event's id, and nothing runs. An argum
   the call, `grant_id` and `uses_left`, and the call is recorded as `unknown`. A call the mount
   refuses before the send because it cannot confirm the tool against its pinned catalog entry is
   refused with the mount's class and `catalog_drift`, recorded as `refused`, and its error carries
-  `receipt_id`. Every other end is recorded as `failed`; after the send, `failed` means the server
+  `receipt_id`. A catalog refresh that fails before that check keeps its own class and reason. Every
+  other end is recorded as `failed`; after the send, `failed` means the server
   answered with an error and says nothing about what it did before answering. `tool.call` never
   retries.
 - An `exec:` row is refused with `use_exec_run` (run it with `exec.run`), any other source with

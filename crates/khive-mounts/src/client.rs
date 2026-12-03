@@ -341,10 +341,9 @@ impl Connection {
         if !catalog::validates(&definition.input_schema, &arguments) {
             return Err(Failure::error("invalid_arguments"));
         }
-        let published = self.catalog().await.map_err(|mut error| {
-            error.reason = "catalog_drift";
-            error
-        })?;
+        // A refresh that fails keeps its own error: `catalog_drift` names a
+        // changed or missing definition, not a server that could not answer.
+        let published = self.catalog().await?;
         let mut selected = config.clone();
         selected.tools.retain(|tool| tool.name == definition.name);
         // A newly pinned identifier may be added by the operator without restarting this client.
