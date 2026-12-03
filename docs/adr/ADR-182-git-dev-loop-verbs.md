@@ -2038,3 +2038,92 @@ Acceptance arms added:
 160. An issue the platform counts 5 comments on, whose listing holds 3, returns the 3 in one page
      with `comments_next` null and `comments_truncated` true. The call from 3 returns none, with
      the same two values.
+
+## Amendment 30 (2026-12-03): what a refused platform request said
+
+**Status**: Proposed (2026-12-03). The ADR's Accepted status and every amendment above stand unchanged.
+
+### The gap
+
+Every pull request and issue verb reads a 400, 401, 403, 404, 405, 409 or 422 answer from the
+platform's API as `remote_refused`, and drops the answer. A caller gets the same words for a missing
+permission, a pull request that already exists for the branch, a title the platform will not accept
+and a repository that is gone, and cannot tell them apart without reading the platform some other
+way. Amendment 26 reports what a refused push said; this amendment does the same for the platform's
+API. It changes no classification: which answers are refusals, and which are `remote_unknown`,
+`remote_unavailable` or `remote_rate_limited`, stays as it is.
+
+### A30.1 What is kept
+
+1. **The status.** A refusal of an API request keeps the HTTP status it came with. A `git.check_log`
+   refusal at the redirect or the download keeps its status the same way.
+2. **The platform's message.** When the body is a JSON object, the message is its top-level
+   `message` string followed by each entry of `errors`: the entry's own `message` string, or for an
+   entry without one its `resource`, `field` and `code` strings joined by spaces, or the entry itself
+   when it is a string. The top-level message and the first entry are joined by a colon and a
+   space, entries by a semicolon and a space. A body that is not JSON, or holds none of these, gives no message, and the status stands
+   alone. `documentation_url` and every other field are not kept.
+3. **Cleaned before it is returned or stored.** Every occurrence of the credential the call used is
+   replaced with `[redacted]` before the text leaves the transport. Then each run of whitespace, line breaks included, becomes one space,
+   and the characters Amendment 15 removes from platform text (categories Cc, Cf, Zl and Zp) are
+   removed. Accented and Han text is kept whole.
+4. **Bounded, and the bound is reported.** At most 1,000 characters of the cleaned message are kept.
+   `message_cut` is true when more remained, so a cut message never reads as the whole of what the
+   platform said.
+
+### A30.2 Where it goes
+
+1. **The reply.** The error stays `remote_refused` with `domain_disposition: "not_committed"`, and its
+   text gains `status <N>` and, when there is one, the message:
+   `remote_refused: status 422: Validation Failed: A pull request already exists for owner:branch.`
+   The read verbs (`git.pr_state`, `git.issue`, the two listings and `git.check_log`) answer the same
+   way. A cut message ends with `[cut at 1000 characters]`.
+2. **The receipt.** A write verb's receipt keeps its reason `remote_refused` and its result gains
+   `remote_refusal`: `{status, message, message_cut}`, beside any field the verb had already put
+   there. `message` is null when the platform gave none. Read verbs write no receipt and gain none.
+   Amendment 26 keeps a push's status line out of the receipt because a porcelain line can carry a
+   remote URL with its userinfo; an API refusal's message is the platform's description of the
+   refusal, already cleaned, and the receipt is where an owner reads why a call failed after its
+   reply is gone.
+3. **Not after an effect.** A refusal read after the platform may already have acted leaves the
+   receipt unknown, as today, with no `remote_refusal`: the message would describe the last request,
+   not the outcome of the write.
+4. **Not in logs or audit rows.** The audit row and the logs carry the reason as they do now.
+5. **The type stays as published.** `RemoteError` keeps its variants and stays `Copy`, as Amendment 26
+   requires. The status and message travel beside it, through transport methods added with default
+   bodies that report no record, so a transport written against the published trait keeps compiling
+   and its refusals read exactly as before.
+
+### A30.3 What this does not do
+
+It does not change which answers count as refusals, retry a refused request, follow
+`documentation_url`, or widen who may read a receipt. A refused push stays under Amendment 26.
+
+### Acceptance
+
+161. **Message.** `git.pr_open` answered 422 with
+     `{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"A pull request already exists for o:b."}]}`
+     returns `remote_refused: status 422: Validation Failed: A pull request already exists for o:b.`
+     The receipt is `not_committed` with reason `remote_refused` and `remote_refusal`
+     `{status: 422, message: "Validation Failed: A pull request already exists for o:b.", message_cut: false}`.
+162. **An entry without its own message.** `{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","code":"missing_field"}, "second"]}`
+     gives `Validation Failed: Issue title missing_field; second`.
+163. **Status alone.** A 404 with an empty body, and one with a body that is not JSON, each return
+     `remote_refused: status 404`, with `message` null in the receipt.
+164. **Cleaning.** A message holding the call's credential, a line break, U+202E and a bell character
+     returns `[redacted]` where the credential was, one space for the break, and neither hidden
+     character; a message in Han characters with accented Latin comes back unchanged.
+165. **Bound.** A message of 5,000 characters returns its first 1,000 with `message_cut` true and the
+     reply's `[cut at 1000 characters]`; one of exactly 1,000 comes back whole with `message_cut`
+     false.
+166. **Reads.** `git.pr_state` on a pull request the platform answers 404 with
+     `{"message":"Not Found"}` returns `remote_refused: status 404: Not Found`, and `git.check_log`
+     on a log the platform answers 410 returns `remote_refused: status 410`.
+167. **Unchanged answers.** A 500 to a write stays `remote_unknown`, to a read `remote_unavailable`, a
+     spent allowance stays `remote_rate_limited` with its reset, and none of them carries a status or
+     a `remote_refusal`. A transport that implements only the published methods still refuses
+     `remote_refused` with no status and no record.
+
+Mutation expectations, stated before running: dropping the redaction turns 164 red; dropping the
+record from the receipt turns 161's receipt half red while its reply half stays green; reading the
+status from the wrong header line turns 161, 163 and 166 red.
