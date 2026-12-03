@@ -286,7 +286,7 @@ fn outcomes(stdout: &str) -> BTreeMap<String, String> {
 /// `/usr/bin/perl` with the same arguments, and prints both outcomes of
 /// each. Every case its control performed must be refused in the run. A raw
 /// socket the control could not create is recorded as unavailable to an
-/// unprivileged daemon; any other control failure is the case not run, and
+/// unprivileged daemon, and the run must be refused it too; any other control failure is the case not run, and
 /// fails the arm unless `unrun_allowed` is set, in which case it is printed
 /// and the caller judges what ran. A case the control did not report at all
 /// always fails. Cases whose label starts with one of `recorded` are printed
@@ -328,6 +328,9 @@ async fn refused_in_an_honoured_run(
                 }
             } else if before == "socket-refused" && label.starts_with("raw") {
                 eprintln!("{arm} {label}: unavailable to an unprivileged daemon");
+                if !after.ends_with("refused") {
+                    failures.push(format!("{label}: unavailable unsandboxed, run {after}"));
+                }
             } else if unrun_allowed && before != "missing" {
                 eprintln!("{arm} {label}: not run, control {before}");
             } else {
