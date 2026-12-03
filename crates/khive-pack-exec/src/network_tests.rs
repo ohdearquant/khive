@@ -384,6 +384,36 @@ async fn a_granted_named_run_on_a_listed_build_goes_on_to_the_tree() {
     assert_eq!(f.reads(), [1, 1, 1]);
 }
 
+/// Arm 61: a stored `executable_digest` changed through storage from one
+/// digest to another, under an active grant, ends that grant. `tool.check`
+/// answers the default, and a run is refused as asked from default before
+/// the file is read. A grant that outlived the change would let the run go
+/// on to compare the file with the new digest.
+#[tokio::test]
+async fn a_digest_changed_under_an_active_grant_ends_that_grant() {
+    let f = granted(on()).await;
+    let check = json!({ "tool": TOOL, "actor": AGENT });
+    let before = f.ok_as(Some(OWNER), "tool.check", check.clone()).await;
+    assert_eq!(before["decision"], "allow", "{before}");
+    assert_eq!(before["source"], "grant", "{before}");
+    let other = blake3::hash(b"another executable").to_hex().to_string();
+    assert_ne!(other, file_digest());
+    f.declare(Some(json!("outbound")), Some(json!(other))).await;
+
+    let after = f.ok_as(Some(OWNER), "tool.check", check).await;
+    assert_eq!(after["decision"], "ask", "{after}");
+    assert_eq!(after["source"], "default", "{after}");
+    let error = f.run(Some(AGENT), AGENT).await;
+    assert!(error.contains("= ask from default"), "{error}");
+    assert!(!error.contains("network_"), "{error}");
+    assert_eq!(f.digests.load(SeqCst), 0, "{error}");
+    assert!(!f.root.exists(), "{error}");
+    let receipt = f.receipt(AGENT).await;
+    assert_eq!(receipt["denied"], true, "{receipt}");
+    assert_eq!(receipt["decision"]["decision"], "ask", "{receipt}");
+    assert_eq!(receipt["decision"]["source"], "default", "{receipt}");
+}
+
 /// Arm 60, run half: with the setting off the row is refused naming the
 /// setting, before the build is read.
 #[tokio::test]

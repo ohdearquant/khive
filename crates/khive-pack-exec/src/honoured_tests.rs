@@ -503,3 +503,7 @@ async fn a_run_without_network_is_refused_a_connection() {
     assert_eq!(receipt["sandbox"]["network_declared"], false, "{receipt}");
     assert_eq!(receipt["sandbox"]["network_honoured"], false, "{receipt}");
 }
+
+#[cfg(target_os = "macos")]
+#[path = "reach_tests.rs"]
+mod reach_tests;

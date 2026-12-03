@@ -370,6 +370,28 @@ fn only_a_plain_path_on_the_root_snapshot_runs_in_place() {
     }
 }
 
+/// On the Data volume: the directory that holds every home directory, and
+/// `/usr/local` where the host has it, do not run in place. Each exists and
+/// is no link, so only the mount check can refuse it. Inside an exec run
+/// `/Users` is unreadable, so the hosted macOS job is its acceptance.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_path_on_the_data_volume_does_not_run_in_place() {
+    use super::super::staging::on_root_snapshot;
+    let mut data_volume = vec!["/Users"];
+    if Path::new("/usr/local").exists() {
+        data_volume.push("/usr/local");
+    } else {
+        eprintln!("no /usr/local on this host");
+    }
+    for path in data_volume {
+        let metadata =
+            std::fs::symlink_metadata(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert!(!metadata.file_type().is_symlink(), "{path} is a link");
+        assert!(!on_root_snapshot(path), "{path:?}");
+    }
+}
+
 /// A file on the root snapshot is digested at its path and no staging
 /// directory is made; a symbolic link to it from outside the snapshot is
 /// staged from the file it resolves to.
