@@ -239,3 +239,158 @@ async fn error_count_keys_are_absent_without_failed_audits() {
     assert_eq!(historical["unclassified_error_count"], 1);
     assert_eq!(historical["total"], 3);
 }
+
+fn verb_audit(verb: &str, outcome: EventOutcome, class: Option<&str>, at: i64) -> Event {
+    let payload = class.map_or_else(|| json!({}), |class| json!({"error_class": class}));
+    let mut event = audit(outcome, payload, at);
+    event.verb = verb.into();
+    event
+}
+
+async fn seed_two_verbs(runtime: &KhiveRuntime) {
+    for (i, (verb, outcome, class)) in [
+        ("search", EventOutcome::Error, Some("invalid_params")),
+        ("search", EventOutcome::Denied, Some("internal")),
+        ("search", EventOutcome::Success, None),
+        ("recall", EventOutcome::Error, Some("storage")),
+        ("recall", EventOutcome::Error, Some("invalid_params")),
+        ("recall", EventOutcome::Success, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        seed(runtime, verb_audit(verb, outcome, class, SINCE + i as i64)).await;
+    }
+    let mut non_audit = verb_audit("search", EventOutcome::Success, None, SINCE + 10);
+    non_audit.kind = EventKind::SearchExecuted;
+    seed(runtime, non_audit).await;
+}
+
+#[tokio::test]
+async fn verb_filter_scopes_error_classes_and_totals_to_the_named_verbs() {
+    let (runtime, registry) = fixture();
+    seed_two_verbs(&runtime).await;
+    for exhaustive in [false, true] {
+        let mut args = window();
+        args["kind"] = json!("audit");
+        args["exhaustive"] = json!(exhaustive);
+        args["verb"] = json!("search");
+        let search = registry
+            .dispatch("brain.event_counts", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(search["verb"], "search");
+        assert_eq!(
+            search["counts_by_error_class"],
+            json!({"invalid_params": 1, "internal": 1})
+        );
+        assert_eq!(search["counts_by_verb"], json!({"search": 3}));
+        assert_eq!(search["window_event_total"], 3);
+        assert_eq!(search["total"], 3);
+        assert_eq!(search["truncated"], false);
+
+        args["verb"] = json!(["search", "recall", "search"]);
+        let both = registry
+            .dispatch("brain.event_counts", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(both["verb"], json!(["search", "recall", "search"]));
+        assert_eq!(
+            both["counts_by_error_class"],
+            json!({"invalid_params": 2, "internal": 1, "storage": 1})
+        );
+        assert_eq!(both["window_event_total"], 6);
+
+        args["verb"] = json!("no.such_verb");
+        let none = registry.dispatch("brain.event_counts", args).await.unwrap();
+        assert_eq!(none["window_event_total"], 0);
+        assert_eq!(none["total"], 0);
+        assert!(none.get("counts_by_error_class").is_none(), "{none}");
+    }
+
+    // Without `kind`, the verb filter still reaches both halves of the
+    // audit/non-audit split.
+    let mut args = window();
+    args["verb"] = json!("search");
+    let all_kinds = registry.dispatch("brain.event_counts", args).await.unwrap();
+    assert_eq!(
+        all_kinds["counts_by_kind"],
+        json!({"audit": 3, "search_executed": 1})
+    );
+    assert_eq!(all_kinds["window_event_total"], 4);
+
+    // Absent and null both leave the window unfiltered.
+    for verb in [None, Some(Value::Null)] {
+        let mut args = window();
+        if let Some(verb) = verb {
+            args["verb"] = verb;
+        }
+        let unfiltered = registry.dispatch("brain.event_counts", args).await.unwrap();
+        assert_eq!(unfiltered["window_event_total"], 7);
+        assert_eq!(unfiltered["verb"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn verb_filter_keeps_page_scoped_names_when_truncated() {
+    use crate::event_counts_grouping::EventCountsAccumulator;
+    use crate::handlers::fetch_event_counts_window;
+    use khive_storage::event::EventFilter;
+
+    let (runtime, _) = fixture();
+    seed_two_verbs(&runtime).await;
+    let store = runtime.backend().events_for_namespace("local").unwrap();
+    let filter = EventFilter {
+        kinds: vec![EventKind::Audit],
+        verbs: vec!["search".into()],
+        after: Some(SINCE - 1),
+        before: Some(UNTIL),
+        ..EventFilter::default()
+    };
+    let (items, total, truncated) = fetch_event_counts_window(store.as_ref(), &filter, false, 2)
+        .await
+        .unwrap();
+    assert_eq!((items.len(), total, truncated), (2, 3, true));
+    assert!(items.iter().all(|event| event.verb == "search"));
+    let mut counts = EventCountsAccumulator::new(None, None);
+    for event in &items {
+        counts.observe(event);
+    }
+    let mut result = json!({"window_event_total": total, "truncated": truncated});
+    counts.add_to_result(&mut result, truncated);
+    assert!(result.get("counts_by_error_class").is_none(), "{result}");
+    assert!(result.get("unclassified_error_count").is_none(), "{result}");
+    assert!(
+        result.get("counts_by_error_class_page_scoped").is_some(),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn verb_filter_refuses_malformed_values_without_echoing_them() {
+    let (_, registry) = fixture();
+    for verb in [
+        json!([]),
+        json!(""),
+        json!("   "),
+        json!([""]),
+        json!(7),
+        json!(true),
+        json!({"name": "search"}),
+        json!(["search", 1]),
+        json!(["search", null]),
+    ] {
+        let mut args = window();
+        args["verb"] = verb.clone();
+        let error = registry
+            .dispatch("brain.event_counts", args)
+            .await
+            .expect_err("malformed verb must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("invalid `verb`: expected one verb name or a non-empty array"),
+            "{verb}: {message}"
+        );
+        assert!(!message.contains("name\": \"search"), "{verb}: {message}");
+    }
+}

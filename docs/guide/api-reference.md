@@ -1968,15 +1968,16 @@ zero-filled, when no event in the window carries `cost_unit`. Events without a `
 `truncated` is `true`, these sums are computed over the fetched page only, same as the other
 `counts_by_*` fields.
 
-| Param        | Type   | Required | Notes                                                                                                                                                                                                                                                                                                                                      |
-| ------------ | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `since`      | string | yes      | Window start, ISO-8601/RFC-3339 datetime. Inclusive.                                                                                                                                                                                                                                                                                       |
-| `until`      | string | no       | Window end, ISO-8601/RFC-3339 datetime. Exclusive. Defaults to now.                                                                                                                                                                                                                                                                        |
-| `actor`      | string | no       | Defaults to the authorized caller. A filter prefixed with `actor:`, `anonymous:`, or `agent:` matches a stored label exactly. Self access compares kind and id; foreign access checks the raw id for `actor:` and the full label for other reserved kinds against the caller's visible set. Other filters match bare and canonical labels. |
-| `all_actors` | bool   | no       | Default false. True requests all actors and requires the caller's exact actor id in the serving runtime's `[brain] fleet_readers`. Cannot be combined with an explicit `actor`.                                                                                                                                                            |
-| `kind`       | string | no       | Filter to a single EventKind (e.g. `"recall_executed"`). Omit for all.                                                                                                                                                                                                                                                                     |
-| `group_by`   | array  | no       | Only `["verb", "actor"]`, in that order. Omission or null adds no cross; duplicates, reversed/other pairs and unknown dimensions are rejected.                                                                                                                                                                                             |
-| `exhaustive` | bool   | no       | Default false. Use the existing full-window cursor walk; windows above 2,000,000 events are refused. The live view is best-effort, not a transactional snapshot.                                                                                                                                                                           |
+| Param        | Type                       | Required | Notes                                                                                                                                                                                                                                                                                                                                      |
+| ------------ | -------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `since`      | string                     | yes      | Window start, ISO-8601/RFC-3339 datetime. Inclusive.                                                                                                                                                                                                                                                                                       |
+| `until`      | string                     | no       | Window end, ISO-8601/RFC-3339 datetime. Exclusive. Defaults to now.                                                                                                                                                                                                                                                                        |
+| `actor`      | string                     | no       | Defaults to the authorized caller. A filter prefixed with `actor:`, `anonymous:`, or `agent:` matches a stored label exactly. Self access compares kind and id; foreign access checks the raw id for `actor:` and the full label for other reserved kinds against the caller's visible set. Other filters match bare and canonical labels. |
+| `all_actors` | bool                       | no       | Default false. True requests all actors and requires the caller's exact actor id in the serving runtime's `[brain] fleet_readers`. Cannot be combined with an explicit `actor`.                                                                                                                                                            |
+| `kind`       | string                     | no       | Filter to a single EventKind (e.g. `"recall_executed"`). Omit for all.                                                                                                                                                                                                                                                                     |
+| `verb`       | string or array of strings | no       | Filter to one verb name (e.g. `"search"`) or a non-empty array of names, matched exactly against each row's stored verb. A name no row carries counts zero rather than being refused. Omit for all verbs.                                                                                                                                  |
+| `group_by`   | array                      | no       | Only `["verb", "actor"]`, in that order. Omission or null adds no cross; duplicates, reversed/other pairs and unknown dimensions are rejected.                                                                                                                                                                                             |
+| `exhaustive` | bool                       | no       | Default false. Use the existing full-window cursor walk; windows above 2,000,000 events are refused. The live view is best-effort, not a transactional snapshot.                                                                                                                                                                           |
 
 ```
 request(ops="brain.event_counts(since=\"2026-07-01T00:00:00Z\")")
@@ -2039,6 +2040,15 @@ best-effort live-window caveat. `window_event_total` remains independently read.
 
 ```text
 request(ops='brain.event_counts(since="2026-09-01T00:00:00Z", until="2026-09-02T00:00:00Z", kind="audit", group_by=["verb","actor"], exhaustive=true)')
+```
+
+Optional `verb` is applied in the query beside `kind` and `actor`, before the
+window cap, so `window_event_total`, every `counts_by_*` map and
+`counts_by_error_class` describe the named verbs alone. The result echoes `verb`
+as it echoes `kind`. The failure classes of one verb then take one call:
+
+```text
+request(ops='brain.event_counts(since="2026-09-01T00:00:00Z", until="2026-09-02T00:00:00Z", kind="audit", verb="search", exhaustive=true)')
 ```
 
 ### `brain.event_page` — Assertive

@@ -28,6 +28,33 @@ pub(super) fn parse_event_kind(raw: &str) -> Result<khive_types::EventKind, Runt
     })
 }
 
+/// Parse `brain.event_counts`' optional `verb` filter: one verb name, or a
+/// non-empty array of names. Absent or null means no verb restriction. A name
+/// no stored row carries is not refused; it matches nothing, as an unused kind
+/// does. Repeated names collapse to one. The refusal never echoes the value.
+pub(super) fn parse_verb_filter(raw: Option<&Value>) -> Result<Vec<String>, RuntimeError> {
+    const SHAPE: &str = "invalid `verb`: expected one verb name or a non-empty array of verb \
+                         names, e.g. \"search\" or [\"search\", \"recall\"]";
+    let names: Vec<&Value> = match raw {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) if !items.is_empty() => items.iter().collect(),
+        Some(single @ Value::String(_)) => vec![single],
+        Some(_) => return Err(RuntimeError::InvalidInput(SHAPE.to_string())),
+    };
+    let mut verbs: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        match name.as_str() {
+            Some(verb) if !verb.trim().is_empty() => {
+                if !verbs.iter().any(|seen| seen == verb) {
+                    verbs.push(verb.to_string());
+                }
+            }
+            _ => return Err(RuntimeError::InvalidInput(SHAPE.to_string())),
+        }
+    }
+    Ok(verbs)
+}
+
 /// Parse an ISO-8601/RFC-3339 datetime string into a microsecond epoch,
 /// naming the offending field/value in the error rather than a bare parse
 /// failure (`brain.event_counts`, ADR-103 Stage 1).
