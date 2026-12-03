@@ -32,7 +32,7 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use super::computer_http::{BoundedHttpClient, NotJsonRpc, ResponseTooLarge};
+use super::computer_http::{BoundedHttpClient, EventRefusal, NotJsonRpc, ResponseTooLarge};
 use super::computer_routing::{HomeOutcome, COMPUTER_PROTOCOL};
 
 /// Failure kind for a computer that cannot be reached or did not answer.
@@ -118,6 +118,25 @@ type Classifier = fn(&(dyn StdError + 'static)) -> TransportFailure;
 pub(super) struct Connection {
     service: RunningService<RoleClient, ()>,
     classify: Classifier,
+    /// Where the transport's client keeps an event it refused for size, when
+    /// it is the bounded client of `computer_http`.
+    event_refusal: Option<EventRefusal>,
+}
+
+impl Connection {
+    fn with_event_refusal(mut self, record: EventRefusal) -> Self {
+        self.event_refusal = Some(record);
+        self
+    }
+
+    /// The event the transport's client refused for size, if it refused one.
+    fn refused_event(&self) -> Option<ResponseTooLarge> {
+        let record = self.event_refusal.as_ref()?;
+        let refused = record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refused.clone()
+    }
 }
 
 /// Initializes an MCP client session over `transport`.
@@ -128,6 +147,7 @@ pub(super) async fn connect_transport<C: StreamableHttpClient>(
     Ok(Connection {
         service,
         classify: classify::<C>,
+        event_refusal: None,
     })
 }
 
@@ -206,10 +226,12 @@ impl Connector for HttpConnector {
         transport: StreamableHttpClientTransportConfig,
     ) -> Result<Connection, String> {
         let client = BoundedHttpClient::new()?;
+        let record = client.event_refusal();
         connect_transport(StreamableHttpClientTransport::with_client(
             client, transport,
         ))
         .await
+        .map(|connection| connection.with_event_refusal(record))
     }
 }
 
@@ -486,6 +508,29 @@ impl ComputerClient {
             ),
             drop_session,
         };
+        // rmcp ends the transport when an event stream fails, so a call whose
+        // event was refused for size sees the transport close, or waits out
+        // its timeout. It is told which bound stopped the read.
+        let stream_failed = !matches!(
+            &answer,
+            Ok(Ok(_) | Err(ServiceError::TransportSend(_) | ServiceError::McpError(_)))
+        );
+        if let Some(refused) = stream_failed
+            .then(|| session.connection.refused_event())
+            .flatten()
+        {
+            return CallOutcome::Failed {
+                failure: failure(
+                    COMPUTER_PROTOCOL,
+                    format!(
+                        "computer {} {refused}; the request may have run",
+                        self.label
+                    ),
+                    DomainDisposition::Unknown,
+                ),
+                drop_session: true,
+            };
+        }
         match answer {
             Err(_) => unreachable(
                 format!(

@@ -220,6 +220,11 @@ async fn server_info_advertises_request_tool_only() {
     let server = make_server();
     let info = server.get_info();
     assert_eq!(info.server_info.name, "khive-mcp");
+    // rmcp refuses tools/list for a server that declares no tools.
+    assert!(
+        info.capabilities.tools.is_some(),
+        "the server must declare tools so tools/list is answered"
+    );
     let instructions = info.instructions.unwrap_or_default();
     assert!(
         instructions.contains("request-only"),

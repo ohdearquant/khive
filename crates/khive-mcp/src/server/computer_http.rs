@@ -17,6 +17,11 @@
 //! A successful `application/json` answer to a request that is not a JSON-RPC
 //! message is refused at once with [`NotJsonRpc`], since no answer to the
 //! request will follow it.
+//!
+//! rmcp ends the transport when an event stream fails, so a call whose event
+//! was refused learns only that the transport closed. The client keeps the
+//! first event it refused in [`EventRefusal`], which the call reads to say
+//! which bound stopped the read.
 #![cfg(unix)]
 
 use std::borrow::Cow;
@@ -132,10 +137,15 @@ fn http_error(error: reqwest::Error) -> ClientError {
     StreamableHttpError::Client(BoundedHttpError::Http(error))
 }
 
+/// The first event a [`BoundedHttpClient`] refused for size, shared by its
+/// clones.
+pub(super) type EventRefusal = Arc<std::sync::Mutex<Option<ResponseTooLarge>>>;
+
 /// The streamable HTTP client of the computer bridge.
 #[derive(Clone)]
 pub(super) struct BoundedHttpClient {
     http: reqwest::Client,
+    event_refusal: EventRefusal,
 }
 
 impl BoundedHttpClient {
@@ -146,8 +156,16 @@ impl BoundedHttpClient {
             .pool_max_idle_per_host(0)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map(|http| Self { http })
+            .map(|http| Self {
+                http,
+                event_refusal: EventRefusal::default(),
+            })
             .map_err(|error| format!("the HTTP client could not be built: {error}"))
+    }
+
+    /// Where this client keeps the first event it refused for size.
+    pub(super) fn event_refusal(&self) -> EventRefusal {
+        Arc::clone(&self.event_refusal)
     }
 }
 
@@ -256,23 +274,32 @@ impl EventBound {
     }
 }
 
-/// The events of `response`, each refused once it passes [`MAX_EVENT`].
-fn bounded_events(response: Response) -> BoxStream<'static, Result<Sse, SseError>> {
+/// The events of `response`, each refused once it passes [`MAX_EVENT`]. A
+/// refusal is also kept in `refused` unless an earlier one is there.
+fn bounded_events(
+    response: Response,
+    refused: EventRefusal,
+) -> BoxStream<'static, Result<Sse, SseError>> {
     let status = response.status().as_u16();
     let bytes = stream::try_unfold(
-        (response, EventBound::default()),
-        move |(mut response, mut bound)| async move {
+        (response, EventBound::default(), refused),
+        move |(mut response, mut bound, refused)| async move {
             let Some(chunk) = response.chunk().await.map_err(BoundedHttpError::Http)? else {
                 return Ok(None);
             };
             if !bound.admit(&chunk) {
-                return Err(BoundedHttpError::TooLarge(ResponseTooLarge {
+                let refusal = ResponseTooLarge {
                     kind: BodyKind::Event,
                     limit: MAX_EVENT,
                     status,
-                }));
+                };
+                refused
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert_with(|| refusal.clone());
+                return Err(BoundedHttpError::TooLarge(refusal));
             }
-            Ok(Some((chunk, (response, bound))))
+            Ok(Some((chunk, (response, bound, refused))))
         },
     );
     SseStream::from_bytes_stream(bytes).boxed()
@@ -351,7 +378,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         }
         if is(content_type.as_deref(), EVENT_STREAM_MIME_TYPE) {
             return Ok(StreamableHttpPostResponse::Sse(
-                bounded_events(response),
+                bounded_events(response, self.event_refusal()),
                 session_id,
             ));
         }
@@ -441,12 +468,14 @@ impl StreamableHttpClient for BoundedHttpClient {
         {
             return Err(StreamableHttpError::UnexpectedContentType(content_type));
         }
-        Ok(bounded_events(response))
+        Ok(bounded_events(response, self.event_refusal()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use futures::StreamExt;
     use reqwest::header::CONTENT_TYPE;
     use rmcp::transport::streamable_http_client::StreamableHttpError;
@@ -454,7 +483,7 @@ mod tests {
 
     use super::{
         bounded_events, read_bounded, BodyKind, BoundedHttpError, ClientError, EventBound,
-        ResponseTooLarge, MAX_ERROR_BODY, MAX_EVENT, MAX_JSON_BODY,
+        EventRefusal, ResponseTooLarge, MAX_ERROR_BODY, MAX_EVENT, MAX_JSON_BODY,
     };
 
     fn response(status: u16, content_type: &str, body: Vec<u8>) -> reqwest::Response {
@@ -527,7 +556,8 @@ mod tests {
     async fn an_event_at_its_bound_is_parsed() {
         // "data: " is six bytes of the event.
         let at = response(200, "text/event-stream", event(MAX_EVENT - 6));
-        let mut events = bounded_events(at);
+        let refused = EventRefusal::default();
+        let mut events = bounded_events(at, Arc::clone(&refused));
         let first = events
             .next()
             .await
@@ -535,12 +565,14 @@ mod tests {
             .expect("an event at the bound is parsed");
         assert_eq!(first.data.map(|data| data.len()), Some(MAX_EVENT - 6));
         assert!(events.next().await.is_none());
+        assert_eq!(*refused.lock().expect("the record"), None);
     }
 
     #[tokio::test]
     async fn an_event_past_its_bound_ends_the_stream_with_the_refusal() {
         let over = response(200, "text/event-stream", event(MAX_EVENT - 5));
-        let mut events = bounded_events(over);
+        let refused = EventRefusal::default();
+        let mut events = bounded_events(over, Arc::clone(&refused));
         let Some(Err(error)) = events.next().await else {
             panic!("an event past the bound was read");
         };
@@ -555,6 +587,15 @@ mod tests {
             _ => panic!("not a refusal for size: {inner}"),
         }
         assert!(events.next().await.is_none(), "the stream ends");
+        // The call reads the refusal here once rmcp has closed the transport.
+        assert_eq!(
+            *refused.lock().expect("the record"),
+            Some(ResponseTooLarge {
+                kind: BodyKind::Event,
+                limit: MAX_EVENT,
+                status: 200,
+            })
+        );
     }
 
     #[test]
