@@ -112,6 +112,8 @@ This avoids a breaking change to `EventFilter` (which is a public storage type) 
 feature that personal-deployment volumes will rarely stress. When volume justifies
 index-backed filtering, `EventFilter` can be extended under a semver bump.
 
+*Superseded 2026-12-03 by the note under Tests; the paragraph stays for the record.*
+
 **Namespace isolation.** The handler always forces the caller's namespace into the
 filter; the wire-level `namespace` parameter (if any) is dropped before reaching the
 storage layer. Callers cannot enumerate events from foreign namespaces — this matches
@@ -573,7 +575,22 @@ impl KhiveRuntime {
 | `create(kind="event", ...)`                             | Returns `InvalidParams` error                                                             |
 | `update(id=<event_uuid>, ...)`                          | Returns `InvalidParams("immutable")` error after resolution, before patch                 |
 | `delete(id=<event_uuid>)`                               | Returns `InvalidParams("immutable")` error                                                |
-| Cross-namespace isolation                               | Caller in namespace A cannot list events from namespace B even if `namespace=B` is passed |
+| Cross-namespace isolation (superseded, see note)        | Caller in namespace A cannot list events from namespace B even if `namespace=B` is passed |
+
+> **Note (2026-12-03).** The last row of the table above and the **Namespace isolation**
+> paragraph in §2 are superseded; both stay for the record. A namespace scopes a request;
+> it does not separate one caller from another. What holds:
+>
+> - A caller reads the namespace it names: `list(kind="event", namespace="B")` returns the
+>   events in B to any caller the gate admits.
+> - A `list` with no `namespace` reads the caller's configured read scope.
+> - `get(id=<event id>)` resolves an event in any namespace ([ADR-007](ADR-007-namespace.md)
+>   Rule 2).
+>
+> Separation between actors is by store, per [ADR-007](ADR-007-namespace.md) Rules 0 and 1:
+> an operator who needs actor A unable to read actor B's events gives each its own store, or
+> installs a gate that refuses by namespace. Where this ADR calls ADR-007 an isolation
+> contract, read it as this scope rule.
 
 ## References
 
