@@ -2067,12 +2067,17 @@ API. It changes no classification: which answers are refusals, and which are `re
    alone, joined the same way. A body that is not JSON, or holds none of these, gives
    no message, and the status stands alone. `documentation_url` and every other field of the body
    are not kept, and no response header is kept beyond the status.
-3. **Cleaned, then redacted, inside the transport.** First each run of whitespace, line breaks
-   included, becomes one space, whitespace at either end is dropped, and the characters Amendment 15
-   removes from platform text (categories Cc, Cf, Zl and Zp) are removed; accented and Han text is
-   kept whole. A message that cleaning leaves empty is no message: the status stands alone and the receipt's
-   `message` is null. Then three things
-   are replaced with `[redacted]`: every occurrence of the credential the call used; any token in a
+3. **Cleaned, then redacted, inside the transport.** Cleaning takes three steps, in this order.
+   First every whitespace character becomes a space, where whitespace is the Unicode White_Space
+   property: tab, the line breaks, U+2028 and U+2029, the no-break space and U+3000 among others.
+   Second the characters Amendment 15 removes from platform text (categories Cc, Cf, Zl and Zp) that
+   remain are removed. Third each run of spaces becomes one space and spaces at either end are
+   dropped. Removal comes before the collapse so that a removed character cannot leave a doubled or
+   an outer space: `\u200B hello` cleans to `hello` and `a \u200B b` to `a b`. Accented and Han text
+   is kept whole. A message that cleaning leaves empty is no message: the status stands alone and the
+   receipt's `message` is null. Then three things
+   are replaced with `[redacted]`: every occurrence, as defined below, of the credential the call used,
+   where a call that used no credential has none to redact; any token in a
    shape the platform issues, a run of letters, digits and underscores that begins `ghp_`, `gho_`,
    `ghu_`, `ghs_`, `ghr_` or `github_pat_`; and the userinfo of any URL, the text after `://` up to
    an `@` that comes before any `/` or space. Redaction runs after cleaning, so a credential split by
@@ -2129,6 +2134,8 @@ It does not change which answers count as refusals, retry a refused request, fol
 164. **Cleaning.** A message holding the call's credential, a line break, U+202E and a bell character
      returns `[redacted]` where the credential was, one space for the break, and neither hidden
      character; a message in Han characters with accented Latin comes back unchanged.
+     `\u200B hello` returns `hello`, `a \u200B b` returns `a b`, `a\u2028b` returns `a b`, and
+     `\u200B \u200B` is no message.
 165. **Bound.** A message of 5,000 characters returns its first 1,000 with `message_cut` true and the
      reply's `[cut at 1000 characters]`; one of exactly 1,000 comes back whole with `message_cut`
      false; one of 1,001 Han characters returns its first 1,000, each whole, with `message_cut` true.
