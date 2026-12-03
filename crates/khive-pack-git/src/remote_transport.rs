@@ -718,14 +718,12 @@ pub(crate) const STATUS_LINE_LIMIT: usize = 1000;
 /// with a visible mark. Cleaning comes first, so a hidden character placed inside the credential
 /// cannot keep it whole.
 ///
-/// A URL loses everything between its `://` and the last `@` before the first whitespace that
-/// follows the URL's first `/`, or before the end of the row when no `/` follows. That reads past
-/// the first `/` and past whitespace on purpose: a userinfo holding an unencoded `/` or an
-/// unencoded space, which RFC 3986 does not allow but a remote can still print, goes whole. A URL
-/// whose path holds an `@` loses its host and the path before that `@` with it, and a URL with no
-/// `/` after it loses the text up to the row's last `@`; neither keeps a credential. The text up
-/// to that boundary holds no `@` once stripped, so the scan resumes after the boundary and reads
-/// the row once.
+/// A URL loses everything between its `://` and the last `@` in the rest of the row. The row
+/// cannot show where a userinfo ends: one holding an unencoded `/`, space or `@`, which RFC 3986
+/// does not allow but a remote can still print, looks like a host, a path and further text, so
+/// any boundary before the row's last `@` can keep part of a credential. The cost is the text
+/// between a URL and an unrelated later `@`, an address or a second URL's host included, which
+/// goes with it. Once stripped, the rest of the row holds no `@`, so the scan reads the row once.
 pub(crate) fn strip_status_line(line: &str, token: Option<&str>) -> String {
     let line: String = line
         .chars()
@@ -740,18 +738,8 @@ pub(crate) fn strip_status_line(line: &str, token: Option<&str>) -> String {
     while let Some(at) = rest.find("://") {
         let (scheme, tail) = rest.split_at(at + 3);
         out.push_str(scheme);
-        let end = tail
-            .find('/')
-            .and_then(|slash| {
-                tail[slash..]
-                    .find(char::is_whitespace)
-                    .map(|space| slash + space)
-            })
-            .unwrap_or(tail.len());
-        let (url, after) = tail.split_at(end);
-        // The last `@`: a password can itself contain one, a `/` or a space.
-        out.push_str(url.rfind('@').map_or(url, |at| &url[at + 1..]));
-        rest = after;
+        // The row's last `@`: a password can itself contain one, a `/` or a space.
+        rest = tail.rfind('@').map_or(tail, |at| &tail[at + 1..]);
     }
     out.push_str(rest);
     if let Some((cut, _)) = out.char_indices().nth(STATUS_LINE_LIMIT) {

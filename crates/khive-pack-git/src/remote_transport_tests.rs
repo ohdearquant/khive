@@ -825,16 +825,17 @@ fn curl_config_carries_the_credential_only_when_given_and_refuses_unquotable_tex
 }
 
 #[test]
-fn status_line_loses_the_credential_and_every_url_userinfo_and_keeps_the_reason() {
+fn status_line_loses_the_credential_and_every_url_userinfo_and_keeps_text_before_the_first_url() {
     let row = "!\trefs/heads/w:refs/heads/w\t[remote rejected] (see https://x-access-token:tok_1@host.invalid/o/r.git and tok_1; also http://u:p@ss@h2.invalid ok)";
     assert_eq!(
         strip_status_line(row, Some("tok_1")),
-        "!\trefs/heads/w:refs/heads/w\t[remote rejected] (see https://host.invalid/o/r.git and ; also http://h2.invalid ok)"
+        "!\trefs/heads/w:refs/heads/w\t[remote rejected] (see https://h2.invalid ok)"
     );
-    // Without a credential only the userinfo goes; an address with no scheme separator is kept.
+    // Without a credential only the userinfo goes; an address with no scheme separator before
+    // the URL is kept.
     assert_eq!(
-        strip_status_line("! a https://u@h.invalid/x git@h.invalid:o/r", None),
-        "! a https://h.invalid/x git@h.invalid:o/r"
+        strip_status_line("! a git@h.invalid:o/r https://u@h.invalid/x", None),
+        "! a git@h.invalid:o/r https://h.invalid/x"
     );
     // An empty credential removes nothing, and a line with no URL comes back whole.
     let plain = "!\trefs/heads/w:refs/heads/w\t[rejected] (stale info)";
@@ -882,7 +883,7 @@ fn status_line_loses_hidden_characters_keeps_its_tabs_and_is_cut_with_a_mark() {
 
 #[test]
 fn a_userinfo_holding_an_unencoded_slash_goes_whole() {
-    // Everything up to the last `@` before whitespace goes, the slash included.
+    // Everything up to the row's last `@` goes, the slash included.
     assert_eq!(
         strip_status_line("! see https://u:pa/ss@h.invalid/o/r.git", None),
         "! see https://h.invalid/o/r.git"
@@ -891,15 +892,33 @@ fn a_userinfo_holding_an_unencoded_slash_goes_whole() {
         strip_status_line("! see https://u:tok_1/x@h.invalid/o", Some("tok_1")),
         "! see https://h.invalid/o"
     );
-    // A path holding an `@` loses the host with it; an `@` past the whitespace that follows the
-    // path is not the URL's.
+    // A path holding an `@` loses the host with it, and so does the text up to a later `@`.
     assert_eq!(
         strip_status_line("! see https://h.invalid/o/r@v1 ok", None),
         "! see https://v1 ok"
     );
     assert_eq!(
         strip_status_line("! https://u:p@h.invalid/x and a@b", None),
-        "! https://h.invalid/x and a@b"
+        "! https://b"
+    );
+}
+
+#[test]
+fn a_slash_before_a_space_inside_the_userinfo_does_not_end_it() {
+    assert_eq!(
+        strip_status_line("! see https://u/x y:p@h.invalid/o z", None),
+        "! see https://h.invalid/o z"
+    );
+    assert_eq!(
+        strip_status_line("https://us/er:p ss@h.invalid/o", None),
+        "https://h.invalid/o"
+    );
+    assert_eq!(
+        strip_status_line(
+            "fatal: unable to access 'https://user:pa/ss word@host/repo.git/'",
+            None
+        ),
+        "fatal: unable to access 'https://host/repo.git/'"
     );
 }
 
@@ -915,22 +934,26 @@ fn a_userinfo_holding_an_unencoded_space_goes_whole() {
         strip_status_line("! see https://u s/er:p@h.invalid/o x", None),
         "! see https://h.invalid/o x"
     );
-    // An `@` past the whitespace after the path is not the URL's.
+    // The text cannot tell a later address from a userinfo, so everything up to the row's last
+    // `@` goes.
     assert_eq!(
         strip_status_line("! see https://h.invalid/x mail me@e.invalid", None),
-        "! see https://h.invalid/x mail me@e.invalid"
+        "! see https://e.invalid"
     );
-    // With no `/` after the URL, everything up to the row's last `@` goes.
     assert_eq!(
         strip_status_line("! see https://u s:p@h.invalid then me@e.invalid", None),
         "! see https://e.invalid"
     );
-    // Every URL in the row is stripped, each up to its own boundary.
+    // A second URL's userinfo goes with the first; a URL after the last `@` keeps its host.
     assert_eq!(
         strip_status_line(
             "! https://a b@h.invalid/x and https://c d@g.invalid/y",
             None
         ),
+        "! https://g.invalid/y"
+    );
+    assert_eq!(
+        strip_status_line("! https://a@h.invalid/x and https://g.invalid/y", None),
         "! https://h.invalid/x and https://g.invalid/y"
     );
 }

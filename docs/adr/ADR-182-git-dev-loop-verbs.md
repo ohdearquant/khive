@@ -1722,10 +1722,10 @@ the receipt's result carry `refusal_case`, with one of these two values:
 1. **`remote_rejected`**. The destination row starts with `!`, regardless of the push's exit status.
    The response's `remote_status_line` carries that single porcelain line, including the reason,
    after credential stripping. The stripper removes every occurrence of the credential this call
-   used, and from any URL in the line everything between its `://` and the last `@` before the
-   first whitespace that follows the URL's first `/`, or before the end of the line when no `/`
-   follows. A userinfo holding an unencoded `/` or space goes whole, a path holding an `@` loses
-   the host with it, and a URL with no `/` after it loses the text up to the line's last `@`.
+   used, and from any URL in the line everything between its `://` and the last `@` in the rest of
+   the line. A userinfo holding an unencoded `/`, space or `@` goes whole, and the text between a
+   URL and an unrelated later `@`, such as an address or a second URL's host, goes with it: the
+   line cannot show where such a userinfo ends.
    Other output and stderr are excluded.
    Before stripping, the line loses the characters Amendment 15 removes (controls other than the
    row's own tabs, format characters, and the line and paragraph separators), and after stripping
