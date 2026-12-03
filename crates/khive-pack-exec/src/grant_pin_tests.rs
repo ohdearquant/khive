@@ -254,7 +254,10 @@ async fn denied_tool_never_starts_binary_digest() {
     std::fs::write(&binary, b"registered tool").unwrap();
     let canonical = std::fs::canonicalize(&binary).unwrap();
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    *HASH_PROBE.lock().unwrap() = Some((canonical, attempts.clone()));
+    HASH_PROBE
+        .lock()
+        .unwrap()
+        .push((canonical.clone(), attempts.clone()));
     f.call(
         "tool.register",
         json!({
@@ -269,7 +272,10 @@ async fn denied_tool_never_starts_binary_digest() {
         .await
         .unwrap_err();
     let observed = attempts.load(std::sync::atomic::Ordering::SeqCst);
-    *HASH_PROBE.lock().unwrap() = None;
+    HASH_PROBE
+        .lock()
+        .unwrap()
+        .retain(|(target, _)| *target != canonical);
     assert!(error.contains("= ask from default"), "{error}");
     assert_eq!(observed, 0, "a denied tool triggered a binary digest read");
 }
