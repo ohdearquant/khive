@@ -709,14 +709,22 @@ impl VerbRegistry {
     ///   identity and sequence, depending on the configured channel policy.
     /// - `tool.check` appends a `tool_check_decided` receipt with a fresh
     ///   event id for every evaluated decision (ADR-180 Amendment 6).
+    /// - `tool.call` appends a decision receipt and a `tool_called` event,
+    ///   can spend a counted grant's use, and dispatches the verb it names
+    ///   (ADR-180 Amendment 9).
     ///
     /// The speech-act category alone cannot rule this out — it describes
     /// what the verb tells the *caller*, not what it schedules against
     /// storage. Adding a verb here (or removing one because its side effect
     /// was made idempotent) is a correctness decision requiring the same
     /// scrutiny as the categorization itself.
-    pub const SIDE_EFFECTING_ASSERTIVE_VERBS: &'static [&'static str] =
-        &["memory.recall", "search", "telemetry.emit", "tool.check"];
+    pub const SIDE_EFFECTING_ASSERTIVE_VERBS: &'static [&'static str] = &[
+        "memory.recall",
+        "search",
+        "telemetry.emit",
+        "tool.call",
+        "tool.check",
+    ];
 
     /// Check the reviewed native verb classifications shared by the read-only CLI and bridge.
     /// The caller also verifies which provider would serve a routed verb.

@@ -1551,11 +1551,12 @@ impl Decision {
     }
 }
 
-/// The two call sites that produce decision receipts.
+/// The call sites that produce decision receipts.
 #[derive(Clone, Copy)]
 pub enum DecisionCaller {
     ToolCheck,
     ExecRun,
+    ToolCall,
 }
 
 impl DecisionCaller {
@@ -1563,6 +1564,7 @@ impl DecisionCaller {
         match self {
             Self::ToolCheck => "tool.check",
             Self::ExecRun => "exec.run",
+            Self::ToolCall => "tool.call",
         }
     }
 }
@@ -1583,12 +1585,31 @@ pub async fn decide_with_receipt(
     side_effect: Option<&str>,
     registration: Option<&RegistryPin>,
 ) -> Result<Decision, RuntimeError> {
+    decide_and_record(rt, invocation, side_effect, registration)
+        .await
+        .map(|(decision, _)| decision)
+}
+
+/// [`decide_with_receipt`], also returning the id of the decision event it wrote.
+///
+/// The decision is returned only after its event is appended, and a failed
+/// append is an error, so no caller acts on a decision that left no record
+/// (ADR-180 Amendment 9 item 2). For `tool.call` the event also names the
+/// registry row the decision was evaluated against.
+pub(crate) async fn decide_and_record(
+    rt: &KhiveRuntime,
+    invocation: DecisionInvocation<'_>,
+    side_effect: Option<&str>,
+    registration: Option<&RegistryPin>,
+) -> Result<(Decision, Uuid), RuntimeError> {
     // The receipt copies both strings into the namespace event log, so screen
     // both before persisting the decision.
     let record = invocation.caller.verb();
     secret_gate::check_at(invocation.actor, record, "actor")?;
     match invocation.caller {
-        DecisionCaller::ToolCheck => check_tool_reference_at(invocation.tool, record)?,
+        DecisionCaller::ToolCheck | DecisionCaller::ToolCall => {
+            check_tool_reference_at(invocation.tool, record)?
+        }
         DecisionCaller::ExecRun => secret_gate::check_at(invocation.tool, record, "tool")?,
     }
     let decision = decide(
@@ -1612,6 +1633,16 @@ pub async fn decide_with_receipt(
             .or_else(|| decision.policy_id.clone()),
         scope: None,
         caller_verb: invocation.caller.verb().to_string(),
+        registry_id: None,
+        definition_digest: None,
+    };
+    let payload = match (invocation.caller, registration) {
+        (DecisionCaller::ToolCall, Some(pin)) => ToolCheckDecidedPayload {
+            registry_id: Some(pin.registry_id().to_string()),
+            definition_digest: Some(pin.definition_digest().to_string()),
+            ..payload
+        },
+        _ => payload,
     };
     let event = khive_storage::Event::new(
         invocation.token.namespace().as_str(),
@@ -1621,11 +1652,39 @@ pub async fn decide_with_receipt(
         actor_label(invocation.token),
     )
     .with_payload(json!(payload));
-    rt.events(invocation.token)?.append_event(event).await?;
-    Ok(decision)
+    let id = event.id;
+    append_event(rt, invocation.token, event).await?;
+    Ok((decision, id))
 }
 
-fn check_tool_reference_at(tool: &str, record: &str) -> Result<(), RuntimeError> {
+#[cfg(test)]
+tokio::task_local! {
+    /// Event kinds whose append fails inside this scope. Tests of ADR-180
+    /// Amendment 9's record-before-dispatch rule inject the failures here.
+    pub(crate) static FAIL_APPEND: &'static [EventKind];
+}
+
+/// Append one decision or call event to the caller's namespace event log.
+pub(crate) async fn append_event(
+    rt: &KhiveRuntime,
+    token: &NamespaceToken,
+    event: khive_storage::Event,
+) -> Result<(), RuntimeError> {
+    #[cfg(test)]
+    if FAIL_APPEND
+        .try_with(|kinds| kinds.contains(&event.kind))
+        .unwrap_or(false)
+    {
+        return Err(RuntimeError::Internal(format!(
+            "injected append failure for a {} event",
+            event.kind
+        )));
+    }
+    rt.events(token)?.append_event(event).await?;
+    Ok(())
+}
+
+pub(crate) fn check_tool_reference_at(tool: &str, record: &str) -> Result<(), RuntimeError> {
     if let Some((prefix, name)) = mcp_plugin_identifier_parts(tool) {
         // Keep the repeated plugin namespace from extending a provider-looking
         // prefix across the separator into an ordinary callable name. Each
@@ -1758,7 +1817,9 @@ pub enum GrantSpend {
 /// answers `true` a counted grant's `uses_left` is decremented in the same unit,
 /// so of two calls racing for the last use exactly one is `Consumed`. The caller
 /// passes the registration pin its decision was evaluated against. A use is
-/// never returned, including when the call then fails. This unit is listed in
+/// never returned, including when the call then fails. An error inside the
+/// unit fails it, so a decrement made before the error is rolled back with
+/// it and the caller gets that error. This unit is listed in
 /// ADR-091's write-transaction audit; see ADR-180 Amendment 9 item 7.
 pub async fn spend_grant_use(
     rt: &KhiveRuntime,
@@ -1773,6 +1834,11 @@ pub async fn spend_grant_use(
     let actor = actor.to_string();
     let tool = tool.to_string();
     let registration = registration.cloned();
+    // An error inside the unit, the read-back after the decrement included,
+    // fails the unit so the writer rolls the decrement back; the caller gets
+    // that error, not the writer's.
+    let failure = std::sync::Arc::new(std::sync::Mutex::new(None::<RuntimeError>));
+    let unit_failure = std::sync::Arc::clone(&failure);
     let result = rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
         let outcome: Result<GrantSpend, RuntimeError> = async {
             let now = now_micros();
@@ -1798,11 +1864,28 @@ pub async fn spend_grant_use(
                 None => Err(RuntimeError::Internal(format!("tool grant {grant_id} lost its count while spending a use"))),
             }
         }.await;
-        Ok(Box::new(outcome) as Box<dyn Any + Send>)
-    }))).await?;
-    *result
-        .downcast::<Result<GrantSpend, RuntimeError>>()
-        .map_err(|_| RuntimeError::Internal("unexpected tool grant spend result".into()))?
+        match outcome {
+            Ok(spend) => Ok(Box::new(spend) as Box<dyn Any + Send>),
+            Err(error) => {
+                let message = format!("tool grant spend rolled back: {error}");
+                if let Ok(mut slot) = unit_failure.lock() {
+                    *slot = Some(error);
+                }
+                Err(khive_storage::StorageError::Internal(message))
+            }
+        }
+    }))).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let failed = failure.lock().ok().and_then(|mut slot| slot.take());
+            return Err(failed.unwrap_or_else(|| error.into()));
+        }
+    };
+    result
+        .downcast::<GrantSpend>()
+        .map(|spend| *spend)
+        .map_err(|_| RuntimeError::Internal("unexpected tool grant spend result".into()))
 }
 
 /// The refusal a call gets when the counted grant its decision cited is no
@@ -1886,11 +1969,11 @@ pub(crate) fn grant_spend_check(
 /// The side effect a decision on a registered tool uses: the stricter of the
 /// row's `side_effect` and the target's own class (ADR-180 Amendment 9 item 3).
 ///
-/// A `khive:<pack>` target is `read` only when the gate's operation
-/// classification lists the verb as a read. An `mcp:<server>` target is `read`
-/// only when the mount configured under that name lists the tool with effect
-/// `read`; the tool is the row's name, or the rest of it when the name begins
-/// with `<server>.`. A target with no class, such as an unclassified verb or a
+/// A `khive:<pack>` target is `read` only when the verb is one that pack can
+/// serve (`served_by_pack`) and the gate's operation classification lists it
+/// as a read. An `mcp:<server>` target is `read` only when the mount configured
+/// under that name lists the tool (`mount_tool_name`) with effect `read`. A
+/// target with no class, such as an unclassified verb, another pack's verb or a
 /// server with no mount, counts as `write`. Other sources keep the row's value.
 pub fn effective_side_effect(
     mounts: &[MountConfig],
@@ -1899,12 +1982,11 @@ pub fn effective_side_effect(
     row: Option<&str>,
 ) -> Option<String> {
     let target_reads = match source.and_then(|source| source.split_once(':')) {
-        Some(("khive", _)) => classify_operation(name) == Some(OperationAccess::Read),
+        Some(("khive", pack)) => {
+            served_by_pack(pack, name) && classify_operation(name) == Some(OperationAccess::Read)
+        }
         Some(("mcp", server)) => {
-            let tool = name
-                .strip_prefix(server)
-                .and_then(|rest| rest.strip_prefix('.'))
-                .unwrap_or(name);
+            let tool = mount_tool_name(server, name);
             mounts
                 .iter()
                 .find(|mount| mount.name == server)
@@ -1917,6 +1999,27 @@ pub fn effective_side_effect(
         Some("read") if !target_reads => Some("write".to_string()),
         row => row.map(str::to_string),
     }
+}
+
+/// Whether `pack` can serve the verb `name`, by the registry's own naming
+/// rule: a bare name and `stream.<name>` only from `kg`, and a dotted name only
+/// under the declaring pack's prefix. A `khive:<pack>` row naming another
+/// pack's verb is not that pack's read.
+pub(crate) fn served_by_pack(pack: &str, name: &str) -> bool {
+    match name.split_once('.') {
+        None | Some(("stream", _)) => pack == "kg",
+        Some((owner, _)) => owner == pack,
+    }
+}
+
+/// The tool a row names on the mount `server`: the rest of the row's name when
+/// it begins with `<server>.`, and the whole name otherwise. The decision and
+/// `tool.call`'s dispatch both resolve the tool through this one function
+/// (ADR-180 Amendment 9 items 3 and 4).
+pub(crate) fn mount_tool_name<'a>(server: &str, name: &'a str) -> &'a str {
+    name.strip_prefix(server)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(name)
 }
 
 #[cfg(test)]

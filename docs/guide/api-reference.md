@@ -31,7 +31,7 @@ An always-machine-readable copy of this page is at
 | `code`      | 4     | `KHIVE_PACKS=kg,code`                      | Yes                 |
 | `workspace` | 0     | `KHIVE_PACKS=kg,git,gtd,session,workspace` | Yes                 |
 | `blob`      | 9     | `KHIVE_PACKS=kg,blob`                      | Yes                 |
-| `tool`      | 17    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
+| `tool`      | 18    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
 | `exec`      | 9     | `KHIVE_PACKS=kg,exec`                      | Yes                 |
 
 `git` also registers the `commit` / `issue` / `pull_request` note kinds and the shared
@@ -4024,7 +4024,7 @@ request(ops="blob.commit(upload_id=\"<32-char-hex>\")")
 - [ADR-016: request DSL](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-016-request-dsl.md)
 - [ADR-002: Closed Edge Ontology](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-002-edge-ontology.md)
 
-## `tool` pack — 17 verbs
+## `tool` pack — 18 verbs
 
 Registry objects are `project` entities typed `tool`, `skill`, `plugin` or `verb`, tagged
 `tool-registry`; capabilities are `concept` entities typed `capability` joined by `implements` edges
@@ -4064,9 +4064,37 @@ combine. With `include_decision=true` each row carries `decision` for `actor` (d
 names). An `allow` from a counted grant also reports `uses_left`; checking consumes no use.
 
 For a registered tool the side effect is the stricter of the row's and its target's own class: a
-`khive:` verb is `read` only when the gate classifies it as a read, an `mcp:` tool only when its
-mount lists it with effect `read`, and a target with no class counts as `write`. The decision's
+`khive:<pack>` verb is `read` only when that pack serves it and the gate classifies it as a read,
+an `mcp:<server>` tool only when its mount lists it with effect `read` (a row named
+`<server>.<tool>` is looked up as `<tool>`), and a target with no class counts as `write`. The decision's
 `side_effect` reports that value; the row keeps what its registrant wrote.
+
+### `tool.call` — Assertive
+
+`tool.call(tool, args={})` runs one registered tool for the caller. It first takes the decision
+`tool.check` gives the caller and records it as a `tool_check_decided` event; a `deny` or `ask`
+refuses with the decision object and that event's id, and nothing runs. An argument other than
+`tool`, `args` and `namespace` is refused before anything is recorded, and so is a `namespace` inside
+`args` other than the call's own; no key of `args` changes the actor the target runs as. On `allow`:
+
+- A `khive:<pack>` row runs the verb it names through the verb registry under the caller's identity,
+  so the gate checks that verb as it checks a direct call. The reply is that verb's result, unchanged.
+  A denial by the gate refuses the call with `permission_denied`.
+- An `mcp:<server>` row is refused: `mount_not_configured` when no mount has that name, and
+  `mount_call_unavailable` when one does, because dispatch to a mount is not available yet.
+- An `exec:` row is refused with `use_exec_run` (run it with `exec.run`), any other source with
+  `source_not_callable`, an unregistered name with `not_registered`, a `khive:` row whose verb no
+  loaded pack serves with `verb_not_served`, and a row named `tool.call` with `calls_itself`.
+- A counted grant's use is spent before the dispatch and is not returned when the target fails. A
+  call that finds the last use already spent by another call is refused with `grant_spent`, naming
+  the grant. Under a counted grant, a target that decides its own grant (a `git` verb,
+  `tool.correct_source` or `tool.restore`) is refused with `counted_grant_not_admitted` before any
+  use is spent: call such a verb directly.
+
+Every call allowed at its decision appends one `tool_called` event without the arguments or the
+result: the actor, the row, the verb dispatched, the decision's source and id, `uses_left`, the
+outcome, and an error class and reason from the fixed list in ADR-180 Amendment 9 item 9. A refusal
+after the decision names that event's id as `receipt_id`.
 
 ### `tool.request` — Directive
 
@@ -4081,11 +4109,13 @@ is loaded, mails it.
 current status. A requester cannot grant its own request.
 
 `uses` is optional and must be a positive integer. It is stored on the grant as `uses_left`, and a
-counted grant is active only while `uses_left` is above zero. `exec.run` allowed by a counted grant
-spends one use after its pre-launch checks pass and before the sandbox starts; a run refused before
-launch spends none. A spent use is not given back: not to a run that fails after those checks and
-before its process starts (materializing its tree, preparing its sandbox directory or profile,
-spawning), and not to a run that starts and then fails. When the grant is no
+counted grant is active only while `uses_left` is above zero. The grant decision sets the count: a
+grant without `uses` is uncounted, whatever count the request held before. `tool.call` allowed by a
+counted grant spends one use before its dispatch. `exec.run` allowed by a counted grant
+spends one use after its pre-launch checks pass and before the sandbox starts; a run refused by
+those checks spends none. A spent use is not returned, whether the run then fails before its
+process starts (materializing its tree, preparing its sandbox directory or profile, spawning) or
+after it starts. When the grant is no
 longer active by then (its last use was spent, or it was revoked or expired after the decision), the
 run is refused with `grant_spent`, naming the grant, and is not decided again. A spent grant keeps
 status `granted` with `uses_left` 0. `tool.deny` and `tool.revoke` keep the count.

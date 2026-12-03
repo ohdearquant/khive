@@ -25,9 +25,11 @@ use crate::vocab::{
 };
 use crate::RegistryPin;
 
+mod call;
 mod correct_source;
 mod restore;
 mod unregister;
+pub(crate) use call::call;
 pub(crate) use correct_source::correct_source;
 pub(crate) use restore::restore;
 pub(crate) use unregister::unregister;
@@ -1593,6 +1595,9 @@ pub(crate) async fn policies(
 #[path = "parameter_helpers_tests.rs"]
 mod parameter_helpers_tests;
 
+#[cfg(test)]
+#[path = "call_tests.rs"]
+mod call_tests;
 #[cfg(test)]
 #[path = "claim_tests.rs"]
 mod claim_tests;

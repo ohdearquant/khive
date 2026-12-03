@@ -86,7 +86,7 @@ impl EventSink {
     }
 }
 
-/// Discriminant for the 46 typed event variants produced by the verb dispatch path
+/// Discriminant for the 47 typed event variants produced by the verb dispatch path
 /// and by lifecycle telemetry producers (channel polling/backoff, config-lock,
 /// checkpoint outcome, background phase spans).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -191,11 +191,15 @@ pub enum EventKind {
     /// Retention: `pinned_while_referenced`, as for `ToolRegistrationChanged`;
     /// the payload/target registry row is the referent.
     ToolRegistrationRestored,
+    /// A `tool.call` allowed at its decision ran, or was refused or failed after it
+    /// (ADR-180 Amendment 9 item 9). Retention: `age_archivable`, as for
+    /// `ToolCheckDecided`.
+    ToolCalled,
 }
 
 impl EventKind {
-    /// All 46 event kind variants in declaration order.
-    pub const ALL: [Self; 46] = [
+    /// All 47 event kind variants in declaration order.
+    pub const ALL: [Self; 47] = [
         Self::Audit,
         Self::RecallExecuted,
         Self::RerankExecuted,
@@ -242,6 +246,7 @@ impl EventKind {
         Self::GrantChange,
         Self::ToolSourceCorrected,
         Self::ToolRegistrationRestored,
+        Self::ToolCalled,
     ];
 
     /// Return this class's explicitly declared persistence destination.
@@ -296,6 +301,7 @@ impl EventKind {
             Self::GrantChange => EventSink::CallerEventStore,
             Self::ToolSourceCorrected => EventSink::CallerEventStore,
             Self::ToolRegistrationRestored => EventSink::CallerEventStore,
+            Self::ToolCalled => EventSink::CallerEventStore,
         }
     }
 
@@ -348,6 +354,7 @@ impl EventKind {
             Self::GrantChange => "grant_change",
             Self::ToolSourceCorrected => "tool_source_corrected",
             Self::ToolRegistrationRestored => "tool_registration_restored",
+            Self::ToolCalled => "tool_called",
         }
     }
 }
@@ -405,6 +412,7 @@ const EVENT_KIND_VALID: &[&str] = &[
     "grant_change",
     "tool_source_corrected",
     "tool_registration_restored",
+    "tool_called",
 ];
 
 impl core::str::FromStr for EventKind {
@@ -458,6 +466,7 @@ impl core::str::FromStr for EventKind {
             "grant_change" => Ok(Self::GrantChange),
             "tool_source_corrected" => Ok(Self::ToolSourceCorrected),
             "tool_registration_restored" => Ok(Self::ToolRegistrationRestored),
+            "tool_called" => Ok(Self::ToolCalled),
             other => Err(crate::error::UnknownVariant::new(
                 "event_kind",
                 other,
@@ -504,6 +513,8 @@ pub enum EventPayload {
     ToolSourceCorrected(ToolSourceCorrectedPayload),
     /// The restore of a retired registry row.
     ToolRegistrationRestored(ToolRegistrationRestoredPayload),
+    /// One `tool.call` after its decision allowed it.
+    ToolCalled(ToolCalledPayload),
     /// Structured payload for a proposal-created event (requires `serde` feature).
     #[cfg(feature = "serde")]
     ProposalCreated(ProposalCreatedPayload),
@@ -533,6 +544,49 @@ pub struct ToolCheckDecidedPayload {
     pub id: Option<String>,
     pub scope: Option<String>,
     pub caller_verb: String,
+    /// Id of the registry row the decision was evaluated against. Set for
+    /// `tool.call` (ADR-180 Amendment 9 item 2) and absent otherwise.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub registry_id: Option<String>,
+    /// Definition digest of that registry row, set and absent with `registry_id`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub definition_digest: Option<String>,
+}
+
+/// One `tool.call` that its decision allowed (ADR-180 Amendment 9 item 9). The
+/// call's arguments and result are deliberately absent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ToolCalledPayload {
+    /// Authenticated actor the call was decided for.
+    pub actor: String,
+    /// The registry row's name, or the reference the caller passed when it
+    /// resolved to no row.
+    pub tool: String,
+    /// Canonical full UUID of the registry row, absent for an unregistered name.
+    pub registry_id: Option<String>,
+    /// The row's stored source, absent for an unregistered name.
+    pub source: Option<String>,
+    /// The verb dispatched, absent when the call was refused before dispatch.
+    pub target_verb: Option<String>,
+    /// The decision's source: `grant`, `policy` or `default`.
+    pub decision_source: String,
+    /// The grant or policy id the decision cited.
+    pub decision_id: Option<String>,
+    /// Uses left on the counted grant after this call's use was spent.
+    pub uses_left: Option<i64>,
+    /// `ok`, `refused`, `failed` or `unknown`.
+    pub outcome: String,
+    /// The refusal or failure's class, from a fixed vocabulary.
+    pub error_class: Option<String>,
+    /// The refusal or failure's reason, from a fixed vocabulary.
+    pub error_reason: Option<String>,
 }
 
 /// A correction to the four policy inputs covered by a tool registration digest.

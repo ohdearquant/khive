@@ -155,7 +155,7 @@ const P_TOOL: ParamDef = ParamDef {
     resolution_mode: IdResolutionMode::NotApplicable,
 };
 
-pub static TOOL_HANDLERS: [HandlerDef; 17] = [
+pub static TOOL_HANDLERS: [HandlerDef; 18] = [
     HandlerDef {
         name: "tool.register",
         description: "Create a registry object or update supplied fields on its existing name. Returns created, updated and unchanged for the registry row; capability links are additive and may change when the row is unchanged.",
@@ -257,6 +257,17 @@ pub static TOOL_HANDLERS: [HandlerDef; 17] = [
         params: &[P_TOOL, P_ACTOR, P_NAMESPACE],
     },
     HandlerDef {
+        name: "tool.call",
+        description: "Run one registered tool for the caller after the same decision tool.check gives, recorded first. A deny or ask refuses with the decision object and the decision event's id. A khive: row runs the verb it names through the verb registry under the caller's identity, so the gate checks that verb as it checks a direct call; exec:, skills: and other sources are refused, and so is an mcp: row whose server has no configured mount. A namespace inside args must be absent or name this call's namespace. A counted grant's use is spent before the dispatch and is not returned; under a counted grant a target that decides its own grant (a git verb, tool.correct_source or tool.restore) is refused before any use is spent. Each allowed call appends a tool_called event, without the arguments or the result, and a refusal after the decision carries that event's id as receipt_id. The result is the target's result, unchanged.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[
+            P_TOOL,
+            ParamDef { name: "args", param_type: "object", required: false, description: "Arguments passed to the target verb unchanged; a namespace key must be absent or name this call's namespace. Defaults to {}.", resolution_mode: IdResolutionMode::NotApplicable },
+            P_NAMESPACE,
+        ],
+    },
+    HandlerDef {
         name: "tool.request",
         description: "Ask for approval to call a tool. Returns allow at once when policy already allows; otherwise records a grant request (and optionally notifies an approver) and returns ask or deny.",
         visibility: Visibility::Verb,
@@ -278,7 +289,7 @@ pub static TOOL_HANDLERS: [HandlerDef; 17] = [
         params: &[
             ParamDef { name: "id", param_type: "string", required: true, description: "Grant request id.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "expires_in_s", param_type: "integer", required: false, description: "Seconds until the grant expires (default: never).", resolution_mode: IdResolutionMode::NotApplicable },
-            ParamDef { name: "uses", param_type: "integer", required: false, description: "Positive number of calls the grant allows, stored as uses_left (default: uncounted). Each exec.run it allows spends one use before the run starts, and each tool.correct_source it allows spends one in the transaction that changes the source; a spent use is not returned; at zero the grant stays granted but no longer allows.", resolution_mode: IdResolutionMode::NotApplicable },
+            ParamDef { name: "uses", param_type: "integer", required: false, description: "Positive number of calls the grant allows, stored as uses_left (default: uncounted). Each exec.run it allows spends one use before the run starts, each tool.call it allows spends one before the dispatch, and each tool.correct_source it allows spends one in the transaction that changes the source; a spent use is not returned; at zero the grant stays granted but no longer allows. The grant decision sets the count: a grant without uses is uncounted, whatever count the request held before.", resolution_mode: IdResolutionMode::NotApplicable },
             ParamDef { name: "note", param_type: "string", required: false, description: "Decision note.", resolution_mode: IdResolutionMode::NotApplicable },
             P_NAMESPACE,
         ],

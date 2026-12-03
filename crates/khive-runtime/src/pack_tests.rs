@@ -116,6 +116,7 @@ const KNOWN_ADMISSION_UNSAFE_VERBS: &[&str] = &[
     "telemetry.counts",
     "telemetry.emit",
     "telemetry.read",
+    "tool.call",
     "tool.check",
 ];
 
@@ -1031,6 +1032,7 @@ fn side_effecting_assertive_verbs_are_registered_assertive() {
         ("search", "/../khive-pack-kg/src/handler_defs.rs"),
         ("memory.recall", "/../khive-pack-memory/src/pack.rs"),
         ("telemetry.emit", "/../khive-pack-telemetry/src/pack.rs"),
+        ("tool.call", "/../khive-pack-tool/src/vocab.rs"),
         ("tool.check", "/../khive-pack-tool/src/vocab.rs"),
     ];
     assert_eq!(

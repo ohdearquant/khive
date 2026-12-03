@@ -176,6 +176,38 @@ async fn an_mcp_row_is_read_only_when_its_mount_lists_the_tool_as_read() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+async fn a_khive_row_naming_another_packs_verb_is_decided_as_write() {
+    let f = Fixture::new(Vec::new());
+    // Both verbs are reads at the gate, but neither is the named pack's.
+    f.register("memory.recall", "khive:kg", "read").await;
+    f.register("stats", "khive:memory", "read").await;
+    f.assert_decided(&[
+        ("memory.recall", "read", "ask", "write"),
+        ("stats", "read", "ask", "write"),
+    ])
+    .await;
+}
+
+#[test]
+fn a_khive_row_reads_only_for_a_verb_its_own_pack_serves() {
+    use khive_pack_tool::policy::effective_side_effect;
+    let decided =
+        |source: &str, name: &str| effective_side_effect(&[], Some(source), name, Some("read"));
+    assert_eq!(
+        decided("khive:kg", "memory.recall").as_deref(),
+        Some("write")
+    );
+    assert_eq!(decided("khive:memory", "stats").as_deref(), Some("write"));
+    // Controls: each verb under the pack that serves it.
+    assert_eq!(
+        decided("khive:memory", "memory.recall").as_deref(),
+        Some("read")
+    );
+    assert_eq!(decided("khive:kg", "stats").as_deref(), Some("read"));
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn other_sources_keep_the_rows_side_effect() {
     let f = Fixture::new(Vec::new());
     f.register("notes", "skills:local", "read").await;

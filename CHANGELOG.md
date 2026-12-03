@@ -114,10 +114,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count is stored on the grant as `uses_left`, and a counted grant is live only while `uses_left` is
   above zero, in `tool.check`, in the by-id grant check and in a namespace move's count of grants in
   force. `exec.run` spends one use in one writer transaction after its pre-launch checks pass, so a
-  run refused before launch spends none. A spent use is not given back: not to a run that fails
-  after those checks and before its process starts (materializing its tree, preparing its sandbox
-  directory or profile, spawning), and not to a run that starts and then fails. Of two runs racing for the last use, one runs and the other is refused with `grant_spent`,
-  naming the grant. A spent grant keeps status `granted` with `uses_left` 0. `tool.check` reports
+  run refused by those checks spends none. A spent use is not returned, whether the run then fails
+  before its process starts (materializing its tree, preparing its sandbox directory or profile,
+  spawning) or after it starts. Of two runs racing for the last use, one runs and the other is
+  refused with `grant_spent`, naming the grant. A spent grant keeps status `granted` with `uses_left` 0. `tool.check` reports
   `uses_left` and spends nothing, and `tool.deny` and `tool.revoke` keep the count. A grant
   decision sets the count: granting a denied request takes the `uses` that call passes, and a
   grant without `uses` is uncounted; a granted or revoked request cannot be granted again.
@@ -129,6 +129,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `counted_grant`, naming the grant. A decision consults an active grant before any policy row, so
   this holds where a policy row allows the verb too; revoking the counted grant leaves the policy
   row to decide.
+- `tool.call(tool, args)` runs one registered tool for the caller. It records the decision
+  `tool.check` gives as a `tool_check_decided` event before anything runs, and a `deny` or `ask`
+  refuses with the decision and that event's id. On `allow`, a `khive:<pack>` row runs the verb it
+  names through the verb registry under the caller's identity, so the gate checks that verb as it
+  checks a direct call, and the reply is that verb's result unchanged. `mcp:`, `exec:`, `skills:`
+  and other sources, an unregistered name and a verb no loaded pack serves are refused with a named
+  code. A `namespace` inside `args` is refused unless it names the call's own namespace, and no key
+  of `args` changes the actor the target runs as. A counted grant's use is spent before the
+  dispatch and is not returned; of two calls racing for the last use, one runs and the other is
+  refused with `grant_spent`. Under a counted grant, a target that decides its own grant (a `git`
+  verb, `tool.correct_source` or `tool.restore`) is refused with `counted_grant_not_admitted`
+  before any use is spent. Each call allowed at its decision appends one `tool_called` event,
+  without the arguments or the result, whose error class and reason come from a fixed list, and a
+  refusal after the decision names that event as `receipt_id`.
 - `KhiveRuntime::update_entity_if_unchanged_with_unit_check` runs one `UnitCheck` inside a guarded
   entity update's transaction: one read built from the transaction's own clock, then at most one
   update that must affect exactly one row. A check that refuses, or an update that misses its row,
@@ -169,6 +183,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts as `write`. A row that claims `read` for such a target now gets `ask` from the default
   instead of `allow`. The stored row keeps the value its registrant wrote, and rows from other
   sources are decided as before.
+- A `khive:<pack>` row is decided as `read` only for a verb that pack serves: a bare verb or a
+  `stream.` verb under `khive:kg`, and a dotted verb under the pack its prefix names. A row naming
+  another pack's verb counts as `write`.
 - `help=true` lists under `identifier_resolution.resolution_modes` only the identifier modes the
   verb's own parameters use, where it listed all six on every verb. A verb with no identifier
   parameter gets an empty map; the three general rules are unchanged, and each identifier
@@ -197,17 +214,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust crates)
 
-- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `ToolRegistrationRestored`, and
-  `khive_types::event::EventPayload` adds `ToolSourceCorrected(ToolSourceCorrectedPayload)` and
-  `ToolRegistrationRestored(ToolRegistrationRestoredPayload)`, so an exhaustive match must handle
-  them. The variants are declared last, so no existing discriminant moves. `EventKind::ALL` holds
-  46 kinds.
+- `khive_types::event::EventKind` adds `ToolSourceCorrected`, `ToolRegistrationRestored` and
+  `ToolCalled`, and `khive_types::event::EventPayload` adds
+  `ToolSourceCorrected(ToolSourceCorrectedPayload)`,
+  `ToolRegistrationRestored(ToolRegistrationRestoredPayload)` and `ToolCalled(ToolCalledPayload)`,
+  so an exhaustive match must handle them. The variants are declared last, so no existing
+  discriminant moves. `EventKind::ALL` holds 47 kinds.
+- `khive_types::event::ToolCheckDecidedPayload` adds the public fields `registry_id` and
+  `definition_digest`, so code that builds one with a struct literal must set them. An event written
+  before reads both as absent.
 - `khive_mcp::serve::MultiBackendRegistry` carries the claimed recipient-ingress authority in a
   crate-private field, so code outside `khive-mcp` can no longer build one with a struct literal.
   Build it with the `build_registry_for_multi_backend*` functions.
-- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
-  adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
-  The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
 - `khive_pack_tool::policy::Decision` adds the public field `uses_left: Option<i64>`, so code
   outside the crate that builds a `Decision` with a struct literal must set it.
 

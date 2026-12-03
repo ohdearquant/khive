@@ -1286,7 +1286,7 @@ async fn preflight(
     // materializing a tree that could only ever fail at spawn.
     sandbox::check_backend(sandbox::SANDBOX_EXEC)?;
     // A counted grant's use is spent after every pre-launch check has passed,
-    // so a run refused before launch spends none. A failure after this point
+    // so a run refused by those checks spends none. A failure after this point
     // and before the child starts (materialization, the run's directories and
     // profile, spawn) does not give it back, and neither does a run that starts
     // and then fails (ADR-180 Amendment 9 item 7).
