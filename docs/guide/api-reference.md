@@ -4033,9 +4033,17 @@ Registry objects are `project` entities typed `tool`, `skill`, `plugin` or `verb
 
 ### `tool.register` — Commissive
 
-`tool.register(name, kind="tool", description, schema, source, side_effect="write", trust="external", capabilities=[], tags=[])`.
+`tool.register(name, kind="tool", description, schema, source, side_effect="write", trust="external", network, executable_digest, capabilities=[], tags=[])`.
 Creates the object or returns the existing one by name (`created: false`); capabilities are created when
 absent and linked.
+
+`network="outbound"` declares that runs of an `exec:` registration need outbound network, and requires
+`executable_digest`, the BLAKE3 digest of the registered file as 64 lowercase hexadecimal characters
+(ADR-181). Either one alone, any other `network` value, and a declaration on a source that is not `exec:`
+are refused naming the reason. Both values join the definition a grant pins, so writing either one onto a
+granted row ends that grant. On an existing name a passed declaration must equal the stored one: a different
+value, or `network` passed for a row that has none, is refused naming the property and the stored value,
+before any update or capability link. A registration that passes neither key returns the row as stored.
 
 ### `tool.ingest` — Commissive
 

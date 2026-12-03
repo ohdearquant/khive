@@ -277,11 +277,13 @@ impl Fixture {
 }
 
 /// A granted, named caller on an enabled host whose row declares network.
+/// The declaration is written before the grant: both values are pinned, so a
+/// grant made before them no longer answers.
 async fn granted(network: ExecNetworkConfig) -> Fixture {
     let f = Fixture::new(network);
     f.register("write").await;
-    f.grant(AGENT).await;
     f.declare_outbound().await;
+    f.grant(AGENT).await;
     f
 }
 
@@ -471,8 +473,8 @@ async fn a_malformed_stored_declaration_is_refused_naming_its_key() {
     for (network, executable_digest, names) in cases {
         let f = Fixture::new(on());
         f.register("write").await;
-        f.grant(AGENT).await;
         f.declare(Some(network), executable_digest).await;
+        f.grant(AGENT).await;
         let error = f.run(Some(AGENT), AGENT).await;
         f.assert_refused(&error, AGENT, INVALID, names).await;
     }
@@ -505,8 +507,8 @@ async fn an_anonymous_caller_naming_itself_is_refused_naming_anonymity() {
     for named in ["anonymous:local", "local"] {
         let f = Fixture::new(on());
         f.register("write").await;
-        f.grant("anonymous:local").await;
         f.declare_outbound().await;
+        f.grant("anonymous:local").await;
         let error = f.run(None, named).await;
         f.assert_refused(&error, named, UNHONOURED, "the caller is anonymous")
             .await;
@@ -671,13 +673,13 @@ async fn of_two_failed_conditions_the_earlier_is_named() {
         } else {
             AGENT
         };
+        f.declare(Some(case.declared), Some(json!(case.executable_digest)))
+            .await;
         if case.via_policy {
             f.policy("*", "allow").await;
         } else {
             f.grant(actor).await;
         }
-        f.declare(Some(case.declared), Some(json!(case.executable_digest)))
-            .await;
         let caller = if case.anonymous { None } else { Some(AGENT) };
         let error = f.run(caller, actor).await;
         let (prefix, names) = case.expected;

@@ -498,3 +498,82 @@ async fn visible_registration_legacy_grant_still_refuses_at_execution_preflight(
         assert!(!f.root.exists(), "preflight must not materialize a run");
     }
 }
+
+#[tokio::test]
+async fn a_declaration_written_under_an_active_grant_is_refused_until_granted_again() {
+    // The BLAKE3 digest of the registered file, computed independently here.
+    let digest = blake3::hash(&std::fs::read("/bin/sh").unwrap())
+        .to_hex()
+        .to_string();
+    // Both keys in one storage write, as a networked row carries them, and
+    // each key alone.
+    let cases = [
+        (
+            "both",
+            vec![
+                ("network", json!("outbound")),
+                ("executable_digest", json!(digest)),
+            ],
+        ),
+        ("network", vec![("network", json!("outbound"))]),
+        (
+            "executable_digest",
+            vec![("executable_digest", json!(digest))],
+        ),
+    ];
+    for (key, writes) in cases {
+        let f = Fixture::new();
+        let (entity, grant) = f.register_and_grant().await;
+        f.run_to_preflight_receipt("grant").await;
+        let mut properties = entity.properties.clone().unwrap();
+        for (name, value) in writes {
+            properties[name] = value;
+        }
+        let mut writer = f.runtime.sql().writer().await.unwrap();
+        assert_eq!(
+            writer
+                .execute(SqlStatement {
+                    sql: "UPDATE entities SET version = version + 1, properties = ?1 WHERE id = ?2"
+                        .into(),
+                    params: vec![
+                        SqlValue::Json(properties),
+                        SqlValue::Text(entity.id.to_string()),
+                    ],
+                    label: Some("test_declaration_written_by_storage".into()),
+                })
+                .await
+                .unwrap(),
+            1
+        );
+        drop(writer);
+        f.run_to_preflight_receipt("default").await;
+
+        let request = f
+            .call(
+                "tool.request",
+                json!({"tool":"pin-shell", "actor":"agent:pin"}),
+            )
+            .await;
+        let regrant = f
+            .call("tool.grant", json!({"id":request["request_id"]}))
+            .await["grant"]
+            .clone();
+        assert_ne!(
+            regrant["definition_digest"], grant["definition_digest"],
+            "{key}"
+        );
+        let check = f
+            .call(
+                "tool.check",
+                json!({"tool":"pin-shell", "actor":"agent:pin"}),
+            )
+            .await;
+        assert_eq!(check["decision"], "allow", "{key}: {check}");
+        assert_eq!(check["source"], "grant", "{key}: {check}");
+        assert_eq!(check["grant_id"], regrant["id"], "{key}: {check}");
+        if key == "executable_digest" {
+            // A row without network reads no network condition at preflight.
+            f.run_to_preflight_receipt("grant").await;
+        }
+    }
+}
