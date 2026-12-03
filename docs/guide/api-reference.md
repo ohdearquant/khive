@@ -4155,10 +4155,11 @@ gets the result and no `receipt`.
 ### `tool.request` — Directive
 
 `tool.request(tool, actor, args, scope, reason, notify)`: returns the decision with `request_id: null` when
-already allowed; otherwise inserts a `requested` row and, when `notify` names an actor and the comm pack
-is loaded, mails it.
+a grant already allows; otherwise inserts a `requested` row and, when `notify` names an actor and the comm
+pack is loaded, mails it. An allow from a policy row or from the side-effect default also inserts a row:
+a tool profile or a `network` declaration is honoured only under a grant, and the row is how one is asked for.
 
-With `args` the request holds that one call: a row is recorded even when policy already allows, its
+With `args` the request holds that one call: a row is recorded even when a grant already allows, its
 `args_digest` and `args` are listed by `tool.requests` and never change, and a grant on it allows only a
 call whose arguments have the same digest. `args` are refused for a tool `tool.call` does not run (a row
 whose source is not `khive:` or `mcp:`), above 65536 canonical bytes, when a `namespace` inside them

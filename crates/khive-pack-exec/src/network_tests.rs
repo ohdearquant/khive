@@ -14,6 +14,7 @@ use super::*;
 use crate::network::seams::{self, Seam};
 use crate::network::{INVALID, UNHONOURED};
 use khive_pack_blob::BlobPack;
+use khive_pack_comm::CommPack;
 use khive_pack_kg::KgPack;
 use khive_pack_tool::ToolPack;
 use khive_runtime::engine_config::{ExecNetworkConfig, ExecSectionConfig};
@@ -137,6 +138,7 @@ impl Fixture {
         let mut builder = VerbRegistryBuilder::new();
         builder.register(KgPack::new(runtime.clone()));
         builder.register(BlobPack::new(runtime.clone()));
+        builder.register(CommPack::new(runtime.clone()));
         builder.register(ToolPack::new(runtime.clone()));
         builder.register(crate::ExecPack::new(runtime.clone()));
         let registry = builder.build().unwrap();
@@ -615,6 +617,78 @@ async fn a_policy_or_default_allow_is_refused_naming_the_source() {
     let error = f.run(Some(AGENT), AGENT).await;
     f.assert_refused(&error, AGENT, UNHONOURED, "allowed from default")
         .await;
+}
+
+/// Arm 58: a row carrying `network`, allowed from `policy` and then from
+/// `default`, is refused by exec, and `tool.request` for it, by name and by
+/// id, still creates a request: a request id, the decision unchanged and the
+/// notice sent. A different actor grants it and the run is honoured.
+#[tokio::test]
+async fn an_allow_not_from_a_grant_asks_for_the_grant_that_honours_the_run() {
+    for (side_effect, source) in [("write", "policy"), ("read", "default")] {
+        let f = Fixture::new(on());
+        f.register(side_effect).await;
+        if source == "policy" {
+            f.policy(AGENT, "allow").await;
+        }
+        f.declare_outbound().await;
+        let error = f.run(Some(AGENT), AGENT).await;
+        let allowed = format!("allowed from {source}");
+        f.assert_refused(&error, AGENT, UNHONOURED, &allowed).await;
+
+        let token = f
+            .runtime
+            .authorize(khive_types::Namespace::parse("local").unwrap())
+            .unwrap();
+        let row = khive_pack_tool::resolve_registered(&f.runtime, &token, TOOL)
+            .await
+            .unwrap();
+        let mut requests = Vec::new();
+        for reference in [TOOL.to_string(), row.id.to_string()] {
+            let reply = f
+                .ok_as(
+                    Some(AGENT),
+                    "tool.request",
+                    json!({ "tool": reference, "actor": AGENT, "notify": OWNER }),
+                )
+                .await;
+            assert_eq!(reply["decision"], "allow", "{source}: {reply}");
+            assert_eq!(reply["source"], source, "{reply}");
+            assert_eq!(reply["status"], "requested", "{reply}");
+            assert_eq!(reply["notified"], true, "{reply}");
+            let id = reply["request_id"].as_str();
+            requests.push(
+                id.unwrap_or_else(|| panic!("a request id: {reply}"))
+                    .to_owned(),
+            );
+        }
+        assert_ne!(requests[0], requests[1], "each call inserts its own row");
+
+        let check = json!({ "tool": TOOL, "actor": AGENT });
+        let decided = f.ok_as(Some(OWNER), "tool.check", check).await;
+        assert_eq!(decided["decision"], "allow", "{decided}");
+        assert_eq!(
+            decided["source"], source,
+            "the open request decides nothing: {decided}"
+        );
+        let inbox = f.ok_as(Some(OWNER), "comm.inbox", json!({})).await;
+        let subject = format!("tool.request: {AGENT} asks for {TOOL}");
+        let notices = inbox["messages"]
+            .as_array()
+            .unwrap_or_else(|| panic!("an inbox: {inbox}"))
+            .iter()
+            .filter(|message| message["subject"] == subject.as_str())
+            .count();
+        assert_eq!(notices, 2, "one notice per request: {inbox}");
+
+        let granted = f
+            .ok_as(Some(OWNER), "tool.grant", json!({ "id": requests[0] }))
+            .await;
+        assert_eq!(granted["grant"]["status"], "granted", "{granted}");
+        let error = f.refused(Some(AGENT), AGENT).await;
+        f.assert_reaches_tree(&error, AGENT, 1).await;
+        assert_eq!(f.receipt(AGENT).await["decision"]["source"], "grant");
+    }
 }
 
 /// Arm 48, second half: an anonymous caller naming itself, by its label or

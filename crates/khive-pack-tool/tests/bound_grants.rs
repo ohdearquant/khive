@@ -442,10 +442,18 @@ async fn a_request_holds_a_call_only_for_a_tool_call_runs_within_its_limit_and_s
     assert!(requested["request_id"].is_string(), "{requested}");
     assert_eq!(requested["status"], "requested", "{requested}");
     assert_eq!(requested["args_digest"], digest(&json!({})), "{requested}");
-    // Control: without args the allow returns at once and records nothing.
+    // Without args, an allow from the default still records the ask for the
+    // grant (ADR-181 Amendment 19 item 1).
+    let asked = f.request("stats", None).await.expect("request");
+    let asked_id = asked["request_id"].as_str().expect("request id").to_owned();
+    assert_eq!(asked["status"], "requested", "{asked}");
+    assert_eq!(f.requests().await.len(), 3);
+    // Control: once a grant allows, a request without args returns at once and
+    // records nothing.
+    f.grant(&asked_id, None).await;
     let fast = f.request("stats", None).await.expect("request");
     assert_eq!(fast["request_id"], Value::Null, "{fast}");
-    assert_eq!(f.requests().await.len(), 2);
+    assert_eq!(f.requests().await.len(), 3);
 }
 
 #[tokio::test]

@@ -1652,9 +1652,12 @@ pub(crate) async fn request(
         Receipt::Skip,
     )
     .await?;
-    // The caller asked for this call to be held, so a request with args
-    // inserts a row even when the decision already allows.
-    if decision.decision == "allow" && call.is_none() {
+    // Only an allow from a grant is answered without a request row (ADR-181
+    // Amendment 19 item 1): an allow from a policy row or from the default
+    // still lets the caller ask for the grant that a tool profile or a
+    // `network` declaration needs. A request with args holds that one call,
+    // so it inserts a row even when a grant already allows.
+    if decision.decision == "allow" && decision.source == "grant" && call.is_none() {
         let mut v = decision.to_json();
         v["ok"] = json!(true);
         v["tool"] = json!(name);

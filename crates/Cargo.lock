@@ -2495,6 +2495,7 @@ dependencies = [
  "khive-db",
  "khive-fs",
  "khive-pack-blob",
+ "khive-pack-comm",
  "khive-pack-kg",
  "khive-pack-tool",
  "khive-runtime",

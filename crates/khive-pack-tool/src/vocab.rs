@@ -298,7 +298,7 @@ pub static TOOL_HANDLERS: [HandlerDef; 18] = [
     },
     HandlerDef {
         name: "tool.request",
-        description: "Ask for approval to call a tool. Returns allow at once when policy already allows; otherwise records a grant request (and optionally notifies an approver) and returns ask or deny. With args the request holds that one call: a row is recorded even when policy already allows, its args_digest and args are listed by tool.requests, and a grant on it allows only a call with the same argument digest. args are refused for a tool tool.call does not run (a row whose source is not khive: or mcp:), above 65536 canonical bytes, or when the credential screen flags a value, and the refusal names the value's path, never the value.",
+        description: "Ask for approval to call a tool. Returns allow at once, with no request row, when a grant already allows; otherwise records a grant request (and optionally notifies an approver) and returns the decision: ask, deny, or an allow from a policy row or the side-effect default, which a tool profile or a network declaration still needs a grant beside. With args the request holds that one call: a row is recorded even when a grant already allows, its args_digest and args are listed by tool.requests, and a grant on it allows only a call with the same argument digest. args are refused for a tool tool.call does not run (a row whose source is not khive: or mcp:), above 65536 canonical bytes, or when the credential screen flags a value, and the refusal names the value's path, never the value.",
         visibility: Visibility::Verb,
         category: VerbCategory::Directive,
         params: &[
