@@ -33,9 +33,10 @@
 # format.
 #
 # `--tree <dir>` scans a directory that holds exactly the tracked files, such as
-# a checkout with no repository beside it, where git cannot run. It walks the
-# directory the way the self-test fixtures are walked: directories named
-# `target` or `.cargo-target` are build output and are not entered. The mode is
+# a checkout with no repository beside it, where git cannot run. It walks every
+# directory under crates/: git mode lists a tracked file under a directory named
+# `target` like any other, so the walk enters those too, and build output left
+# in the directory is scanned rather than skipped. The mode is
 # opt-in and never chosen for the caller: with no flag the scan still refuses a
 # tree git cannot read, so scripts/ci.sh keeps judging the committed tree. The
 # self-test checks that both modes discover the same files for HEAD. In either
@@ -93,7 +94,8 @@ check_ci_phase_order() {
 # Prints what discover() finds under $1 in mode $2 (git or find), one
 # "file <path>" or "symlink <path>" line each, with $1 taken off the front of
 # the path, sorted. A path outside $1 is printed whole after "outside-root", so
-# it can never compare equal to a path inside.
+# it can never compare equal to a path inside. Each step writes a file and is
+# checked on its own, so a failed stage cannot hide behind a later one.
 list_discovered() {
     root="$1"
     mode="$2"
@@ -102,14 +104,19 @@ list_discovered() {
     if ! discover; then
         return 1
     fi
-    {
-        tr '\0' '\n' < "$file_list" | awk -v p="$root/" -v k=file \
-            '{ print k " " (substr($0, 1, length(p)) == p ? substr($0, length(p) + 1) : "outside-root " $0) }'
-        tr '\0' '\n' < "$symlink_list" | awk -v p="$root/" -v k=symlink \
-            '{ print k " " (substr($0, 1, length(p)) == p ? substr($0, length(p) + 1) : "outside-root " $0) }'
-    } | LC_ALL=C sort
-    listed_rc=$?
-    rm -f "$file_list" "$symlink_list"
+    listed="$(mktemp)"
+    listed_rc=0
+    for listed_kind in file symlink; do
+        if [ "$listed_kind" = file ]; then listed_in="$file_list"; else listed_in="$symlink_list"; fi
+        tr '\0' '\n' < "$listed_in" > "$listed.lines" || listed_rc=1
+        awk -v p="$root/" -v k="$listed_kind" \
+            '{ print k " " (substr($0, 1, length(p)) == p ? substr($0, length(p) + 1) : "outside-root " $0) }' \
+            "$listed.lines" >> "$listed" || listed_rc=1
+    done
+    if [ "$listed_rc" -eq 0 ]; then
+        LC_ALL=C sort "$listed" || listed_rc=1
+    fi
+    rm -f "$file_list" "$symlink_list" "$listed" "$listed.lines"
     return "$listed_rc"
 }
 
@@ -868,6 +875,34 @@ LSTREEFAILFIXTURE
         fi
     fi
 
+    # A tracked file under a directory named target, at the crate's top or deep
+    # in its sources, is listed by git mode, so the walk must list it too. This
+    # repository's HEAD has no such file, so the agreement above cannot show it.
+    agree_fx="$tmp/case-agree-target"
+    mkdir -p "$agree_fx/crates/fixture-crate/src/target" "$agree_fx/crates/fixture-crate/target" "$tmp/agree-target-tree"
+    printf 'pub fn lib_value() -> u32 {\n    1\n}\n' > "$agree_fx/crates/fixture-crate/src/lib.rs"
+    printf 'pub fn deep_value() -> u32 {\n    2\n}\n' > "$agree_fx/crates/fixture-crate/src/target/deep.rs"
+    printf 'pub fn top_value() -> u32 {\n    3\n}\n' > "$agree_fx/crates/fixture-crate/target/top.rs"
+    if ! (
+        cd "$agree_fx" && git init -q . \
+            && git config user.email "test@example.com" && git config user.name "test" \
+            && git add -A && git commit -q -m seed
+    ) || ! git -C "$agree_fx" archive --format=tar -o "$tmp/agree-target.tar" HEAD crates \
+        || ! tar -xf "$tmp/agree-target.tar" -C "$tmp/agree-target-tree" \
+        || ! list_discovered "$agree_fx" git > "$tmp/agree-target-git.txt" \
+        || ! list_discovered "$tmp/agree-target-tree" find > "$tmp/agree-target-find.txt"; then
+        echo "self-test FAILED: the target-directory agreement case could not list both modes"
+        status=1
+    elif [ "$(grep -c '^file ' "$tmp/agree-target-git.txt")" -ne 3 ]; then
+        echo "self-test FAILED: git mode should list the three fixture files, both under target directories included"
+        cat "$tmp/agree-target-git.txt"
+        status=1
+    elif ! cmp -s "$tmp/agree-target-git.txt" "$tmp/agree-target-find.txt"; then
+        echo "self-test FAILED: --tree skips a tracked file under a target directory (< git mode, > --tree):"
+        diff "$tmp/agree-target-git.txt" "$tmp/agree-target-find.txt" || true
+        status=1
+    fi
+
     # Security-ordering regression (#560 follow-up): the placeholder scan phase
     # must run before any cargo phase in ci.sh, so no PR-controlled build step or
     # proc-macro runs before the guard reads the tree. A guard running after cargo
@@ -1164,12 +1199,11 @@ with open(out_symlinks, "wb") as fh:
         # stdout. `-print0` + a NUL-delimited transport file sidesteps
         # splitting entirely; `sanitize_for_ci` (applied to every rendered
         # path below, the same function already used on messages) handles
-        # the render side. Only `target`/`.cargo-target` (build-artifact
-        # dirs, per .gitignore) are pruned here -- fixture trees have no git
-        # index to consult.
+        # the render side. Nothing is pruned: the directory is taken to hold
+        # exactly the tracked files, and git mode lists a tracked file under
+        # a directory named `target` as it lists any other.
         if ! find "$root/crates" \
-            \( -name 'target' -o -name '.cargo-target' \) -type d -prune \
-            -o -name '*.rs' -type f -print0 \
+            -name '*.rs' -type f -print0 \
             > "$file_list"; then
             rm -f "$file_list" "$symlink_list"
             echo "stub-marker scan: walking $root/crates failed -- refusing to scan a partial listing" >&2
@@ -1177,14 +1211,12 @@ with open(out_symlinks, "wb") as fh:
         fi
 
         # Filesystem-indirection guard: collect EVERY symlink under crates/
-        # (any name, file or directory), excluding the same pruned
-        # build-artifact dirs. A symlinked .rs is skipped by the -type f pass
+        # (any name, file or directory). A symlinked .rs is skipped by the -type f pass
         # above but compiled by Cargo; a symlinked directory is not descended
         # by find (no -L) yet Cargo builds through it. The python below
         # hard-fails on any of them.
         if ! find "$root/crates" \
-            \( -name 'target' -o -name '.cargo-target' \) -type d -prune \
-            -o -type l -print0 \
+            -type l -print0 \
             > "$symlink_list"; then
             rm -f "$file_list" "$symlink_list"
             echo "stub-marker scan: walking $root/crates for symlinks failed -- refusing to scan a partial listing" >&2

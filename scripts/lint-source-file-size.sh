@@ -47,8 +47,11 @@
 #
 # Tree mode: `--tree <dir>` counts a directory that holds exactly the tracked
 # files, such as a checkout with no repository beside it, where git cannot run.
-# It walks crates/ (directories named target or .cargo-target are build output
-# and are not entered), applies the same population rule, and counts lines the
+# It walks every directory under crates/, because git mode counts a tracked file
+# under a directory named target like any other, and build output left in the
+# directory is counted rather than skipped. A symlinked .rs file under crates/
+# is refused, as the stub-marker scan refuses every symlink there in the
+# committed tree. It applies the same population rule, and counts lines the
 # way `git grep -c` does: a final line with no newline counts, and an empty file
 # is left out. The allow-list is the tree's own copy. The growth arm runs only
 # when `--base-allowlist <file>` names the base branch copy of the allow-list,
@@ -110,15 +113,26 @@ count_lines() {
 # no newline as git grep does, and an empty file yields no record and is left
 # out as git grep leaves it out. A path git would quote (a byte outside
 # printable ASCII, a double quote or a backslash) is quoted here too, so
-# count_lines refuses it in both modes. find exits nonzero when an awk run
-# fails, and the caller reads that status.
+# count_lines refuses it in both modes. A symlinked .rs file is refused before
+# anything is counted: -type f would skip it, and a skipped file is a file the
+# check never judged. find exits nonzero when an awk run fails, and the caller
+# reads that status.
 tree_counts() {
     if [ ! -d "$1/crates" ]; then
         echo "source-file-size lint: $1 has no crates directory -- the check would silently be a no-op" >&2
         return 1
     fi
-    find "$1/crates" \( -name target -o -name .cargo-target \) -type d -prune \
-        -o -name '*.rs' -type f -exec awk -v prefix="$1/" '
+    tc_links="$(find "$1/crates" -name '*.rs' -type l)" || {
+        echo "source-file-size lint: walking $1/crates for symlinks failed -- refusing to count a partial listing" >&2
+        return 1
+    }
+    if [ -n "$tc_links" ]; then
+        printf '%s\n' "$tc_links" | awk -v prefix="$1/" "$AWK_SAFE"'
+        { printf "source-file-size lint: a symlinked .rs file cannot be counted, commit the file itself: %s\n", safe(substr($0, length(prefix) + 1)) > "/dev/stderr" }
+        '
+        return 1
+    fi
+    find "$1/crates" -name '*.rs' -type f -exec awk -v prefix="$1/" '
         function emit() {
             rel = substr(prev, length(prefix) + 1)
             if (rel ~ /[^ -~]/ || index(rel, "\"") || index(rel, "\\")) rel = "\"" rel "\""
@@ -258,7 +272,7 @@ list_counts() {
     lc_work="$3"
     if [ "$lc_mode" = tree ]; then
         if ! tree_counts "$lc_root" > "$lc_work/grep.out"; then
-            echo "source-file-size lint: walking $lc_root/crates failed -- refusing to count a partial listing" >&2
+            echo "source-file-size lint: counting $lc_root/crates in tree mode failed -- refusing to count a partial listing" >&2
             return 1
         fi
     else
@@ -465,12 +479,15 @@ self_test() {
     # Population: one counted file over the cap, one exactly at the cap, and
     # every shape the population rule must leave out, each far over the cap.
     # The unlisted case is the known-positive control for that rule: its log
-    # must name big.rs and none of the ignored files in the same run.
+    # must name big.rs and none of the ignored files in the same run. deep.rs
+    # sits under a directory named target inside the sources: it is counted,
+    # and the agreement case below shows tree mode counts it too.
     repo="$tmp/population"
     fixture_init "$repo"
-    mkdir -p "$repo/crates/fixture/src/tests" "$repo/crates/fixture/tests"
+    mkdir -p "$repo/crates/fixture/src/tests" "$repo/crates/fixture/tests" "$repo/crates/fixture/src/target"
     fixture_lines "$big" > "$repo/crates/fixture/src/big.rs"
     fixture_lines "$CAP" > "$repo/crates/fixture/src/exact.rs"
+    fixture_lines 3 > "$repo/crates/fixture/src/target/deep.rs"
     for ignored in src/tests.rs src/big_tests.rs src/big_test.rs src/test_support.rs src/tests/deep.rs tests/it.rs src/notes.txt; do
         fixture_lines "$((CAP + 50))" > "$repo/crates/fixture/$ignored"
     done
@@ -604,6 +621,24 @@ self_test() {
         run_case no-git-with-tree "$tmp/edge-head" tree pass "1 file(s) counted, 1 listed over the $CAP-line cap: OK" ""
     else
         echo "self-test FAILED: could not write the edge fixture's HEAD out with git archive"
+        status=1
+    fi
+    # The population fixture holds every shape the rule leaves out and a
+    # counted file under a directory named target: both modes must count the
+    # same files. A symlinked .rs file added to the written-out tree is then
+    # refused by tree mode, never skipped.
+    if write_head "$repo" "$tmp/population-head"; then
+        compare_counts population "$repo" "$tmp/population-head"
+        if ! grep -qF 'crates/fixture/src/target/deep.rs' "$tmp/population-counts/tree/counts"; then
+            echo "self-test FAILED: tree mode did not count the file under src/target"
+            status=1
+        fi
+        printf '%s\n' "crates/fixture/src/big.rs $big" | write_allowlist "$tmp/population-head"
+        run_case tree-without-symlink "$tmp/population-head" tree pass "1 listed over the $CAP-line cap: OK" ""
+        ln -s big.rs "$tmp/population-head/crates/fixture/src/link.rs"
+        run_case tree-symlink-refused "$tmp/population-head" tree fail "a symlinked .rs file cannot be counted, commit the file itself: crates/fixture/src/link.rs" ""
+    else
+        echo "self-test FAILED: could not write the population fixture's HEAD out with git archive"
         status=1
     fi
     if write_head "$ROOT" "$tmp/root-head"; then
