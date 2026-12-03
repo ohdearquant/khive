@@ -12,7 +12,9 @@ use crate::local_handlers::{
     checked_policy, denied, gate_reason, oid, optional, required, validate_keys, Failure,
 };
 use crate::receipts::{self, Disposition, Receipt};
-use crate::remote_transport::{ApiRequest, FetchRequest, Fetched, PushRequest, RemoteError};
+use crate::remote_transport::{
+    ApiRequest, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest, RemoteError,
+};
 use crate::sql::sql;
 use crate::write_argv::{reject_force, validate_ref_name, validate_repo_path};
 use crate::{credentials, local_git, GitPack};
@@ -41,6 +43,24 @@ impl From<RemoteError> for Failure {
             RemoteError::Unknown => Self::unknown("remote_unknown"),
         }
     }
+}
+
+/// A push the remote refused, reported as ADR-182 Amendment 26 says: the case joins the receipt's
+/// result and the reply, and the status line goes to the reply alone.
+fn push_refusal(receipt: &mut Receipt, refusal: PushRefusal) -> Failure {
+    let detail = match refusal {
+        PushRefusal::RemoteRejected { status_line } => {
+            receipt.result["refusal_case"] = json!("remote_rejected");
+            json!({"refusal_case":"remote_rejected", "remote_status_line":status_line})
+        }
+        PushRefusal::AlreadyAtTarget => {
+            receipt.result["refusal_case"] = json!("already_at_target");
+            json!({"refusal_case":"already_at_target"})
+        }
+    };
+    let mut failure = Failure::refused("remote_refused");
+    failure.detail = Some(detail.to_string());
+    failure
 }
 
 fn keys(verb: &str) -> &'static [&'static str] {
@@ -791,8 +811,9 @@ impl GitPack {
         let result = json!({"ref":format!("refs/heads/{branch}"), "sha":expected, "remote":target.remote, "refspec":format!("{expected}:refs/heads/{branch}")});
         receipt.result = result.clone();
         receipts::persist(self.runtime(), receipt).await?;
-        self.remote_transport()
-            .push(
+        let pushed = self
+            .remote_transport()
+            .push_reported(
                 secret,
                 PushRequest {
                     repo: receipt.repo.clone().into(),
@@ -802,7 +823,12 @@ impl GitPack {
                     expected_remote: old,
                 },
             )
-            .await?;
+            .await;
+        match pushed {
+            Ok(()) => {}
+            Err(PushFailure::Refused(refusal)) => return Err(push_refusal(receipt, refusal)),
+            Err(PushFailure::Remote(error)) => return Err(error.into()),
+        }
         let observed = self
             .remote_transport()
             .remote_ref(secret, &target.remote, branch)

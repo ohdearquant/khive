@@ -230,3 +230,101 @@ async fn remote_push_null_is_create_only_and_equal_sha_is_not_an_effect() {
     f.refusal(&f.actor, "git.push", p, "already_at_target")
         .await;
 }
+
+/// The receipt row as stored, every field, for absence checks.
+fn stored(receipt: &Receipt) -> String {
+    receipt.to_value().to_string()
+}
+
+#[tokio::test]
+async fn remote_push_rejected_at_the_destination_names_the_case_and_its_line() {
+    let f = Fixture::new(true, None).await;
+    let local = git(&f.repo, &["for-each-ref"]);
+    // The remote moves after the preflight read, so the lease makes the push's own row `!`.
+    f.remote.state.lock().unwrap().remote_race = Some(f.middle.clone());
+    let error = f
+        .call(&f.actor, "git.push", f.push())
+        .await
+        .unwrap_err()
+        .to_string();
+    let receipt = f.last(&f.actor).await;
+    assert!(
+        error.starts_with(&format!("remote_refused; receipt_id={}: ", receipt.id)),
+        "{error}"
+    );
+    let detail: Value =
+        serde_json::from_str(error.split_once(": ").unwrap().1).expect("detail is JSON");
+    assert_eq!(detail["refusal_case"], "remote_rejected");
+    let line = detail["remote_status_line"].as_str().unwrap();
+    assert!(line.starts_with("!\t"), "{line}");
+    assert!(line.contains("refs/heads/work") && line.contains("stale info"), "{line}");
+    assert_eq!(receipt.disposition, Disposition::NotCommitted);
+    assert_eq!(receipt.reason.as_deref(), Some("remote_refused"));
+    assert_eq!(receipt.result["refusal_case"], "remote_rejected");
+    let row = stored(&receipt);
+    assert!(!row.contains("remote_status_line") && !row.contains("stale info"), "{row}");
+    assert_eq!(remote_head(&f.remote.bare), Some(f.middle.clone()));
+    // No marker: the clone's refs are as they were.
+    assert_eq!(git(&f.repo, &["for-each-ref"]), local);
+    assert_eq!(f.remote.writes(), 0);
+}
+
+#[tokio::test]
+async fn remote_push_finding_the_candidate_already_there_names_the_case_alone() {
+    let f = Fixture::new(true, None).await;
+    let local = git(&f.repo, &["for-each-ref"]);
+    // The remote reaches the candidate after the preflight read: the push's row is `=`.
+    f.remote.state.lock().unwrap().remote_race = Some(f.head.clone());
+    let error = f
+        .call(&f.actor, "git.push", f.push())
+        .await
+        .unwrap_err()
+        .to_string();
+    let receipt = f.last(&f.actor).await;
+    let detail: Value = serde_json::from_str(
+        error
+            .strip_prefix(&format!("remote_refused; receipt_id={}: ", receipt.id))
+            .unwrap_or_else(|| panic!("{error}")),
+    )
+    .unwrap();
+    assert_eq!(detail, json!({"refusal_case":"already_at_target"}));
+    assert_eq!(receipt.disposition, Disposition::NotCommitted);
+    assert_eq!(receipt.result["refusal_case"], "already_at_target");
+    assert_eq!(remote_head(&f.remote.bare), Some(f.head.clone()));
+    assert_eq!(git(&f.repo, &["for-each-ref"]), local);
+}
+
+#[tokio::test]
+async fn remote_push_rejection_line_keeps_the_reason_and_loses_both_credentials() {
+    let f = Fixture::new(true, None).await;
+    let local = git(&f.repo, &["for-each-ref"]);
+    let reason = "refusing to update a workflow file without the workflows permission";
+    f.remote.state.lock().unwrap().push_rejection = Some(format!(
+        "!\trefs/heads/work:refs/heads/work\t[remote rejected] ({reason}; https://x-access-token:{SECRET}@github.com/fixture/project.git {SECRET})"
+    ));
+    let error = f
+        .call(&f.actor, "git.push", f.push())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(reason), "{error}");
+    assert!(error.contains("https://github.com/fixture/project.git"), "{error}");
+    assert!(!error.contains(SECRET) && !error.contains("x-access-token"), "{error}");
+    let receipt = f.last(&f.actor).await;
+    assert_eq!(receipt.result["refusal_case"], "remote_rejected");
+    let row = stored(&receipt);
+    assert!(!row.contains(SECRET) && !row.contains(reason), "{row}");
+    assert!(!row.contains("remote_status_line"), "{row}");
+    assert_eq!(remote_head(&f.remote.bare), Some(f.base.clone()));
+    assert_eq!(git(&f.repo, &["for-each-ref"]), local);
+}
+
+#[tokio::test]
+async fn remote_push_success_carries_no_refusal_case() {
+    let f = Fixture::new(true, None).await;
+    let result = f.call(&f.actor, "git.push", f.push()).await.unwrap();
+    assert!(result.get("refusal_case").is_none(), "{result}");
+    let receipt = f.last(&f.actor).await;
+    assert_eq!(receipt.disposition, Disposition::Committed);
+    assert!(receipt.result.get("refusal_case").is_none());
+}

@@ -823,3 +823,40 @@ fn curl_config_carries_the_credential_only_when_given_and_refuses_unquotable_tex
         );
     }
 }
+
+#[test]
+fn status_line_loses_the_credential_and_every_url_userinfo_and_keeps_the_reason() {
+    let row = "!\trefs/heads/w:refs/heads/w\t[remote rejected] (see https://x-access-token:tok_1@host.invalid/o/r.git and tok_1; also http://u:p@ss@h2.invalid ok)";
+    assert_eq!(
+        strip_status_line(row, Some("tok_1")),
+        "!\trefs/heads/w:refs/heads/w\t[remote rejected] (see https://host.invalid/o/r.git and ; also http://h2.invalid ok)"
+    );
+    // Without a credential only the userinfo goes; an address with no scheme separator is kept.
+    assert_eq!(
+        strip_status_line("! a https://u@h.invalid/x git@h.invalid:o/r", None),
+        "! a https://h.invalid/x git@h.invalid:o/r"
+    );
+    // An empty credential removes nothing, and a line with no URL comes back whole.
+    let plain = "!\trefs/heads/w:refs/heads/w\t[rejected] (stale info)";
+    assert_eq!(strip_status_line(plain, Some("")), plain);
+    assert_eq!(strip_status_line(plain, None), plain);
+    assert_eq!(strip_status_line("see https://", None), "see https://");
+}
+
+#[test]
+fn a_push_failure_reads_as_the_published_remote_error() {
+    assert_eq!(
+        RemoteError::from(PushFailure::Refused(PushRefusal::AlreadyAtTarget)),
+        RemoteError::Refused
+    );
+    assert_eq!(
+        RemoteError::from(PushFailure::Refused(PushRefusal::RemoteRejected {
+            status_line: "!".into()
+        })),
+        RemoteError::Refused
+    );
+    assert_eq!(
+        RemoteError::from(PushFailure::Remote(RemoteError::Unknown)),
+        RemoteError::Unknown
+    );
+}
