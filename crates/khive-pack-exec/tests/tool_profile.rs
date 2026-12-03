@@ -114,7 +114,9 @@ impl Fixture {
         .await;
     }
 
-    /// The agent asks for the tool and the owner grants it.
+    /// The agent asks for the tool and the owner grants it. Only the macOS
+    /// run below calls it.
+    #[cfg(target_os = "macos")]
     async fn grant(&self, name: &str) {
         self.grant_for(name, AGENT, None).await;
     }
