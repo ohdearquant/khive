@@ -300,3 +300,50 @@ Acceptance:
 7. An add to a deleted entity is refused as `entity_deleted`, to a merged-away one as
    `entity_merged`, and to a missing one as not found; a malformed or secret-shaped key is refused
    before any read.
+
+## Amendment 2 (2026-11-28): bounded entity key contention
+
+**Status**: Proposed.
+
+[Issue #6880][6880-issue] covers a claim lost to a competing writer that releases it before
+the original request can read the winner. Keep section 1's atomic claim and existing holder
+visibility rules.
+
+1. **Keyed entity create.** Count only a proven lost key claim against the existing budget of
+   three attempts. After the third loss, read the holder once more. A matching live holder
+   follows the existing exact replay and disclosure rule, including `created: false` where
+   disclosure is allowed. A differing live holder follows the existing `key_conflict` rule.
+   If the final lookup finds no live holder, return the existing error kind `unavailable`
+   with `details.reason = "entity_key_contention"`, `retryable: true` and
+   `domain_disposition: "not_committed"`. The runtime error projection adds a row for
+   `(Unavailable, entity_key_contention)` that sets this disposition. The response uses
+   the existing error envelope and no numeric error code. The failed request has no entity, key, alias,
+   index or create-event effects. A retry makes a fresh judgment. Other storage and settlement errors
+   keep their existing classifications.
+2. **Direct entity restore.** Check all released keys against competing claims in the restore
+   writer transaction. A stable taken key produces the existing `restore_key_conflict`
+   naming every taken key under the existing disclosure rule. If the observed holder releases
+   the key, the request may retry the reclaim and atomically restore every key. Allow
+   at most three attempts in total, including the initial attempt. Use a restore-local
+   `ENTITY_KEY_RESTORE_ATTEMPTS = 3`, matching the create runtime's `KEYED_CREATE_ATTEMPTS`.
+   Exhaustion uses actual taken-key evidence captured by the writer. An empty later read
+   supplies no conflict evidence by itself. Each terminal outcome either restores the row
+   with all its keys or leaves the tombstone and its released keys intact with a typed
+   `restore_key_conflict`. Canonical changesets already capture taken keys in their writer
+   snapshot and roll back the entire changeset on that conflict.
+
+[`KhiveError::retry_hint`][6880-kinds] marks availability failures as retryable.
+The [`key_holder_unresolved` row in `runtime_error_value_inner`][6880-unresolved]
+keeps the existing memory and message response at unknown disposition. The new reason carries a stronger
+proof from the losing keyed entity claim's rolled-back unit.
+
+Acceptance uses an existing test seam and a private database to observe a real competing
+claim and release at each attempt. No hook is added to production code. For create, exercise three
+losses with each final state (matching holder, differing holder, and no holder), then verify the
+typed error and absence of effects in the last case.
+For direct restore, witness a key taken after the read and released before the subsequent
+lookup, and assert a complete restore or the named refusal against the witnessed keys.
+
+[6880-issue]: https://github.com/ohdearquant/khive/issues/6880
+[6880-kinds]: ../../crates/khive-types/src/khive_error.rs#L517-L522
+[6880-unresolved]: ../../crates/khive-runtime/src/error_projection.rs#L168-L178

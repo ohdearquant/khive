@@ -22,6 +22,17 @@ pub(super) enum EntityCreateWrite {
     KeyHeld,
 }
 
+fn lost_entity_key_claim(failure: &AtomicOpFailure) -> bool {
+    matches!(
+        failure,
+        AtomicOpFailure::GuardFailed {
+            statement_label: Some(label),
+            expected,
+            observed: 0,
+        } if label == ENTITY_KEY_CLAIM_LABEL && *expected == AffectedRowGuard::exactly(1)
+    )
+}
+
 impl EntityCreateWrite {
     pub(super) fn into_written(
         self,
@@ -852,19 +863,12 @@ impl KhiveRuntime {
                             degradations,
                         ));
                     }
+                    Ok(AtomicRunOutcome::RolledBack { failure, .. })
+                        if lost_entity_key_claim(&failure) =>
+                    {
+                        return Ok(EntityCreateWrite::KeyHeld);
+                    }
                     Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
-                        // The finalizer reports a failed required statement
-                        // as a finalization failure, so a lost key race is
-                        // told apart by reading the key's holder now.
-                        if let Some(key) = key {
-                            let holder = self
-                                .entities(token)?
-                                .get_entity_by_key(ns, kind, key)
-                                .await?;
-                            if holder.is_some_and(|holder| holder.id != entity.id) {
-                                return Ok(EntityCreateWrite::KeyHeld);
-                            }
-                        }
                         return Err(RuntimeError::Internal(format!(
                             "entity finalization rolled back: {failure:?}"
                         )));
@@ -933,14 +937,9 @@ impl KhiveRuntime {
                         ));
                     }
                 }
-                Ok(AtomicRunOutcome::RolledBack {
-                    failure:
-                        AtomicOpFailure::GuardFailed {
-                            statement_label: Some(label),
-                            ..
-                        },
-                    ..
-                }) if label == ENTITY_KEY_CLAIM_LABEL => {
+                Ok(AtomicRunOutcome::RolledBack { failure, .. })
+                    if lost_entity_key_claim(&failure) =>
+                {
                     return Ok(EntityCreateWrite::KeyHeld);
                 }
                 Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
