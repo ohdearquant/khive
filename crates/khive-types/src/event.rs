@@ -557,6 +557,14 @@ pub struct ToolCheckDecidedPayload {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub definition_digest: Option<String>,
+    /// Digest of the call's arguments, set when the decision was computed for
+    /// a described call (ADR-180 Amendment 14 item 5). The arguments are
+    /// deliberately absent.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub args_digest: Option<String>,
 }
 
 /// One `tool.call` that its decision allowed (ADR-180 Amendment 9 item 9). The
@@ -587,6 +595,13 @@ pub struct ToolCalledPayload {
     pub error_class: Option<String>,
     /// The refusal or failure's reason, from a fixed vocabulary.
     pub error_reason: Option<String>,
+    /// Digest of the arguments dispatched, on every call (ADR-180 Amendment
+    /// 14 item 5).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub args_digest: Option<String>,
 }
 
 /// A correction to the four policy inputs covered by a tool registration digest.

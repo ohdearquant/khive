@@ -21,7 +21,7 @@ use crate::ToolPack;
 const ADMIN: &str = "operator";
 
 async fn request_grant(runtime: &KhiveRuntime, actor: &str, tool: &str) -> GrantRow {
-    insert_grant_request(runtime, "source", actor, tool, None, None)
+    insert_grant_request(runtime, "source", actor, tool, None, None, None)
         .await
         .expect("grant requested")
 }
@@ -77,7 +77,7 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
     let mut actors = Vec::new();
     for (index, expires_at) in expiries.into_iter().enumerate() {
         let actor = format!("agent-{index}");
-        let row = insert_grant_request(&runtime, "source", &actor, "tool-x", None, None)
+        let row = insert_grant_request(&runtime, "source", &actor, "tool-x", None, None, None)
             .await
             .expect("grant requested");
         set_grant_status(
@@ -115,9 +115,17 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
     .await
     .expect("counted grant decided");
     assert_eq!(
-        spend_grant_use(&runtime, "source", &spent.id, "agent-spent", "tool-x", None)
-            .await
-            .expect("spend unit"),
+        spend_grant_use(
+            &runtime,
+            "source",
+            &spent.id,
+            "agent-spent",
+            "tool-x",
+            None,
+            None
+        )
+        .await
+        .expect("spend unit"),
         GrantSpend::Consumed { uses_left: 0 }
     );
     handlers::register(&runtime, &token, json!({"name": "tool-new"}))
@@ -134,7 +142,7 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
     }
     let mut grants_in_force = 0_u64;
     for actor in &actors {
-        let active = select_active_grant(&runtime, "source", actor, "tool-x", now, None)
+        let active = select_active_grant(&runtime, "source", actor, "tool-x", now, None, None)
             .await
             .expect("grant read");
         grants_in_force += u64::from(active.is_some());
@@ -147,7 +155,7 @@ async fn khive_db_counts_match_the_tool_packs_own_liveness_and_expiry_reads() {
         ("agent-invalidated", "tool-new"),
         ("agent-spent", "tool-x"),
     ] {
-        let active = select_active_grant(&runtime, "source", actor, tool, now, None)
+        let active = select_active_grant(&runtime, "source", actor, tool, now, None, None)
             .await
             .expect("grant read");
         extra_in_force += u64::from(active.is_some());

@@ -223,6 +223,7 @@ fn tool_called_payload_names_the_call_and_never_its_arguments_or_result() {
         outcome: "ok".into(),
         error_class: None,
         error_reason: None,
+        args_digest: Some("0".repeat(64)),
     };
     let value = serde_json::to_value(&payload).unwrap();
     let mut keys: Vec<&str> = value
@@ -236,6 +237,7 @@ fn tool_called_payload_names_the_call_and_never_its_arguments_or_result() {
         keys,
         [
             "actor",
+            "args_digest",
             "decision_id",
             "decision_source",
             "error_class",
@@ -272,5 +274,6 @@ fn a_decision_payload_without_a_registration_pin_reads_and_writes_as_before() {
         serde_json::from_value(stored.clone()).unwrap();
     assert_eq!(payload.registry_id, None);
     assert_eq!(payload.definition_digest, None);
+    assert_eq!(payload.args_digest, None);
     assert_eq!(serde_json::to_value(&payload).unwrap(), stored);
 }

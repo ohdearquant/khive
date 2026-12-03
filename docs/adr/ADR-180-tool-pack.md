@@ -2238,8 +2238,9 @@ Each arm names its must-fail control, stated before the run.
    `{}` on legacy rows; the B arm goes red.
 4. The receipt identifies the approved call. The `tool_called` event of the A call, read with `get` from its receipt
    id, carries `args_digest` equal to the digest of A and to the grant row's stored digest, and a `decision_id` equal
-   to the grant id; it carries neither A nor the result. Control: digest the request's raw argument text instead of
-   the dispatched value, with a call whose keys are in a different order from the request's; the arm goes red.
+   to the grant id; it carries neither A nor the result. Control: write the digest of `{}` into the `tool_called`
+   event instead of the digest of the dispatched value; the arm goes red. A control on raw argument text cannot be
+   built: no code past the request parser holds that text, and arm 1 already covers key order.
 5. Resume runs the approved call once. `tool.request(tool, args=A)` on a `write` tool inserts a row; another actor
    grants it; `tool.call(request_id)` dispatches A exactly (a marker verb records the arguments it received) and
    returns its result. Its receipt carries `request_id`, `resumed: true` and the digest of A, and the row's

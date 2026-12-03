@@ -124,6 +124,28 @@ pub fn check_json_at(value: &serde_json::Value, record: &str, field: &str) -> Ru
     locate(check_json(value), record, field)
 }
 
+/// [`check_json_at`] that also names where inside the value the match was:
+/// the location is `record.field` followed by the JSON path of the matched
+/// string, such as `tool.request.args.headers.api_key` or
+/// `tool.request.args.items[2]`. A matched object key is named by its parent's
+/// path, so the key is never echoed, and no location carries a scanned value.
+pub fn check_json_path_at(
+    value: &serde_json::Value,
+    record: &str,
+    field: &str,
+) -> RuntimeResult<()> {
+    property_context::check_naming_path(value).map_err(|error| match error {
+        RuntimeError::SecretDetected(matched) => RuntimeError::SecretDetected(SecretMatch {
+            location: Some(format!(
+                "{record}.{field}{}",
+                matched.location.as_deref().unwrap_or_default()
+            )),
+            ..matched
+        }),
+        other => other,
+    })
+}
+
 /// Scan the supplied note fields in content, name, then properties order.
 ///
 /// Returns the first refusal unchanged, located under `record` (for example,

@@ -318,6 +318,7 @@ impl Fixture {
                         &tool,
                         now,
                         registration.as_ref(),
+                        None,
                     )
                     .await;
                     Ok(Box::new(answer) as Box<dyn Any + Send>)
@@ -509,8 +510,17 @@ async fn observed_check(
 ) -> Result<bool, RuntimeError> {
     let mut reader = ObservedReader::new(f).await;
     reader.patch = state.patch();
-    let answer =
-        grant_is_active_on(&mut reader, "local", HELD, ACTOR, TOOL, NOW, registration).await;
+    let answer = grant_is_active_on(
+        &mut reader,
+        "local",
+        HELD,
+        ACTOR,
+        TOOL,
+        NOW,
+        registration,
+        None,
+    )
+    .await;
     assert_eq!(
         reader.calls.len(),
         1,
@@ -1005,7 +1015,7 @@ async fn consume(f: &Fixture, marker: &str) -> (bool, u64) {
     let marker = marker.to_string();
     let result = f.rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
         let outcome: Result<(bool,u64),RuntimeError> = async {
-            let active = grant_is_active_on(writer,"local",HELD,ACTOR,TOOL,NOW,None).await?;
+            let active = grant_is_active_on(writer,"local",HELD,ACTOR,TOOL,NOW,None,None).await?;
             let changed = if active { writer.execute(statement("UPDATE tool_grants SET decision_note=?1 WHERE namespace='local' AND id=?2",vec![text(&marker),text(HELD)])).await? } else {0};
             Ok((active,changed))
         }.await;
@@ -1296,7 +1306,8 @@ async fn named_grant_preserves_every_first_reader_error_without_retry() {
         let expected = fingerprint(&error);
         let mut reader = ObservedReader::new(&f).await;
         reader.first_error = Some(error);
-        let result = grant_is_active_on(&mut reader, "local", HELD, ACTOR, TOOL, NOW, None).await;
+        let result =
+            grant_is_active_on(&mut reader, "local", HELD, ACTOR, TOOL, NOW, None, None).await;
         assert_eq!(
             reader.calls.len(),
             1,

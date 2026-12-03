@@ -34,6 +34,34 @@ pub fn opt_u32(params: &Value, key: &str, default: u32, max: u32) -> Result<u32,
 
 pub use khive_storage::now_micros;
 
+/// The bytes a call's argument digest starts with, before one zero byte
+/// (ADR-180 Amendment 14 item 1).
+const ARGS_DIGEST_DOMAIN: &[u8] = b"khive.tool-call-args.v1";
+
+/// The canonical bytes of the JSON object a call dispatches. Amendment 2's
+/// serializer is the only one used, so key order does not move the bytes and
+/// any value does.
+pub fn canonical_call_args(args: &Value) -> Result<Vec<u8>, RuntimeError> {
+    khive_types::canonical_json_bytes(args)
+        .map_err(|error| RuntimeError::InvalidInput(format!("args cannot be serialized: {error}")))
+}
+
+/// The argument digest of a call whose canonical argument bytes are
+/// `canonical`: BLAKE3 over the domain bytes, one zero byte and those bytes,
+/// written as lowercase hex (ADR-180 Amendment 14 item 1).
+pub fn call_args_digest(canonical: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ARGS_DIGEST_DOMAIN);
+    hasher.update(&[0]);
+    hasher.update(canonical);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// [`call_args_digest`] of the canonical bytes of `args`.
+pub fn args_digest(args: &Value) -> Result<String, RuntimeError> {
+    canonical_call_args(args).map(|bytes| call_args_digest(&bytes))
+}
+
 /// Prepare the namespace-local authorization changes for a captured registry row.
 /// Execute these only with the row's guarded retirement in the same writer unit.
 pub fn registry_retirement_statements(
@@ -394,6 +422,19 @@ fn uses_left(row: &SqlRow, id: &str) -> Result<Option<i64>, RuntimeError> {
     }
 }
 
+// The digest an argument-bound grant carries: NULL for an unbound grant,
+// otherwise text. Any other stored value is a malformed row, never an unbound
+// grant: a grant whose binding cannot be read must not allow every call.
+fn bound_digest(row: &SqlRow, id: &str) -> Result<Option<String>, RuntimeError> {
+    match row.get("args_digest") {
+        None | Some(SqlValue::Null) => Ok(None),
+        Some(SqlValue::Text(value)) => Ok(Some(value.clone())),
+        _ => Err(RuntimeError::Internal(format!(
+            "invalid tool_grants row {id}: SQL column args_digest must be text or NULL"
+        ))),
+    }
+}
+
 // SQLite evaluates activity before Rust sees a row. Rank malformed
 // timestamps first so an invalid inactive row cannot disappear into a default
 // allow. The bounds match `timestamp` and keep the upper endpoint exclusive.
@@ -581,6 +622,15 @@ pub(crate) struct GrantRow {
     pub invalidated_by_registry_id: Option<String>,
     pub invalidated_at: Option<i64>,
     pub uses_left: Option<i64>,
+    /// The digest of the one call a grant on this row approves, and that
+    /// call's canonical arguments, both written once when the request is
+    /// inserted (ADR-180 Amendment 14 item 2).
+    pub args_digest: Option<String>,
+    pub call_args: Option<String>,
+    /// When `tool.call(request_id)` consumed the stored call, and the id of
+    /// that call's `tool_called` event (ADR-180 Amendment 14 item 4).
+    pub call_consumed_at: Option<i64>,
+    pub call_receipt_id: Option<String>,
 }
 
 impl GrantRow {
@@ -628,6 +678,15 @@ impl GrantRow {
                 "invalidated_at",
             )?,
             uses_left: uses_left(row, row.text("id").unwrap_or("<unreadable id>"))?,
+            args_digest: bound_digest(row, row.text("id").unwrap_or("<unreadable id>"))?,
+            call_args: text(row, "call_args"),
+            call_consumed_at: timestamp(
+                row,
+                "tool_grants",
+                row.text("id").unwrap_or("<unreadable id>"),
+                "call_consumed_at",
+            )?,
+            call_receipt_id: text(row, "call_receipt_id"),
         })
     }
 
@@ -662,6 +721,10 @@ impl GrantRow {
             invalidated_by_registry_id: text(row, "invalidated_by_registry_id"),
             invalidated_at: timestamp(row, "tool_grants", &id, "invalidated_at")?,
             uses_left: uses_left(row, &id)?,
+            args_digest: bound_digest(row, &id)?,
+            call_args: text(row, "call_args"),
+            call_consumed_at: timestamp(row, "tool_grants", &id, "call_consumed_at")?,
+            call_receipt_id: text(row, "call_receipt_id"),
         })
     }
 
@@ -683,11 +746,20 @@ impl GrantRow {
             "invalidated_by_registry_id": self.invalidated_by_registry_id,
             "invalidated_at": iso(self.invalidated_at),
             "uses_left": self.uses_left,
+            "args_digest": self.args_digest,
+            // The stored call is shown as the object it was, so an approver
+            // reads the exact call before deciding.
+            "args": self.call_args.as_deref().map(|stored| {
+                serde_json::from_str::<Value>(stored)
+                    .unwrap_or_else(|_| Value::String(stored.to_string()))
+            }),
+            "call_consumed_at": iso(self.call_consumed_at),
+            "call_receipt_id": self.call_receipt_id,
         })
     }
 }
 
-const GRANT_COLUMNS: &str = "id, actor, tool, scope, reason, status, requested_at, decided_at, decided_by, expires_at, decision_note, registry_id, definition_digest, invalidated_by_registry_id, invalidated_at, uses_left";
+const GRANT_COLUMNS: &str = "id, actor, tool, scope, reason, status, requested_at, decided_at, decided_by, expires_at, decision_note, registry_id, definition_digest, invalidated_by_registry_id, invalidated_at, uses_left, args_digest, call_args, call_consumed_at, call_receipt_id";
 const POLICY_COLUMNS: &str = "id, actor, tool, decision, note, created_at, created_by, updated_at, updated_by, history, deleted_at, deleted_by";
 
 pub(crate) async fn list_policies(
@@ -946,6 +1018,7 @@ pub(crate) async fn select_active_grant(
     tool: &str,
     now: i64,
     registration: Option<&RegistryPin>,
+    args_digest: Option<&str>,
 ) -> Result<Option<GrantRow>, RuntimeError> {
     let mut reader = rt.sql().reader().await?;
     Ok(select_grant_on(
@@ -955,6 +1028,7 @@ pub(crate) async fn select_active_grant(
         tool,
         now,
         registration,
+        args_digest,
         GrantSelector::ByActor,
     )
     .await?
@@ -966,6 +1040,7 @@ enum GrantSelector<'a> {
     Id(&'a str),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn select_grant_on(
     reader: &mut dyn SqlReader,
     ns: &str,
@@ -973,9 +1048,11 @@ async fn select_grant_on(
     tool: &str,
     now: i64,
     registration: Option<&RegistryPin>,
+    args_digest: Option<&str>,
     selector: GrantSelector<'_>,
 ) -> Result<Option<(GrantRow, bool)>, RuntimeError> {
-    let (statement, by_id) = grant_select_statement(ns, actor, tool, now, registration, selector);
+    let (statement, by_id) =
+        grant_select_statement(ns, actor, tool, now, registration, args_digest, selector);
     let rows = reader.query_all(statement).await?;
     grant_from_row(rows.first(), by_id)
 }
@@ -988,6 +1065,7 @@ fn grant_select_statement(
     tool: &str,
     now: i64,
     registration: Option<&RegistryPin>,
+    args_digest: Option<&str>,
     selector: GrantSelector<'_>,
 ) -> (SqlStatement, bool) {
     let actor_match = pattern_match_sql("actor", 2);
@@ -1010,6 +1088,16 @@ fn grant_select_statement(
              AND json_extract(restored.properties, '$.restored_at') >= tool_grants.decided_at)"
         }
     };
+    // ADR-180 Amendment 14 item 3: a grant bound to one call's arguments is
+    // live only for a call with that digest, and for no question that
+    // describes no call.
+    let bound = match args_digest {
+        None => "args_digest IS NULL".to_string(),
+        Some(digest) => {
+            params.push(SqlValue::Text(digest.to_string()));
+            format!("(args_digest IS NULL OR args_digest = ?{})", params.len())
+        }
+    };
     let scope = "namespace = ?1";
     let activity = format!(
         "{scope} AND status = 'granted' \
@@ -1017,6 +1105,7 @@ fn grant_select_statement(
          AND (expires_at IS NULL OR expires_at > ?4) \
          AND invalidated_by_registry_id IS NULL AND invalidated_at IS NULL \
          AND (uses_left IS NULL OR uses_left > 0) \
+         AND {bound} \
          AND {pinned}"
     );
     let invalid = malformed_grant_timestamp_sql();
@@ -1106,6 +1195,11 @@ fn grant_from_row(
 /// acquires no connection, opens no transaction and appends no decision event.
 /// A new production unit caller must still satisfy ADR-091's transaction audit.
 /// See ADR-180 Amendment 7.
+///
+/// `args_digest` is the digest of the call the grant is consumed for, and
+/// `None` describes no call, so a grant bound to one call's arguments is never
+/// live for it (ADR-180 Amendment 14 item 3).
+#[allow(clippy::too_many_arguments)]
 pub async fn grant_is_active_on(
     reader: &mut dyn SqlReader,
     ns: &str,
@@ -1114,6 +1208,7 @@ pub async fn grant_is_active_on(
     tool: &str,
     now: i64,
     registration: Option<&RegistryPin>,
+    args_digest: Option<&str>,
 ) -> Result<bool, RuntimeError> {
     Ok(select_grant_on(
         reader,
@@ -1122,6 +1217,7 @@ pub async fn grant_is_active_on(
         tool,
         now,
         registration,
+        args_digest,
         GrantSelector::Id(grant_id),
     )
     .await?
@@ -1325,6 +1421,13 @@ pub(crate) async fn get_grant(
     }
 }
 
+/// One call a request holds: its argument digest and canonical arguments
+/// (ADR-180 Amendment 14 item 2).
+pub(crate) struct StoredCall {
+    pub args_digest: String,
+    pub call_args: String,
+}
+
 pub(crate) async fn insert_grant_request(
     rt: &KhiveRuntime,
     ns: &str,
@@ -1332,7 +1435,12 @@ pub(crate) async fn insert_grant_request(
     tool: &str,
     scope: Option<&str>,
     reason: Option<&str>,
+    call: Option<StoredCall>,
 ) -> Result<GrantRow, RuntimeError> {
+    let (args_digest, call_args) = match call {
+        Some(call) => (Some(call.args_digest), Some(call.call_args)),
+        None => (None, None),
+    };
     let row = GrantRow {
         id: Uuid::new_v4().to_string(),
         actor: actor.to_string(),
@@ -1350,12 +1458,17 @@ pub(crate) async fn insert_grant_request(
         invalidated_by_registry_id: None,
         invalidated_at: None,
         uses_left: None,
+        args_digest,
+        call_args,
+        call_consumed_at: None,
+        call_receipt_id: None,
     };
     let mut writer = rt.sql().writer().await?;
     writer
         .execute(SqlStatement {
-            sql: "INSERT INTO tool_grants (id, namespace, actor, tool, scope, reason, status, requested_at) \
-                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+            sql: "INSERT INTO tool_grants (id, namespace, actor, tool, scope, reason, status, requested_at, \
+                  args_digest, call_args) \
+                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
                 .into(),
             params: vec![
                 SqlValue::Text(row.id.clone()),
@@ -1366,6 +1479,8 @@ pub(crate) async fn insert_grant_request(
                 opt_text(row.reason.as_deref()),
                 SqlValue::Text(row.status.clone()),
                 SqlValue::Integer(row.requested_at),
+                opt_text(row.args_digest.as_deref()),
+                opt_text(row.call_args.as_deref()),
             ],
             label: Some("tool_grants_insert".into()),
         })
@@ -1464,7 +1579,14 @@ pub(crate) async fn set_grant_status(
                     (current.invalidated_by_registry_id, current.invalidated_at)
                 };
                 // A grant decision sets the count; a deny or revoke keeps it.
-                let uses_left = if status == "granted" { uses } else { current.uses_left };
+                // A grant on a request that holds one call allows that call
+                // once unless the approver passes uses (ADR-180 Amendment 14
+                // item 4).
+                let uses_left = if status == "granted" {
+                    uses.or(current.args_digest.as_ref().map(|_| 1))
+                } else {
+                    current.uses_left
+                };
                 writer.execute(SqlStatement {
                     sql: "UPDATE tool_grants SET status = ?1, decided_at = ?2, decided_by = ?3, \
                           expires_at = ?4, decision_note = ?5, registry_id = ?6, definition_digest = ?7, \
@@ -1599,6 +1721,10 @@ pub struct DecisionInvocation<'a> {
     pub tool: &'a str,
     pub registered: bool,
     pub caller: DecisionCaller,
+    /// The digest of the call being decided, or `None` when the caller
+    /// described no call (ADR-180 Amendment 14 item 3). `exec.run` passes
+    /// `None`.
+    pub args_digest: Option<&'a str>,
 }
 
 /// Compute and persist one decision for either public caller. Other policy
@@ -1636,13 +1762,14 @@ pub(crate) async fn decide_and_record(
         }
         DecisionCaller::ExecRun => secret_gate::check_at(invocation.tool, record, "tool")?,
     }
-    let decision = decide(
+    let decision = decide_for_call(
         rt,
         invocation.token.namespace().as_str(),
         invocation.actor,
         invocation.tool,
         side_effect,
         registration,
+        invocation.args_digest,
     )
     .await?;
     let payload = ToolCheckDecidedPayload {
@@ -1659,6 +1786,7 @@ pub(crate) async fn decide_and_record(
         caller_verb: invocation.caller.verb().to_string(),
         registry_id: None,
         definition_digest: None,
+        args_digest: invocation.args_digest.map(str::to_string),
     };
     let payload = match (invocation.caller, registration) {
         (DecisionCaller::ToolCall, Some(pin)) => ToolCheckDecidedPayload {
@@ -1773,6 +1901,9 @@ fn is_ordinary_registry_run(run: &str) -> bool {
 /// Resolution order: an active grant allows; otherwise the most specific
 /// matching policy row decides (ties: deny over ask over allow); otherwise
 /// the side-effect default (read allows, everything else asks).
+///
+/// This asks about the tool with no call described, so a grant bound to one
+/// call's arguments does not answer it; [`decide_for_call`] describes a call.
 pub async fn decide(
     rt: &KhiveRuntime,
     ns: &str,
@@ -1781,8 +1912,25 @@ pub async fn decide(
     side_effect: Option<&str>,
     registration: Option<&RegistryPin>,
 ) -> Result<Decision, RuntimeError> {
+    decide_for_call(rt, ns, actor, tool, side_effect, registration, None).await
+}
+
+/// [`decide`] for the call whose argument digest is `args_digest`: a grant
+/// bound to that digest answers it, and a grant bound to another does not
+/// (ADR-180 Amendment 14 item 3). `None` describes no call.
+pub async fn decide_for_call(
+    rt: &KhiveRuntime,
+    ns: &str,
+    actor: &str,
+    tool: &str,
+    side_effect: Option<&str>,
+    registration: Option<&RegistryPin>,
+    args_digest: Option<&str>,
+) -> Result<Decision, RuntimeError> {
     let now = now_micros();
-    if let Some(g) = select_active_grant(rt, ns, actor, tool, now, registration).await? {
+    if let Some(g) =
+        select_active_grant(rt, ns, actor, tool, now, registration, args_digest).await?
+    {
         return Ok(Decision {
             decision: "allow".into(),
             source: "grant".into(),
@@ -1845,6 +1993,8 @@ pub enum GrantSpend {
 /// unit fails it, so a decrement made before the error is rolled back with
 /// it and the caller gets that error. This unit is listed in
 /// ADR-091's write-transaction audit; see ADR-180 Amendment 9 item 7.
+/// `args_digest` is the digest of the call the use is spent for, `None` for
+/// a caller that describes no call (ADR-180 Amendment 14 item 3).
 pub async fn spend_grant_use(
     rt: &KhiveRuntime,
     ns: &str,
@@ -1852,12 +2002,14 @@ pub async fn spend_grant_use(
     actor: &str,
     tool: &str,
     registration: Option<&RegistryPin>,
+    args_digest: Option<&str>,
 ) -> Result<GrantSpend, RuntimeError> {
     let ns = ns.to_string();
     let grant_id = grant_id.to_string();
     let actor = actor.to_string();
     let tool = tool.to_string();
     let registration = registration.cloned();
+    let args_digest = args_digest.map(str::to_string);
     // An error inside the unit, the read-back after the decrement included,
     // fails the unit so the writer rolls the decrement back; the caller gets
     // that error, not the writer's.
@@ -1866,7 +2018,7 @@ pub async fn spend_grant_use(
     let result = rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
         let outcome: Result<GrantSpend, RuntimeError> = async {
             let now = now_micros();
-            if !grant_is_active_on(writer, &ns, &grant_id, &actor, &tool, now, registration.as_ref()).await? {
+            if !grant_is_active_on(writer, &ns, &grant_id, &actor, &tool, now, registration.as_ref(), args_digest.as_deref()).await? {
                 return Ok(GrantSpend::NotLive);
             }
             let changed = writer.execute(SqlStatement {
@@ -1941,10 +2093,12 @@ pub(crate) fn grant_spend_check(
     actor: &str,
     tool: &str,
     registration: Option<&RegistryPin>,
+    args_digest: Option<&str>,
 ) -> UnitCheck<GrantSpend> {
     let (read_ns, read_id) = (ns.to_string(), grant_id.to_string());
     let (actor, read_tool) = (actor.to_string(), tool.to_string());
     let registration = registration.cloned();
+    let args_digest = args_digest.map(str::to_string);
     let (ns, grant_id, tool) = (ns.to_string(), grant_id.to_string(), tool.to_string());
     UnitCheck {
         label: "tool_grants_spend",
@@ -1955,6 +2109,7 @@ pub(crate) fn grant_spend_check(
                 &read_tool,
                 now,
                 registration.as_ref(),
+                args_digest.as_deref(),
                 GrantSelector::Id(&read_id),
             )
             .0
@@ -2213,6 +2368,10 @@ mod tests {
                 ("expires_at", SqlValue::Null),
                 ("invalidated_at", SqlValue::Null),
                 ("uses_left", SqlValue::Null),
+                ("args_digest", SqlValue::Null),
+                ("call_args", SqlValue::Null),
+                ("call_consumed_at", SqlValue::Null),
+                ("call_receipt_id", SqlValue::Null),
             ]
             .into_iter()
             .map(|(name, value)| SqlColumn {
@@ -2339,6 +2498,7 @@ mod tests {
             "requested_at",
             "expires_at",
             "uses_left",
+            "call_consumed_at",
         ] {
             for replacement in [None, Some(SqlValue::Blob(vec![0]))] {
                 let mut row = active_row();
@@ -2461,6 +2621,7 @@ mod tests {
                 "tool",
                 100,
                 None,
+                None,
                 selector(),
             )
             .await;
@@ -2501,6 +2662,7 @@ mod tests {
                         "tool",
                         100,
                         None,
+                        None,
                         selector(),
                     )
                     .await;
@@ -2520,6 +2682,34 @@ mod tests {
                     assert!(message.contains(expected_id), "selected-row error lost identity: {mode} {column} missing={missing}: {message}");
                     assert!(message.contains(&format!("SQL column {column}")), "selected-row error lost column: {mode} {column} missing={missing}: {message}");
                 }
+            }
+
+            // A digest that cannot be read refuses, and never decides as an
+            // unbound grant (ADR-180 Amendment 14 item 3).
+            let mut row = healthy.clone();
+            row.columns.retain(|field| field.name != "args_digest");
+            row.columns.push(SqlColumn {
+                name: "args_digest".into(),
+                value: SqlValue::Blob(vec![0]),
+            });
+            let mut reader = FixedGrantReader { row, calls: 0 };
+            let result = super::select_grant_on(
+                &mut reader,
+                "local",
+                "actor",
+                "tool",
+                100,
+                None,
+                None,
+                selector(),
+            )
+            .await;
+            match result {
+                Err(khive_runtime::RuntimeError::Internal(message)) => assert!(
+                    message.contains("grant-id") && message.contains("SQL column args_digest"),
+                    "{mode}: {message}"
+                ),
+                other => panic!("an unreadable args_digest must refuse: {mode}: {other:?}"),
             }
         }
     }

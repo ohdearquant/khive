@@ -29,7 +29,10 @@ pub(super) async fn require_verb_grant(
     verb: &str,
 ) -> Result<(Decision, Option<RegistryPin>), RuntimeError> {
     let actor = actor_label(token);
-    let (_, registered, decision) = decision_for(rt, token, verb, &actor, Receipt::Skip).await?;
+    // No call is described, so a grant bound to one call's arguments does
+    // not admit (ADR-180 Amendment 14 item 3).
+    let (_, registered, decision) =
+        decision_for(rt, token, verb, &actor, None, Receipt::Skip).await?;
     if decision.decision == "allow" && decision.source == "grant" {
         let pin = if registered {
             Some(RegistryPin::from_entity(
@@ -182,8 +185,14 @@ pub(crate) async fn correct_source(
     // commit together or not at all (ADR-180 Amendment 13, Who is authorized).
     let report = match (decision.uses_left, decision.grant_id.as_deref()) {
         (Some(_), Some(grant_id)) => {
-            let check =
-                policy::grant_spend_check(ns, grant_id, &actor_label(token), VERB, pin.as_ref());
+            let check = policy::grant_spend_check(
+                ns,
+                grant_id,
+                &actor_label(token),
+                VERB,
+                pin.as_ref(),
+                None,
+            );
             let (_, report, _) = rt
                 .update_entity_if_unchanged_with_unit_check(
                     token,
