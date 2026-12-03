@@ -4089,8 +4089,12 @@ refuses with the decision object and that event's id, and nothing runs. An argum
   When the request was sent to the server and the call ended in `tool_timeout`, `transport_closed`,
   `invalid_response` or `response_too_large`, a tool whose side effect is not `read` may have been
   applied: the error's details then carry `outcome: "unknown"` and, when a counted grant allowed
-  the call, `grant_id` and `uses_left`, and the call is recorded as `unknown`. Every other end is
-  recorded as `failed`. `tool.call` never retries.
+  the call, `grant_id` and `uses_left`, and the call is recorded as `unknown`. A call the mount
+  refuses before the send because it cannot confirm the tool against its pinned catalog entry is
+  refused with the mount's class and `catalog_drift`, recorded as `refused`, and its error carries
+  `receipt_id`. Every other end is recorded as `failed`; after the send, `failed` means the server
+  answered with an error and says nothing about what it did before answering. `tool.call` never
+  retries.
 - An `exec:` row is refused with `use_exec_run` (run it with `exec.run`), any other source with
   `source_not_callable`, an unregistered name with `not_registered`, a `khive:<pack>` row whose verb
   that pack does not serve, or no loaded pack serves, or a pack serves only as an internal handler

@@ -286,6 +286,14 @@ impl Fixture {
         for _ in 0..20 {
             let error = self.tool_call(tool, json!({})).await.unwrap_err();
             seen.push(rendered(&error));
+            // A catalog refresh that fails while the server goes down is the
+            // pin check's `catalog_drift`, a refusal with its receipt.
+            if let RuntimeError::RefusedWithReceipt(refused) = error.refusal_source() {
+                assert_eq!(refused.reason, "catalog_drift", "{error}");
+                assert_eq!(refused.detail["sent"], false, "{error}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
             details = error_details(&error);
             assert!(details.get("outcome").is_none(), "{details}");
             assert_eq!(details["sent"], "false", "{details}");
@@ -455,7 +463,9 @@ async fn an_end_before_the_send_or_a_definite_error_is_failed() {
     assert!(details.get("outcome").is_none(), "{details}");
     assert_eq!(calls(&f.path), before);
 
-    // Sent, and the server answered with an error: the call did not apply.
+    // Sent, and the server answered with an error. `failed` says only that
+    // the answer was an error, not what the server did before it: this
+    // fixture records the call before answering.
     let error = f
         .tool_call("A", json!({"mode": "error"}))
         .await
@@ -464,6 +474,7 @@ async fn an_end_before_the_send_or_a_definite_error_is_failed() {
     assert_eq!(details["reason"], "foreign_error", "{details}");
     assert_eq!(details["sent"], "true", "{details}");
     assert!(details.get("outcome").is_none(), "{details}");
+    assert_eq!(calls(&f.path), before + 1, "the server received the call");
 
     let records = f.records().await;
     for reason in ["request_too_large", "foreign_error"] {
@@ -474,6 +485,70 @@ async fn an_end_before_the_send_or_a_definite_error_is_failed() {
             "{reason}: {records:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_pin_refusal_is_refused_and_returned_with_its_receipt() {
+    let f = Fixture::new(3_000).await;
+    f.register("A", "mcp:demo", "write").await;
+    let grant = f.grant("A", 2).await;
+
+    // Control: the pinned tool runs while its catalog entry is unchanged.
+    f.tool_call("A", json!({}))
+        .await
+        .expect("the pinned tool runs");
+    let before = calls(&f.path);
+    assert_eq!(before, 1);
+
+    // The server now lists the tool with another description, so its digest
+    // no longer matches the pin.
+    let mut state = read_state(&f.path);
+    state["tools"][0]["description"] = json!("changed fixture tool");
+    write_state(&f.path, &state);
+
+    let error = f.tool_call("A", json!({})).await.unwrap_err();
+    let RuntimeError::RefusedWithReceipt(refused) = error.refusal_source() else {
+        panic!("a pin refusal carries its receipt: {error:?}");
+    };
+    assert_eq!(refused.code, "tool_error", "{error}");
+    assert_eq!(refused.reason, "catalog_drift", "{error}");
+    assert!(
+        refused
+            .message
+            .contains(&format!("receipt_id={}", refused.receipt_id)),
+        "{error}"
+    );
+    assert_eq!(refused.detail["reason"], "catalog_drift", "{error}");
+    assert_eq!(refused.detail["mount"], "demo", "{error}");
+    assert_eq!(refused.detail["sent"], false, "{error}");
+    assert_eq!(refused.detail["verb"], "demo.A", "{error}");
+    assert_eq!(refused.detail["grant_id"], grant.as_str(), "{error}");
+    assert_eq!(refused.detail["uses_left"], 0, "{error}");
+    assert_eq!(calls(&f.path), before, "nothing reached the server");
+    assert_eq!(
+        f.uses_left(&grant).await,
+        0,
+        "the use spent at step 5 stays spent"
+    );
+
+    // The receipt names the event that records the refusal.
+    let listed = f
+        .call(
+            "list",
+            json!({"kind": "event", "event_kinds": ["tool_called"], "limit": 100}),
+        )
+        .await;
+    let event = listed["items"]
+        .as_array()
+        .expect("event items")
+        .iter()
+        .find(|row| row["id"] == refused.receipt_id.as_str())
+        .unwrap_or_else(|| panic!("the receipt names a tool_called event: {listed}"));
+    let payload = &event["payload"];
+    assert_eq!(payload["outcome"], "refused", "{payload}");
+    assert_eq!(payload["error_class"], "tool_error", "{payload}");
+    assert_eq!(payload["error_reason"], "catalog_drift", "{payload}");
+    assert_eq!(payload["target_verb"], "demo.A", "{payload}");
 }
 
 #[tokio::test]

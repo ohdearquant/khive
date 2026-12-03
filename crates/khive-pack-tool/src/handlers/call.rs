@@ -253,9 +253,14 @@ fn mount_end(error: &RuntimeError) -> Option<(&'static str, &'static str, bool)>
 }
 
 /// The outcome a mounted call that ended in an error records (item 10): a
-/// request the server may have applied ends `unknown`, unless the tool only
-/// reads; anything else, and any end before the send, is `failed`.
+/// refusal by the mount's pin check, which comes before the send, is
+/// `refused` (item 9); a request the server may have applied ends `unknown`,
+/// unless the tool only reads; anything else, and any other end before the
+/// send, is `failed`.
 fn mount_outcome(reason: &str, sent: bool, reads: bool) -> &'static str {
+    if reason == "catalog_drift" {
+        return "refused";
+    }
     let ambiguous = matches!(
         reason,
         "deadline_exceeded" | "transport_closed" | "invalid_response" | "response_too_large"
@@ -455,6 +460,19 @@ impl Call<'_> {
                 // class and reason, and an end the server may have applied
                 // is `unknown` (item 10).
                 let outcome = mount_outcome(reason, sent, self.reads);
+                if outcome == "refused" {
+                    // The pin check refused before the send: recorded and
+                    // returned with its receipt, as a refusal by the gate is
+                    // (items 9 and 11).
+                    if self
+                        .record(outcome, Some(class), Some(reason))
+                        .await
+                        .is_err()
+                    {
+                        return Err(error);
+                    }
+                    return Err(self.pin_refusal(&error, class, reason));
+                }
                 let recorded = self.record(outcome, Some(class), Some(reason)).await;
                 self.report_receipt(&recorded);
                 if outcome == "unknown" {
@@ -500,6 +518,44 @@ impl Call<'_> {
         ))
         .with_details(khive_types::Details::new_owned(pairs))
         .into()
+    }
+
+    /// The mount's pin refusal (item 9), returned with the receipt id of the
+    /// `refused` record it wrote. Nothing was sent; the use this call spent
+    /// at step 5 stays spent (item 6).
+    fn pin_refusal(
+        &self,
+        error: &RuntimeError,
+        class: &'static str,
+        reason: &'static str,
+    ) -> RuntimeError {
+        let mount = match error.refusal_source() {
+            RuntimeError::Khive(error) => error
+                .details()
+                .and_then(|details| details.get("mount"))
+                .map(str::to_owned),
+            _ => None,
+        };
+        let verb = self.payload.target_verb.clone();
+        RuntimeError::RefusedWithReceipt(Box::new(ReceiptRefusal {
+            code: class,
+            message: format!(
+                "{VERB} refused: {reason}: the mount could not confirm the tool against its \
+                 pinned catalog entry, so the call was not sent (receipt_id={})",
+                self.receipt_id
+            ),
+            receipt_id: self.receipt_id.to_string(),
+            reason: reason.to_string(),
+            detail: json!({
+                "class": class,
+                "reason": reason,
+                "mount": mount,
+                "sent": false,
+                "verb": verb,
+                "grant_id": self.counted_grant,
+                "uses_left": self.payload.uses_left,
+            }),
+        }))
     }
 }
 
@@ -734,9 +790,16 @@ mod tests {
             "mount_busy",
             "foreign_error",
             "request_too_large",
-            "catalog_drift",
         ] {
             assert_eq!(mount_outcome(reason, true, false), "failed", "{reason}");
+        }
+        // The pin check refuses before the send, whatever the tool's effect.
+        for (sent, reads) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(
+                mount_outcome("catalog_drift", sent, reads),
+                "refused",
+                "sent={sent} reads={reads}"
+            );
         }
     }
 

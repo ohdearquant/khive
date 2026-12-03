@@ -1215,7 +1215,10 @@ such as a single call.
     it ends in `tool_timeout`, in `transport_closed` (the server's output closed before the reply), or in
     `invalid_response` or `response_too_large` (a reply that is oversized or does not parse). An end before the
     send records `failed`: `mount_down`, a timeout that expired while the call was still queued, and
-    `request_too_large`. The use is spent either way. For `unknown`, the caller gets the mount's error with
+    `request_too_large`. A refusal by the pin check (`catalog_drift`) also comes before the send, and records
+    `refused` (item 9), with its receipt id in the error's details (item 11). Any other end after the send records
+    `failed`, which says only that the server answered with an error; it says nothing about what the server did
+    before answering. The use is spent either way. For `unknown`, the caller gets the mount's error with
     `outcome: "unknown"`, and, when a counted grant allowed the call, the grant id and `uses_left` in its details,
     and the `tool_called` event records `unknown`. `tool.call` never retries, and a retry by the caller is a new
     call that needs a live grant or another decision. Any of these ends on a tool whose effect is `read` records
