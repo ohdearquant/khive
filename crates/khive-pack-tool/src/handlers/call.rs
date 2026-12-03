@@ -88,6 +88,13 @@ fn target(
             format!("the pack {pack:?} this row names does not serve the verb {name:?}"),
             json!({"tool": name, "pack": pack}),
         ),
+        // An internal handler is reached by its own pack's callers alone; a
+        // row naming one is not run, whatever its decision allowed.
+        Some(("khive", pack)) if registry.is_subhandler_verb(name) => refused(
+            "verb_not_served",
+            format!("the verb {name:?} this row names is internal, so {VERB} does not run it"),
+            json!({"tool": name, "pack": pack, "internal": true}),
+        ),
         Some(("khive", pack)) if !registry.has_verb(name) => refused(
             "verb_not_served",
             format!("no loaded pack serves the verb {name:?} this row names"),
@@ -678,11 +685,11 @@ pub(crate) async fn call(
     }
 
     // Step 5: dispatch under the caller's identity, so the gate checks the
-    // target verb exactly as it checks a direct call (item 5).
+    // target verb exactly as it checks a direct call (item 5), and in the
+    // call's own storage scope, so the target reads and writes the namespace
+    // its decision was made in.
     call.payload.target_verb = Some(verb.clone());
-    let outcome = registry
-        .dispatch_with_identity(&verb, args, Some(RequestIdentity::from_token(token)))
-        .await;
+    let outcome = registry.dispatch_in_scope(&verb, args, token).await;
     call.finish(outcome).await
 }
 

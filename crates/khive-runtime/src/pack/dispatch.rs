@@ -710,6 +710,29 @@ impl VerbRegistry {
             .map_err(DispatchError::into_source)
     }
 
+    /// Dispatch a nested verb in the storage scope of an already-authorized
+    /// outer token.
+    ///
+    /// The gate checks the call as [`Self::dispatch_with_identity`] does with
+    /// [`RequestIdentity::from_token`]: the outer token's actor and namespace.
+    /// When `params` carries no `namespace`, the handler's token is the outer
+    /// token's scope (its write namespace, its read set and its explicit
+    /// namespace input) instead of the default `local` scope, so a call the
+    /// outer request made in one namespace runs its target there without a
+    /// `namespace` key being added to the target's arguments. A `namespace`
+    /// in `params` is read as on any dispatch.
+    pub async fn dispatch_in_scope(
+        &self,
+        verb: &str,
+        params: Value,
+        scope: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
+        let identity = RequestIdentity::from_token(scope);
+        self.dispatch_with_authority(verb, params, Some(identity), false, Some(scope))
+            .await
+            .map_err(DispatchError::into_source)
+    }
+
     /// Dispatch with provenance for this operation's own domain result.
     /// Errors returned by a nested dispatch remain handler errors at this boundary.
     pub async fn dispatch_with_disposition(
@@ -718,7 +741,7 @@ impl VerbRegistry {
         params: Value,
         identity: Option<RequestIdentity>,
     ) -> Result<Value, DispatchError> {
-        self.dispatch_with_authority(verb, params, identity, false)
+        self.dispatch_with_authority(verb, params, identity, false, None)
             .await
     }
 
@@ -728,6 +751,7 @@ impl VerbRegistry {
         params: Value,
         identity: Option<RequestIdentity>,
         actor_verified: bool,
+        scope: Option<&NamespaceToken>,
     ) -> Result<Value, DispatchError> {
         // help=true interception: short-circuit before gate/pack.
         if params.get("help").and_then(Value::as_bool) == Some(true) {
@@ -967,6 +991,15 @@ impl VerbRegistry {
             .to_vec();
             NamespaceToken::mint_with_visibility(ns.clone(), vec![], resolved_actor)
                 .with_default_visible(default_visible)
+        } else if let Some(scope) = scope {
+            // A nested dispatch with no namespace of its own keeps the outer
+            // token's storage scope (`dispatch_in_scope`).
+            NamespaceToken::mint_with_visibility(
+                scope.namespace().clone(),
+                scope.visible_namespaces().to_vec(),
+                resolved_actor,
+            )
+            .with_default_visible(scope.default_visible_namespaces().to_vec())
         } else {
             // Default path: write namespace = local; read scope = ['local'] ∪ visible_namespaces.
             NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
@@ -976,7 +1009,12 @@ impl VerbRegistry {
             params
                 .get("namespace")
                 .and_then(Value::as_str)
-                .map(str::to_owned),
+                .map(str::to_owned)
+                .or_else(|| {
+                    scope
+                        .and_then(NamespaceToken::gate_explicit_namespace)
+                        .map(str::to_owned)
+                }),
         )
         .with_request_id(request_id)
         .with_actor_verified(actor_verified)
@@ -1432,7 +1470,7 @@ impl VerbRegistry {
             process_ref: crate::config::process_ref_from_env(),
             request_id: None,
         };
-        self.dispatch_with_authority(verb, params, Some(identity), true)
+        self.dispatch_with_authority(verb, params, Some(identity), true, None)
             .await
             .map_err(DispatchError::into_source)
     }

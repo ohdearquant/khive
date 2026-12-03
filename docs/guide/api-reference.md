@@ -4078,7 +4078,8 @@ refuses with the decision object and that event's id, and nothing runs. An argum
 `args` other than the call's own; no key of `args` changes the actor the target runs as. On `allow`:
 
 - A `khive:<pack>` row runs the verb it names through the verb registry under the caller's identity,
-  so the gate checks that verb as it checks a direct call. The reply is that verb's result, unchanged.
+  so the gate checks that verb as it checks a direct call, and in the call's own namespace and read
+  set: a call made with `namespace` runs its target there. The reply is that verb's result, unchanged.
   A denial by the gate refuses the call with `permission_denied`.
 - An `mcp:<server>` row runs its tool through the mount of that name as the verb `<server>.<tool>`
   (a row named `<server>.<tool>` runs that verb), and the reply is the mounted tool's result. It is
@@ -4092,7 +4093,8 @@ refuses with the decision object and that event's id, and nothing runs. An argum
   recorded as `failed`. `tool.call` never retries.
 - An `exec:` row is refused with `use_exec_run` (run it with `exec.run`), any other source with
   `source_not_callable`, an unregistered name with `not_registered`, a `khive:<pack>` row whose verb
-  that pack does not serve, or no loaded pack serves, with `verb_not_served`, and a row named
+  that pack does not serve, or no loaded pack serves, or a pack serves only as an internal handler
+  that the request surface refuses by name, with `verb_not_served`, and a row named
   `tool.call` with `calls_itself`. A row `stats` with source `khive:memory` is refused even though
   the `kg` pack serves `stats`, since its decision was made for the `memory` pack.
 - A counted grant's use is spent before the dispatch and is not returned when the target fails. A

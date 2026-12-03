@@ -654,3 +654,94 @@ async fn a_counted_grant_is_not_spent_for_a_target_that_decides_its_own_grant() 
     assert_eq!(checked["grant_id"], grant, "{checked}");
     assert_eq!(checked["uses_left"], 2, "{checked}");
 }
+
+/// Denies the caller every request made in `local` and records the verb,
+/// namespace and arguments of every request it decides.
+#[derive(Debug, Default)]
+struct DeniesLocal {
+    seen: std::sync::Mutex<Vec<(String, String, Value)>>,
+}
+
+impl Gate for DeniesLocal {
+    fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+        self.seen.lock().unwrap().push((
+            request.verb.clone(),
+            request.namespace.as_str().to_string(),
+            request.args.clone(),
+        ));
+        if request.actor.id == CALLER && request.namespace.as_str() == "local" {
+            Ok(GateDecision::deny(
+                "test gate: the caller may not act in local",
+            ))
+        } else {
+            Ok(GateDecision::allow())
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_call_made_in_another_namespace_runs_its_target_there() {
+    let gate = Arc::new(DeniesLocal::default());
+    let f = Fixture::build(Vec::new(), Some(gate.clone()));
+    f.call(
+        "tool.register",
+        json!({"namespace": "team-a", "name": "create", "source": "khive:kg", "side_effect": "write"}),
+    )
+    .await;
+    f.call(
+        "tool.policy",
+        json!({"namespace": "team-a", "actor": CALLER, "tool": "create", "decision": "allow"}),
+    )
+    .await;
+
+    // Control: the gate refuses the caller a create in `local`.
+    let direct = f
+        .as_caller("create", json!({"kind": "concept", "name": "in-local"}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            direct.refusal_source(),
+            RuntimeError::PermissionDenied { .. }
+        ),
+        "{direct:?}"
+    );
+
+    let args = json!({"kind": "concept", "name": "in-team-a"});
+    let created = f
+        .as_caller(
+            "tool.call",
+            json!({"tool": "create", "args": args, "namespace": "team-a"}),
+        )
+        .await
+        .expect("a create decided in team-a runs in team-a");
+    let id = created["id"].as_str().expect("created id");
+    let stored = f
+        .call("get", json!({"id": id, "namespace": "team-a"}))
+        .await;
+    assert_eq!(stored["namespace"], "team-a", "{stored}");
+    assert_eq!(stored["name"], "in-team-a", "{stored}");
+
+    // The gate decided the target in team-a, with the target's own
+    // arguments: no namespace was added to them.
+    let seen = gate.seen.lock().unwrap().clone();
+    let creates: Vec<_> = seen
+        .iter()
+        .filter(|(verb, _, request)| verb == "create" && request["name"] == "in-team-a")
+        .collect();
+    assert_eq!(creates.len(), 1, "{seen:?}");
+    assert_eq!(creates[0].1, "team-a");
+    assert_eq!(creates[0].2, args);
+
+    let listed = f
+        .call(
+            "list",
+            json!({"kind": "event", "event_kinds": ["tool_called"], "limit": 100, "namespace": "team-a"}),
+        )
+        .await;
+    let items = listed["items"].as_array().expect("event items");
+    assert_eq!(items.len(), 1, "{listed}");
+    assert_eq!(items[0]["payload"]["outcome"], "ok", "{listed}");
+    assert_eq!(items[0]["payload"]["target_verb"], "create");
+}

@@ -1079,7 +1079,8 @@ such as a single call.
 
 4. **Dispatch by source, and the target is closed.** Dispatch happens only after an `allow`:
    - `khive:<pack>`: the verb whose name is the row's name. A row named `tool.call` is refused, so a call cannot
-     dispatch itself.
+     dispatch itself. A row naming a verb a loaded pack serves only as an internal handler (a subhandler, which the
+     MCP wire refuses by name) is refused with `verb_not_served`, so `tool.call` reaches no verb the wire refuses.
    - `mcp:<server>`: the verb `<server>.<tool>` of the mount whose configured name is `<server>`, where `<tool>` is
      the row's name, or the row's name itself when it already begins with `<server>.`. A mount is named by its
      configured name and by nothing else: no row, grant or argument can create a mount, change its command or
@@ -1099,7 +1100,9 @@ such as a single call.
 
 5. **The gate still applies, and `tool.call` never widens it.** The target verb is dispatched through the verb
    registry under the caller's identity, so the ADR-018 gate checks it exactly as it checks a direct call, with the
-   target verb's name and arguments. `tool.call` reaches only what the caller could call directly. Tool policy
+   target verb's name and arguments. The target also runs in the call's own storage scope: with no `namespace` in
+   `args` (item 1), it reads and writes the namespace the call was made in, with the call's read set, and nothing
+   is added to the target's arguments. `tool.call` reaches only what the caller could call directly. Tool policy
    narrows that and adds nothing. `tool.call` itself is classified as a read at the gate: it writes its own record
    (item 9) and the use of the caller's own grant (item 7), and any other write it causes is the target verb's,
    gated as that verb. A caller denied writes can therefore call a `read` khive verb through `tool.call`, and the
@@ -1182,7 +1185,8 @@ such as a single call.
 
    - a refusal at step 3: `not_registered` (an `allow` from a grant or a policy on a name with no registry row),
      `calls_itself`, `verb_not_served` (a `khive:<pack>` row whose verb that pack does not serve, by the rule item 3
-     classifies with, or no loaded pack serves), `mount_not_configured`, `tool_not_in_catalog`,
+     classifies with, or no loaded pack serves, or a loaded pack serves only as an internal handler, item 4),
+     `mount_not_configured`, `tool_not_in_catalog`,
      `use_exec_run` (an `exec:` row) or `source_not_callable` (any other source), each with `error_reason` null;
    - a refusal at step 4: `grant_spent` or `counted_grant_not_admitted`, with `error_reason` null;
    - a spend at step 4 that fails in the store: outcome `failed`, `spend_failed` with the error's kind from the
@@ -1350,6 +1354,14 @@ even when the caller's gate would refuse the target verb.
 17. A counted grant of two uses on a `tool.correct_source` row: `tool.call` on that row is refused with
     `counted_grant_not_admitted` naming the grant, its `tool_called` event records `refused` with no `target_verb`,
     and `tool.check` still reports `uses_left` 2.
+18. Internal handlers, on the MCP wire: `tool.call` on a `khive:comm` row naming `comm.cursor_get` (a read, allowed
+    by default) and on a `khive:kg` row naming `kg.proposal_cleanup` under a counted grant of one use are each
+    refused with `verb_not_served`, record `refused` with no `target_verb`, and `tool.check` still reports
+    `uses_left` 1. Control: the wire refuses `comm.cursor_get` called by name.
+19. Namespace: under a gate that denies the caller every request in `local`, `tool.call` with `namespace` `team-a`
+    on a `create` row with an `allow` policy in `team-a` stores the created row in `team-a`, the gate decides the
+    inner `create` in `team-a` with the target's own arguments, and the `tool_called` event is in `team-a`.
+    Control: the caller's direct `create` in `local` is denied.
 
 ## Amendment 10 (2026-11-14): correcting an existing registration
 
