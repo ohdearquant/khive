@@ -1723,8 +1723,10 @@ the receipt's result carry `refusal_case`, with one of these two values:
    The response's `remote_status_line` carries that single porcelain line, including the reason,
    after credential stripping. The stripper removes every occurrence of the credential this call
    used, and from any URL in the line everything between its `://` and the last `@` before the
-   next whitespace, so a userinfo holding an unencoded `/` goes whole and a path holding an `@`
-   loses the host with it. Other output and stderr are excluded.
+   first whitespace that follows the URL's first `/`, or before the end of the line when no `/`
+   follows. A userinfo holding an unencoded `/` or space goes whole, a path holding an `@` loses
+   the host with it, and a URL with no `/` after it loses the text up to the line's last `@`.
+   Other output and stderr are excluded.
    Before stripping, the line loses the characters Amendment 15 removes (controls other than the
    row's own tabs, format characters, and the line and paragraph separators), and after stripping
    it is cut at 1,000 Unicode scalar values, a cut line ending with a space and `[cut at 1000 characters]`.

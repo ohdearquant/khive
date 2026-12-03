@@ -891,7 +891,8 @@ fn a_userinfo_holding_an_unencoded_slash_goes_whole() {
         strip_status_line("! see https://u:tok_1/x@h.invalid/o", Some("tok_1")),
         "! see https://h.invalid/o"
     );
-    // A path holding an `@` loses the host with it; an `@` past whitespace is not the URL's.
+    // A path holding an `@` loses the host with it; an `@` past the whitespace that follows the
+    // path is not the URL's.
     assert_eq!(
         strip_status_line("! see https://h.invalid/o/r@v1 ok", None),
         "! see https://v1 ok"
@@ -899,6 +900,38 @@ fn a_userinfo_holding_an_unencoded_slash_goes_whole() {
     assert_eq!(
         strip_status_line("! https://u:p@h.invalid/x and a@b", None),
         "! https://h.invalid/x and a@b"
+    );
+}
+
+#[test]
+fn a_userinfo_holding_an_unencoded_space_goes_whole() {
+    // The boundary is the first whitespace after the URL's first `/`, so a space before it is
+    // inside the URL.
+    assert_eq!(
+        strip_status_line("! see https://us er:pa ss@h.invalid/o/r.git rejected", None),
+        "! see https://h.invalid/o/r.git rejected"
+    );
+    assert_eq!(
+        strip_status_line("! see https://u s/er:p@h.invalid/o x", None),
+        "! see https://h.invalid/o x"
+    );
+    // An `@` past the whitespace after the path is not the URL's.
+    assert_eq!(
+        strip_status_line("! see https://h.invalid/x mail me@e.invalid", None),
+        "! see https://h.invalid/x mail me@e.invalid"
+    );
+    // With no `/` after the URL, everything up to the row's last `@` goes.
+    assert_eq!(
+        strip_status_line("! see https://u s:p@h.invalid then me@e.invalid", None),
+        "! see https://e.invalid"
+    );
+    // Every URL in the row is stripped, each up to its own boundary.
+    assert_eq!(
+        strip_status_line(
+            "! https://a b@h.invalid/x and https://c d@g.invalid/y",
+            None
+        ),
+        "! https://h.invalid/x and https://g.invalid/y"
     );
 }
 
