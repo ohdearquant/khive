@@ -72,10 +72,12 @@ const TOKEN_PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "gith
 /// The platform's message in a refused response's body: the top-level `message`, then each entry
 /// of `errors` (its own `message`, else its `resource`, `field` and `code`, else the entry when it
 /// is a string). The first entry follows the message after a colon, the rest after semicolons.
+/// A string that is empty or only whitespace counts as absent, and a value that is not a string
+/// is ignored.
 fn refusal_message(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
     let object = value.as_object()?;
-    let top = object.get("message").and_then(Value::as_str);
+    let top = text_field(object.get("message"));
     let entries: Vec<String> = object
         .get("errors")
         .and_then(Value::as_array)
@@ -89,16 +91,23 @@ fn refusal_message(body: &str) -> Option<String> {
     }
 }
 
+/// A string value that is not empty or only whitespace.
+fn text_field(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+}
+
 fn error_entry(entry: &Value) -> Option<String> {
     match entry {
-        Value::String(text) => Some(text.clone()),
+        Value::String(_) => text_field(Some(entry)).map(str::to_string),
         Value::Object(fields) => {
-            if let Some(message) = fields.get("message").and_then(Value::as_str) {
+            if let Some(message) = text_field(fields.get("message")) {
                 return Some(message.to_string());
             }
             let parts: Vec<&str> = ["resource", "field", "code"]
                 .iter()
-                .filter_map(|name| fields.get(*name).and_then(Value::as_str))
+                .filter_map(|name| text_field(fields.get(*name)))
                 .collect();
             (!parts.is_empty()).then(|| parts.join(" "))
         }
@@ -106,8 +115,9 @@ fn error_entry(entry: &Value) -> Option<String> {
     }
 }
 
-/// Each run of whitespace, line breaks included, becomes one space, and the characters
-/// `git.pr_state` removes from platform text are removed. Accented and Han text is kept whole.
+/// Each run of whitespace, line breaks included, between two kept characters becomes one space,
+/// whitespace at either end is dropped, and the characters `git.pr_state` removes from platform
+/// text are removed. Accented and Han text is kept whole.
 fn clean_refusal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut space = false;
@@ -115,15 +125,12 @@ fn clean_refusal(text: &str) -> String {
         if c.is_whitespace() {
             space = true;
         } else if !crate::remote_handlers::hidden(c) {
-            if space {
+            if space && !out.is_empty() {
                 out.push(' ');
-                space = false;
             }
+            space = false;
             out.push(c);
         }
-    }
-    if space {
-        out.push(' ');
     }
     out
 }
@@ -176,12 +183,15 @@ fn redact_refusal(text: &str, token: &str) -> String {
 }
 
 /// A refusal as the transport reports it: the status, and the body's message cleaned, then
-/// redacted, then cut at `REFUSAL_MESSAGE_LIMIT` scalar values.
+/// redacted, then cut at `REFUSAL_MESSAGE_LIMIT` scalar values. A message that cleaning leaves
+/// empty is no message.
 fn api_refusal(status: u16, body: &[u8], token: &str) -> ApiRefusal {
     let message = std::str::from_utf8(body)
         .ok()
         .and_then(refusal_message)
-        .map(|text| redact_refusal(&clean_refusal(&text), token));
+        .map(|text| clean_refusal(&text))
+        .filter(|text| !text.is_empty())
+        .map(|text| redact_refusal(&text, token));
     match message {
         Some(text) if text.chars().count() > REFUSAL_MESSAGE_LIMIT => ApiRefusal {
             status,

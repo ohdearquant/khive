@@ -245,6 +245,23 @@ fn api_refusal_keeps_the_status_and_the_platform_message() {
         .as_deref(),
         Some("Validation Failed: Issue title missing_field; second")
     );
+    // A blank or non-string field counts as absent: the entries stand alone, joined the same way.
+    assert_eq!(
+        refusal(
+            "422 X",
+            r#"{"message":" ","errors":["",{"message":"","code":"invalid"},{"field":7},"last"]}"#,
+            "secret"
+        )
+        .message
+        .as_deref(),
+        Some("invalid; last")
+    );
+    assert_eq!(
+        refusal("422 X", r#"{"message":5,"errors":["only"]}"#, "secret")
+            .message
+            .as_deref(),
+        Some("only")
+    );
     // 171: a head that does not exist reads differently from 161, under the same status.
     assert_eq!(
         refusal(
@@ -277,6 +294,7 @@ fn api_refusal_keeps_the_status_and_the_platform_message() {
         "<html>gone</html>",
         "{\"documentation_url\":\"x\"}",
         "[1]",
+        "{\"message\":\" \\u200b \\n\"}",
     ] {
         assert_eq!(
             refusal("404 Not Found", body, "secret"),
@@ -311,11 +329,19 @@ fn api_refusal_message_is_cleaned_then_redacted() {
     );
     let kept = "\u{4E2D}\u{6587} caf\u{E9} na\u{EF}ve";
     assert_eq!(message(kept), kept);
+    // Whitespace at either end is dropped.
+    assert_eq!(message(" \n lead and trail \t"), "lead and trail");
     // 168: a credential split by a character cleaning removes is whole again when matched.
     let (front, back) = credential.split_at(9);
     assert_eq!(
         message(&format!("x {front}\u{200B}{back} y")),
         "x [redacted] y"
+    );
+    // Split by a character cleaning keeps (here U+034F), it is not an occurrence of the
+    // credential, and the amendment does not claim that form: it is returned as sent.
+    assert_eq!(
+        message(&format!("x {front}\u{34F}{back} y")),
+        format!("x {front}\u{34F}{back} y")
     );
     // 169: a token in the platform's shape that the call did not use; built from parts.
     let shaped = format!("{}{}{}", "gh", "p_", "A1b2".repeat(9));
