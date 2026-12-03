@@ -35,7 +35,7 @@ use khive_runtime::{
 use khive_storage::{EventFilter, PageRequest};
 use khive_types::{Pack, VerbCategory, Visibility};
 use rmcp::handler::server::ServerHandler;
-use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorData as McpError, ServerInfo};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, ErrorData as McpError, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -257,7 +257,7 @@ struct Recording {
 }
 
 impl ServerHandler for Recording {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         self.inner.get_info()
     }
 
@@ -265,7 +265,7 @@ impl ServerHandler for Recording {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let ops = request
             .arguments
             .as_ref()
