@@ -220,41 +220,17 @@ impl VolumeIdentity {
                 )))
             })?;
         #[cfg(any(unix, windows))]
-        loop {
-            if Instant::now() >= deadline {
-                return Err(LeaseRefusal::TimedOut(lock_contended_error(format!(
-                    "timed out after {} ms waiting for volume lease",
-                    timeout.as_millis()
-                ))));
-            }
-            match fs4::FileExt::try_lock(&file) {
-                Ok(()) => {
-                    return Ok(VolumeLease {
-                        _held: HeldLease {
-                            file: Some(file),
-                            process: Some(process),
-                            class: None,
-                            granted: Instant::now(),
-                        },
-                        _thread_bound: PhantomData,
-                    });
-                }
-                Err(fs4::TryLockError::WouldBlock) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(LeaseRefusal::TimedOut(lock_contended_error(format!(
-                            "timed out after {} ms waiting for volume lease",
-                            timeout.as_millis()
-                        ))));
-                    }
-                    std::thread::sleep(remaining.min(LOCK_POLL_INTERVAL));
-                }
-                Err(fs4::TryLockError::Error(error)) => {
-                    return Err(LeaseRefusal::Refused(lock_error(format!(
-                        "cannot acquire volume lease: {error}"
-                    ))));
-                }
-            }
+        {
+            lock_volume_file(&file, deadline, timeout)?;
+            Ok(VolumeLease {
+                _held: HeldLease {
+                    file: Some(file),
+                    process: Some(process),
+                    class: None,
+                    granted: Instant::now(),
+                },
+                _thread_bound: PhantomData,
+            })
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -262,6 +238,35 @@ impl VolumeIdentity {
             Err(LeaseRefusal::Refused(lock_error(
                 "this platform has no advisory file-lock support",
             )))
+        }
+    }
+}
+
+/// Take the advisory lock on the volume's lock file. A free lock is taken at
+/// the first try whatever the deadline: the in-process slot has already
+/// decided whether this request may still try, and the time spent waiting
+/// there or opening the file must not turn an uncontended lock into a
+/// timeout. The deadline is checked only after a try finds the lock held.
+#[cfg(any(unix, windows))]
+fn lock_volume_file(file: &File, deadline: Instant, timeout: Duration) -> Result<(), LeaseRefusal> {
+    loop {
+        match fs4::FileExt::try_lock(file) {
+            Ok(()) => return Ok(()),
+            Err(fs4::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(LeaseRefusal::TimedOut(lock_contended_error(format!(
+                        "timed out after {} ms waiting for volume lease",
+                        timeout.as_millis()
+                    ))));
+                }
+                std::thread::sleep(remaining.min(LOCK_POLL_INTERVAL));
+            }
+            Err(fs4::TryLockError::Error(error)) => {
+                return Err(LeaseRefusal::Refused(lock_error(format!(
+                    "cannot acquire volume lease: {error}"
+                ))));
+            }
         }
     }
 }
@@ -823,6 +828,50 @@ mod tests {
         drop(peer);
         fs4::FileExt::try_lock(&probe).expect("the peer lease must release its own advisory lock");
         fs4::FileExt::unlock(&probe).unwrap();
+    }
+
+    // MUST-FAIL: checking the deadline before the first try refuses a free
+    // lock once the budget was spent waiting for the in-process slot.
+    #[test]
+    fn a_free_volume_lock_is_taken_after_its_deadline_and_a_held_one_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("volume.lock");
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let holder = open();
+        lock_volume_file(&holder, Instant::now(), Duration::ZERO)
+            .expect("a free lock is taken whatever the deadline");
+
+        let contender = open();
+        let started = Instant::now();
+        let error = lock_volume_file(&contender, Instant::now(), Duration::ZERO)
+            .expect_err("a held lock past its deadline is refused");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "an expired deadline waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                &error,
+                LeaseRefusal::TimedOut(SqliteError::CapacityUnavailable {
+                    phase: CapacityUnavailablePhase::LockContended,
+                    message,
+                }) if message == "timed out after 0 ms waiting for volume lease"
+            ),
+            "{error:?}"
+        );
+
+        drop(holder);
+        lock_volume_file(&contender, Instant::now(), Duration::ZERO)
+            .expect("the released lock is free again");
     }
 
     #[test]
