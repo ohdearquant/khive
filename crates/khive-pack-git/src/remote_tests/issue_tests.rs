@@ -65,6 +65,9 @@ async fn remote_issue_returns_platform_fields_and_ordered_comments() {
     );
     assert_eq!(issue["comments_total"], 2);
     assert_eq!(issue["comments_truncated"], false);
+    assert_eq!(issue["comments_from"], 0);
+    assert_eq!(issue["comments_next"], Value::Null);
+    assert_eq!(issue["comments_budget_bytes"], 1_048_576);
     assert_eq!(issue["text_altered"], false);
     assert_eq!(issue["trust"], "untrusted");
     assert_eq!(f.remote.writes(), writes_before);
@@ -118,6 +121,9 @@ async fn remote_issue_rejects_extra_missing_and_nonpositive_numbers() {
         (json!({"number":1,"extra":true}), "unknown field `extra`"),
         (json!({}), "invalid_params"),
         (json!({"number":0}), "invalid_params"),
+        (json!({"number":1,"comments_from":-1}), "invalid_params"),
+        (json!({"number":1,"comments_from":"3"}), "invalid_params"),
+        (json!({"number":1,"comments_from":null}), "invalid_params"),
     ] {
         let error = f
             .call(&f.actor, "git.issue", params)
@@ -212,6 +218,7 @@ async fn remote_issue_stops_at_ten_comment_pages_and_says_so() {
     assert_eq!(issue["comments"][999]["body"], "Reply 999");
     assert_eq!(issue["comments_total"], 1001);
     assert_eq!(issue["comments_truncated"], true);
+    assert_eq!(issue["comments_next"], 1000);
     assert_eq!(state_calls(&f)[calls_before..].len(), 12);
 }
 
@@ -316,4 +323,230 @@ async fn remote_issue_without_a_body_returns_an_empty_string() {
         .unwrap();
 
     assert_eq!(issue["body"], "");
+}
+
+fn seed_bodies(f: &Fixture, number: u64, bodies: &[String]) {
+    let mut state = f.remote.state.lock().unwrap();
+    state
+        .issues
+        .insert(number, issue_payload(Some("Issue body."), bodies.len()));
+    state.issue_comments.insert(
+        number,
+        bodies
+            .iter()
+            .map(|body| issue_comment("commenter", "2026-11-21T12:00:00Z", body))
+            .collect(),
+    );
+}
+
+fn bodies_of(issue: &Value) -> Vec<String> {
+    issue["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|comment| comment["body"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn remote_issue_stops_at_the_comment_budget_and_resumes_without_a_gap() {
+    let f = Fixture::new(true, None).await;
+    let number = 48;
+    let bodies: Vec<String> = (0..150)
+        .map(|index| format!("{index:04}{}", "x".repeat(9_996)))
+        .collect();
+    seed_bodies(&f, number, &bodies);
+    f.policy(&f.actor, "git.issue", "allow").await;
+    let page_two = format!("repos/{SLUG}/issues/{number}/comments?per_page=100&page=2");
+
+    let calls_before = state_calls(&f).len();
+    let first = f
+        .call(&f.actor, "git.issue", json!({"number":number}))
+        .await
+        .unwrap();
+    // 104 bodies of 10,000 bytes fit in 1,048,576 bytes; a 105th would not.
+    assert_eq!(first["comments_budget_bytes"], 1_048_576);
+    assert_eq!(first["comments_from"], 0);
+    assert_eq!(first["comments_next"], 104);
+    assert_eq!(first["comments_truncated"], true);
+    assert_eq!(first["comments_total"], 150);
+    assert_eq!(bodies_of(&first), bodies[..104].to_vec());
+    let calls = state_calls(&f)[calls_before..].to_vec();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[3]["path"], page_two);
+
+    let calls_before = state_calls(&f).len();
+    let rest = f
+        .call(
+            &f.actor,
+            "git.issue",
+            json!({"number":number,"comments_from":104}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest["comments_from"], 104);
+    assert_eq!(rest["comments_next"], Value::Null);
+    assert_eq!(rest["comments_truncated"], false);
+    assert_eq!(bodies_of(&rest), bodies[104..].to_vec());
+    let calls = state_calls(&f)[calls_before..].to_vec();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2]["path"], page_two);
+
+    let mut joined = bodies_of(&first);
+    joined.extend(bodies_of(&rest));
+    assert_eq!(joined, bodies);
+
+    let past_the_end = f
+        .call(
+            &f.actor,
+            "git.issue",
+            json!({"number":number,"comments_from":150}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(past_the_end["comments"], json!([]));
+    assert_eq!(past_the_end["comments_next"], Value::Null);
+    assert_eq!(past_the_end["comments_truncated"], false);
+}
+
+#[tokio::test]
+async fn remote_issue_returns_a_comment_larger_than_the_budget_whole_and_alone() {
+    let f = Fixture::new(true, None).await;
+    let number = 49;
+    let large = "b".repeat(2_000_000);
+    let bodies = vec!["a".to_string(), large.clone(), "c".to_string()];
+    seed_bodies(&f, number, &bodies);
+    f.policy(&f.actor, "git.issue", "allow").await;
+
+    let first = f
+        .call(&f.actor, "git.issue", json!({"number":number}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&first), vec!["a"]);
+    assert_eq!(first["comments_next"], 1);
+
+    let second = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":1}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&second), vec![large]);
+    assert_eq!(second["comments_next"], 2);
+    assert_eq!(second["comments_truncated"], true);
+
+    let third = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":2}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&third), vec!["c"]);
+    assert_eq!(third["comments_next"], Value::Null);
+    assert_eq!(third["comments_truncated"], false);
+}
+
+#[tokio::test]
+async fn remote_issue_says_comments_are_missing_when_the_listing_ends_short_of_the_count() {
+    let f = Fixture::new(true, None).await;
+    let number = 53;
+    let bodies: Vec<String> = (0..3).map(|index| format!("Reply {index}")).collect();
+    seed_bodies(&f, number, &bodies);
+    // The platform counts five comments; its listing ends on a short page after three.
+    f.remote
+        .state
+        .lock()
+        .unwrap()
+        .issues
+        .insert(number, issue_payload(Some("Issue body."), 5));
+    f.policy(&f.actor, "git.issue", "allow").await;
+
+    let calls_before = state_calls(&f).len();
+    let issue = f
+        .call(&f.actor, "git.issue", json!({"number":number}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&issue), bodies);
+    assert_eq!(issue["comments_total"], 5);
+    assert_eq!(issue["comments_next"], Value::Null);
+    assert_eq!(issue["comments_truncated"], true);
+    assert_eq!(state_calls(&f)[calls_before..].len(), 3);
+
+    let resumed = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":3}))
+        .await
+        .unwrap();
+    assert_eq!(resumed["comments"], json!([]));
+    assert_eq!(resumed["comments_next"], Value::Null);
+    assert_eq!(resumed["comments_truncated"], true);
+}
+
+#[tokio::test]
+async fn remote_issue_fills_the_budget_exactly_and_never_splits_a_character() {
+    let f = Fixture::new(true, None).await;
+    let number = 51;
+    // 262,144 two-byte characters: two of these comments make exactly 1,048,576 bytes.
+    let half = "\u{00e9}".repeat(262_144);
+    let han = "\u{6f22}\u{5b57}".to_string();
+    let bodies = vec![half.clone(), half.clone(), han.clone()];
+    seed_bodies(&f, number, &bodies);
+    f.policy(&f.actor, "git.issue", "allow").await;
+
+    let first = f
+        .call(&f.actor, "git.issue", json!({"number":number}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&first), vec![half.clone(), half]);
+    assert_eq!(first["comments_next"], 2);
+    assert_eq!(first["text_altered"], false);
+
+    let second = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":2}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&second), vec![han]);
+    assert_eq!(second["comments_next"], Value::Null);
+    assert_eq!(second["text_altered"], false);
+}
+
+#[tokio::test]
+async fn remote_issue_resume_reads_added_comments_and_skips_one_per_earlier_deletion() {
+    let f = Fixture::new(true, None).await;
+    let number = 52;
+    let large = "b".repeat(2_000_000);
+    seed_bodies(&f, number, &["a".to_string(), large.clone()]);
+    f.policy(&f.actor, "git.issue", "allow").await;
+
+    let first = f
+        .call(&f.actor, "git.issue", json!({"number":number}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&first), vec!["a"]);
+    assert_eq!(first["comments_next"], 1);
+
+    // A comment added after the first call comes after the index: reading on from it
+    // returns every comment once.
+    seed_bodies(
+        &f,
+        number,
+        &["a".to_string(), large.clone(), "c".to_string()],
+    );
+    let resumed = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":1}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&resumed), vec![large.clone()]);
+    assert_eq!(resumed["comments_next"], 2);
+    let rest = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":2}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&rest), vec!["c"]);
+    assert_eq!(rest["comments_next"], Value::Null);
+
+    // The index is a position, not a comment id: deleting a comment before it moves the
+    // later ones down one place, and the same resume skips the comment now at index 0.
+    seed_bodies(&f, number, &[large, "c".to_string()]);
+    let shifted = f
+        .call(&f.actor, "git.issue", json!({"number":number,"comments_from":1}))
+        .await
+        .unwrap();
+    assert_eq!(bodies_of(&shifted), vec!["c"]);
+    assert_eq!(shifted["comments_next"], Value::Null);
 }

@@ -26,10 +26,7 @@ use crate::{
     engine, exec, git_annotation_repair, git_dedup, git_ingest, kg, pack_introspect, reindex, sync,
     vector,
 };
-use khive_runtime::{
-    runtime_config_from_khive_config, BackendId, BackendKind, KhiveConfig, KhiveRuntime,
-    RuntimeConfig,
-};
+use khive_runtime::{BackendId, KhiveConfig, KhiveRuntime, RuntimeConfig};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -67,7 +64,7 @@ enum Command {
     Mount(crate::mount::MountCommand),
 
     /// Build a working SQLite DB from .khive/kg/*.ndjson sources (issue #174).
-    Sync(SyncArgs),
+    Sync(sync::SyncArgs),
 
     /// Introspect registered packs.
     #[command(subcommand)]
@@ -82,7 +79,8 @@ enum Command {
     #[command(subcommand)]
     Repo(repo::RepoCommand),
 
-    /// Schema migration lifecycle and store maintenance: migrate, check, events-prune, import-notes.
+    /// Schema migration lifecycle and store maintenance: migrate, check, events-prune,
+    /// import-notes, move-namespace.
     #[command(subcommand)]
     Db(DbCommand),
 
@@ -302,6 +300,9 @@ enum DbCommand {
 
     /// Restore exported note rows (JSONL) into a database file with their original ids and timestamps.
     ImportNotes(crate::import_notes::ImportNotesArgs),
+
+    /// Move records out of one namespace by a route map, applied to each backend in turn (ADR-189).
+    MoveNamespace(crate::db_move_namespace::DbMoveNamespaceArgs),
 }
 
 #[derive(clap::Parser, Debug)]
@@ -358,21 +359,6 @@ struct DbCheckArgs {
     /// reads every page, so it takes time proportional to the file size.
     #[arg(long)]
     integrity: bool,
-}
-
-#[derive(Parser, Debug)]
-struct SyncArgs {
-    /// Repository root containing .khive/kg/{entities,edges}.ndjson.
-    #[arg(long, default_value = ".")]
-    repo: PathBuf,
-
-    /// Output SQLite path. Close all clients and resolve any -wal/-shm before sync.
-    #[arg(long)]
-    db: PathBuf,
-
-    /// Namespace for imported records.
-    #[arg(long, default_value = "local")]
-    namespace: String,
 }
 
 #[derive(Subcommand, Debug)]
@@ -566,7 +552,7 @@ pub async fn cli_main() -> Result<()> {
 
     match command {
         Command::Mount(command) => crate::mount::run(command).await,
-        Command::Sync(s) => cmd_sync(s).await,
+        Command::Sync(s) => sync::cmd_sync(s).await,
         Command::Pack(p) => cmd_pack(p),
         Command::Kg(k) => kg::run_kg(k).await,
         #[cfg(feature = "repo-showcase")]
@@ -1054,51 +1040,17 @@ async fn cmd_db(cmd: DbCommand) -> Result<()> {
         DbCommand::Check(args) => cmd_db_check(args).await,
         DbCommand::EventsPrune(args) => crate::events_prune::run(args).await,
         DbCommand::ImportNotes(args) => crate::import_notes::run(args).await,
+        DbCommand::MoveNamespace(args) => {
+            let context = resolve_db_command_context(args.db.as_deref(), args.config.as_deref())?;
+            let targets = db_command_targets(context, args.backend.as_deref())?;
+            crate::db_move_namespace::run(args, targets).await
+        }
     }
 }
 
-struct DbCommandContext {
-    base_config: RuntimeConfig,
-    khive_config: KhiveConfig,
-    cli_db_override: Option<String>,
-}
-
-fn resolve_db_command_context(
-    db: Option<&str>,
-    config: Option<&std::path::Path>,
-) -> Result<DbCommandContext> {
-    let discovery_anchor = khive_mcp::serve::config_discovery_db_anchor(db);
-    let loaded =
-        KhiveConfig::load_with_home_fallback_and_source(config, discovery_anchor.as_deref())
-            .context("load database-command khive config")?;
-    let config_source = loaded.as_ref().map(|(_, source)| source.as_path());
-    let khive_config = loaded
-        .as_ref()
-        .map(|(config, _)| config.clone())
-        .unwrap_or_default();
-    khive_mcp::serve::reject_conflicting_db_override_with_source(
-        db,
-        &khive_config.backends,
-        config_source,
-    )?;
-
-    let base_config = RuntimeConfig {
-        db_path: khive_runtime::resolve_db_anchor(db),
-        ..RuntimeConfig::default()
-    };
-    let mut base_config = runtime_config_from_khive_config(&khive_config, base_config);
-    // Schema administration never needs to instantiate an embedding model or
-    // register packs. Blob hydration remains configured because verified V20
-    // moodboard evidence may be part of the cutover.
-    base_config.disable_embedding_models();
-    base_config.packs.clear();
-
-    Ok(DbCommandContext {
-        base_config,
-        khive_config,
-        cli_db_override: db.map(str::to_owned),
-    })
-}
+#[path = "cli_db_targets.rs"]
+mod db_targets;
+use db_targets::{db_command_targets, resolve_db_command_context};
 
 async fn cmd_db_migrate(args: DbMigrateArgs) -> Result<()> {
     if args.dry_run || args.check {
@@ -1178,44 +1130,7 @@ async fn cmd_db_check(args: DbCheckArgs) -> Result<()> {
         .last()
         .map(|migration| migration.version)
         .unwrap_or(0);
-    let force_memory = context.cli_db_override.as_deref() == Some(":memory:");
-
-    let mut targets = Vec::new();
-    if context.khive_config.backends.is_empty() {
-        khive_mcp::serve::configured_storage_check_targets(
-            &context.khive_config,
-            context.cli_db_override.as_deref(),
-            args.backend.as_deref(),
-        )?;
-        targets.push((BackendId::MAIN.to_string(), context.base_config.db_path));
-    } else {
-        let planned_names = khive_mcp::serve::configured_storage_check_targets(
-            &context.khive_config,
-            context.cli_db_override.as_deref(),
-            args.backend.as_deref(),
-        )?;
-        for backend_name in planned_names {
-            let backend = context
-                .khive_config
-                .backends
-                .iter()
-                .find(|backend| backend.name == backend_name)
-                .expect("the shared topology planner returned a configured backend");
-            let path = if force_memory || backend.kind == BackendKind::Memory {
-                None
-            } else {
-                Some(khive_runtime::expand_tilde(
-                    backend.path.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "backend {:?}: sqlite backend requires a `path` field",
-                            backend.name
-                        )
-                    })?,
-                ))
-            };
-            targets.push((backend.name.clone(), path));
-        }
-    }
+    let targets = db_command_targets(context, args.backend.as_deref())?;
 
     struct BackendReport {
         backend: String,
@@ -1427,21 +1342,6 @@ fn init_tracing(level: &str) {
         .init();
 }
 
-async fn cmd_sync(args: SyncArgs) -> Result<()> {
-    let report = sync::run_sync(&args.repo, &args.db, &args.namespace)
-        .await
-        .with_context(|| {
-            format!(
-                "sync failed for repo={} db={}",
-                args.repo.display(),
-                args.db.display()
-            )
-        })?;
-    let json = serde_json::to_string(&report).expect("serialize SyncReport");
-    println!("{json}");
-    Ok(())
-}
-
 fn cmd_pack(cmd: PackCommand) -> Result<()> {
     match cmd {
         PackCommand::List { human } => {
@@ -1607,6 +1507,7 @@ mod tests {
 
     use super::*;
     use clap::CommandFactory;
+    use khive_runtime::BackendKind;
     use serial_test::serial;
     use tempfile::TempDir;
 
@@ -1951,6 +1852,57 @@ mod tests {
         ));
         std::fs::write(&path, config).expect("write topology config");
         path
+    }
+
+    #[tokio::test]
+    async fn db_move_namespace_applies_the_route_map_to_every_configured_backend() {
+        use khive_storage::note::Note;
+
+        let tmp = TempDir::new().expect("temp dir");
+        let main = tmp.path().join("main.db");
+        let secondary = tmp.path().join("secondary.db");
+        let mut seeded = Vec::new();
+        for path in [&main, &secondary] {
+            let backend =
+                khive_db::StorageBackend::sqlite_for_test(path).expect("open fixture backend");
+            backend.prepare_core_schema().expect("current schema");
+            let note = Note::new("source", "observation", "fixture");
+            seeded.push((path.clone(), note.id));
+            backend
+                .notes()
+                .expect("note store")
+                .upsert_note(note)
+                .await
+                .expect("seed note");
+        }
+        let config =
+            write_topology_config(tmp.path(), &main, Some(("secondary", secondary.as_path())));
+
+        cmd_db(DbCommand::MoveNamespace(
+            crate::db_move_namespace::DbMoveNamespaceArgs {
+                db: None,
+                config: Some(config),
+                backend: None,
+                source: "source".to_string(),
+                routes: vec!["note:observation=target".to_string()],
+                human: false,
+            },
+        ))
+        .await
+        .expect("both configured backends move");
+
+        for (path, id) in seeded {
+            let backend =
+                khive_db::StorageBackend::sqlite_for_test(&path).expect("reopen fixture backend");
+            let note = backend
+                .notes()
+                .expect("note store")
+                .get_note_including_deleted(id)
+                .await
+                .expect("read note")
+                .expect("note is stored");
+            assert_eq!(note.namespace, "target", "{}", path.display());
+        }
     }
 
     #[test]

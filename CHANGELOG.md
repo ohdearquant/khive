@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `fusion_strategy` in a new `[memory]` config section sets the strategy `memory.recall` uses when a
+  request names none: `rrf`, `weighted`, `union`, `vector_only` or `keyword_only`. A request naming
+  its own strategy, or passing a whole `config`, still decides its own recall, and brain tuning keeps
+  the configured strategy. An unknown name fails startup naming the key, and a daemon started with a
+  different default is not shared. Absent, recall keeps RRF with `k = 10`.
+- `kkernel reindex --stale-only` re-embeds only the entities and notes whose vector for a model is
+  missing, was written from different text, or carries no input fingerprint, and keeps the rest
+  without an embedding call. The report's `stale_selection` counts current, missing, changed and
+  unknown pairs. FTS documents are rebuilt as before; the knowledge pass fills missing vectors only.
+- `kkernel sync` reports `entities_without_vectors` and names `kkernel reindex --stale-only` on
+  stderr when any entity has no vector; `kkernel sync --embed` runs that reindex on the rebuilt
+  database and prints its report as a second JSON line.
+- A bulk `create(items=[...])` answers `vectors_pending` with the count of created rows the
+  configured engines would embed and the command that embeds them; absent when there are none.
+- `kkernel engine retire` removes what an embedding engine left in the store after it was dropped
+  from `[[engines]]`: its vector table, its vector provenance rows, its ANN write-log and consumer
+  rows, and it marks its registry rows `archived`. It reports only unless `--apply` is given, and
+  the applied report gives the pages freed. With no names it reports every built-in engine the
+  configuration no longer lists, and `--apply` without names is refused with that list, so an
+  apply names what it removes; an engine still configured, under any spelling of its name, or a
+  vector identity a pack registered, is refused. Rows under a model name an engine in service also uses are kept.
+- Text search finds a query whose every term is shorter than three characters, such as a one- or
+  two-character CJK word or `kv`, which the trigram index holds no term for. After MATCH, the store scans at most the
+  newest 20,000 rows of the table (`DEFAULT_SHORT_TERM_SCAN_ROWS`, counted across namespaces) for
+  rows whose title or body contains the terms, under the request's filter. Those hits come after
+  every MATCH hit, newest first, scored below 0.05. `TextSearch::search_report` takes the bound
+  per call (0 turns the scan off) and returns `TextSearchReport`, whose `short_term_scan` says
+  how many rows were read and whether the scan stopped at the bound with older rows unread. A
+  query with any term of three or more characters is answered by MATCH alone, and the scan runs
+  only on tables under the trigram tokenizer.
+
+- `memory.recall` answers a query whose every term is shorter than three characters through the
+  text store's short-term scan on every text path. `fts_gather.short_term_scan_rows` sets its row
+  bound (default 20,000, at most 100,000 with a larger value refused, 0 turns it off), whether
+  or not `fts_gather.enabled` is set. When the
+  scan stops at the bound with older rows unread, the recall is degraded: each hit carries
+  `degraded: "short_term_scan_bound"` and a reason, an empty result is the `{results: [],
+  degraded: true, degraded_reason}` envelope, and an ANN failure in the same recall keeps its
+  `ann_unavailable` marker. `collect_text_hits_with_scan` returns the hits with the scan report.
+
 - `KhiveRuntime::held_entity_keys` returns every key held in a namespace as `HeldEntityKey`
   (entity id, kind and key), ordered by kind then key, under the same namespace token as the other
   store reads. A key a soft delete released is filtered in the read itself, so its cost follows the
@@ -52,9 +92,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and appends one `tool_registration_changed` and one new `tool_source_corrected` event. `ask` and
   `deny` rules stay live; grants pinned to the old definition stop matching, and `grants_inactive`
   counts them. `tool.register` still refuses a changed source, and its refusal now names this verb.
+- `tool.restore(tool, namespace)` gives a retired registration back its identity: the same id,
+  name, properties, tags and creation time, with `restored_at` recorded. Only an active grant on
+  the verb admits it, and it refuses while a live registration holds the same name. In one
+  transaction it clears the deletion, ends the namespace's unpinned grants on that name and
+  appends one new `tool_registration_restored` event. Policies and grants retired with the row
+  stay retired and are listed; a grant pinned to the row before the restore no longer matches.
 - `KhiveRuntime::update_entity_if_unchanged_with_unit_writes` commits a guarded entity update with
   several events and guarded companion statements in one transaction. A companion that affects a
   different number of rows than prepared refuses the whole update as a conflict.
+- `KhiveRuntime::restore_tool_registry_entity_with_unit_writes` clears a retired registry row's
+  deletion with the same guards, events and companion statements in one transaction.
 - `forms.load` takes `roles` on a field: the roles, from the term lists, of the subjects its lines
   may be about. A line binding the field that is about no subject, or whose subject holds another
   role, is refused as `field_role_refused`, naming the line, the field and the role, and nothing is written;
@@ -62,9 +110,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roles binds a line about any subject, as before. A reused field keeps its roles, a document that
   gives it other roles is refused, and `forms.add_item` and `forms.same` refuse `roles` on a new
   field.
+- `kkernel db move-namespace --source <ns> --route <class>=<target>` moves records out of one
+  namespace by a route map, where a class is `note:<kind>`, `entity:<kind>`, `edge`,
+  `edge:<relation>`, `atom` or `domain`. It applies the map to each configured backend in turn, or
+  to the one `--backend` names, inside one transaction per backend, and reports per backend the
+  subjects moved per route, the rows written and the rows left in the source. A class with rows in
+  the source and no route, a note that belongs to a stream, or a row that would collide with one
+  already in the target refuses the move before anything is written. The command stops at the
+  first backend that refuses or fails, reports the later ones as not run and exits nonzero; the
+  same command run again resumes, and a backend already moved reports zero. Every backend must be
+  at this build's current schema; the command never creates or migrates a file. No verb reaches it.
 
 ### Changed
 
+- `git.issue` returns at most 1,048,576 bytes of comment bodies per call (`comments_budget_bytes`),
+  whole comments only, and `comments_next` names the comment to continue from; pass it back as the
+  new `comments_from` argument. A comment larger than the budget comes back alone and whole, and no
+  text is cut. `comments_truncated` is true when `comments_next` is set, and also when the listing
+  ends before the platform's comment count is reached; `comments_next` is then null.
 - `context` keeps the newest neighbours when more neighbours share a weight than `fanout` admits:
   within a stratum it orders by edge weight, then the record's stored `created_at` (newest first),
   then UUID. A superseded note is shown as its newest replacement the caller can read, with
@@ -75,9 +138,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through an index seek by source id. Before, it read every edge of the forms relations in the
   namespace, so its cost grew with the whole graph rather than with the forms in it. The graph it
   builds, and every reply, is unchanged. `KhiveRuntime::list_edges_from_sources` is the new read.
+- `help=true` lists under `identifier_resolution.resolution_modes` only the identifier modes the
+  verb's own parameters use, where it listed all six on every verb. A verb with no identifier
+  parameter gets an empty map; the three general rules are unchanged, and each identifier
+  parameter's description still carries its mode's text. A batch of help reads no longer repeats
+  every mode's text once per verb. `khive_runtime::pack::identifier_resolution_help_for` builds
+  the object for a set of modes; `identifier_resolution_help` still lists all six.
+- Every `tool.*` verb refuses a top-level argument it does not declare, before anything is read or
+  written, as `<verb>: unknown parameter "<name>"; accepted: ...`, listing the arguments
+  `help=true` shows for that verb. Before, an undeclared argument such as `trust_origin` on
+  `tool.register` was ignored and the call went on with its default. `tool.unregister` and
+  `tool.correct_source` keep their own refusals.
+- `propose` help shows `metadata` on an `add_edge` changeset. The apply path already accepted it,
+  checking and storing it as `link` does, but the help listed only `weight`.
+
+### Fixed
+
+- Lexical search matches canonically equivalent spellings. The text store writes each entity and
+  note document's title and body in Unicode NFC and folds every query, short-token signal and
+  `term_stats` term the same way, so the CJK compatibility ideograph U+F963 and its unified form
+  U+5317 find each other, as do a decomposed `e` plus U+0301 and the precomposed U+00E9.
+  Characters with no canonical equivalent stay distinct: simplified and traditional forms are not
+  converted. Documents indexed before this release keep their stored spelling until written again:
+  run `kkernel reindex --fts-only` in each namespace to rewrite its entity and note documents in
+  NFC.
+  The text store's `get_document` returns the folded text. `khive-db` depends on `icu_normalizer`.
 
 ### Breaking (Rust crates)
 
+- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `ToolRegistrationRestored`, and
+  `khive_types::event::EventPayload` adds `ToolSourceCorrected(ToolSourceCorrectedPayload)` and
+  `ToolRegistrationRestored(ToolRegistrationRestoredPayload)`, so an exhaustive match must handle
+  them. The variants are declared last, so no existing discriminant moves. `EventKind::ALL` holds
+  46 kinds.
 - `khive_mcp::serve::MultiBackendRegistry` carries the claimed recipient-ingress authority in a
   crate-private field, so code outside `khive-mcp` can no longer build one with a struct literal.
   Build it with the `build_registry_for_multi_backend*` functions.

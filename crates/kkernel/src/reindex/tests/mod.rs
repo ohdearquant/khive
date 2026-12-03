@@ -1,5 +1,6 @@
 mod fts_partition_sweep_tests;
 mod record_repair_tests;
+mod stale_selection_tests;
 
 use super::*;
 use crate::dbpath::resolve_db_override;
@@ -107,6 +108,7 @@ default = false
         model,
         batch_size: Some(100),
         keep_existing: true,
+        stale_only: false,
         namespace: Some("local".into()),
         knowledge_only: false,
         no_knowledge: true,
@@ -708,6 +710,7 @@ fn report_with(errors: u64, k_failed: u64, k_errored: bool) -> ReindexReport {
         knowledge_ann_failed: false,
         knowledge_sections_failed: 0,
         models_used: vec![],
+        stale_selection: None,
         truncation_by_model: BTreeMap::new(),
         elapsed_ms: 0,
         errors_skipped: errors,
@@ -802,6 +805,7 @@ fn has_failures_flags_knowledge_ann_failed() {
         knowledge_ann_failed: true,
         knowledge_sections_failed: 0,
         models_used: vec![],
+        stale_selection: None,
         truncation_by_model: BTreeMap::new(),
         elapsed_ms: 0,
         errors_skipped: 0,
@@ -838,6 +842,7 @@ fn has_failures_flags_knowledge_sections_failed() {
         knowledge_ann_failed: false,
         knowledge_sections_failed: 3,
         models_used: vec![],
+        stale_selection: None,
         truncation_by_model: BTreeMap::new(),
         elapsed_ms: 0,
         errors_skipped: 0,
@@ -998,6 +1003,7 @@ default = true
         model: None,
         batch_size: Some(100),
         keep_existing: false,
+        stale_only: false,
         namespace: Some("local".into()),
         knowledge_only: false,
         no_knowledge: false,
@@ -1452,7 +1458,8 @@ async fn embed_and_store_batch_preserves_stale_vector_on_embed_failure() {
         &staged,
         SubstrateKind::Note,
         "note.content",
-        true,
+        VectorSelection::All,
+        &mut StaleSelectionReport::default(),
         &mut BTreeMap::new(),
     )
     .await;
@@ -1613,7 +1620,8 @@ async fn reindex_builtin_preparation_persists_exact_bounded_prefixed_note_conten
             &staged,
             SubstrateKind::Note,
             "note.content",
-            true,
+            VectorSelection::All,
+            &mut StaleSelectionReport::default(),
             &mut truncation,
         )
         .await,
@@ -1635,7 +1643,8 @@ async fn reindex_builtin_preparation_persists_exact_bounded_prefixed_note_conten
             &staged,
             SubstrateKind::Note,
             "note.content",
-            true,
+            VectorSelection::All,
+            &mut StaleSelectionReport::default(),
             &mut truncation,
         )
         .await,
@@ -1662,7 +1671,8 @@ async fn reindex_builtin_preparation_persists_exact_bounded_prefixed_note_conten
             &changed_staged,
             SubstrateKind::Note,
             "note.content",
-            true,
+            VectorSelection::All,
+            &mut StaleSelectionReport::default(),
             &mut truncation,
         )
         .await,
@@ -1769,7 +1779,8 @@ async fn reindex_then_runtime_note_update_clears_same_blob_provenance() {
             &staged,
             SubstrateKind::Note,
             "note.content",
-            true,
+            VectorSelection::All,
+            &mut StaleSelectionReport::default(),
             &mut BTreeMap::new(),
         )
         .await,
@@ -1885,6 +1896,7 @@ fn has_failures_flags_notes_fts_failed() {
         knowledge_ann_failed: false,
         knowledge_sections_failed: 0,
         models_used: vec![],
+        stale_selection: None,
         truncation_by_model: BTreeMap::new(),
         elapsed_ms: 0,
         errors_skipped: 0,
@@ -2113,6 +2125,7 @@ async fn run_reindex_populates_fts_without_embedding_model() {
         model: None,
         batch_size: Some(100),
         keep_existing: false,
+        stale_only: false,
         namespace: Some("local".to_string()),
         knowledge_only: false,
         no_knowledge: true,
@@ -2399,6 +2412,7 @@ async fn run_reindex_populates_entity_fts_without_embedding_model() {
         model: None,
         batch_size: Some(100),
         keep_existing: false,
+        stale_only: false,
         namespace: Some("local".to_string()),
         knowledge_only: false,
         no_knowledge: true,
@@ -2544,6 +2558,7 @@ async fn run_reindex_scoped_run_does_not_rebuild_fts() {
         model: None,
         batch_size: Some(100),
         keep_existing: false,
+        stale_only: false,
         namespace: Some("local".to_string()), // explicit → scoped run
         knowledge_only: false,
         no_knowledge: false,
@@ -2587,6 +2602,7 @@ async fn run_reindex_without_the_flag_does_not_rebuild_fts() {
         model: None,
         batch_size: Some(100),
         keep_existing: false,
+        stale_only: false,
         namespace: None, // omitted namespace resolves to the configured one
         knowledge_only: false,
         no_knowledge: false,
@@ -2629,6 +2645,7 @@ async fn run_reindex_with_the_flag_rebuilds_fts() {
         model: None,
         batch_size: Some(100),
         keep_existing: false,
+        stale_only: false,
         namespace: None,
         knowledge_only: false,
         no_knowledge: false,
@@ -2707,6 +2724,7 @@ fn has_failures_flags_entities_fts_failed() {
         knowledge_ann_failed: false,
         knowledge_sections_failed: 0,
         models_used: vec![],
+        stale_selection: None,
         truncation_by_model: BTreeMap::new(),
         elapsed_ms: 0,
         errors_skipped: 0,
@@ -2758,6 +2776,7 @@ fn snapshot_reindex_args(dir: &std::path::Path, best_effort: bool) -> ReindexArg
         model: None,
         batch_size: Some(100),
         keep_existing: false,
+        stale_only: false,
         namespace: Some("local".into()),
         knowledge_only: false,
         no_knowledge: true,

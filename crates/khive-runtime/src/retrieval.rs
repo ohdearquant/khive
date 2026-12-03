@@ -656,6 +656,37 @@ impl KhiveRuntime {
             .collect())
     }
 
+    /// The input fingerprint a document write with `model_name` would store
+    /// for each of `texts`, computed without embedding them: the same bounded
+    /// input and passage prefix the write path hashes. `None` when the
+    /// provider does not attest its input preparation, so its vectors carry no
+    /// fingerprint to compare against. Resolving the provider may load it.
+    pub async fn prepared_document_fingerprints(
+        &self,
+        model_name: &str,
+        texts: &[String],
+    ) -> RuntimeResult<Option<Vec<ContentRef>>> {
+        let (_, audited_document_preparation) = self
+            .embedder_with_input_attestation(model_name, None)
+            .await?;
+        if !audited_document_preparation {
+            return Ok(None);
+        }
+        let emb_model = parse_embedding_model_alias(model_name).unwrap_or_default();
+        let budget = document_embedding_budget(model_name);
+        Ok(Some(
+            texts
+                .iter()
+                .map(|text| {
+                    prepared_document_fingerprint(
+                        bounded_embedding_input(text, budget).0,
+                        emb_model,
+                    )
+                })
+                .collect(),
+        ))
+    }
+
     /// Embed a batch of documents for indexing using the configured default model.
     ///
     /// Convenience delegate to [`Self::embed_document_batch_with_model`]. Use for

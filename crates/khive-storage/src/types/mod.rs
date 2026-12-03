@@ -28,8 +28,9 @@ pub use sparse::{
 };
 pub use sql::{SqlColumn, SqlColumnError, SqlRow, SqlStatement, SqlValue};
 pub use text::{
-    IndexRebuildScope, TextDocument, TextFilter, TextGatherMode, TextIndexStats, TextQueryMode,
-    TextSearchHit, TextSearchOptions, TextSearchRequest, TextTermStats, TextTermStatsRequest,
+    IndexRebuildScope, ShortTermScan, TextDocument, TextFilter, TextGatherMode, TextIndexStats,
+    TextQueryMode, TextSearchHit, TextSearchOptions, TextSearchReport, TextSearchRequest,
+    TextTermStats, TextTermStatsRequest, DEFAULT_SHORT_TERM_SCAN_ROWS, MAX_SHORT_TERM_SCAN_ROWS,
 };
 pub use vector::{
     OrphanSweepConfig, OrphanSweepResult, PropertyFilter, PropertyOp, VectorIndexKind,

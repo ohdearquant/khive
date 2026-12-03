@@ -31,7 +31,7 @@ An always-machine-readable copy of this page is at
 | `code`      | 4     | `KHIVE_PACKS=kg,code`                      | Yes                 |
 | `workspace` | 0     | `KHIVE_PACKS=kg,git,gtd,session,workspace` | Yes                 |
 | `blob`      | 9     | `KHIVE_PACKS=kg,blob`                      | Yes                 |
-| `tool`      | 16    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
+| `tool`      | 17    | `KHIVE_PACKS=kg,tool`                      | Yes                 |
 | `exec`      | 9     | `KHIVE_PACKS=kg,exec`                      | Yes                 |
 
 `git` also registers the `commit` / `issue` / `pull_request` note kinds and the shared
@@ -1795,27 +1795,27 @@ Recall memory notes with decay-aware hybrid ranking. Each hit carries resolved
 (read-model) values — `memory_type` defaults to `episodic` when unset; `salience` and
 `decay_factor` reflect the effective defaults used for ranking.
 
-| Param               | Type            | Required | Notes                                                                   |
-| ------------------- | --------------- | -------- | ----------------------------------------------------------------------- |
-| `query`             | string          | yes      | Semantic recall query.                                                  |
-| `limit`             | integer         | no       | Default 10.                                                             |
-| `top_k`             | integer         | no       | Overrides `limit` (max 100).                                            |
-| `min_score`         | number          | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.     |
-| `score_floor`       | number          | no       | Alias for `min_score`.                                                  |
-| `min_salience`      | number          | no       | Salience floor.                                                         |
-| `memory_type`       | string          | no       | Filter to this type.                                                    |
-| `fusion_strategy`   | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`.              |
-| `embedding_model`   | string          | no       | Registered model name; defaults to pack config.                         |
-| `include_breakdown` | bool            | no       | Include per-component score breakdown; see below.                       |
-| `include_timings`   | bool            | no       | Return per-stage retrieval timings; see below.                          |
-| `entity_names`      | array           | no       | Names to boost; matches get a 1.3x multiplier.                          |
-| `full_content`      | bool            | no       | Default true; false truncates content to 200 chars.                     |
-| `tags`              | array           | no       | Filter by `properties.tags`.                                            |
-| `tag_mode`          | string          | no       | `any` (default, OR) or `all` (AND).                                     |
-| `prefer_tags`       | array           | no       | Memories with any of these tags rank first; others fill the rest.       |
-| `namespace`         | string          | no       | Exact-match read scope; absent uses the caller's visible namespace set. |
-| `label`             | string          | no       | Caller tag stored on the `RecallExecuted` event; see below.             |
-| `fields`            | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows. |
+| Param               | Type            | Required | Notes                                                                                                                              |
+| ------------------- | --------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `query`             | string          | yes      | Semantic recall query.                                                                                                             |
+| `limit`             | integer         | no       | Default 10.                                                                                                                        |
+| `top_k`             | integer         | no       | Overrides `limit` (max 100).                                                                                                       |
+| `min_score`         | number          | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.                                                                |
+| `score_floor`       | number          | no       | Alias for `min_score`.                                                                                                             |
+| `min_salience`      | number          | no       | Salience floor.                                                                                                                    |
+| `memory_type`       | string          | no       | Filter to this type.                                                                                                               |
+| `fusion_strategy`   | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`. Omitted: `[memory] fusion_strategy` from the config if set, else `rrf`. |
+| `embedding_model`   | string          | no       | Registered model name; defaults to pack config.                                                                                    |
+| `include_breakdown` | bool            | no       | Include per-component score breakdown; see below.                                                                                  |
+| `include_timings`   | bool            | no       | Return per-stage retrieval timings; see below.                                                                                     |
+| `entity_names`      | array           | no       | Names to boost; matches get a 1.3x multiplier.                                                                                     |
+| `full_content`      | bool            | no       | Default true; false truncates content to 200 chars.                                                                                |
+| `tags`              | array           | no       | Filter by `properties.tags`.                                                                                                       |
+| `tag_mode`          | string          | no       | `any` (default, OR) or `all` (AND).                                                                                                |
+| `prefer_tags`       | array           | no       | Memories with any of these tags rank first; others fill the rest.                                                                  |
+| `namespace`         | string          | no       | Exact-match read scope; absent uses the caller's visible namespace set.                                                            |
+| `label`             | string          | no       | Caller tag stored on the `RecallExecuted` event; see below.                                                                        |
+| `fields`            | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.                                                            |
 
 `fields` selects from the [closed recall field list](../../crates/khive-pack-memory/docs/api/recall-pipeline.md#row-projection-and-presentation).
 Projection preserves actual row diagnostics `degraded`, `degraded_reason` and
@@ -4024,7 +4024,7 @@ request(ops="blob.commit(upload_id=\"<32-char-hex>\")")
 - [ADR-016: request DSL](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-016-request-dsl.md)
 - [ADR-002: Closed Edge Ontology](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-002-edge-ontology.md)
 
-## `tool` pack — 16 verbs
+## `tool` pack — 17 verbs
 
 Registry objects are `project` entities typed `tool`, `skill`, `plugin` or `verb`, tagged
 `tool-registry`; capabilities are `concept` entities typed `capability` joined by `implements` edges
@@ -4128,3 +4128,20 @@ stop matching. The result carries `id`, `full_id`, `updated`, `unchanged`, `sour
 `source_after`, `policies_retired` (each rule's `id`, `actor`, `decision` and `scope`; `scope` is `null`
 because policies carry none), `grants_inactive` (grants in the namespace still pinned to the old
 definition) and `post_commit_degradations`. See [ADR-180 Amendment 13](../adr/ADR-180-tool-pack.md).
+
+### `tool.restore` — Commissive
+
+`tool.restore(tool, namespace)` gives a retired registration in the request's namespace back its
+identity: the same id, name, kind, properties, tags and creation time, with `restored_at` recorded.
+Only an active grant on `tool.restore` for the caller admits it; a policy `allow` does not. It refuses
+any other argument, and refuses while a live registration in the namespace holds the same name. A
+live row returns `restored: false` and writes nothing.
+
+One transaction clears the deletion, ends every unpinned grant in the namespace whose tool label
+matches the name (exactly, as `*`, or as a prefix pattern), and appends one
+`tool_registration_restored` event. Policies and grants retired with the registration stay retired,
+and a grant pinned to the row that was decided before the restore no longer matches, so use is asked
+for again. The result carries `id`, `full_id`, `restored`, `policies_not_reinstated` (each rule's
+`id`, `actor`, `decision` and `scope`), `grants_not_reinstated` and `grants_invalidated` (each grant's
+`id` and `actor`), `policies_in_force` (live rules naming the tool) and `post_commit_degradations`.
+See [ADR-180 Amendment 13](../adr/ADR-180-tool-pack.md).

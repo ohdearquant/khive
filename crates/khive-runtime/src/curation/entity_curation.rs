@@ -764,6 +764,72 @@ impl KhiveRuntime {
         .await
     }
 
+    /// Give one captured Tool registry tombstone back its identity, with guarded
+    /// companion writes and required events in the same transaction.
+    ///
+    /// The row keeps its UUID, name, properties, tags and creation time; the
+    /// deletion marker is cleared, the version advances and `restored_at` is
+    /// recorded in its properties. The write is guarded against the captured
+    /// tombstone, so a row that changed after it was read refuses the restore and
+    /// no companion commits. The row is indexed again after the commit; an index
+    /// failure is reported in the returned report and does not undo the restore.
+    pub async fn restore_tool_registry_entity_with_unit_writes(
+        &self,
+        token: &NamespaceToken,
+        expected: &Entity,
+        restored_at: i64,
+        required_events: Vec<khive_storage::Event>,
+        companions: Vec<crate::atomic_plan::PlanStatement>,
+    ) -> RuntimeResult<(Entity, EntityUpdateReport)> {
+        use khive_types::pack::{pack_registry_tag, TOOL_REGISTRY_ENTITY_KIND, TOOL_REGISTRY_TAG};
+        if expected.namespace != token.namespace().as_str()
+            || expected.kind != TOOL_REGISTRY_ENTITY_KIND.name()
+            || expected.deleted_at.is_none()
+            || expected.merged_into.is_some()
+            || !expected
+                .tags
+                .iter()
+                .any(|tag| pack_registry_tag(tag) == Some(TOOL_REGISTRY_TAG))
+        {
+            return Err(RuntimeError::InvalidInput(
+                "restore requires a retired Tool registry row in the write namespace".into(),
+            ));
+        }
+        if restored_at <= expected.updated_at {
+            return Err(RuntimeError::InvalidInput(
+                "registry restore timestamp must advance the captured row".into(),
+            ));
+        }
+        let mut restored = expected.clone();
+        let mut properties = match restored.properties.take() {
+            None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+            Some(serde_json::Value::Object(map)) => map,
+            Some(_) => {
+                return Err(RuntimeError::InvalidInput(
+                    "registry row properties are not an object".into(),
+                ))
+            }
+        };
+        properties.insert("restored_at".into(), serde_json::json!(restored_at));
+        restored.properties = Some(serde_json::Value::Object(properties));
+        restored.deleted_at = None;
+        restored.updated_at = restored_at;
+        self.persist_prepared_entity_update_with_required_event(
+            token,
+            restored,
+            true,
+            vec!["deleted_at", "properties"],
+            expected.updated_at,
+            expected.deleted_at,
+            None,
+            required_events,
+            companions,
+            Vec::new(),
+            None,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn persist_prepared_entity_update(
         &self,

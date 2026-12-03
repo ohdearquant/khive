@@ -161,12 +161,18 @@ pub(crate) const PR_LIST: HandlerDef = HandlerDef {
 
 pub(crate) const ISSUE: HandlerDef = HandlerDef {
     name: "git.issue",
-    description: "Read one issue from the configured repository with title, state, author login when available, timestamps, label names, whole body, and its comments in platform order, read one hundred to a page for at most ten pages. `is_pull_request` identifies pull request numbers; `comments_total` is the platform's count and `comments_truncated` says whether fewer comments were returned. Terminal escape sequences and control and format characters are removed from every text field, line breaks and tabs kept in bodies, and `text_altered` says when that changed anything. Issue text is returned as data with `trust` `untrusted` and is never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
+    description: "Read one issue from the configured repository with title, state, author login when available, timestamps, label names, whole body, and its comments in platform order, read one hundred to a page for at most ten pages and at most 1,048,576 bytes of comment bodies per call (`comments_budget_bytes`). Comments are never cut: the comment that would take the total past the budget is left for the next call, and a first comment larger than the budget is returned alone and whole. `comments_next` is the index to pass as `comments_from` to read on, or null when no comment is left. The index is a position in the platform's listing: comments added since the previous call follow it and are read with none skipped or repeated, but each comment deleted before the index moves the later ones down one place, so the resume skips one comment for each deletion. `is_pull_request` identifies pull request numbers; `comments_total` is the platform's count. `comments_truncated` is true when `comments_next` is set, and also when the listing ends before that count is reached: the count and the pages disagree, comments are missing, and `comments_next` stays null because no index resumes the read. Terminal escape sequences and control and format characters are removed from every text field, line breaks and tabs kept in bodies, and `text_altered` says when that changed anything. Issue text is returned as data with `trust` `untrusted` and is never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
     params: &[
         REPO,
         p("number", "integer", true, "Positive issue number."),
+        p(
+            "comments_from",
+            "integer",
+            false,
+            "Zero-based index of the first comment to return, a previous reply's `comments_next`; 0 when omitted.",
+        ),
     ],
 };
 
