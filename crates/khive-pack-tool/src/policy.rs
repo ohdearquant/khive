@@ -2064,6 +2064,158 @@ pub async fn spend_grant_use(
         .map_err(|_| RuntimeError::Internal("unexpected tool grant spend result".into()))
 }
 
+/// What consuming a request's stored call found (ADR-180 Amendment 14 item 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredCallConsume {
+    /// The row is consumed: its `call_consumed_at` and `call_receipt_id` are
+    /// set and, when its grant is counted, one use is spent, leaving
+    /// `uses_left`.
+    Consumed { uses_left: Option<i64> },
+    /// The row's stored call already ran, under this receipt.
+    AlreadyRun { call_receipt_id: Option<String> },
+    /// The grant on the row does not allow the call; the row's status.
+    NotLive { status: String },
+}
+
+/// A failure a test injects into [`consume_stored_call`]'s unit.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsumeFault {
+    /// After the consume write and before the use is spent.
+    BetweenWrites,
+    /// After every write, so the unit does not commit.
+    AtCommit,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static CONSUME_FAULT: ConsumeFault;
+}
+
+/// Consume the stored call a granted request holds, for
+/// `tool.call(request_id)` (ADR-180 Amendment 14 item 4).
+///
+/// One writer unit. It reads the row's `call_consumed_at` first, so a row
+/// whose call already ran answers [`StoredCallConsume::AlreadyRun`] without
+/// asking the grant. Otherwise `now` is sampled once inside the unit and
+/// [`grant_is_active_on`] checks the row by id on that writer, for the calling
+/// actor, the tool, the registration pin and the stored call's digest. A live
+/// grant has `call_consumed_at` and `call_receipt_id` set and, when counted,
+/// one use spent, in the same unit, so the stored call runs at most once and a
+/// resume and a direct call cannot both spend the last use. An error after a
+/// write fails the unit and rolls every write back, and the caller gets that
+/// error. This unit is listed in ADR-091's write-transaction audit
+/// (Amendment 27).
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_stored_call(
+    rt: &KhiveRuntime,
+    ns: &str,
+    request_id: &str,
+    actor: &str,
+    tool: &str,
+    registration: Option<&RegistryPin>,
+    args_digest: &str,
+    receipt_id: &str,
+) -> Result<StoredCallConsume, RuntimeError> {
+    let ns = ns.to_string();
+    let request_id = request_id.to_string();
+    let actor = actor.to_string();
+    let tool = tool.to_string();
+    let registration = registration.cloned();
+    let args_digest = args_digest.to_string();
+    let receipt_id = receipt_id.to_string();
+    #[cfg(test)]
+    let (fail_between, fail_at_commit) = match CONSUME_FAULT.try_with(|fault| *fault) {
+        Ok(ConsumeFault::BetweenWrites) => (true, false),
+        Ok(ConsumeFault::AtCommit) => (false, true),
+        Err(_) => (false, false),
+    };
+    #[cfg(not(test))]
+    let (fail_between, fail_at_commit) = (false, false);
+    let failure = std::sync::Arc::new(std::sync::Mutex::new(None::<RuntimeError>));
+    let unit_failure = std::sync::Arc::clone(&failure);
+    let result = rt.sql().atomic_unit(Box::new(move |writer| Box::pin(async move {
+        let outcome: Result<StoredCallConsume, RuntimeError> = async {
+            let row = writer.query_row(SqlStatement {
+                sql: "SELECT id, status, call_consumed_at, call_receipt_id FROM tool_grants \
+                      WHERE namespace = ?1 AND id = ?2".into(),
+                params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(request_id.clone())],
+                label: Some("tool_grants_stored_call".into()),
+            }).await?;
+            let Some(row) = row else {
+                return Err(RuntimeError::NotFound(format!("tool grant {request_id:?} not found")));
+            };
+            // A consumed row is answered before the grant is asked: the first
+            // resume spent the only use of the default count, so the entry
+            // alone would answer that the grant is not live.
+            if timestamp(&row, "tool_grants", &request_id, "call_consumed_at")?.is_some() {
+                return Ok(StoredCallConsume::AlreadyRun { call_receipt_id: text(&row, "call_receipt_id") });
+            }
+            let now = now_micros();
+            if !grant_is_active_on(writer, &ns, &request_id, &actor, &tool, now, registration.as_ref(), Some(&args_digest)).await? {
+                return Ok(StoredCallConsume::NotLive { status: text(&row, "status").unwrap_or_default() });
+            }
+            let consumed = writer.execute(SqlStatement {
+                sql: "UPDATE tool_grants SET call_consumed_at = ?3, call_receipt_id = ?4 \
+                      WHERE namespace = ?1 AND id = ?2 AND call_consumed_at IS NULL".into(),
+                params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(request_id.clone()),
+                    SqlValue::Integer(now), SqlValue::Text(receipt_id.clone())],
+                label: Some("tool_grants_consume_call".into()),
+            }).await?;
+            if consumed != 1 {
+                return Err(RuntimeError::Internal(format!("tool grant {request_id} changed while its stored call was consumed")));
+            }
+            if fail_between {
+                return Err(RuntimeError::Internal("injected failure between the consume and the spend".into()));
+            }
+            let spent = writer.execute(SqlStatement {
+                sql: "UPDATE tool_grants SET uses_left = uses_left - 1 \
+                      WHERE namespace = ?1 AND id = ?2 AND uses_left IS NOT NULL AND uses_left > 0".into(),
+                params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(request_id.clone())],
+                label: Some("tool_grants_spend".into()),
+            }).await?;
+            let remaining = if spent == 0 {
+                None
+            } else {
+                let row = writer.query_row(SqlStatement {
+                    sql: "SELECT id, uses_left FROM tool_grants WHERE namespace = ?1 AND id = ?2".into(),
+                    params: vec![SqlValue::Text(ns.clone()), SqlValue::Text(request_id.clone())],
+                    label: Some("tool_grants_spent".into()),
+                }).await?;
+                match row.as_ref().map(|row| uses_left(row, &request_id)).transpose()?.flatten() {
+                    Some(remaining) => Some(remaining),
+                    None => return Err(RuntimeError::Internal(format!("tool grant {request_id} lost its count while spending a use"))),
+                }
+            };
+            if fail_at_commit {
+                return Err(RuntimeError::Internal("injected failure before the consume unit commits".into()));
+            }
+            Ok(StoredCallConsume::Consumed { uses_left: remaining })
+        }.await;
+        match outcome {
+            Ok(consume) => Ok(Box::new(consume) as Box<dyn Any + Send>),
+            Err(error) => {
+                let message = format!("stored call consume rolled back: {error}");
+                if let Ok(mut slot) = unit_failure.lock() {
+                    *slot = Some(error);
+                }
+                Err(khive_storage::StorageError::Internal(message))
+            }
+        }
+    }))).await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let failed = failure.lock().ok().and_then(|mut slot| slot.take());
+            return Err(failed.unwrap_or_else(|| error.into()));
+        }
+    };
+    result
+        .downcast::<StoredCallConsume>()
+        .map(|consume| *consume)
+        .map_err(|_| RuntimeError::Internal("unexpected stored call consume result".into()))
+}
+
 /// The refusal a call gets when the counted grant its decision cited is no
 /// longer live inside the unit that would spend it.
 pub(crate) fn grant_spent(grant_id: &str, tool: &str) -> RuntimeError {

@@ -224,6 +224,8 @@ fn tool_called_payload_names_the_call_and_never_its_arguments_or_result() {
         error_class: None,
         error_reason: None,
         args_digest: Some("0".repeat(64)),
+        request_id: None,
+        resumed: None,
     };
     let value = serde_json::to_value(&payload).unwrap();
     let mut keys: Vec<&str> = value
@@ -260,6 +262,24 @@ fn tool_called_payload_names_the_call_and_never_its_arguments_or_result() {
     assert_eq!(
         "tool_called".parse::<EventKind>().unwrap(),
         EventKind::ToolCalled
+    );
+
+    // A call run from a request names the request and that it was resumed.
+    let resumed = khive_types::ToolCalledPayload {
+        decision_source: "request".into(),
+        request_id: Some("00000000-0000-0000-0000-000000000006".into()),
+        resumed: Some(true),
+        ..match typed {
+            khive_types::EventPayload::ToolCalled(payload) => payload,
+            _ => unreachable!(),
+        }
+    };
+    let value = serde_json::to_value(&resumed).unwrap();
+    assert_eq!(value["request_id"], "00000000-0000-0000-0000-000000000006");
+    assert_eq!(value["resumed"], true);
+    assert_eq!(
+        serde_json::from_value::<khive_types::ToolCalledPayload>(value).unwrap(),
+        resumed
     );
 }
 

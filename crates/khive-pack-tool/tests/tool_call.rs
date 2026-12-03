@@ -461,7 +461,8 @@ async fn an_unknown_argument_is_refused_before_anything_is_recorded() {
     );
     let text = error.to_string();
     assert!(
-        text.contains("unknown parameter") && text.contains("accepted: tool, args, namespace"),
+        text.contains("unknown parameter")
+            && text.contains("accepted: tool, request_id, args, namespace"),
         "{text}"
     );
     assert!(!text.contains("receipt_id") && !text.contains("decision_event_id"));
