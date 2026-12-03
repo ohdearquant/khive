@@ -468,9 +468,11 @@ fn delivered(listener: &UnixListener) -> Vec<String> {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
+                if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(5))) {
+                    // macOS answers EINVAL when the peer has already closed;
+                    // its token is then buffered whole and the read cannot block.
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+                }
                 let mut text = String::new();
                 let _ = stream.read_to_string(&mut text);
                 tokens.push(text.trim().to_string());
