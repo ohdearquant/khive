@@ -132,6 +132,7 @@ impl KhiveRuntime {
             // best-effort live view, not a snapshot (see the walk's docs). Default false — the
             // bounded page is cheaper and sufficient for most callers.
             exhaustive: Option<bool>,
+            include_serve_ledger: Option<bool>,
         }
         let p: EventCountsParams =
             parse_handler_params(params).map_err(RuntimeError::InvalidInput)?;
@@ -158,6 +159,26 @@ impl KhiveRuntime {
         };
 
         let kind_filter = p.kind.as_deref().map(parse_event_kind).transpose()?;
+        let serve_ledger = if p.include_serve_ledger.unwrap_or(false) {
+            if kind_filter.is_some_and(|kind| kind != khive_types::EventKind::RecallExecuted) {
+                return Err(RuntimeError::InvalidInput(
+                    "include_serve_ledger supports an omitted kind or kind=\"recall_executed\""
+                        .into(),
+                ));
+            }
+            Some(
+                super::serve_ledger::serve_ledger_summary(
+                    self,
+                    token,
+                    &actor_scope.actors,
+                    since_us,
+                    until_us,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
 
         // The event plane is read through a store scoped to exactly one
         // namespace (`Runtime::events` opens `token.namespace()` and the SQL
@@ -235,6 +256,9 @@ impl KhiveRuntime {
         });
         result[truncatable_total_key("total", truncated)] = json!(total);
         counts.add_to_result(&mut result, truncated);
+        if let Some(serve_ledger) = serve_ledger {
+            result["serve_ledger"] = serve_ledger;
+        }
         Ok(result)
     }
 }

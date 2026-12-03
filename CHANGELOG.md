@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `memory.recall` reports `limit_truncated` on successful object responses. Pass
+  `include_result_status=true` to request that count-limit signal on any recall (#6701).
 - `fusion_strategy` in a new `[memory]` config section sets the strategy `memory.recall` uses when a
   request names none: `rrf`, `weighted`, `union`, `vector_only` or `keyword_only`. A request naming
   its own strategy, or passing a whole `config`, still decides its own recall, and brain tuning keeps

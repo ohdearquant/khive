@@ -411,7 +411,9 @@ impl BrainPack {
                         }
                         profile_id = Some(accounting_profile_id);
                         attribution = ServeAttribution::Profile;
-                    } else if ledger_attribution != Some(ServeAttribution::Unspecified) {
+                    } else if ledger_attribution
+                        != Some(crate::serve_ledger::LedgerServeAttribution::Unspecified)
+                    {
                         profile_id = None;
                         attribution = ServeAttribution::Unattributed;
                     }
