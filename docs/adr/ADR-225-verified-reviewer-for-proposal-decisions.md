@@ -27,8 +27,12 @@ kind of rule to proposal decisions.
 Scope: `propose`, `review` and `withdraw` in the kg pack. This record adds no authenticating transport. A deployment
 turns the setting on when its transport already supplies verified actors. At this commit no transport in this
 repository calls `dispatch_as`; outside tests its only occurrence is its definition
-(`crates/khive-runtime/src/pack/dispatch.rs`). So only an embedding host that calls `dispatch_as` can satisfy the
-setting. The stdio and daemon transports cannot, and on a daemon started with the setting on every proposal and every
+(`crates/khive-runtime/src/pack/dispatch.rs`). A token is marked verified only by `dispatch_with_authority` with
+`actor_verified` true, and its only such caller is `dispatch_as` (`dispatch.rs`, line 1431); ordinary dispatch passes
+`false` (line 717). The scheduled-request replay in `khive-mcp` (`dispatch_request_replay_as`) passes its creator as
+an ordinary `RequestIdentity`, so its token is not verified either. So only an embedding host that calls
+`dispatch_as` can satisfy the setting. The stdio and daemon transports cannot, and on a daemon started with the
+setting on every proposal and every
 decision that changes a proposal's status is refused.
 
 ## Decision
@@ -39,7 +43,15 @@ decision that changes a proposal's status is refused.
    a daemon started with one value is not reused by a caller that expects the other. With the setting off, behaviour
    is unchanged.
 2. **With it on, a proposal comes from a verified actor.** `propose` refuses a caller whose `verified_actor()` is
-   `None` with `permission_denied`, naming the setting. The stored proposer is the verified id.
+   `None` with `permission_denied`, naming the setting.
+
+   Whatever the setting, a call whose `verified_actor()` is `Some` stores that id as the proposer, reviewer or
+   withdrawer, and the `*_verified` value it writes (Decisions 3 and 7) is true exactly for such a call. A verified
+   call cannot carry a second, attributed name: `verified_actor()` reads the same actor field as `token.actor()`
+   (`crates/khive-runtime/src/config.rs`, line 288), and `dispatch_as` sets that field from its `VerifiedActor`
+   argument and ignores any `actor` key in the parameters (the runtime test
+   `dispatch_as_ignores_actor_key_in_params`). So a true value always sits beside the verified id it describes, and
+   Decision 8 can rely on the value alone.
 3. **The proposal records whether its proposer was verified.** `ProposalCreatedPayload` gains
    `proposer_verified: bool`, written on every proposal with the setting on or off. The open-proposal projection
    (`proposals_open`) gains the column `proposer_verified INTEGER NOT NULL DEFAULT 0`, written from the payload when
@@ -56,8 +68,10 @@ decision that changes a proposal's status is refused.
    is. `reject` and `request_changes` of such a proposal stay allowed to a verified reviewer, and `withdraw` stays
    allowed to its proposer under the rule in Decision 4. So a proposal made before the setting was turned on can
    still be cleared: an `open` one by a verified reviewer's `reject`, and an `open` or `approved` one by its proposer's
-   `withdraw`. No other actor can withdraw it. An `approved` row whose proposer never calls as a verified actor stays
-   `approved`, and under Decision 8 it is never applied while the setting is on.
+   `withdraw`. No other actor can withdraw it. Each of these is a decision under Decision 4, so it needs a transport
+   that supplies verified actors, as every decision does while the setting is on. An `approved` row whose proposer
+   never calls as a verified actor stays `approved`, and under Decision 8 it is never applied while the setting is
+   on.
 6. **Self-approval compares verified identities, with no exemption.** With the setting on, an `approve` whose verified
    reviewer equals the stored proposer is refused, `local` included. With it off, today's check and its `local`
    exemption stand.
@@ -73,9 +87,12 @@ decision that changes a proposal's status is refused.
    and whose `proposer_verified` or `approval_verified` is `0` is not applied: before the pre-apply claim the worker
    writes a `ProposalApplied` event with result `Failed` and an error naming the setting, as it does today for a
    changeset it refuses before commit, so the status stays `approved` and nothing is written to the graph. With the
-   setting off, apply is unchanged. With the setting on, Decisions 4 and 5 already make every new approval carry both
-   values true, so this check refuses only rows approved before the setting was turned on, or before the columns
-   existed. At the grounding commit such a row can still be `approved` after the switch: the only production call to
+   setting off, apply is unchanged. The setting is read by the process that applies, so this guarantee covers applies
+   made by a process with the setting on, and no other: a process with it off that opens the same store approves and
+   applies as it does today (see Consequences). With the setting on, Decisions 4 and 5 already make every new
+   approval carry both values true, so this check refuses only rows approved before the setting was turned on, or
+   before the columns existed. At the grounding commit such a row can still be `approved` after the switch: the only
+   production call to
    `maybe_apply_with_report` is inside the approving `review` (`crates/khive-pack-kg/src/handlers/proposal.rs`, line
    465), and an apply that fails leaves the row `approved` (the pre-commit refusals in
    `crates/khive-pack-kg/src/apply_worker/worker.rs`, lines 175 to 233, and the return from `applying` at line 297).
@@ -98,9 +115,14 @@ decision that changes a proposal's status is refused.
 - Turning the setting on does not change the status of a proposal already `approved`, and such a proposal does not
   apply while the setting is on unless both of its values are true. Every row approved through ordinary dispatch, and
   every row written before the columns existed, is refused at apply and stays `approved`; its proposer can withdraw
-  it. An `open` proposal made before the setting was turned on cannot be approved afterwards; it can be rejected, sent
-  back with `request_changes`, or withdrawn by its proposer.
-- The setting is per deployment. A namespace cannot opt in alone.
+  it, as a verified actor, through a transport that supplies verified actors. An `open` proposal made before the
+  setting was turned on cannot be approved afterwards; it can be rejected, sent back with `request_changes`, or
+  withdrawn by its proposer.
+- The setting is per process, and a namespace cannot opt in alone. The daemon identity segment (Decision 1) stops a
+  caller from reusing a daemon started with the other value, but nothing stops a second process with the setting off
+  from opening the same store, and that process approves and applies unverified decisions as today. This record
+  adds no marker in the store. A deployment that turns the setting on runs every process that opens the store with
+  it on; until it does, the guarantee in Decision 8 holds only for the processes that have it.
 
 ## Acceptance
 
@@ -140,5 +162,11 @@ Each arm names its must-fail control, stated before the run.
    worker; the first arm applies the entity and goes red.
 9. Withdraw. With the setting on, a `withdraw` through `dispatch_as` by verified `gateway:b` of a proposal whose stored
    proposer is `agent:a` is refused, and the proposal keeps its status. A `withdraw` through `dispatch_as` by verified
-   `agent:a` of the `approved` row from arm 8 moves it to `withdrawn`. Control: drop the comparison with the stored proposer;
-   the `gateway:b` withdraw then succeeds, and the arm goes red.
+   `agent:a` of the `approved` row from arm 8 moves it to `withdrawn`. Control: drop the comparison with the stored
+   proposer; the `gateway:b` withdraw then succeeds, and the arm goes red.
+10. Verified call with another name, setting off. Through `dispatch_as` by verified `gateway:a`, with an `actor` key
+    of `agent:x` in the parameters, a `propose` stores proposer `gateway:a` with `proposer_verified: true`. A review of
+    it through `dispatch_as` by verified `gateway:b`, with `actor` `agent:y` in the parameters, records reviewer
+    `gateway:b` with `reviewer_verified: true`, and the row's `approval_verified` is `1`. Neither `agent:x` nor
+    `agent:y` appears in the events or the row. Control: store the parameters' `actor` in place of the token's; the
+    arm goes red.
