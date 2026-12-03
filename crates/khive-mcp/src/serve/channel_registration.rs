@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use khive_channel::{Channel, ChannelRegistry};
 use khive_runtime::channel_section::{ChannelConfigValidator, ChannelConfigValidators};
-use khive_runtime::channel_send::{ChannelSendRoute, ChannelSendRoutes};
+use khive_runtime::channel_send::{ChannelSendRoute, ChannelSendRoutes, NodeSendRoute};
 use khive_runtime::RuntimeConfig;
 
 /// Caller-owned channels to compose with the host's configured builtin channels.
@@ -19,6 +19,7 @@ pub struct ServeRegistrations {
     residents: Vec<crate::components::ResidentComponentRegistration>,
     config_validators: ChannelConfigValidators,
     send_routes: ChannelSendRoutes,
+    node_send_route: Option<Arc<dyn NodeSendRoute>>,
 }
 
 impl ServeRegistrations {
@@ -56,6 +57,22 @@ impl ServeRegistrations {
         Ok(())
     }
 
+    /// Install the node send route: the step that seals a node-addressed `comm.send` (the
+    /// `khive1:` address kind, which no custom send route may claim).
+    ///
+    /// Accepted once per boot; a second install is refused. Use
+    /// [`super::run_with_registrations`] so the route reaches the runtime configuration before
+    /// construction. It is a process-local callback, so the host must be the daemon or select
+    /// local dispatch. The comm pack reaches it only to seal a send in the namespace of that
+    /// send. Installing it does not call the route.
+    pub fn install_node_send_route(&mut self, route: Arc<dyn NodeSendRoute>) -> anyhow::Result<()> {
+        if self.node_send_route.is_some() {
+            anyhow::bail!("a node send route is already installed for this boot");
+        }
+        self.node_send_route = Some(route);
+        Ok(())
+    }
+
     pub(super) fn install_runtime_config(&self, config: &mut RuntimeConfig) -> anyhow::Result<()> {
         let proposed = config
             .channel_config_validators
@@ -65,9 +82,14 @@ impl ServeRegistrations {
             .channel_send_routes
             .clone()
             .with_registrations(&self.send_routes)?;
+        let mut node_send_route = config.node_send_route.clone();
+        if let Some(route) = &self.node_send_route {
+            node_send_route.install(route.clone())?;
+        }
         proposed.validate(&config.channel)?;
         config.channel_config_validators = proposed;
         config.channel_send_routes = routes;
+        config.node_send_route = node_send_route;
         Ok(())
     }
 
@@ -77,6 +99,12 @@ impl ServeRegistrations {
                 "configuration validators and send routes must be installed before server construction; \
                  use run_with_registrations, or configure RuntimeConfig before building \
                  and pass only channels/residents to serve_server_with_registrations"
+            );
+        }
+        if self.node_send_route.is_some() {
+            anyhow::bail!(
+                "the node send route must be installed before server construction; \
+                 install it through run_with_registrations"
             );
         }
         if self.has_recipient_ingress() {
@@ -105,6 +133,7 @@ impl ServeRegistrations {
         require_local_dispatch_for(
             !self.config_validators.is_empty()
                 || !self.send_routes.is_empty()
+                || self.node_send_route.is_some()
                 || self.has_recipient_ingress(),
             args,
             daemon_disabled,
@@ -193,8 +222,8 @@ pub(super) fn test_channel_keys(registry: &ChannelRegistry) -> Vec<(String, Stri
 ///
 /// Request forwarding does not depend on the transport or on how the server was
 /// built: a non-daemon host with a file-backed store forwards to the warm daemon,
-/// which has none of this process's validators, routes or recipient-ingress
-/// registrations. A host carrying them must therefore be the daemon or select
+/// which has none of this process's validators, routes, node send route or
+/// recipient-ingress registrations. A host carrying them must therefore be the daemon or select
 /// local dispatch with `KHIVE_NO_DAEMON=1`.
 #[cfg(unix)]
 pub(super) fn require_local_dispatch_for(
@@ -204,8 +233,8 @@ pub(super) fn require_local_dispatch_for(
 ) -> anyhow::Result<()> {
     if carries_callbacks && !args.daemon && !daemon_disabled {
         anyhow::bail!(
-            "caller configuration validators, send routes and residents with recipient ingress \
-             cannot be forwarded to a daemon; \
+            "caller configuration validators, send routes, the node send route and residents \
+             with recipient ingress cannot be forwarded to a daemon; \
              use a daemon host or set KHIVE_NO_DAEMON=1 for local dispatch"
         );
     }

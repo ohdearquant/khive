@@ -1,6 +1,6 @@
 # ADR-222: Operation Graph
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-03
 - **Date:** 2026-11-27
 - **Grounding commit:** `fe344bd5789a84f5255100b494b6b8df103fa814`
 - **Relates to:** [ADR-221](ADR-221-entity-keys-and-aliases.md) (entity keys carry the names of
@@ -553,6 +553,8 @@ in the pull request the build order above names, with these readings:
 
 ## Amendment 1 (2026-11-27): #6904, bindings are computed, not written
 
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
+
 #6904 withdraws the form-to-form mapping row (#6892 part 1, section 3 point 4): two forms' subjects
 meet through the slot each resolves to. It changes how a slot meets a form's subjects (its section
 2), where a required value may be found (its section 3) and how an outside history records an act
@@ -763,6 +765,8 @@ Not checked:
   the counting-qualifier list either.
 
 ## Amendment 2 (2026-11-27): item 3, step types, inputs and names
+
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
 
 Serves #6894 rows 1, 2, 3 and 9 and A1.4 (#6904 section 3). Building item 3 left questions that
 section 3, section 7 and A1.4 do not settle; this amendment settles them. It changes one sentence of
@@ -1134,6 +1138,8 @@ pin. The edge's own `version` and `digest` are the highest version its steps pin
 
 ## Amendment 3 (2026-11-29): item 4, observations, requirements, `via` and inferred acts
 
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
+
 Serves #6893 rows 3 to 6, #6894 row 4, #6892 section 4.9 row 7 and A1.5. It amends section 3
 (A3.4), section 6 (A3.3) and A2.10 (A3.7), each where stated. It changes no other sentence of
 sections 3 to 9 or of A1.5.
@@ -1420,6 +1426,8 @@ It lands as two pull requests, after item 3.
 
 ## Amendment 4 (2026-11-29): declared fact fields, and the binding a term reads
 
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
+
 Serves #6899 item 4. Until now `record` takes a fact about any field, so a misspelt field is stored
 and no term ever reads it. This amendment lets an operation type declare the facts it takes
 (A4.1 to A4.3), and states which binding a term reads on a slot other than the one it is asked
@@ -1515,6 +1523,8 @@ It lands as one pull request, after 4a. Arms:
   A term on a repeating slot other than the one asked stays refused at `define`.
 
 ## Amendment 5 (2026-11-30): item 5, named conditions, variants and gap codes
+
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
 
 Serves build item 5 and #6894 rows 5, 6 and 8. Row 7, a rule whose premise has alternatives, is
 built as section 4 states it and needs no text here. This amendment states the stored shape and the
@@ -1738,6 +1748,8 @@ It lands as three pull requests after item 4, in this order.
 
 ## Amendment 6 (2026-11-30): item 5d, `hold` and `require`
 
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
+
 Serves build item 5d, which A5.4 deferred to this amendment. #6894 section 1.6 names the actions a
 rule may take, "the action is one of activate, skip, hold for a person, require", and gives no
 behaviour for the last two. Its section 4 has no acceptance row for either. This amendment states
@@ -1854,6 +1866,8 @@ It lands as 5d, one pull request after 5c. Arms:
 
 ## Amendment 7 (2026-11-30): item 11, `operation.check` and the order of a fact after a step
 
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
+
 Serves #6892 section 4.9 row 10:
 
 > | 10 | C, eligibility fact dated before the consent act | a finding from `operation.check`; the
@@ -1956,6 +1970,8 @@ It lands as one pull request in item 11, after this amendment. Arms:
   is refused `invalid_params`; a type published before this item keeps its digest.
 
 ## Amendment 8 (2026-11-30): item 11, document records and `document_missing`
+
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
 
 Serves #6892 section 4.9 row 9:
 
@@ -2110,6 +2126,8 @@ It lands as one pull request in item 11, after this amendment. Arms:
   this item keeps its digest.
 
 ## Amendment 9 (2026-11-30): a missing document holds back its step, and six clarifications
+
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
 
 Serves #7085, and states six points of Amendments 6 to 8 that were unsaid, ambiguous or, in one
 case, not what the pack does.
@@ -2266,6 +2284,8 @@ A9.4 to A9.6 are built by 5d. Its arms gain `missing_requirement` for a `require
 grouping of an item held back by a `require` rule, once with an owner and once without.
 
 ## Amendment 10 (2026-11-30): item 12, bundles, `export`, shipped fixtures and the records document
+
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
 
 Serves build item 12: #6894 rows 13 and 14 and #6892 section 4.9 row 15. It amends section 13, the
 reading of #6894 row 13 under Acceptance, and the build order. Amendments 6 to 9 come before it and
@@ -2559,6 +2579,8 @@ order moves item 12 ahead of items 6 to 11:
 
 ## Amendment 11 (2026-11-30): who recorded a record, and a document met through its issuer
 
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
+
 Serves #7086 and #7087. It amends section 9 (what a record keeps), A6.3 (what reports an act on a
 held unit), A8.3 (when a `document` record meets a requiring line) and A10.5 (the records
 document). Amendments 6 to 10 come before it.
@@ -2684,6 +2706,8 @@ It lands as two pull requests, after this amendment and after the code of Amendm
   - A control that compares no identity turns the first arm red.
 
 ## Amendment 12 (2026-11-30): item 11, `value_missing` and the lines a form does not ask
+
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
 
 Serves #6892 section 4.5, which lists the item
 
@@ -2908,6 +2932,8 @@ It lands as one pull request in item 11, after the code of Amendment 11 and befo
 
 ## Amendment 13 (2026-12-01): an optional requiring line, and a `one_of` group reported once
 
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
+
 Serves #7081 item 4. Two readings of Amendments 8, 9 and 12 leave a caller without an answer:
 
 - A9.8 says an `optional` requiring line "owes none and gives no item", and A12.4 counts the lines
@@ -3082,6 +3108,8 @@ row per unmet group where it counted one per member.
 It lands as one pull request in item 11, after the code of Amendment 12 and before 0.25.0.
 
 ## Amendment 14 (2026-12-01): an issuing step on every missing line of its type, and why a unit is not activated
+
+**Status**: Proposed. It does not change the status of the base ADR.
 
 Serves #7081 item 3 and #7042. It changes the fold sentence of A8.4 (A14.1) and adds to the
 frontier's `not_asked` entry for a unit that is not activated (A14.2). No other sentence of the

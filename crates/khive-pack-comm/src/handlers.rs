@@ -123,27 +123,17 @@ use validation::{
 /// Caller-keyed sends reconcile through the atomic outbound claim and its
 /// intact recipient sibling. Without a key each call creates a new message.
 /// See crates/khive-pack-comm/docs/api/message-lifecycle.md#handlersrshandle_send
-#[cfg(test)]
+///
+/// A recipient in the node address form (scheme matched case-insensitively, no surrounding
+/// whitespace) is sealed through the runtime's installed node send route before any row is
+/// written, and its sender transport row commits in the same transaction as the message pair.
+/// A node-form recipient with no route installed is refused as disabled; it is never handled as
+/// an ordinary actor label.
 pub(crate) async fn handle_send(
     runtime: &KhiveRuntime,
     inbox_signal: &InboxSignal,
     token: &NamespaceToken,
     params: Value,
-) -> Result<Value, RuntimeError> {
-    handle_send_with_route(runtime, inbox_signal, token, params, None).await
-}
-
-/// `send` with an optional node route. A recipient in the node address form (scheme matched
-/// case-insensitively, no surrounding whitespace) is sealed through `route` before any row is
-/// written, and its sender transport row commits in the same transaction as the message pair.
-/// A node-form recipient with no route installed is refused as disabled; it is never handled as
-/// an ordinary actor label.
-pub(crate) async fn handle_send_with_route(
-    runtime: &KhiveRuntime,
-    inbox_signal: &InboxSignal,
-    token: &NamespaceToken,
-    params: Value,
-    route: Option<&dyn crate::node_route::NodeSendRoute>,
 ) -> Result<Value, RuntimeError> {
     let routes = &runtime.config().channel_send_routes;
     let (p, custom_send) = if routes.is_empty() {
@@ -161,7 +151,8 @@ pub(crate) async fn handle_send_with_route(
     // address with no route installed is refused as disabled here and never falls through to the
     // local actor-label path; a padded node address is refused rather than trimmed.
     let recipient_form = crate::node_route::classify_recipient(&p.to);
-    if let Some(refusal) = crate::node_route::refusal_before_write(recipient_form, route.is_some())
+    if let Some(refusal) =
+        crate::node_route::refusal_before_write(recipient_form, runtime.has_node_send_route())
     {
         return Err(refusal.into_runtime_error());
     }
@@ -280,23 +271,27 @@ pub(crate) async fn handle_send_with_route(
             }
         }
     }
-    let sealed = match route {
-        Some(route) if node_recipient && !skip_seal => Some(
-            route
-                .seal(crate::node_route::NodeSealRequest {
-                    address: &to_actor,
-                    logical_message_id,
-                    from_actor: &from_actor,
-                    content: &p.content,
-                    subject: p.subject.as_deref(),
-                    thread_id: thread_id.as_deref(),
-                    namespace: &caller_ns,
-                    sent_at: &sent_at,
-                })
+    let sealed = if node_recipient && !skip_seal {
+        Some(
+            runtime
+                .seal_node_send(
+                    token,
+                    crate::node_route::NodeSealRequest {
+                        address: &to_actor,
+                        logical_message_id,
+                        from_actor: &from_actor,
+                        content: &p.content,
+                        subject: p.subject.as_deref(),
+                        thread_id: thread_id.as_deref(),
+                        namespace: &caller_ns,
+                        sent_at: &sent_at,
+                    },
+                )
                 .await
                 .map_err(|refusal| refusal.into_runtime_error())?,
-        ),
-        _ => None,
+        )
+    } else {
+        None
     };
     // A fresh node send commits its transport row in the same transaction as the message pair.
     // Only a keyed replay whose pair landed without a row stores the row on its own, because the

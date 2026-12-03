@@ -12,9 +12,7 @@ fn actor_registry_with_route(
     namespace: &str,
     route: Option<Arc<dyn crate::node_route::NodeSendRoute>>,
 ) -> (VerbRegistry, KhiveRuntime) {
-    let runtime = KhiveRuntime::from_backend(
-        backend,
-        RuntimeConfig {
+    let mut config = RuntimeConfig {
             wal_ceiling_bytes: 0,
             wal_ceiling_configured_bytes: 0,
             wal_ceiling_source: Default::default(),
@@ -40,15 +38,17 @@ fn actor_registry_with_route(
             allowed_outbound_namespaces: vec![],
             actor_id: Some(actor.to_string()),
             ..khive_runtime::RuntimeConfig::no_embeddings()
-        },
-    );
+    };
+    if let Some(route) = route {
+        config
+            .node_send_route
+            .install(route)
+            .expect("node send route");
+    }
+    let runtime = KhiveRuntime::from_backend(backend, config);
     let mut builder = VerbRegistryBuilder::new();
     builder.register(khive_pack_kg::KgPack::new(runtime.clone()));
-    let mut comm_pack = CommPack::new(runtime.clone());
-    if let Some(route) = route {
-        comm_pack = comm_pack.with_node_route(route);
-    }
-    builder.register(comm_pack);
+    builder.register(CommPack::new(runtime.clone()));
     builder.with_actor_id(Some(actor.to_string()));
     builder.with_default_namespace(namespace);
     (builder.build().expect("actor registry"), runtime)

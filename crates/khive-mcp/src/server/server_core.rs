@@ -142,9 +142,10 @@ pub struct KhiveMcpServer {
     /// when delivery state cannot be durably marked.
     #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
     pub(super) channel_loop_admission: ChannelLoopAdmission,
-    /// The comm runtime's recipient-ingress authority, claimed before pack
-    /// loading when the comm pack is loaded. Lent to residents that register
-    /// recipient ingress; `None` without the comm pack.
+    /// The recipient-ingress authority on the runtime the comm pack is bound
+    /// to, claimed before pack loading. Held only by a server that
+    /// `run_with_registrations` built for a resident with recipient ingress;
+    /// `None` on every other server.
     pub(super) recipient_ingress: Option<Arc<crate::components::RecipientIngressHost>>,
 }
 
@@ -407,8 +408,9 @@ impl KhiveMcpServer {
     }
 
     /// Whether a runtime this server dispatches through carries host-installed
-    /// configuration validators or `comm.send` routes. Those callbacks exist
-    /// only in this process, so its requests must not be forwarded to a daemon.
+    /// configuration validators, `comm.send` routes or a node send route. Those
+    /// callbacks exist only in this process, so its requests must not be
+    /// forwarded to a daemon.
     ///
     /// The multi-backend builder checks the per-pack runtimes at construction.
     /// The default runtime and comm outbox can also be attached separately.
@@ -444,6 +446,8 @@ impl KhiveMcpServer {
     #[cfg(unix)]
     fn runtime_carries_process_local_callbacks(runtime: &KhiveRuntime) -> bool {
         let config = runtime.config();
-        !config.channel_config_validators.is_empty() || !config.channel_send_routes.is_empty()
+        !config.channel_config_validators.is_empty()
+            || !config.channel_send_routes.is_empty()
+            || config.node_send_route.is_installed()
     }
 }
