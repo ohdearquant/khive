@@ -417,7 +417,7 @@ async fn failed_ledger_grade_rolls_back_scorer_claim_and_retries() {
 }
 
 #[tokio::test]
-async fn record_serve_omitted_attribution_preserves_legacy_feedback_fallback() {
+async fn record_serve_omitted_attribution_without_profile_keeps_zero_weight() {
     use khive_storage::event::EventFilter;
     use khive_storage::types::{PageRequest, SqlStatement, SqlValue};
 
@@ -437,13 +437,22 @@ async fn record_serve_omitted_attribution_preserves_legacy_feedback_fallback() {
             .unwrap();
     }
 
-    for (serve_profile, marker, feedback_profile, resolution) in [
-        (None, "unspecified", "balanced-recall-v1", "default"),
+    for (serve_profile, marker, feedback_attribution, feedback_profile, resolution, weight) in [
+        (
+            None,
+            None,
+            "unattributed",
+            Value::Null,
+            "serve_ledger_unattributed",
+            0.0,
+        ),
         (
             Some(explicit_profile),
+            Some("profile"),
             "profile",
-            explicit_profile,
+            json!(explicit_profile),
             "serve_ledger",
+            0.1,
         ),
     ] {
         let target = create_test_entity(&rt, &token).await;
@@ -474,7 +483,7 @@ async fn record_serve_omitted_attribution_preserves_legacy_feedback_fallback() {
             .await
             .unwrap()
             .expect("record_serve persisted the target");
-        assert_eq!(row.text_or_none("serve_attribution"), Some(marker));
+        assert_eq!(row.text_or_none("serve_attribution"), marker);
         assert_eq!(row.text_or_none("accounting_profile_id"), serve_profile);
 
         let feedback = pack
@@ -492,7 +501,7 @@ async fn record_serve_omitted_attribution_preserves_legacy_feedback_fallback() {
             .await
             .unwrap();
         assert_eq!(feedback["emitted"], true);
-        assert_eq!(feedback["serve_attribution"], marker);
+        assert_eq!(feedback["serve_attribution"], feedback_attribution);
         assert_eq!(feedback["served_by_profile_id"], feedback_profile);
 
         let events = rt
@@ -513,7 +522,7 @@ async fn record_serve_omitted_attribution_preserves_legacy_feedback_fallback() {
             .find(|event| feedback["event_id"] == event.id.to_string())
             .expect("feedback event was persisted");
         assert_eq!(event.payload["profile_resolution"], resolution);
-        assert_eq!(event.payload["gate"]["effective_weight"], 0.1);
+        assert_eq!(event.payload["gate"]["effective_weight"], weight);
     }
 }
 

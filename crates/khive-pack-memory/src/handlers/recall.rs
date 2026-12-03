@@ -557,6 +557,10 @@ impl MemoryPack {
                                 error = %e,
                                 "ADR-104 §1: profile record unreadable; recall scores with configured defaults and is not attributed to the profile"
                             );
+                            // A profile whose record cannot be read never served this recall;
+                            // stamping it would credit downstream feedback to a profile that
+                            // had no effect on ranking. A readable record with a null snapshot
+                            // (new profile) still stamps — that is the posterior bootstrap path.
                             (None, ServeAttribution::Unattributed, false)
                         }
                     }

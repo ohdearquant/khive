@@ -267,9 +267,9 @@ async fn ordered_batch_keeps_original_positions_and_ignores_actor_payloads() {
     assert_eq!(
         rows,
         [
-            json!({"target_id": "existing", "rank": null, "actor": actor_label(OTHER_ACTOR), "attribution": "unspecified", "profile": null}),
-            json!({"target_id": "first", "rank": 0, "actor": actor_label(ACTOR), "attribution": "unspecified", "profile": null}),
-            json!({"target_id": "third", "rank": 2, "actor": actor_label(ACTOR), "attribution": "unspecified", "profile": null}),
+            json!({"target_id": "existing", "rank": null, "actor": actor_label(OTHER_ACTOR), "attribution": null, "profile": null}),
+            json!({"target_id": "first", "rank": 0, "actor": actor_label(ACTOR), "attribution": null, "profile": null}),
+            json!({"target_id": "third", "rank": 2, "actor": actor_label(ACTOR), "attribution": null, "profile": null}),
         ],
     );
 }

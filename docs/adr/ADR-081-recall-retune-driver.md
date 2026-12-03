@@ -551,8 +551,10 @@ No migration backfills rank or actor from timestamps, event rows, query text or 
 A known serving profile retains `profile`. A failed explicit profile request produces
 no served row. An unreadable bound profile retains `unattributed` when the recall falls
 back. Record `configured_defaults` only when resolution established that no profile served
-and configured defaults were used. If resolution is missing or failed and a serve row is
-written, store `unspecified` in `serve_attribution`. A later grade or
+and configured defaults were used. If resolution is missing or failed and `memory.recall`
+writes a serve row, it stores `unspecified` in `serve_attribution`. This rule names the recall
+writer only: a `brain.record_serve` call that names neither `serve_attribution` nor
+`served_by_profile_id` stores no marker, and feedback reads that row at zero weight. A later grade or
 binding cannot turn a configured-defaults serve into a named-profile serve. The
 `accounting_profile_id` rule remains applicable to existing rows, including a known
 score-time fallback. A fallback ID alone cannot establish which profile scored the recall.

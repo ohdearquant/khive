@@ -505,7 +505,7 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
                 name: "serve_attribution",
                 param_type: "string",
                 required: false,
-                description: "Accepts profile, unattributed, unspecified, or configured_defaults. When omitted, defaults to profile with a served_by_profile_id or unspecified with legacy feedback fallback otherwise.",
+                description: "Accepts profile, unattributed, unspecified, or configured_defaults. When omitted, defaults to profile with a served_by_profile_id; without one the rows carry no marker, and feedback reads them at zero weight.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {

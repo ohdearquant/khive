@@ -1435,14 +1435,15 @@ impl BrainPack {
             }));
         }
 
-        let attribution = p
-            .serve_attribution
-            .unwrap_or(if p.served_by_profile_id.is_some() {
-                LedgerServeAttribution::Profile
-            } else {
-                LedgerServeAttribution::Unspecified
-            });
-        if attribution == LedgerServeAttribution::ConfiguredDefaults
+        // A caller that names no attribution and no profile has shown nothing
+        // about which profile served, so its rows keep a null marker and
+        // feedback reads them at zero weight.
+        let attribution = p.serve_attribution.or_else(|| {
+            p.served_by_profile_id
+                .is_some()
+                .then_some(LedgerServeAttribution::Profile)
+        });
+        if attribution == Some(LedgerServeAttribution::ConfiguredDefaults)
             && p.served_by_profile_id.is_some()
         {
             return Err(RuntimeError::InvalidInput(
@@ -1478,7 +1479,7 @@ impl BrainPack {
             &query_class,
             &p.query_raw,
             served_at,
-            Some(attribution.as_str()),
+            attribution.map(LedgerServeAttribution::as_str),
             served_to_actor.as_deref(),
         )
         .await
