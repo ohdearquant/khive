@@ -881,16 +881,24 @@ fn status_line_loses_hidden_characters_keeps_its_tabs_and_is_cut_with_a_mark() {
 }
 
 #[test]
-fn a_userinfo_holding_an_unencoded_slash_is_cut_at_that_slash() {
-    // The authority ends at the slash: the text before it reads as the host and is kept.
+fn a_userinfo_holding_an_unencoded_slash_goes_whole() {
+    // Everything up to the last `@` before whitespace goes, the slash included.
     assert_eq!(
         strip_status_line("! see https://u:pa/ss@h.invalid/o/r.git", None),
-        "! see https://u:pa/ss@h.invalid/o/r.git"
+        "! see https://h.invalid/o/r.git"
     );
-    // The call's own credential still goes wherever it sits.
     assert_eq!(
         strip_status_line("! see https://u:tok_1/x@h.invalid/o", Some("tok_1")),
-        "! see https://u:/x@h.invalid/o"
+        "! see https://h.invalid/o"
+    );
+    // A path holding an `@` loses the host with it; an `@` past whitespace is not the URL's.
+    assert_eq!(
+        strip_status_line("! see https://h.invalid/o/r@v1 ok", None),
+        "! see https://v1 ok"
+    );
+    assert_eq!(
+        strip_status_line("! https://u:p@h.invalid/x and a@b", None),
+        "! https://h.invalid/x and a@b"
     );
 }
 

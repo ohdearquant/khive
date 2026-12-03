@@ -718,10 +718,10 @@ pub(crate) const STATUS_LINE_LIMIT: usize = 1000;
 /// with a visible mark. Cleaning comes first, so a hidden character placed inside the credential
 /// cannot keep it whole.
 ///
-/// A URL's authority ends at the first `/` or whitespace after its `://`, as RFC 3986 reads it,
-/// which allows no `/` in a userinfo. A userinfo that holds an unencoded `/` is therefore cut at
-/// that slash: the text before the slash reads as the host and is kept, and the `@` after it
-/// reads as part of the path. Only the call's own credential is removed from such a URL.
+/// A URL loses everything between its `://` and the last `@` before the next whitespace. That
+/// reads past the first `/` on purpose: a userinfo holding an unencoded `/`, which RFC 3986
+/// does not allow but a remote can still print, goes whole. A URL whose path holds an `@` loses
+/// its host and the path before that `@` with it, which keeps no credential.
 pub(crate) fn strip_status_line(line: &str, token: Option<&str>) -> String {
     let line: String = line
         .chars()
@@ -736,17 +736,9 @@ pub(crate) fn strip_status_line(line: &str, token: Option<&str>) -> String {
     while let Some(at) = rest.find("://") {
         let (scheme, tail) = rest.split_at(at + 3);
         out.push_str(scheme);
-        let end = tail
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .unwrap_or(tail.len());
-        let authority = &tail[..end];
-        // The last `@`: a password can itself contain one.
-        out.push_str(
-            authority
-                .rfind('@')
-                .map_or(authority, |at| &authority[at + 1..]),
-        );
-        rest = &tail[end..];
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        // The last `@`: a password can itself contain one, or a `/`.
+        rest = tail[..end].rfind('@').map_or(tail, |at| &tail[at + 1..]);
     }
     out.push_str(rest);
     if let Some((cut, _)) = out.char_indices().nth(STATUS_LINE_LIMIT) {
