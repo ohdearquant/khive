@@ -1420,11 +1420,12 @@ impl BrainPack {
             target_ids: Vec<String>,
             #[serde(default)]
             ordered_targets: bool,
-            query_raw: String,
+            query_raw: khive_brain_core::ServeQuery,
             served_at: Option<i64>,
         }
         let p: RecordServeParams =
             parse_handler_params(params).map_err(RuntimeError::InvalidInput)?;
+        p.query_raw.validate().map_err(RuntimeError::InvalidInput)?;
 
         if p.target_ids.is_empty() {
             return Ok(json!({
@@ -1450,7 +1451,8 @@ impl BrainPack {
             ));
         }
         let namespace = token.namespace().as_str().to_string();
-        let query_class = crate::serve_ledger::compute_query_class(&p.query_raw);
+        let query_class = p.query_raw.query_class();
+        let query_raw = p.query_raw.stored_raw();
         let served_at = p.served_at.unwrap_or_else(|| Utc::now().timestamp_micros());
         let sql = self.runtime.sql();
 
@@ -1476,7 +1478,7 @@ impl BrainPack {
             None,
             None,
             &query_class,
-            &p.query_raw,
+            query_raw.as_ref(),
             served_at,
             Some(attribution.as_str()),
             served_to_actor.as_deref(),

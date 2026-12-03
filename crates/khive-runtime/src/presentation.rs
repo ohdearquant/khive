@@ -1012,6 +1012,7 @@ fn compact_recall_display(mut value: Value, now: PresentationNow) -> Value {
             "content",
             "name",
             "score",
+            "matched_queries",
             "source_id",
             "breakdown",
             "degraded",

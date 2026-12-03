@@ -12,6 +12,7 @@ mod fuse_equivalence_tests;
 mod prune;
 mod query_ir_adapter;
 mod recall;
+mod recall_input;
 mod remember;
 #[cfg(test)]
 mod session_visibility_tests;

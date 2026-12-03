@@ -5,6 +5,9 @@ use khive_runtime::RuntimeError;
 use serde_json::Value;
 use uuid::Uuid;
 
+#[path = "tests/recall_array.rs"]
+mod recall_array;
+
 // ── TextSnippetPolicy ────────────────────────────────────────────────────
 
 #[test]
@@ -1178,7 +1181,7 @@ fn remember_type_defaults_constants_are_differentiated() {
 // ── memory.recall HandlerDef ↔ RecallParams schema fidelity ─────────────
 
 /// Every parameter the `memory.recall` `HandlerDef` advertises must be
-/// accepted by `RecallParams` (which is `deny_unknown_fields`), and the
+/// accepted by the public recall parameter parser, and the
 /// ADR-104 §4 `profile_id` override must be advertised — the handler
 /// accepting a param the help schema omits ships an incomplete public
 /// contract.
@@ -1197,10 +1200,19 @@ fn recall_handler_schema_params_are_all_accepted_by_recall_params() {
         "memory.recall HandlerDef must advertise the ADR-104 profile_id override; advertised: {advertised:?}"
     );
 
+    let exclude_ids = recall_def
+        .params
+        .iter()
+        .find(|p| p.name == "exclude_ids")
+        .expect("memory.recall advertises its canonical UUID exclusion list");
+    assert_eq!(exclude_ids.param_type, "array");
+    assert!(!exclude_ids.required);
+
     let mut obj = serde_json::Map::new();
     for p in recall_def.params {
         let value = match (p.name, p.param_type) {
             ("fields", "array of string") => serde_json::json!(["content"]),
+            ("query", "string | array<string>") => serde_json::json!(["recall query"]),
             ("tag_mode", _) => Value::String("any".into()),
             ("memory_type", _) => Value::String("episodic".into()),
             (_, "string") => Value::String("x".into()),
@@ -1213,8 +1225,8 @@ fn recall_handler_schema_params_are_all_accepted_by_recall_params() {
         obj.insert(p.name.to_string(), value);
     }
 
-    serde_json::from_value::<RecallParams>(Value::Object(obj)).unwrap_or_else(|e| {
-        panic!("RecallParams must accept every HandlerDef-advertised param: {e}")
+    super::recall::parse_recall_params(Value::Object(obj)).unwrap_or_else(|e| {
+        panic!("memory.recall must accept every HandlerDef-advertised param: {e}")
     });
 }
 

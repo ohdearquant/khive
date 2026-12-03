@@ -228,14 +228,14 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 name: "fields",
                 param_type: "array of string",
                 required: false,
-                description: "Optional nonempty, case-sensitive field list: id, full_id, name, score, rank_score, raw_score, content, salience, decay_factor, memory_type, created_at, namespace, tags, properties, hidden_incoming_edges, source_id, breakdown, served_by_profile_id, serve_attribution, degraded, degraded_reason, truncated. Omitted or null keeps default fields. Duplicate names collapse; unknown names refuse before retrieval. Projection changes canonical rows and chain values only; page metadata stays unchanged. Missing optional values are null. Actual degraded, degraded_reason and truncated row markers survive even when unselected; missing markers are never synthesized, including when selected. Selecting source_id or breakdown does not enable their optional computation. Without fields, Agent JSON displays id/full_id/content/name/score and actual diagnostics plus requested optional evidence; Verbose retains full canonical evidence.",
+                description: "Optional nonempty, case-sensitive field list: id, full_id, name, score, rank_score, raw_score, matched_queries, content, salience, decay_factor, memory_type, created_at, namespace, tags, properties, hidden_incoming_edges, source_id, breakdown, served_by_profile_id, serve_attribution, degraded, degraded_reason, truncated. Omitted or null keeps default fields. Duplicate names collapse; unknown names refuse before retrieval. Projection changes canonical rows and chain values only; page metadata stays unchanged. Missing optional values are null. Actual degraded, degraded_reason and truncated row markers survive even when unselected; missing markers are never synthesized, including when selected. Selecting source_id or breakdown does not enable their optional computation. Without fields, Agent JSON displays id/full_id/content/name/score and actual diagnostics plus requested optional evidence; Verbose retains full canonical evidence.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
                 name: "query",
-                param_type: "string",
+                param_type: "string | array<string>",
                 required: true,
-                description: "Semantic recall query.",
+                description: "A recall query or an array of up to eight distinct trimmed queries totaling at most 4096 UTF-8 bytes. Array results report matched_queries in input order.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -402,6 +402,13 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 param_type: "array",
                 required: false,
                 description: "Drop memories whose stored tags include any of these values. Applied after tags/tag_mode and before ranking and limit, so a run can recall everything except its own writes.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
+                name: "exclude_ids",
+                param_type: "array",
+                required: false,
+                description: "Exclude memories by full, lowercase hyphenated UUID before ranking and limit. At most 100 entries before deduplication. Unknown and out-of-scope UUIDs have no effect.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {

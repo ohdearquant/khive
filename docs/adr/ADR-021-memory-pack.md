@@ -1446,6 +1446,175 @@ one batch, insertion/keyed/offset continuation at the scan ceiling, strict scope
 graph-read failures and presentation metadata. These tests are part of the change that implements this amendment and
 ran in its CI.
 
+## Amendment: query arrays for memory recall (2026-11-28)
+
+**Status**: Proposed.
+
+[Issue #6692][6692-issue] extends the `memory.recall` contract in §5 to let a caller submit several search inputs
+for one ranked response. This amendment applies to that verb only.
+
+### Input and bounded admission
+
+`query` accepts the existing string or a nonempty array of strings. Trim each array entry with the existing
+scalar rule and validate every entry using the current query validator before starting retrieval. Deduplicate by
+exact trimmed bytes, preserving the first occurrence and its position in the deduplicated order. Allow at most
+eight distinct entries and at most 4,096 total UTF-8 bytes across those distinct trimmed strings. Sum the
+lengths of the strings before JSON encoding. Use a checked sum and refuse before retrieval or serve accounting
+if either bound is exceeded. An exact-boundary sum is valid. Empty arrays, non-string members and entries that
+fail scalar validation also refuse the whole call. All retrieval, widening and scoring share one request
+deadline and the existing cancellation path.
+
+The proposed array-only constant `MAX_RECALL_QUERY_ARRAY_BYTES = 4_096` bounds the input text copied into
+every matching row and into the two telemetry representations. It gives eight distinct queries an average of
+512 UTF-8 bytes each and allows one query to use the entire allowance. Even with worst-case string escaping in
+compact JSON and again inside the event string, the query evidence occupies less than 50 KiB of the existing
+[8 MiB split frame][6692-frame]. That frame covers other event fields too. The [scalar validator][6692-validator]
+checks content without a corresponding aggregate byte limit; existing scalar inputs keep that behavior.
+
+For two or more distinct inputs, run the existing scoped lexical and ANN retrieval and inner fusion independently
+for each input. Each deduplicated query contributes at most one ranked list. Reuse the established eligibility and
+widening rules. Fuse those lists by canonical memory ID using outer RRF with the shared [`DEFAULT_RRF_K`][6692-rrf]
+value of 60. A candidate gets at most one vote per input. At an outer tie use ascending canonical UUID. The
+admission pool is bounded by the existing effective recall candidate ceiling, at most 500 IDs across the call.
+Discard the outer scores after admission. [ADR-160 D9][6692-d9] and the
+[`query_variants.rs` merger][6692-variants] establish this separation of inner retrieval and outer admission.
+Caller-supplied queries remain caller inputs. They do not invoke generated-query expansion, its separate limits or
+its original-query fallback.
+
+### Scoring and result evidence
+
+For each admitted hit, apply the existing per-query scorer to every input with an eligible occurrence in its
+inner ranked list. Normalize relevance over that input's inner list before outer admission. Use that input's
+query-derived entity evidence, source and similarity, and retain the existing query-specific eligibility gates.
+Use the maximum existing composite at the pre-rerank scoring stage. For equal composites choose the earliest
+contributing input in the deduplicated order.
+Carry that input's score evidence together. It is possible for one unusually favorable input to win by chance,
+especially as the input count grows. The cap limits those opportunities. Averaging or summing was rejected
+because it would penalize a precise single-input match or give a second ranking boost to overlapping paraphrases
+after their agreement already affected admission.
+
+Run the existing configured rerank, score-band and `min_score` rules and the global ranking and selection
+pipeline once on the unique candidates. The final ordering continues to use the existing canonical ID tie-break,
+preferences, supersedes filtering, diversity, result limit and response budget where applicable.
+
+- `score` keeps the existing bounded relevance measure. Clamp the winning input's raw vector relevance, when
+  present, or the unscaled score otherwise to [0, 1] at the same boundary as scalar recall.
+- `raw_score` is that same input's raw vector similarity or null. A different input's similarity is not substituted.
+- `rank_score` comes from the single final selection pipeline, with the existing composite, rerank, profile,
+  shared-pool and duplicate adjustments as applicable. Apply the existing score floors on this scale.
+
+Each returned array-query hit carries `matched_queries` with the distinct, trimmed inputs that actually contributed
+an eligible occurrence for that hit, in input order. This includes contributing inputs other than the winning one.
+Default canonical and Agent JSON rows retain this field. In explicit `fields` projections it is selectable and
+omittable under [ADR-078 Amendment 4][6692-fields]. The projection runs after selection and evidence capture.
+A scalar row has no default `matched_queries`. Explicitly selecting this new optional field on a scalar call
+returns null under the existing projection rule.
+Preserve the complete contributor strings on a returned hit. A hard response-boundary refusal before completion
+schedules no serve.
+
+An array with one distinct trimmed input reuses the scalar path for selection, preserving the three score values
+and hit order. Its array metadata still includes `matched_queries`, and its event records the complete admitted array.
+Every array response keeps both RRF scores internal, including its optional score breakdown. Scalar requests
+keep their existing fields, including the legacy verbose `breakdown.fused_score` diagnostic. This proposal gives
+singletons score and order parity. A requested singleton breakdown omits that legacy diagnostic. Requiring its
+presence would expose an inner fusion score on an array response and needs a separate decision.
+
+### One logical serve and full query evidence
+
+Schedule one logical serve after successful completion and authorization of the final response, using final
+unique canonical IDs in returned order and the resolved caller and namespace. The existing background path
+attempts one `RecallExecuted` append and one `brain.record_serve` batch where Brain is loaded. A successful
+ledger append writes one row per selected target. A successful empty recall has one event attempt and zero
+target rows. There are no per-query serve rows or events. A validation failure, hard retrieval error, or
+deadline before completion schedules no serve. Existing degraded success, best-effort append and loss
+semantics remain. Use the existing ledger key, scope and attribution, and the signed rank and coverage
+contract when integrated. This amendment introduces no new ledger row type or correlation identifier.
+
+The ledger's string `query_raw` for an array is compact JSON of the full distinct trimmed inputs, in input
+order. Derive the existing order-insensitive `query_class` once from their full texts joined with spaces before
+serializing. This is the same class function over all actual input terms, independent of JSON escaping.
+Keep scalar `query_raw` and `query_class` as before. [ADR-081][6692-ledger] owns the ledger schema and class key.
+
+The [event producer][6692-event] records the final selected IDs, candidate IDs, result count, actor,
+profile, degradation and label. For an admitted array, its string `query` contains exactly the same compact
+JSON serialization of the complete distinct trimmed inputs as the ledger's `query_raw`. Both retain input
+order and all characters. The existing [event-page response limit][6692-page] still applies to the complete page.
+Scalar events retain their current fields and values.
+
+### Acceptance
+
+Exercise real lexical and ANN contributions and repeated IDs, equal-score ties, winner score evidence,
+admission and final-limit boundaries, and a precise match available from only one input. Check scalar bytes,
+singleton score and order parity, verbose RRF diagnostic rules, and default and explicit field projection.
+Refuse invalid arrays and hard failures before any serve. Exercise deadline exhaustion on a later input and verify
+the request receives no fresh budget. Verify one event over the final IDs, one ledger
+batch, empty and degraded success, resolved caller scope and exact returned rank when the signed ledger work
+is present. Exercise trimmed multibyte input, duplicates, quotes and backslashes. Admit an array totaling
+exactly 4,096 bytes, including an escaped string whose serialized length is greater. Decode the event and
+ledger strings and compare each with the full admitted array and with each other. Refuse 4,097 bytes or nine
+distinct entries before any retrieval, event or ledger write. Record the unchanged scalar behavior separately.
+
+[6692-issue]: https://github.com/ohdearquant/khive/issues/6692
+[6692-rrf]: ../../crates/khive-fusion/src/strategy.rs#L6-L7
+[6692-d9]: ADR-160-shared-pack-infrastructure.md#d9--intent-rephrase-expansion-is-opt-in-and-bounded-by-admitted-work
+[6692-variants]: ../../crates/khive-retrieval/src/query_variants.rs#L297-L306
+[6692-fields]: ADR-078-output-format-shape-aware-rendering.md#amendment-4-2026-11-15-explicit-row-fields-and-compact-recall
+[6692-ledger]: ADR-081-recall-retune-driver.md#4-cross-session-serve-ledger
+[6692-event]: ../../crates/khive-pack-memory/src/handlers/recall.rs#L1671-L1693
+[6692-frame]: ../../crates/khive-runtime/src/events_split/forwarder.rs#L117-L135
+[6692-page]: ../../crates/khive-runtime/src/event_page.rs#L12-L16
+[6692-validator]: ../../crates/khive-pack-memory/src/handlers/recall_input.rs#L6-L19
+
+## Amendment: excluding memories by ID before ranking (2026-12-03)
+
+**Status**: Proposed.
+
+[Issue #6693][6693-issue] asks `memory.recall` to leave out memories the caller has already seen, so a
+follow-up call can return the next relevant ones. This amendment adds one optional request field to the §5
+contract of that verb only.
+
+### Input
+
+`exclude_ids` is an optional array of memory UUIDs in canonical form: full, lowercase and hyphenated. A short
+prefix, an uppercase or unhyphenated spelling, surrounding whitespace or a non-string entry refuses the whole
+call and names the entry's index. A value that is not an array, `null` included, is refused. At most 100
+entries are accepted, counted before duplicates are removed, and every check runs before retrieval. An empty
+array, an unknown UUID and a UUID outside the caller's visible namespaces have no effect: the response is
+byte-identical to the same call without the field. The field belongs to the public verb only; the diagnostic
+subhandlers such as `memory.recall_candidates` keep their strict schemas and refuse it as an unknown field.
+
+### Filtering before fusion
+
+In each retrieval round every excluded ID is removed from the text arm and from the hits of every vector model
+before hydration, fusion, scoring and admission. An excluded memory therefore takes no part in normalization,
+ranking, the result limit or the response budget. For a query array as amended above, the filter applies to
+each input's arms before outer admission, so an excluded memory casts no vote and appears in no
+`matched_queries`.
+
+### Widening
+
+Whether a round may widen is judged on the arm counts before the filter: an arm that returned a full window can
+hold more hits behind it even when every hit in the window was excluded. The existing widening rules then apply
+unchanged: the candidate limit grows fourfold per round, for at most `ann_overfetch_max_rounds` rounds, and
+never past the effective candidate ceiling. When exclusions use up those bounds the page can be short or empty,
+and that page is a successful response in its existing shape.
+
+### Serving
+
+Excluded IDs are never served. The `RecallExecuted` event and the serve ledger record only the final selected
+targets, as for any other recall.
+
+### Acceptance
+
+Exclusion removes hits from the text arm and from every ANN model before fusion, on the warm index and on the
+read-only exact vector path. A window filled entirely by excluded hits widens and refills the page. Empty,
+unknown and foreign exclusions are byte-identical to omission. 101 entries refuse before deduplication and 100
+identical entries are accepted. Each non-canonical spelling, a non-string entry and `null` refuse with their
+stated messages, and a diagnostic subhandler refuses the field. On a query array an excluded shared hit is
+absent before outer admission, and the event and ledger carry only the selected targets.
+
+[6693-issue]: https://github.com/ohdearquant/khive/issues/6693
+
 ## Amendment: disclosing a ranked result cut (2026-11-28)
 
 **Status:** Proposed.

@@ -9,8 +9,7 @@ use crate::recall_feedback::{on_recall_hit, on_recall_miss};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use khive_brain_core::{compute_query_class, PackTunable, ServeAttribution};
-use khive_fusion::FusionStrategy;
+use khive_brain_core::{PackTunable, ServeAttribution, ServeQuery};
 use khive_runtime::audit_batch::{AuditBatchControl, AuditProducer, PreparedAuditRow};
 use khive_runtime::presentation::{project_row_fields, validate_projection_fields};
 use khive_runtime::{
@@ -24,19 +23,21 @@ use khive_types::{Details, KhiveError};
 use crate::config::{CompositeFactors, RecallConfig, ScoreBreakdown};
 use crate::rerank::{weighted_rerank, RerankFeatures};
 use crate::scoring::{
-    calculate_score, calculate_score_factors, contains_cjk, extract_entity_candidates,
-    normalize_min_score, normalize_rank_fusion_scores, normalize_rrf_scores, ScoreInput,
-    ScoringConfig,
+    calculate_score, calculate_score_factors, normalize_min_score, ScoreInput, ScoringConfig,
 };
 use crate::MemoryPack;
 
 use super::common::{
-    compute_score_for_recall, deser, fuse_for_query, make_pipeline, note_has_any_tag,
-    note_matches_tags, plog, plog_n, recall_candidate_count, to_json, validate_memory_type,
-    RecallCandidateParams, RecallCandidateSet, RecallLegs, RecallParams, RecallStageTimings,
-    TextSnippetPolicy, DEFAULT_DECAY_EPISODIC, DEFAULT_DECAY_SEMANTIC, DEFAULT_SALIENCE_EPISODIC,
+    compute_score_for_recall, deser, make_pipeline, note_has_any_tag, plog, plog_n,
+    recall_candidate_count, to_json, validate_memory_type, RecallCandidateParams,
+    RecallCandidateSet, RecallLegs, RecallParams, RecallStageTimings, TextSnippetPolicy,
+    DEFAULT_DECAY_EPISODIC, DEFAULT_DECAY_SEMANTIC, DEFAULT_SALIENCE_EPISODIC,
     DEFAULT_SALIENCE_SEMANTIC, PROF_CID, RECALL_CALL_ID, RECALL_SLOW_THRESHOLD_MS,
 };
+
+#[path = "recall_retrieval.rs"]
+mod recall_retrieval;
+use recall_retrieval::{RecallRetrieval, RecallRetrievalOptions};
 
 const RECALL_PROJECTION_FIELDS: &[&str] = &[
     "id",
@@ -45,6 +46,7 @@ const RECALL_PROJECTION_FIELDS: &[&str] = &[
     "score",
     "rank_score",
     "raw_score",
+    "matched_queries",
     "content",
     "salience",
     "decay_factor",
@@ -86,6 +88,116 @@ fn project_recall_hit(row: Value, fields: Option<&[String]>) -> Value {
     }
     object.extend(markers);
     projected
+}
+
+#[derive(Clone, Copy)]
+struct RecallWorkDeadline {
+    started: Instant,
+    expires: Option<Instant>,
+}
+
+impl RecallWorkDeadline {
+    fn check(self) -> Result<(), RuntimeError> {
+        khive_storage::ensure_request_read_active("memory.recall")?;
+        if let Some(deadline) = self.expires {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RuntimeError::DeadlineExceeded {
+                    operation: "memory.recall".into(),
+                    budget_ms: deadline.saturating_duration_since(self.started).as_millis() as u64,
+                    elapsed_ms: now.saturating_duration_since(self.started).as_millis() as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+const MAX_RECALL_EXCLUDE_IDS: usize = 100;
+
+fn parse_recall_exclude_ids(raw: Option<Value>) -> Result<HashSet<Uuid>, RuntimeError> {
+    let Some(raw) = raw else {
+        return Ok(HashSet::new());
+    };
+    let Value::Array(entries) = raw else {
+        return Err(RuntimeError::InvalidInput(
+            "memory.recall: exclude_ids must be an array of canonical full UUIDs".into(),
+        ));
+    };
+    if entries.len() > MAX_RECALL_EXCLUDE_IDS {
+        return Err(RuntimeError::InvalidInput(format!(
+            "memory.recall: exclude_ids accepts at most {MAX_RECALL_EXCLUDE_IDS} entries, got {}",
+            entries.len()
+        )));
+    }
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            entry
+                .as_str()
+                .and_then(|raw| {
+                    Uuid::parse_str(raw).ok().filter(|id| {
+                        id.as_hyphenated().encode_lower(&mut Uuid::encode_buffer()) == raw
+                    })
+                })
+                .ok_or_else(|| {
+                    RuntimeError::InvalidInput(format!(
+                        "memory.recall: exclude_ids[{index}] must be a canonical full UUID (lowercase, hyphenated)"
+                    ))
+                })
+        })
+        .collect()
+}
+
+pub(super) fn parse_recall_params(
+    mut params: Value,
+) -> Result<(RecallParams, HashSet<Uuid>, ServeQuery), RuntimeError> {
+    // Diagnostic subhandlers also deserialize RecallParams. Keep these inputs
+    // on public recall so the diagnostic schemas stay strict.
+    let raw_excluded = params
+        .as_object_mut()
+        .and_then(|object| object.remove("exclude_ids"));
+    let query_array = super::recall_input::take_query_array(&mut params)?;
+    let p: RecallParams = deser(params)?;
+    validate_projection_fields(
+        "memory.recall",
+        p.fields.as_deref(),
+        RECALL_PROJECTION_FIELDS,
+    )?;
+    let excluded_ids = parse_recall_exclude_ids(raw_excluded)?;
+    let query = match query_array {
+        Some(terms) => ServeQuery::Array(terms),
+        None => ServeQuery::Scalar(p.query.trim().to_owned()),
+    };
+    Ok((p, excluded_ids, query))
+}
+
+fn filter_recall_candidate_streams(
+    candidates: &mut RecallCandidateSet,
+    excluded: &HashSet<Uuid>,
+    candidate_limit: u32,
+    legs: RecallLegs,
+) -> bool {
+    // A full raw arm may have more hits behind its result window, even if
+    // removing excluded IDs makes that window look exhausted. A skipped arm
+    // returns no hits and is already exhausted; the `legs.text` and
+    // `legs.vector` checks make that explicit.
+    let raw_saturated = (legs.text && candidates.text_hits.len() >= candidate_limit as usize)
+        || (legs.vector
+            && candidates
+                .vector_hits_per_model
+                .iter()
+                .any(|(_, hits)| hits.len() >= candidate_limit as usize));
+    if !excluded.is_empty() {
+        candidates
+            .text_hits
+            .retain(|hit| !excluded.contains(&hit.subject_id));
+        for (_, hits) in &mut candidates.vector_hits_per_model {
+            hits.retain(|hit| !excluded.contains(&hit.subject_id));
+        }
+    }
+    raw_saturated
 }
 
 fn compare_rank_scores_desc(left: f32, right: f32) -> std::cmp::Ordering {
@@ -367,12 +479,12 @@ impl MemoryPack {
         hard_deadline: Option<Instant>,
     ) -> Result<Value, RuntimeError> {
         let recall_start = Instant::now();
-        let p: RecallParams = deser(params)?;
-        validate_projection_fields(
-            "memory.recall",
-            p.fields.as_deref(),
-            RECALL_PROJECTION_FIELDS,
-        )?;
+        let (p, excluded_ids, query) = parse_recall_params(params)?;
+        let recall_queries: Vec<&str> = match &query {
+            ServeQuery::Scalar(text) => vec![text.as_str()],
+            ServeQuery::Array(terms) => terms.iter().map(String::as_str).collect(),
+        };
+        let array_query = matches!(query, ServeQuery::Array(_));
 
         // Registry dispatch already supplies an exact token for an explicit
         // namespace. Direct callers must present a token authorized for the
@@ -415,6 +527,10 @@ impl MemoryPack {
                 &self.runtime,
             )))
         });
+        let work_deadline = RecallWorkDeadline {
+            started: recall_start,
+            expires: request_deadline,
+        };
         let wait_by_request = request_deadline
             .and_then(|deadline| deadline.checked_sub(Duration::from_secs(2)))
             .unwrap_or(wait_started);
@@ -447,18 +563,9 @@ impl MemoryPack {
         let call_id = PROF_CID.try_with(|id| *id).unwrap_or(0);
         let mut t_stage = if prof { Some(Instant::now()) } else { None };
 
-        let query_trimmed = p.query.trim();
-        if query_trimmed.is_empty() {
-            return Err(RuntimeError::InvalidInput("query must not be empty".into()));
+        if let ServeQuery::Scalar(text) = &query {
+            super::recall_input::validate_query(text)?;
         }
-        if !crate::scoring::is_meaningful_recall_query(query_trimmed) {
-            return Err(RuntimeError::InvalidInput(format!(
-                "query {query_trimmed:?} does not contain enough meaningful content \
-                 (must have at least 2 alphabetic or CJK characters and not consist \
-                 of repeated characters)"
-            )));
-        }
-
         if let Some(mt) = &p.memory_type {
             validate_memory_type(mt)?;
         }
@@ -501,8 +608,6 @@ impl MemoryPack {
         // cannot masquerade as a genuine recall miss, and an oversized
         // chars-per-token value cannot wrap or panic after scoring.
         let token_budget_chars = checked_token_budget_chars(&scoring_cfg)?;
-
-        let cjk_fts_bypass = scoring_cfg.enable_cjk_fts_bypass && contains_cjk(query_trimmed);
 
         let candidate_limit =
             recall_candidate_count(&cfg, limit_u32).min(scoring_cfg.max_recall_candidates as u32);
@@ -607,266 +712,75 @@ impl MemoryPack {
             .ann_ready_timeout_ms
             .unwrap_or_else(|| super::common::ann_ready_timeout_ms(&self.runtime));
 
-        // Retrieval caps all note kinds, so re-gather after hydration when non-memory rows
-        // starve eligible memories; widening remains round- and server-cap bounded.
-        // The candidate future contains the complete text/vector fan-out,
-        // including the 1/2/N embedding and ANN branches. Keep it behind a
-        // pointer at both await sites so its state is not inlined into this
-        // already-large pipeline and then into the MCP dispatch poll stack.
-        let mut current_candidate_limit = candidate_limit;
-        let mut recall_stage_timings = RecallStageTimings::default();
         let include_timings = p.include_timings.unwrap_or(false);
         let include_result_status = p.include_result_status.unwrap_or(false);
-        let mut round_reports: Vec<Value> = Vec::new();
-        // A strategy that discards an arm's hits at fusion never runs that
-        // arm, in the first round or in any widening round.
-        let legs = RecallLegs::for_strategy(&cfg.fuse_strategy);
-        let mut candidates = Box::pin(self.collect_recall_candidates_with_session(
-            query_trimmed,
+        let RecallRetrieval {
+            admitted_notes,
+            fused_count,
+            ann_degraded,
+            ann_degraded_reason,
+            degraded_stamp,
+            recall_stage_timings,
+            mut timings_report,
+            per_model,
+        } = Box::pin(self.retrieve_recall_inputs(
             token,
-            RecallCandidateParams {
-                candidate_limit: current_candidate_limit,
-                legs,
-                embedding_model: p.embedding_model.as_deref(),
-                session_fence: session_fence.as_ref(),
-                cjk_fts_bypass,
-                snippet_policy: TextSnippetPolicy::Omit,
-                fts_gather: &effective_fts_gather,
-                ann_overfetch_max_rounds,
-                ann_ready_timeout_ms,
-            },
-            session_wait_end,
-            wait_by_request,
-        ))
-        .await?;
-        recall_stage_timings.add_retrieval_round(candidates.timings);
-        let hydrate_started = Instant::now();
-        let (mut memory_ids, mut notes_by_id) =
-            self.load_memory_candidate_notes(token, &candidates).await?;
-        let hydrate_elapsed = hydrate_started.elapsed();
-        recall_stage_timings.add_hydration(hydrate_elapsed);
-
-        // Widening must count only candidates the created_at window can keep:
-        // the window predicate runs post-fusion, so counting raw candidates
-        // would let strong out-of-window rows satisfy the break condition and
-        // starve eligible ones deeper in the corpus. With no window set this
-        // is exactly the candidate count.
-        let in_window = |note: &khive_storage::note::Note| {
-            created_after_us.is_none_or(|after| note.created_at >= after)
-                && created_before_us.is_none_or(|before| note.created_at < before)
-        };
-        // ... and only candidates the selected fusion strategy can keep:
-        // KeywordOnly discards vector-leg-only hits at fusion and VectorOnly
-        // discards text-leg-only hits, so counting the hydrated union would
-        // let discarded-leg rows satisfy the break condition and stop
-        // widening with zero survivors even when an in-window match exists
-        // one round deeper.
-        let keyword_only = matches!(&cfg.fuse_strategy, FusionStrategy::KeywordOnly);
-        let vector_only = matches!(&cfg.fuse_strategy, FusionStrategy::VectorOnly);
-        let count_eligible = |cands: &super::common::RecallCandidateSet,
-                              notes: &HashMap<Uuid, khive_storage::note::Note>|
-         -> usize {
-            let kept: Option<HashSet<Uuid>> = if keyword_only {
-                Some(cands.text_hits.iter().map(|h| h.subject_id).collect())
-            } else if vector_only {
-                Some(
-                    cands
-                        .vector_hits_per_model
-                        .iter()
-                        .flat_map(|(_, hits)| hits.iter().map(|h| h.subject_id))
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            notes
-                .iter()
-                .filter(|(id, n)| in_window(n) && kept.as_ref().is_none_or(|k| k.contains(id)))
-                .count()
-        };
-        let mut eligible_count = count_eligible(&candidates, &notes_by_id);
-        if include_timings {
-            round_reports.push(retrieval_round_report(
-                current_candidate_limit,
-                &candidates,
-                notes_by_id.len(),
-                eligible_count,
-                hydrate_elapsed,
-            ));
-        }
-
-        for _round in 1..ann_overfetch_max_rounds {
-            if eligible_count >= limit {
-                break;
-            }
-            // Exhaustion is judged on the arms this strategy runs. A skipped
-            // arm returns no hits and so already reads as exhausted; the
-            // `legs` terms state the intent and change no outcome.
-            let text_exhausted = candidates.text_hits.len() < current_candidate_limit as usize;
-            let vector_exhausted = candidates
-                .vector_hits_per_model
-                .iter()
-                .all(|(_, h)| h.len() < current_candidate_limit as usize);
-            let corpus_exhausted =
-                (!legs.text || text_exhausted) && (!legs.vector || vector_exhausted);
-            if corpus_exhausted {
-                break;
-            }
-            let widened = current_candidate_limit
-                .saturating_mul(4)
-                .min(scoring_cfg.max_recall_candidates as u32);
-            if widened <= current_candidate_limit {
-                break;
-            }
-            current_candidate_limit = widened;
-            candidates = Box::pin(self.collect_recall_candidates_with_session(
-                query_trimmed,
-                token,
-                RecallCandidateParams {
-                    candidate_limit: current_candidate_limit,
-                    legs,
+            &recall_queries,
+            RecallRetrievalOptions {
+                work_deadline,
+                candidates: RecallCandidateParams {
+                    candidate_limit,
+                    legs: RecallLegs::for_strategy(&cfg.fuse_strategy),
                     embedding_model: p.embedding_model.as_deref(),
                     session_fence: session_fence.as_ref(),
-                    cjk_fts_bypass,
+                    cjk_fts_bypass: false,
                     snippet_policy: TextSnippetPolicy::Omit,
                     fts_gather: &effective_fts_gather,
                     ann_overfetch_max_rounds,
                     ann_ready_timeout_ms,
                 },
+                params: &p,
+                config: &cfg,
+                scoring: &scoring_cfg,
+                excluded_ids: &excluded_ids,
+                created_after_us,
+                created_before_us,
                 session_wait_end,
                 wait_by_request,
-            ))
-            .await?;
-            recall_stage_timings.add_retrieval_round(candidates.timings);
-            let hydrate_started = Instant::now();
-            (memory_ids, notes_by_id) =
-                self.load_memory_candidate_notes(token, &candidates).await?;
-            let hydrate_elapsed = hydrate_started.elapsed();
-            recall_stage_timings.add_hydration(hydrate_elapsed);
-            eligible_count = count_eligible(&candidates, &notes_by_id);
-            if include_timings {
-                round_reports.push(retrieval_round_report(
-                    current_candidate_limit,
-                    &candidates,
-                    notes_by_id.len(),
-                    eligible_count,
-                    hydrate_elapsed,
-                ));
-            }
-        }
-        let candidate_limit = current_candidate_limit;
-        let mut timings_report: Option<Value> = include_timings.then(|| {
-            let mut report = recall_stage_timings.stage_report();
-            report["retrieval_rounds"] = json!(round_reports.len());
-            report["rounds"] = Value::Array(round_reports);
-            report["hidden_incoming_us"] = Value::Null;
-            report
-        });
-
+                limit,
+                include_timings,
+                is_verbose,
+                profile_call_id: prof.then_some(call_id),
+            },
+        ))
+        .await?;
+        let fused_is_empty = fused_count == 0;
         if prof {
-            if let Some(ref t) = t_stage {
-                plog_n(
-                    call_id,
-                    "candidates",
-                    t.elapsed().as_micros(),
-                    candidates.text_hits.len()
-                        + candidates
-                            .vector_hits_per_model
-                            .iter()
-                            .map(|(_, h)| h.len())
-                            .sum::<usize>(),
-                );
-            }
             t_stage = Some(Instant::now());
         }
 
-        // #836: at least one embedding model's vector leg hit the bounded
-        // ANN readiness wait and was served FTS-only for this recall.
-        // The text leg's short-term scan stopping at its row bound with older
-        // rows unread degrades the result the same way: an older match may be
-        // missing. It rides this channel with its own stamp and reason; an ANN
-        // degradation in the same recall keeps its stamp and reason.
-        let text_scan_stop = candidates
-            .text_short_term_scan
-            .filter(|scan| scan.stopped_at_bound);
-        let ann_degraded = candidates.ann_degraded || text_scan_stop.is_some();
-        let degraded_stamp = if candidates.ann_degraded {
-            super::common::ANN_DEGRADED_REASON
-        } else {
-            super::common::SHORT_TERM_SCAN_DEGRADED
-        };
-        // #1657: the third state needs a machine-readable marker even when the
-        // degraded result set is empty; keep the failure-site reason so an
-        // empty degraded response can cite it verbatim (a genuine no-match
-        // carries neither).
-        let ann_degraded_reason: Option<String> = if candidates.ann_degraded {
-            candidates.ann_degraded_reason.clone()
-        } else {
-            text_scan_stop.map(super::common::short_term_scan_stop_reason)
-        };
-
-        if prof {
-            if let Some(ref t) = t_stage {
-                plog_n(
-                    call_id,
-                    "hydration",
-                    t.elapsed().as_micros(),
-                    notes_by_id.len(),
-                );
-            }
-            t_stage = Some(Instant::now());
-        }
-
-        let raw_vec_scores: HashMap<Uuid, f32> = {
-            let mut map = HashMap::new();
-            for (_, hits) in &candidates.vector_hits_per_model {
-                for h in hits {
-                    let score = h.score.to_f64() as f32;
-                    map.entry(h.subject_id)
-                        .and_modify(|s| {
-                            if score > *s {
-                                *s = score;
-                            }
-                        })
-                        .or_insert(score);
-                }
-            }
-            map
-        };
-
-        let fused = fuse_for_query(
-            &candidates,
-            &memory_ids,
-            &cfg,
-            candidate_limit as usize,
-            query_trimmed,
-            p.embedding_model.as_deref(),
-        )?;
-        if prof {
-            if let Some(ref t) = t_stage {
-                plog_n(call_id, "fusion", t.elapsed().as_micros(), fused.len());
-            }
-            t_stage = Some(Instant::now());
-        }
-
-        if fused.is_empty() {
-            // Neither empty response has an eligible ID entering ranking.
-            khive_storage::ensure_request_read_active("memory.recall")?;
+        // A completed response owns a single accounting operation, even for a
+        // successful empty recall. Earlier query legs never schedule a serve.
+        let finish = |response: Value, target_ids: Vec<String>| {
+            work_deadline.check()?;
             self.track_recall_serve(
                 token,
                 registry,
                 RecallServeFields {
-                    query_raw: query_trimmed,
+                    query_raw: &query,
                     served_by_profile_id: served_by_profile_id.as_deref(),
                     serve_attribution,
                     configured_defaults,
-                    target_ids: Vec::new(),
+                    target_ids,
                     latency_us: recall_start.elapsed().as_micros() as i64,
                     ann_degraded,
                     ann_degraded_reason: ann_degraded_reason.clone(),
                     label: label.as_deref(),
                 },
             );
+            Ok(response)
+        };
+        if fused_is_empty {
             if let Ok(mut state) = self.recall_state.lock() {
                 on_recall_miss(&mut state);
             }
@@ -874,7 +788,7 @@ impl MemoryPack {
                 recall_start.elapsed().as_millis() as u64,
                 &recall_stage_timings,
                 0,
-                query_trimmed.len(),
+                recall_queries.iter().map(|term| term.len()).sum(),
                 ann_degraded,
                 false,
                 is_verbose,
@@ -884,6 +798,7 @@ impl MemoryPack {
             // genuine no-match.
             if ann_degraded {
                 let reason = ann_degraded_reason
+                    .clone()
                     .unwrap_or_else(|| super::common::ANN_DEGRADED_REASON.to_string());
                 khive_storage::ensure_request_read_active("memory.recall")?;
                 let response = to_json(&json!({
@@ -893,69 +808,40 @@ impl MemoryPack {
                     // collect_model_ann_hits_inner / collect_model_ann_hits).
                     "degraded_reason": reason,
                 }))?;
-                return Ok(with_response_metadata(
+                return finish(
+                    with_response_metadata(
+                        response,
+                        timings_report.as_ref(),
+                        recall_start,
+                        include_result_status,
+                        false,
+                    ),
+                    Vec::new(),
+                );
+            }
+            khive_storage::ensure_request_read_active("memory.recall")?;
+            let response = to_json(&Vec::<Value>::new())?;
+            return finish(
+                with_response_metadata(
                     response,
                     timings_report.as_ref(),
                     recall_start,
                     include_result_status,
                     false,
-                ));
-            }
-            khive_storage::ensure_request_read_active("memory.recall")?;
-            let response = to_json(&Vec::<Value>::new())?;
-            return Ok(with_response_metadata(
-                response,
-                timings_report.as_ref(),
-                recall_start,
-                include_result_status,
-                false,
-            ));
+                ),
+                Vec::new(),
+            );
         }
-
-        let fused_pairs: Vec<(Uuid, f32)> = fused
-            .iter()
-            .map(|h| (h.entity_id, h.score.to_f64() as f32))
-            .collect();
-        let is_rrf = matches!(&cfg.fuse_strategy, FusionStrategy::Rrf { .. });
-        let normalized_relevance: HashMap<Uuid, f32> = if is_rrf {
-            normalize_rrf_scores(fused_pairs, &scoring_cfg)
-        } else {
-            normalize_rank_fusion_scores(fused_pairs, &scoring_cfg)
-        };
-
-        let source_by_id: HashMap<Uuid, SearchSource> =
-            fused.iter().map(|h| (h.entity_id, h.source)).collect();
 
         let now_micros = chrono::Utc::now().timestamp_micros();
         let now_millis = now_micros / 1_000;
-
-        // Any explicit list, including empty, bypasses both automatic entity sources.
-        // Otherwise combine capitalized heuristics with one bounded real-entity lookup;
-        // lookup failure preserves the heuristic result and never fails recall.
-        let entity_names: Vec<String> = match &p.entity_names {
-            Some(names) => names.iter().map(|s| s.to_lowercase()).collect(),
-            None => {
-                let mut candidates = extract_entity_candidates(query_trimmed);
-                match self.entity_anchored_candidates(token, query_trimmed).await {
-                    Ok(anchored) => {
-                        for name in anchored {
-                            if !candidates.contains(&name) {
-                                candidates.push(name);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        khive_storage::ensure_request_read_active("memory.recall")?;
-                        tracing::warn!(
-                            error = %e,
-                            "ADR-104 §5: entity-anchored candidate lookup failed; \
-                             falling back to capitalized-token extraction only"
-                        );
-                    }
-                }
-                candidates
-            }
-        };
+        let entity_names_by_query = Box::pin(self.recall_entity_names_by_query(
+            token,
+            &recall_queries,
+            p.entity_names.as_deref(),
+            work_deadline,
+        ))
+        .await?;
 
         struct ScoredNote {
             id: Uuid,
@@ -967,28 +853,15 @@ impl MemoryPack {
             resolved_memory_type: String,
             effective_salience: f64,
             effective_decay_factor: f64,
+            matched_query_indices: Vec<usize>,
         }
 
         let recall_pipeline = make_pipeline(&cfg);
 
         let mut ranked: Vec<ScoredNote> = Vec::new();
-        for hit in &fused {
-            let id = hit.entity_id;
-            let norm_relevance = match normalized_relevance.get(&id) {
-                Some(&v) => v,
-                None => continue,
-            };
-
-            if let Some(&raw) = raw_vec_scores.get(&id) {
-                if raw < scoring_cfg.min_raw_relevance {
-                    continue;
-                }
-            }
-
-            let note = match notes_by_id.remove(&id) {
-                Some(note) => note,
-                None => continue,
-            };
+        for candidate in admitted_notes {
+            let note = candidate.note;
+            let id = note.id;
             let note_memory_type: String = note
                 .properties
                 .as_ref()
@@ -996,26 +869,6 @@ impl MemoryPack {
                 .and_then(|v| v.as_str())
                 .unwrap_or("episodic")
                 .to_owned();
-            if let Some(mt) = &p.memory_type {
-                if note_memory_type != mt.as_str() {
-                    continue;
-                }
-            }
-            if let Some(filter_tags) = p.tags.as_ref().filter(|tags| !tags.is_empty()) {
-                if !note_matches_tags(note.properties.as_ref(), filter_tags, p.tag_mode) {
-                    continue;
-                }
-            }
-            if let Some(excluded) = p.exclude_tags.as_ref().filter(|tags| !tags.is_empty()) {
-                if note_has_any_tag(note.properties.as_ref(), excluded) {
-                    continue;
-                }
-            }
-            // Same predicate the widening loop counts with; one definition so
-            // a boundary change cannot drift between the two paths.
-            if !in_window(&note) {
-                continue;
-            }
             let salience = note.salience.unwrap_or(if note_memory_type == "semantic" {
                 DEFAULT_SALIENCE_SEMANTIC
             } else {
@@ -1028,21 +881,34 @@ impl MemoryPack {
                 } else {
                     DEFAULT_DECAY_EPISODIC
                 });
-            if salience < cfg.min_salience {
+            let winner = candidate
+                .occurrences
+                .iter()
+                .map(|hit| {
+                    let input = ScoreInput {
+                        salience: salience as f32,
+                        memory_type_str: &note_memory_type,
+                        content: &note.content,
+                        created_at_millis: note.created_at / 1_000,
+                        decay_factor: decay_factor as f32,
+                        now_millis,
+                        relevance_score: hit.normalized_relevance,
+                        entity_names: &entity_names_by_query[hit.query_index],
+                    };
+                    let factors = calculate_score_factors(&input, &scoring_cfg);
+                    (hit, input, factors)
+                })
+                .reduce(|best, next| {
+                    if next.2.score > best.2.score {
+                        next
+                    } else {
+                        best
+                    }
+                });
+            let Some((hit, score_input, score_factors)) = winner else {
                 continue;
-            }
-
-            let score_input = ScoreInput {
-                salience: salience as f32,
-                memory_type_str: &note_memory_type,
-                content: &note.content,
-                created_at_millis: note.created_at / 1_000,
-                decay_factor: decay_factor as f32,
-                now_millis,
-                relevance_score: norm_relevance,
-                entity_names: &entity_names,
             };
-            let score_factors = calculate_score_factors(&score_input, &scoring_cfg);
+            let norm_relevance = hit.normalized_relevance;
             let rank_score = score_factors.score;
 
             // Reported for the breakdown only: this hit's composite under the projected weights
@@ -1091,7 +957,7 @@ impl MemoryPack {
                 decay_factor,
                 age_days_f64,
             );
-            breakdown.fused_score = hit.score.to_f64();
+            breakdown.fused_score = hit.fused_score;
             // A composite whose arithmetic fell back to a zero score has no factors to report.
             breakdown.composite = score_factors.complete.then(|| CompositeFactors {
                 relevance_term: score_factors.relevance_term,
@@ -1103,7 +969,7 @@ impl MemoryPack {
             breakdown.entity_posterior_mean = entity_posterior.map(|(mean, _)| mean);
             breakdown.entity_evidence_mass = entity_posterior.map(|(_, mass)| mass);
 
-            let source = source_by_id.get(&id).copied().unwrap_or(SearchSource::Text);
+            let source = hit.source;
             let pre_entity_term_score = if !cfg.reranker_weights.is_empty() {
                 let features = RerankFeatures {
                     relevance: norm_relevance as f64,
@@ -1136,7 +1002,7 @@ impl MemoryPack {
             breakdown.entity_term = entity_term;
             breakdown.local_factor = candidate_local_factor;
 
-            let raw_score_opt = raw_vec_scores.get(&id).copied();
+            let raw_score_opt = hit.raw_score;
             let absolute_relevance = raw_score_opt.unwrap_or(unscaled_score).clamp(0.0, 1.0);
             debug_assert!(
                 absolute_relevance <= 1.0,
@@ -1157,6 +1023,15 @@ impl MemoryPack {
                 resolved_memory_type: note_memory_type,
                 effective_salience: salience,
                 effective_decay_factor: decay_factor,
+                matched_query_indices: if array_query {
+                    candidate
+                        .occurrences
+                        .iter()
+                        .map(|occurrence| occurrence.query_index)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             });
         }
 
@@ -1167,12 +1042,17 @@ impl MemoryPack {
             t_stage = Some(Instant::now());
         }
 
-        if scoring_cfg.mmr_penalty > 0.0 && scoring_cfg.mmr_prefix_len > 0 {
-            // Choose the duplicate keeper from the full composite score, not
-            // the fused retrieval order that populated `ranked`.
+        let apply_duplicate_penalty =
+            scoring_cfg.mmr_penalty > 0.0 && scoring_cfg.mmr_prefix_len > 0;
+        let suppress_superseded = scoring_cfg.enable_supersedes_suppression;
+        if apply_duplicate_penalty || (recall_queries.len() > 1 && suppress_superseded) {
+            // Duplicate keepers and multi-input supersedes prefix matches follow
+            // composite order, with a canonical ID tie-break.
             ranked.sort_by(|a, b| {
                 compare_rank_scores_desc(a.rank_score, b.rank_score).then(a.id.cmp(&b.id))
             });
+        }
+        if apply_duplicate_penalty {
             let prefix_len = scoring_cfg.mmr_prefix_len;
             let prefixes: Vec<String> = ranked
                 .iter()
@@ -1198,7 +1078,7 @@ impl MemoryPack {
             t_stage = Some(Instant::now());
         }
 
-        if scoring_cfg.enable_supersedes_suppression {
+        if suppress_superseded {
             let mut superseded_by_prop: HashSet<Uuid> = HashSet::new();
             for sn in &ranked {
                 if let Some(target_str) = sn
@@ -1410,6 +1290,13 @@ impl MemoryPack {
                         "by_relation": {"supersedes": hidden_count},
                     },
                 });
+                if array_query {
+                    result["matched_queries"] = json!(sn
+                        .matched_query_indices
+                        .iter()
+                        .map(|&index| recall_queries[index])
+                        .collect::<Vec<_>>());
+                }
                 if let Some(source) = source_ids.get(&sn.id) {
                     result["source_id"] = json!(source);
                 }
@@ -1417,7 +1304,13 @@ impl MemoryPack {
                     let mut breakdown = sn.breakdown;
                     breakdown.namespace = sn.note.namespace.clone();
                     breakdown.weights_served = "default".to_string();
-                    result["breakdown"] = json!(breakdown);
+                    let mut value = json!(breakdown);
+                    if array_query {
+                        if let Some(object) = value.as_object_mut() {
+                            object.remove("fused_score");
+                        }
+                    }
+                    result["breakdown"] = value;
                 }
                 if ann_degraded {
                     // Per-result stamp keeps degradation visible without verbose output.
@@ -1465,22 +1358,6 @@ impl MemoryPack {
             .iter()
             .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
             .collect();
-        self.track_recall_serve(
-            token,
-            registry,
-            RecallServeFields {
-                query_raw: query_trimmed,
-                served_by_profile_id: served_by_profile_id.as_deref(),
-                serve_attribution,
-                configured_defaults,
-                target_ids,
-                latency_us: recall_start.elapsed().as_micros() as i64,
-                ann_degraded,
-                ann_degraded_reason: ann_degraded_reason.clone(),
-                label: label.as_deref(),
-            },
-        );
-
         // Update recall-domain posteriors before returning.
         {
             let latency_us = recall_start.elapsed().as_micros() as i64;
@@ -1517,32 +1394,13 @@ impl MemoryPack {
             recall_start.elapsed().as_millis() as u64,
             &recall_stage_timings,
             results.len(),
-            query_trimmed.len(),
+            recall_queries.iter().map(|term| term.len()).sum(),
             ann_degraded,
             budget_capped,
             is_verbose,
         );
 
-        if is_verbose && candidates.vector_hits_per_model.len() > 1 {
-            // Raw global ANN diagnostics MUST use the same hydrated namespace filter as results.
-            let per_model: Vec<Value> = candidates
-                .vector_hits_per_model
-                .iter()
-                .map(|(model, hits)| {
-                    let hits_json: Vec<Value> = hits
-                        .iter()
-                        .filter(|h| memory_ids.contains(&h.subject_id))
-                        .map(|h| {
-                            json!({
-                                "id": h.subject_id.to_string(),
-                                "score": h.score.to_f64(),
-                                "rank": h.rank,
-                            })
-                        })
-                        .collect();
-                    json!({ "model": model, "hits": hits_json })
-                })
-                .collect();
+        if let Some(per_model) = per_model {
             let truncated_for_budget = if budget_capped {
                 pre_budget_count - results.len()
             } else {
@@ -1557,13 +1415,16 @@ impl MemoryPack {
                 "budget_capped": budget_capped,
                 "truncated_for_budget": truncated_for_budget,
             }))?;
-            return Ok(with_response_metadata(
-                response,
-                timings_report.as_ref(),
-                recall_start,
-                include_result_status,
-                limit_truncated,
-            ));
+            return finish(
+                with_response_metadata(
+                    response,
+                    timings_report.as_ref(),
+                    recall_start,
+                    include_result_status,
+                    limit_truncated,
+                ),
+                target_ids,
+            );
         }
 
         if prof {
@@ -1597,13 +1458,16 @@ impl MemoryPack {
             }
             khive_storage::ensure_request_read_active("memory.recall")?;
             let response = to_json(&envelope)?;
-            return Ok(with_response_metadata(
-                response,
-                timings_report.as_ref(),
-                recall_start,
-                include_result_status,
-                limit_truncated,
-            ));
+            return finish(
+                with_response_metadata(
+                    response,
+                    timings_report.as_ref(),
+                    recall_start,
+                    include_result_status,
+                    limit_truncated,
+                ),
+                target_ids,
+            );
         }
 
         if results.is_empty() && ann_degraded {
@@ -1615,6 +1479,7 @@ impl MemoryPack {
             // "ann_unavailable" or "short_term_scan_bound" (load-bearing for callers that index the top-level
             // array).
             let reason = ann_degraded_reason
+                .clone()
                 .unwrap_or_else(|| super::common::ANN_DEGRADED_REASON.to_string());
             khive_storage::ensure_request_read_active("memory.recall")?;
             let response = to_json(&json!({
@@ -1624,24 +1489,30 @@ impl MemoryPack {
                 // collect_model_ann_hits_inner / collect_model_ann_hits).
                 "degraded_reason": reason,
             }))?;
-            return Ok(with_response_metadata(
+            return finish(
+                with_response_metadata(
+                    response,
+                    timings_report.as_ref(),
+                    recall_start,
+                    include_result_status,
+                    limit_truncated,
+                ),
+                target_ids,
+            );
+        }
+
+        khive_storage::ensure_request_read_active("memory.recall")?;
+        let response = to_json(&results)?;
+        finish(
+            with_response_metadata(
                 response,
                 timings_report.as_ref(),
                 recall_start,
                 include_result_status,
                 limit_truncated,
-            ));
-        }
-
-        khive_storage::ensure_request_read_active("memory.recall")?;
-        let response = to_json(&results)?;
-        Ok(with_response_metadata(
-            response,
-            timings_report.as_ref(),
-            recall_start,
-            include_result_status,
-            limit_truncated,
-        ))
+            ),
+            target_ids,
+        )
     }
 
     fn track_recall_serve(
@@ -1664,8 +1535,9 @@ impl MemoryPack {
         let label = label.map(str::to_string);
         let registry = registry.clone();
         let namespace = token.namespace().as_str().to_string();
-        let query_raw = query_raw.to_string();
-        let query_class = compute_query_class(&query_raw);
+        let query_raw = (*query_raw).clone();
+        let query_class = query_raw.query_class();
+        let event_query = query_raw.stored_raw().into_owned();
         let served_by_profile_id = served_by_profile_id.map(str::to_string);
         let served_at_us = chrono::Utc::now().timestamp_micros();
         let actor = format!("{}:{}", token.actor().kind, token.actor().id);
@@ -1717,7 +1589,7 @@ impl MemoryPack {
                     actor,
                     served_by_profile_id,
                     serve_attribution,
-                    query_raw,
+                    query_raw: event_query,
                     query_class,
                     target_ids,
                     latency_us,
@@ -1734,7 +1606,7 @@ impl MemoryPack {
 /// Values captured at the recall response boundary for background serve
 /// accounting and telemetry.
 struct RecallServeFields<'a> {
-    query_raw: &'a str,
+    query_raw: &'a ServeQuery,
     served_by_profile_id: Option<&'a str>,
     serve_attribution: ServeAttribution,
     configured_defaults: bool,

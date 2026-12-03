@@ -78,6 +78,13 @@ fn counting_fixture(
     model: &'static str,
 ) -> (KhiveRuntime, VerbRegistry, SharedAnn, Arc<AtomicUsize>) {
     let rt = KhiveRuntime::memory().expect("in-memory runtime");
+    counting_fixture_on_runtime(rt, model)
+}
+
+fn counting_fixture_on_runtime(
+    rt: KhiveRuntime,
+    model: &'static str,
+) -> (KhiveRuntime, VerbRegistry, SharedAnn, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     rt.register_embedder(CountingVecProvider {
         model,
@@ -110,6 +117,128 @@ fn result_ids(response: &Value) -> Vec<String> {
         .iter()
         .map(|hit| hit["id"].as_str().expect("hit id").to_string())
         .collect()
+}
+
+const EXCLUSION_VECTOR_QUERY: &str = "opal comet walnut vision";
+const EXCLUSION_VECTOR_OTHER: &str = "opal comet walnut vision signal";
+
+async fn assert_vector_exclusions_refill(
+    registry: &VerbRegistry,
+    excluded: &[String],
+    replacement: &str,
+    model_count: usize,
+) -> Value {
+    let mut params = json!({
+        "query": EXCLUSION_VECTOR_QUERY,
+        "fusion_strategy": "vector_only",
+        "score_floor": 0.0,
+        "limit": 1,
+        "include_timings": true,
+        "config": {"candidate_limit": 1, "ann_overfetch_max_rounds": 2},
+    });
+    let original = registry
+        .dispatch("memory.recall", params.clone())
+        .await
+        .unwrap();
+    let hits = result_ids(&original);
+    assert_eq!(hits.len(), 1);
+    assert!(excluded.contains(&hits[0]));
+    assert_eq!(
+        original["timings"]["rounds"][0]["vector_hits"],
+        excluded.len() * model_count
+    );
+
+    params["exclude_ids"] = json!(excluded);
+    let response = registry.dispatch("memory.recall", params).await.unwrap();
+    assert_eq!(result_ids(&response), [replacement]);
+    let timings = &response["timings"];
+    assert_eq!(timings["retrieval_rounds"], 2);
+    assert_eq!(timings["rounds"][0]["vector_hits"], 0);
+    assert_eq!(timings["rounds"][0]["eligible"], 0);
+    assert_eq!(timings["rounds"][1]["vector_hits"], model_count);
+    response
+}
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial_test::serial(config_ledger)]
+async fn exclude_ids_filters_every_ann_model_and_the_text_arm_before_fusion() {
+    const MODEL_A: &str = "exclusion-ann-model-a";
+    const MODEL_B: &str = "exclusion-ann-model-b";
+    let (rt, registry, ann, calls) = counting_fixture(MODEL_A);
+    rt.register_embedder(CountingVecProvider {
+        model: MODEL_B,
+        calls,
+    });
+    // The warm ANN arm over-fetches at least k + 32, even in a wholly
+    // visible index. Fill that first window with closer matches.
+    let mut excluded = Vec::new();
+    for _ in 0..33 {
+        excluded.push(remember(&registry, EXCLUSION_VECTOR_QUERY).await);
+    }
+    let other = remember(&registry, EXCLUSION_VECTOR_OTHER).await;
+    let token = rt.authorize(khive_runtime::Namespace::local()).unwrap();
+    for model in [MODEL_A, MODEL_B] {
+        crate::ann::ensure_ann_for_model(&rt, &token, &ann, model)
+            .await
+            .unwrap();
+        crate::ann::wait_until_warm_idle(&ann, &crate::ann::AnnKey::new(model)).await;
+    }
+    let vector = assert_vector_exclusions_refill(&registry, &excluded, &other, 2).await;
+    assert!(!reports_degraded(&vector));
+
+    let hybrid = registry
+        .dispatch(
+            "memory.recall",
+            json!({
+                "query": EXCLUSION_VECTOR_QUERY,
+                "fusion_strategy": "rrf",
+                "exclude_ids": excluded,
+                "score_floor": 0.0,
+                "limit": 1,
+                "include_timings": true,
+                "config": {"candidate_limit": 40, "fts_gather": {"enabled": false}},
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result_ids(&hybrid), [other]);
+    assert_eq!(hybrid["timings"]["rounds"][0]["vector_hits"], 2);
+    assert_eq!(hybrid["timings"]["rounds"][0]["text_hits"], 1);
+    assert_eq!(hybrid["timings"]["rounds"][0]["eligible"], 1);
+}
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial_test::serial(config_ledger)]
+async fn exclude_ids_refills_the_read_only_exact_vector_path() {
+    const MODEL: &str = "exclusion-exact-model";
+    let root = tempfile::tempdir().unwrap();
+    let config = khive_runtime::RuntimeConfig {
+        db_path: Some(root.path().join("recall-exclusions.db")),
+        ..khive_runtime::RuntimeConfig::no_embeddings()
+    };
+    let (rt, registry, ann, _) =
+        counting_fixture_on_runtime(KhiveRuntime::new(config.clone()).unwrap(), MODEL);
+    let first = remember(&registry, EXCLUSION_VECTOR_QUERY).await;
+    let other = remember(&registry, EXCLUSION_VECTOR_OTHER).await;
+    let key = crate::ann::AnnKey::new(MODEL);
+    crate::ann::wait_until_warm_idle(&ann, &key).await;
+    let writer_join = rt.backend().pool().take_writer_task_join();
+    drop(registry);
+    drop(rt);
+    if let Some(join) = writer_join {
+        tokio::time::timeout(std::time::Duration::from_secs(5), join)
+            .await
+            .expect("fixture writer drains before reopening")
+            .expect("fixture writer must not panic");
+    }
+    let (_, registry, _, _) =
+        counting_fixture_on_runtime(KhiveRuntime::new_readonly(config).unwrap(), MODEL);
+    let result = assert_vector_exclusions_refill(&registry, &[first], &other, 1).await;
+    assert!(result["timings"]["rounds"][0]["fresh_tail_us"].is_null());
+    assert!(result["timings"]["rounds"][0]["ann_us"].is_u64());
+    assert!(!reports_degraded(&result));
 }
 
 /// Degraded in either documented shape: the empty envelope's top-level

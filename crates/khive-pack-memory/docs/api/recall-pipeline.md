@@ -153,6 +153,11 @@ precedes the response budget and both signals can be true. False reports that th
 additional eligible ID. Pass `include_result_status=true` to receive `{results, limit_truncated}` for calls that
 would otherwise return a bare list.
 
+`exclude_ids` accepts up to 100 canonical UUIDs before deduplication. Recall filters both text and vector hits
+before fusion, then widens a saturated candidate window within the configured round and candidate limits.
+If exclusions exhaust those limits, the page can be short or empty. In a response with result status,
+`limit_truncated` is false when all eligible ranked hits examined fit on the page.
+
 ## Row projection and presentation
 
 `fields` selects top-level values from each returned memory. Omitted or null
@@ -160,7 +165,7 @@ means no projection. A supplied list must be a nonempty array of exact,
 case-sensitive names from this closed list:
 
 ```text
-id, full_id, name, score, rank_score, raw_score, content,
+id, full_id, name, score, rank_score, raw_score, matched_queries, content,
 salience, decay_factor, memory_type, created_at, namespace, tags, properties,
 hidden_incoming_edges, source_id, breakdown, served_by_profile_id,
 serve_attribution, degraded, degraded_reason, truncated

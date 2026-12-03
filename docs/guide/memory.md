@@ -140,18 +140,32 @@ properties, scoring internals and attribution. Human JSON also keeps full
 rows. Verbose does not implicitly enable `include_breakdown`,
 `include_source_id` or `full_content`.
 
+### Recall with several queries
+
+```text
+request(ops='memory.recall(query=["attention optimization", "KV cache"], limit=5)')
+```
+
+An array returns one ranked list of unique memories. Each hit's `matched_queries` lists the
+inputs that contributed to it in input order. The handler trims each string, skips exact
+duplicates, and accepts up to eight distinct inputs totaling 4,096 UTF-8 bytes. A one-input
+array has the same scores and order as the corresponding string. You can include
+`matched_queries` in a `fields` projection. On a scalar query the projected field is null.
+The final selection generates one recall event and one serve-ledger batch.
+
 ### Recall parameters
 
-| Parameter      | Type   | Default  | Description                                |
-| -------------- | ------ | -------- | ------------------------------------------ |
-| `query`        | string | required | Search query                               |
-| `fields`       | list   | none     | Nonempty list of returned row fields       |
-| `limit`        | int    | 10       | Max results                                |
-| `min_score`    | float  | none     | Minimum composite score threshold          |
-| `min_salience` | float  | none     | Minimum salience filter                    |
-| `memory_type`  | string | none     | Filter by memory type                      |
-| `tags`         | list   | none     | Filter by tags                             |
-| `tag_mode`     | string | "any"    | `any` (OR) or `all` (AND) for tag matching |
+| Parameter      | Type                       | Default  | Description                                    |
+| -------------- | -------------------------- | -------- | ---------------------------------------------- |
+| `query`        | string or array of strings | required | Search query or queries                        |
+| `fields`       | list                       | none     | Nonempty list of returned row fields           |
+| `limit`        | int                        | 10       | Max results                                    |
+| `min_score`    | float                      | none     | Minimum composite score threshold              |
+| `min_salience` | float                      | none     | Minimum salience filter                        |
+| `memory_type`  | string                     | none     | Filter by memory type                          |
+| `tags`         | list                       | none     | Filter by tags                                 |
+| `tag_mode`     | string                     | "any"    | `any` (OR) or `all` (AND) for tag matching     |
+| `exclude_ids`  | list                       | none     | Up to 100 memory UUIDs omitted before ranking  |
 
 ### Select recall fields
 

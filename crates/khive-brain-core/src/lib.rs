@@ -22,7 +22,9 @@ pub use profile::{
     resolve_consumer_profile, BalancedRecallSnapshot, BalancedRecallState, ConsumerKind,
     ProfileBinding, ProfileLifecycle, ProfileRecord, LOCAL_FACTOR_MAX, LOCAL_FACTOR_MIN,
 };
-pub use query_class::compute_query_class;
+pub use query_class::{
+    compute_query_class, ServeQuery, MAX_RECALL_QUERY_ARRAY_BYTES, MAX_RECALL_QUERY_ARRAY_TERMS,
+};
 pub use section_state::{
     derive_deterministic_weights, derive_weights, SectionPosteriorSnapshot, SectionPosteriorState,
     DEFAULT_ESS_CAP, DEFAULT_EXPLORATION_EPOCH, DEFAULT_LCB_Z, DEFAULT_SECTION_WEIGHT_FLOOR,

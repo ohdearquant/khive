@@ -4158,6 +4158,9 @@ mod router_section_tests;
 #[path = "adr081_retune_driver_tests.rs"]
 mod adr081_retune_driver_tests;
 
+#[path = "serve_query_tests.rs"]
+mod serve_query_tests;
+
 // ── issues #457 / #458: durable-write helper regressions ─────────────────────
 
 #[path = "durable_write_tests.rs"]

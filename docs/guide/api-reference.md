@@ -1795,9 +1795,16 @@ Recall memory notes with decay-aware hybrid ranking. Each hit carries resolved
 (read-model) values — `memory_type` defaults to `episodic` when unset; `salience` and
 `decay_factor` reflect the effective defaults used for ranking.
 
+For an array, recall trims each query and keeps the first occurrence of each distinct string.
+It accepts one to eight distinct strings totaling at most 4,096 UTF-8 bytes after trimming.
+Each hit lists its contributing inputs in `matched_queries`, in input order. A one-query array
+returns the same scores and ordering as the equivalent string. When `fields` selects
+`matched_queries` on a string request, its value is null. Verbose per-model diagnostics are available for
+scalar and one-distinct-query requests. A multi-query response omits that per-model breakdown.
+
 | Param                   | Type            | Required | Notes                                                                                                                              |
 | ----------------------- | --------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `query`                 | string          | yes      | Semantic recall query.                                                                                                             |
+| `query`                 | string or array | yes      | One query or an array of query strings.                                                                                            |
 | `limit`                 | integer         | no       | Default 10.                                                                                                                        |
 | `top_k`                 | integer         | no       | Overrides `limit` (max 100).                                                                                                       |
 | `min_score`             | number          | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.                                                                |
@@ -1817,6 +1824,7 @@ Recall memory notes with decay-aware hybrid ranking. Each hit carries resolved
 | `namespace`             | string          | no       | Exact-match read scope; absent uses the caller's visible namespace set.                                                            |
 | `label`                 | string          | no       | Caller tag stored on the `RecallExecuted` event; see below.                                                                        |
 | `fields`                | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.                                                            |
+| `exclude_ids`           | array           | no       | Up to 100 canonical memory UUIDs omitted from every retrieval arm before ranking; the candidate window widens to refill the page.  |
 
 `fields` selects from the [closed recall field list](../../crates/khive-pack-memory/docs/api/recall-pipeline.md#row-projection-and-presentation).
 Projection preserves actual row diagnostics `degraded`, `degraded_reason` and

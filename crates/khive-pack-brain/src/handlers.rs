@@ -524,9 +524,9 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
             },
             khive_types::ParamDef {
                 name: "query_raw",
-                param_type: "string",
+                param_type: "string | array<string>",
                 required: true,
-                description: "Raw query text; query_class is derived from this deterministically.",
+                description: "Raw scalar query text or the nonempty array of admitted query terms. Arrays allow at most eight terms and 4096 UTF-8 bytes before encoding. The ledger stores arrays as compact JSON and classifies their original terms. Stored query_raw has no type tag: scalar text can equal the serialized array.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {

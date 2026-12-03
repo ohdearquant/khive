@@ -238,3 +238,79 @@ async fn ranked_result_status_keeps_one_serve_and_only_selected_targets() {
         [expected_targets.as_slice(), expected_targets.as_slice()].concat()
     );
 }
+
+#[tokio::test]
+#[serial(background_tasks)]
+#[serial(config_ledger)]
+async fn ranked_result_status_and_ledger_exclude_ids_before_count_cut() {
+    let runtime = KhiveRuntime::memory().unwrap();
+    let retained = seed(&runtime, "first", &["first"], 0.75).await;
+    let excluded = seed(&runtime, "second", &[], 0.75).await;
+    let registry = registry(&runtime);
+
+    let mut params = args();
+    params["fields"] = json!(["full_id"]);
+    params["limit"] = json!(1);
+    params["include_result_status"] = json!(true);
+    let hit = json!({"full_id": retained.id});
+    assert_eq!(
+        recall(&registry, params.clone()).await,
+        json!({"results": [hit.clone()], "limit_truncated": true})
+    );
+    params["exclude_ids"] = json!([excluded.id]);
+    assert_eq!(
+        recall(&registry, params).await,
+        json!({"results": [hit], "limit_truncated": false})
+    );
+
+    // Each recall appends its event after attempting the matching ledger write.
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let store = runtime.events(&token).unwrap();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let page = store
+                .query_events(
+                    EventFilter {
+                        kinds: vec![EventKind::RecallExecuted],
+                        ..Default::default()
+                    },
+                    PageRequest {
+                        limit: 10,
+                        offset: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            if page.items.len() >= 2 {
+                break page.items;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both recall events must arrive");
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event.payload["selected"], json!([retained.id]));
+        assert_eq!(event.payload["result_count"], 1);
+    }
+
+    let rows = runtime
+        .sql()
+        .reader()
+        .await
+        .unwrap()
+        .query_all(SqlStatement {
+            sql: "SELECT target_id, rank FROM brain_serve_ledger WHERE query_raw = ?1".into(),
+            params: vec![SqlValue::Text(QUERY.into())],
+            label: Some("test_ranked_recall_exclusion_ledger".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let retained_id = retained.id.to_string();
+    for row in rows {
+        assert_eq!(row.text_or_none("target_id"), Some(retained_id.as_str()));
+        assert_eq!(row.i64_or_none("rank"), Some(0));
+    }
+}

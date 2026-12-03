@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `memory.recall` accepts up to eight distinct queries in one call. Each result lists the
+  queries that matched it, and the final result counts as one recall (#6692). A scalar or array recall
+  that reaches its request deadline before the final response returns a timeout and records no serve.
+- `memory.recall` accepts `exclude_ids` to omit up to 100 memory UUIDs before ranking. It can
+  widen the candidate window to fill the page within its configured limits (#6693).
 - `memory.recall` reports `limit_truncated` on successful object responses. Pass
   `include_result_status=true` to request that count-limit signal on any recall (#6701).
 - `fusion_strategy` in a new `[memory]` config section sets the strategy `memory.recall` uses when a
