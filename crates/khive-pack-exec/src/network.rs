@@ -2,8 +2,9 @@
 //! conditions a run of such a row must meet, checked in their decided order
 //! after the policy decision, and the host state `exec.identity` reports.
 //!
-//! This build has no outbound profile. A row that meets every condition is
-//! still refused, naming that, so a declaration is never run without network.
+//! This build has no outbound profile. A row that meets every condition, and
+//! whose executable matches its digest, is still refused, naming that, so a
+//! declaration is never run without network.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -113,11 +114,16 @@ pub(crate) fn check(
             "{UNHONOURED} the caller is anonymous, and network is opened only for a named caller"
         ));
     }
-    // Every condition holds. The outbound profile arrives in a later build;
-    // until then the row is refused rather than run without network.
-    Err(format!(
+    Ok(())
+}
+
+/// The refusal of a run that meets every condition and whose executable
+/// matches its digest. The outbound profile arrives in a later build; until
+/// then the row is refused rather than run without network.
+pub(crate) fn interim_refusal() -> String {
+    format!(
         "{UNHONOURED} the outbound profile is not in this build, so a registration that declares network is not run"
-    ))
+    )
 }
 
 fn shown(value: Option<&Value>) -> String {

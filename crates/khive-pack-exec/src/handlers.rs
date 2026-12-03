@@ -45,6 +45,10 @@ use crate::tree::{self, digest_hex, Change, TreeEntry};
 
 const MAX_RUN_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TOOL_BINARY_BYTES: u64 = MAX_RUN_INPUT_BYTES;
+
+#[cfg(unix)]
+#[path = "staging.rs"]
+pub(crate) mod staging;
 #[cfg(unix)]
 const OUTPUT_CLOSE_GRACE: Duration = Duration::from_millis(250);
 
@@ -1249,7 +1253,8 @@ async fn preflight(
     // ADR-181 Amendment 14 item 5 holds. They are read here, after the policy
     // refusal and before the binary is read, so a denied or asked run reads
     // none of them.
-    if network::declared(entity.properties.as_ref()) {
+    let networked = network::declared(entity.properties.as_ref());
+    if networked {
         network::check(
             cfg,
             entity.properties.as_ref(),
@@ -1267,6 +1272,27 @@ async fn preflight(
     if !(1..=maximum_digest_timeout).contains(&cfg.binary_digest_timeout_s) {
         return Err(format!(
             "binary_digest_timeout_s is outside the configured 1..={maximum_digest_timeout} second range"
+        ));
+    }
+    if networked {
+        #[cfg(unix)]
+        {
+            let executable =
+                networked_executable(cfg, receipt, &registered, &binary, &entity).await?;
+            // Until the outbound profile is built, a run that meets every
+            // condition and whose executable matches its digest is still
+            // refused, so no row carrying network runs (ADR-181 Amendment 14).
+            // The staging directory goes with `executable`.
+            receipt.refusal_detail = json!({
+                "executable": executable.path.to_string_lossy(),
+                "executable_digest": executable.digest,
+            });
+            return Err(network::interim_refusal());
+        }
+        #[cfg(not(unix))]
+        return Err(format!(
+            "{} this host cannot stage the executable of a networked run",
+            network::UNHONOURED
         ));
     }
     let budget = BinaryDigestBudget {
@@ -1362,6 +1388,48 @@ async fn preflight(
         scope,
         input_sizes,
     })
+}
+
+/// A networked row's executable (ADR-181 Amendment 14 item 1): a copy staged
+/// for this run, or the registered path on the root snapshot, digested under
+/// one budget and compared with the stored `executable_digest` before the tree
+/// is loaded. Every condition of item 5 holds when this runs, so the stored
+/// digest is well formed.
+#[cfg(unix)]
+async fn networked_executable(
+    cfg: &Resolved,
+    receipt: &mut Receipt,
+    registered: &str,
+    canonical: &Path,
+    entity: &khive_storage::Entity,
+) -> Result<staging::Executable, String> {
+    let stored = entity
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.get("executable_digest"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let timeout = Duration::from_secs(cfg.binary_digest_timeout_s);
+    match staging::prepare(cfg, &receipt.id, registered, canonical, timeout).await {
+        Ok(executable) if executable.digest == stored => Ok(executable),
+        Ok(executable) => {
+            receipt.refusal_detail = json!({
+                "stored_executable_digest": stored,
+                "executable_digest": executable.digest,
+            });
+            Err(format!(
+                "{} the executable {registered:?} does not match its executable_digest: the stored digest is {stored} and the bytes this run would execute have {}",
+                network::UNHONOURED,
+                executable.digest
+            ))
+        }
+        Err(staging::Refusal::Digest(error)) => {
+            receipt.refusal_code = error.kind.code();
+            receipt.refusal_detail = error.detail();
+            Err(error.to_string())
+        }
+        Err(staging::Refusal::Staging(reason)) => Err(format!("{} {reason}", network::UNHONOURED)),
+    }
 }
 
 /// The tool profile a run gets, or the reason it is refused. A tool with no
@@ -2394,7 +2462,7 @@ mod grant_pin_tests;
 #[path = "capture_run_tests.rs"]
 mod capture_run_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "network_tests.rs"]
 mod network_tests;
 

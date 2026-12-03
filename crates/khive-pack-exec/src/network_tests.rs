@@ -3,11 +3,13 @@
 //! `lo0` addresses and counts each reader's calls, and a probe counts digest
 //! reads of the registered file.
 //!
-//! This build has no outbound profile, so a run that meets every condition
-//! reaches the interim refusal. Each test that asserts it is named
-//! `..._reaches_the_interim_refusal`; the honoured-run build turns each into
-//! the honoured control.
+//! This build has no outbound profile, so a run that meets every condition,
+//! and whose staged executable matches its stored digest, reaches the interim
+//! refusal. Each test that asserts it calls `assert_interim`; the honoured-run
+//! build turns each into the honoured control. A second seam drives the
+//! staging of the executable (`staging_tests`).
 
+use super::staging::seams as staging_seams;
 use super::*;
 use crate::network::seams::{self, Seam};
 use crate::network::{INVALID, UNHONOURED};
@@ -26,6 +28,14 @@ const AGENT: &str = "agent:net";
 const TOOL: &str = "net-tool";
 const BUILD: &str = "26B118";
 const INTERIM: &str = "the outbound profile is not in this build";
+
+/// The registered file's bytes.
+const CONTENT: &[u8] = b"registered tool";
+
+/// The digest of `CONTENT`, the `executable_digest` a matching row stores.
+fn file_digest() -> String {
+    blake3::hash(CONTENT).to_hex().to_string()
+}
 
 fn digest() -> String {
     "0123456789abcdef".repeat(4)
@@ -60,6 +70,14 @@ fn identity(actor: &str) -> RequestIdentity {
     }
 }
 
+/// The code and the detail a recorded refusal carries.
+fn refusal_of(error: &RuntimeError) -> (String, Value) {
+    let RuntimeError::RefusedWithReceipt(refusal) = error.refusal_source() else {
+        panic!("a recorded refusal carries its receipt: {error:?}");
+    };
+    (refusal.code.to_string(), refusal.detail.clone())
+}
+
 struct Fixture {
     runtime: KhiveRuntime,
     registry: VerbRegistry,
@@ -67,6 +85,7 @@ struct Fixture {
     root: PathBuf,
     binary: PathBuf,
     seam: Arc<Seam>,
+    staging: Arc<staging_seams::Seam>,
     digests: Arc<AtomicUsize>,
 }
 
@@ -87,7 +106,7 @@ impl Fixture {
         let base = dir.path().canonicalize().unwrap();
         let root = base.join("exec-root");
         let binary = base.join("net-tool");
-        std::fs::write(&binary, b"registered tool").unwrap();
+        std::fs::write(&binary, CONTENT).unwrap();
         let runtime = KhiveRuntime::new(RuntimeConfig {
             db_path: None,
             exec: ExecSectionConfig {
@@ -109,6 +128,7 @@ impl Fixture {
         let seam = seams::install(root.clone());
         *seam.build.lock().unwrap() = Some(Ok(BUILD.into()));
         *seam.loopback.lock().unwrap() = Some(Ok(measured()));
+        let staging = staging_seams::install(root.clone());
         let digests = Arc::new(AtomicUsize::new(0));
         HASH_PROBE
             .lock()
@@ -121,6 +141,7 @@ impl Fixture {
             root,
             binary,
             seam,
+            staging,
             digests,
         }
     }
@@ -144,12 +165,16 @@ impl Fixture {
     }
 
     async fn register(&self, side_effect: &str) {
+        self.register_path(side_effect, &self.binary).await;
+    }
+
+    async fn register_path(&self, side_effect: &str, binary: &Path) {
         self.ok_as(
             Some(OWNER),
             "tool.register",
             json!({
                 "name": TOOL, "kind": "tool", "description": "networked tool",
-                "source": format!("exec:{}", self.binary.display()),
+                "source": format!("exec:{}", binary.display()),
                 "side_effect": side_effect, "trust": "first_party",
             }),
         )
@@ -221,19 +246,26 @@ impl Fixture {
     }
 
     async fn declare_outbound(&self) {
-        self.declare(Some(json!("outbound")), Some(json!(digest())))
+        self.declare(Some(json!("outbound")), Some(json!(file_digest())))
             .await;
+    }
+
+    /// exec.run by `caller` (anonymous when `None`) naming `actor`, the
+    /// refusal kept whole.
+    async fn refused(&self, caller: Option<&str>, actor: &str) -> RuntimeError {
+        self.registry
+            .dispatch_with_identity(
+                "exec.run",
+                json!({ "tree": "not-read-before-the-refusal", "tool": TOOL, "actor": actor }),
+                caller.map(identity),
+            )
+            .await
+            .expect_err("every run here is refused before the tree is read")
     }
 
     /// exec.run by `caller` (anonymous when `None`) naming `actor`.
     async fn run(&self, caller: Option<&str>, actor: &str) -> String {
-        self.call_as(
-            caller,
-            "exec.run",
-            json!({ "tree": "not-read-before-the-refusal", "tool": TOOL, "actor": actor }),
-        )
-        .await
-        .expect_err("every run here is refused before the tree is read")
+        self.refused(caller, actor).await.to_string()
     }
 
     /// The newest receipt naming `actor`.
@@ -255,6 +287,12 @@ impl Fixture {
         assert!(!error.contains("tree:"), "refused before the tree: {error}");
         assert_eq!(self.digests.load(SeqCst), 0, "no digest read: {error}");
         assert!(!self.root.exists(), "nothing materialized: {error}");
+        self.assert_denied_receipt(actor, prefix).await;
+    }
+
+    /// The newest receipt naming `actor` is denied with `prefix`, with no
+    /// sandbox and no output tree.
+    async fn assert_denied_receipt(&self, actor: &str, prefix: &str) {
         let receipt = self.receipt(actor).await;
         assert!(
             receipt["reason"]
@@ -265,6 +303,41 @@ impl Fixture {
         assert_eq!(receipt["denied"], true, "{receipt}");
         assert_eq!(receipt["sandbox"], Value::Null, "{receipt}");
         assert_eq!(receipt["tree_out"], Value::Null, "{receipt}");
+    }
+
+    /// The interim refusal of a run that met every condition: the registered
+    /// file was read once, its staged copy matched the stored digest, the
+    /// refusal names the copy and its digest, the tree was not read, and the
+    /// staging directory, the one thing made under the exec root, is gone.
+    async fn assert_interim(&self, error: &RuntimeError, actor: &str) {
+        let text = error.to_string();
+        assert!(text.contains(UNHONOURED), "{text}");
+        assert!(text.contains(INTERIM), "{text}");
+        assert!(!text.contains("tree:"), "refused before the tree: {text}");
+        assert_eq!(self.digests.load(SeqCst), 1, "one digest read: {text}");
+        let (_, detail) = refusal_of(error);
+        assert_eq!(detail["executable_digest"], file_digest(), "{detail}");
+        let root = self.root.to_string_lossy().into_owned();
+        assert!(
+            detail["executable"]
+                .as_str()
+                .is_some_and(|path| path.starts_with(&root) && path.ends_with(".stage/executable")),
+            "{detail}"
+        );
+        assert!(
+            self.root.is_dir(),
+            "the copy was staged under the exec root"
+        );
+        self.assert_root_empty();
+        self.assert_denied_receipt(actor, UNHONOURED).await;
+    }
+
+    /// Nothing is left under the exec root.
+    fn assert_root_empty(&self) {
+        let left: Vec<_> = std::fs::read_dir(&self.root)
+            .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "left under the exec root: {left:?}");
     }
 
     fn reads(&self) -> [usize; 3] {
@@ -287,11 +360,14 @@ async fn granted(network: ExecNetworkConfig) -> Fixture {
     f
 }
 
+/// A granted, named run on a listed build whose staged copy matches the
+/// stored digest still ends in the interim refusal, so placing the refusal
+/// after the staging opens no run.
 #[tokio::test]
 async fn a_granted_named_run_on_a_listed_build_reaches_the_interim_refusal() {
     let f = granted(on()).await;
-    let error = f.run(Some(AGENT), AGENT).await;
-    f.assert_refused(&error, AGENT, UNHONOURED, INTERIM).await;
+    let error = f.refused(Some(AGENT), AGENT).await;
+    f.assert_interim(&error, AGENT).await;
     assert_eq!(f.receipt(AGENT).await["decision"]["source"], "grant");
     assert_eq!(f.reads(), [1, 1, 1]);
 }
@@ -376,8 +452,8 @@ async fn the_build_and_the_loopback_addresses_are_refused_naming_what_was_read()
     for addresses in [measured(), measured()[..2].to_vec()] {
         let f = granted(on()).await;
         *f.seam.loopback.lock().unwrap() = Some(Ok(addresses));
-        let error = f.run(Some(AGENT), AGENT).await;
-        f.assert_refused(&error, AGENT, UNHONOURED, INTERIM).await;
+        let error = f.refused(Some(AGENT), AGENT).await;
+        f.assert_interim(&error, AGENT).await;
     }
 }
 
@@ -598,7 +674,7 @@ async fn of_two_failed_conditions_the_earlier_is_named() {
         build: BUILD,
         loopback: measured(),
         declared: json!("outbound"),
-        executable_digest: digest(),
+        executable_digest: file_digest(),
         via_policy: false,
         anonymous: false,
         expected: (UNHONOURED, INTERIM),
@@ -686,3 +762,6 @@ async fn of_two_failed_conditions_the_earlier_is_named() {
         f.assert_refused(&error, actor, prefix, names).await;
     }
 }
+
+#[path = "staging_tests.rs"]
+mod staging_tests;

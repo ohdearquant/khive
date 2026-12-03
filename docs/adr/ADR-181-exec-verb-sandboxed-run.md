@@ -1267,9 +1267,9 @@ Amendment 1 item 1 for one more property, on rows that carry `network` only. A h
 Amendment 13 as amended here. A registration that does not declare `network` is unaffected: its pin, its grants and its
 runs are unchanged byte for byte.
 
-Until the honoured run (the staged copy and the outbound template) is built, a run that meets every condition of
-Decision item 5 is refused with `network_unhonoured:` naming that the outbound profile is not in the build, so no row
-carrying `network` runs, with network or without it.
+Until the honoured run (the outbound template) is built, a run that meets every condition of Decision item 5 and whose
+staged copy matches its stored digest is refused with `network_unhonoured:` naming that the outbound profile is not in
+the build, so no row carrying `network` runs, with network or without it.
 
 ### Context
 
