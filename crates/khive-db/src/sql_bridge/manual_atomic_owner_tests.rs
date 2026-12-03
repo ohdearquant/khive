@@ -38,7 +38,14 @@ fn lock_state(path: &Path) -> LockState {
     };
     match fs4::FileExt::try_lock(&file) {
         Err(fs4::TryLockError::WouldBlock) => LockState::Held,
-        Ok(()) => LockState::Available,
+        Ok(()) => {
+            // Release the probe's own lock before closing the file. Other tests
+            // in this binary spawn child processes, and a child forked while
+            // this descriptor is open holds a copy of it until it execs, so
+            // closing alone can leave the lock held for the next probe.
+            let _ = fs4::FileExt::unlock(&file);
+            LockState::Available
+        }
         Err(_) => LockState::Unavailable,
     }
 }
