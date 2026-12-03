@@ -18,7 +18,7 @@ impl rmcp::ServerHandler for EofProbeServer {
         &self,
         _request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> impl Future<Output = Result<rmcp::model::CallToolResult, McpError>> + Send + '_ {
+    ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, McpError>> + Send + '_ {
         let started = self.started.clone();
         let cancelled = self.cancelled.clone();
         async move {
@@ -28,7 +28,7 @@ impl rmcp::ServerHandler for EofProbeServer {
             })
             .await;
             cancelled.notify_one();
-            Ok(rmcp::model::CallToolResult::success(Vec::new()))
+            Ok(rmcp::model::CallToolResult::success(Vec::new()).into())
         }
     }
 }
@@ -155,13 +155,13 @@ impl rmcp::ServerHandler for SlowProbeServer {
         &self,
         _request: rmcp::model::CallToolRequestParams,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> impl Future<Output = Result<rmcp::model::CallToolResult, McpError>> + Send + '_ {
+    ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, McpError>> + Send + '_ {
         let started = self.started.clone();
         let delay = self.delay;
         async move {
             started.notify_one();
             tokio::time::sleep(delay).await;
-            Ok(rmcp::model::CallToolResult::success(Vec::new()))
+            Ok(rmcp::model::CallToolResult::success(Vec::new()).into())
         }
     }
 }
@@ -506,7 +506,7 @@ impl rmcp::ServerHandler for OutOfOrderProbeServer {
         &self,
         _request: rmcp::model::CallToolRequestParams,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> impl Future<Output = Result<rmcp::model::CallToolResult, McpError>> + Send + '_ {
+    ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, McpError>> + Send + '_ {
         let first_admitted = self.first_admitted.clone();
         let calls = self.calls.clone();
         async move {
@@ -516,7 +516,7 @@ impl rmcp::ServerHandler for OutOfOrderProbeServer {
                 // the one whose TTL must govern when the session closes.
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }
-            Ok(rmcp::model::CallToolResult::success(Vec::new()))
+            Ok(rmcp::model::CallToolResult::success(Vec::new()).into())
         }
     }
 }

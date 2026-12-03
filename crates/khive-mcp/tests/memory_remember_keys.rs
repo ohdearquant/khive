@@ -18,7 +18,7 @@ use khive_runtime::daemon::{config_ids_compatible, first_config_mismatch_field};
 use khive_runtime::{KhiveRuntime, Namespace, RuntimeConfig};
 use khive_storage::{SqlStatement, SqlValue};
 use rmcp::{
-    model::{CallToolRequestParams, ClientInfo},
+    model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
 use serde_json::{json, Value};
@@ -287,8 +287,8 @@ fn receipt_identity_tracks_shared_credentials_and_every_key_reference() {
 struct MemoryClient;
 
 impl ClientHandler for MemoryClient {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 

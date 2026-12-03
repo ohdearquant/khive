@@ -5,7 +5,7 @@ use std::time::Duration;
 use khive_mcp::server::KhiveMcpServer;
 use khive_runtime::{KhiveRuntime, Namespace, RuntimeConfig};
 use rmcp::{
-    model::{CallToolRequestParams, ClientInfo},
+    model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
 use serde_json::{json, Value};
@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 struct AgendaClient;
 
 impl ClientHandler for AgendaClient {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 

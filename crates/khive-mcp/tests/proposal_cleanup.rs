@@ -7,7 +7,7 @@ use khive_pack_kg::KgPack;
 use khive_runtime::{KhiveRuntime, RuntimeConfig, VerbRegistryBuilder};
 use khive_storage::{SqlStatement, SqlValue};
 use rmcp::{
-    model::{CallToolRequestParams, ClientInfo},
+    model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
 use serde_json::{json, Value};
@@ -18,8 +18,8 @@ const TEST: &str = "proposal_cleanup_mcp_visibility_and_help";
 #[derive(Clone, Default)]
 struct Client;
 impl ClientHandler for Client {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 

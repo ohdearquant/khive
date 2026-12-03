@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use khive_mcp::server::KhiveMcpServer;
 use khive_runtime::{KhiveRuntime, Namespace, RuntimeConfig};
 use rmcp::{
-    model::{CallToolRequestParams, ClientInfo, ErrorCode},
+    model::{CallToolRequestParams, ClientConfig, ErrorCode},
     service::RunningService,
     ClientHandler, RoleClient, ServiceError, ServiceExt,
 };
@@ -19,8 +19,8 @@ mod parser_conformance;
 struct CorpusClient;
 
 impl ClientHandler for CorpusClient {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 

@@ -21,7 +21,7 @@ use khive_runtime::{
 use khive_runtime::{PresentationMode, VerbPresentationPolicy};
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{Implementation, ServerCapabilities, ServerInfo},
+    model::{Implementation, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
 };
 use serde_json::{json, Value};
@@ -735,7 +735,7 @@ impl ServerHandler for KhiveMcpServer {
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, McpError> {
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
         let is_request_tool = request.name == "request";
         // The router turns parameter-deserialization failures into tool errors.
         // Plan isolation requires the JSON-RPC invalid_params response instead.
@@ -753,14 +753,16 @@ impl ServerHandler for KhiveMcpServer {
             }
         }
         let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let mut result = Self::tool_router().call(context).await?;
+        let mut response = Self::tool_router().call(context).await?;
         if is_request_tool {
-            mark_all_failed_request_result(&mut result);
+            if let rmcp::model::CallToolResponse::Complete(result) = &mut response {
+                mark_all_failed_request_result(result);
+            }
         }
-        Ok(result)
+        Ok(response)
     }
 
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let loaded_names = self.registry.pack_names();
         let loaded = loaded_names.join(", ");
         // Linked minus loaded: the packs `--pack`/`KHIVE_PACKS` could still
@@ -772,7 +774,7 @@ impl ServerHandler for KhiveMcpServer {
             .collect::<Vec<_>>()
             .join(", ");
         let instructions = build_instructions(&loaded, &unloaded);
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),
@@ -848,11 +850,7 @@ impl ServerHandler for KhiveMcpServer {
                 )));
             }
         }
-        Ok(rmcp::model::ListToolsResult {
-            tools,
-            meta: None,
-            next_cursor: None,
-        })
+        Ok(rmcp::model::ListToolsResult::with_all_items(tools))
     }
 }
 
