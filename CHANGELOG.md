@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kkernel sync` reports `entities_without_vectors` and names `kkernel reindex --stale-only` on
   stderr when any entity has no vector; `kkernel sync --embed` runs that reindex on the rebuilt
   database and prints its report as a second JSON line.
+- `khive_vcs::sync` exposes `run_sync_with_engines` for an explicit model selection
+  and `PreviousTarget` for the prior database's read status (#6702).
 - A bulk `create(items=[...])` answers `vectors_pending` with the count of created rows the
   configured engines would embed and the command that embeds them; absent when there are none.
 - `kkernel engine retire` removes what an embedding engine left in the store after it was dropped
@@ -184,6 +186,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `kkernel sync` selects models from `--config`, `KHIVE_CONFIG`, or config-file discovery,
+  in that order. Invalid selected configuration fails before writes, including a file found
+  by discovery. Sync carries verified entity vectors without inference and retires the old
+  derived ANN state before publishing its replacement. The report adds `vectors_carried`,
+  `vectors_embedded`, `vectors_missing`, and `previous_target` (#6702).
 - The MCP server and the computer bridge use rmcp 3.12.1. The two advisory exceptions kept for rmcp 2.2
   (RUSTSEC-2026-0457 and RUSTSEC-2026-0462) are removed, as both are fixed from rmcp 3.9. A `tools/list` reply
   carries `resultType: "complete"` to a client on protocol version 2026-07-28, and the bridge's HTTP client
@@ -249,6 +256,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust crates)
 
+- `khive_vcs::sync::SyncReport` gains four public fields and becomes `#[non_exhaustive]`.
+  External Rust callers can read its fields. Struct literals fail to compile outside
+  `khive-vcs`, and external struct patterns require `..` (#6702).
 - `khive_types::event::EventKind` adds `ToolSourceCorrected`, `ToolRegistrationRestored` and
   `ToolCalled`, and `khive_types::event::EventPayload` adds
   `ToolSourceCorrected(ToolSourceCorrectedPayload)`,

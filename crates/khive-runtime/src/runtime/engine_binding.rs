@@ -3,6 +3,34 @@
 use super::*;
 
 impl KhiveRuntime {
+    /// Inspect registered document preparation without initializing its provider.
+    #[doc(hidden)]
+    pub fn audited_document_model(
+        &self,
+        name: &str,
+    ) -> RuntimeResult<Option<crate::retrieval::AuditedDocumentModel>> {
+        let Some(model) = parse_embedding_model_alias(name) else {
+            return Ok(None);
+        };
+        let registry = self
+            .embedder_registry
+            .read()
+            .map_err(|_| RuntimeError::Internal("embedder registry lock poisoned".into()))?;
+        Ok(registry
+            .get_entry(&model.to_string())
+            .filter(|entry| entry.has_audited_document_preparation())
+            .map(|_| crate::retrieval::AuditedDocumentModel { model }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn embedder_has_cached_service(&self, name: &str) -> bool {
+        self.embedder_registry
+            .read()
+            .unwrap()
+            .get_entry(name)
+            .is_some_and(|entry| entry.cached_service().is_some())
+    }
+
     /// Return the name of the default embedding model (empty string if none configured).
     pub fn default_embedder_name(&self) -> &str {
         self.default_embedder_name.as_ref()

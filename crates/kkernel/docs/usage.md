@@ -700,11 +700,17 @@ kkernel sync --repo . --db ~/.khive/working.db --namespace local
 ```
 
 Reads `.khive/kg/{entities,edges}.ndjson`, builds a queryable SQLite DB in a
-unique sibling file, and renames it over the target after checkpointing. Close
-all SQLite clients using the target first. Sync refuses existing `-wal` or
+private sibling staging directory, and renames it over the target after
+checkpointing and closing the staging writer.
+
+Close all SQLite clients using the target first. Sync refuses existing `-wal` or
 `-shm` sidecars and serializes concurrent sync calls with a sibling lock file.
-Errors before the rename leave the previous database intact. Consumed by the
-deno CLI's `khive kg sync`.
+Errors before the rename leave the previous database intact.
+The Deno CLI's `khive kg sync` calls this command.
+
+Sync can carry forward verified entity vectors from the old DB and runs no
+embedding inference. It selects models from `--config`, then `KHIVE_CONFIG`,
+then the usual config-file discovery. See the [sync report and behavior](../../khive-vcs/docs/api/sync.md).
 
 ---
 

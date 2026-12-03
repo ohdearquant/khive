@@ -385,6 +385,8 @@ Amendments whose own status reads Proposed. Each needs the sign-off described un
 
 Amendments to accepted records:
 
+- [ADR-020 incremental entity vectors][sv6702] (2026-11-28)
+  proposes carrying verified vectors across sync and refreshing stale entity vectors.
 - [ADR-016 Amendment 4](ADR-016-request-dsl.md#amendment-4-2026-12-02-optional-pack-index-discovery-catalog) (2026-12-02): proposed opt-in `--catalog-verbosity index`, one row per pack with its verb count and a `verbs(pack=...)` pointer, so discovery text grows with packs rather than verbs; `full` stays the default and byte-identical (#7130).
 - [ADR-014 Amendment 8](ADR-014-curation-operations.md#amendment-8-edge-property-updates-merge-at-the-top-level-6243) (2026-10-28): proposed top-level merge of an edge `update`'s `properties` into the stored metadata on the direct and prepared atomic paths, with the rule entity and note updates use; a `null` value is stored as `null` (#6243).
 - [ADR-015 amendment: live entity list indexes](ADR-015-schema-migrations.md#proposed-amendment-live-entity-list-indexes-2026-10-04) (2026-10-04): proposed V50 live entity namespace/order and namespace/type/order indexes, bounded eligible first-page plans, and one unforced retry for a missing index (#3689).
@@ -495,3 +497,4 @@ need returns as a new proposal against the current code.
 [adr182-issue-parts]: ADR-182-git-dev-loop-verbs.md#amendment-29-2026-12-02-reading-a-long-discussion-in-parts
 [6805-passages]: ADR-051-section-embeddings-hybrid-compose.md#amendment-4-2026-11-28-long-atom-passages
 [width]: ADR-031-multi-engine-retrieval.md#amendment-6-2026-11-28-output-width-for-a-configured-embedding-engine
+[sv6702]: ADR-020-git-native-kg-implementation.md#amendment-2026-11-28-preserving-verified-entity-vectors-across-sync

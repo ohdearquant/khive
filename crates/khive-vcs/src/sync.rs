@@ -13,8 +13,10 @@ use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
+use khive_runtime::engine_config::EngineConfig;
 use khive_runtime::pack::{PackRegistry, VerbRegistryBuilder};
 use khive_runtime::portability::{ExportedEdge, ExportedEntity, KgArchive};
+use khive_runtime::retrieval::EntityVectorSnapshot;
 use khive_runtime::{entity_fts_document, KhiveRuntime, RuntimeConfig};
 use khive_storage::entity::EntityAlias;
 use khive_storage::types::Edge;
@@ -22,6 +24,13 @@ use khive_storage::LinkId;
 use khive_types::{EdgeRelation, Pack};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
+
+#[path = "sync_vectors.rs"]
+mod sync_vectors;
+
+#[cfg(test)]
+#[path = "sync_vector_tests.rs"]
+mod sync_vector_tests;
 
 use crate::error::VcsError;
 use crate::hash::snapshot_id_for_archive;
@@ -243,15 +252,77 @@ fn parse_ts_micros(s: Option<&str>, fallback: chrono::DateTime<Utc>) -> Result<i
 }
 
 /// Summary of a completed sync run.
+///
+/// Downstream callers can read the public fields and match with `..`.
+///
+/// ```
+/// use khive_vcs::sync::SyncReport;
+///
+/// fn vector_counts(report: &SyncReport) -> (usize, usize) {
+///     let SyncReport { vectors_missing, .. } = report;
+///     (report.vectors_carried, *vectors_missing)
+/// }
+/// ```
+///
+/// The compiler rejects downstream struct literals even when they supply every field.
+///
+/// ```compile_fail,E0639
+/// use khive_vcs::sync::{PreviousTarget, SyncReport};
+///
+/// let _ = SyncReport {
+///     entities: 0,
+///     edges: 0,
+///     db_path: String::new(),
+///     vectors_carried: 0,
+///     vectors_embedded: 0,
+///     vectors_missing: 0,
+///     entities_without_vectors: 0,
+///     previous_target: PreviousTarget::Absent,
+/// };
+/// ```
+///
+/// Downstream exhaustive struct patterns also fail to compile.
+///
+/// ```compile_fail,E0638
+/// use khive_vcs::sync::SyncReport;
+///
+/// fn unpack(report: SyncReport) {
+///     let SyncReport {
+///         entities: _,
+///         edges: _,
+///         db_path: _,
+///         vectors_carried: _,
+///         vectors_embedded: _,
+///         vectors_missing: _,
+///         entities_without_vectors: _,
+///         previous_target: _,
+///     } = report;
+/// }
+/// ```
 #[derive(Debug, Serialize)]
+#[non_exhaustive]
 pub struct SyncReport {
     pub entities: usize,
     pub edges: usize,
-    /// Entities written without a vector. Sync embeds nothing, so this is
-    /// every entity: vector search does not find them until `kkernel reindex
-    /// --stale-only` (or `kkernel sync --embed`) gives them vectors.
+    /// Imported entities left without a vector for any selected model. Sync
+    /// embeds nothing; it only carries verified vectors from the previous
+    /// target. Vector search does not find these entities until `kkernel
+    /// reindex --stale-only` (or `kkernel sync --embed`) gives them vectors.
     pub entities_without_vectors: usize,
     pub db_path: String,
+    pub vectors_carried: usize,
+    pub vectors_embedded: usize,
+    pub vectors_missing: usize,
+    pub previous_target: PreviousTarget,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PreviousTarget {
+    Absent,
+    Readable,
+    Unavailable { reason: String },
 }
 
 // ── F201: Remote archive fetch ────────────────────────────────────────────────
@@ -1420,7 +1491,7 @@ fn degrade_unknown_local_snapshot_kinds(entities: &mut [NdjsonEntity]) -> Result
 /// The target must be closed by all SQLite clients. Sync serializes other sync
 /// calls with a sibling lock file and refuses any existing target `-wal` or
 /// `-shm` sidecar rather than pairing old WAL frames with a new main file.
-/// It builds in a unique sibling file and renames only after checkpointing;
+/// It builds in a unique sibling staging directory and renames after checkpointing;
 /// errors before that rename leave the previous database intact. A later
 /// verification error means the replacement may already be visible.
 ///
@@ -1429,6 +1500,16 @@ fn degrade_unknown_local_snapshot_kinds(entities: &mut [NdjsonEntity]) -> Result
 /// Returns a [`SyncReport`] on success, or an error if NDJSON parsing or SQLite
 /// upserts fail.
 pub async fn run_sync(repo_root: &Path, db_path: &Path, namespace: &str) -> Result<SyncReport> {
+    run_sync_with_engines(repo_root, db_path, namespace, Vec::new()).await
+}
+
+/// Replace an offline graph snapshot, carrying only vectors verified for the selected engines.
+pub async fn run_sync_with_engines(
+    repo_root: &Path,
+    db_path: &Path,
+    namespace: &str,
+    engines: Vec<EngineConfig>,
+) -> Result<SyncReport> {
     let entities_path = repo_root.join(".khive/kg/entities.ndjson");
     let edges_path = repo_root.join(".khive/kg/edges.ndjson");
 
@@ -1459,39 +1540,54 @@ pub async fn run_sync(repo_root: &Path, db_path: &Path, namespace: &str) -> Resu
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let _target_lock = lock_sync_target(db_path)?;
     refuse_target_sidecars(db_path)?;
-    let tmp_db = SyncTempDb::new(parent)?;
-    let tmp_path = tmp_db.path().to_path_buf();
+    let (mut prior, mut previous_target) = sync_vectors::open_prior(db_path);
+    let mut stage =
+        stage_graph(parent, namespace, &engines, &entity_records, &edge_records).await?;
+    if let Some(source) = prior.as_mut() {
+        match sync_vectors::carry_verified(source, &stage.runtime, namespace).await {
+            Ok(()) => {}
+            Err(sync_vectors::CarryError::Prior(error)) => {
+                previous_target = sync_vectors::unavailable(&error);
+                drop(prior.take());
+                if let Err(cleanup) = discard_sync_stage(stage.runtime, stage.tmp_db).await {
+                    return Err(keep_staging_error(error, Err(cleanup)))
+                        .context("discarding partial vector carry");
+                }
+                stage = stage_graph(parent, namespace, &engines, &entity_records, &edge_records)
+                    .await?;
+            }
+            Err(sync_vectors::CarryError::Stage(error)) => {
+                return Err(keep_staging_error(
+                    error,
+                    discard_sync_stage(stage.runtime, stage.tmp_db).await,
+                ));
+            }
+        }
+    }
+    drop(prior);
+    let StagedGraph {
+        runtime,
+        tmp_db,
+        entities,
+        edges,
+    } = stage;
+    let models = sync_vectors::model_keys(&runtime);
 
-    // Build the runtime against the tmp file. Vector embedding is disabled
-    // because sync runs without an embedding model loaded — vectors are
-    // computed lazily on access via the MCP server if needed.
-    let ns = khive_types::Namespace::parse(namespace)
-        .map_err(|e| anyhow!("invalid namespace {namespace:?}: {e}"))?;
-    let config = RuntimeConfig {
-        db_path: Some(tmp_path.clone()),
-        default_namespace: ns,
-        embedding_model: None,
-        ..RuntimeConfig::default()
-    };
-    let runtime = KhiveRuntime::new(config)
-        .with_context(|| format!("building runtime for {}", tmp_path.display()))?;
-
-    let entity_count = upsert_entities(&runtime, namespace, entity_records).await?;
-    let edge_count = upsert_edges(&runtime, namespace, edge_records).await?;
-
-    // Checkpoint the WAL so all committed writes land in the main DB file.
-    // Without this, `rename(tmp, target)` moves only the main file and leaves
-    // the -wal alongside it; opening `target` later would see only the data
-    // through the last auto-checkpoint (every 4000 pages). For small graphs no
-    // auto-checkpoint fires, so the data would silently disappear.
-    checkpoint_wal(&runtime)
+    // Checkpoint before renaming the main file. The sidecars belong to the sibling.
+    if let Err(error) = checkpoint_wal(&runtime)
         .await
-        .context("checkpoint WAL before rename")?;
-
-    // Drop the runtime so SQLite releases its file handles before rename.
-    drop(runtime);
-
-    let temp_wal = with_extension_suffix(&tmp_path, "-wal");
+        .context("checkpoint WAL before rename")
+    {
+        return Err(keep_staging_error(
+            error,
+            discard_sync_stage(runtime, tmp_db).await,
+        ));
+    }
+    if let Err(error) = close_sync_runtime(runtime).await {
+        return Err(keep_staging_error(error, tmp_db.discard()));
+    }
+    let tmp_path = tmp_db.path();
+    let temp_wal = with_extension_suffix(tmp_path, "-wal");
     match fs::metadata(&temp_wal) {
         Ok(metadata) if metadata.len() > 0 => bail!(
             "sync temp database still has uncheckpointed WAL frames in {}",
@@ -1502,15 +1598,102 @@ pub async fn run_sync(repo_root: &Path, db_path: &Path, namespace: &str) -> Resu
         Err(e) => return Err(e).with_context(|| format!("checking {}", temp_wal.display())),
     }
     refuse_target_sidecars(db_path)?;
-    fs::rename(&tmp_path, db_path)
-        .with_context(|| format!("renaming {} -> {}", tmp_path.display(), db_path.display()))?;
-    verify_replaced_db(db_path, entity_count, edge_count)?;
+    sync_vectors::publish_without_old_ann(parent, tmp_path, db_path)?;
+    tmp_db
+        .discard()
+        .context("sync stage cleanup failed after rename; replacement may be visible")?;
+    let postpublication = || -> Result<_> {
+        let published = EntityVectorSnapshot::open(db_path)?;
+        let (found_entities, found_edges) = published.graph_counts()?;
+        if (found_entities, found_edges) != (entities, edges) {
+            bail!(
+                "replaced database has {found_entities} entities and {found_edges} edges, expected {entities} and {edges}"
+            );
+        }
+        let (vectors_carried, entities_with_vectors) = published.counts(namespace, &models)?;
+        // Validation requires a non-blank canonical name on every imported entity.
+        // Every imported entity is therefore embeddable, even with zero selected models.
+        let eligible = entities
+            .checked_mul(models.len())
+            .context("eligible vector count overflow")?;
+        let vectors_missing = eligible
+            .checked_sub(vectors_carried)
+            .context("published vector count exceeds eligible bindings")?;
+        let entities_without_vectors = entities
+            .checked_sub(entities_with_vectors)
+            .context("published vector entity count exceeds imported entities")?;
+        Ok(SyncReport {
+            entities,
+            edges,
+            entities_without_vectors,
+            db_path: db_path.to_string_lossy().into_owned(),
+            vectors_carried,
+            vectors_embedded: 0,
+            vectors_missing,
+            previous_target,
+        })
+    };
+    postpublication().context("sync verification failed after rename; replacement may be visible")
+}
 
-    Ok(SyncReport {
-        entities: entity_count,
-        edges: edge_count,
-        entities_without_vectors: entity_count,
-        db_path: db_path.to_string_lossy().into_owned(),
+struct StagedGraph {
+    runtime: KhiveRuntime,
+    tmp_db: SyncTempDb,
+    entities: usize,
+    edges: usize,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static SYNC_STAGE_SETUP_SQL: &'static str;
+}
+
+async fn stage_graph(
+    parent: &Path,
+    namespace: &str,
+    engines: &[EngineConfig],
+    entity_records: &[NdjsonEntity],
+    edge_records: &[NdjsonEdge],
+) -> Result<StagedGraph> {
+    let tmp_db = SyncTempDb::new(parent)?;
+    let default_namespace = khive_types::Namespace::parse(namespace)
+        .map_err(|error| anyhow!("invalid namespace {namespace:?}: {error}"))?;
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: Some(tmp_db.path().to_path_buf()),
+        default_namespace,
+        engines: Some(engines.to_vec()),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .with_context(|| format!("building runtime for {}", tmp_db.path().display()))?;
+    let writes = async {
+        #[cfg(test)]
+        if let Ok(script) = SYNC_STAGE_SETUP_SQL.try_with(|script| *script) {
+            runtime
+                .sql()
+                .writer()
+                .await?
+                .execute_script(script.into())
+                .await?;
+        }
+        let entities = upsert_entities(&runtime, namespace, entity_records).await?;
+        let edges = upsert_edges(&runtime, namespace, edge_records).await?;
+        Ok((entities, edges))
+    }
+    .await;
+    let (entities, edges) = match writes {
+        Ok(counts) => counts,
+        Err(error) => {
+            return Err(keep_staging_error(
+                error,
+                discard_sync_stage(runtime, tmp_db).await,
+            ));
+        }
+    };
+    Ok(StagedGraph {
+        runtime,
+        tmp_db,
+        entities,
+        edges,
     })
 }
 
@@ -1548,58 +1731,38 @@ fn refuse_target_sidecars(db_path: &Path) -> Result<()> {
 
 /// A unique same-directory SQLite build. Its guard removes the main file and
 /// both SQLite sidecars on every failure path, including an upsert error.
-struct SyncTempDb(tempfile::TempPath);
+struct SyncTempDb {
+    path: tempfile::TempPath,
+    directory: tempfile::TempDir,
+}
 
 impl SyncTempDb {
     fn new(parent: &Path) -> Result<Self> {
-        let file = tempfile::Builder::new()
+        // Keep companion files under the same private allocation as the database.
+        // The directory lives beside the target, so publication remains one rename.
+        let directory = tempfile::Builder::new()
             .prefix(".khive-sync-")
-            .tempfile_in(parent)
+            .tempdir_in(parent)
             .with_context(|| format!("creating sync temp database in {}", parent.display()))?;
-        Ok(Self(file.into_temp_path()))
+        // Preserve the private file mode when the database leaves the directory.
+        let path = tempfile::Builder::new()
+            .prefix("graph-")
+            .tempfile_in(directory.path())
+            .context("creating private sync database file")?
+            .into_temp_path();
+        Ok(Self { path, directory })
     }
 
     fn path(&self) -> &Path {
-        self.0.as_ref()
+        self.path.as_ref()
     }
-}
 
-impl Drop for SyncTempDb {
-    fn drop(&mut self) {
-        for suffix in ["-wal", "-shm"] {
-            let _ = fs::remove_file(with_extension_suffix(self.path(), suffix));
-        }
-        // TempPath's own Drop removes the main file if it was not renamed.
+    fn discard(self) -> Result<()> {
+        let directory = self.directory.path().to_path_buf();
+        self.directory
+            .close()
+            .with_context(|| format!("removing {}", directory.display()))
     }
-}
-
-fn verify_replaced_db(
-    db_path: &Path,
-    expected_entities: usize,
-    expected_edges: usize,
-) -> Result<()> {
-    let db = rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("reopening replaced database {}", db_path.display()))?;
-    for (table, expected) in [
-        ("entities", expected_entities),
-        ("graph_edges", expected_edges),
-    ] {
-        let actual: i64 = db
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                row.get(0)
-            })
-            .with_context(|| format!("verifying {table} count in {}", db_path.display()))?;
-        if actual != i64::try_from(expected).context("sync count exceeds i64")? {
-            bail!(
-                "replaced database {} has {actual} {table}, expected {expected}",
-                db_path.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 fn with_extension_suffix(p: &Path, suffix: &str) -> PathBuf {
@@ -1818,6 +1981,33 @@ async fn checkpoint_wal(runtime: &KhiveRuntime) -> Result<()> {
     Ok(())
 }
 
+async fn close_sync_runtime(runtime: KhiveRuntime) -> Result<()> {
+    let writer = runtime.backend().pool().take_writer_task_join();
+    drop(runtime);
+    if let Some(writer) = writer {
+        writer.await.context("closing sync SQLite writer")?;
+    }
+    Ok(())
+}
+
+async fn discard_sync_stage(runtime: KhiveRuntime, tmp_db: SyncTempDb) -> Result<()> {
+    let closed = close_sync_runtime(runtime).await;
+    let discarded = tmp_db.discard();
+    match closed {
+        Ok(()) => discarded,
+        Err(error) => Err(keep_staging_error(error, discarded)),
+    }
+}
+
+fn keep_staging_error(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup_error) => {
+            error.context(format!("sync stage cleanup also failed: {cleanup_error:#}"))
+        }
+    }
+}
+
 // Number of rows committed per SQLite transaction during bulk sync.
 // 10_000 keeps WAL growth per chunk below ~40 MiB at an average 4 KiB entity,
 // while amortising transaction overhead across many rows.
@@ -1831,7 +2021,7 @@ const SYNC_CHUNK_SIZE: usize = 5;
 async fn upsert_entities(
     runtime: &KhiveRuntime,
     namespace: &str,
-    records: Vec<NdjsonEntity>,
+    records: &[NdjsonEntity],
 ) -> Result<usize> {
     let ns = khive_types::Namespace::parse(namespace)
         .map_err(|e| anyhow!("invalid namespace {namespace:?}: {e}"))?;
@@ -1930,7 +2120,7 @@ async fn upsert_entities(
 async fn upsert_edges(
     runtime: &KhiveRuntime,
     namespace: &str,
-    records: Vec<NdjsonEdge>,
+    records: &[NdjsonEdge],
 ) -> Result<usize> {
     let ns = khive_types::Namespace::parse(namespace)
         .map_err(|e| anyhow!("invalid namespace {namespace:?}: {e}"))?;
@@ -2108,9 +2298,7 @@ async fn issue2673_sync_upserts_advance_destination_entity_version() {
             updated_at: None,
         };
         assert_eq!(
-            upsert_entities(&runtime, "local", vec![record])
-                .await
-                .unwrap(),
+            upsert_entities(&runtime, "local", &[record]).await.unwrap(),
             1
         );
         assert_eq!(
@@ -2141,7 +2329,7 @@ async fn direct_entity_upsert_refuses_reserved_properties_before_storage() {
         created_at: None,
         updated_at: None,
     };
-    let error = upsert_entities(&runtime, "local", vec![record])
+    let error = upsert_entities(&runtime, "local", &[record])
         .await
         .expect_err("direct sync writer must refuse the reserved property");
     assert!(error.to_string().contains("khive:secret_gate"), "{error}");

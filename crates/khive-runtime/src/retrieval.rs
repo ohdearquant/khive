@@ -33,8 +33,12 @@ pub use khive_retrieval::{
     HybridSearchOutcome, RankScoreKind, SearchHit, SearchSignals, SearchSource,
 };
 
+mod document_proof;
 mod search_profile;
 mod single_engine;
+
+#[doc(hidden)]
+pub use document_proof::{AuditedDocumentModel, EntityVectorSnapshot};
 
 impl KhiveRuntime {
     /// Current shared search-profile call, if the task is in a profile scope.

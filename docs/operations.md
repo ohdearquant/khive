@@ -216,9 +216,14 @@ kkernel kg fetch upstream --url https://github.com/org/kg-data.git --ref main \
 fragment but are different commands: `kkernel sync --repo . --db <path> [--namespace local]`
 rebuilds a **local** SQLite DB from the repo's own tracked `.khive/kg/*.ndjson` (no remote, no
 pin), atomically, via a `.tmp` file and rename, checkpointing the WAL first so no committed rows
-are left behind by the rename (`khive-vcs/src/sync.rs:822-882`). It writes no vectors: the report's
-`entities_without_vectors` counts the entities vector search cannot find yet, and stderr names
-`kkernel reindex --stale-only` for them. `--embed` runs that reindex (entities and notes, no
+are left behind by the rename (`khive-vcs/src/sync.rs:822-882`). It runs no inference: for the
+engines the config selects (`--config`, `KHIVE_CONFIG`, then config discovery anchored at the
+`--db` path) it carries an entity's vector from the previous target only when the namespace, model and
+prepared-input fingerprint still match the imported entity. The report's `vectors_carried` and
+`vectors_missing` count entity and model pairs carried and still due, and `previous_target` says
+whether the old target was absent, readable or unavailable (unavailable carries nothing and gives
+the reason). `entities_without_vectors` counts the entities vector search cannot find yet, and
+stderr names `kkernel reindex --stale-only` for them. `--embed` runs that reindex (entities and notes, no
 knowledge pass) on the rebuilt database after the rename and prints its report as a second JSON
 line. `kg fetch`/`kg sync` instead
 populate a **remote cache directory** with pin verification; it does not touch any SQLite file by
