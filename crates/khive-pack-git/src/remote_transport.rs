@@ -707,12 +707,29 @@ pub(crate) async fn push_native(
         .map_err(RemoteError::from)
 }
 
-/// The status row a caller may read (ADR-182 Amendment 26): every occurrence of the call's
-/// credential removed, then the userinfo of every URL in the row.
+/// Longest status row a caller reads, in Unicode scalar values (ADR-182 Amendment 26).
+pub(crate) const STATUS_LINE_LIMIT: usize = 1000;
+
+/// The status row a caller may read (ADR-182 Amendment 26). The row is text the remote wrote and
+/// it reaches a reply a model may read, so it first loses the characters Amendment 15 removes
+/// from platform text: controls other than the row's own tabs, format characters, and the line
+/// and paragraph separators. Then every occurrence of the call's credential is removed, then the
+/// userinfo of every URL in the row, and the result is cut at [`STATUS_LINE_LIMIT`] scalar values
+/// with a visible mark. Cleaning comes first, so a hidden character placed inside the credential
+/// cannot keep it whole.
+///
+/// A URL's authority ends at the first `/` or whitespace after its `://`, as RFC 3986 reads it,
+/// which allows no `/` in a userinfo. A userinfo that holds an unencoded `/` is therefore cut at
+/// that slash: the text before the slash reads as the host and is kept, and the `@` after it
+/// reads as part of the path. Only the call's own credential is removed from such a URL.
 pub(crate) fn strip_status_line(line: &str, token: Option<&str>) -> String {
+    let line: String = line
+        .chars()
+        .filter(|&c| c == '\t' || !crate::remote_handlers::hidden(c))
+        .collect();
     let line = match token.filter(|token| !token.is_empty()) {
         Some(token) => line.replace(token, ""),
-        None => line.to_string(),
+        None => line,
     };
     let mut out = String::with_capacity(line.len());
     let mut rest = line.as_str();
@@ -732,6 +749,10 @@ pub(crate) fn strip_status_line(line: &str, token: Option<&str>) -> String {
         rest = &tail[end..];
     }
     out.push_str(rest);
+    if let Some((cut, _)) = out.char_indices().nth(STATUS_LINE_LIMIT) {
+        out.truncate(cut);
+        out.push_str(&format!(" [cut at {STATUS_LINE_LIMIT} characters]"));
+    }
     out
 }
 

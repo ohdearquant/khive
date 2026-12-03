@@ -236,17 +236,21 @@ fn stored(receipt: &Receipt) -> String {
     receipt.to_value().to_string()
 }
 
+/// The reply text of a refused push, without the error kind's display prefix.
+async fn refused_push(f: &Fixture) -> String {
+    match f.call(&f.actor, "git.push", f.push()).await.unwrap_err() {
+        RuntimeError::InvalidInput(message) => message,
+        other => panic!("{other}"),
+    }
+}
+
 #[tokio::test]
 async fn remote_push_rejected_at_the_destination_names_the_case_and_its_line() {
     let f = Fixture::new(true, None).await;
     let local = git(&f.repo, &["for-each-ref"]);
     // The remote moves after the preflight read, so the lease makes the push's own row `!`.
     f.remote.state.lock().unwrap().remote_race = Some(f.middle.clone());
-    let error = f
-        .call(&f.actor, "git.push", f.push())
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = refused_push(&f).await;
     let receipt = f.last(&f.actor).await;
     assert!(
         error.starts_with(&format!("remote_refused; receipt_id={}: ", receipt.id)),
@@ -275,11 +279,7 @@ async fn remote_push_finding_the_candidate_already_there_names_the_case_alone() 
     let local = git(&f.repo, &["for-each-ref"]);
     // The remote reaches the candidate after the preflight read: the push's row is `=`.
     f.remote.state.lock().unwrap().remote_race = Some(f.head.clone());
-    let error = f
-        .call(&f.actor, "git.push", f.push())
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = refused_push(&f).await;
     let receipt = f.last(&f.actor).await;
     let detail: Value = serde_json::from_str(
         error
@@ -294,6 +294,74 @@ async fn remote_push_finding_the_candidate_already_there_names_the_case_alone() 
     assert_eq!(git(&f.repo, &["for-each-ref"]), local);
 }
 
+/// Every tracing event and span emitted on this thread, each rendered with all of its fields.
+struct LogCapture(Arc<Mutex<Vec<String>>>);
+
+struct LogFields(String);
+
+impl tracing::field::Visit for LogFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
+
+impl LogCapture {
+    fn keep(&self, mut fields: LogFields, record: impl FnOnce(&mut LogFields)) {
+        record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        self.keep(LogFields(span.metadata().name().into()), |f| span.record(f));
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        self.keep(LogFields(String::new()), |f| values.record(f));
+    }
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.keep(LogFields(event.metadata().target().into()), |f| {
+            event.record(f)
+        });
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Every stored event row of the namespace, rendered whole.
+async fn stored_events(f: &Fixture) -> Vec<String> {
+    let token = f
+        .rt
+        .authorize(khive_runtime::Namespace::local())
+        .expect("authorize local");
+    f.rt.events(&token)
+        .expect("events store")
+        .query_events(
+            khive_storage::event::EventFilter::default(),
+            khive_storage::types::PageRequest {
+                offset: 0,
+                limit: 200,
+            },
+        )
+        .await
+        .expect("query events")
+        .items
+        .iter()
+        .map(|event| format!("{event:?}"))
+        .collect()
+}
+
 #[tokio::test]
 async fn remote_push_rejection_line_keeps_the_reason_and_loses_both_credentials() {
     let f = Fixture::new(true, None).await;
@@ -302,11 +370,28 @@ async fn remote_push_rejection_line_keeps_the_reason_and_loses_both_credentials(
     f.remote.state.lock().unwrap().push_rejection = Some(format!(
         "!\trefs/heads/work:refs/heads/work\t[remote rejected] ({reason}; https://x-access-token:{SECRET}@github.com/fixture/project.git {SECRET})"
     ));
-    let error = f
-        .call(&f.actor, "git.push", f.push())
-        .await
-        .unwrap_err()
-        .to_string();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let capture = tracing::subscriber::set_default(LogCapture(Arc::clone(&logs)));
+    let error = refused_push(&f).await;
+    drop(capture);
+    let logs = logs.lock().unwrap().clone();
+    // The capture saw this dispatch: the gate's own line names the verb.
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("gate.check") && line.contains("git.push")),
+        "{logs:?}"
+    );
+    for line in &logs {
+        assert!(!line.contains(reason) && !line.contains(SECRET), "{line}");
+    }
+    let events = stored_events(&f).await;
+    assert!(
+        events.iter().any(|event| event.contains("git.push")),
+        "{events:?}"
+    );
+    for event in &events {
+        assert!(!event.contains(reason) && !event.contains(SECRET), "{event}");
+    }
     assert!(error.contains(reason), "{error}");
     assert!(error.contains("https://github.com/fixture/project.git"), "{error}");
     assert!(!error.contains(SECRET) && !error.contains("x-access-token"), "{error}");
@@ -317,6 +402,34 @@ async fn remote_push_rejection_line_keeps_the_reason_and_loses_both_credentials(
     assert!(!row.contains("remote_status_line"), "{row}");
     assert_eq!(remote_head(&f.remote.bare), Some(f.base.clone()));
     assert_eq!(git(&f.repo, &["for-each-ref"]), local);
+}
+
+#[tokio::test]
+async fn remote_push_rejection_line_is_cleaned_and_cut_with_a_mark() {
+    let f = Fixture::new(true, None).await;
+    let mark = " [cut at 1000 characters]";
+    let reason = "x".repeat(5_000);
+    f.remote.state.lock().unwrap().push_rejection = Some(format!(
+        "!\trefs/heads/work:refs/heads/work\t[remote rejected] (\u{202E}\u{7}{reason})"
+    ));
+    let error = refused_push(&f).await;
+    assert!(!error.contains(['\u{202E}', '\u{7}']), "{error:?}");
+    let detail: Value =
+        serde_json::from_str(error.split_once(": ").unwrap().1).expect("detail is JSON");
+    assert_eq!(detail["refusal_case"], "remote_rejected");
+    let line = detail["remote_status_line"].as_str().unwrap();
+    assert!(
+        line.starts_with("!\trefs/heads/work:refs/heads/work\t[remote rejected] (xxx"),
+        "{line:?}"
+    );
+    assert!(line.ends_with(&format!("x{mark}")), "{line:?}");
+    assert_eq!(
+        line.chars().count(),
+        crate::remote_transport::STATUS_LINE_LIMIT + mark.chars().count()
+    );
+    let receipt = f.last(&f.actor).await;
+    assert_eq!(receipt.result["refusal_case"], "remote_rejected");
+    assert!(!stored(&receipt).contains("xxx"));
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ const REVIEW_PAGES: u64 = 10;
 /// library answers only Cc, so the Cf, Zl and Zp code points are listed here as Unicode 15.0
 /// assigns them; a code point a later version adds to those categories passes until the list
 /// is updated.
-pub(super) fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             u32::from(c),

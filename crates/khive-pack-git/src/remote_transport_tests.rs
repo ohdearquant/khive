@@ -844,6 +844,57 @@ fn status_line_loses_the_credential_and_every_url_userinfo_and_keeps_the_reason(
 }
 
 #[test]
+fn status_line_loses_hidden_characters_keeps_its_tabs_and_is_cut_with_a_mark() {
+    let mark = " [cut at 1000 characters]";
+    let reason = "r".repeat(5_000);
+    // A hidden character inside the credential does not keep it whole.
+    let row = format!(
+        "!\trefs/heads/w:refs/heads/w\t[remote rejected] (\u{202E}\u{7}tok\u{200B}_1 {reason})"
+    );
+    let line = strip_status_line(&row, Some("tok_1"));
+    assert!(
+        line.starts_with("!\trefs/heads/w:refs/heads/w\t[remote rejected] ( rrr"),
+        "{line:?}"
+    );
+    assert!(
+        !line.contains(['\u{202E}', '\u{7}', '\u{200B}']),
+        "{line:?}"
+    );
+    assert!(!line.contains("tok"), "{line:?}");
+    assert!(line.ends_with(&format!("r{mark}")), "{line:?}");
+    assert_eq!(
+        line.chars().count(),
+        STATUS_LINE_LIMIT + mark.chars().count()
+    );
+    // A row at the limit comes back whole, and the cut counts scalar values, not bytes.
+    let whole = "\u{e9}".repeat(STATUS_LINE_LIMIT);
+    assert_eq!(strip_status_line(&whole, None), whole);
+    assert_eq!(
+        strip_status_line(&format!("{whole}\u{e9}"), None),
+        format!("{whole}{mark}")
+    );
+    // The line and paragraph separators go; accented letters stay.
+    assert_eq!(
+        strip_status_line("! caf\u{e9}\u{2028}x\u{2029}y\u{feff}", None),
+        "! caf\u{e9}xy"
+    );
+}
+
+#[test]
+fn a_userinfo_holding_an_unencoded_slash_is_cut_at_that_slash() {
+    // The authority ends at the slash: the text before it reads as the host and is kept.
+    assert_eq!(
+        strip_status_line("! see https://u:pa/ss@h.invalid/o/r.git", None),
+        "! see https://u:pa/ss@h.invalid/o/r.git"
+    );
+    // The call's own credential still goes wherever it sits.
+    assert_eq!(
+        strip_status_line("! see https://u:tok_1/x@h.invalid/o", Some("tok_1")),
+        "! see https://u:/x@h.invalid/o"
+    );
+}
+
+#[test]
 fn a_push_failure_reads_as_the_published_remote_error() {
     assert_eq!(
         RemoteError::from(PushFailure::Refused(PushRefusal::AlreadyAtTarget)),
