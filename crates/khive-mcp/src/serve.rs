@@ -240,11 +240,12 @@ pub async fn serve_server(
 ///
 /// Exact builtin/caller `(kind, slug)` collisions refuse before background tasks start.
 /// Registration does not itself poll a caller channel; its host owns that drive.
-/// Bundles with validators, send routes, or residents with recipient ingress refuse here: use
-/// [`run_with_registrations`], which installs the first two before construction and claims the
-/// recipient-ingress authority for the third before packs load. Independently built hosts may configure `RuntimeConfig`
-/// before building and pass only channels and plain residents to this entrypoint. On Unix, a server whose
-/// runtime carries validators or send routes must be the daemon or select local dispatch with
+/// Bundles with validators, send routes, a node send route, or residents with recipient ingress
+/// refuse here: use [`run_with_registrations`], which installs the first three before
+/// construction and claims the recipient-ingress authority for the last before packs load.
+/// Independently built hosts may configure `RuntimeConfig` before building and pass only
+/// channels and plain residents to this entrypoint. On Unix, a server whose runtime carries
+/// validators, send routes or a node send route must be the daemon or select local dispatch with
 /// `KHIVE_NO_DAEMON=1`, as on [`run_with_registrations`].
 pub async fn serve_server_with_registrations(
     server: KhiveMcpServer,
