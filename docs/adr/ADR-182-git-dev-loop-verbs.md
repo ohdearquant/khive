@@ -2074,10 +2074,12 @@ API. It changes no classification: which answers are refusals, and which are `re
 ### A30.2 Where it goes
 
 1. **The reply.** The error stays `remote_refused` with `domain_disposition: "not_committed"`, and its
-   text gains `status <N>` and, when there is one, the message:
-   `remote_refused: status 422: Validation Failed: A pull request already exists for owner:branch.`
-   The read verbs (`git.pr_state`, `git.issue`, the two listings and `git.check_log`) answer the same
-   way. A cut message ends with `[cut at 1000 characters]`.
+   text gains `status <N>` and, when there is one, the message, after what it carries today. A write
+   verb answers
+   `remote_refused; receipt_id=<id>: status 422: Validation Failed: A pull request already exists for owner:branch.`
+   and the read verbs (`git.pr_state`, `git.issue`, the two listings and `git.check_log`), which
+   write no receipt, answer `remote_refused: status 404: Not Found`. A cut message ends with
+   `[cut at 1000 characters]`.
 2. **The receipt.** A write verb's receipt keeps its reason `remote_refused` and its result gains
    `remote_refusal`: `{status, message, message_cut}`, beside any field the verb had already put
    there. `message` is null when the platform gave none. Read verbs write no receipt and gain none.
@@ -2103,13 +2105,14 @@ It does not change which answers count as refusals, retry a refused request, fol
 
 161. **Message.** `git.pr_open` answered 422 with
      `{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"A pull request already exists for o:b."}]}`
-     returns `remote_refused: status 422: Validation Failed: A pull request already exists for o:b.`
+     returns `remote_refused; receipt_id=<id>: status 422: Validation Failed: A pull request already exists for o:b.`
      The receipt is `not_committed` with reason `remote_refused` and `remote_refusal`
      `{status: 422, message: "Validation Failed: A pull request already exists for o:b.", message_cut: false}`.
 162. **An entry without its own message.** `{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","code":"missing_field"}, "second"]}`
      gives `Validation Failed: Issue title missing_field; second`.
-163. **Status alone.** A 404 with an empty body, and one with a body that is not JSON, each return
-     `remote_refused: status 404`, with `message` null in the receipt.
+163. **Status alone.** `git.pr_close` answered 404 with an empty body, and with a body that is not
+     JSON, each returns `remote_refused; receipt_id=<id>: status 404`, with `message` null in the
+     receipt.
 164. **Cleaning.** A message holding the call's credential, a line break, U+202E and a bell character
      returns `[redacted]` where the credential was, one space for the break, and neither hidden
      character; a message in Han characters with accented Latin comes back unchanged.
