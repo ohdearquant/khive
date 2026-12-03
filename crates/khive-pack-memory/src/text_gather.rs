@@ -10,7 +10,10 @@
 // or require pub(crate) promotion if moved to the integration test directory.
 
 use khive_runtime::RuntimeError;
-use khive_storage::types::{TextFilter, TextSearchHit, TextSearchRequest, TextTermStatsRequest};
+use khive_storage::types::{
+    ShortTermScan, TextFilter, TextSearchHit, TextSearchOptions, TextSearchRequest,
+    TextTermStatsRequest,
+};
 use khive_storage::TextSearch;
 use khive_types::SubstrateKind;
 
@@ -76,7 +79,7 @@ pub fn select_terms_by_stats(
 #[allow(clippy::too_many_arguments)]
 pub async fn collect_text_hits(
     searcher: &dyn TextSearch,
-    _query: &str,
+    query: &str,
     namespaces: &[String],
     candidate_limit: u32,
     snippet_policy: TextSnippetPolicy,
@@ -84,6 +87,35 @@ pub async fn collect_text_hits(
     cfg: &RecallFtsGatherConfig,
     all_terms: &[String],
 ) -> Result<Vec<TextSearchHit>, RuntimeError> {
+    collect_text_hits_with_scan(
+        searcher,
+        query,
+        namespaces,
+        candidate_limit,
+        snippet_policy,
+        cjk_fts_bypass,
+        cfg,
+        all_terms,
+    )
+    .await
+    .map(|(hits, _)| hits)
+}
+
+/// [`collect_text_hits`], also returning the text store's short-term scan
+/// report: `Some` when every selected term was shorter than three characters
+/// and the scan ran under `cfg.short_term_scan_rows`.
+// REASON: the same independent inputs as `collect_text_hits`.
+#[allow(clippy::too_many_arguments)]
+pub async fn collect_text_hits_with_scan(
+    searcher: &dyn TextSearch,
+    _query: &str,
+    namespaces: &[String],
+    candidate_limit: u32,
+    snippet_policy: TextSnippetPolicy,
+    cjk_fts_bypass: bool,
+    cfg: &RecallFtsGatherConfig,
+    all_terms: &[String],
+) -> Result<(Vec<TextSearchHit>, Option<ShortTermScan>), RuntimeError> {
     use khive_storage::types::TextQueryMode;
 
     let filter = Some(TextFilter {
@@ -97,24 +129,29 @@ pub async fn collect_text_hits(
     if cjk_fts_bypass && cfg.cjk_bypass_ranked {
         let selected_terms: Vec<String> = all_terms.iter().take(cfg.term_k).cloned().collect();
         let join_query = if selected_terms.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         } else {
             selected_terms.join(" ")
         };
 
-        let mut hits = searcher
-            .search(TextSearchRequest {
-                query: join_query,
-                mode: TextQueryMode::AnyTerm,
-                filter,
-                top_k: candidate_limit,
-                snippet_chars: snippet_policy.snippet_chars(),
-            })
+        let report = searcher
+            .search_report(
+                TextSearchRequest {
+                    query: join_query,
+                    mode: TextQueryMode::AnyTerm,
+                    filter,
+                    top_k: candidate_limit,
+                    snippet_chars: snippet_policy.snippet_chars(),
+                },
+                TextSearchOptions::default(),
+                cfg.short_term_scan_rows,
+            )
             .await
             .map_err(|e| RuntimeError::Internal(e.to_string()))?;
+        let mut hits = report.hits;
         hits.sort_by_key(|h| h.rank);
         hits.truncate(candidate_limit as usize);
-        return Ok(hits);
+        return Ok((hits, report.short_term_scan));
     }
 
     // Non-CJK path: optionally select terms by DF/IDF.
@@ -147,7 +184,7 @@ pub async fn collect_text_hits(
     };
 
     if selected_terms.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
 
     let join_query = selected_terms.join(" ");
@@ -160,24 +197,21 @@ pub async fn collect_text_hits(
         snippet_chars: snippet_policy.snippet_chars(),
     };
 
-    let mut hits = if cfg.enabled && !matches!(cfg.gather_mode, RecallFtsGatherMode::Ranked) {
-        let options = cfg
-            .to_search_options(candidate_limit)
-            .map_err(|e| RuntimeError::InvalidInput(format!("fts_gather config error: {e}")))?;
-        searcher
-            .search_with_options(request, options)
-            .await
-            .map_err(|e| RuntimeError::Internal(e.to_string()))?
+    let options = if cfg.enabled && !matches!(cfg.gather_mode, RecallFtsGatherMode::Ranked) {
+        cfg.to_search_options(candidate_limit)
+            .map_err(|e| RuntimeError::InvalidInput(format!("fts_gather config error: {e}")))?
     } else {
-        searcher
-            .search(request)
-            .await
-            .map_err(|e| RuntimeError::Internal(e.to_string()))?
+        TextSearchOptions::default()
     };
+    let report = searcher
+        .search_report(request, options, cfg.short_term_scan_rows)
+        .await
+        .map_err(|e| RuntimeError::Internal(e.to_string()))?;
 
+    let mut hits = report.hits;
     hits.sort_by_key(|h| h.rank);
     hits.truncate(candidate_limit as usize);
-    Ok(hits)
+    Ok((hits, report.short_term_scan))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -304,6 +338,59 @@ mod collect_text_hits_tests {
 
     fn baseline() -> RecallFtsGatherConfig {
         RecallFtsGatherConfig::default() // enabled=false
+    }
+
+    /// The configured short-term bound reaches the store on both enabled
+    /// paths (the CJK bypass and term selection), and the scan report comes
+    /// back: a bound below the matching row's age misses it and says so, a
+    /// bound that reaches it finds it, and 0 turns the scan off.
+    #[tokio::test]
+    async fn gather_passes_the_short_term_bound_and_returns_the_scan_report() {
+        let searcher = backend_text("ctf_short_scan");
+        let ns = "ctf";
+        let (old_id, doc) = make_note(ns, "\u{4EAC}\u{5267}");
+        searcher.upsert_document(doc).await.expect("upsert match");
+        for i in 0..4u32 {
+            let (_, d) = make_note(ns, &format!("newer unrelated row {i}"));
+            searcher.upsert_document(d).await.expect("upsert noise");
+        }
+        let terms = vec!["\u{4EAC}".to_string()];
+        for cjk_fts_bypass in [true, false] {
+            for (rows, found, stopped) in [
+                (4u32, false, Some(true)),
+                (5, true, Some(false)),
+                (0, false, None),
+            ] {
+                let cfg = RecallFtsGatherConfig {
+                    enabled: true,
+                    short_term_scan_rows: rows,
+                    ..RecallFtsGatherConfig::default()
+                };
+                let (hits, scan) = collect_text_hits_with_scan(
+                    &*searcher,
+                    "\u{4EAC}",
+                    &[ns.to_string()],
+                    10,
+                    TextSnippetPolicy::Omit,
+                    cjk_fts_bypass,
+                    &cfg,
+                    &terms,
+                )
+                .await
+                .expect("gather");
+                let ids: Vec<Uuid> = hits.iter().map(|h| h.subject_id).collect();
+                assert_eq!(
+                    ids.contains(&old_id),
+                    found,
+                    "bypass {cjk_fts_bypass} rows {rows}: {ids:?}"
+                );
+                assert_eq!(
+                    scan.map(|scan| scan.stopped_at_bound),
+                    stopped,
+                    "bypass {cjk_fts_bypass} rows {rows}"
+                );
+            }
+        }
     }
 
     // ── Regression: known fixture, baseline gather returns expected top-K ─────

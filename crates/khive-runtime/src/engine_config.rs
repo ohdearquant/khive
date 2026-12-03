@@ -739,6 +739,21 @@ pub struct KnowledgeSectionConfig {
     pub import_roots: Vec<std::path::PathBuf>,
 }
 
+/// `[memory]` pack policy.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySectionConfig {
+    /// The fusion strategy `memory.recall` uses when a request names none: one of
+    /// `rrf`, `weighted`, `union`, `vector_only` or `keyword_only`. Absent keeps the
+    /// built-in default. A request's own `fusion_strategy` still applies over it.
+    #[serde(default)]
+    pub fusion_strategy: Option<String>,
+}
+
+/// The names `[memory] fusion_strategy` accepts, as a `memory.recall` request names them.
+const MEMORY_FUSION_STRATEGIES: [&str; 5] =
+    ["rrf", "weighted", "union", "vector_only", "keyword_only"];
+
 /// Whether an `https://` remote entry names exactly one repository: a host and at
 /// least an owner and a repository segment, with no empty segment, wildcard, query or
 /// fragment. An entry matches only the repository it names, so an owner-level entry
@@ -1694,11 +1709,12 @@ where
 /// - `[mcp]`: stdio bridge options
 /// - `[blob]`: server-local file-transfer opt-in
 /// - `[knowledge]`: directories `knowledge.import` may read
+/// - `[memory]`: the fusion strategy `memory.recall` uses when a request names none
 /// - `[git_digest]`: sources `git.digest` may read
 /// - `[code_ingest]`: directories `code.ingest` may read and write under
 ///
 /// Unknown top-level keys are silently ignored by serde for forward
-/// compatibility. The `[actor]`, `[gate]`, `[brain]`, `[blob]`, `[knowledge]`, `[git_digest]`, `[code_ingest]`, `[telemetry]`, `[computer]` and `[share]` tables are closed
+/// compatibility. The `[actor]`, `[gate]`, `[brain]`, `[blob]`, `[knowledge]`, `[memory]`, `[git_digest]`, `[code_ingest]`, `[telemetry]`, `[computer]` and `[share]` tables are closed
 /// with `deny_unknown_fields` so a misspelled policy key always fails startup.
 /// `[storage]`, `[[backends]]` entries and `[exec]` are also closed so unknown
 /// destination keys cannot be silently dropped, as are `[web]` and `[[mounts]]` entries.
@@ -1809,6 +1825,11 @@ pub struct KhiveConfig {
     /// Knowledge-pack policy: the directories `knowledge.import` may read.
     #[serde(default)]
     pub knowledge: KnowledgeSectionConfig,
+
+    /// Memory-pack policy: the fusion strategy `memory.recall` uses when a
+    /// request names none.
+    #[serde(default)]
+    pub memory: MemorySectionConfig,
 
     /// The local roots and remote repositories `git.digest` may read.
     #[serde(default)]
@@ -2303,6 +2324,17 @@ impl KhiveConfig {
             return Err(ConfigError::InvalidRuntimeConfig {
                 key: "code_ingest.roots".to_owned(),
                 reason: format!("{root:?} is not an absolute path"),
+            });
+        }
+        if self
+            .memory
+            .fusion_strategy
+            .as_deref()
+            .is_some_and(|name| !MEMORY_FUSION_STRATEGIES.contains(&name))
+        {
+            return Err(ConfigError::InvalidRuntimeConfig {
+                key: "memory.fusion_strategy".to_owned(),
+                reason: format!("must be one of {}", MEMORY_FUSION_STRATEGIES.join(", ")),
             });
         }
         // Checked before the refusals below, because those quote the entry: an

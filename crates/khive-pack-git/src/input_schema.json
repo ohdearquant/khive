@@ -720,6 +720,10 @@
       "number": {
         "type": "integer",
         "minimum": 1
+      },
+      "comments_from": {
+        "type": "integer",
+        "minimum": 0
       }
     },
     "required": [

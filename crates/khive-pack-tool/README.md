@@ -72,6 +72,8 @@ revocation.
 `tool.ingest` retains its create-or-return behavior for existing names. Use
 `tool.register` to correct a stored definition. Retired registry names still
 require a new name; registration does not restore a deleted row.
+`tool.restore`, admitted only by a grant on that verb, gives a retired row
+back its identity and ends the unpinned grants on its name.
 Public generic deletion refuses registry rows in both soft and hard modes,
 including atomic preparation. Direct Rust and store maintenance APIs remain
 within the embedder's trust boundary.

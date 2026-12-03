@@ -55,9 +55,10 @@ impl MemoryPack {
     /// for.
     pub fn new_with_index_role(runtime: KhiveRuntime, builds_corpus_indexes: bool) -> Self {
         let brain_profile = runtime.config().brain_profile.clone();
+        let config = initial_recall_config(runtime.config().memory.fusion_strategy.as_deref());
         Self {
             runtime,
-            config: Mutex::new(RecallConfig::default()),
+            config: Mutex::new(config),
             ann: new_shared_for_role(builds_corpus_indexes),
             query_cache: QueryEmbeddingCache::with_default_capacity(),
             recall_state: Mutex::new(BalancedRecallState::new(10_000)),
@@ -69,6 +70,23 @@ impl MemoryPack {
     pub(crate) fn ann_for_test(&self) -> SharedAnn {
         self.ann.clone()
     }
+}
+
+/// The recall configuration a pack starts with: the built-in default, with the
+/// `[memory] fusion_strategy` the runtime was configured with applied the way a
+/// request's own `fusion_strategy` is. Brain tuning keeps the strategy it finds, and
+/// a request naming a strategy, or passing a whole `config`, still decides its own.
+fn initial_recall_config(configured: Option<&str>) -> RecallConfig {
+    let mut config = RecallConfig::default();
+    // A loaded configuration has already refused an unknown name; only a
+    // runtime configuration built by hand can reach this arm.
+    if let Err(error) = crate::handlers::apply_requested_fusion_strategy(&mut config, configured) {
+        tracing::warn!(
+            target: "khive.boot",
+            "[memory] fusion_strategy not applied, recall keeps the built-in default: {error}"
+        );
+    }
+    config
 }
 
 impl Pack for MemoryPack {
@@ -280,7 +298,7 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 name: "fusion_strategy",
                 param_type: "string",
                 required: false,
-                description: "Fusion strategy: \"rrf\" | \"weighted\" | \"union\" | \"vector_only\" | \"keyword_only\". Weighted values and the RRF constant come from pack config. keyword_only runs only the text search (no query embedding, no vector search, so it never reports degraded; under a session fence it still waits for the fence's ANN watermark); vector_only runs only the vector search.",
+                description: "Fusion strategy: \"rrf\" | \"weighted\" | \"union\" | \"vector_only\" | \"keyword_only\". Omitted: the config's [memory] fusion_strategy if set, else rrf. Weighted values and the RRF constant come from pack config. keyword_only runs only the text search (no query embedding, no vector search, so it never reports degraded; under a session fence it still waits for the fence's ANN watermark); vector_only runs only the vector search.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
@@ -869,3 +887,7 @@ mod rotation_watcher_lifecycle_tests;
 #[cfg(test)]
 #[path = "pack/note_mutation_hook_tests.rs"]
 mod note_mutation_hook_tests;
+
+#[cfg(test)]
+#[path = "pack/configured_fusion_tests.rs"]
+mod configured_fusion_tests;

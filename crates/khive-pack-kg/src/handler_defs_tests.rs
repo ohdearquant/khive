@@ -153,6 +153,23 @@ fn propose_changeset_help_states_the_one_step_compound_limit() {
 }
 
 #[test]
+fn propose_changeset_help_states_add_edge_metadata() {
+    let changeset = find_handler("propose")
+        .params
+        .iter()
+        .find(|p| p.name == "changeset")
+        .expect("propose has a changeset param");
+    assert!(
+        changeset.description.contains(
+            "add_edge — {kind: \"add_edge\", source: <full UUID>, target: <full UUID>, \
+             relation: <EdgeRelation>, weight?: <float>, metadata?: <object>}"
+        ),
+        "propose help must show add_edge metadata, which the apply path accepts: {}",
+        changeset.description
+    );
+}
+
+#[test]
 fn link_help_schema_matches_strict_singleton_and_bulk_params() {
     let handler = find_handler("link");
     let advertised = handler

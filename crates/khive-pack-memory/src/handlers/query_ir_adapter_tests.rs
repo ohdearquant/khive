@@ -604,7 +604,8 @@ async fn ordinary_collector_projection_matches_existing_stored_provider_results(
             &gather,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .0;
     let mut vectors = Vec::new();
     for (i, model) in f.models.iter().enumerate() {
         let result = collect_model_ann_hits(

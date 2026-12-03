@@ -1,9 +1,12 @@
 //! FTS5-backed `TextSearch`: one virtual table per model, scores normalized to `(0.05, 1.0]`.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
+use icu_normalizer::ComposingNormalizerBorrowed;
 use uuid::Uuid;
 
 use khive_score::DeterministicScore;
@@ -11,7 +14,8 @@ use khive_storage::error::StorageError;
 use khive_storage::types::{
     BatchWriteSummary, IndexRebuildScope, SqlStatement, SqlValue, TextDocument, TextFilter,
     TextGatherMode, TextIndexStats, TextQueryMode, TextSearchHit, TextSearchOptions,
-    TextSearchRequest, TextTermStats, TextTermStatsRequest,
+    TextSearchReport, TextSearchRequest, TextTermStats, TextTermStatsRequest,
+    DEFAULT_SHORT_TERM_SCAN_ROWS,
 };
 use khive_storage::usage::{UsageContext, UsageUnit};
 use khive_storage::StorageCapability;
@@ -23,6 +27,8 @@ use crate::pool::ConnectionPool;
 use crate::sql_bridge::bind_params;
 use crate::writer_task::WriterTaskHandle;
 
+#[path = "text/short_term_scan.rs"]
+mod short_term_scan;
 #[path = "text/short_tokens.rs"]
 mod short_tokens;
 
@@ -181,6 +187,10 @@ pub fn delete_document_statements(
 /// This statement alone leaves [`rowid_map_table`] out of date — pair it with
 /// [`insert_document_map_statement`] (or use [`insert_document_statements`]
 /// for the order-safe combination) so the sidecar tracks the new rowid.
+///
+/// The indexed `title` and `body` are written in Unicode NFC (see
+/// `fold_index_text`), so every caller that builds its insert here indexes
+/// the same characters a search folds its query to.
 pub fn insert_document_statement(table: &str, document: &TextDocument) -> SqlStatement {
     let tags_json = tags_to_json(&document.tags);
     let metadata_json = document.metadata.as_ref().map(|v| v.to_string());
@@ -193,8 +203,10 @@ pub fn insert_document_statement(table: &str, document: &TextDocument) -> SqlSta
         params: vec![
             SqlValue::Text(document.subject_id.to_string()),
             SqlValue::Text(document.kind.to_string()),
-            SqlValue::Text(document.title.clone().unwrap_or_default()),
-            SqlValue::Text(document.body.clone()),
+            SqlValue::Text(
+                fold_index_text(document.title.as_deref().unwrap_or_default()).into_owned(),
+            ),
+            SqlValue::Text(fold_index_text(&document.body).into_owned()),
             SqlValue::Text(tags_json),
             SqlValue::Text(document.namespace.clone()),
             match metadata_json {
@@ -490,6 +502,20 @@ fn micros_to_dt(micros: i64) -> DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
+/// Fold text to Unicode Normalization Form C before it reaches an FTS5 table
+/// or a MATCH expression.
+///
+/// The indexed columns a document writes (`title`, `body`) and every query
+/// string a search reads pass through this one function, so canonically
+/// equivalent spellings index and match as the same characters: the CJK
+/// compatibility ideograph U+F963 folds to its unified form U+5317, and a
+/// decomposed `e` followed by U+0301 matches a stored U+00E9. NFC leaves every
+/// character without a canonical equivalent unchanged, so U+53F0 and U+81FA
+/// stay distinct. Text already in NFC is returned borrowed.
+fn fold_index_text(text: &str) -> Cow<'_, str> {
+    ComposingNormalizerBorrowed::new_nfc().normalize(text)
+}
+
 /// Sanitize an FTS5 query string to prevent driver errors from special
 /// chars: replace grouping/separator chars with spaces (splitting
 /// punctuated identifiers into terms), strip remaining FTS5 operator
@@ -577,6 +603,13 @@ fn sanitize_fts5_query_legacy_merged(query: &str) -> String {
         .join(" ")
 }
 
+/// Whether `c` survives into a double-quoted FTS5 phrase: the trailing-`*`
+/// prefix-query trigger, NUL and control characters do not. The short-term
+/// scan keeps exactly these characters of a term (`short_term_scan.rs`).
+fn kept_in_phrase_literal(c: &char) -> bool {
+    !matches!(c, '*' | '\0') && !c.is_control()
+}
+
 /// Escape a raw token for use inside a double-quoted FTS5 phrase. Embedded
 /// double quotes are doubled; the trailing-`*` prefix-query trigger and
 /// control characters are removed. Everything else, including punctuation,
@@ -587,10 +620,7 @@ fn sanitize_fts5_query_legacy_merged(query: &str) -> String {
 /// Returns `None` if nothing survives the filter.
 fn sanitize_fts5_phrase_literal(token: &str) -> Option<String> {
     let mut literal = String::with_capacity(token.len());
-    for c in token
-        .chars()
-        .filter(|c| !matches!(c, '*' | '\0') && !c.is_control())
-    {
+    for c in token.chars().filter(kept_in_phrase_literal) {
         if c == '"' {
             literal.push_str("\"\"");
         } else {
@@ -745,6 +775,10 @@ fn join_plain_groups(groups: &[String]) -> String {
 /// Returns `None` when the sanitized query is empty (caller short-circuits
 /// to an empty result set rather than sending an invalid MATCH expression).
 fn build_match_expr(query: &str, mode: TextQueryMode) -> Option<String> {
+    // Fold before sanitizing so token lengths and phrase literals are taken
+    // from the same characters the indexed columns were written in.
+    let folded = fold_index_text(query);
+    let query: &str = &folded;
     match mode {
         TextQueryMode::AnyTerm => {
             let groups: Vec<String> = query
@@ -1088,6 +1122,8 @@ fn batch_upsert_documents_dml(
         let result = (|| {
             conn.execute(&del_sql, rusqlite::params![namespace, &id_str])?;
 
+            let title = fold_index_text(doc.title.as_deref().unwrap_or(""));
+            let body = fold_index_text(&doc.body);
             let tags_json = tags_to_json(&doc.tags);
             let metadata_json: Option<String> = doc.metadata.as_ref().map(|v| v.to_string());
 
@@ -1096,8 +1132,8 @@ fn batch_upsert_documents_dml(
                 rusqlite::params![
                     &id_str,
                     &doc.kind.to_string(),
-                    doc.title.as_deref().unwrap_or(""),
-                    &doc.body,
+                    &*title,
+                    &*body,
                     &tags_json,
                     namespace,
                     &metadata_json,
@@ -1317,6 +1353,313 @@ impl TextSearch for Fts5TextSearch {
     }
 
     async fn search(&self, request: TextSearchRequest) -> Result<Vec<TextSearchHit>, StorageError> {
+        self.search_report(
+            request,
+            TextSearchOptions::default(),
+            DEFAULT_SHORT_TERM_SCAN_ROWS,
+        )
+        .await
+        .map(|report| report.hits)
+    }
+
+    async fn count(&self, filter: TextFilter) -> Result<u64, StorageError> {
+        let table = self.table_name.clone();
+
+        self.with_reader("fts_count", move |conn| {
+            let indexed_classifier = record_kind_match_expr(Some(&filter));
+            let filter_start = if indexed_classifier.is_some() { 2 } else { 1 };
+            let (filter_clause, filter_params) = build_filter_clause(&filter, &table, filter_start);
+
+            let sql = if indexed_classifier.is_some() {
+                format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?1{filter_clause}")
+            } else if filter_clause.is_empty() {
+                format!("SELECT COUNT(*) FROM {table}")
+            } else {
+                let where_part = filter_clause.trim_start_matches(" AND ");
+                format!("SELECT COUNT(*) FROM {table} WHERE {where_part}")
+            };
+
+            let mut stmt = conn.prepare(&sql)?;
+
+            if let Some(classifier) = indexed_classifier {
+                stmt.raw_bind_parameter(1, classifier)?;
+            }
+
+            for (i, param) in filter_params.iter().enumerate() {
+                param
+                    .to_sql()
+                    .map(|val| stmt.raw_bind_parameter(filter_start + i, val))
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))??;
+            }
+
+            let mut rows = stmt.raw_query();
+            match rows.next()? {
+                Some(row) => {
+                    let count: i64 = row.get(0)?;
+                    Ok(count as u64)
+                }
+                None => Ok(0),
+            }
+        })
+        .await
+    }
+
+    async fn stats(&self) -> Result<TextIndexStats, StorageError> {
+        let table = self.table_name.clone();
+
+        self.with_reader("fts_stats", move |conn| {
+            let sql = format!("SELECT COUNT(*) FROM {}", table);
+            let count: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
+
+            Ok(TextIndexStats {
+                document_count: count as u64,
+                needs_rebuild: false,
+                last_rebuild_at: None,
+            })
+        })
+        .await
+    }
+
+    async fn search_with_options(
+        &self,
+        request: TextSearchRequest,
+        options: TextSearchOptions,
+    ) -> Result<Vec<TextSearchHit>, StorageError> {
+        self.search_report(request, options, DEFAULT_SHORT_TERM_SCAN_ROWS)
+            .await
+            .map(|report| report.hits)
+    }
+
+    /// Runs the gather mode `options` names. When every query term is shorter
+    /// than the trigram tokenizer's three characters and the gather left room
+    /// under `top_k`, it then runs the short-term scan (`short_term_scan.rs`)
+    /// over at most `short_term_scan_rows` of the newest rows. See
+    /// `crates/khive-db/docs/api/text.md`.
+    async fn search_report(
+        &self,
+        request: TextSearchRequest,
+        options: TextSearchOptions,
+        short_term_scan_rows: u32,
+    ) -> Result<TextSearchReport, StorageError> {
+        let short_terms = if short_term_scan_rows == 0 {
+            None
+        } else {
+            short_term_scan::ShortTerms::for_query(&request.query, &request.mode)
+        };
+        let filter = request.filter.clone();
+        let top_k = request.top_k;
+        let mut hits = match options.gather_mode {
+            TextGatherMode::Ranked => self.search_ranked(request).await?,
+            TextGatherMode::Unranked => self.search_unranked(request).await?,
+            TextGatherMode::RankWithinCap => {
+                let gather_limit = options
+                    .gather_limit
+                    .unwrap_or(request.top_k)
+                    .max(request.top_k);
+                self.search_rank_within_cap(request, gather_limit).await?
+            }
+        };
+        let wanted = (top_k as usize).saturating_sub(hits.len());
+        let Some(terms) = short_terms.filter(|_| wanted > 0) else {
+            return Ok(TextSearchReport {
+                hits,
+                short_term_scan: None,
+            });
+        };
+        let table = self.table_name.clone();
+        let already: HashSet<Uuid> = hits.iter().map(|hit| hit.subject_id).collect();
+        let usage = khive_storage::usage::current();
+        let scanned = self
+            .with_reader("fts_short_term_scan", move |conn| {
+                count_fts_pass(usage.as_ref());
+                short_term_scan::scan(
+                    conn,
+                    &table,
+                    &terms,
+                    filter.as_ref(),
+                    short_term_scan::Bounds {
+                        rows: short_term_scan_rows,
+                        wanted,
+                    },
+                    &already,
+                )
+            })
+            .await?;
+        let Some((found, scan)) = scanned else {
+            return Ok(TextSearchReport {
+                hits,
+                short_term_scan: None,
+            });
+        };
+        let first_rank = hits.len() as u32;
+        hits.extend(
+            found
+                .into_iter()
+                .zip(1u32..)
+                .map(|(row, offset)| TextSearchHit {
+                    subject_id: row.subject_id,
+                    score: DeterministicScore::from_f64(row.score),
+                    rank: first_rank + offset,
+                    title: row.title,
+                    snippet: None,
+                }),
+        );
+        Ok(TextSearchReport {
+            hits,
+            short_term_scan: Some(scan),
+        })
+    }
+
+    async fn term_stats(
+        &self,
+        request: TextTermStatsRequest,
+    ) -> Result<Vec<TextTermStats>, StorageError> {
+        let table = self.table_name.clone();
+
+        self.with_reader("fts_term_stats", move |conn| {
+            let filter = request.filter.as_ref();
+            let indexed_classifier = record_kind_match_expr(filter);
+
+            let count_filter_start = if indexed_classifier.is_some() { 2 } else { 1 };
+            let (count_filter_clause, count_filter_params) = if let Some(f) = filter {
+                build_filter_clause(f, &table, count_filter_start)
+            } else {
+                (String::new(), Vec::new())
+            };
+
+            let document_count: u64 = {
+                let count_sql = if indexed_classifier.is_some() {
+                    format!(
+                        "SELECT COUNT(*) FROM {table} \
+                         WHERE {table} MATCH ?1{count_filter_clause}"
+                    )
+                } else if count_filter_clause.is_empty() {
+                    format!("SELECT COUNT(*) FROM {table}")
+                } else {
+                    let where_part = count_filter_clause.trim_start_matches(" AND ");
+                    format!("SELECT COUNT(*) FROM {table} WHERE {where_part}")
+                };
+                let mut stmt = conn.prepare(&count_sql)?;
+                if let Some(ref classifier) = indexed_classifier {
+                    stmt.raw_bind_parameter(1, classifier)?;
+                }
+                for (i, param) in count_filter_params.iter().enumerate() {
+                    param
+                        .to_sql()
+                        .map(|val| stmt.raw_bind_parameter(count_filter_start + i, val))
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))??;
+                }
+                let mut rows = stmt.raw_query();
+                match rows.next()? {
+                    Some(row) => {
+                        let c: i64 = row.get(0)?;
+                        c as u64
+                    }
+                    None => 0,
+                }
+            };
+
+            let mut results = Vec::with_capacity(request.terms.len());
+            for term in &request.terms {
+                // Keep document frequency aligned with the per-token search expression,
+                // folded as `build_match_expr` folds a query.
+                let sanitized =
+                    sanitize_fts5_token_group(&fold_index_text(term)).unwrap_or_default();
+                if sanitized.is_empty() {
+                    results.push(TextTermStats {
+                        term: term.clone(),
+                        sanitized_term: sanitized,
+                        document_frequency: 0,
+                        document_count,
+                        inverse_document_frequency: 0.0,
+                    });
+                    continue;
+                }
+
+                // Per-term count: MATCH is ?1, so filter params start at ?2.
+                let (term_filter_clause, term_filter_params) = if let Some(f) = filter {
+                    build_filter_clause(f, &table, 2)
+                } else {
+                    (String::new(), Vec::new())
+                };
+
+                let text_term = format!("{{title body}} : ({sanitized})");
+                let term_match = match &indexed_classifier {
+                    Some(classifier) => format!("{classifier} AND ({text_term})"),
+                    None => text_term,
+                };
+                let count_sql = format!(
+                    "SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?1{term_filter_clause}"
+                );
+                let mut stmt = conn.prepare(&count_sql)?;
+                stmt.raw_bind_parameter(1, &term_match)?;
+                for (i, param) in term_filter_params.iter().enumerate() {
+                    param
+                        .to_sql()
+                        .map(|val| stmt.raw_bind_parameter(2 + i, val))
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))??;
+                }
+
+                let df: u64 = {
+                    let mut rows = stmt.raw_query();
+                    match rows.next()? {
+                        Some(row) => {
+                            let c: i64 = row.get(0)?;
+                            c as u64
+                        }
+                        None => 0,
+                    }
+                };
+
+                let idf = Fts5TextSearch::bm25_idf(df, document_count);
+                results.push(TextTermStats {
+                    term: term.clone(),
+                    sanitized_term: sanitized,
+                    document_frequency: df,
+                    document_count,
+                    inverse_document_frequency: idf,
+                });
+            }
+
+            Ok(results)
+        })
+        .await
+    }
+
+    async fn rebuild(&self, _scope: IndexRebuildScope) -> Result<TextIndexStats, StorageError> {
+        let table = self.table_name.clone();
+
+        self.with_writer("fts_rebuild", move |conn| {
+            // FTS5 rebuild command: repopulates the internal index structures.
+            let sql = format!("INSERT INTO {}({}) VALUES('rebuild')", table, table);
+            conn.execute(&sql, [])?;
+
+            let count_sql = format!("SELECT COUNT(*) FROM {}", table);
+            let count: i64 = conn.query_row(&count_sql, [], |row| row.get(0))?;
+
+            Ok(TextIndexStats {
+                document_count: count as u64,
+                needs_rebuild: false,
+                last_rebuild_at: Some(Utc::now()),
+            })
+        })
+        .await
+    }
+}
+
+impl Fts5TextSearch {
+    /// Robertson-Walker BM25 IDF: ln(((N - df + 0.5) / (df + 0.5)) + 1)
+    fn bm25_idf(df: u64, document_count: u64) -> f64 {
+        let n = document_count as f64;
+        let f = df as f64;
+        ((n - f + 0.5) / (f + 0.5) + 1.0).ln()
+    }
+
+    /// Ranked gather: the MATCH rows in BM25 order, `top_k` of them.
+    async fn search_ranked(
+        &self,
+        request: TextSearchRequest,
+    ) -> Result<Vec<TextSearchHit>, StorageError> {
         let table = self.table_name.clone();
         let usage = khive_storage::usage::current();
 
@@ -1439,225 +1782,6 @@ impl TextSearch for Fts5TextSearch {
             .await;
 
         result
-    }
-
-    async fn count(&self, filter: TextFilter) -> Result<u64, StorageError> {
-        let table = self.table_name.clone();
-
-        self.with_reader("fts_count", move |conn| {
-            let indexed_classifier = record_kind_match_expr(Some(&filter));
-            let filter_start = if indexed_classifier.is_some() { 2 } else { 1 };
-            let (filter_clause, filter_params) = build_filter_clause(&filter, &table, filter_start);
-
-            let sql = if indexed_classifier.is_some() {
-                format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?1{filter_clause}")
-            } else if filter_clause.is_empty() {
-                format!("SELECT COUNT(*) FROM {table}")
-            } else {
-                let where_part = filter_clause.trim_start_matches(" AND ");
-                format!("SELECT COUNT(*) FROM {table} WHERE {where_part}")
-            };
-
-            let mut stmt = conn.prepare(&sql)?;
-
-            if let Some(classifier) = indexed_classifier {
-                stmt.raw_bind_parameter(1, classifier)?;
-            }
-
-            for (i, param) in filter_params.iter().enumerate() {
-                param
-                    .to_sql()
-                    .map(|val| stmt.raw_bind_parameter(filter_start + i, val))
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))??;
-            }
-
-            let mut rows = stmt.raw_query();
-            match rows.next()? {
-                Some(row) => {
-                    let count: i64 = row.get(0)?;
-                    Ok(count as u64)
-                }
-                None => Ok(0),
-            }
-        })
-        .await
-    }
-
-    async fn stats(&self) -> Result<TextIndexStats, StorageError> {
-        let table = self.table_name.clone();
-
-        self.with_reader("fts_stats", move |conn| {
-            let sql = format!("SELECT COUNT(*) FROM {}", table);
-            let count: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
-
-            Ok(TextIndexStats {
-                document_count: count as u64,
-                needs_rebuild: false,
-                last_rebuild_at: None,
-            })
-        })
-        .await
-    }
-
-    async fn search_with_options(
-        &self,
-        request: TextSearchRequest,
-        options: TextSearchOptions,
-    ) -> Result<Vec<TextSearchHit>, StorageError> {
-        match options.gather_mode {
-            TextGatherMode::Ranked => self.search(request).await,
-            TextGatherMode::Unranked => self.search_unranked(request).await,
-            TextGatherMode::RankWithinCap => {
-                let gather_limit = options
-                    .gather_limit
-                    .unwrap_or(request.top_k)
-                    .max(request.top_k);
-                self.search_rank_within_cap(request, gather_limit).await
-            }
-        }
-    }
-
-    async fn term_stats(
-        &self,
-        request: TextTermStatsRequest,
-    ) -> Result<Vec<TextTermStats>, StorageError> {
-        let table = self.table_name.clone();
-
-        self.with_reader("fts_term_stats", move |conn| {
-            let filter = request.filter.as_ref();
-            let indexed_classifier = record_kind_match_expr(filter);
-
-            let count_filter_start = if indexed_classifier.is_some() { 2 } else { 1 };
-            let (count_filter_clause, count_filter_params) = if let Some(f) = filter {
-                build_filter_clause(f, &table, count_filter_start)
-            } else {
-                (String::new(), Vec::new())
-            };
-
-            let document_count: u64 = {
-                let count_sql = if indexed_classifier.is_some() {
-                    format!(
-                        "SELECT COUNT(*) FROM {table} \
-                         WHERE {table} MATCH ?1{count_filter_clause}"
-                    )
-                } else if count_filter_clause.is_empty() {
-                    format!("SELECT COUNT(*) FROM {table}")
-                } else {
-                    let where_part = count_filter_clause.trim_start_matches(" AND ");
-                    format!("SELECT COUNT(*) FROM {table} WHERE {where_part}")
-                };
-                let mut stmt = conn.prepare(&count_sql)?;
-                if let Some(ref classifier) = indexed_classifier {
-                    stmt.raw_bind_parameter(1, classifier)?;
-                }
-                for (i, param) in count_filter_params.iter().enumerate() {
-                    param
-                        .to_sql()
-                        .map(|val| stmt.raw_bind_parameter(count_filter_start + i, val))
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))??;
-                }
-                let mut rows = stmt.raw_query();
-                match rows.next()? {
-                    Some(row) => {
-                        let c: i64 = row.get(0)?;
-                        c as u64
-                    }
-                    None => 0,
-                }
-            };
-
-            let mut results = Vec::with_capacity(request.terms.len());
-            for term in &request.terms {
-                // Keep document frequency aligned with the per-token search expression.
-                let sanitized = sanitize_fts5_token_group(term).unwrap_or_default();
-                if sanitized.is_empty() {
-                    results.push(TextTermStats {
-                        term: term.clone(),
-                        sanitized_term: sanitized,
-                        document_frequency: 0,
-                        document_count,
-                        inverse_document_frequency: 0.0,
-                    });
-                    continue;
-                }
-
-                // Per-term count: MATCH is ?1, so filter params start at ?2.
-                let (term_filter_clause, term_filter_params) = if let Some(f) = filter {
-                    build_filter_clause(f, &table, 2)
-                } else {
-                    (String::new(), Vec::new())
-                };
-
-                let text_term = format!("{{title body}} : ({sanitized})");
-                let term_match = match &indexed_classifier {
-                    Some(classifier) => format!("{classifier} AND ({text_term})"),
-                    None => text_term,
-                };
-                let count_sql = format!(
-                    "SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?1{term_filter_clause}"
-                );
-                let mut stmt = conn.prepare(&count_sql)?;
-                stmt.raw_bind_parameter(1, &term_match)?;
-                for (i, param) in term_filter_params.iter().enumerate() {
-                    param
-                        .to_sql()
-                        .map(|val| stmt.raw_bind_parameter(2 + i, val))
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))??;
-                }
-
-                let df: u64 = {
-                    let mut rows = stmt.raw_query();
-                    match rows.next()? {
-                        Some(row) => {
-                            let c: i64 = row.get(0)?;
-                            c as u64
-                        }
-                        None => 0,
-                    }
-                };
-
-                let idf = Fts5TextSearch::bm25_idf(df, document_count);
-                results.push(TextTermStats {
-                    term: term.clone(),
-                    sanitized_term: sanitized,
-                    document_frequency: df,
-                    document_count,
-                    inverse_document_frequency: idf,
-                });
-            }
-
-            Ok(results)
-        })
-        .await
-    }
-
-    async fn rebuild(&self, _scope: IndexRebuildScope) -> Result<TextIndexStats, StorageError> {
-        let table = self.table_name.clone();
-
-        self.with_writer("fts_rebuild", move |conn| {
-            // FTS5 rebuild command: repopulates the internal index structures.
-            let sql = format!("INSERT INTO {}({}) VALUES('rebuild')", table, table);
-            conn.execute(&sql, [])?;
-
-            let count_sql = format!("SELECT COUNT(*) FROM {}", table);
-            let count: i64 = conn.query_row(&count_sql, [], |row| row.get(0))?;
-
-            Ok(TextIndexStats {
-                document_count: count as u64,
-                needs_rebuild: false,
-                last_rebuild_at: Some(Utc::now()),
-            })
-        })
-        .await
-    }
-}
-
-impl Fts5TextSearch {
-    /// Robertson-Walker BM25 IDF: ln(((N - df + 0.5) / (df + 0.5)) + 1)
-    fn bm25_idf(df: u64, document_count: u64) -> f64 {
-        let n = document_count as f64;
-        let f = df as f64;
-        ((n - f + 0.5) / (f + 0.5) + 1.0).ln()
     }
 
     /// Gather candidates without BM25 ranking; return with uniform score 1.0.

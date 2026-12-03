@@ -7,10 +7,16 @@ use super::{endpoint, number, observed_string};
 use crate::local_handlers::{required, validate_keys, Failure};
 use crate::{credentials, GitPack};
 
-/// Comment pages read per call: ten pages of one hundred. A longer discussion is returned up to
-/// that bound, and `comments_truncated` beside `comments_total` says so.
+/// Comment pages read per call: ten pages of one hundred, starting at the page that holds
+/// `comments_from`. A longer discussion continues from `comments_next` in the next call.
 #[cfg(unix)]
 const COMMENT_PAGES: u64 = 10;
+
+/// Comment body bytes returned per call, counted after cleaning: 1 MiB. Comments are returned
+/// whole. The comment that would take the total past the budget is left for the next call and
+/// named by `comments_next`; a first comment larger than the budget is returned alone.
+#[cfg(unix)]
+const COMMENT_BYTES: usize = 1_048_576;
 
 fn refuse(failure: Failure) -> RuntimeError {
     super::pr_state::refuse(failure)
@@ -92,9 +98,13 @@ impl GitPack {
     ) -> Result<Value, RuntimeError> {
         let params = crate::params::parse("git.issue", params)?;
         let invalid = || RuntimeError::InvalidInput("invalid_params".into());
-        validate_keys(&params, &["repo", "number"]).map_err(|_| invalid())?;
+        validate_keys(&params, &["repo", "number", "comments_from"]).map_err(|_| invalid())?;
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let n = number(&params).map_err(|_| invalid())?;
+        let from = match params.get("comments_from") {
+            None => 0,
+            Some(from) => from.as_u64().ok_or_else(invalid)?,
+        };
         let (canonical, index) = self.read_gate(token, registry, "git.issue", repo).await?;
         let target = self.remote_repository(&canonical).map_err(refuse)?;
         if target.slug.is_empty() {
@@ -108,7 +118,7 @@ impl GitPack {
             .await
             .map_err(|_| refuse(Failure::refused("actor_unmapped")))?;
         let issue = self
-            .read_issue(secret.value(), &target.slug, &target.visibility, n)
+            .read_issue(secret.value(), &target.slug, &target.visibility, n, from)
             .await
             .map_err(refuse)?;
         let mut result = json!({
@@ -130,6 +140,7 @@ impl GitPack {
         slug: &str,
         visibility: &str,
         n: u64,
+        from: u64,
     ) -> Result<Value, Failure> {
         let remote = self
             .api(secret, "GET", format!("repos/{slug}"), None)
@@ -154,8 +165,17 @@ impl GitPack {
             Some(Value::Object(_)) => true,
             _ => return Err(Failure::refused("remote_response")),
         };
+        // `next` is the index of the first comment not returned. It is set when the byte budget
+        // stops the read, or when the page bound stops it with a full last page and the platform
+        // counts more comments than were reached.
+        let first_page = from / 100 + 1;
+        let mut skip = (from % 100) as usize;
+        let mut position = from;
         let mut comments = Vec::new();
-        for page in 1..=COMMENT_PAGES {
+        let mut bytes = 0usize;
+        let mut next = None;
+        let mut last_page_full = false;
+        'pages: for page in first_page..first_page + COMMENT_PAGES {
             let reply = self
                 .api(
                     secret,
@@ -170,19 +190,32 @@ impl GitPack {
             let batch = reply
                 .as_array()
                 .ok_or_else(|| Failure::refused("remote_response"))?;
-            for comment in batch {
+            last_page_full = batch.len() >= 100;
+            for comment in batch.iter().skip(skip) {
+                let mut changed = false;
+                let text = body(comment, "/body", &mut changed)?;
+                if !comments.is_empty() && bytes + text.len() > COMMENT_BYTES {
+                    next = Some(position);
+                    break 'pages;
+                }
+                bytes += text.len();
+                altered |= changed;
                 comments.push(json!({
                     "author": author(comment, "/user/login", &mut altered)?,
                     "created_at": observed_string(comment, "/created_at")?,
-                    "body": body(comment, "/body", &mut altered)?,
+                    "body": text,
                 }));
+                position += 1;
             }
-            if batch.len() < 100 {
+            skip = 0;
+            if !last_page_full {
                 break;
             }
         }
+        if next.is_none() && last_page_full && position < comments_total {
+            next = Some(position);
+        }
         let body = body(&issue, "/body", &mut altered)?;
-        let comments_truncated = (comments.len() as u64) < comments_total;
 
         Ok(json!({
             "title": line(observed_string(&issue, "/title")?, &mut altered),
@@ -195,7 +228,12 @@ impl GitPack {
             "is_pull_request": is_pull_request,
             "comments": comments,
             "comments_total": comments_total,
-            "comments_truncated": comments_truncated,
+            "comments_from": from,
+            "comments_next": next,
+            // Also true when the listing ends before the platform's count is reached: the count
+            // and the pages disagree, comments are missing, and no index resumes the read.
+            "comments_truncated": next.is_some() || position < comments_total,
+            "comments_budget_bytes": COMMENT_BYTES,
             "text_altered": altered,
             "trust": "untrusted",
         }))

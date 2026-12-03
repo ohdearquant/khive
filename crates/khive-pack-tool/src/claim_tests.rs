@@ -270,14 +270,9 @@ async fn concurrent_registration_updates_refuse_a_stale_snapshot_before_linking(
     )
     .await
     .unwrap();
-    decide_request(
-        &rt,
-        &token,
-        json!({"id": requested["request_id"]}),
-        "granted",
-    )
-    .await
-    .unwrap();
+    grant(&rt, &token, json!({"id": requested["request_id"]}))
+        .await
+        .unwrap();
     let grants_before = requests(&rt, &token, json!({})).await.unwrap();
     assert_eq!(grants_before["count"], 1);
     let barrier = Arc::new(tokio::sync::Barrier::new(2));

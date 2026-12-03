@@ -234,6 +234,7 @@ async fn interleaved_reindex(entities: bool, mutation: Mutation) {
             model: Some(MODEL.into()),
             batch_size: Some(1),
             keep_existing: false,
+            stale_only: false,
             namespace: Some("local".into()),
             knowledge_only: false,
             no_knowledge: true,

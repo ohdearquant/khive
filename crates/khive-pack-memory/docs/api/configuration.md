@@ -8,6 +8,8 @@ The three primary weights are relevance `0.70`, salience `0.20`, and temporal `0
 
 Retrieval defaults include a candidate multiplier of 20, optional explicit candidate limit, RRF fusion with `k = 10`, score floor zero, salience floor zero, and breakdowns disabled. Weighted fusion (vector `0.7`, text `0.3`) remains selectable per call via `fusion_strategy: "weighted"`; an explicit `fusion_strategy: "rrf"` request fuses with the configured `k` (10 by default) and uses `k = 60` only when the configured fusion is not RRF.
 
+`fusion_strategy` in the `[memory]` section of the khive configuration sets the strategy a recall uses when the request names none, applied at pack start the way a request's own `fusion_strategy` is. It takes the same five names; an unknown name fails startup naming the key. Brain tuning keeps it, and a request naming a strategy or passing a whole `config` still decides its own. Absent, the default above holds.
+
 `validate()` returns `RuntimeError::InvalidInput` for inconsistent values. `try_from_value()` deserializes JSON and validates in one operation.
 
 ### Default selection rationale
