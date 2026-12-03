@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rmcp::{
-    model::{CallToolRequestParams, ClientInfo},
+    model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
 #[derive(Clone, Default)]
 struct ReaderClient;
 impl ClientHandler for ReaderClient {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 use khive_mcp::server::KhiveMcpServer;

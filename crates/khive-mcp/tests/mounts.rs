@@ -4,7 +4,7 @@ use khive_runtime::{
     KhiveRuntime, RuntimeConfig,
 };
 use rmcp::{
-    model::{CallToolRequestParams, ClientInfo},
+    model::{CallToolRequestParams, ClientConfig},
     ClientHandler, ServiceExt,
 };
 use serde_json::{json, Value};
@@ -13,8 +13,8 @@ use std::fs;
 #[derive(Default)]
 struct Client;
 impl ClientHandler for Client {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 

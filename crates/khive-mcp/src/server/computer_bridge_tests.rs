@@ -35,7 +35,7 @@ use khive_runtime::{
 use khive_storage::{EventFilter, PageRequest};
 use khive_types::{Pack, VerbCategory, Visibility};
 use rmcp::handler::server::ServerHandler;
-use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorData as McpError, ServerInfo};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, ErrorData as McpError, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -257,7 +257,7 @@ struct Recording {
 }
 
 impl ServerHandler for Recording {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         self.inner.get_info()
     }
 
@@ -265,7 +265,7 @@ impl ServerHandler for Recording {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let ops = request
             .arguments
             .as_ref()
@@ -1778,10 +1778,15 @@ async fn bound_5_an_event_past_its_bound_stops_the_read() {
         Caller::new().routing_over_http(&computer.config_with_timeout(ACTOR, &listener.url, 3));
 
     let answer = caller.request(RUN).await;
-    // No answer arrives on the refused stream, so the call ends at its
-    // timeout, which may have run the request.
-    let message = assert_may_have_run(&answer, "computer_unreachable");
-    assert!(message.contains("did not answer within 3 s"), "{message}");
+    // No answer arrives on the refused stream. The call is told which bound
+    // stopped the read, and the request may have run.
+    let message = assert_may_have_run(&answer, "computer_protocol");
+    assert!(
+        message.contains(&format!(
+            "an event of an event stream larger than {MAX_EVENT} bytes"
+        )),
+        "{message}"
+    );
     // The client stopped reading at the bound. What the listener produced
     // past it is what the socket buffers held when the client let go.
     let produced = produced.load(Ordering::SeqCst);

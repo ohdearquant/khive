@@ -32,7 +32,7 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use super::computer_http::{BoundedHttpClient, NotJsonRpc, ResponseTooLarge};
+use super::computer_http::{BoundedHttpClient, EventRefusal, NotJsonRpc, ResponseTooLarge};
 use super::computer_routing::{HomeOutcome, COMPUTER_PROTOCOL};
 
 /// Failure kind for a computer that cannot be reached or did not answer.
@@ -118,6 +118,25 @@ type Classifier = fn(&(dyn StdError + 'static)) -> TransportFailure;
 pub(super) struct Connection {
     service: RunningService<RoleClient, ()>,
     classify: Classifier,
+    /// Where the transport's client keeps an event it refused for size, when
+    /// it is the bounded client of `computer_http`.
+    event_refusal: Option<EventRefusal>,
+}
+
+impl Connection {
+    fn with_event_refusal(mut self, record: EventRefusal) -> Self {
+        self.event_refusal = Some(record);
+        self
+    }
+
+    /// The event the transport's client refused for size, if it refused one.
+    fn refused_event(&self) -> Option<ResponseTooLarge> {
+        let record = self.event_refusal.as_ref()?;
+        let refused = record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refused.clone()
+    }
 }
 
 /// Initializes an MCP client session over `transport`.
@@ -128,6 +147,7 @@ pub(super) async fn connect_transport<C: StreamableHttpClient>(
     Ok(Connection {
         service,
         classify: classify::<C>,
+        event_refusal: None,
     })
 }
 
@@ -206,10 +226,12 @@ impl Connector for HttpConnector {
         transport: StreamableHttpClientTransportConfig,
     ) -> Result<Connection, String> {
         let client = BoundedHttpClient::new()?;
+        let record = client.event_refusal();
         connect_transport(StreamableHttpClientTransport::with_client(
             client, transport,
         ))
         .await
+        .map(|connection| connection.with_event_refusal(record))
     }
 }
 
@@ -487,14 +509,16 @@ impl ComputerClient {
             drop_session,
         };
         match answer {
-            Err(_) => unreachable(
-                format!(
-                    "did not answer within {} s; the request may have run",
-                    self.call_timeout.as_secs()
-                ),
-                DomainDisposition::Unknown,
-                false,
-            ),
+            Err(_) => self.refused_event(session).unwrap_or_else(|| {
+                unreachable(
+                    format!(
+                        "did not answer within {} s; the request may have run",
+                        self.call_timeout.as_secs()
+                    ),
+                    DomainDisposition::Unknown,
+                    false,
+                )
+            }),
             Ok(Ok(result)) => match result_text(result) {
                 Some(text) => CallOutcome::Text(text),
                 None => CallOutcome::Failed {
@@ -540,12 +564,33 @@ impl ComputerClient {
                 failure: self.refusal(error, &session.key),
                 drop_session: false,
             },
-            Ok(Err(other)) => unreachable(
-                format!("failed after the request was sent: {other}; it may have run"),
-                DomainDisposition::Unknown,
-                true,
-            ),
+            Ok(Err(other)) => self.refused_event(session).unwrap_or_else(|| {
+                unreachable(
+                    format!("failed after the request was sent: {other}; it may have run"),
+                    DomainDisposition::Unknown,
+                    true,
+                )
+            }),
         }
+    }
+
+    /// The failure of a call whose transport ended, or whose wait ran out,
+    /// after the client refused an event for size: rmcp ends the transport
+    /// when an event stream fails, so the call is told which bound stopped
+    /// the read. `None` when the client refused no event.
+    fn refused_event(&self, session: &Session) -> Option<CallOutcome> {
+        let refused = session.connection.refused_event()?;
+        Some(CallOutcome::Failed {
+            failure: failure(
+                COMPUTER_PROTOCOL,
+                format!(
+                    "computer {} {refused}; the request may have run",
+                    self.label
+                ),
+                DomainDisposition::Unknown,
+            ),
+            drop_session: true,
+        })
     }
 
     /// A JSON-RPC error from the computer, for every operation of the request.
