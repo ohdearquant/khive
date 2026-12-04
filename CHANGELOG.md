@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A pack can declare a rebuild of its own tables for a changed `CHECK` constraint
+  (`Pack::SCHEMA_TABLE_REPLACEMENTS`, ADR-028 Amendment A7). It runs once per store, inside the
+  transaction that applies the pack's schema at boot, keeps every row, recreates the tables'
+  triggers and indexes, and on any failure rolls back whole and refuses boot with a named error.
+- The operation record kind check accepts `goal`. A store created before it is rebuilt once at
+  boot to take the new kind; no verb writes a goal record yet.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the

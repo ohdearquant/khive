@@ -464,6 +464,38 @@ pub struct PackColumnAddition {
     pub affinity: PackColumnAffinity,
 }
 
+/// A declared rebuild of pack-owned auxiliary tables whose `CHECK` constraints change
+/// (ADR-028 Amendment A7).
+///
+/// `CREATE TABLE IF NOT EXISTS` keeps the checks a table was created with, so a pack that widens
+/// one declares the rebuild here. The backend applies it in the transaction that applies the
+/// pack's schema plan, after the plan's statements:
+///
+/// - when the stored `CREATE TABLE` of `table` contains `marker`, the table already has the new
+///   shape: its columns must equal `columns`, or the plan is refused and nothing is rebuilt again;
+/// - otherwise `script` runs, every table in `rebuilds` must hold exactly the rows it held before,
+///   the plan's statements run again to recreate the triggers and indexes the script dropped, and
+///   the stored `CREATE TABLE` of `table` must then contain `marker`.
+///
+/// Any failure rolls the whole transaction back: the store keeps its old shape and the pack does
+/// not load. Read-only backends run no replacement. Identifiers use ASCII letters, digits, or
+/// underscores and cannot start with a digit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackTableReplacement {
+    /// The table whose stored `CREATE TABLE` carries `marker`. The pack's schema plan creates it.
+    pub table: &'static str,
+    /// Text found in the stored `CREATE TABLE` of `table` only once it has the new shape.
+    pub marker: &'static str,
+    /// The column names of `table` in the new shape, in order.
+    pub columns: &'static [&'static str],
+    /// Every table the script drops and recreates, `table` among them. Each keeps its rows.
+    pub rebuilds: &'static [&'static str],
+    /// SQL that rebuilds the tables in `rebuilds`: create each new table under another name,
+    /// copy its rows, drop the old table and rename the new one. A dropped table's triggers and
+    /// indexes go with it; the plan's statements recreate them.
+    pub script: &'static str,
+}
+
 /// DDL statements the pack needs applied to the auxiliary schema.
 ///
 /// Pack-auxiliary tables use idempotent `CREATE TABLE IF NOT EXISTS`; they are
@@ -588,6 +620,12 @@ pub trait Pack {
     /// entire plan is transactional. Absent tables are created only by the
     /// pack's full DDL, so unloaded packs do not acquire auxiliary tables.
     const SCHEMA_COLUMN_ADDITIONS: &'static [PackColumnAddition] = &[];
+
+    /// Declared rebuilds of this pack's auxiliary tables (ADR-028 Amendment A7).
+    ///
+    /// Each runs in the transaction that applies [`Self::SCHEMA_PLAN`], and only on a store whose
+    /// table lacks the replacement's marker. Defaults to empty.
+    const SCHEMA_TABLE_REPLACEMENTS: &'static [PackTableReplacement] = &[];
 
     /// Validation rule IDs contributed by this pack.
     ///

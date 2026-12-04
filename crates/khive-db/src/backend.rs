@@ -649,12 +649,36 @@ impl StorageBackend {
         statements: &[&'static str],
         additions: &[khive_types::PackColumnAddition],
     ) -> Result<(), SqliteError> {
+        self.apply_pack_schema(statements, additions, &[])
+    }
+
+    /// Apply a pack's column upgrades, idempotent SQL and declared table rebuilds atomically
+    /// (ADR-028 Amendment A7).
+    ///
+    /// Column additions run first, then the plan's statements, then each rebuild whose table
+    /// lacks its marker, then the plan's statements again when any rebuild ran, so the triggers
+    /// and indexes of a rebuilt table exist again. Every step shares one writer transaction,
+    /// begun with `BEGIN IMMEDIATE` before any of them: a failed step, a rebuild that changes a
+    /// row, a rebuilt table left without its marker, or a marked table with other columns rolls
+    /// the whole plan back and the store keeps the shape it had.
+    pub fn apply_pack_schema(
+        &self,
+        statements: &[&'static str],
+        additions: &[khive_types::PackColumnAddition],
+        replacements: &[khive_types::PackTableReplacement],
+    ) -> Result<(), SqliteError> {
         let writer = self.pool.writer_for_schema()?;
         writer.transaction(|conn| {
             pack_schema::add_missing_columns(conn, additions)?;
             for &stmt in statements {
                 conn.execute_batch(stmt)?;
             }
+            if pack_schema::replace_tables(conn, replacements)? {
+                for &stmt in statements {
+                    conn.execute_batch(stmt)?;
+                }
+            }
+            pack_schema::validate_replacements(conn, replacements)?;
             pack_schema::validate_columns(conn, additions)?;
             Ok(())
         })

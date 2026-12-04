@@ -195,6 +195,8 @@ impl Pack for OperationPack {
         pack: Self::NAME,
         statements: crate::schema::OPERATION_SCHEMA_STATEMENTS,
     });
+    const SCHEMA_TABLE_REPLACEMENTS: &'static [khive_types::PackTableReplacement] =
+        crate::schema::OPERATION_TABLE_REPLACEMENTS;
 }
 
 impl OperationPack {

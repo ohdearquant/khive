@@ -1,0 +1,422 @@
+//! The record kind check of an operation store takes `goal` through the pack's declared table
+//! rebuild (ADR-028 Amendment A7), on a store a 0.25.0 boot created and keeps open beside it.
+//!
+//! The released boot applies 0.25.0's operation statements: `sql/` is unchanged since 0.25.0 but
+//! for the kind check, whose released text is `fixtures/operation-records-0.25.0.sql`. Both boots
+//! record through this tree's verbs, whose record SQL is unchanged since 0.25.0 as well, so this
+//! shows the storage side of a released binary. How a released binary decodes a record kind it
+//! does not know is not exercised here.
+
+use std::path::{Path, PathBuf};
+
+use khive_pack_operation::OperationPack;
+use khive_runtime::{
+    KhiveRuntime, PackRegistry, RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+};
+use khive_storage::{SqlStatement, SqlValue};
+use khive_types::Pack;
+use serde_json::{json, Value};
+
+use khive_pack_forms as _;
+use khive_pack_kg as _;
+
+const TYPES: &str = "filing-types";
+const CLERK: &str = "clerk-x";
+const AS_OF: &str = "2100-01-01T00:00:00.000000Z";
+
+/// The operation pack's schema statements as 0.25.0 applies them at its start.
+const RELEASED_STATEMENTS: &[&str] = &[
+    include_str!("../sql/001-operation-definitions.sql"),
+    include_str!("../sql/002-operations.sql"),
+    include_str!("fixtures/operation-records-0.25.0.sql"),
+    include_str!("../sql/004-operation-slot-decisions.sql"),
+    include_str!("../sql/005-operation-source-orders.sql"),
+    include_str!("../sql/006-operation-record-actors.sql"),
+];
+
+#[derive(Clone, Copy)]
+enum Boot {
+    /// The schema a 0.25.0 binary applies at its start.
+    Released,
+    /// This tree's schema plan, with its declared rebuild.
+    Current,
+}
+
+struct Store {
+    registry: VerbRegistry,
+    runtime: KhiveRuntime,
+}
+
+fn clerk() -> RequestIdentity {
+    RequestIdentity {
+        namespace: "local".to_owned(),
+        actor_id: Some(CLERK.to_owned()),
+        visible_namespaces: vec![TYPES.to_owned()],
+        ..Default::default()
+    }
+}
+
+fn author() -> RequestIdentity {
+    RequestIdentity {
+        namespace: TYPES.to_owned(),
+        actor_id: Some("type-author".to_owned()),
+        ..Default::default()
+    }
+}
+
+fn person(key: &str) -> Value {
+    json!({"kind": "person", "key": key})
+}
+
+impl Store {
+    fn open(path: &Path, boot: Boot) -> Self {
+        let packs = vec![
+            "kg".to_owned(),
+            "forms".to_owned(),
+            OperationPack::NAME.to_owned(),
+        ];
+        let runtime = KhiveRuntime::new(RuntimeConfig {
+            db_path: Some(path.to_path_buf()),
+            packs: packs.clone(),
+            actor_id: Some(CLERK.to_owned()),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("file runtime without embedding services");
+        let mut builder = VerbRegistryBuilder::new();
+        builder.with_actor_id(Some(CLERK.to_owned()));
+        PackRegistry::register_packs(&packs, runtime.clone(), &mut builder)
+            .expect("the operation pack and the packs it requires");
+        let registry = builder.build().expect("registry");
+        match boot {
+            Boot::Current => registry
+                .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+                .expect("current schema"),
+            Boot::Released => {
+                for (plan, additions) in registry.all_schema_plans_with_columns() {
+                    if plan.pack != OperationPack::NAME {
+                        runtime
+                            .backend()
+                            .apply_pack_ddl_statements_with_columns(plan.statements, additions)
+                            .expect("schema of the required packs");
+                    }
+                }
+                runtime
+                    .backend()
+                    .apply_pack_ddl_statements(RELEASED_STATEMENTS)
+                    .expect("released operation schema");
+            }
+        }
+        runtime.install_edge_rules(registry.all_edge_rules());
+        Self { registry, runtime }
+    }
+
+    async fn call(&self, identity: RequestIdentity, verb: &str, params: Value) -> Value {
+        self.registry
+            .dispatch_with_identity(verb, params.clone(), Some(identity))
+            .await
+            .unwrap_or_else(|e| panic!("{verb} {params}: {e}"))
+    }
+
+    async fn define(&self) {
+        let document: Value =
+            serde_json::from_str(include_str!("fixtures/joint-filing.json")).expect("fixture");
+        self.call(
+            author(),
+            "operation.define",
+            json!({"document": document, "namespace": TYPES}),
+        )
+        .await;
+    }
+
+    /// An operation with two applicants, the office and the preparer: four binding records.
+    async fn opened(&self) -> String {
+        let opened = self
+            .call(
+                clerk(),
+                "operation.open",
+                json!({
+                    "type": "joint-filing",
+                    "bindings": {
+                        "applicant": [person("a1"), person("a2")],
+                        "office": {"kind": "office", "key": "registry"},
+                        "preparer": person("preparer-1"),
+                    }
+                }),
+            )
+            .await;
+        opened["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_owned()
+    }
+
+    async fn record(&self, operation: &str, key: &str) {
+        self.call(
+            clerk(),
+            "operation.record",
+            json!({
+                "operation": operation,
+                "items": [{"kind": "act", "key": key, "step": "request"}],
+            }),
+        )
+        .await;
+    }
+
+    async fn frontier(&self, operation: &str) -> Value {
+        self.call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation": operation, "as_of": AS_OF}),
+        )
+        .await
+    }
+
+    async fn frontier_error(&self, operation: &str) -> String {
+        self.registry
+            .dispatch_with_identity(
+                "operation.frontier",
+                json!({"operation": operation, "as_of": AS_OF}),
+                Some(clerk()),
+            )
+            .await
+            .expect_err("a frontier over a record kind the reader does not know")
+            .to_string()
+    }
+
+    /// The `value` column of every row the query returns.
+    async fn values(&self, sql: &str) -> Vec<String> {
+        let mut reader = self.runtime.sql().reader().await.expect("sql reader");
+        reader
+            .query_all(SqlStatement::new(sql, vec![]))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .iter()
+            .map(|row| row.text("value").expect("value").to_owned())
+            .collect()
+    }
+
+    /// Every row of both tables, one line each, in key order.
+    async fn rows(&self) -> Vec<String> {
+        let mut rows = self
+            .values(
+                "SELECT operation_id || '|' || sequence || '|' || namespace || '|' || kind \
+                 || '|' || caller_key || '|' || payload_digest || '|' || hex(payload_bytes) \
+                 || '|' || observed_at_us || '|' || recorded_at_us \
+                 || '|' || COALESCE(supersedes_sequence, '') AS value \
+                 FROM operation_records ORDER BY operation_id, sequence",
+            )
+            .await;
+        rows.extend(
+            self.values(
+                "SELECT operation_id || '|' || sequence || '|' || namespace || '|' || recorded_by \
+                 AS value FROM operation_record_actors ORDER BY operation_id, sequence",
+            )
+            .await,
+        );
+        rows
+    }
+
+    async fn stored_records_table(&self) -> String {
+        self.values(
+            "SELECT sql AS value FROM sqlite_schema \
+             WHERE type = 'table' AND name = 'operation_records'",
+        )
+        .await
+        .concat()
+    }
+
+    /// Where each table's pages start: a rebuilt table starts somewhere else.
+    async fn root_pages(&self) -> Vec<String> {
+        self.values(
+            "SELECT name || ' ' || rootpage AS value FROM sqlite_schema WHERE type = 'table' \
+             AND name IN ('operation_records', 'operation_record_actors') ORDER BY name",
+        )
+        .await
+    }
+
+    /// The triggers and indexes on both tables.
+    async fn guards(&self) -> Vec<String> {
+        self.values(
+            "SELECT type || ' ' || name AS value FROM sqlite_schema \
+             WHERE type IN ('trigger', 'index') \
+             AND tbl_name IN ('operation_records', 'operation_record_actors') \
+             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .await
+    }
+
+    async fn execute(&self, sql: &str, operation: &str) -> Result<u64, String> {
+        let mut writer = self.runtime.sql().writer().await.expect("sql writer");
+        writer
+            .execute(SqlStatement::new(
+                sql,
+                vec![SqlValue::Text(operation.to_owned())],
+            ))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// A `goal` row at the operation's next sequence, written directly: no verb writes one yet.
+    /// Its payload is `{"kind":"goal"}`.
+    async fn insert_goal(&self, operation: &str) -> Result<u64, String> {
+        self.execute(
+            "INSERT INTO operation_records (operation_id, sequence, namespace, kind, caller_key, \
+             payload_digest, payload_bytes, observed_at_us, recorded_at_us) \
+             SELECT operation_id, MAX(sequence) + 1, namespace, 'goal', 'goal-1', 'goal-digest', \
+             x'7b226b696e64223a22676f616c227d', 0, 0 FROM operation_records WHERE operation_id = ?1 \
+             GROUP BY operation_id, namespace",
+            operation,
+        )
+        .await
+    }
+
+    async fn assert_append_only(&self, operation: &str) {
+        for (sql, refusal) in [
+            (
+                "UPDATE operation_records SET caller_key = 'changed' WHERE operation_id = ?1",
+                "operation records are immutable",
+            ),
+            (
+                "DELETE FROM operation_records WHERE operation_id = ?1",
+                "operation records are immutable",
+            ),
+            (
+                "UPDATE operation_record_actors SET recorded_by = 'changed' WHERE operation_id = ?1",
+                "operation record actors are immutable",
+            ),
+            (
+                "DELETE FROM operation_record_actors WHERE operation_id = ?1",
+                "operation record actors are immutable",
+            ),
+        ] {
+            let error = self.execute(sql, operation).await.expect_err(sql);
+            assert!(error.contains(refusal), "{sql}: {error}");
+        }
+    }
+}
+
+fn scratch_store() -> PathBuf {
+    std::env::temp_dir().join(format!("operation-rebuild-{}.db", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test]
+async fn a_released_store_is_rebuilt_once_while_the_released_boot_keeps_reading_and_appending() {
+    let path = scratch_store();
+    let released = Store::open(&path, Boot::Released);
+    released.define().await;
+    let first = released.opened().await;
+    released.record(&first, "request-1").await;
+    assert!(!released.stored_records_table().await.contains("'goal'"));
+    let refused = released
+        .insert_goal(&first)
+        .await
+        .expect_err("the released check refuses goal");
+    assert!(
+        refused.to_lowercase().contains("check constraint"),
+        "{refused}"
+    );
+    let rows = released.rows().await;
+    let guards = released.guards().await;
+    assert_eq!(guards.len(), 10, "{guards:?}");
+    let pages = released.root_pages().await;
+    let first_frontier = released.frontier(&first).await;
+
+    // The current boot rebuilds both tables while the released boot stays open.
+    let current = Store::open(&path, Boot::Current);
+    assert!(current.stored_records_table().await.contains("'goal'"));
+    assert_ne!(current.root_pages().await, pages);
+    assert_eq!(current.rows().await, rows);
+    assert_eq!(current.guards().await, guards);
+    assert_eq!(
+        current
+            .values("SELECT CAST(count(*) AS TEXT) AS value FROM pragma_foreign_key_check")
+            .await,
+        ["0"]
+    );
+    current.assert_append_only(&first).await;
+
+    // Each boot reads what the other wrote, the released one through its open connections.
+    assert_eq!(released.frontier(&first).await, first_frontier);
+    assert_eq!(current.frontier(&first).await, first_frontier);
+    let second = released.opened().await;
+    released.record(&second, "request-2").await;
+    assert_eq!(
+        current.frontier(&second).await,
+        released.frontier(&second).await
+    );
+    let third = current.opened().await;
+    current.record(&third, "request-3").await;
+    assert_eq!(
+        released.frontier(&third).await,
+        current.frontier(&third).await
+    );
+
+    // The rebuilt check admits the new kind. A reader whose record payloads have no goal kind,
+    // as 0.25.0's have none, fails on that operation by its payload and on no other.
+    current
+        .insert_goal(&third)
+        .await
+        .expect("the rebuilt check admits goal");
+    for store in [&released, &current] {
+        let error = store.frontier_error(&third).await;
+        assert!(
+            error.contains("record payload") && error.contains("goal"),
+            "{error}"
+        );
+        assert_eq!(store.frontier(&first).await, first_frontier);
+    }
+
+    let rows = current.rows().await;
+    let pages = current.root_pages().await;
+    drop(released);
+    drop(current);
+
+    // Each starts again: the released statements change nothing and nothing is rebuilt twice.
+    let released = Store::open(&path, Boot::Released);
+    assert_eq!(released.root_pages().await, pages);
+    assert_eq!(released.rows().await, rows);
+    let fourth = released.opened().await;
+    released.record(&fourth, "request-4").await;
+    let current = Store::open(&path, Boot::Current);
+    assert_eq!(current.root_pages().await, pages);
+    assert_eq!(
+        current.frontier(&fourth).await,
+        released.frontier(&fourth).await
+    );
+    drop(released);
+    drop(current);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+/// The text of one `CREATE TABLE` body, from after `opening` to the closing line.
+fn create_body(sql: &str, opening: &str) -> String {
+    let start = sql
+        .find(opening)
+        .unwrap_or_else(|| panic!("no {opening:?}"))
+        + opening.len();
+    let end = start + sql[start..].find("\n);").expect("end of the CREATE TABLE");
+    sql[start..end].to_owned()
+}
+
+/// The rebuild creates each table exactly as the pack's own statement does, under another name.
+#[test]
+fn the_rebuild_creates_each_table_as_its_own_statement_does() {
+    let script = include_str!("../sql/replace-operation-records.sql");
+    for (statement, table) in [
+        (
+            include_str!("../sql/003-operation-records.sql"),
+            "operation_records",
+        ),
+        (
+            include_str!("../sql/006-operation-record-actors.sql"),
+            "operation_record_actors",
+        ),
+    ] {
+        let declared = create_body(statement, &format!("CREATE TABLE IF NOT EXISTS {table} ("));
+        let rebuilt = create_body(script, &format!("CREATE TABLE {table}_replacement ("))
+            .replace("operation_records_replacement", "operation_records");
+        assert_eq!(rebuilt, declared, "{table}");
+    }
+}

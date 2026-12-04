@@ -218,6 +218,7 @@ impl PackRuntime for Probe<'_> {
         note_property_policies -> &'static [khive_types::NotePropertyPolicySpec] = &PROBE_PROPERTY_POLICIES;
         note_embedding_policies -> &'static [khive_types::NoteEmbeddingPolicySpec] = &[];
         schema_column_additions -> &'static [khive_types::PackColumnAddition] = &[];
+        schema_table_replacements -> &'static [khive_types::PackTableReplacement] = &[];
         validation_rules -> &'static [khive_runtime::ValidationRule] = &[];
         registered_embedding_model_names -> Vec<String> = vec!["probe-model".into()];
         mounted_namespace -> Option<&str> = Some("probe-mount");
@@ -529,6 +530,11 @@ async fn forwards_every_runtime_method_to_the_same_inner_instance() {
     assert_eq!(plan.pack, "probe");
     assert_eq!(plan.statements, &["probe ddl"]);
     assert!(called!(schema_column_additions, wrapper.schema_column_additions()).is_empty());
+    assert!(called!(
+        schema_table_replacements,
+        wrapper.schema_table_replacements()
+    )
+    .is_empty());
     assert!(called!(validation_rules, wrapper.validation_rules()).is_empty());
     called!(register_embedders, wrapper.register_embedders(&runtime));
     called!(
