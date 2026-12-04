@@ -680,6 +680,22 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
         })
         .collect();
     let fields = graph.of_type(FIELD);
+    let rule_premises: HashSet<Uuid> = graph
+        .of_type(FORM_RULE)
+        .into_iter()
+        .filter(|rule| graph.form_of(rule).is_some())
+        .flat_map(|rule| graph.out(rule.id, EdgeRelation::DependsOn))
+        .collect();
+    let rule_fields: HashSet<Uuid> = rule_premises
+        .iter()
+        .filter_map(|id| {
+            if graph.is(*id, FIELD) {
+                Some(*id)
+            } else {
+                graph.parent_field(*id)
+            }
+        })
+        .collect();
     let without_definition: Vec<Value> = fields
         .iter()
         .filter(|f| definition(f).is_none_or(|d| d.trim().is_empty()))
@@ -689,7 +705,9 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
     // options is marked as reached through its values.
     let without_items: Vec<Value> = fields
         .iter()
-        .filter(|f| !is_general(f) && graph.items_of_field(f.id).is_empty())
+        .filter(|f| {
+            !is_general(f) && !rule_fields.contains(&f.id) && graph.items_of_field(f.id).is_empty()
+        })
         .map(|f| {
             let mut entry = brief_of(f);
             entry["through_values"] = json!(graph
@@ -713,7 +731,10 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
     let values_without_options: Vec<Value> = graph
         .of_type(FIELD_VALUE)
         .into_iter()
-        .filter(|v| graph.incoming(v.id, EdgeRelation::VariantOf).is_empty())
+        .filter(|v| {
+            !rule_premises.contains(&v.id)
+                && graph.incoming(v.id, EdgeRelation::VariantOf).is_empty()
+        })
         .map(|v| {
             json!({
                 "id": v.id.to_string(),
@@ -759,6 +780,7 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
                 }
                 FIELD => {
                     is_general(node)
+                        || rule_fields.contains(&node.id)
                         || !graph.children_of_field(node.id).is_empty()
                         || !graph.items_of_field(node.id).is_empty()
                         || graph

@@ -863,6 +863,48 @@ async fn a_one_of_line_counts_for_its_group_when_it_shares_a_slot() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_required_choice_and_its_group_report_one_missing_answer() {
+    let store = Store::new();
+    let mut question = line("Delivery", 1, "s", "delivery");
+    question["item_kind"] = json!("choice");
+    let mut post = line("By post", 2, "s", "delivery");
+    post["item_kind"] = json!("choice");
+    post["value"] = json!("post");
+    post["necessity"] = json!("one_of");
+    post["group"] = json!("delivery method");
+    let mut collect = post.clone();
+    collect["label"] = json!("Collect");
+    collect["order"] = json!(3);
+    collect["value"] = json!("collect");
+    store.load(json!({
+        "form_id": "CHOICE-GROUP", "revision": "1", "title": "Delivery method",
+        "source": source(7),
+        "terms": {"kinds": ["party"], "roles": ["recipient"]},
+        "subjects": [{"id": "s", "kind": "party", "role": "recipient"}],
+        "fields": [{"name": "delivery", "definition": "How the recipient receives the document.", "value_type": "choice", "values": [{"name": "post", "definition": "By mail."}, {"name": "collect", "definition": "In person."}]}],
+        "items": [question, post, collect]
+    })).await;
+    let open = store.check(&["CHOICE-GROUP"], json!([])).await;
+    let findings = missing(&open);
+    assert_eq!(findings.len(), 1, "{open}");
+    assert_eq!(
+        findings[0]["lines"].as_array().map(Vec::len),
+        Some(3),
+        "{open}"
+    );
+    for value in ["post", "collect"] {
+        let answered = store
+            .check(
+                &["CHOICE-GROUP"],
+                json!([{"subject": "s", "field": "delivery", "value": value}]),
+            )
+            .await;
+        assert!(missing(&answered).is_empty(), "{answered}");
+        assert_eq!(answered["consistent"], true, "{answered}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn repeats_is_bounded_at_load() {
     let store = Store::new();
     let mut document = form_a();
