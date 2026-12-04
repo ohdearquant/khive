@@ -18,6 +18,9 @@ Rule 8 constraints 1 and 4 name it beside `restore`'s ownership comparison. No r
 rule to the memory row a `supersedes` write names; Rule 9's qualifications and Rule 8 constraint 1 name it under the same
 comparison. The id still resolves unscoped, and a target that is not a memory row keeps Rule 9 as written. No read
 gains a check.
+**Qualified**: proposed 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
+lets a verb declare that it reads the caller's default read set while it writes the named namespace; every verb
+that does not declare keeps Rule 3 as written.
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -190,6 +193,76 @@ in-scope edges returns an empty list; control, an in-scope anchor with no edges 
 list.
 
 **Refs.** #3204.
+
+### Qualification: a verb that writes the named namespace and reads the caller's default read set
+
+**Status**: proposed, dated 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
+changes nothing for any other verb.
+
+**Context.** Under Rule 3, a call that names `namespace=X` reads and writes exactly `[X]`. A verb
+that writes one namespace and must read records published in another cannot be called that way.
+The operation pack (ADR-222 section 10) is the first case: a type is published in one namespace,
+and its operations are opened and recorded in another. Today that works only with no namespace
+named, so the operations land in `local`.
+
+**Decision.** A verb may declare, on its definition, that it reads the caller's default read set
+while writing the named namespace. The declaration is a static field of the verb definition and is
+shown in the verb's help. It is never a call parameter, and no call can turn it on for a verb that
+does not declare it.
+
+For a declared verb called with `namespace=X`:
+
+1. The write namespace is `X` alone. The verb writes no row into any other namespace.
+2. The read set is the set the same caller would read with no namespace named: `['local'] ∪
+   visible_namespaces` as Rule 3b assembles it, or, under a TenantGate, the set that gate mints from
+   the authenticated identity, never the configured list. The named namespace `X` is read as well,
+   as Rule 3 already reads it for any call naming it. The read set of a declared verb is therefore
+   that default set together with `X`, and it grants no read that the caller does not already have
+   through either path.
+3. The Gate is consulted for the write to `X` exactly as for any explicit-namespace write (Rule 4).
+   The request the Gate sees says that the verb is declared, so a gate can refuse the wider read; a
+   gate that mints the read set mints it as for a call with no namespace named.
+
+A verb that a declared verb dispatches with no namespace of its own keeps the declared verb's
+token: it writes `X`, reads the same set, and gains nothing the outer call did not have.
+
+A declared verb called with no namespace named behaves exactly as an undeclared verb does. Every
+verb that does not declare keeps Rule 3 unchanged: `list(namespace="ns-beta")` returns only
+`ns-beta`.
+
+The first declared verbs are `operation.open` and `operation.record`. Declaring any other verb is a
+change that names that verb in its own pull request, with the arms below run for it.
+
+Arms:
+
+- (i) A caller whose default read set does not include `N` calls a declared verb with
+  `namespace=X` and receives nothing from `N`: a type published only in `N` is refused as not
+  found, and the refusal names no record of `N`.
+- (ii) `list(namespace="X")` and every other undeclared multi-record read with `namespace=X`
+  returns only `X`, as before.
+- (iii) A declared verb called with `namespace=X` writes rows only into `X`, counted per namespace
+  before and after the call.
+- (iv) Arm (i) under a TenantGate: the declared verb's read set is the gate-minted set, and a
+  namespace in the configured list but outside the gate-minted set gives nothing.
+- (v) Control: the same declared verb with no namespace named reads and writes as it does today.
+- (vi) A declared verb reads the operation it appends to in `X` when `X` is outside the caller's
+  default read set.
+
+This also lifts the limit ADR-222 section 10 states for `operation.open` and `operation.record`.
+The tokens `operation.replay` and `operation.propose` need, which write the type namespace and read
+operation namespaces, are the same declaration applied to those verbs when they land, each in its own
+pull request.
+
+**Alternatives considered.**
+
+- Every call that names a namespace reads the default set. Rejected: it ends Rule 3's precise read
+  for every verb of every pack.
+- A call parameter that widens the read. Rejected: a caller could turn it on for any verb.
+
+**Consequences.** No behaviour change for an undeclared verb. A declared verb called with a
+namespace named starts finding records it refused before.
+
+**Refs.** #7238, #7239.
 
 ---
 
