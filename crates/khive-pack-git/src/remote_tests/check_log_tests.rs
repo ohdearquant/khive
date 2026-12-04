@@ -252,11 +252,6 @@ async fn remote_check_log_refuses_before_any_platform_read() {
             "invalid_params",
         ),
         (
-            "tail integral float",
-            json!({"check_run":7,"tail_lines":1.0}),
-            "invalid_params",
-        ),
-        (
             "tail text",
             json!({"check_run":7,"tail_lines":"1"}),
             "invalid_params",
@@ -328,12 +323,19 @@ async fn remote_check_log_requested_tail_keeps_the_same_blob_and_byte_caps() {
         .call(&f.actor, "git.check_log", json!({"check_run":7}))
         .await
         .unwrap();
-    for lines in [0, 1, 3, 200] {
+    // Canonical dispatch accepts exact whole-number floats for integer parameters.
+    for (argument, lines) in [
+        (json!(0), 0usize),
+        (json!(1), 1),
+        (json!(1.0), 1),
+        (json!(3), 3),
+        (json!(200), 200),
+    ] {
         let reply = f
             .call(
                 &f.actor,
                 "git.check_log",
-                json!({"check_run":7,"tail_lines":lines}),
+                json!({"check_run":7,"tail_lines":argument}),
             )
             .await
             .unwrap();
@@ -352,7 +354,7 @@ async fn remote_check_log_requested_tail_keeps_the_same_blob_and_byte_caps() {
             assert!(reply.get("tail").is_none(), "{reply}");
         } else {
             let tail = reply["tail"].as_str().unwrap();
-            assert_eq!(tail.lines().count(), lines as usize);
+            assert_eq!(tail.lines().count(), lines);
             assert!(log.ends_with(tail));
         }
         assert_eq!(log_calls(&f).last().unwrap()["limit"], 8 * 1024 * 1024);

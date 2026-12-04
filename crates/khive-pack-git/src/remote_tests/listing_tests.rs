@@ -193,7 +193,7 @@ async fn remote_lists_refuse_invalid_limits_before_reading() {
             json!(-1),
             json!(1001),
             json!(u64::MAX),
-            json!(100.0),
+            json!(100.5),
             json!("100"),
             json!(true),
             json!([]),
@@ -204,7 +204,10 @@ async fn remote_lists_refuse_invalid_limits_before_reading() {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("invalid_params"), "{verb}: {error}");
+            assert!(
+                error.contains("invalid_params"),
+                "{verb} limit {limit}: {error}"
+            );
         }
     }
     assert!(state_calls(&f).is_empty());
@@ -237,7 +240,8 @@ async fn remote_lists_default_to_one_hundred_and_probe_exact_boundaries() {
                     state.issue_list_reply = Some(json!(rows));
                 }
             }
-            for params in [json!({}), json!({"limit":100})] {
+            // Canonical dispatch normalizes exact whole-number floats before the handler.
+            for params in [json!({}), json!({"limit":100}), json!({"limit":100.0})] {
                 let calls_before = state_calls(&f).len();
                 let result = f.call(&f.actor, verb, params).await.unwrap();
                 assert_eq!(result[key].as_array().unwrap().len() as u64, total.min(100));

@@ -2190,9 +2190,10 @@ was left out.
 ### A31.1 How many entries a listing reads
 
 1. **`git.pr_list(repo, state?, limit?)` and `git.issue_list(repo, state?, limit?)`.** `limit` is an
-   integer from 1 through 1,000, and 100 when omitted. Null, zero, a negative, a number past 1,000,
-   a number written with a fraction part (`100.0` included), a string, a boolean, a list and an
-   object each refuse `invalid_params` before any platform request. The default changes: a call
+   integer from 1 through 1,000, and 100 when omitted. Canonical dispatch keeps its existing
+   normalization of exact whole-number JSON floats, so `100.0` is read as 100. Null, zero, a
+   negative, a number past 1,000, a non-integral number, a string, a boolean, a list and an object
+   each refuse `invalid_params` before any platform request. The default changes: a call
    naming no limit reads at most 100 entries, where Amendment 23 item 3 read up to 1,000.
 2. **Pages.** A limit up to 100 is read as one page of that size. A larger limit is read in pages
    of one hundred from the first, the last page contributing only the entries the limit leaves.
@@ -2218,9 +2219,10 @@ was left out.
 ### A31.2 How many log lines come back inline
 
 1. **`git.check_log(repo, check_run, tail_lines?)`.** `tail_lines` is an integer from 0 through
-   200, and 200 when omitted. A negative, a number past 200, a number written with a fraction part
-   (`1.0` included), a string, null and a boolean each refuse `invalid_params` before the policy
-   decision and any platform request.
+   200, and 200 when omitted. Canonical dispatch keeps its existing normalization of exact
+   whole-number JSON floats, so `1.0` is read as 1. A negative, a number past 200, a non-integral
+   number, a string, null and a boolean each refuse `invalid_params` before the policy decision
+   and any platform request.
 2. **What changes.** A positive value returns at most that many last lines under `tail`, still
    within 16 KiB cut at a character boundary, a final line break starting no line of its own, as
    Amendment 18 item 1 has it. Zero leaves `tail` out of the reply.
@@ -2254,7 +2256,8 @@ caps, and writes no receipt for any of the four reads.
 
 ### Acceptance
 
-173. **The default and its boundaries.** For each listing, with no `limit` and with `limit` 100: 99
+173. **The default and its boundaries.** For each listing, with no `limit` and with `limit` 100 or
+     `100.0`: 99
      entries return 99 rows after two requests, the repository and one page of 100, with
      `truncated` false; 100 entries return 100 rows after three, the third a request for one entry
      at position 101, with `truncated` false; 101 entries return the first 100 after three requests
@@ -2262,7 +2265,7 @@ caps, and writes no receipt for any of the four reads.
 174. **Limits between page boundaries.** For limits 1, 99, 101, 150 and 1,000, each listing of one
      entry fewer than the limit, exactly as many and one more returns numbers 1 up to the smaller of
      the count and the limit, in order, with `truncated` true for one more alone.
-175. **Invalid limits.** Null, 0, -1, 1,001, the largest unsigned integer, `100.0`, `"100"`, true,
+175. **Invalid limits.** Null, 0, -1, 1,001, the largest unsigned integer, `100.5`, `"100"`, true,
      a list and an object each refuse `invalid_params` for both verbs, with no platform request and
      nothing written.
 176. **A repeated number.** A listing of 100 entries whose next page repeats number 1 and then adds
@@ -2276,12 +2279,12 @@ caps, and writes no receipt for any of the four reads.
      back with both times as sent and `text_altered` false (control).
 178. **Arm 117 under a named limit.** Arm 117's listings, read with `limit` 1,000, keep its request
      counts, rows and `truncated` values.
-179. **The inline tail.** On a log of 220 lines, `tail_lines` 1, 3 and 200 return that many last
+179. **The inline tail.** On a log of 220 lines, `tail_lines` 1, `1.0`, 3 and 200 return that many last
      lines, and 0 returns no `tail`. Each call returns the same `log` reference, the same stored
      bytes, the same `bytes`, `kept_bytes`, `total_bytes`, `complete` and `check_run` as the call
      naming none, and asks the platform for the log under the same 8 MiB limit. The verb's published
      schema gives `tail_lines` as an integer from 0 through 200, default 200.
-180. **Invalid tails.** -1, 201, 1.5, `1.0`, `"1"`, null and false each refuse `invalid_params`
+180. **Invalid tails.** -1, 201, 1.5, `"1"`, null and false each refuse `invalid_params`
      before any platform request.
 181. **The conclusion filter.** With one completed run for each of the eight conclusions and one run
      in progress, a call with no filter returns all nine runs and `conclusions` null. A call naming
@@ -2299,4 +2302,5 @@ Mutation expectations, stated before running: dropping the repeated-number check
 counting the limit after repeats are dropped turns 176's second half red; deciding `truncated` from
 the filtered runs turns 181 red; filtering before counting turns 181 and 183 red; returning an empty
 `tail` for zero instead of leaving it out turns 179 red; keeping the old thousand-entry default
-turns 173 red; accepting a fraction part turns 175 and 180 red.
+turns 173 red; refusing exact whole-number floats turns 173 and 179 red; accepting a non-integral
+number turns 175 and 180 red.
