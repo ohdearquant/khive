@@ -84,27 +84,27 @@ fn the_credential_is_replaced_again_over_the_cleaned_text() {
 
 #[test]
 fn tail_is_bounded_by_lines() {
-    assert_eq!(tail(""), "");
-    assert_eq!(tail("one\ntwo\n"), "one\ntwo\n");
+    assert_eq!(tail("", TAIL_LINES), "");
+    assert_eq!(tail("one\ntwo\n", TAIL_LINES), "one\ntwo\n");
     let lines = |n: usize| -> String { (0..n).map(|i| format!("line {i}\n")).collect() };
     let exact = lines(TAIL_LINES);
-    assert_eq!(tail(&exact), exact);
+    assert_eq!(tail(&exact, TAIL_LINES), exact);
     let over = lines(TAIL_LINES + 1);
-    assert_eq!(tail(&over), &over["line 0\n".len()..]);
+    assert_eq!(tail(&over, TAIL_LINES), &over["line 0\n".len()..]);
     let many = lines(3 * TAIL_LINES);
-    let kept = tail(&many);
+    let kept = tail(&many, TAIL_LINES);
     assert_eq!(kept.lines().count(), TAIL_LINES);
     assert!(kept.starts_with(&format!("line {}\n", 2 * TAIL_LINES)));
     assert!(many.ends_with(kept));
     // Without a final line break the count is the same.
     let open = many.trim_end_matches('\n');
-    assert_eq!(tail(open).lines().count(), TAIL_LINES);
+    assert_eq!(tail(open, TAIL_LINES).lines().count(), TAIL_LINES);
 }
 
 #[test]
 fn tail_is_bounded_by_bytes_at_a_character_boundary() {
     let wide = "\u{e9}".repeat(TAIL_BYTES) + "x";
-    let kept = tail(&wide);
+    let kept = tail(&wide, TAIL_LINES);
     assert!(kept.len() <= TAIL_BYTES);
     assert!(kept.len() + 1 >= TAIL_BYTES);
     assert!(kept.ends_with("\u{e9}x"));
@@ -133,4 +133,31 @@ fn clean_lines_keeps_breaks_bounds_characters_and_reports_changes() {
         json!("x")
     );
     assert!(altered);
+}
+
+#[test]
+fn tail_honors_requested_line_count_with_or_without_final_newline() {
+    for text in ["one\ntwo\nthree", "one\ntwo\nthree\n"] {
+        assert_eq!(tail(text, 0), "");
+        assert_eq!(
+            tail(text, 1),
+            if text.ends_with('\n') {
+                "three\n"
+            } else {
+                "three"
+            }
+        );
+        assert_eq!(
+            tail(text, 2),
+            if text.ends_with('\n') {
+                "two\nthree\n"
+            } else {
+                "two\nthree"
+            }
+        );
+        assert_eq!(tail(text, 200), text);
+    }
+    let text = "界".repeat(TAIL_BYTES) + "\n";
+    assert!(tail(&text, 1).len() <= TAIL_BYTES);
+    assert!(text.ends_with(tail(&text, 1)));
 }

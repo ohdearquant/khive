@@ -1,5 +1,8 @@
 //! `git.pr_list` and `git.issue_list`: bounded listings from the platform.
 
+#[cfg(unix)]
+use std::collections::BTreeSet;
+
 use khive_runtime::{NamespaceToken, RuntimeError, VerbRegistry};
 use serde_json::{json, Value};
 
@@ -13,10 +16,11 @@ use crate::{credentials, GitPack};
 #[cfg(unix)]
 const PAGE: u64 = 100;
 
-/// Pages read per call: ten pages of one hundred, newest first. A longer listing is returned up
-/// to that bound, and `truncated` says whether the platform holds more.
 #[cfg(unix)]
-const PAGES: u64 = 10;
+const DEFAULT_LIMIT: u64 = 100;
+
+#[cfg(unix)]
+const MAX_LIMIT: u64 = 1000;
 
 /// What a listing resolved to before its first listing request.
 #[cfg(unix)]
@@ -25,6 +29,7 @@ struct ListTarget {
     index: usize,
     slug: String,
     state: String,
+    limit: u64,
     secret: credentials::Secret,
 }
 
@@ -44,12 +49,39 @@ fn requested_state(params: &Value) -> Result<&str, RuntimeError> {
 }
 
 #[cfg(unix)]
+fn requested_limit(params: &Value) -> Result<u64, RuntimeError> {
+    match params.get("limit") {
+        None => Ok(DEFAULT_LIMIT),
+        Some(value) => value
+            .as_u64()
+            .filter(|limit| (1..=MAX_LIMIT).contains(limit))
+            .ok_or_else(|| RuntimeError::InvalidInput("invalid_params".into())),
+    }
+}
+
+#[cfg(unix)]
 fn positive_number(value: &Value, field: &str) -> Result<u64, Failure> {
     value
         .get(field)
         .and_then(Value::as_u64)
         .filter(|number| *number > 0)
         .ok_or_else(|| Failure::refused("remote_response"))
+}
+
+#[cfg(unix)]
+fn observed_state(value: &Value) -> Result<&str, Failure> {
+    let state = observed_string(value, "/state")?;
+    if !matches!(state, "open" | "closed") {
+        return Err(Failure::refused("remote_response"));
+    }
+    Ok(state)
+}
+
+#[cfg(unix)]
+fn observed_time<'a>(value: &'a Value, pointer: &str) -> Result<&'a str, Failure> {
+    let time = observed_string(value, pointer)?;
+    chrono::DateTime::parse_from_rfc3339(time).map_err(|_| Failure::refused("remote_response"))?;
+    Ok(time)
 }
 
 /// The listing request for one page. The order is named in the request, never left to the
@@ -87,7 +119,13 @@ impl GitPack {
             .list_target(token, registry, "git.pr_list", params)
             .await?;
         let (rows, truncated) = self
-            .read_list(target.secret.value(), &target.slug, "pulls", &target.state)
+            .read_list(
+                target.secret.value(),
+                &target.slug,
+                "pulls",
+                &target.state,
+                target.limit,
+            )
             .await
             .map_err(refuse)?;
         let mut altered = false;
@@ -101,14 +139,14 @@ impl GitPack {
                 Ok(json!({
                     "number": positive_number(pull_request, "number")?,
                     "title": line(observed_string(pull_request, "/title")?, &mut altered),
-                    "state": observed_string(pull_request, "/state")?,
+                    "state": observed_state(pull_request)?,
                     "draft": draft,
                     "author": author(pull_request, "/user/login", &mut altered)?,
                     "head_ref": line(observed_string(pull_request, "/head/ref")?, &mut altered),
                     "head_sha": observed_sha(pull_request, "/head/sha")?,
                     "base_ref": line(observed_string(pull_request, "/base/ref")?, &mut altered),
-                    "created_at": observed_string(pull_request, "/created_at")?,
-                    "updated_at": observed_string(pull_request, "/updated_at")?,
+                    "created_at": observed_time(pull_request, "/created_at")?,
+                    "updated_at": observed_time(pull_request, "/updated_at")?,
                 }))
             })
             .collect::<Result<Vec<_>, Failure>>()
@@ -147,7 +185,13 @@ impl GitPack {
             .list_target(token, registry, "git.issue_list", params)
             .await?;
         let (rows, truncated) = self
-            .read_list(target.secret.value(), &target.slug, "issues", &target.state)
+            .read_list(
+                target.secret.value(),
+                &target.slug,
+                "issues",
+                &target.state,
+                target.limit,
+            )
             .await
             .map_err(refuse)?;
         let mut altered = false;
@@ -169,12 +213,12 @@ impl GitPack {
             issues.push(json!({
                 "number": positive_number(issue, "number").map_err(refuse)?,
                 "title": line(observed_string(issue, "/title").map_err(refuse)?, &mut altered),
-                "state": observed_string(issue, "/state").map_err(refuse)?,
+                "state": observed_state(issue).map_err(refuse)?,
                 "author": author(issue, "/user/login", &mut altered).map_err(refuse)?,
                 "labels": labels(issue, &mut altered).map_err(refuse)?,
                 "comments": comments,
-                "created_at": observed_string(issue, "/created_at").map_err(refuse)?,
-                "updated_at": observed_string(issue, "/updated_at").map_err(refuse)?,
+                "created_at": observed_time(issue, "/created_at").map_err(refuse)?,
+                "updated_at": observed_time(issue, "/updated_at").map_err(refuse)?,
             }));
         }
         Ok(json!({
@@ -202,9 +246,10 @@ impl GitPack {
     ) -> Result<ListTarget, RuntimeError> {
         let params = crate::params::parse(verb, params)?;
         let invalid = || RuntimeError::InvalidInput("invalid_params".into());
-        validate_keys(&params, &["repo", "state"]).map_err(|_| invalid())?;
+        validate_keys(&params, &["repo", "state", "limit"]).map_err(|_| invalid())?;
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let state = requested_state(&params)?.to_owned();
+        let limit = requested_limit(&params)?;
         let (canonical, index) = self.read_gate(token, registry, verb, repo).await?;
         let target = self.remote_repository(&canonical).map_err(refuse)?;
         if target.slug.is_empty() {
@@ -236,13 +281,13 @@ impl GitPack {
             index,
             slug: target.slug,
             state,
+            limit,
             secret,
         })
     }
 
-    /// Pages of one hundred, newest created first, until a page holds fewer than one hundred or
-    /// ten pages have been read. After ten full pages one request for the single next row says
-    /// whether the platform holds more.
+    /// Read at most the requested number of platform entries before removing repeats.
+    /// A partial final page or a one-row lookahead establishes whether any entries remain.
     #[cfg(unix)]
     async fn read_list(
         &self,
@@ -250,23 +295,36 @@ impl GitPack {
         slug: &str,
         resource: &str,
         state: &str,
+        limit: u64,
     ) -> Result<(Vec<Value>, bool), Failure> {
         let mut rows = Vec::new();
-        for page in 1..=PAGES {
+        let mut seen = BTreeSet::new();
+        let per_page = PAGE.min(limit);
+        let mut remaining = limit;
+        for page in 1..=limit.div_ceil(per_page) {
             let reply = self
                 .api(
                     secret,
                     "GET",
-                    page_path(slug, resource, state, PAGE, page),
+                    page_path(slug, resource, state, per_page, page),
                     None,
                 )
                 .await?;
             let batch = reply
                 .as_array()
-                .filter(|batch| batch.len() as u64 <= PAGE)
+                .filter(|batch| batch.len() as u64 <= per_page)
                 .ok_or_else(|| Failure::refused("remote_response"))?;
-            rows.extend(batch.iter().cloned());
-            if (batch.len() as u64) < PAGE {
+            let take = (batch.len() as u64).min(remaining);
+            for row in batch.iter().take(take as usize) {
+                if seen.insert(positive_number(row, "number")?) {
+                    rows.push(row.clone());
+                }
+            }
+            remaining -= take;
+            if batch.len() as u64 > take {
+                return Ok((rows, true));
+            }
+            if (batch.len() as u64) < per_page {
                 return Ok((rows, false));
             }
         }
@@ -274,12 +332,13 @@ impl GitPack {
             .api(
                 secret,
                 "GET",
-                page_path(slug, resource, state, 1, PAGE * PAGES + 1),
+                page_path(slug, resource, state, 1, limit + 1),
                 None,
             )
             .await?;
         let next = next
             .as_array()
+            .filter(|batch| batch.len() <= 1)
             .ok_or_else(|| Failure::refused("remote_response"))?;
         Ok((rows, !next.is_empty()))
     }
