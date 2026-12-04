@@ -79,13 +79,13 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.open",
-        description: "Open an operation of a published type in the caller's namespace, pinned to one type version, with any slot bindings known now. The type must be visible to the caller and published in another namespace.",
+        description: "Open an operation of a published type in the caller's namespace, pinned to one type version, with any slot bindings known now. The type must be published in another namespace, one the call reads. A call that names namespace reads that one namespace alone, so across two namespaces publish the type with its namespace named and open with none named, as an actor whose visible namespaces include the type's namespace. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and no namespace, from an actor whose visible namespaces include filing-types, opens it in that actor's default namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
             param("type", "string", true, "Operation type id."),
             param("version", "integer", false, "Type version; default the latest published."),
-            param("type_namespace", "string", false, "Namespace holding the type, when more than one visible namespace publishes the id."),
+            param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. It must be one the call reads (type_namespace_not_visible otherwise); naming it narrows the search and does not widen what the call reads."),
             param("bindings", "object", false, "Slot name to an identity {kind, key, label?, entity_id?}, or to a list of them for a repeating slot."),
             param("parent", "string", false, "An operation in the caller's namespace this one is part of."),
         ],
@@ -145,7 +145,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
         params: &[
             param("type", "string", true, "Operation type id."),
             param("version", "integer", false, "Type version; default the latest published."),
-            param("type_namespace", "string", false, "Namespace holding the type, when more than one visible namespace publishes the id."),
+            param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. It must be one the call reads (type_namespace_not_visible otherwise); a type found in none of them is refused as type_not_found."),
             param("form", "string", true, "A form_id, or form_id@revision."),
             param("revision", "string", false, "Form revision; default the one loaded last."),
         ],
@@ -428,6 +428,55 @@ fn boxed(value: Value) -> Box<dyn Any + Send> {
 
 fn visible_namespaces_json(token: &NamespaceToken) -> String {
     json!(token.visible_namespace_strs()).to_string()
+}
+
+/// What a call that names a namespace reads, and the way across two namespaces (ADR-222 section
+/// 10). Both refusals of an operation type lookup end with it.
+const ACROSS_NAMESPACES: &str = "A call that names a namespace reads that namespace alone, so publish the type with its namespace named and open its operations with no namespace named, as an actor whose visible namespaces include the type's namespace.";
+
+/// Refuses a `type_namespace` the call does not read before anything is read, so the reply says
+/// nothing about what that namespace holds.
+fn check_type_namespace_readable(
+    params: &Params,
+    token: &NamespaceToken,
+    type_namespace: Option<&str>,
+) -> Result<(), RuntimeError> {
+    let Some(type_namespace) = type_namespace else {
+        return Ok(());
+    };
+    let visible = token.visible_namespace_strs();
+    if visible.contains(&type_namespace) {
+        return Ok(());
+    }
+    Err(params.refused(Refusal::new(
+        "type_namespace_not_visible",
+        format!(
+            "{type_namespace} is not a namespace this call reads ({}), so no type is looked up there. {ACROSS_NAMESPACES}",
+            visible.join(", ")
+        ),
+    )))
+}
+
+/// An operation type found in none of the namespaces searched. It names only those namespaces,
+/// all of which the call reads.
+fn type_not_found(
+    params: &Params,
+    token: &NamespaceToken,
+    type_id: &str,
+    version: Option<i64>,
+    type_namespace: Option<&str>,
+) -> RuntimeError {
+    let searched = match type_namespace {
+        Some(type_namespace) => type_namespace.to_owned(),
+        None => token.visible_namespace_strs().join(", "),
+    };
+    let version = version.map(|v| format!(" version {v}")).unwrap_or_default();
+    params.refused(Refusal::new(
+        "type_not_found",
+        format!(
+            "no operation type {type_id}{version} is published in {searched}; a type in a namespace this call does not read is not found either. {ACROSS_NAMESPACES}"
+        ),
+    ))
 }
 
 fn parse_identity(params: &Params, what: &str, value: &Value) -> Result<Identity, RuntimeError> {
@@ -944,6 +993,7 @@ impl OperationPack {
             return Err(params.invalid("version must be 1 or more"));
         }
         let type_namespace = params.opt_str("type_namespace")?;
+        check_type_namespace_readable(&params, token, type_namespace.as_deref())?;
         let parent = params.opt_str("parent")?;
         let namespace = token.namespace().as_str().to_owned();
         let mut reader = self.runtime.sql().reader().await?;
@@ -959,7 +1009,13 @@ impl OperationPack {
             ))
             .await?;
         let Some(row) = rows.first() else {
-            return Err(RuntimeError::NotFound(format!("operation type {type_id}")));
+            return Err(type_not_found(
+                &params,
+                token,
+                &type_id,
+                version,
+                type_namespace.as_deref(),
+            ));
         };
         let namespaces: BTreeSet<String> = rows
             .iter()
@@ -2096,6 +2152,7 @@ impl OperationPack {
             return Err(params.invalid("version must be 1 or more"));
         }
         let type_namespace = params.opt_str("type_namespace")?;
+        check_type_namespace_readable(&params, token, type_namespace.as_deref())?;
         let form = params.str("form")?;
         let revision = params.opt_str("revision")?;
         let mut reader = self.runtime.sql().reader().await?;
@@ -2112,7 +2169,13 @@ impl OperationPack {
             .await?;
         drop(reader);
         let Some(row) = rows.first() else {
-            return Err(RuntimeError::NotFound(format!("operation type {type_id}")));
+            return Err(type_not_found(
+                &params,
+                token,
+                &type_id,
+                version,
+                type_namespace.as_deref(),
+            ));
         };
         let namespaces: BTreeSet<String> = rows
             .iter()

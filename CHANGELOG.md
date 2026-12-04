@@ -184,6 +184,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `operation.open` and `operation.resolve` say why a type was not found. A `type_namespace` the call
+  does not read is refused as `type_namespace_not_visible` before anything is read, and a type found
+  in none of the namespaces the call reads is refused as `type_not_found`, naming the namespaces
+  searched; both were `not found: operation type <id>` before. Each refusal ends with the way across
+  two namespaces: a call that names a namespace reads that namespace alone, so a type is published
+  with its namespace named and its operations are opened with none named. Neither refusal names
+  anything a namespace the call does not read holds. The help of `operation.open` gives an example
+  (#7238).
 - The MCP server and the computer bridge use rmcp 3.12.1. The two advisory exceptions kept for rmcp 2.2
   (RUSTSEC-2026-0457 and RUSTSEC-2026-0462) are removed, as both are fixed from rmcp 3.9. A `tools/list` reply
   carries `resultType: "complete"` to a client on protocol version 2026-07-28, and the bridge's HTTP client
