@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The audit row of a successful `update` carries `resource.record = {kind, text_bytes}`: the kind of the record updated and the UTF-8 byte length of its name, content and description after the update. It carries no id and no text, sits beside `resource.units` rather than inside it, and leaves the response's `usage` unchanged. A failed or refused update's row has no `resource.record`.
+### Fixed
+
+- `operation.open` with no type, and `operation.import_records` of an operation with no type, are
+  refused with `instance_in_type_namespace` and write nothing when the namespace written publishes
+  any operation definition, as a typed open and a typed import already were in the namespace holding
+  their type. Before, an operation with no type could be opened or imported there. The
+  `operation.export_records` description now states the rule the refusal enforces.
 
 ## [0.26.0] - 2026-12-04
 

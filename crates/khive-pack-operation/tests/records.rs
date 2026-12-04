@@ -651,6 +651,57 @@ async fn an_untyped_operation_travels_with_no_definition() {
     assert_eq!(b.held().await, document);
 }
 
+/// An operation with no type is neither opened nor imported in a namespace that publishes
+/// operation definitions; the office, which publishes none, opens it and imports it.
+#[tokio::test]
+async fn an_untyped_operation_is_not_written_where_types_are_published() {
+    let a = Store::new();
+    a.define().await;
+    let refused = a
+        .as_actor(
+            TYPES,
+            "author",
+            "operation.open",
+            json!({"namespace": TYPES}),
+        )
+        .await
+        .expect_err("an untyped open in the type namespace");
+    assert!(
+        refused.to_string().contains("instance_in_type_namespace"),
+        "{refused}"
+    );
+    let untyped = a.open(json!({})).await;
+    a.record(
+        &untyped,
+        json!([{"kind": "fact", "key": "note", "field": "note", "value": "filed", "observed_at": D1}]),
+    )
+    .await;
+    let document = a.held().await;
+    assert_eq!(document["operations"][0]["definition"], Value::Null);
+
+    let b = Store::new();
+    b.define().await;
+    let refused = b
+        .as_actor(
+            TYPES,
+            "author",
+            "operation.import_records",
+            json!({"document": document, "namespace": TYPES}),
+        )
+        .await
+        .expect_err("an untyped import into the type namespace");
+    assert!(
+        refused.to_string().contains("instance_in_type_namespace")
+            && refused.to_string().contains(&untyped),
+        "{refused}"
+    );
+    // The refused import wrote nothing: an operation it had written would be refused here as
+    // operation_present, since an operation id is held once per store.
+    let imported = b.import(&document).await.expect("the office imports it");
+    assert_eq!(imported["operations"], json!([untyped]));
+    assert_eq!(b.held().await, document);
+}
+
 /// export_records takes ids or type, not both; an unknown id is not found; more ids than the
 /// operation bound are refused before any is read; a document over the payload bound is refused
 /// naming its counts, which stop at the operation that crosses it, and a smaller one passes.
