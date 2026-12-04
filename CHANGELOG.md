@@ -304,6 +304,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `operation.frontier` and `operation.check` called without `as_of` now read the history as of
+  the time of the call, as their help says. They applied every record, so a variant pin or an act
+  observed at a later time already counted.
 - `memory.recall` no longer refuses a query of real words as meaningless because a word repeats
   its letters. A word counted as repeated when its distinct letters were under 40% of its letters,
   which refused words such as Mississippi and hex identifiers; it now also needs three or fewer
