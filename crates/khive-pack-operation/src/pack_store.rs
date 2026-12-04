@@ -1,0 +1,300 @@
+//! Rows of the pack's own tables: source orders, namespace lists, definitions and records.
+
+use super::*;
+
+pub(super) async fn insert_source_order(
+    writer: &mut dyn SqlWriter,
+    namespace: &str,
+    stored: &Stored,
+    now: i64,
+) -> StorageResult<()> {
+    writer
+        .execute(stmt(
+            include_str!("../sql/source-order-insert.sql"),
+            vec![
+                text(namespace),
+                SqlValue::Integer(stored.version),
+                text(&stored.digest),
+                SqlValue::Blob(stored.bytes.clone()),
+                text(&stored.source),
+                SqlValue::Integer(now),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+/// True when the namespace already holds this source order version with the same digest; a
+/// different order under a held version is refused.
+pub(super) async fn held_order(
+    writer: &mut dyn SqlWriter,
+    verb: &str,
+    namespace: &str,
+    stored: &Stored,
+) -> StorageResult<bool> {
+    let held = writer
+        .query_row(stmt(
+            include_str!("../sql/source-order-get.sql"),
+            vec![text(namespace), SqlValue::Integer(stored.version)],
+        ))
+        .await?;
+    let Some(row) = held else {
+        return Ok(false);
+    };
+    let held_digest = col_text(&row, "digest")?;
+    if held_digest != stored.digest {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "version_conflict",
+                format!(
+                    "source_order v{} is published with a different order ({held_digest}); publish a new version",
+                    stored.version
+                ),
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+pub(super) async fn insert_namespace_list(
+    writer: &mut dyn SqlWriter,
+    namespace: &str,
+    stored: &Stored,
+    now: i64,
+) -> StorageResult<()> {
+    writer
+        .execute(stmt(
+            include_str!("../sql/namespace-list-insert.sql"),
+            vec![
+                text(namespace),
+                text(stored.kind),
+                SqlValue::Integer(stored.version),
+                text(&stored.digest),
+                SqlValue::Blob(stored.bytes.clone()),
+                text(&stored.source),
+                SqlValue::Integer(now),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+/// True when the namespace already holds this version of the goal list or word list with the
+/// same digest; a different list under a held version is refused.
+pub(super) async fn held_namespace_list(
+    writer: &mut dyn SqlWriter,
+    verb: &str,
+    namespace: &str,
+    stored: &Stored,
+) -> StorageResult<bool> {
+    let held = writer
+        .query_row(stmt(
+            include_str!("../sql/namespace-list-get.sql"),
+            vec![
+                text(namespace),
+                text(stored.kind),
+                SqlValue::Integer(stored.version),
+            ],
+        ))
+        .await?;
+    let Some(row) = held else {
+        return Ok(false);
+    };
+    let held_digest = col_text(&row, "digest")?;
+    if held_digest != stored.digest {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "version_conflict",
+                format!(
+                    "{} v{} is published with a different list ({held_digest}); publish a new version",
+                    stored.kind, stored.version
+                ),
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+/// The newest goal list `namespace` publishes, read back against its digest, or none.
+pub(super) async fn newest_goal_list(
+    runtime: &KhiveRuntime,
+    namespace: &str,
+) -> Result<Option<(String, GoalList)>, RuntimeError> {
+    newest_namespace_list(runtime, namespace, "goal_list").await
+}
+
+/// The newest word list `namespace` publishes, read back against its digest, or none.
+pub(super) async fn newest_word_list(
+    runtime: &KhiveRuntime,
+    namespace: &str,
+) -> Result<Option<(String, WordList)>, RuntimeError> {
+    newest_namespace_list(runtime, namespace, "word_list").await
+}
+
+/// The newest version of `list` that `namespace` publishes, read back against its digest, or
+/// none.
+pub(super) async fn newest_namespace_list<T: serde::de::DeserializeOwned>(
+    runtime: &KhiveRuntime,
+    namespace: &str,
+    list: &str,
+) -> Result<Option<(String, T)>, RuntimeError> {
+    let mut reader = runtime.sql().reader().await?;
+    let Some(row) = reader
+        .query_row(stmt(
+            include_str!("../sql/namespace-list-newest.sql"),
+            vec![text(namespace), text(list)],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let held = col_text(&row, "digest")?;
+    let bytes = col_bytes(&row, "list_bytes")?;
+    if digest(&bytes) != held {
+        return Err(corrupt(format!(
+            "{list} v{} of {namespace} does not match its digest",
+            col_i64(&row, "version")?
+        ))
+        .into());
+    }
+    let value: T = serde_json::from_slice(&bytes)
+        .map_err(|e| RuntimeError::Internal(format!("{list} of {namespace}: {e}")))?;
+    Ok(Some((held, value)))
+}
+
+pub(super) fn stored_summary(stored: &Stored) -> Value {
+    json!({"id": stored.id, "version": stored.version, "digest": stored.digest})
+}
+
+pub(super) async fn insert_definition(
+    writer: &mut dyn SqlWriter,
+    namespace: &str,
+    stored: &Stored,
+    now: i64,
+) -> StorageResult<()> {
+    writer
+        .execute(stmt(
+            include_str!("../sql/definition-insert.sql"),
+            vec![
+                text(namespace),
+                text(&stored.id),
+                SqlValue::Integer(stored.version),
+                text(stored.kind),
+                text(&stored.digest),
+                SqlValue::Blob(stored.bytes.clone()),
+                text(&stored.source),
+                SqlValue::Integer(now),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+/// True when the definition is already stored with the same digest; a different digest under
+/// the same id and version is refused.
+pub(super) async fn held_same(
+    writer: &mut dyn SqlWriter,
+    verb: &str,
+    namespace: &str,
+    stored: &crate::definition::Stored,
+) -> StorageResult<bool> {
+    let held = writer
+        .query_row(stmt(
+            include_str!("../sql/definition-get.sql"),
+            vec![
+                text(namespace),
+                text(&stored.id),
+                SqlValue::Integer(stored.version),
+            ],
+        ))
+        .await?;
+    let Some(row) = held else {
+        return Ok(false);
+    };
+    if col_text(&row, "kind")? != stored.kind {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "kind_conflict",
+                format!("{} is published in {namespace} as another kind", stored.id),
+            ),
+        ));
+    }
+    let held_digest = col_text(&row, "digest")?;
+    if held_digest != stored.digest {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "version_conflict",
+                format!(
+                    "{} v{} is published with a different definition ({held_digest}); publish a new version",
+                    stored.id, stored.version
+                ),
+            ),
+        ));
+    }
+    // Names in vocabularies are not in the published bytes, so the same digest can come with
+    // other names. A version keeps the names it was published with (A2.10).
+    let held_source = col_opt_text(&row, "source_bytes")?.unwrap_or_default();
+    if source_names(stored.kind, &stored.source) != source_names(stored.kind, &held_source) {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "version_conflict",
+                format!(
+                    "{} v{} is published with other names in vocabularies; publish a new version to name it otherwise",
+                    stored.id, stored.version
+                ),
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+pub(super) fn source_names(kind: &str, source: &str) -> Vec<crate::graph::NameSpec> {
+    serde_json::from_str::<Value>(source)
+        .map(|source| crate::graph::names_in_source(kind, &source))
+        .unwrap_or_default()
+}
+
+/// Writes a record and the actor whose call wrote it (ADR-222 A11.1), in the caller's unit.
+pub(super) async fn insert_record(
+    writer: &mut dyn SqlWriter,
+    operation_id: &str,
+    namespace: &str,
+    sequence: i64,
+    record: &Prepared,
+    now: i64,
+    recorded_by: &str,
+) -> StorageResult<()> {
+    writer
+        .execute(stmt(
+            include_str!("../sql/record-insert.sql"),
+            vec![
+                text(operation_id),
+                SqlValue::Integer(sequence),
+                text(namespace),
+                text(record.payload.kind()),
+                text(&record.key),
+                text(&record.digest),
+                SqlValue::Blob(record.bytes.clone()),
+                SqlValue::Integer(record.observed_at_us.unwrap_or(now)),
+                SqlValue::Integer(now),
+            ],
+        ))
+        .await?;
+    writer
+        .execute(stmt(
+            include_str!("../sql/record-actor-insert.sql"),
+            vec![
+                text(operation_id),
+                SqlValue::Integer(sequence),
+                text(namespace),
+                text(recorded_by),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
