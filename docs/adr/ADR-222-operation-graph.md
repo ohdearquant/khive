@@ -3424,6 +3424,9 @@ These replace items 6 to 10 of the build order, in this order, each its own pull
 5. `contract` parts and digests, `operation_approvals` and `approve` (A15.7).
 6. `conform` (A15.8).
 
+Step 4 builds the conformance read that its measure needs (A15.6), over a proposal's compiled
+bytes, with no verb of its own; step 6 adds `operation.conform` as the verb over that read.
+
 Then `list` and `get` (A15.5), the typing record (A15.9), the untyped frontier (A15.10), forks in a
 later proposal, and items 8 and 9 of the build order as written, replay first. Items 11 to 13 are
 unchanged. The namespace refusal of #7238 and the ADR-007 declaration for `open` and `record` come
