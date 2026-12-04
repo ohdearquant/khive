@@ -206,11 +206,10 @@ and its operations are opened and recorded in another. Today that works only wit
 named, so the operations land in `local`.
 
 **Decision.** A verb may declare, on its definition, that it reads the caller's default read set
-while writing the named namespace. The declaration is a static field of the verb definition and is
-shown in the verb's help. It is never a call parameter. It is written in the pack's verb
-definitions, as a static list checked at registration. The pack's author sets it in the verb's
-definition, in the pull request that names the verb (below), and the registry reads it when the pack
-registers; no configuration and no caller can set or change it, and no call can turn it on for a
+while writing the named namespace. The declaration is static and is shown in the verb's help. It is
+never a call parameter. It is written in the pack's verb definitions, as a static list checked at
+registration. The pack's author sets it in the verb's definition, in the pull request that names the
+verb (below), and the registry reads it when the pack registers; no configuration and no caller can set or change it, and no call can turn it on for a
 verb that does not declare it.
 
 For a declared verb called with `namespace=X`:
