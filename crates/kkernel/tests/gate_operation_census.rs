@@ -25,6 +25,7 @@ fn every_production_handler_has_an_explicit_reviewed_access_class() {
     expected_packs.insert("charter".into());
     expected_packs.insert("forms".into());
     expected_packs.insert("operation".into());
+    expected_packs.insert("projects".into());
     // These packs are linked by the executable but are not enabled by default;
     // the access census must cover their handlers as well as the shipping set.
     // Each is an optional feature, so it is expected only in a build that links it.

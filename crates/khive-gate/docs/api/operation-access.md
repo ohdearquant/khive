@@ -184,6 +184,11 @@ operation pack. `operation.export_records` is `Read`: it reads operations and
 their records and writes nothing. `operation.import_records` is `Write`: it
 appends operations and their records in one transaction.
 
+Revision `domain-effects-v46` classifies the two verbs of the projects pack as
+`Read`. `projects.list` reads the project registry and each served store's
+schema version, and `projects.describe` counts one project store's records,
+proposals and inbox notes; neither writes.
+
 | Exact name                        | Access | Surface    | Registration                                                                                            |
 | --------------------------------- | ------ | ---------- | ------------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs#L101)                              |
@@ -384,6 +389,8 @@ appends operations and their records in one transaction.
 | `operation.open`                  | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs#L79)                       |
 | `operation.record`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs#L105)                      |
 | `operation.resolve`               | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs#L139)                      |
+| `projects.describe`               | Read   | Verb       | [khive-pack-projects/src/pack.rs](../../../khive-pack-projects/src/pack.rs#L23)                         |
+| `projects.list`                   | Read   | Verb       | [khive-pack-projects/src/pack.rs](../../../khive-pack-projects/src/pack.rs#L14)                         |
 | `propose`                         | Write  | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs#L1207)                   |
 | `query`                           | Read   | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs#L1174)                   |
 | `resolve`                         | Read   | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs#L1331)                   |
