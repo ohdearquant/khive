@@ -418,10 +418,12 @@ async fn inbound_attachment_failure_rolls_back_both_copies() {
         )
         .await
         .expect_err("recipient attachment failure must roll back the full pair");
+    let shown = error.to_string();
     assert!(
-        error.to_string().contains("inbound file fixture refusal"),
-        "{error}"
+        shown.contains("attachment-upsert failed in storage"),
+        "{shown}"
     );
+    assert!(!shown.contains("inbound file fixture refusal"), "{shown}");
     assert_eq!(count(&runtime, "notes").await, 0);
     assert_eq!(count(&runtime, "attachments").await, 0);
 }
