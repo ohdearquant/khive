@@ -796,8 +796,14 @@ impl VerbRegistry {
         let ns = gate_req.namespace.clone();
         let resolved_actor = gate_req.actor.clone();
         // ADR-007 declared verbs: a call that names a namespace keeps the default read set
-        // beside it, and the Gate is told so before it decides.
-        let declared_default_read = explicit_namespace && self.default_read_verbs.contains(verb);
+        // beside it, and the Gate is told so before it decides. A call dispatched with no
+        // namespace of its own inside a declared call reads that call's set, and its own
+        // Gate request says so.
+        let declared_default_read = if explicit_namespace {
+            self.default_read_verbs.contains(verb)
+        } else {
+            scope.is_some_and(NamespaceToken::declared_default_read)
+        };
         gate_req.context.declared_default_read = declared_default_read;
 
         // Consult the gate.
@@ -1018,6 +1024,7 @@ impl VerbRegistry {
             NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
         }
         .with_gate_namespace(ns.clone())
+        .with_declared_default_read(declared_default_read)
         .with_gate_explicit_namespace(
             params
                 .get("namespace")

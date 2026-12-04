@@ -45,33 +45,20 @@ use khive_pack_workspace::WorkspacePack as _;
 /// ADR-007 arms run for it.
 const DECLARED: &[&str] = &[];
 
-/// Packs whose verbs this list covers; each must be discovered, or the list proves nothing.
-const COVERED_PACKS: &[&str] = &[
-    "blob",
-    "brain",
-    "charter",
-    "code",
-    "comm",
-    "exec",
-    "forms",
-    "git",
-    "gtd",
-    "kg",
-    "knowledge",
-    "memory",
-    "operation",
-    "schedule",
-    "session",
-    "tool",
-    "workspace",
-];
+/// Packs kkernel links beyond the shipping set (`RuntimeConfig::built_in_packs`). With that set
+/// they are the packs this list covers; each must be discovered, or the list proves nothing.
+const LINKED_BEYOND_SHIPPING: &[&str] = &["charter", "forms", "operation"];
 
 #[test]
 fn the_declared_verbs_across_the_default_packs_are_exactly_the_listed_ones() {
     let discovered = PackRegistry::discovered_names();
-    for pack in COVERED_PACKS {
+    let covered: Vec<String> = RuntimeConfig::built_in_packs()
+        .into_iter()
+        .chain(LINKED_BEYOND_SHIPPING.iter().map(|pack| pack.to_string()))
+        .collect();
+    for pack in &covered {
         assert!(
-            discovered.contains(pack),
+            discovered.contains(&pack.as_str()),
             "pack {pack} is not linked into this test: {discovered:?}"
         );
     }
