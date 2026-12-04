@@ -904,6 +904,126 @@ async fn a_required_choice_and_its_group_report_one_missing_answer() {
     }
 }
 
+/// One choice field and a group of two of its values, with or without a
+/// required question in the group's answer slot.
+fn choice_group(form_id: &str, with_question: bool) -> Value {
+    let mut question = line("Delivery", 1, "s", "delivery");
+    question["item_kind"] = json!("choice");
+    question["necessity"] = json!("required");
+    let mut post = line("By post", 2, "s", "delivery");
+    post["item_kind"] = json!("choice");
+    post["value"] = json!("post");
+    post["necessity"] = json!("one_of");
+    post["group"] = json!("delivery method");
+    let mut collect = post.clone();
+    collect["label"] = json!("Collect");
+    collect["order"] = json!(3);
+    collect["value"] = json!("collect");
+    let items = if with_question {
+        json!([question, post, collect])
+    } else {
+        json!([post, collect])
+    };
+    json!({
+        "form_id": form_id, "revision": "1", "title": "Delivery method",
+        "source": source(8),
+        "terms": {"kinds": ["party"], "roles": ["recipient"]},
+        "subjects": [{"id": "s", "kind": "party", "role": "recipient"}],
+        "fields": [{"name": "delivery", "definition": "How the recipient receives the document.", "value_type": "choice", "values": [{"name": "post", "definition": "By mail."}, {"name": "collect", "definition": "In person."}, {"name": "email", "definition": "By electronic mail."}]}],
+        "items": items
+    })
+}
+
+/// A group's finding (its lines, or none) in one check reply.
+fn group_findings(reply: &Value, group: &str) -> Vec<Value> {
+    missing(reply)
+        .into_iter()
+        .filter(|f| f["group"] == group)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_required_choice_in_the_slot_does_not_change_the_group_verdict_once_answered() {
+    let store = Store::new();
+    store.load(choice_group("CHOICE-Q", true)).await;
+    store.load(choice_group("CHOICE-G", false)).await;
+    for value in ["post", "collect", "email"] {
+        let answers = json!([{"subject": "s", "field": "delivery", "value": value}]);
+        let with_question = store.check(&["CHOICE-Q"], answers.clone()).await;
+        let group_only = store.check(&["CHOICE-G"], answers).await;
+        // The group is judged by its answer slot alone: the required question
+        // beside it neither opens nor closes it.
+        assert_eq!(
+            group_findings(&with_question, "delivery method").len(),
+            group_findings(&group_only, "delivery method").len(),
+            "{value}: {with_question} / {group_only}"
+        );
+        assert!(missing(&with_question).is_empty(), "{with_question}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_required_line_its_rule_does_not_ask_leaves_the_group_open() {
+    let store = Store::new();
+    let mut required = line("First", 1, "s", "first");
+    required["necessity"] = json!("required");
+    let mut either = line("First again", 2, "s", "first");
+    either["necessity"] = json!("one_of");
+    either["group"] = json!("g");
+    // Every line of the group shares the required line's slot, the only case
+    // where the required line stands in for the group.
+    let mut or = line("First once more", 3, "s", "first");
+    or["necessity"] = json!("one_of");
+    or["group"] = json!("g");
+    let applies = line("Applies", 4, "s", "trigger");
+    store
+        .load(json!({
+            "form_id": "SUBJ-R",
+            "revision": "2026-07",
+            "title": "Shared slot behind a rule",
+            "source": source(9),
+            "terms": {"kinds": ["party"], "roles": ["payer"]},
+            "subjects": [{"id": "s", "kind": "party", "role": "payer"}],
+            "fields": [
+                {"name": "first", "definition": "A first value.", "value_type": "text"},
+                {"name": "trigger", "definition": "Whether the first line applies.", "value_type": "text"}
+            ],
+            "items": [required, either, or, applies],
+            "rules": [{
+                "text": "If it applies, give the first value",
+                "page": 1,
+                "depends_on": [{"field": "trigger"}],
+                "enables": [{"item": "First"}]
+            }]
+        }))
+        .await;
+    // The rule's premise is not given, so the required line is not asked and
+    // reports nothing; the group it shares a slot with is still open.
+    let reply = store.check(&["SUBJ-R"], json!([])).await;
+    let groups = group_findings(&reply, "g");
+    assert_eq!(groups.len(), 1, "{reply}");
+    assert_eq!(groups[0]["lines"].as_array().map(Vec::len), Some(2));
+    assert!(
+        missing(&reply)
+            .iter()
+            .all(|f| f["group"] == "g" || f["field"] != "first"),
+        "{reply}"
+    );
+
+    // With the premise given, the required line is asked and holds the slot.
+    let reply = store
+        .check(
+            &["SUBJ-R"],
+            json!([{"subject": "s", "field": "trigger", "value": "yes"}]),
+        )
+        .await;
+    assert!(group_findings(&reply, "g").is_empty(), "{reply}");
+    let open = missing(&reply);
+    assert_eq!(open.len(), 1, "{reply}");
+    assert_eq!(open[0]["field"], "first", "{reply}");
+    assert_eq!(open[0]["lines"].as_array().map(Vec::len), Some(3));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn repeats_is_bounded_at_load() {
     let store = Store::new();
