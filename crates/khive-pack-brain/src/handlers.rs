@@ -201,6 +201,13 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {
+                name: "include_serve_ledger",
+                param_type: "boolean",
+                required: false,
+                description: "Default false. Include exact committed recall-target counts by UTC day, resolved actor, recorded accounting profile and serve attribution. Uses the same namespace, actor and window applied to served_at. Kind must be omitted or recall_executed; verb filtering is unsupported. Grouping and exhaustive apply only to the event aggregates. A window over 50,000 matching committed recall-target rows is refused; narrow since/until or select one actor. Returned-hit coverage is unknown.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            khive_types::ParamDef {
                 name: "exhaustive",
                 param_type: "boolean",
                 required: false,
@@ -495,10 +502,24 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {
+                name: "serve_attribution",
+                param_type: "string",
+                required: false,
+                description: "Accepts profile, unattributed, unspecified, or configured_defaults. When omitted, defaults to profile with a served_by_profile_id; without one the rows carry no marker, and feedback reads them at zero weight.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            khive_types::ParamDef {
                 name: "target_ids",
                 param_type: "array",
                 required: true,
                 description: "Note/entity ids that were served; one ledger row per id.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            khive_types::ParamDef {
+                name: "ordered_targets",
+                param_type: "boolean",
+                required: false,
+                description: "True when target_ids follow final returned order. Otherwise the ledger rank is null.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {

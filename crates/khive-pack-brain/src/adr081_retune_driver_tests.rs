@@ -417,6 +417,116 @@ async fn failed_ledger_grade_rolls_back_scorer_claim_and_retries() {
 }
 
 #[tokio::test]
+async fn record_serve_omitted_attribution_without_profile_keeps_zero_weight() {
+    use khive_storage::event::EventFilter;
+    use khive_storage::types::{PageRequest, SqlStatement, SqlValue};
+
+    let (pack, rt) = make_pack();
+    let registry = empty_registry();
+    let token = rt.authorize(Namespace::local()).unwrap();
+    let explicit_profile = "ledger-profile-v1";
+    for (verb, params) in [
+        (
+            "brain.create_profile",
+            json!({"name": explicit_profile, "consumer_kind": "recall"}),
+        ),
+        ("brain.activate", json!({"profile_id": explicit_profile})),
+    ] {
+        pack.dispatch(verb, params, &registry, &token)
+            .await
+            .unwrap();
+    }
+
+    for (serve_profile, marker, feedback_attribution, feedback_profile, resolution, weight) in [
+        (
+            None,
+            None,
+            "unattributed",
+            Value::Null,
+            "serve_ledger_unattributed",
+            0.0,
+        ),
+        (
+            Some(explicit_profile),
+            Some("profile"),
+            "profile",
+            json!(explicit_profile),
+            "serve_ledger",
+            0.1,
+        ),
+    ] {
+        let target = create_test_entity(&rt, &token).await;
+        let mut params = json!({
+            "consumer_kind": "recall",
+            "query_raw": "omitted attribution fixture",
+            "target_ids": [target],
+        });
+        if let Some(profile) = serve_profile {
+            params["served_by_profile_id"] = json!(profile);
+        }
+        let receipt = pack
+            .dispatch("brain.record_serve", params, &registry, &token)
+            .await
+            .unwrap();
+        assert_eq!(receipt["written"], 1);
+
+        let row = rt
+            .sql()
+            .reader()
+            .await
+            .unwrap()
+            .query_row(SqlStatement::new(
+                "SELECT id, serve_attribution, accounting_profile_id
+                 FROM brain_serve_ledger WHERE namespace = 'local' AND target_id = ?1",
+                vec![SqlValue::Text(target.clone())],
+            ))
+            .await
+            .unwrap()
+            .expect("record_serve persisted the target");
+        assert_eq!(row.text_or_none("serve_attribution"), marker);
+        assert_eq!(row.text_or_none("accounting_profile_id"), serve_profile);
+
+        let feedback = pack
+            .dispatch(
+                "brain.feedback",
+                json!({
+                    "target_id": target,
+                    "signal": "implicit_negative",
+                    "scorer_run_id": "omitted-attribution",
+                    "serve_ledger_id": row.text("id").unwrap(),
+                }),
+                &registry,
+                &token,
+            )
+            .await
+            .unwrap();
+        assert_eq!(feedback["emitted"], true);
+        assert_eq!(feedback["serve_attribution"], feedback_attribution);
+        assert_eq!(feedback["served_by_profile_id"], feedback_profile);
+
+        let events = rt
+            .events(&token)
+            .unwrap()
+            .query_events(
+                EventFilter::default(),
+                PageRequest {
+                    offset: 0,
+                    limit: 100,
+                },
+            )
+            .await
+            .unwrap();
+        let event = events
+            .items
+            .iter()
+            .find(|event| feedback["event_id"] == event.id.to_string())
+            .expect("feedback event was persisted");
+        assert_eq!(event.payload["profile_resolution"], resolution);
+        assert_eq!(event.payload["gate"]["effective_weight"], weight);
+    }
+}
+
+#[tokio::test]
 async fn serve_ledger_accounting_profile_id_prefers_served_by() {
     let (pack, rt) = make_pack();
     let registry = empty_registry();
@@ -798,59 +908,70 @@ async fn serve_ledger_unresolved_profile_forces_zero_weight_failsafe() {
     assert_eq!(result["served_by_profile_id"], Value::Null);
 }
 
-/// ADR-081 amendment regression: a serve row stamped with the tri-state
-/// `unattributed` marker (a recall whose bound profile record could not be
-/// read) must force zero weight exactly like the legacy no-marker row
-/// above — the marker must not accidentally unlock crediting a guessed
-/// profile.
 #[tokio::test]
-async fn serve_ledger_stored_unattributed_marker_forces_zero_weight_failsafe() {
-    let (pack, rt) = make_pack();
-    let registry = empty_registry();
-    let token = rt.authorize(Namespace::local()).unwrap();
-    let target = create_test_entity(&rt, &token).await;
+async fn serve_ledger_negative_attribution_markers_force_zero_weight() {
+    use crate::serve_ledger::LedgerServeAttribution;
 
-    crate::serve_ledger::record_serve(
-        rt.sql().as_ref(),
-        "ledger-row-unattributed",
-        "local",
-        "recall",
-        None,
-        None,
-        None,
-        &target,
-        "class-unattributed",
-        "raw query",
-        1_000,
-        Some("unattributed"),
-    )
-    .await
-    .expect("record_serve");
+    for (marker, expected) in [
+        ("unattributed", LedgerServeAttribution::Unattributed),
+        (
+            "configured_defaults",
+            LedgerServeAttribution::ConfiguredDefaults,
+        ),
+    ] {
+        let (pack, rt) = make_pack();
+        let registry = empty_registry();
+        let token = rt.authorize(Namespace::local()).unwrap();
+        let target = create_test_entity(&rt, &token).await;
 
-    let state_before = pack.snapshot().balanced_recall;
-
-    let result = pack
-        .dispatch(
-            "brain.feedback",
-            json!({
-                "target_id": target,
-                "signal": "implicit_positive",
-                "scorer_run_id": "scorer-run-unattributed",
-                "serve_ledger_id": "ledger-row-unattributed",
-            }),
-            &registry,
-            &token,
+        crate::serve_ledger::record_serve(
+            rt.sql().as_ref(),
+            "ledger-row-unattributed",
+            "local",
+            "recall",
+            None,
+            None,
+            None,
+            &target,
+            "class-unattributed",
+            "raw query",
+            1_000,
+            Some(marker),
         )
         .await
-        .expect("stored-unattributed row must still succeed, just at zero weight");
+        .expect("record_serve");
 
-    let state_after = pack.snapshot().balanced_recall;
-    assert_eq!(
-        state_after, state_before,
-        "a stored unattributed marker must force zero weight, same as a legacy null row"
-    );
-    assert_eq!(result["serve_attribution"], json!("unattributed"));
-    assert_eq!(result["served_by_profile_id"], Value::Null);
+        let row = crate::serve_ledger::get_serve_row(rt.sql().as_ref(), "ledger-row-unattributed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.serve_attribution, Some(expected));
+
+        let state_before = pack.snapshot().balanced_recall;
+
+        let result = pack
+            .dispatch(
+                "brain.feedback",
+                json!({
+                    "target_id": target,
+                    "signal": "implicit_positive",
+                    "scorer_run_id": "scorer-run-unattributed",
+                    "serve_ledger_id": "ledger-row-unattributed",
+                }),
+                &registry,
+                &token,
+            )
+            .await
+            .expect("stored-unattributed row must still succeed, just at zero weight");
+
+        let state_after = pack.snapshot().balanced_recall;
+        assert_eq!(
+            state_after, state_before,
+            "{marker} must keep a later grade from training a different profile"
+        );
+        assert_eq!(result["serve_attribution"], json!("unattributed"));
+        assert_eq!(result["served_by_profile_id"], Value::Null);
+    }
 }
 
 #[tokio::test]

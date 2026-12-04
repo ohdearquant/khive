@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `memory.recall` reports `limit_truncated` on successful object responses. Pass
+  `include_result_status=true` to request that count-limit signal on any recall (#6701).
+- `brain.event_counts(include_serve_ledger=true)` adds committed recall-target counts by UTC day,
+  resolved actor, accounting profile and serve attribution (#6701).
+- `brain.record_serve` accepts `ordered_targets=true` to record each target's position in the
+  returned order, and `serve_attribution="configured_defaults"` for a serve that used the
+  configured defaults with no profile (#6701).
 - `fusion_strategy` in a new `[memory]` config section sets the strategy `memory.recall` uses when a
   request names none: `rrf`, `weighted`, `union`, `vector_only` or `keyword_only`. A request naming
   its own strategy, or passing a whole `config`, still decides its own recall, and brain tuning keeps

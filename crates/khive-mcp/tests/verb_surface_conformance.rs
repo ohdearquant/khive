@@ -304,6 +304,7 @@ fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
     for pair in [
         ("get", "id"),
         ("knowledge.search", "query"),
+        ("memory.recall", "include_result_status"),
         ("schedule.remind", "at"),
         ("comm.thread", "id"),
     ] {

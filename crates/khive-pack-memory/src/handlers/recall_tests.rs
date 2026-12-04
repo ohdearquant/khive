@@ -944,6 +944,7 @@ async fn recall_1657_degraded_with_zero_fts_hits_carries_marker_and_reason() {
     let obj = result.as_object().expect(
             "#1657 degraded-empty recall must return an object carrying the degraded marker, not a bare array",
         );
+    assert_eq!(result["limit_truncated"], false);
     assert_eq!(
         obj.get("results"),
         Some(&serde_json::json!([])),
@@ -988,22 +989,25 @@ async fn recall_1657_genuine_empty_match_has_no_degraded_marker() {
     ));
     let registry = builder.build().expect("registry");
 
+    let mut params = serde_json::json!({
+        "query": "no such content exists anywhere",
+        "limit": 10
+    });
     let result = registry
-        .dispatch(
-            "memory.recall",
-            serde_json::json!({
-                "query": "no such content exists anywhere",
-                "limit": 10
-            }),
-        )
+        .dispatch("memory.recall", params.clone())
         .await
         .expect("recall must succeed on a genuinely empty store");
 
     assert_eq!(
-            result,
-            serde_json::json!([]),
-            "#1657 a genuine no-match must stay a bare empty array with no degraded marker, got: {result:?}"
-        );
+        result,
+        serde_json::json!([]),
+        "#1657 a genuine no-match must stay a bare empty array with no degraded marker, got: {result:?}"
+    );
+    params["include_result_status"] = serde_json::json!(true);
+    assert_eq!(
+        registry.dispatch("memory.recall", params).await.unwrap(),
+        serde_json::json!({"results": [], "limit_truncated": false})
+    );
 }
 
 /// #1657 failure-site arms: `collect_model_ann_hits` converts a per-model
@@ -9077,7 +9081,10 @@ async fn recall_fields_preserve_actual_budget_stamps_and_empty_envelope() {
         .dispatch("memory.recall", empty_args)
         .await
         .unwrap();
-    assert_eq!(empty, json!({"results": [], "truncated": true}));
+    assert_eq!(
+        empty,
+        json!({"results": [], "truncated": true, "limit_truncated": false})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
