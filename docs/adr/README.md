@@ -503,7 +503,6 @@ need returns as a new proposal against the current code.
 - [ADR-163](ADR-163-restart-boundary-event-legibility.md): withdrawn.
 
 [recall-cut]: ADR-021-memory-pack.md#amendment-disclosing-a-ranked-result-cut-2026-11-28
-
 [adr182-push-refusal]: ADR-182-git-dev-loop-verbs.md#amendment-26-2026-11-28-reporting-a-refused-push
 [adr182-issue-parts]: ADR-182-git-dev-loop-verbs.md#amendment-29-2026-12-02-reading-a-long-discussion-in-parts
 [6805-passages]: ADR-051-section-embeddings-hybrid-compose.md#amendment-4-2026-11-28-long-atom-passages
