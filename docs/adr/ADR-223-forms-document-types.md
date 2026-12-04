@@ -247,3 +247,235 @@ In the operation pack: `stated_in_part` passes on a loaded narrows with no hand-
 three fields `legal name`, `name` and `label` chained, a line stating `label` is listed for
 `legal name` after a line stating `name`. A general wording that contains `legal name` adds
 nothing to `stated_in_part`.
+
+## Amendment 2 (2026-12-04): Forms rule selectors, premises, necessity and provenance
+
+**Status**: Accepted 2026-12-04 (#7239) for A2.1–A2.7, with A2.4 limited to subject scope. A2.9 remains Proposed. It does not change the status of the base ADR or Amendment 1.
+
+**Grounding commit**: `5c3fac4332042f75f4d8bf63581f173e7b4c8ad6`.
+
+Serves the six remaining Forms items of [#7239](https://github.com/ohdearquant/khive/issues/7239):
+F1, F2, F3, F6, F7 and F13. F4, F5, F8, F9 and the F10–F12 documentation are already on main
+through [#7249](https://github.com/ohdearquant/khive/pull/7249) and are not reopened here.
+
+Each numbered feature clause records its own acceptance. A2.4 accepts subject scope only;
+the rule-only answer-placement addition and its acceptance cases are separately Proposed in
+A2.9. The accepted shared representation in A2.7 does not authorize A2.9.
+
+The current code requires a unique label for an item named by a rule, evaluates an unscoped
+conjunction of field/value premises, admits four necessities, retains no complete submitted
+field proposal, and gives every rule a printed page. These clauses specify the additional
+behavior and preserve the old behavior wherever no extension is used.
+
+### A2.1 F6 — explicit unstated necessity
+
+**Status**: Accepted 2026-12-04 (#7239).
+
+**Wire.** Add the exact string `"not_stated"` to necessity for asking and requiring lines in `forms.load` and `forms.add_item`. Store it explicitly and return it unchanged in line/item views and export. No new top-level response member is needed.
+
+```json
+{ "relation": "asks", "necessity": "not_stated" }
+```
+
+This is a fragment of the existing item object; all its other required fields remain required. Explicit `not_stated` suppresses the `required` default even when the form declares subjects. Omission and null preserve today's defaults. It means the source makes no assertion about whether the line must be filled; it does not mean the source explicitly permits omission.
+
+An asking line remains answerable and subject to rule gating, but its necessity generates no `missing` finding. A requiring line owes no document: no `document_missing`, hold or `unattested`. If otherwise asked and unmet, count it under the existing `lines_not_owed.no_necessity`; preserve A13.1's precedence for not-asked and already-met lines. Do not count it under `optional`. States still reject every supplied necessity. A `group` still requires `one_of`; `not_stated` cannot carry one.
+
+**Persistence/replay.** Keep `necessity:"not_stated"`, not absence. Replay validates the expanded enum and relation/group restrictions before writing. Semantic exports use A2.7's version guard. This clause extends ADR-222 A13.1: its `no_necessity` bucket includes an explicit `not_stated` as well as an absent necessity; `optional` remains a separate bucket. No other A13.1 ordering changes.
+
+At the grounding commit, `asked_requiring` in `crates/khive-pack-operation/src/frontier.rs` maps absence to `LeftOutBy::NoNecessity`, maps `optional` separately, and skips every unknown string. Its consumer must therefore recognize `not_stated` explicitly. Preserve its precedence: a line with `asked:false` counts as not asked by a rule; an optional unbound slot counts as `optional_slot_unbound`; otherwise a non-owed line counts in `no_necessity` only while `type_met` is false. A document already meeting the line produces no non-owed count. A required unbound slot does not make a non-owed line owe a document. This decision applies to the existing `lines_not_owed` response; it adds no frontier response member.
+
+**Acceptance.** Load/add asking and requiring cases with and without subjects; assert exact stored/read-back value. Controls for omitted and null necessity must retain existing defaults. An unanswered asking case produces no necessity-derived missing finding. An unmet requiring case increments `no_necessity` once, with no owed item; an optional control increments only `optional`. A rule-disabled case and a satisfied document case retain the existing precedence. States and grouped `not_stated` refuse atomically. Export/replay retains the explicit distinction.
+
+**Decision:** the explicit-unknown/non-owed meaning and its mapping into the existing `no_necessity` bucket are accepted. Current omission/default behavior is unchanged.
+
+### A2.2 F7 — retain the proposed field
+
+**Status**: Accepted 2026-12-04 (#7239).
+
+**Wire.** The request shape stays unchanged. When `forms.add_item` receives `field`, persist its validated, canonical proposal as the item's `proposed_field`. Capture it before name/alias collision filtering or creation. Add `proposed_field` to the reply and item detail views for all three outcomes: `match`, `no_match`, `new_field`. Keep the existing `proposed` name and other response members. Omit the new member when no field proposal was supplied, including `same_as` requests and historical items without one.
+
+```json
+{
+  "proposed_field": {
+    "name": "Telephone",
+    "definition": "A number at which the applicant can be reached",
+    "value_type": "identifier",
+    "aliases": ["Contact number"],
+    "values": [],
+    "exclusive": false
+  }
+}
+```
+
+Canonical object members are `name`, `definition`, `value_type`, `aliases`, `values`, `exclusive`, and optional `comparison`. Names/definitions use today's validated text; alias and value order is retained. Values remain `{name,definition}` objects. Omitted lists become `[]`, omitted exclusive becomes `false`, and comparison is included only when supplied, preserving its existing implicit-exact default. The comparison enum remains `exact|folded|digits|key`; value types remain `text|date|amount|identifier|choice`. Existing validation stays: non-choice fields cannot declare values, exclusive choices have at most 48 values, and `known_as`, `narrows` and `roles` remain unsupported here. Do not broaden or tighten unrelated parser coercions in this slice.
+
+**Meaning and persistence.** This is the submitted proposal, not the currently bound field or a new independently actionable proposal record. It survives `forms.same` and `forms.split` unchanged, including when resolution picks a different existing field. Existing `variant_of` edges and binding metadata report the actual decision. It claims no field names/aliases while unbound. Resolution remains explicit through today's `forms.same(field=...)`, `forms.same(new_field=...)` or split contract; retaining a proposal never auto-creates or auto-binds a field. Existing decision logs still record the binding action.
+
+Export/replay copies the canonical property and validates its shape before writing; it contains no local UUIDs and requires no remapping. Old items remain without the property; do not reconstruct a proposal from their current bound field. F7 alone can retain the current export format because this property is passive evidence, subject to the semantic-extension rule below.
+
+**Acceptance.** Exercise match, no-match and immediate creation with definitions, aliases, value definitions and comparison; stored and returned proposal must agree. For a filtered alias, the proposal retains what was submitted while the actual field reports only accepted aliases. Resolve one case to a different existing field and another to a new field; original proposal survives and binding edges remain correct. No extra field/key claim appears in unresolved cases. Two racing resolutions retain today's single guarded winner. Replay preserves the proposal, refuses malformed proposal metadata before any write, and does not synthesize it on a legacy item.
+
+**Decision:** item-level historical storage and the additive response member are accepted. Existing explicit binding and field-validation rules stay in force.
+
+### A2.3 F1 — select repeated labels within a revision
+
+**Status**: Accepted 2026-12-04 (#7239).
+
+**Wire.** In a rule conclusion, retain `{"item":"label"}` and add exactly this alternative:
+
+```json
+{ "item": { "label": "Name", "order": 7 } }
+```
+
+The selector object has exactly `label` and `order`, both required. Resolve it only in the rule's own loaded form revision using the existing item-key construction. `order` uses the existing parser: JSON number, or an integer text spelling parsed as i64; no new positive-integer restriction or approximate numeric comparison. In the selector, a JSON number with a fractional part, such as `7.5`, refuses with invalid parameters; this restricts the selector only and leaves the order an item may be loaded with unchanged. Fold the label with the existing normalization. Unknown members, null/missing members, no match, or ambiguous legacy string selector refuse with invalid parameters before committing the load. Do not extend this object grammar to unrelated selectors such as `links_to`.
+
+**Persistence/replay.** Store the same `enables` edge as today. No selector property, caller item ID or new UUID contract. Replies and neighbourhood edges identify the actual selected item; display label together with its order when explaining this selector. Existing content-key endpoint export/replay suffices, so F1 alone does not need a new format.
+
+**Acceptance.** Two items with the same folded label at different orders: object selects exactly one, legacy label refuses, missing order refuses. Equal labels/orders still fail load uniqueness. Repeat the same label/order in another revision and prove it cannot be selected by this rule. Export/replay assigns fresh UUIDs but preserves the exact target key. An existing unambiguous string selector remains unchanged.
+
+**Decision:** the existing order-plus-label identity is accepted as the new selector. Stored edge identity and atomic load behavior are unchanged.
+
+### A2.4 F2 — a premise names whose fact it reads
+
+**Status**: Accepted 2026-12-04 (#7239), subject scope only.
+
+**Wire.** Add optional `subject` to a premise leaf:
+
+```json
+{ "field": "Employment status", "value": "Employed", "subject": "applicant" }
+```
+
+An omitted or null subject retains today's unscoped meaning. A supplied subject is a nonempty string identifying a subject declared by the rule's own form revision, using existing subject normalization. Unknown/ambiguous subject refuses the whole load; it is not a field pending-resolution case. Do not accept a subject UUID, another form, a role, `state`, `row`, or another predicate operator in this slice. The new leaf's scope is exactly `(own form revision, declared subject)`; it matches any accepted answer row/state in that scope. No implicit claim is made that those rows or states are interchangeable for a future more-specific predicate.
+
+Without `value`, any usable accepted answer for that field in this scope satisfies the leaf. With `value`, an accepted choice must resolve to that field-value target in the same scope. An unplaced answer, an answer on a line removed by the existing rule-gating fixed point, an answer for another subject, or the same subject identifier on another revision never satisfies it. Omitted subject preserves the existing global premise behavior for compatibility.
+
+Preserve current vocabulary validation: a value missing from a known field refuses load; it does not become pending. An unresolved field wording may retain its optional value wording until that field is decided, as today.
+
+**Persistence/replay.** Use A2.7's shared grouped representation even for a single conjunction. Persist the canonical subject identifier with the leaf; its form scope comes from the rule's owning revision, not a mutable global entity. Resolve pending field/value wording without losing subject scope. Expose each premise's scope in rule detail/check explanations; a flat list of field names is insufficient. Semantic export version 2 is required.
+
+**Acceptance.** Applicant and sponsor give opposite choices for the same field; each scoped rule sees only its subject. A second revision declaring the same subject ID must not leak into the first. Include state/row answers to prove the stated any-accepted-row/state meaning, and an unplaced/disabled answer control. Legacy unscoped rules retain existing results. Roundtrip with fresh UUIDs preserves scope. Answer placement retains its existing rules; A2.9 is not part of this acceptance.
+
+**Decision:** subject-only scope and its any-accepted-row/state meaning are accepted. The rule-evidence answer exception is separately Proposed in A2.9. Cross-form/role/row/state predicate selectors are deferred.
+
+### A2.5 F3 — bounded alternatives
+
+**Status**: Accepted 2026-12-04 (#7239).
+
+**Wire.** Keep legacy `depends_on`. Add mutually exclusive `when`, with this exact two-level grammar:
+
+```json
+{
+  "when": {
+    "any": [
+      { "all": [{ "field": "Employment status", "value": "Employed", "subject": "applicant" }] },
+      {
+        "all": [
+          { "field": "Income", "subject": "applicant" },
+          { "field": "Savings", "subject": "applicant" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`when` has only `any`; each alternative has only `all`; leaves are F2's `{field,value?,subject?}`. Require 1–16 alternatives, each nonempty, at most 128 leaves total. Counts include duplicate occurrences before deduplication. Refuse empty arrays, nested operators, unknown keys, both premise forms, null `when`, and out-of-bound input before writes. No NOT, comparison, text execution or recursive AST. Existing legacy empty/omitted `depends_on` behavior stays unchanged; it is not redefined by the new grammar.
+
+An alternative holds iff all its leaves hold; the rule holds iff any alternative holds. Known fields without usable answers give false. **If any leaf's field/value remains unresolved anywhere, the entire rule remains `rules_unchecked`, as today**; a true branch does not hide undecided vocabulary. Once resolved, use the existing positive fixed-point process to eliminate answers on unasked lines. Deduplication may avoid duplicate graph edges, but must never merge distinct subject scopes or flatten the alternatives into a conjunction.
+
+**Acceptance.** Full A/B truth table for `A OR B`; `(A AND B) OR C` differentiates grouping; different subjects cannot be collapsed. Duplicate leaves preserve results and create no duplicate edges. Reject every grammar/bounds failure atomically. A true known branch plus unresolved other branch stays unchecked; after explicit resolution it evaluates correctly. Pending resolution preserves grouping and scope, including repeated targets. Include a rule-disabled answer case to test the actual fixed point, and a legacy conjunction control. Roundtrip to new UUIDs preserves results; corrupt/missing target keys and edge/property disagreement refuse without partial writes.
+
+**Decision:** this DNF-shaped positive grammar, its numeric limits and conservative whole-rule pending behavior are accepted. Existing legacy conjunction and target gating remain unchanged when the new grammar is omitted.
+
+### A2.6 F13 — printed and learned provenance
+
+**Status**: Accepted 2026-12-04 (#7239).
+
+**Contract.** Add `origin:"printed"|"learned"` to rule entries; omitted origin means printed for existing callers. Learned `text` takes the existing rule text validation, a nonempty string after trimming; rule text has no length bound of its own today, and this clause adds none. Printed rules keep required page and today's identity/evaluation. Learned rules carry nonempty `evidence`, an array of 1–16 distinct nonempty strings, each at most 2048 UTF-8 bytes. References are opaque caller-supplied locators, retained in order; they are not fetched, authorized or asserted to be independently verified by this verb. Learned rules omit page and cannot claim one. Unknown origin, learned with page, missing/empty evidence, duplicate evidence or printed with learned evidence refuses the whole load.
+
+```json
+{
+  "origin": "learned",
+  "text": "Applicants in these cases commonly need a supporting letter",
+  "evidence": ["operation-record:example-locator"],
+  "depends_on": [{ "field": "Employment status", "value": "Employed" }],
+  "enables": [{ "item": { "label": "Supporting letter", "order": 12 } }]
+}
+```
+
+The evidence example is opaque text, not a newly registered URI scheme. Its item selector uses A2.3; this clause can also be used with the existing string selector without accepting A2.3. All existing field/conclusion validation remains. Learned rule identity is `<form-key>/learned-rule:<normalized-text>`; normalized-text collisions within that form refuse instead of merging evidence. Printed keys stay unchanged. This uses existing text identity and does not introduce a caller ID, separate learning verb or separate record type.
+
+**Authority: learned rules are advisory only.** They participate in graph navigation and source/provenance reporting but not asking gates, required/missing findings, or the `consistent` result. They are also absent from the operation frontier: they never appear in ADR-222 A14.2's `not_activated` entries, which name an operation type's `activate` rules, and since they gate no line they never add to the `rule` count of the frontier's `lines_not_asked`. `forms.check` adds a `learned_rules` array of `{id,form,text,origin:"learned",evidence,checked:false}` for checked forms. The array is empty when none exist. The `forms.check` help lists `learned_rules` and explains its `checked:false` meaning. Do not evaluate advisory predicates and imply that they were validated. Rule detail still reports their conditions/conclusions, including unresolved wording. Do not create approval/status/confidence fields or an automatic promotion flow in this slice. Making learned rules operative would be a separate explicit contract decision.
+
+**Persistence/replay and reporting.** Store origin and evidence; learned nodes have no source_page. Change required-property lint conditionally and require both an owning form and learned evidence for their source shape. A successful shape check does not certify the evidence. Node/rule detail and check messages say learned and show evidence, never “page … states.” Legacy rules lacking origin retain printed behavior on read without backfilling provenance. Preserve learned identity/origin/evidence and advisory behavior through replay; do not silently cast learned rules as printed. This uses semantic export version 2.
+
+**Acceptance.** Legacy printed behavior and keys are unchanged. A learned rule with a true premise and unfilled conclusion does not activate a gate, emit rule_unmet or change consistent; it appears in learned_rules with checked:false. A printed control does affect checking. Learned evidence survives views/export/replay; no fabricated page appears. Invalid combinations and duplicate learned identity refuse atomically. Lint accepts valid learned source shape and detects absent ownership/evidence without asserting reference validity. A replayed learned rule stays advisory.
+
+**Decision:** learned provenance, the evidence shape and advisory-only authority are accepted. Making learned rules operative requires a later explicit clause; it is not inferred from the word “learned.”
+
+### A2.7 Shared persistence, compatibility and atomicity
+
+**Status**: Accepted 2026-12-04.
+
+A2.4 and A2.5 share the accepted representation below. A2.5's leaves with `subject` use
+A2.4's accepted subject scope; unscoped leaves retain their existing meaning. The shared
+representation and version marker also cover A2.6. They do not authorize A2.9.
+
+**Shared stored representation for F2/F3.** Add `premise_groups`, an ordered nonempty array of nonempty arrays. Every bound leaf has `target` (a field-or-value UUID) and optional `subject` (canonical subject identifier); every unresolved leaf instead has `pending:{field,value?}` and optional subject. Exactly one of target/pending is present. F2's conjunction is one group. A rule that carries `premise_groups`, which is any rule given `when` or a `depends_on` with a leaf naming a subject, is held to the same 128-total-leaf bound; no new bound is imposed on a legacy `depends_on` whose leaves name no subject. Preserve legacy rules without this property and read their current edge/pending representation. The union of bound targets still appears once each as `depends_on` graph edges for navigation/lint; `premise_groups` is authoritative for evaluation when present. The existing `premises_pending` property may remain a derived compatibility summary, never the authority for grouped/scoped rules.
+
+`forms.same`/`forms.split` resolve matching pending leaves in place, retaining group order, subject and unresolved leaves. All affected metadata and graph edges commit together using the existing guarded path. Rule detail adds `when` in the public leaf grammar; existing flat `premises` remains a navigation summary only. Check output for an unchecked rule identifies pending wording and affected subject/group so it cannot claim a simpler rule was evaluated.
+
+Export maps every bound target to its content key; replay maps those keys to fresh UUIDs. Validate leaf shape, bounds, field/value type, declared subject ownership, and exact equality of the bound-target union with exported premise edges before writing. Reject unresolved references and mismatched edge metadata, not silently repair them. Pending wordings remain pending and are not auto-resolved by replay. Which marker such a document carries is decided by the version paragraph that follows and tested by **Acceptance of the shared guard** at the end of this clause.
+
+F1 and F7 can be implemented independently as selector/passive-evidence changes. F6, F2/F3 and F13 change meaning that an older reader would misinterpret. The semantic format is `khive.forms/2`: a new exporter emits version 2 whenever the document contains explicit not_stated, scoped/grouped premises or learned origin; otherwise it may keep version 1. A new replay accepts version 1 only for legacy semantics (plus passive F7), and version 2 with the new validation. It must refuse a version-1 payload containing any new semantic feature, preventing a caller from bypassing the marker by editing it. Those features, as a payload carries them, are a rule property `premise_groups` (whose leaves may carry `subject`), a rule property `when`, a rule `origin` of `learned`, a rule property `evidence`, and an item `necessity` of `not_stated`; a version-1 payload carrying any of them refuses. Existing old replay already refuses an unknown format; no silent downgrade/export-as-1 option for semantic extensions.
+
+An export marker protects replay, not concurrent older code reading the same live database. Deployment must ensure every serving Forms reader and the operation frontier consumer supports stored extensions before creating them. No automatic database rewrite is proposed for old rows.
+
+The release notes of the first version writing these rule features must carry this upgrade line: every binary serving that store is upgraded before the first rule using them is loaded.
+
+All new validation runs before the existing single write transaction; refused loads/replays/adds leave no partial nodes, keys or edges. Current namespace authorization, guarded binding and field ownership rules remain. Keep production Rust files within the repository's 3000-line cap, using bounded modules for predicate parsing and evaluation. Acceptance is behavior-focused and includes operation integration for F6; the implementation must pass native acceptance tests before it is considered complete.
+
+**Acceptance of the shared guard.** A legacy-only document and an F7-only document may keep
+`khive.forms/1` and retain their prior behavior. An F7-only document can keep version 1 because
+`proposed_field` is passive evidence that a build without F7 carries unchanged: the version-1
+replay stores an item's properties as given and the version-1 export writes them back, so such a
+document replayed and exported by an older build keeps the proposal whole, and that build acts on
+nothing in it. F7's acceptance includes that round trip. A document using explicit `not_stated`, a
+scoped/grouped premise or learned origin exports as `khive.forms/2`; replay preserves the
+feature and its meaning with fresh local UUIDs. Changing that document's marker to version 1
+refuses before any write. A replay that does not implement version 2 refuses its marker rather
+than reading it as version 1. A failed load, add, resolution or replay leaves no partial nodes,
+keys or edges. These controls are required for whichever semantic features are accepted.
+
+### A2.8 Decision checklist and implementation order
+
+The accepted clauses and the one remaining proposal are distinct:
+
+| Clause     | Status                       | Decision                                                                                                                                   | Dependency                                                                             |
+| ---------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| A2.1 / F6  | Accepted                     | Admit explicit `not_stated`, preserve omission/null defaults, and count unmet requiring lines in `no_necessity`.                           | A2.7 semantic format and reader compatibility; the operation consumer changes in A2.1. |
+| A2.2 / F7  | Accepted                     | Keep the complete validated proposal as passive item evidence, with the additive response/view property and explicit resolution unchanged. | A2.7 atomicity and passive-property replay; no new rule grammar.                       |
+| A2.3 / F1  | Accepted                     | Select a repeated item label by its existing order-plus-label identity within one revision.                                                | Existing endpoint-key replay and A2.7 atomicity.                                       |
+| A2.4 / F2  | Accepted, subject scope only | Scope a premise to its own revision and declared subject.                                                                                  | A2.7 grouped representation and semantic compatibility.                                |
+| A2.5 / F3  | Accepted                     | Add 1–16 positive alternatives, at most 128 leaves, and whole-rule pending refusal to evaluate.                                            | A2.7 grouped representation and semantic compatibility; A2.4 for scoped leaves.        |
+| A2.6 / F13 | Accepted                     | Distinguish printed and learned provenance, retain bounded evidence, and keep learned rules advisory only.                                 | A2.7 semantic compatibility; another feature clause only when its syntax is used.      |
+| A2.7       | Accepted                     | Preserve grouped/scoped semantics, replay version guards and atomicity.                                                                    | Every serving reader must support stored extensions before use.                        |
+| A2.9       | Proposed                     | Permit the narrow rule-only answer-placement exception.                                                                                    | A real form demonstrating the need and a separate acceptance decision.                 |
+
+Land this documentation before code. Each code unit is separate and reviewed at its tip:
+F7, the no-behavior operation frontier split, F6, F1, F2+F3 together on their shared
+representation, then F13. F13 remains advisory; no accepted clause makes it operative. The
+frontier split moves code out of `crates/khive-pack-operation/src/frontier.rs` into sibling
+modules so that F6's change to its consumer keeps that file under the 3000-line cap; it changes
+no behavior and no response.
+
+### A2.9 Rule-only answer placement
+
+**Status**: Proposed.
+
+**Necessary answer-placement addition.** If a keyed answer names a declared subject but no asking line for that field in that subject/form, allow it as rule evidence only when an owned rule explicitly reads this exact subject and field. It creates no printed line or missing requirement. It must omit state and omit row or use row 1. Preserve ambiguity refusal unless the answer names its form. A stating line for that field still refuses the answer under accepted ADR-223; this addition must not turn stating lines into questions. If asking lines do exist, their current state/row and asked/not-asked checks remain authoritative.
+
+**Acceptance cases, held with this proposal.** Include a scoped rule-only field with no printed item, successful keyed evidence, an unrelated field refusal, ambiguous-form refusal and a stating-line refusal.
+
+This clause returns for a decision with the real form that needs it. A2.4's accepted subject scope does not change answer placement or authorize this exception.
