@@ -268,15 +268,11 @@ fn selected_models(
     requested: Option<&str>,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let mut engines = Vec::new();
-    if let Some(config) =
-        config.filter(|config| config.engines_declared || !config.engines.is_empty())
-    {
-        for engine in &config.engines {
-            let model = rt
-                .resolve_embedding_model(Some(&engine.name))
-                .map_err(|error| anyhow!("{error}"))?
-                .to_string();
-            engines.push((engine.name.clone(), model));
+    if config.is_some_and(|config| config.engines_declared || !config.engines.is_empty()) {
+        for engine in rt.config().configured_engines() {
+            rt.resolve_embedding_model(Some(&engine.name))?;
+            let (model, _) = rt.vector_model_metadata(&engine.name)?;
+            engines.push((engine.name, model));
         }
     } else {
         engines.extend(

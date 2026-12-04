@@ -51,6 +51,19 @@ fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> Result<bool,
     .map_err(SqliteError::Rusqlite)
 }
 
+/// Extract the declared width from a vec0 `embedding float[N]` column.
+///
+/// Returns `None` when the declaration is missing or its width is malformed.
+pub fn vector_dimensions_from_ddl(ddl: &str) -> Option<usize> {
+    let lower = ddl.to_ascii_lowercase();
+    let suffix = lower.split_once("embedding float[")?.1;
+    let dimension = suffix.split_once(']')?.0;
+    if dimension.is_empty() || !dimension.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    dimension.parse().ok()
+}
+
 /// Populate `table`'s [`text::rowid_map_table`] from `table` itself, and
 /// record completion in [`text::rowid_map_state_table`], the first time this
 /// backend opens a database that predates the map.
@@ -1065,6 +1078,69 @@ impl StorageBackend {
             dimensions,
             namespace.trim().to_string(),
         )?))
+    }
+
+    /// Validate a reduced-width peer's active binding and vector table declaration.
+    ///
+    /// An existing table needs its matching active registry entry. Validation
+    /// reads metadata only. Ordinary vector reads apply the stored model tag.
+    pub fn validate_existing_vector_binding(
+        &self,
+        model_key: &str,
+        model_name: &str,
+        model_id: &str,
+        key_version: &str,
+        dimensions: usize,
+    ) -> Result<(), SqliteError> {
+        validate_vector_model_key(model_key)?;
+        let expected_dim = i64::try_from(dimensions)
+            .map_err(|_| SqliteError::InvalidData(format!("invalid vector width {dimensions}")))?;
+        let table = format!("vec_{model_key}");
+        // A sanitized underscore represents any single non-ASCII-alphanumeric character.
+        // SQLite physical table identifiers are ASCII case-insensitive.
+        let physical_key_pattern = model_key.to_ascii_lowercase().replace('_', "[^a-zA-Z0-9]");
+        let reader = self.pool.reader()?;
+        let conn = reader.conn();
+        let binding: Option<(String, bool)> = if sqlite_table_exists(conn, "_embedding_models")? {
+            conn.query_row(
+                "SELECT engine_name, \
+                    (engine_name = ?1 AND model_id = ?3 AND key_version = ?4 AND dim = ?5) AS compatible \
+                 FROM _embedding_models WHERE status = 'active' \
+                   AND (engine_name = ?1 COLLATE NOCASE OR lower(engine_name) GLOB ?2) \
+                 ORDER BY compatible, engine_name LIMIT 1",
+                rusqlite::params![model_name, physical_key_pattern, model_id, key_version, expected_dim],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        if let Some((conflicting, false)) = &binding {
+            return Err(SqliteError::InvalidData(format!(
+                "vector table {table:?} has an incompatible active binding {conflicting:?} for engine {model_name:?}"
+            )));
+        }
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+                [&table],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(ddl) = ddl else {
+            return Ok(());
+        };
+        if vector_dimensions_from_ddl(&ddl) != Some(dimensions) {
+            return Err(SqliteError::InvalidData(format!(
+                "vector table {table:?} for engine {model_name:?} has incompatible dimensions, expected {dimensions}"
+            )));
+        }
+        if binding.is_none() {
+            return Err(SqliteError::InvalidData(format!(
+                "vector table {table:?} lacks an active binding for engine {model_name:?}"
+            )));
+        }
+        Ok(())
     }
 
     /// Ensure all requested vector tables with one schema-writer acquisition.

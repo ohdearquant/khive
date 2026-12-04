@@ -17,13 +17,13 @@ use khive_storage::{
     AttachmentStore, EntityStore, Event, EventStore, GraphStore, NoteStore, SqlAccess, VectorStore,
 };
 use khive_types::{EdgeEndpointRule, EventKind, Namespace, SubstrateKind};
-use lattice_embed::{EmbeddingModel, EmbeddingService};
+use lattice_embed::{EmbeddingModel, EmbeddingService, ModelConfig};
 
 #[cfg(test)]
 use crate::config::vec_model_key;
 use crate::config::{
-    build_embedder_registry, parse_embedding_model_alias, register_configured_embedding_models,
-    sanitize_key,
+    build_embedder_registry, configured_builtin_models, parse_embedding_model_alias,
+    register_configured_embedding_models, sanitize_key, validate_configured_embedding_indexes,
 };
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::note_search_ann::NoteSearchAnnProvider;
@@ -566,6 +566,7 @@ impl KhiveRuntime {
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
+        let models = configured_builtin_models(&config)?;
         #[cfg(unix)]
         crate::events_split::socket_path::validate_configured_events_socket(&config)?;
         #[cfg(all(test, target_os = "macos"))]
@@ -597,13 +598,15 @@ impl KhiveRuntime {
                 required_version: khive_db::migrations::ATTACHMENT_CUTOVER_VERSION,
             });
         }
+        validate_configured_embedding_indexes(&backend, &models)?;
         if !backend.is_read_only() {
-            register_configured_embedding_models(&backend, &config)?;
+            register_configured_embedding_models(&backend, &models)?;
         }
         let background = Self::start_background_root(background_limits)?;
         Ok(Self::assemble_from_backend(
             Arc::new(backend),
             config,
+            &models,
             false,
             background,
             gql_match_tuple_limit,
@@ -670,6 +673,7 @@ impl KhiveRuntime {
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
+        let models = configured_builtin_models(&config)?;
         #[cfg(unix)]
         crate::events_split::socket_path::validate_configured_events_socket(&config)?;
         #[cfg(all(test, target_os = "macos"))]
@@ -687,10 +691,12 @@ impl KhiveRuntime {
             }
         };
         backend.prepare_core_schema()?;
+        validate_configured_embedding_indexes(&backend, &models)?;
         let background = Self::start_background_root(background_limits)?;
         Ok(Self::assemble_from_backend(
             Arc::new(backend),
             config,
+            &models,
             false,
             background,
             gql_match_tuple_limit,
@@ -700,31 +706,33 @@ impl KhiveRuntime {
     /// Construct a runtime from an already-opened backend.
     ///
     /// This is a low-level, infallible assembly seam for already-prepared
-    /// multi-backend deployments. It does not migrate or require completion of
-    /// the V21 attachment cutover, and it does not read the backend: receipt
-    /// admission is checked by the first receipt operation and cached once it
-    /// succeeds. Production hosts must first run the async kkernel/khive-mcp
-    /// coordinator and must not expose a server over a pending or incomplete
-    /// backend. Prefer [`Self::from_prepared_backend`] when constructing one
-    /// fallible host runtime.
+    /// multi-backend deployments. It does not migrate the backend or require
+    /// completion of the V21 attachment cutover. The first receipt operation
+    /// checks and caches receipt admission. Production hosts must first run the
+    /// async kkernel/khive-mcp coordinator and must not expose a server over a
+    /// pending or incomplete backend. Prefer [`Self::from_prepared_backend`]
+    /// when constructing one fallible host runtime.
     ///
     /// All storage access is through the provided `backend`; the config's
-    /// ordered embedding peers are prepared before assembly.
+    /// ordered embedding peers are prepared before assembly. Reduced-width
+    /// peers validate their persisted index bindings through a reader.
     ///
     /// # Panics
     ///
-    /// Panics if the runtime configuration (including engine or query tuple limits) is invalid. Use
-    /// [`Self::try_from_backend`] to handle configuration errors at startup.
+    /// Panics on invalid runtime configuration, a reduced-width index binding
+    /// or model registration failure, or a background startup failure. Use
+    /// [`Self::try_from_backend`] to handle these errors at startup.
     pub fn from_backend(backend: Arc<StorageBackend>, config: RuntimeConfig) -> Self {
         Self::try_from_backend(backend, config)
-            .expect("from_backend requires valid runtime configuration")
+            .expect("from_backend requires valid configuration and compatible index bindings")
     }
 
     /// Assemble an already-opened backend after validating its engine config.
     ///
-    /// This retains [`Self::from_backend`]'s warning-only storage-model
-    /// registration policy; use [`Self::from_prepared_backend`] when those
-    /// registration failures must also abort startup.
+    /// Native-only model registration logs storage failures as warnings.
+    /// Configuring a reduced-width peer requires successful model registration
+    /// on writable storage. [`Self::from_prepared_backend`] requires successful
+    /// registration for every model.
     pub fn try_from_backend(
         backend: Arc<StorageBackend>,
         config: RuntimeConfig,
@@ -734,14 +742,18 @@ impl KhiveRuntime {
 
     /// Assemble a backend in the main runtime's existing admission domain.
     ///
-    /// Panics on invalid configuration, matching [`Self::from_backend`].
+    /// # Panics
+    ///
+    /// Panics on invalid runtime configuration, mismatched admission limits,
+    /// or a reduced-width index binding or model registration failure. Use
+    /// [`Self::try_from_backend_in_domain`] to handle the error.
     pub fn from_backend_in_domain(
         backend: Arc<StorageBackend>,
         config: RuntimeConfig,
         background: crate::resource_admission::BackgroundRoot,
     ) -> Self {
         Self::try_from_backend_in_domain(backend, config, background)
-            .expect("from_backend_in_domain requires valid runtime configuration and matching background limits")
+            .expect("from_backend_in_domain requires valid limits and compatible index bindings")
     }
 
     /// Validate limits and reuse a host domain without creating another worker.
@@ -769,8 +781,13 @@ impl KhiveRuntime {
             ));
         }
         config.prepare_engines()?;
+        let models = configured_builtin_models(&config)?;
+        validate_configured_embedding_indexes(&backend, &models)?;
         if !backend.is_read_only() {
-            if let Err(err) = register_configured_embedding_models(&backend, &config) {
+            if let Err(err) = register_configured_embedding_models(&backend, &models) {
+                if models.iter().any(|model| model.output_dim.is_some()) {
+                    return Err(err);
+                }
                 tracing::warn!(error = %err, "failed to register configured embedding models");
             }
         }
@@ -781,6 +798,7 @@ impl KhiveRuntime {
         Ok(Self::assemble_from_backend(
             backend,
             config,
+            &models,
             false,
             background,
             gql_match_tuple_limit,
@@ -800,6 +818,7 @@ impl KhiveRuntime {
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
+        let models = configured_builtin_models(&config)?;
         if backend.attachment_cutover_status()?
             != khive_db::migrations::AttachmentCutoverStatus::Complete
         {
@@ -809,13 +828,15 @@ impl KhiveRuntime {
             .into());
         }
         backend.validate_memory_visibility_cutover()?;
+        validate_configured_embedding_indexes(&backend, &models)?;
         if !backend.is_read_only() {
-            register_configured_embedding_models(&backend, &config)?;
+            register_configured_embedding_models(&backend, &models)?;
         }
         let background = Self::start_background_root(background_limits)?;
         Ok(Self::assemble_from_backend(
             backend,
             config,
+            &models,
             true,
             background,
             gql_match_tuple_limit,
@@ -849,6 +870,7 @@ impl KhiveRuntime {
     fn assemble_from_backend(
         backend: Arc<StorageBackend>,
         config: RuntimeConfig,
+        models: &[ModelConfig],
         cutover_validated: bool,
         background: crate::resource_admission::BackgroundRoot,
         gql_match_tuple_limit: Option<i64>,
@@ -857,7 +879,7 @@ impl KhiveRuntime {
             backend.pool().main_pool_generation();
         }
         let ann_fresh_tail_enabled = crate::config::ann_fresh_tail_enabled_from_env();
-        let (registry, default_embedder_name) = build_embedder_registry(&config);
+        let (registry, default_embedder_name) = build_embedder_registry(&config, models);
         let runtime_db_path = backend.pool().canonical_path().map(PathBuf::from);
         let code_map_registry = Arc::new(crate::CodeMapRegistry::load_for_runtime(
             &config,
@@ -1650,9 +1672,9 @@ impl KhiveRuntime {
         )?)
     }
 
-    /// Resolve the storage identity and declared dimensions together so guarded
-    /// SQL publication agrees with VectorStore, including built-in aliases.
-    pub(crate) fn vector_model_metadata(&self, model_name: &str) -> RuntimeResult<(String, usize)> {
+    /// Resolve a registered engine's canonical storage identity and output
+    /// dimensions without opening its index or loading model weights.
+    pub fn vector_model_metadata(&self, model_name: &str) -> RuntimeResult<(String, usize)> {
         if request_excludes_embedder(model_name) {
             return Err(crate::RuntimeError::UnknownModel(model_name.to_string()));
         }
@@ -1727,11 +1749,12 @@ impl KhiveRuntime {
                 )))
             }
         };
-        let declared_dimensions = vector_dimensions_from_ddl(table_ddl).ok_or_else(|| {
-            RuntimeError::Internal(format!(
-                "named vector table {table} has no parseable embedding dimension"
-            ))
-        })?;
+        let declared_dimensions = khive_db::backend::vector_dimensions_from_ddl(table_ddl)
+            .ok_or_else(|| {
+                RuntimeError::Internal(format!(
+                    "named vector table {table} has no parseable embedding dimension"
+                ))
+            })?;
         if declared_dimensions != identity.dimensions() {
             return Err(RuntimeError::InvalidInput(format!(
                 "named vector model_key {:?} is already bound to {declared_dimensions} dimensions, expected {}",
@@ -2747,16 +2770,6 @@ impl KhiveRuntime {
             .filter_map(crate::EmbeddingModelRecord::from_sql_row)
             .collect())
     }
-}
-
-fn vector_dimensions_from_ddl(ddl: &str) -> Option<usize> {
-    let lower = ddl.to_ascii_lowercase();
-    let suffix = lower.split_once("embedding float[")?.1;
-    let dimension = suffix.split_once(']')?.0;
-    if dimension.is_empty() || !dimension.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    dimension.parse().ok()
 }
 
 // IN-CRATE TEST JUSTIFICATION: tests here cover KhiveRuntime construction helpers
