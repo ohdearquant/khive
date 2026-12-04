@@ -220,6 +220,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A write unit that rolls back now logs one warning with the index of the failed step and its
+  storage cause. The reply still names only the failed statement, so the cause is in the server
+  log and not in what the caller sees.
 - `operation.open` and `operation.record` called with a namespace named write only that
   namespace and read the caller's default read set beside it (ADR-007, declared verbs), and their
   help says so with `reads_default_set`. An open that names the namespace to write in now finds a
