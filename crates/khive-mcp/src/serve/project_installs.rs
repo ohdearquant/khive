@@ -15,6 +15,11 @@
 //! server never deletes either: an entry removed from the configuration
 //! leaves its main-store entity as it was, and the entry added back finds it
 //! again.
+//!
+//! Nor does the server bring one back. An anchor a maintainer deleted stays
+//! deleted: the boot finds the deleted row under the id it derives, leaves
+//! it as it is, and serves the project. Restoring the entity brings it back;
+//! an anchor purged outright is created again at the next boot.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,6 +48,10 @@ const ANCHOR_TAG: &str = "project-anchor";
 /// Load `khive_cfg`'s project registry against `main`, build one install per
 /// registered project, and record them on `main` once, where the server and
 /// the projects pack read them. `None` when the config registers no project.
+///
+/// Each caller fills the runtime it has just built, and a new runtime starts
+/// with an empty record, so a rebuilt server or another server in the same
+/// process fills its own.
 pub(crate) async fn project_serving_for(
     khive_cfg: &KhiveConfig,
     main: &KhiveRuntime,
@@ -118,7 +127,7 @@ async fn anchor_in_main(main: &KhiveRuntime, project: &RegisteredProject) -> any
 /// namespace, or create it with `properties`. A read-only store is only
 /// read. Two live entities of that kind and name are refused rather than
 /// one picked.
-async fn find_or_create_project_entity(
+pub(crate) async fn find_or_create_project_entity(
     runtime: &KhiveRuntime,
     name: &str,
     properties: Value,
@@ -152,6 +161,15 @@ async fn find_or_create_project_entity(
     }
     let seed = Uuid::new_v5(&Uuid::NAMESPACE_URL, b"khive:project-anchor:v1");
     let id = Uuid::new_v5(&seed, format!("{namespace}\u{0}{name}").as_bytes());
+    // A deleted anchor stays deleted: the claim would refuse it, and the
+    // project is served without it.
+    if runtime
+        .get_entity_including_deleted(&token, id)
+        .await?
+        .is_some_and(|entity| entity.deleted_at.is_some())
+    {
+        return Ok(());
+    }
     runtime
         .claim_entity_if_absent(
             &token,

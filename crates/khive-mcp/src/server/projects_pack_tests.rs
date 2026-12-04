@@ -251,3 +251,95 @@ async fn boot_records_the_installs_once_and_anchors_each_store() {
         fixture.main.project_serving().unwrap()
     ));
 }
+
+/// An identity that names no actor, as the gate reads it.
+fn no_actor() -> khive_runtime::RequestIdentity {
+    khive_runtime::RequestIdentity {
+        namespace: "local".into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn list_does_not_take_an_identity_without_an_actor_as_the_server_actor() {
+    let fixture = fixture_with_packs(MAINTAINER, PACKS);
+    let server = server(&fixture, three_projects(&fixture));
+    let listed = server
+        .registry
+        .dispatch_with_identity("projects.list", json!({}), Some(no_actor()))
+        .await
+        .unwrap();
+    assert_eq!(listed["count"], 0, "{listed}");
+    // Control: with no identity the server's own actor stands, and it
+    // maintains alpha and beta.
+    let own = server
+        .registry
+        .dispatch_with_identity("projects.list", json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(own["count"], 2, "{own}");
+}
+
+#[tokio::test]
+async fn describe_does_not_take_an_identity_without_an_actor_as_the_server_actor() {
+    let fixture = fixture_with_packs(MAINTAINER, PACKS);
+    let server = server(&fixture, three_projects(&fixture));
+    let args = json!({"project": "alpha"});
+    let refused = server
+        .registry
+        .dispatch_with_identity("projects.describe", args.clone(), Some(no_actor()))
+        .await;
+    match refused {
+        Err(failure) => assert!(
+            format!("{failure:?}").contains("does not hold the maintainer role"),
+            "{failure:?}"
+        ),
+        Ok(answer) => panic!("an identity with no actor was answered: {answer}"),
+    }
+    // Control: with no identity the server's own actor stands, and it is a
+    // maintainer of alpha.
+    let answered = server
+        .registry
+        .dispatch_with_identity("projects.describe", args, None)
+        .await;
+    assert!(answered.is_ok(), "{answered:?}");
+}
+
+#[tokio::test]
+async fn a_deleted_anchor_stays_deleted_and_the_boot_goes_on() {
+    let fixture = fixture_with_packs(MAINTAINER, PACKS);
+    let serving = three_projects(&fixture);
+    let alpha = serving.get("alpha").unwrap().runtime();
+    let properties = json!({"layer": "curated", "repo": "owner/alpha"});
+    crate::serve::find_or_create_project_entity(alpha, "alpha", properties.clone())
+        .await
+        .unwrap();
+    let token = token(alpha);
+    let anchors = alpha
+        .list_entities(&token, Some("project"), None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(anchors.len(), 1, "{anchors:?}");
+    let id = anchors[0].id;
+    assert!(alpha.delete_entity(&token, id, false).await.unwrap());
+
+    // The next boot finds the deleted row under the id it derives and
+    // leaves it deleted, without failing the install.
+    crate::serve::find_or_create_project_entity(alpha, "alpha", properties.clone())
+        .await
+        .unwrap();
+    assert!(project_entities(alpha).await.is_empty());
+    let row = alpha
+        .get_entity_including_deleted(&token, id)
+        .await
+        .unwrap()
+        .expect("the deleted row is kept");
+    assert!(row.deleted_at.is_some(), "{row:?}");
+
+    // Control: an anchor purged outright is created again.
+    assert!(alpha.delete_entity(&token, id, true).await.unwrap());
+    crate::serve::find_or_create_project_entity(alpha, "alpha", properties)
+        .await
+        .unwrap();
+    assert_eq!(project_entities(alpha).await.len(), 1);
+}
