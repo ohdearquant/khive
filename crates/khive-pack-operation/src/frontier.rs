@@ -79,8 +79,8 @@ pub(crate) enum Payload {
         check: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
-        /// On an operation opened with no type, the caller keys of the document records of
-        /// the same operation that an observation whose word means `sent_back` sends back
+        /// On an operation opened with no type, the caller keys of the act or document records
+        /// of the same operation that an observation whose word means `sent_back` sends back
         /// (ADR-222 A15.3).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         about: Option<Vec<String>>,
