@@ -370,6 +370,10 @@ struct DocumentInput {
     step_types: Vec<Value>,
     #[serde(default)]
     source_order: Option<Value>,
+    #[serde(default)]
+    goal_list: Option<Value>,
+    #[serde(default)]
+    word_list: Option<Value>,
 }
 
 /// The deployment's order between the places a value can be read from (ADR-222 A2.6): document
@@ -379,6 +383,49 @@ struct DocumentInput {
 pub(crate) struct SourceOrder {
     pub version: i64,
     pub places: Vec<String>,
+}
+
+/// The goals a namespace's operations may name (ADR-222 A15.2): what a piece of work is for.
+/// A goal names no form. A namespace holds one list, versioned like a source order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GoalList {
+    pub version: i64,
+    pub goals: Vec<Goal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Goal {
+    pub term: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_as: Vec<KnownAs>,
+}
+
+/// The status words an untyped operation's observations use (ADR-222 A15.2), each with what it
+/// means for the operation. A typed operation keeps its type's status words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WordList {
+    pub version: i64,
+    pub words: Vec<Word>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Word {
+    pub word: String,
+    pub means: WordMeans,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WordMeans {
+    Reached,
+    Abandoned,
+    SentBack,
+    #[serde(rename = "none")]
+    Nothing,
 }
 
 /// What a produced value is: read from a place, computed from other values, or stated by the
@@ -432,9 +479,9 @@ struct PinInput {
 
 /// A name in a vocabulary (section 7). Names are held on the node, never in the published
 /// bytes; they are read from the source a version was published from.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct KnownAs {
+pub(crate) struct KnownAs {
     vocabulary: String,
     name: String,
 }
@@ -801,13 +848,15 @@ pub(crate) struct Compiled {
 pub(crate) type Available = BTreeMap<(String, i64), (StepType, String)>;
 
 /// What one document publishes: the step types it gives on their own, then its operation
-/// types with the step types given inside them, and the namespace's source order if it gives
-/// one.
+/// types with the step types given inside them, and the namespace's source order, goal list
+/// and word list where it gives them.
 #[derive(Debug)]
 pub(crate) struct Document {
     pub step_types: Vec<Stored>,
     pub operation_types: Vec<Compiled>,
     pub source_order: Option<(Stored, SourceOrder)>,
+    pub goal_list: Option<(Stored, GoalList)>,
+    pub word_list: Option<(Stored, WordList)>,
 }
 
 /// The step types a document names by id and version, those it gives and those its steps
@@ -853,16 +902,28 @@ pub(crate) fn compile_document(
     if input.operation_types.is_empty()
         && input.step_types.is_empty()
         && input.source_order.is_none()
+        && input.goal_list.is_none()
+        && input.word_list.is_none()
     {
         return Err(Refusal::new(
             "invalid_document",
-            "the document lists no operation type, no step type and no source order",
+            "the document lists no operation type, no step type, no source order, no goal list and no word list",
         ));
     }
     let source_order = input
         .source_order
         .as_ref()
         .map(compile_source_order)
+        .transpose()?;
+    let goal_list = input
+        .goal_list
+        .as_ref()
+        .map(compile_goal_list)
+        .transpose()?;
+    let word_list = input
+        .word_list
+        .as_ref()
+        .map(compile_word_list)
         .transpose()?;
     let mut available = published.clone();
     let mut step_types = Vec::with_capacity(input.step_types.len());
@@ -913,6 +974,8 @@ pub(crate) fn compile_document(
         step_types,
         operation_types: out,
         source_order,
+        goal_list,
+        word_list,
     })
 }
 
@@ -976,6 +1039,86 @@ fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal
         source,
     )?;
     Ok((stored, order))
+}
+
+/// The checks a goal list and a word list share: an integer version of 1 or more, at least one
+/// entry, and each name non-empty with no surrounding space and named once, two names that
+/// fold to one being the same name.
+fn check_namespace_list<'a>(
+    list: &str,
+    version: i64,
+    entry: &str,
+    duplicate: &'static str,
+    names: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<(), Refusal> {
+    if version < 1 {
+        return Err(Refusal::new(
+            "invalid_version",
+            format!("{list}: version must be 1 or more, got {version}"),
+        ));
+    }
+    if names.len() == 0 {
+        return Err(Refusal::new(
+            "invalid_document",
+            format!("{list} lists no {entry}"),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if name.trim().is_empty() || name.trim() != name {
+            return Err(Refusal::new(
+                "invalid_name",
+                format!("{list}: {entry} {name:?} must be non-empty with no surrounding space"),
+            ));
+        }
+        if !seen.insert(fold(name)) {
+            return Err(Refusal::new(
+                duplicate,
+                format!("{list} names the {entry} \"{name}\" twice"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A goal list (ADR-222 A15.2): a version and the goals operations of the namespace may name.
+fn compile_goal_list(source: &Value) -> Result<(Stored, GoalList), Refusal> {
+    check_version_number(source, "goal_list")?;
+    let list: GoalList = serde_json::from_value(source.clone())
+        .map_err(|e| Refusal::new("invalid_document", format!("goal_list: {e}")))?;
+    check_namespace_list(
+        "goal_list",
+        list.version,
+        "goal",
+        "duplicate_goal",
+        list.goals.iter().map(|goal| goal.term.as_str()),
+    )?;
+    for goal in &list.goals {
+        check_known_as(&format!("goal {}", goal.term), &goal.known_as)?;
+    }
+    let value =
+        serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let stored = store("goal_list", "goal_list", list.version, &value, source)?;
+    Ok((stored, list))
+}
+
+/// A word list (ADR-222 A15.2): a version and the status words an untyped operation's
+/// observations use, each with what it means.
+fn compile_word_list(source: &Value) -> Result<(Stored, WordList), Refusal> {
+    check_version_number(source, "word_list")?;
+    let list: WordList = serde_json::from_value(source.clone())
+        .map_err(|e| Refusal::new("invalid_document", format!("word_list: {e}")))?;
+    check_namespace_list(
+        "word_list",
+        list.version,
+        "word",
+        "duplicate_word",
+        list.words.iter().map(|word| word.word.as_str()),
+    )?;
+    let value =
+        serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let stored = store("word_list", "word_list", list.version, &value, source)?;
+    Ok((stored, list))
 }
 
 /// A step type published on its own. Its `by` and the slots its values are about are slot

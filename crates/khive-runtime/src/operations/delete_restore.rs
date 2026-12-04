@@ -880,6 +880,9 @@ impl KhiveRuntime {
         degradations
     }
 
+    /// Remove a deleted entity's attachment rows from the core store. A failure the driver
+    /// reports names the statement in the reply and logs the cause; every other error passes
+    /// through as written.
     pub(crate) async fn delete_entity_attachments_on_core(&self, id: Uuid) -> RuntimeResult<bool> {
         let core = self.core();
         drop(core.attachments()?);
@@ -887,7 +890,33 @@ impl KhiveRuntime {
             id,
             AttachmentSubstrate::Entity,
         );
-        Ok(core.sql().writer().await?.execute(statement).await? > 0)
+        let label = statement.label.clone().unwrap_or_default();
+        match core.sql().writer().await?.execute(statement).await {
+            Ok(rows) => Ok(rows > 0),
+            Err(error) if driver_failure(&error) => {
+                tracing::warn!(entity_id = %id, statement = %label, error = ?error,
+                    "entity attachment cleanup failed in storage");
+                Err(RuntimeError::Internal(format!(
+                    "entity attachment cleanup failed: {label} failed in storage"
+                )))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// Whether a storage error is the driver's own failure, directly or through the writer task.
+fn driver_failure(error: &khive_storage::StorageError) -> bool {
+    use khive_storage::StorageError;
+    match error.without_sqlite_write_stage() {
+        StorageError::Driver { .. } => true,
+        StorageError::WriterTaskRequestFailed { source, .. } => {
+            matches!(
+                source.without_sqlite_write_stage(),
+                StorageError::Driver { .. }
+            )
+        }
+        _ => false,
     }
 }
 #[cfg(test)]
@@ -1937,5 +1966,95 @@ pub(super) mod memory_edge_namespace_restore_tests {
         assert_eq!(after.source_id, source_id);
         assert_eq!(after.target_id, target_id);
         assert!(after.deleted_at.is_some());
+    }
+}
+
+#[cfg(test)]
+mod attachment_cleanup_failure_tests {
+    use crate::KhiveRuntime;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use uuid::Uuid;
+
+    #[derive(Clone)]
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The core attachment delete fails in the driver: the reply names the statement and not
+    // the cause, the cause is logged, and the attachment row stays.
+    #[tokio::test]
+    async fn a_failed_core_attachment_delete_names_its_statement_and_logs_the_cause() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let id = Uuid::new_v4();
+        let mut writer = runtime.sql().writer().await.expect("sql writer");
+        writer
+            .execute_script(format!(
+                "INSERT INTO attachments (record_uuid, substrate, role, content_ref, created_at) \
+                 VALUES ('{id}', 'entity', 'content', '{}', 1); \
+                 CREATE TRIGGER reject_attachment_delete BEFORE DELETE ON attachments \
+                 WHEN OLD.record_uuid = '{id}' \
+                 BEGIN SELECT RAISE(ABORT, 'injected attachment delete failure'); END;",
+                "a".repeat(64)
+            ))
+            .await
+            .expect("attachment row and failure trigger");
+        drop(writer);
+
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let buffer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || LogWriter(buffer.clone()))
+            .finish();
+        // Keep a second dispatcher alive so concurrent tests cannot cache the warning's
+        // callsite as disabled before the capture is registered.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let guard = tracing::subscriber::set_default(subscriber);
+        let error = runtime
+            .delete_entity_attachments_on_core(id)
+            .await
+            .expect_err("the trigger refuses the delete");
+        drop(guard);
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+
+        let shown = error.to_string();
+        assert!(
+            shown.contains("attachment-delete-record-entity failed in storage"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("injected attachment delete failure"),
+            "{shown}"
+        );
+        assert!(
+            logged.contains("injected attachment delete failure"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("attachment-delete-record-entity"),
+            "{logged}"
+        );
+        assert_eq!(
+            runtime
+                .attachments()
+                .unwrap()
+                .list_attachments(id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

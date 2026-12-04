@@ -15,8 +15,9 @@ pub use khive_types::Pack;
 /// Invoke once inside `impl PackRuntime for MyPack` as
 /// `khive_runtime::pack_runtime_metadata!();`. It emits `name`, `note_kinds`,
 /// `entity_kinds`, `brain_consumer_kinds`, `handlers`, `edge_rules`, `entity_types`,
-/// `requires`, `default_read_verbs`, `note_kind_specs`, `note_embedding_policies`, `schema_plan` and
-/// `schema_column_additions`. Do not also implement those methods manually.
+/// `requires`, `default_read_verbs`, `note_kind_specs`, `note_embedding_policies`, `schema_plan`,
+/// `schema_column_additions` and `schema_table_replacements`. Do not also implement those methods
+/// manually.
 ///
 /// A missing `Pack::SCHEMA_PLAN` becomes `SchemaPlan::empty()`. Validation rule
 /// values remain explicit because `Pack::VALIDATION_RULES` contains only ids.
@@ -69,6 +70,10 @@ macro_rules! pack_runtime_metadata {
 
         fn schema_column_additions(&self) -> &'static [$crate::pack::PackColumnAddition] {
             <Self as $crate::pack_metadata::Pack>::SCHEMA_COLUMN_ADDITIONS
+        }
+
+        fn schema_table_replacements(&self) -> &'static [$crate::pack::PackTableReplacement] {
+            <Self as $crate::pack_metadata::Pack>::SCHEMA_TABLE_REPLACEMENTS
         }
 
         fn schema_plan(&self) -> $crate::SchemaPlan {

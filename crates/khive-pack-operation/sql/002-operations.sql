@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS operations (
     parent_operation_id TEXT,
     opened_by TEXT NOT NULL CHECK (length(opened_by) > 0),
     opened_at_us INTEGER NOT NULL CHECK (opened_at_us >= 0),
+    recorded_at_us INTEGER,
     CHECK ((definition_namespace IS NULL AND definition_id IS NULL
             AND definition_version IS NULL AND definition_digest IS NULL)
         OR (definition_namespace IS NOT NULL AND definition_id IS NOT NULL

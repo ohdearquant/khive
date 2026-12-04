@@ -822,14 +822,16 @@ class CiMatrixWorkflowTests(unittest.TestCase):
     """
 
     UBUNTU = [{"os": "ubuntu-latest", "shard": 1}, {"os": "ubuntu-latest", "shard": 2}]
+    LINUX_ONLY_PREFIXES = ("codex/", "split/", "app/", "docs" + "/")
 
     def matrix_for(self, event_name, head_ref="", head_repo=None, repository="ohdearquant/khive",
-                   ref="refs/heads/main"):
+                   ref="refs/heads/main", macos_required="false"):
         text = workflow_text("ci.yml")
         match = re.search(r"include: \$\{\{ fromJSON\((.*?)\) \}\}", text, re.S)
         self.assertIsNotNone(match, "the ci job's matrix include expression was not found")
         expression = " ".join(match.group(1).split())
         names = {
+            "needs.changed-paths.outputs.macos_required": "macos_required",
             "github.event.pull_request.head.repo.full_name": "head_repo",
             "github.event_name": "event_name",
             "github.head_ref": "head_ref",
@@ -853,22 +855,38 @@ class CiMatrixWorkflowTests(unittest.TestCase):
             "head_repo": head_repo,
             "repository": repository,
             "ref": ref,
+            "macos_required": macos_required,
         }
         return json.loads(eval(expression, {"__builtins__": {}}, scope))
 
-    def test_own_codex_split_and_docs_branch_pull_requests_run_the_linux_shards_only(self):
-        for head_ref in ["codex/some-change", "split/khive-runtime-daemon-3943", "docs/retrieval-crate-doc"]:
-            with self.subTest(head_ref=head_ref):
-                self.assertEqual(
-                    self.matrix_for("pull_request", head_ref, "ohdearquant/khive"),
-                    self.UBUNTU,
-                )
+    def test_prefix_inventory_matches_the_matrix(self):
+        matrix = indented_block(indented_block(workflow_text("ci.yml"), "ci", 2), "strategy", 4)
+        prefixes = re.findall(r"startsWith\(github.head_ref, '([^']+)'\)", matrix)
+        self.assertEqual(tuple(prefixes), self.LINUX_ONLY_PREFIXES)
 
-    def test_own_app_branch_pull_requests_run_the_linux_shards_only(self):
-        self.assertEqual(
-            self.matrix_for("pull_request", "app/fix-frontier-order", "ohdearquant/khive"),
-            self.UBUNTU,
-        )
+    def test_own_prefix_pull_requests_skip_macos_only_after_a_negative_path_check(self):
+        expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
+        for prefix in self.LINUX_ONLY_PREFIXES:
+            for spelling in (prefix, prefix.upper(), prefix.title()):
+                for required in ("false", "true", "", None):
+                    with self.subTest(prefix=spelling, macos_required=required):
+                        self.assertEqual(
+                            self.matrix_for("pull_request", spelling + "change", "ohdearquant/khive",
+                                            macos_required=required),
+                            self.UBUNTU if required == "false" else expected,
+                        )
+
+    def test_fork_prefix_pull_requests_always_keep_the_macos_lane(self):
+        expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
+        for prefix in self.LINUX_ONLY_PREFIXES:
+            for head_repo in ("contributor/khive", None):
+                for required in ("false", "true", ""):
+                    with self.subTest(prefix=prefix, head_repo=head_repo, macos_required=required):
+                        self.assertEqual(
+                            self.matrix_for("pull_request", prefix.upper() + "change", head_repo,
+                                            macos_required=required),
+                            expected,
+                        )
 
     def test_other_pull_requests_keep_the_macos_lane(self):
         expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
@@ -879,14 +897,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
             ("splitter/x", "ohdearquant/khive"),
             ("application/x", "ohdearquant/khive"),
             ("feature/app/x", "ohdearquant/khive"),
-            ("app/some-change", "contributor/khive"),
-            ("app/some-change", None),
             ("documents/x", "ohdearquant/khive"),
-            ("codex/some-change", "contributor/khive"),
-            ("codex/some-change", None),
-            ("split/some-change", "contributor/khive"),
-            ("docs/some-change", "contributor/khive"),
-            ("docs/some-change", None),
         ]:
             with self.subTest(head_ref=head_ref, head_repo=head_repo):
                 self.assertEqual(self.matrix_for("pull_request", head_ref, head_repo), expected)
@@ -898,18 +909,18 @@ class CiMatrixWorkflowTests(unittest.TestCase):
         ]
         for event_name in ["push", "schedule", "workflow_dispatch"]:
             with self.subTest(event_name=event_name):
-                self.assertEqual(self.matrix_for(event_name), expected)
+                self.assertEqual(self.matrix_for(event_name, macos_required="true"), expected)
         # Integration pushes other than trains keep all four, and so does a train-named ref on another event.
         for event_name, ref in [("push", "refs/heads/integration/batch-7"), ("push", "refs/heads/main"),
                                 ("workflow_dispatch", "refs/heads/integration/train-12"),
                                 ("schedule", "refs/heads/integration/train-12")]:
             with self.subTest(event_name=event_name, ref=ref):
-                self.assertEqual(self.matrix_for(event_name, ref=ref), expected)
+                self.assertEqual(self.matrix_for(event_name, ref=ref, macos_required="true"), expected)
 
     def test_integration_train_pushes_run_the_linux_shards_only(self):
         for ref in ["refs/heads/integration/train-12", "refs/heads/integration/train-213-a"]:
             with self.subTest(ref=ref):
-                self.assertEqual(self.matrix_for("push", ref=ref), self.UBUNTU)
+                self.assertEqual(self.matrix_for("push", ref=ref, macos_required="true"), self.UBUNTU)
 
 
 class WasmtimeParityWorkflowTests(unittest.TestCase):
@@ -3200,11 +3211,13 @@ class DocsOnlyClassifierTests(unittest.TestCase):
         output.write_text("")
         pull = {key: value for key, value in (("HEAD_REF", head_ref), ("HEAD_REPOSITORY", head_repository))
                 if value is not None}
+        macos_required, _ = self.macos_path_verdict(head_sha, event=event_name)
         completed = subprocess.run(
             ["bash", "-e", "-c", script], cwd=self.repo, text=True, capture_output=True, timeout=30,
             env={**self.env, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output),
                  "EVENT_NAME": event_name, "REF": ref, "HEAD_SHA": head_sha,
-                 "REPOSITORY": "o/r", "GH_TOKEN": "x", "DEFAULT_BRANCH": default_branch, **pull},
+                 "REPOSITORY": "o/r", "GH_TOKEN": "x", "DEFAULT_BRANCH": default_branch,
+                 "MACOS_REQUIRED": macos_required, **pull},
             check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
@@ -3297,6 +3310,96 @@ class DocsOnlyClassifierTests(unittest.TestCase):
         self.assertEqual(verdict, "docs_only=false", log)
         self.assertEqual(self.outputs.get("base"), self.base, log)
         self.assertIn(f"{self.CLASSIFIER_CHANGED}: scripts/ci-docs-only.sh\n", log)
+
+    def macos_path_verdict(self, head, event="pull_request", fail_diff=False):
+        job = indented_block(workflow_text("ci.yml"), "changed-paths", 2)
+        self.assertIn("macos_required: ${{ steps.macos.outputs.macos_required }}", job)
+        step = step_block(job, "Require macOS for protected paths")
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        if fail_diff:
+            # Exercise the shipped failure branch without altering its path patterns.
+            script = 'git() { if [[ "$1" == diff ]]; then return 71; fi; command git "$@"; }\n' + script
+        output = pathlib.Path(self.temp.name) / "macos-output"
+        output.write_text("")
+        completed = subprocess.run(
+            ["bash", "-e", "-c", script], cwd=self.repo, text=True, capture_output=True, timeout=10,
+            env={**self.env, "EVENT_NAME": event, "HEAD_SHA": head, "GITHUB_OUTPUT": str(output)},
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return values["macos_required"], completed.stdout + completed.stderr
+
+    def test_macos_path_classifier_protects_daemon_and_git_sources(self):
+        for path in (
+            "crates/khive-pack-git/src/lib.rs",
+            "crates/khive-pack-git/tests/platform.rs",
+            "crates/khive-runtime/Cargo.toml",
+            "crates/khive-runtime/src/lib.rs",
+            "crates/khive-runtime/src/daemon.rs",
+            "crates/khive-runtime/src/daemon/locks.rs",
+            "crates/khive-runtime/src/daemon/tests/connection_limit_tests.rs",
+            "crates/khive-runtime/src/daemon_config_id_tests.rs",
+            "crates/khive-runtime/src/events_split.rs",
+            "crates/khive-runtime/src/events_split_socket_path.rs",
+            "crates/khive-runtime/src/events_split/events_daemon.rs",
+            "crates/khive-runtime/tests/duplicate_daemon_refusal.rs",
+            "crates/khive-runtime/tests/events_socket_preflight.rs",
+        ):
+            with self.subTest(path=path):
+                self.write(path, "changed\n")
+                required, log = self.macos_path_verdict(self.commit(path))
+                self.assertEqual(required, "true", log)
+                self.assertEqual(
+                    CiMatrixWorkflowTests().matrix_for("pull_request", "App/change", "ohdearquant/khive",
+                                                       macos_required=required),
+                    CiMatrixWorkflowTests.UBUNTU + [{"os": "macos-latest", "shard": 1}],
+                )
+
+    def test_macos_path_classifier_leaves_unprotected_app_changes_on_linux(self):
+        for path in ("apps/kg-editor/app/page.tsx", "crates/khive-runtime/src/retrieval.rs",
+                     "crates/khive-pack-forms/src/lib.rs", "crates/khive-pack-git-extra/src/lib.rs"):
+            with self.subTest(path=path):
+                self.write(path, "changed\n")
+                required, log = self.macos_path_verdict(self.commit(path))
+                self.assertEqual(required, "false", log)
+                self.assertEqual(
+                    CiMatrixWorkflowTests().matrix_for("pull_request", "app/change", "ohdearquant/khive",
+                                                       macos_required=required),
+                    CiMatrixWorkflowTests.UBUNTU,
+                )
+
+    def test_protected_git_documentation_does_not_skip_the_required_macos_job(self):
+        head = self.merge_ref("crates/khive-pack-git/README.md", "# Git pack\n")
+        verdict, log = self.classify_job("pull_request", head, head_ref="app/git-docs", head_repository="o/r")
+        self.assertEqual(verdict, "docs_only=false", log)
+
+    def test_macos_path_classifier_keeps_deletions_and_renames_protected(self):
+        path = "crates/khive-runtime/src/daemon/locks.rs"
+        self.write(path, "daemon source\n")
+        self.commit("daemon source")
+        self.git("mv", path, "notes/renamed.md")
+        required, log = self.macos_path_verdict(self.commit("rename daemon source"))
+        self.assertEqual(required, "true", log)
+        path = "crates/khive-pack-git/src/deleted.rs"
+        self.write(path, "deleted source\n")
+        self.commit("git source")
+        self.git("rm", path)
+        required, log = self.macos_path_verdict(self.commit("delete git source"))
+        self.assertEqual(required, "true", log)
+
+    def test_macos_path_classifier_failures_require_macos(self):
+        for head, fail_diff in ((self.base, False), ("0" * 40, False), (self.commit("empty"), True)):
+            with self.subTest(head=head, fail_diff=fail_diff):
+                required, log = self.macos_path_verdict(head, fail_diff=fail_diff)
+                self.assertEqual(required, "true", log)
+                self.assertIn("protected paths could not be compared", log)
+
+    def test_macos_path_classifier_does_not_change_non_pr_matrix_rules(self):
+        for event in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                required, log = self.macos_path_verdict("not-a-revision", event=event)
+                self.assertEqual(required, "false", log)
 
     def test_job_own_codex_pull_request_with_crate_source_is_not_a_lane(self):
         # The integration-only lane is retired (ADR-205 D7): the branch name changes nothing.

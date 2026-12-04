@@ -824,6 +824,384 @@
           }
         ]
       }
+    },
+    {
+      "row": "6892-4.9-12",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "TR-1",
+              "revision": "2030-01",
+              "title": "Account transfer form",
+              "source": {
+                "url": "https://forms.example/TR-1.pdf",
+                "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "document_type": {
+                "id": "account-transfer-form",
+                "name": "Account transfer form",
+                "origin": "applicant"
+              },
+              "terms": {
+                "kinds": [
+                  "party",
+                  "account",
+                  "institution"
+                ],
+                "roles": [
+                  "owner",
+                  "delivering-account",
+                  "receiving-account",
+                  "delivering-institution",
+                  "receiving-institution"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "owner",
+                  "kind": "party",
+                  "role": "owner"
+                },
+                {
+                  "id": "delivering-account",
+                  "kind": "account",
+                  "role": "delivering-account"
+                },
+                {
+                  "id": "receiving-account",
+                  "kind": "account",
+                  "role": "receiving-account"
+                },
+                {
+                  "id": "delivering-institution",
+                  "kind": "institution",
+                  "role": "delivering-institution"
+                },
+                {
+                  "id": "receiving-institution",
+                  "kind": "institution",
+                  "role": "receiving-institution"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "legal-name",
+                  "definition": "The name a party is registered under.",
+                  "value_type": "text"
+                },
+                {
+                  "name": "account-number",
+                  "definition": "The number an account is held under.",
+                  "value_type": "identifier"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Owner legal name",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "about": "owner",
+                  "field": "legal-name",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Delivering account number",
+                  "page": 1,
+                  "order": 2,
+                  "item_kind": "text",
+                  "about": "delivering-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                },
+                {
+                  "label": "Receiving account number",
+                  "page": 1,
+                  "order": 3,
+                  "item_kind": "text",
+                  "about": "receiving-account",
+                  "field": "account-number",
+                  "filled_by": "owner",
+                  "necessity": "required"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": "$document"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "account-move"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-owner-1",
+                "slot": "owner",
+                "identity": {
+                  "kind": "person",
+                  "key": "owner-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-delivering-institution-1",
+                "slot": "delivering-institution",
+                "identity": {
+                  "kind": "institution",
+                  "key": "bank-a"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-delivering-account-1",
+                "slot": "delivering-account",
+                "identity": {
+                  "kind": "account",
+                  "key": "a-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-receiving-institution-1",
+                "slot": "receiving-institution",
+                "identity": {
+                  "kind": "institution",
+                  "key": "bank-b"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-receiving-account-1",
+                "slot": "receiving-account",
+                "identity": {
+                  "kind": "account",
+                  "key": "b-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "fact",
+                "key": "owner-name",
+                "field": "legal-name",
+                "value": "Example Owner",
+                "identity": {
+                  "kind": "person",
+                  "key": "owner-1"
+                },
+                "observed_at": "2030-01-01T09:00:00Z"
+              },
+              {
+                "kind": "fact",
+                "key": "delivering-number",
+                "field": "account-number",
+                "value": "A-1",
+                "identity": {
+                  "kind": "account",
+                  "key": "a-1"
+                },
+                "observed_at": "2030-01-01T09:00:00Z"
+              },
+              {
+                "kind": "fact",
+                "key": "receiving-number",
+                "field": "account-number",
+                "value": "B-1",
+                "identity": {
+                  "kind": "account",
+                  "key": "b-1"
+                },
+                "observed_at": "2030-01-01T09:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "filled",
+                "step": "fill-transfer-form",
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "attached",
+                "step": "attach-delivering-account-statement",
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "released",
+                "step": "release-account",
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "signed",
+                "step": "sign-transfer-form",
+                "observed_at": "2030-01-02T09:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "acknowledged",
+                "step": "acknowledge-transfer",
+                "observed_at": "2030-01-03T09:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-01T12:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "records_applied": 11,
+              "complete": false,
+              "items": [
+                {
+                  "kind": "act_owed",
+                  "step": "sign-transfer-form"
+                },
+                {
+                  "kind": "act_owed",
+                  "step": "acknowledge-transfer"
+                }
+              ],
+              "steps": [
+                {
+                  "step": "fill-transfer-form",
+                  "status": "done"
+                },
+                {
+                  "step": "sign-transfer-form",
+                  "status": "owed"
+                },
+                {
+                  "step": "attach-delivering-account-statement",
+                  "status": "done"
+                },
+                {
+                  "step": "acknowledge-transfer",
+                  "status": "owed"
+                },
+                {
+                  "step": "release-account",
+                  "status": "done"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-02T12:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "records_applied": 12,
+              "complete": false,
+              "items": [
+                {
+                  "kind": "act_owed",
+                  "step": "acknowledge-transfer"
+                }
+              ],
+              "steps": [
+                {
+                  "step": "fill-transfer-form",
+                  "status": "done"
+                },
+                {
+                  "step": "sign-transfer-form",
+                  "status": "done"
+                },
+                {
+                  "step": "attach-delivering-account-statement",
+                  "status": "done"
+                },
+                {
+                  "step": "acknowledge-transfer",
+                  "status": "owed"
+                },
+                {
+                  "step": "release-account",
+                  "status": "done"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-03T12:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "records_applied": 13,
+              "complete": true,
+              "items": [],
+              "steps": [
+                {
+                  "step": "fill-transfer-form",
+                  "status": "done"
+                },
+                {
+                  "step": "sign-transfer-form",
+                  "status": "done"
+                },
+                {
+                  "step": "attach-delivering-account-statement",
+                  "status": "done"
+                },
+                {
+                  "step": "acknowledge-transfer",
+                  "status": "done"
+                },
+                {
+                  "step": "release-account",
+                  "status": "done"
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   ],
   "waiting": [
@@ -846,11 +1224,6 @@
       "row": "6892-4.9-6",
       "item": 11,
       "reason": "Reporting the receiving institution's outstanding outcome after the acts are complete requires an external outcome observation."
-    },
-    {
-      "row": "6892-4.9-12",
-      "item": 11,
-      "reason": "Reading the account move before its signature requires the historical state of its documents, accounts and outcome as well as its recorded acts."
     },
     {
       "row": "6892-4.9-13",

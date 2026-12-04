@@ -42,9 +42,17 @@ impl Identity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Payload {
+    /// An identity bound to a slot. On an operation opened with no type the slot name is the
+    /// caller's, and `role` (with an optional `qualifier`) says what the identity is to the
+    /// operation (ADR-222 A15.3); a typed operation's slot gives both, so its bindings carry
+    /// neither.
     Binding {
         slot: String,
         identity: Identity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qualifier: Option<String>,
     },
     Fact {
         field: String,
@@ -52,10 +60,23 @@ pub(crate) enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
     },
+    /// An act of a step, named by `step`; or an act given by act type (ADR-222 A3.6), kept as
+    /// submitted under `placed`, with `steps` the steps of a typed operation it was placed on.
+    /// An act on an operation opened with no type is placed on no step and may name the
+    /// document it was done on, by `document` (a caller key) or `document_type` (A15.3).
     Act {
-        step: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placed: Option<Placed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document_type: Option<String>,
     },
     Variant {
         variant: String,
@@ -71,6 +92,11 @@ pub(crate) enum Payload {
         check: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// On an operation opened with no type, the caller keys of the act or document records
+        /// of the same operation that an observation whose word means `sent_back` sends back
+        /// (ADR-222 A15.3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<Vec<String>>,
     },
     /// A document instance (ADR-222 A8.2): its type, where its bytes live and their digest,
     /// and who issued it on what date as the caller states it. The pack never holds the bytes.
@@ -82,10 +108,125 @@ pub(crate) enum Payload {
         issued_by: Option<Identity>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issued_on: Option<String>,
+        /// The form of its type the document was made on, and that form's revision, as the
+        /// caller states them (ADR-222 A15.3). Where every document record of a type names a
+        /// form, reads of the operation take that type through the named forms alone; one record
+        /// of the type with no form reads every form again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
+    /// A goal of the namespace's goal list the operation is for (ADR-222 A15.1). Nothing is
+    /// owed for a goal, so the frontier and the check read past it.
+    Goal {
+        goal: String,
     },
 }
 
+/// An act item as submitted in A3.6's form: its act type and either the slot or the role it was
+/// done by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Placed {
+    pub act_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// The steps an act given by act type is placed on (ADR-222 A3.6), or why it is placed on none.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// Every fitting step with no activate rule.
+    On(Vec<String>),
+    /// Steps fit, and every one has an activate rule.
+    Ambiguous(Vec<String>),
+    /// No step fits.
+    Unplaced,
+}
+
+/// Place an act given by act type on the steps of a typed operation (ADR-222 A3.6), reading the
+/// records already written: the steps of the type and of its resolved variant, or of no variant
+/// while the variant is undecided, whose step type's act is `placed.act_type` and whose `by` is
+/// `placed.by` or a slot carrying `placed.role`. Of those, the steps with no active activate rule
+/// take the act; when every one has such a rule the act is ambiguous.
+pub(crate) fn place_act(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+    placed: &Placed,
+) -> Result<Placement, String> {
+    let state = State::apply(records, &definition.reopens);
+    let order = evaluation_order(definition)?;
+    let mut rules_by_step: HashMap<&str, Vec<(usize, &Rule)>> = HashMap::new();
+    for (index, rule) in definition.rules.iter().enumerate() {
+        if rule.status == RuleStatus::Active {
+            rules_by_step
+                .entry(&rule.step)
+                .or_default()
+                .push((index, rule));
+        }
+    }
+    let selection = variants::select(
+        definition,
+        step_types,
+        &state,
+        records,
+        &rules_by_step,
+        &order,
+    )?;
+    let fitting: Vec<&String> = order
+        .iter()
+        .filter(|name| selection.asks(name))
+        .filter(|name| {
+            step_types.get(name.as_str()).is_some_and(|step_type| {
+                step_type.act == placed.act_type
+                    && match (&placed.by, &placed.role) {
+                        (Some(by), _) => step_type.by == *by,
+                        (None, Some(role)) => definition
+                            .slot(&step_type.by)
+                            .is_some_and(|slot| slot.role.as_ref() == Some(role)),
+                        (None, None) => false,
+                    }
+            })
+        })
+        .collect();
+    if fitting.is_empty() {
+        return Ok(Placement::Unplaced);
+    }
+    let activated = |name: &str| {
+        rules_by_step.get(name).is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|(_, rule)| rule.action == Action::Activate)
+        })
+    };
+    let unconditioned: Vec<String> = fitting
+        .iter()
+        .filter(|name| !activated(name))
+        .map(|name| (*name).clone())
+        .collect();
+    if unconditioned.is_empty() {
+        return Ok(Placement::Ambiguous(fitting.into_iter().cloned().collect()));
+    }
+    Ok(Placement::On(unconditioned))
+}
+
 impl Payload {
+    /// The steps an act record is an act of: its `step`, or the steps it was placed on.
+    pub fn act_steps(&self) -> Vec<&str> {
+        match self {
+            Self::Act { step, steps, .. } => step
+                .iter()
+                .chain(steps.iter())
+                .map(String::as_str)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Binding { .. } => "binding",
@@ -94,8 +235,50 @@ impl Payload {
             Self::Variant { .. } => "variant",
             Self::Observation { .. } => "observation",
             Self::Document { .. } => "document",
+            Self::Goal { .. } => "goal",
         }
     }
+}
+
+/// The forms each document type is read through (ADR-222 A15.3): for a type whose every
+/// document record applied names its form, those forms. A type with no record, or with a
+/// record that names no form, is read through every form it contains and is absent here.
+pub(crate) fn forms_named(applied: &[Applied]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut named: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+    for record in applied {
+        if let Payload::Document {
+            document_type,
+            form,
+            ..
+        } = &record.payload
+        {
+            let entry = named
+                .entry(document_type.clone())
+                .or_insert_with(|| Some(BTreeSet::new()));
+            match (entry.as_mut(), form) {
+                (Some(forms), Some(form)) => {
+                    forms.insert(form.clone());
+                }
+                _ => *entry = None,
+            }
+        }
+    }
+    named
+        .into_iter()
+        .filter_map(|(document_type, forms)| forms.map(|forms| (document_type, forms)))
+        .collect()
+}
+
+/// Whether a read of the operation reads `form` for `document_type`: a type in `named` is read
+/// through the forms its documents name alone (ADR-222 A15.3).
+pub(crate) fn reads_form(
+    named: &BTreeMap<String, BTreeSet<String>>,
+    document_type: &str,
+    form: &str,
+) -> bool {
+    named
+        .get(document_type)
+        .is_none_or(|forms| forms.contains(form))
 }
 
 /// A record as the frontier reads it: its sequence, its observed time and its payload. The
@@ -310,7 +493,7 @@ impl State {
         } in records
         {
             match record {
-                Payload::Binding { slot, identity } => {
+                Payload::Binding { slot, identity, .. } => {
                     let bound = state.bindings.entry(slot.clone()).or_default();
                     if !bound
                         .iter()
@@ -333,14 +516,21 @@ impl State {
                         },
                     );
                 }
-                Payload::Act { step, identity } => {
-                    state.acts.entry(step.clone()).or_default().push(ActHeld {
-                        identity: identity.clone(),
-                        sequence: *sequence,
-                        voided_by: None,
-                    });
+                // An act placed on several steps is an act of each (A3.6).
+                Payload::Act { identity, .. } => {
+                    for step in record.act_steps() {
+                        state
+                            .acts
+                            .entry(step.to_owned())
+                            .or_default()
+                            .push(ActHeld {
+                                identity: identity.clone(),
+                                sequence: *sequence,
+                                voided_by: None,
+                            });
+                    }
                 }
-                Payload::Variant { .. } => {}
+                Payload::Variant { .. } | Payload::Goal { .. } => {}
                 Payload::Observation {
                     word,
                     identity,

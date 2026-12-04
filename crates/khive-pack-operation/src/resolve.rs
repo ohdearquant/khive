@@ -1,6 +1,7 @@
 //! Which slot of an operation type each subject of a form fills (ADR-222 Amendment 1, A1.3).
 //! The answer is read from the published type, the form's subjects, the namespace's terms and
-//! the decisions recorded so far; nothing is written, and nothing is guessed.
+//! the decisions recorded so far; nothing is written, and nothing is guessed. On an operation
+//! opened with no type the same rungs run against the operation's bindings (A15.3).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -202,6 +203,64 @@ pub(crate) fn resolve(
                 .map(|d| (terms.canonical("relation", &d.relation), d.slot.clone())),
         })
         .collect();
+    run(&slots, true, terms, subjects, decisions)
+}
+
+/// One binding of an operation opened with no type, as `operation.record` kept it: the caller's
+/// slot name, the kind of the bound identity, its role and its qualifier.
+pub(crate) struct BoundSlot {
+    pub slot: String,
+    pub kind: String,
+    pub role: String,
+    pub qualifier: Option<String>,
+}
+
+/// The rungs against an untyped operation's bindings in place of a type's slots (ADR-222
+/// A15.3). Each distinct slot name, kind, role and qualifier among the bindings is a slot to
+/// match, so a slot whose bindings differ offers each; every slot repeats, since an untyped slot
+/// holds any number of identities; no binding defines its slot by a relation, so the relation
+/// rung places nothing; and no decision is read, since decisions are kept beside a type.
+pub(crate) fn resolve_bindings(
+    bindings: &[BoundSlot],
+    terms: &Terms,
+    subjects: &[Subject],
+) -> Resolution {
+    let mut seen = HashSet::new();
+    let slots: Vec<SlotTerms> = bindings
+        .iter()
+        .map(|binding| SlotTerms {
+            name: binding.slot.clone(),
+            repeats: true,
+            kind: Some(terms.canonical("kind", &binding.kind)),
+            role: Some(terms.canonical("role", &binding.role)),
+            qualifier: binding
+                .qualifier
+                .as_deref()
+                .map(|q| terms.canonical("counting qualifier", q)),
+            defined_by: None,
+        })
+        .filter(|slot| {
+            seen.insert((
+                slot.name.clone(),
+                slot.kind.clone(),
+                slot.role.clone(),
+                slot.qualifier.clone(),
+            ))
+        })
+        .collect();
+    run(&slots, false, terms, subjects, &[])
+}
+
+/// The four rungs over `slots`. With `first_declared`, a subject whose kind, role and qualifier
+/// equal those of several slots takes the first declared, as a type's slots are read; without
+/// it, the slots of different names it equals are offered together.
+fn run(
+    slots: &[SlotTerms],
+    first_declared: bool,
+    terms: &Terms,
+    subjects: &[Subject],
+    decisions: &[Decision],
+) -> Resolution {
     let index: HashMap<String, usize> = subjects
         .iter()
         .enumerate()
@@ -250,9 +309,9 @@ pub(crate) fn resolve(
         .iter()
         .enumerate()
         .filter(|(i, _)| matches!(states[*i], State::Pending))
-        .map(|(i, subject)| (i, role_match(&slots, terms, subject)))
+        .map(|(i, subject)| (i, role_match(slots, first_declared, terms, subject)))
         .collect();
-    settle(&slots, &mut states, found, "role");
+    settle(slots, &mut states, found, "role");
 
     // Rungs 3 and 4 repeat until no subject changes; a relation to a slot is tried before a
     // carrying relation.
@@ -261,11 +320,11 @@ pub(crate) fn resolve(
             .iter()
             .enumerate()
             .filter(|(i, _)| matches!(states[*i], State::Pending))
-            .map(|(i, subject)| (i, relation_match(&slots, terms, subject, &index, &states)))
+            .map(|(i, subject)| (i, relation_match(slots, terms, subject, &index, &states)))
             .filter(|(_, found)| !matches!(found, Match::None))
             .collect();
         if !found.is_empty() {
-            settle(&slots, &mut states, found, "relation");
+            settle(slots, &mut states, found, "relation");
             continue;
         }
         let carried: Vec<(usize, State)> = subjects
@@ -286,8 +345,8 @@ pub(crate) fn resolve(
     for (i, decision) in held_back {
         let mut candidates = BTreeSet::new();
         for found in [
-            role_match(&slots, terms, &subjects[i]),
-            relation_match(&slots, terms, &subjects[i], &index, &states),
+            role_match(slots, first_declared, terms, &subjects[i]),
+            relation_match(slots, terms, &subjects[i], &index, &states),
         ] {
             match found {
                 Match::None => {}
@@ -319,8 +378,15 @@ pub(crate) fn resolve(
 /// Rung 2. A subject with no qualifier takes the slot of its kind and role that has none; a
 /// qualifier equal to a slot's takes that slot; a counting qualifier no slot carries takes
 /// the slot with none. Any other qualifier, and a subject with no qualifier where every slot
-/// of its kind and role has one, offers the slots of its kind and role.
-fn role_match(slots: &[SlotTerms], terms: &Terms, subject: &Subject) -> Match {
+/// of its kind and role has one, offers the slots of its kind and role. Where several slots
+/// match, `first_declared` takes the first; otherwise their names are offered together, and
+/// entries sharing one name are that one slot.
+fn role_match(
+    slots: &[SlotTerms],
+    first_declared: bool,
+    terms: &Terms,
+    subject: &Subject,
+) -> Match {
     let (Some(kind), Some(role)) = (&subject.kind, &subject.role) else {
         return Match::None;
     };
@@ -332,19 +398,35 @@ fn role_match(slots: &[SlotTerms], terms: &Terms, subject: &Subject) -> Match {
     if same.is_empty() {
         return Match::None;
     }
-    let unqualified = || same.iter().find(|s| s.qualifier.is_none());
-    let hit = match subject.qualifier.as_deref() {
+    let unqualified = || {
+        same.iter()
+            .filter(|s| s.qualifier.is_none())
+            .collect::<Vec<_>>()
+    };
+    let hits = match subject.qualifier.as_deref() {
         None => unqualified(),
         Some(qualifier) => {
             let qualifier = terms.canonical("counting qualifier", qualifier);
-            same.iter()
-                .find(|s| s.qualifier.as_deref() == Some(&qualifier))
-                .or_else(|| unqualified().filter(|_| terms.is_counting(&qualifier)))
+            let equal: Vec<_> = same
+                .iter()
+                .filter(|s| s.qualifier.as_deref() == Some(&qualifier))
+                .collect();
+            if equal.is_empty() && terms.is_counting(&qualifier) {
+                unqualified()
+            } else {
+                equal
+            }
         }
     };
-    match hit {
-        Some(slot) => Match::One(slot.name.clone()),
-        None => Match::Several(same.iter().map(|s| s.name.clone()).collect()),
+    let names: BTreeSet<String> = if first_declared {
+        hits.first().map(|s| s.name.clone()).into_iter().collect()
+    } else {
+        hits.iter().map(|s| s.name.clone()).collect()
+    };
+    match names.len() {
+        0 => Match::Several(same.iter().map(|s| s.name.clone()).collect()),
+        1 => Match::One(names.into_iter().next().unwrap_or_default()),
+        _ => Match::Several(names),
     }
 }
 

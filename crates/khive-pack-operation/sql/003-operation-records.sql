@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS operation_records (
     sequence INTEGER NOT NULL CHECK (typeof(sequence) = 'integer' AND sequence > 0),
     namespace TEXT NOT NULL CHECK (length(namespace) > 0),
     kind TEXT NOT NULL CHECK (kind IN
-        ('binding', 'document', 'fact', 'act', 'observation', 'variant', 'typing')),
+        ('binding', 'document', 'fact', 'act', 'observation', 'variant', 'typing', 'goal')),
     caller_key TEXT NOT NULL CHECK (length(caller_key) > 0),
     payload_digest TEXT NOT NULL CHECK (length(payload_digest) > 0),
     payload_bytes BLOB NOT NULL CHECK (typeof(payload_bytes) = 'blob'),

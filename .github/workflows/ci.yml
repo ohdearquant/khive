@@ -132,6 +132,7 @@ jobs:
       actions: read
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      macos_required: ${{ steps.macos.outputs.macos_required }}
       test_scope: ${{ steps.scope.outputs.test_scope }}
     steps:
       - uses: actions/checkout@v7
@@ -139,9 +140,41 @@ jobs:
         with:
           ref: ${{ needs.resolve-revision.outputs.checkout_sha }}
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      - name: Require macOS for protected paths
+        id: macos
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "macos_required=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          macos_required=true
+          # Read both sides of renames; moving a protected source still needs its platform tests.
+          if base=$(git rev-parse --verify "${HEAD_SHA}^1") \
+              && changed=$(git diff --name-only --no-renames "$base" "$HEAD_SHA" -- \
+                crates/khive-pack-git \
+                crates/khive-runtime/Cargo.toml crates/khive-runtime/src/lib.rs \
+                ':(glob)crates/khive-runtime/src/daemon*.rs' \
+                crates/khive-runtime/src/daemon \
+                ':(glob)crates/khive-runtime/src/events_split*.rs' \
+                crates/khive-runtime/src/events_split \
+                ':(glob)crates/khive-runtime/tests/*daemon*.rs' \
+                crates/khive-runtime/tests/events_socket_preflight.rs); then
+            if [[ -z "$changed" ]]; then
+              macos_required=false
+            fi
+          else
+            echo "macOS required: protected paths could not be compared"
+          fi
+          echo "macos_required=$macos_required" >> "$GITHUB_OUTPUT"
       - name: Classify
         id: classify
         env:
+          MACOS_REQUIRED: ${{ steps.macos.outputs.macos_required }}
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           HEAD_SHA: ${{ github.sha }}
@@ -232,6 +265,9 @@ jobs:
             fi
           else
             echo "full suite: $EVENT_NAME runs on ${REF} always run every job"
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" && "${MACOS_REQUIRED:-}" != "false" ]]; then
+            docs_only=false
           fi
           if [[ "$docs_only" != "true" ]]; then
             docs_only=false
@@ -476,21 +512,10 @@ jobs:
       # dispatched runs are CI_SUITE == 'full', where macOS shard 2 does carry
       # a real partition, so they keep all four.
       #
-      # Pull requests opened from this repository's own `codex/` branches run
-      # the two Linux shards only. Their changes are integrated through a later
-      # pull request that runs the three-job matrix above, so the macOS lane
-      # runs there, and the many draft pull requests on that prefix no longer
-      # hold macOS slots that integration runs wait for.
-      # Pull requests from this repository's `split/` and `docs/` branches run
-      # the two Linux shards only as well. They carry verbatim moves of code
-      # between files and documentation changes; the Linux shards test them,
-      # and the push to main that lands them runs both macOS shards.
-      # Pull requests from this repository's `app/` branches run the two Linux
-      # shards only too. Their author runs the changed crates' tests on a macOS
-      # host before opening them, and the push to main that lands them runs both
-      # macOS shards. A change to the khive-runtime daemon or to the git pack
-      # opens under another prefix: some of their tests run only on a hosted
-      # macOS runner.
+      # Own-repository branches under the prefixes below may use the two Linux
+      # shards when the protected-path classifier explicitly says macOS is not
+      # required. Runtime daemon or Git pack changes retain the single useful
+      # macOS PR shard whatever the prefix; an unreadable change list does too.
       # The head-repository check keeps the rule to branches of this
       # repository: a pull request from a fork runs the three-job matrix
       # whatever its branch is called.
@@ -505,10 +530,11 @@ jobs:
       matrix:
         include: ${{ fromJSON(github.event_name == 'pull_request'
           && (startsWith(github.head_ref, 'codex/')
-            || startsWith(github.head_ref, 'split/')
-            || startsWith(github.head_ref, 'app/')
-            || startsWith(github.head_ref, 'docs/'))
+          || startsWith(github.head_ref, 'split/')
+          || startsWith(github.head_ref, 'app/')
+          || startsWith(github.head_ref, 'docs/'))
           && github.event.pull_request.head.repo.full_name == github.repository
+          && needs.changed-paths.outputs.macos_required == 'false'
           && '[{"os":"ubuntu-latest","shard":1},{"os":"ubuntu-latest","shard":2}]'
           || github.event_name == 'push'
           && startsWith(github.ref, 'refs/heads/integration/train-')
@@ -1826,7 +1852,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         if: steps.changed.outputs.run == 'true'
         with:
-          go-version: '1.24.8'
+          go-version: "1.24.8"
           check-latest: false
           cache-dependency-path: .minio-src/go.sum
       - name: Build and start MinIO

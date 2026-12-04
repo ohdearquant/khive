@@ -14,7 +14,7 @@ use crate::{KhiveRuntime, RuntimeError};
 
 use super::{
     ChannelIngestCapability, EdgeEndpointRule, EntityTypeDef, HandlerDef, NoteEmbeddingPolicySpec,
-    NoteKindSpec, PackColumnAddition, VerbRegistry,
+    NoteKindSpec, PackColumnAddition, PackTableReplacement, VerbRegistry,
 };
 #[cfg(doc)]
 use super::{PackFactory, PackRegistry};
@@ -23,8 +23,9 @@ use super::{PackFactory, PackRegistry};
 ///
 /// Declares `CREATE TABLE IF NOT EXISTS` statements for pack-owned tables that
 /// are NOT part of the core substrate schema (entities, notes, edges, events).
-/// Applied at boot via `StorageBackend::apply_pack_ddl_statements_with_columns`,
-/// together with [`PackRuntime::schema_column_additions`].
+/// Applied at boot via `StorageBackend::apply_pack_schema`, together with
+/// [`PackRuntime::schema_column_additions`] and
+/// [`PackRuntime::schema_table_replacements`].
 ///
 /// Core substrate tables evolve through versioned migrations. Pack schema is
 /// strictly for pack-auxiliary tables (e.g. GTD lifecycle audit, memory index).
@@ -249,6 +250,15 @@ pub trait PackRuntime: Send + Sync {
     /// plan, then validates every declared column. Both steps share the plan's
     /// transaction. Defaults to empty for packs with no auxiliary upgrades.
     fn schema_column_additions(&self) -> &'static [PackColumnAddition] {
+        &[]
+    }
+
+    /// Declared rebuilds of this pack's auxiliary tables (ADR-028 Amendment A7).
+    ///
+    /// Must equal `Pack::SCHEMA_TABLE_REPLACEMENTS`. The backend runs each one whose table lacks
+    /// its marker inside the transaction that applies the schema plan; read-only backends run
+    /// none. Defaults to empty.
+    fn schema_table_replacements(&self) -> &'static [PackTableReplacement] {
         &[]
     }
 
