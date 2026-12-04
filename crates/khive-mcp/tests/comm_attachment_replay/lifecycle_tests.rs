@@ -266,9 +266,15 @@ async fn hard_delete_attachment_failure_rolls_back_the_note_and_both_copies_rows
         .await;
     let error =
         result.expect_err("attachment cleanup failure rolls back the hard-delete transaction");
+    let message = error.to_string();
+    // The reply names the statement that failed; the storage cause stays out of it.
     assert!(
-        error.to_string().contains("attachment-delete-control"),
-        "the injected attachment failure must be reached: {error}"
+        message.contains("attachment-delete-record-note failed in storage"),
+        "the injected attachment failure must be reached: {message}"
+    );
+    assert!(
+        !message.contains("attachment-delete-control"),
+        "the storage cause must not reach the reply: {message}"
     );
     for field in ["full_id", "recipient_id"] {
         assert!(matches!(
