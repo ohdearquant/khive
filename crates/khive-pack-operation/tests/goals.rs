@@ -605,6 +605,28 @@ async fn an_operation_opened_with_no_type_records_against_the_forms_pack_and_its
             json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned", "about": ["nothing"]}]),
             "unknown_record",
         ),
+        // about names at most 64 keys of at most 512 bytes; 64 keys pass the bound and are
+        // looked up.
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned",
+                "about": (0..65).map(|n| format!("k{n}")).collect::<Vec<_>>()}]),
+            "items[0].about names 65 records; an observation names at most 64",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned",
+                "about": ["k".repeat(513)]}]),
+            "about_too_large",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned",
+                "about": ["d1", "k".repeat(513)]}]),
+            "items[0].about[1] is 513 bytes; a record key named in about holds at most 512",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned",
+                "about": (0..64).map(|n| format!("k{n}")).collect::<Vec<_>>()}]),
+            "about names k0, which is no act or document record",
+        ),
         (
             json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "filed", "check": "c"}]),
             "a check is declared by a type",

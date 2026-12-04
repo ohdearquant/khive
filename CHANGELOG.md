@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `qualifier`, and its slot holds any number of identities; role and identity kind must be terms
   the forms pack has loaded (`unknown_role`, `unknown_kind`). An observation's word comes from
   the word list of the operation's namespace (`unknown_word`), and a word that means `sent_back`
-  may name in `about` the act or document records it sends back (`unknown_record`). A fact is
+  may name in `about` the act or document records it sends back (`unknown_record`), at most 64
+  keys of at most 512 bytes each (`about_too_large`). A fact is
   taken on any field. A `goal` record is read against the goal list, on a typed operation too.
   Variants are refused there, and `operation.bind` refuses such an operation, pointing to
   `record`. A typed operation's binding takes no role or qualifier.
@@ -41,12 +42,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or those common to every variant while none is chosen) that has that act type and that party,
   leaving out steps an activate rule conditions; the reply names them in `steps`, and a retry of
   the item replays its first placement. An act that fits only conditioned steps is refused as
-  `act_ambiguous`, one that fits none as `act_unplaced`.
+  `act_ambiguous`, one that fits none as `act_unplaced`. Placement reads the operation's records
+  before the write; a call whose operation gained a record in between is refused as
+  `act_placement_stale` and writes nothing. In a 0.25.0 binary, frontier and check refuse an
+  operation holding such an act, naming it (`record payload: missing field `step``), and read
+  every other operation; its record and bind still append to it.
 - An act on an operation opened with no type names its `act_type` and `by` (a bound slot,
   `act_slot_unbound`, holding the identity it names, `act_identity_unbound`) or `role`, and may
   name the document record it was done on (`document`) or a document type (`document_type`); it
   names no step. Any item of `operation.record` may carry a `change` key, kept with the record,
-  and every item of one call carries the same one.
+  and every item of one call carries the same one. The key rides in the record's payload bytes,
+  and a 0.25.0 binary reads past it.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the

@@ -112,6 +112,13 @@ pub(crate) const MAX_RECORD_ITEMS: usize = 1000;
 /// back by every frontier of its operation.
 pub(crate) const MAX_FACT_VALUE_BYTES: usize = 8192;
 
+/// Record keys one observation's `about` names. Each is looked up inside the write unit, so
+/// this bounds the reads one item makes there.
+pub(crate) const MAX_ABOUT_KEYS: usize = 64;
+
+/// Bytes one record key named in `about` may hold.
+pub(crate) const MAX_ABOUT_KEY_BYTES: usize = 512;
+
 pub(super) fn parse_item(
     params: &Params,
     index: usize,
@@ -240,6 +247,15 @@ pub(super) fn parse_item(
             let about = match object.get("about") {
                 None | Some(Value::Null) => None,
                 Some(Value::Array(keys)) if !keys.is_empty() => {
+                    if keys.len() > MAX_ABOUT_KEYS {
+                        return Err(params.refused(Refusal::new(
+                            "about_too_large",
+                            format!(
+                                "items[{index}].about names {} records; an observation names at most {MAX_ABOUT_KEYS}",
+                                keys.len()
+                            ),
+                        )));
+                    }
                     let mut held: Vec<String> = Vec::with_capacity(keys.len());
                     for (at, key) in keys.iter().enumerate() {
                         let Some(key) = key.as_str().filter(|key| !key.trim().is_empty()) else {
@@ -247,6 +263,15 @@ pub(super) fn parse_item(
                                 "items[{index}].about[{at}] must be a non-empty string"
                             )));
                         };
+                        if key.len() > MAX_ABOUT_KEY_BYTES {
+                            return Err(params.refused(Refusal::new(
+                                "about_too_large",
+                                format!(
+                                    "items[{index}].about[{at}] is {} bytes; a record key named in about holds at most {MAX_ABOUT_KEY_BYTES}",
+                                    key.len()
+                                ),
+                            )));
+                        }
                         if !held.iter().any(|kept| kept == key) {
                             held.push(key.to_owned());
                         }
