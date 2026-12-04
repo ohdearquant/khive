@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use khive_db::ConnectionPool;
 use khive_runtime::{KhiveRuntime, RegisteredProject, RequestIdentity, VerbRegistry};
 use khive_storage::note::NoteStatusSelector;
 use serde_json::{json, Map, Value};
@@ -132,6 +133,8 @@ impl ProjectInstall {
 #[derive(Default)]
 pub struct ProjectServing {
     installs: BTreeMap<String, ProjectInstall>,
+    /// Registered projects whose install failed, with the stage that failed.
+    unserved: BTreeMap<String, &'static str>,
 }
 
 impl ProjectServing {
@@ -143,7 +146,24 @@ impl ProjectServing {
                 .into_iter()
                 .map(|install| (install.project.name().to_string(), install))
                 .collect(),
+            unserved: BTreeMap::new(),
         }
+    }
+
+    /// Record registered projects that are not served, each with the install
+    /// stage that failed, so a request naming one is answered as such.
+    pub fn with_unserved(
+        mut self,
+        unserved: impl IntoIterator<Item = (String, &'static str)>,
+    ) -> Self {
+        self.unserved.extend(unserved);
+        self
+    }
+
+    /// The install stage that failed for a registered project that is not
+    /// served.
+    pub fn unserved_stage(&self, name: &str) -> Option<&'static str> {
+        self.unserved.get(name).copied()
     }
 
     /// The install serving `name`, if one is registered.
@@ -164,6 +184,18 @@ impl ProjectServing {
     /// Whether no project is served.
     pub fn is_empty(&self) -> bool {
         self.installs.is_empty()
+    }
+
+    /// The pool of every served project store that is file-backed and
+    /// writable, for the WAL checkpoint task and the session sweep.
+    pub fn checkpoint_pools(&self) -> Vec<Arc<ConnectionPool>> {
+        self.installs
+            .values()
+            .filter_map(|install| {
+                let backend = install.runtime().backend();
+                (backend.is_file_backed() && !backend.is_read_only()).then(|| backend.pool_arc())
+            })
+            .collect()
     }
 }
 
@@ -243,7 +275,7 @@ async fn route(
     let mut args = fields.clone();
     args.remove("project");
     match tool {
-        "create" => stamp_create(&mut args),
+        "create" => stamp_create(tool, &mut args)?,
         "apply_changeset" => stamp_changeset(tool, &mut args)?,
         _ => {}
     }
@@ -275,6 +307,15 @@ fn admitted_install<'a>(
         ));
     };
     let Some(install) = serving.and_then(|serving| serving.get(name)) else {
+        if let Some(stage) = serving.and_then(|serving| serving.unserved_stage(name)) {
+            return Err(DispatchFailure::before_dispatch(
+                tool,
+                json!(format!(
+                    "project {name:?} is registered, not served: its install failed at {stage}; \
+                     the server log carries the error"
+                )),
+            ));
+        }
         return Err(DispatchFailure::invalid_params(
             tool,
             format!("unknown project {name:?}"),
@@ -378,40 +419,51 @@ fn pack_owned_key_in_properties(value: &Value) -> Option<&'static str> {
 }
 
 /// A maintainer `create` lands in the curated layer: the singleton record and
-/// each bulk item.
-fn stamp_create(args: &mut Map<String, Value>) {
+/// each bulk item. A record whose `properties` is not an object, an `items`
+/// that is not a list, and an item that is not an object are refused here, so
+/// no create reaches the store without its layer.
+fn stamp_create(tool: &str, args: &mut Map<String, Value>) -> Result<(), DispatchFailure> {
     match args.get_mut("items") {
+        None | Some(Value::Null) => stamp_properties(tool, args),
         Some(Value::Array(items)) => {
-            for item in items {
-                if let Value::Object(item) = item {
-                    stamp_properties(item);
-                }
+            for (index, item) in items.iter_mut().enumerate() {
+                let Value::Object(item) = item else {
+                    return Err(DispatchFailure::invalid_params(
+                        tool,
+                        format!("items[{index}] is not an object"),
+                    ));
+                };
+                stamp_properties(tool, item)?;
             }
+            Ok(())
         }
-        _ => stamp_properties(args),
+        Some(_) => Err(DispatchFailure::invalid_params(
+            tool,
+            "items must be a list of records",
+        )),
     }
 }
 
-fn stamp_properties(record: &mut Map<String, Value>) {
-    let properties = match record.remove("properties") {
+fn stamp_properties(tool: &str, record: &mut Map<String, Value>) -> Result<(), DispatchFailure> {
+    let mut properties = match record.remove("properties") {
         Some(Value::Object(map)) => map,
         Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => map,
-            // Not an object: leave it for the handler to refuse as written.
-            _ => {
-                record.insert("properties".to_string(), Value::String(text));
-                return;
-            }
+            _ => return Err(properties_not_an_object(tool)),
         },
         Some(Value::Null) | None => Map::new(),
-        Some(other) => {
-            record.insert("properties".to_string(), other);
-            return;
-        }
+        Some(_) => return Err(properties_not_an_object(tool)),
     };
-    let mut properties = properties;
     properties.insert("layer".to_string(), json!(CURATED_LAYER));
     record.insert("properties".to_string(), Value::Object(properties));
+    Ok(())
+}
+
+fn properties_not_an_object(tool: &str) -> DispatchFailure {
+    DispatchFailure::invalid_params(
+        tool,
+        "properties must be an object under project, so the record can carry its layer",
+    )
 }
 
 /// Each `create` operation of a maintainer change-set lands in the curated
@@ -433,14 +485,32 @@ fn stamp_changeset(tool: &str, args: &mut Map<String, Value>) -> Result<(), Disp
             )
         })?;
         if op.get("op").and_then(Value::as_str) == Some("create") {
-            if let Some(Value::Object(target)) = op.get_mut("target") {
-                let properties = target
-                    .entry("properties")
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Value::Object(properties) = properties {
-                    properties.insert("layer".to_string(), json!(CURATED_LAYER));
-                }
+            let Some(Value::Object(target)) = op.get_mut("target") else {
+                return Err(DispatchFailure::invalid_params(
+                    tool,
+                    format!(
+                        "delta line {}: a create's target must be an object",
+                        index + 1
+                    ),
+                ));
+            };
+            let properties = target
+                .entry("properties")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if properties.is_null() {
+                *properties = Value::Object(Map::new());
             }
+            let Value::Object(properties) = properties else {
+                return Err(DispatchFailure::invalid_params(
+                    tool,
+                    format!(
+                        "delta line {}: a create's target.properties must be an object under \
+                         project, so the record can carry its layer",
+                        index + 1
+                    ),
+                ));
+            };
+            properties.insert("layer".to_string(), json!(CURATED_LAYER));
         }
         lines.push(op.to_string());
     }
@@ -541,6 +611,13 @@ async fn fused_search(
                 "projects takes {MIN_SEARCH_PROJECTS} to {MAX_SEARCH_PROJECTS} names; {} were given",
                 names.len()
             ),
+        ));
+    }
+    if fields.get("offset").is_some_and(|offset| !offset.is_null()) {
+        return Err(DispatchFailure::invalid_params(
+            tool,
+            "offset is not taken with projects: each project would skip it before the fusion, \
+             so a second page would not continue the first; raise limit instead",
         ));
     }
     let mut installs: Vec<&ProjectInstall> = Vec::with_capacity(names.len());

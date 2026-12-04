@@ -45,17 +45,24 @@ pub(crate) fn project_serving_for(
         return None;
     }
     let mut installs = Vec::with_capacity(registry.len());
+    let mut unserved = Vec::new();
     for project in registry.iter() {
-        match project_install(project.clone(), main) {
+        match project_install_staged(project.clone(), main) {
             Ok(install) => installs.push(install),
-            Err(error) => tracing::warn!(
-                project = project.name(),
-                error = %format!("{error:#}"),
-                "project is registered but its install failed; it is not served"
-            ),
+            Err((stage, error)) => {
+                tracing::warn!(
+                    project = project.name(),
+                    stage,
+                    error = %format!("{error:#}"),
+                    "project is registered but its install failed; it is not served"
+                );
+                unserved.push((project.name().to_string(), stage));
+            }
         }
     }
-    Some(Arc::new(ProjectServing::new(installs)))
+    Some(Arc::new(
+        ProjectServing::new(installs).with_unserved(unserved),
+    ))
 }
 
 /// Build one project's install: its runtime, its kg registry, and its store at
@@ -66,8 +73,19 @@ pub fn project_install(
     project: RegisteredProject,
     main: &KhiveRuntime,
 ) -> anyhow::Result<ProjectInstall> {
+    project_install_staged(project, main).map_err(|(_, error)| error)
+}
+
+/// [`project_install`], with the stage that failed: the selector names it to a
+/// caller who asks for a project that is registered but not served, and the
+/// server log carries the error beside it.
+fn project_install_staged(
+    project: RegisteredProject,
+    main: &KhiveRuntime,
+) -> Result<ProjectInstall, (&'static str, anyhow::Error)> {
     let mut config = main.config().clone();
-    config.backend_id = BackendId::parse(format!("project:{}", project.name()))?;
+    config.backend_id =
+        BackendId::parse(format!("project:{}", project.name())).map_err(at("backend id"))?;
     config.packs = PROJECT_PACKS
         .iter()
         .map(|pack| (*pack).to_string())
@@ -76,21 +94,32 @@ pub fn project_install(
     if !project.embed() {
         config.disable_embedding_models();
     }
-    let backend = open_project_store(&project, &mut config, main.is_read_only())?;
+    let backend =
+        open_project_store(&project, &mut config, main.is_read_only()).map_err(at("store open"))?;
     // A store the registry created is empty: bring it to the current core
     // schema. A read-only store must already be current.
-    backend
-        .prepare_core_schema()
-        .map_err(|error| anyhow::anyhow!("project core schema: {error}"))?;
+    backend.prepare_core_schema().map_err(|error| {
+        (
+            "core schema",
+            anyhow::anyhow!("project core schema: {error}"),
+        )
+    })?;
     let backend = Arc::new(backend);
     // The project store is its own graph: the kg pack's core-routed records
     // (ADR-073) land in it, never in the main store. Attachment rows would be
     // invisible to the main store's blob sweep, so the selector refuses
     // attachment arguments under `project`.
-    let runtime =
-        KhiveRuntime::try_from_backend(Arc::clone(&backend), config)?.with_core_backend(backend);
-    let registry = kg_registry_over(&runtime)?;
+    let runtime = KhiveRuntime::try_from_backend(Arc::clone(&backend), config)
+        .map_err(at("runtime"))?
+        .with_core_backend(backend);
+    let registry = kg_registry_over(&runtime).map_err(at("kg registry"))?;
     Ok(ProjectInstall::new(project, Arc::new(runtime), registry))
+}
+
+fn at<E: Into<anyhow::Error>>(
+    stage: &'static str,
+) -> impl FnOnce(E) -> (&'static str, anyhow::Error) {
+    move |error| (stage, error.into())
 }
 
 /// A registry holding the project packs over `runtime` alone, with

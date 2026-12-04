@@ -539,9 +539,36 @@ impl KhiveMcpServer {
     }
 
     /// File-backed backend pools beyond [`Self::pool`] (ADR-091 Amendment 3
-    /// fan-out). Empty for a single-backend server.
+    /// fan-out), followed by each writable, file-backed project store this
+    /// server serves (ADR-226). The WAL checkpoint task, the session sweep and
+    /// idle retirement read this list, so a project store is checkpointed
+    /// like any other. A pool is listed once per database. Empty for a
+    /// single-backend server without projects.
     pub fn secondary_pools(&self) -> Vec<Arc<ConnectionPool>> {
-        self.secondary_pools.clone()
+        use khive_storage::tx_registry::TxOrigin;
+        let mut pools = self.secondary_pools.clone();
+        let Some(projects) = &self.projects else {
+            return pools;
+        };
+        let mut seen: std::collections::HashSet<_> = self
+            .pool
+            .iter()
+            .chain(pools.iter())
+            .filter_map(|pool| match pool.origin() {
+                TxOrigin::Database(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        for pool in projects.checkpoint_pools() {
+            let fresh = match pool.origin() {
+                TxOrigin::Database(id) => seen.insert(id),
+                _ => true,
+            };
+            if fresh {
+                pools.push(pool);
+            }
+        }
+        pools
     }
 
     /// This server's configured audit `EventStore`, if any (ADR-094).

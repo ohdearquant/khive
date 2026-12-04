@@ -9,8 +9,8 @@ use khive_runtime::{KhiveRuntime, Namespace, ProjectConfig, ProjectRegistry, Run
 use serde_json::{json, Map, Value};
 
 use super::{
-    fuse_by_rank, is_project_capable, refuse_pack_owned_keys, stamp_changeset, ProjectInstall,
-    ProjectServing,
+    fuse_by_rank, is_project_capable, refuse_pack_owned_keys, stamp_changeset, stamp_create,
+    ProjectInstall, ProjectServing,
 };
 use crate::server::KhiveMcpServer;
 use crate::tools::request::RequestParams;
@@ -440,4 +440,242 @@ fn a_pack_owned_key_inside_a_changeset_line_is_refused() {
     let mut clean = Map::new();
     clean.insert("properties".to_string(), json!({"topic": "x"}));
     assert!(refuse_pack_owned_keys("create", &clean).is_ok());
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        other => panic!("not an object: {other}"),
+    }
+}
+
+/// Every form of create that could reach the store without its layer is
+/// refused; the forms that carry it are stamped.
+#[test]
+fn a_create_whose_properties_cannot_carry_the_layer_is_refused() {
+    for (form, args) in [
+        (
+            "a string holding a list",
+            json!({"name": "x", "properties": "[1]"}),
+        ),
+        (
+            "a string that is not JSON",
+            json!({"name": "x", "properties": "topic"}),
+        ),
+        ("a number", json!({"name": "x", "properties": 3})),
+        ("a list", json!({"name": "x", "properties": [1]})),
+        ("a boolean", json!({"name": "x", "properties": true})),
+        (
+            "an item's properties",
+            json!({"items": [{"name": "x"}, {"name": "y", "properties": 3}]}),
+        ),
+        ("an item that is not an object", json!({"items": ["x"]})),
+        ("items that are not a list", json!({"items": {"name": "x"}})),
+    ] {
+        assert!(
+            stamp_create("create", &mut object(args)).is_err(),
+            "{form} is refused"
+        );
+    }
+    for args in [
+        json!({"name": "x"}),
+        json!({"name": "x", "properties": null}),
+        json!({"name": "x", "properties": "{\"topic\": \"t\"}"}),
+        json!({"name": "x", "items": null}),
+        json!({"items": [{"name": "x"}, {"name": "y", "properties": {"topic": "t"}}]}),
+    ] {
+        let mut args = object(args);
+        stamp_create("create", &mut args).unwrap();
+        let records = match args.get("items") {
+            Some(Value::Array(items)) => items.clone(),
+            _ => vec![Value::Object(args.clone())],
+        };
+        for record in records {
+            assert_eq!(record["properties"]["layer"], "curated", "{record}");
+        }
+    }
+}
+
+#[test]
+fn a_changeset_create_whose_properties_cannot_carry_the_layer_is_refused() {
+    let envelope = r#"{"format":"changeset"}"#;
+    let delta = |create: Value| {
+        let mut args = Map::new();
+        args.insert(
+            "delta".to_string(),
+            Value::String(format!("{envelope}\n{create}\n")),
+        );
+        args
+    };
+    let create =
+        |target: Value| json!({"op": "create", "id": "c1", "namespace": "test", "target": target});
+    for (form, line) in [
+        (
+            "a number",
+            create(json!({"kind": "entity", "name": "n", "properties": 3})),
+        ),
+        (
+            "a string",
+            create(json!({"kind": "entity", "name": "n", "properties": "{}"})),
+        ),
+        (
+            "a list",
+            create(json!({"kind": "entity", "name": "n", "properties": []})),
+        ),
+        ("a target that is not an object", create(json!("entity"))),
+        (
+            "no target",
+            json!({"op": "create", "id": "c1", "namespace": "test"}),
+        ),
+    ] {
+        assert!(
+            stamp_changeset("apply_changeset", &mut delta(line)).is_err(),
+            "{form} is refused"
+        );
+    }
+    let mut null_properties = delta(create(
+        json!({"kind": "entity", "name": "n", "properties": null}),
+    ));
+    stamp_changeset("apply_changeset", &mut null_properties).unwrap();
+    let stamped: Value = serde_json::from_str(
+        null_properties["delta"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stamped["target"]["properties"]["layer"], "curated");
+}
+
+/// The WAL checkpoint task and the session sweep read
+/// `secondary_pools_for_checkpoint`; a project store must be on that list, so
+/// that its WAL is checkpointed like the main store's.
+#[tokio::test]
+async fn a_project_store_is_handed_to_the_checkpoint_task_and_its_writes_are_checkpointed() {
+    use khive_runtime::daemon::DaemonDispatch;
+    let fixture = fixture(MAINTAINER);
+    let projects = serving(&fixture, &["alpha"]);
+    let project_pool = projects
+        .get("alpha")
+        .unwrap()
+        .runtime()
+        .backend()
+        .pool_arc();
+    let bare = KhiveMcpServer::new(fixture.main.clone()).unwrap();
+    assert!(
+        !bare
+            .secondary_pools_for_checkpoint()
+            .iter()
+            .any(|pool| pool.origin() == project_pool.origin()),
+        "control: a server without projects does not hand the project store"
+    );
+    let server = server(&fixture, Arc::clone(&projects));
+    let handed: Vec<_> = server
+        .secondary_pools_for_checkpoint()
+        .into_iter()
+        .filter(|pool| pool.origin() == project_pool.origin())
+        .collect();
+    assert_eq!(handed.len(), 1, "the project store is handed once");
+    let main_pool = fixture.main.backend().pool_arc();
+    assert_ne!(handed[0].origin(), main_pool.origin());
+
+    create_concept(&server, "Checkpointed", Some("alpha")).await;
+    let result = handed[0]
+        .try_checkpoint_nowait()
+        .unwrap()
+        .passive()
+        .unwrap();
+    assert!(
+        result.log_frames > 0,
+        "the project write reached the project WAL: {result:?}"
+    );
+    assert_eq!(
+        result.checkpointed_frames, result.log_frames,
+        "the pool handed to the checkpoint task backfills the project WAL: {result:?}"
+    );
+}
+
+/// Seventeen of the listed verbs are kg verbs, which the project registry
+/// holds; the three code reads go through the main registry.
+#[tokio::test]
+async fn every_listed_verb_but_the_code_reads_is_a_kg_verb_of_the_project_registry() {
+    let fixture = fixture(MAINTAINER);
+    let projects = serving(&fixture, &["alpha"]);
+    let kg: Vec<&str> = projects
+        .get("alpha")
+        .unwrap()
+        .registry()
+        .pack_verbs("kg")
+        .unwrap()
+        .iter()
+        .map(|handler| handler.name)
+        .collect();
+    let listed: Vec<&str> = super::project_capable_verbs().collect();
+    assert_eq!(listed.len(), 20);
+    let missing: Vec<&str> = listed
+        .iter()
+        .copied()
+        .filter(|verb| !super::CODE_VERBS.contains(verb) && !kg.contains(verb))
+        .collect();
+    assert!(missing.is_empty(), "listed but not registered: {missing:?}");
+    assert!(super::CODE_VERBS.iter().all(|verb| !kg.contains(verb)));
+}
+
+#[tokio::test]
+async fn unstampable_creates_paged_fusion_and_unserved_projects_are_refused() {
+    let fixture = fixture(MAINTAINER);
+    let registered = registry(&fixture, &["alpha", "beta", "gamma"]);
+    let installs: Vec<ProjectInstall> = registered
+        .iter()
+        .filter(|project| project.name() != "beta")
+        .map(|project| crate::serve::project_install(project.clone(), &fixture.main).unwrap())
+        .collect();
+    let serving = ProjectServing::new(installs).with_unserved([("beta".to_string(), "store open")]);
+    let server = server(&fixture, Arc::new(serving));
+
+    let unstampable = request(
+        &server,
+        r#"create(kind="entity", entity_kind="concept", name="x", properties=3, project="alpha")"#,
+    )
+    .await;
+    assert!(
+        refused_with(&unstampable, "properties must be an object under project"),
+        "{unstampable}"
+    );
+
+    let paged = request(
+        &server,
+        r#"search(kind="entity", query="x", projects=["alpha", "gamma"], offset=10)"#,
+    )
+    .await;
+    assert!(
+        refused_with(&paged, "offset is not taken with projects"),
+        "{paged}"
+    );
+    let unpaged = request(
+        &server,
+        r#"search(kind="entity", query="x", projects=["alpha", "gamma"])"#,
+    )
+    .await;
+    assert_eq!(unpaged["ok"], true, "control: {unpaged}");
+
+    let unserved = request(
+        &server,
+        r#"search(kind="entity", query="x", project="beta")"#,
+    )
+    .await;
+    assert!(
+        refused_with(
+            &unserved,
+            "is registered, not served: its install failed at store open"
+        ),
+        "{unserved}"
+    );
+    let unknown = request(&server, r#"search(query="x", project="nope")"#).await;
+    assert!(
+        refused_with(&unknown, "unknown project") && !unknown.to_string().contains("not served"),
+        "{unknown}"
+    );
 }
