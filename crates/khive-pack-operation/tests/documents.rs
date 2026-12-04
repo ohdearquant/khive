@@ -2027,3 +2027,40 @@ async fn a_document_names_a_form_its_type_contains() {
         before["records_applied"]
     );
 }
+
+/// A15.3: a document names any revision of its form the forms pack still holds, an earlier one
+/// as well as the one loaded last; a revision never loaded is refused, naming every one held.
+#[tokio::test]
+async fn a_document_names_an_earlier_revision_of_its_form_still_loaded() {
+    let store = Store::lease(false).await;
+    let mut later = lease_application(false);
+    later["revision"] = json!("2031-01");
+    later["source"]["sha256"] = json!("c".repeat(64));
+    let loaded = store
+        .call(author(), "forms.load", json!({"document": later}))
+        .await;
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    let operation = store.filled_lease(&[]).await;
+
+    let earlier = lease_application_on("la-1", Some("LA-1"));
+    assert_eq!(earlier["revision"], "2030-01");
+    let mut current = lease_application_on("la-2", Some("LA-1"));
+    current["revision"] = json!("2031-01");
+    store.record(&operation, json!([earlier, current])).await;
+
+    let mut never = lease_application_on("la-3", Some("LA-1"));
+    never["revision"] = json!("2032-01");
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [never]}),
+        )
+        .await;
+    assert!(
+        refused.contains("contains no revision 2032-01 of form LA-1")
+            && refused.contains("LA-1 (2030-01)")
+            && refused.contains("LA-1 (2031-01)"),
+        "{refused}"
+    );
+}
