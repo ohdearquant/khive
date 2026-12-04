@@ -156,6 +156,7 @@ impl<'a> Scope<'a> {
         }
         let place = match governing {
             Governing::Condition => return Ok(()), // Inferred bottom-up with all its other terms.
+            Governing::Variant { name } => format!("variant {name}"),
             Governing::Step { name, .. } => format!("rule on step {name}"),
             Governing::Requirement { name, .. } => format!("requirement {name}"),
         };
@@ -238,8 +239,8 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// A requirement links to each Forms field it reads, including named conjuncts. Rule-only
-/// conditions retain the same independent fact vocabulary as an untyped rule.
+/// Requirements and variant selectors resolve every Forms field they read, including named
+/// conjuncts. Rule-only conditions retain their independent fact vocabulary.
 pub(super) fn required_condition_indices(operation: &Value) -> BTreeSet<usize> {
     fn references(item: &Value) -> impl Iterator<Item = &str> {
         item.get("holds")
@@ -264,6 +265,16 @@ pub(super) fn required_condition_indices(operation: &Value) -> BTreeSet<usize> {
         .flatten()
         .flat_map(references)
         .collect();
+    pending.extend(
+        operation
+            .get("variants")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|variant| variant.get("when").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|term| term.get("condition")?.get("name")?.as_str()),
+    );
     while let Some(name) = pending.pop() {
         if let Some(&index) = by_name.get(name) {
             if found.insert(index) {

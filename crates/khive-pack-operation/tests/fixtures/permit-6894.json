@@ -97,6 +97,188 @@
   },
   "cases": [
     {
+      "row": "6894-5",
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "LIEN-REGISTER",
+              "revision": "1",
+              "title": "Lien register",
+              "source": {
+                "url": "https://forms.example/LIEN-REGISTER.pdf",
+                "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+              },
+              "terms": {
+                "kinds": [
+                  "person"
+                ],
+                "roles": [
+                  "officer"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "officer",
+                  "kind": "person",
+                  "role": "officer"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "lien status",
+                  "definition": "The status of the parcel in the lien register.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Lien status",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "filled_by": "officer",
+                  "about": "officer",
+                  "field": "lien status"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "permit-gap-codes",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "officer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "issue",
+                      "by": "officer",
+                      "outcome": true
+                    }
+                  ],
+                  "requirements": [
+                    {
+                      "name": "coded",
+                      "level": "soft",
+                      "resolved_by": "officer",
+                      "holds": [
+                        {
+                          "fact": {
+                            "field": "lien status",
+                            "equals": "clear"
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "name": "uncoded",
+                      "level": "soft",
+                      "resolved_by": "officer",
+                      "holds": [
+                        {
+                          "fact": {
+                            "field": "lien status",
+                            "equals": "clear"
+                          }
+                        }
+                      ]
+                    }
+                  ],
+                  "gap_codes": [
+                    {
+                      "code": "LIEN-UNKNOWN",
+                      "requirement": "coded",
+                      "state": "unknown",
+                      "party": "officer"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "permit-gap-codes"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "officer",
+                "slot": "officer",
+                "identity": {
+                  "kind": "person",
+                  "key": "officer-1"
+                },
+                "observed_at": "2029-12-31T09:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-01T09:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "uncoded": 1,
+              "items": [
+                {
+                  "kind": "act_owed",
+                  "step": "issue"
+                },
+                {
+                  "kind": "requirement_unknown",
+                  "requirement": "coded",
+                  "gap": {
+                    "code": "LIEN-UNKNOWN",
+                    "party": "officer"
+                  }
+                },
+                {
+                  "kind": "requirement_unknown",
+                  "requirement": "uncoded",
+                  "gap": null
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
       "row": "6894-1",
       "setup": [
         {
@@ -2665,19 +2847,205 @@
           }
         }
       ]
-    }
-  ],
-  "waiting": [
-    {
-      "row": "6894-5",
-      "item": 5,
-      "reason": "Attach the declared gap code to a matching item and count the unmatched item."
     },
     {
       "row": "6894-6",
-      "item": 5,
-      "reason": "Return variant_undecided and only the common steps while the municipality is unbound."
-    },
+      "setup": [
+        {
+          "verb": "forms.load",
+          "args": {
+            "document": {
+              "form_id": "MUNICIPALITY-REGISTER",
+              "revision": "1",
+              "title": "Municipality register",
+              "source": {
+                "url": "https://forms.example/MUNICIPALITY-REGISTER.pdf",
+                "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              "document_type": {
+                "id": "municipality-register",
+                "name": "Municipality register",
+                "system": true
+              },
+              "terms": {
+                "kinds": [
+                  "municipality"
+                ],
+                "roles": [
+                  "competent municipality"
+                ]
+              },
+              "subjects": [
+                {
+                  "id": "municipality",
+                  "kind": "municipality",
+                  "role": "competent municipality"
+                }
+              ],
+              "fields": [
+                {
+                  "name": "town",
+                  "definition": "The competent municipality's town.",
+                  "value_type": "text"
+                }
+              ],
+              "items": [
+                {
+                  "label": "Town",
+                  "page": 1,
+                  "order": 1,
+                  "item_kind": "text",
+                  "relation": "states",
+                  "about": "municipality",
+                  "field": "town"
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {
+              "loaded": true
+            }
+          }
+        },
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "municipal-permit",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "officer"
+                    },
+                    {
+                      "name": "municipality",
+                      "kind": "municipality",
+                      "role": "competent municipality"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "common",
+                      "by": "officer"
+                    },
+                    {
+                      "name": "town-review",
+                      "by": "officer"
+                    },
+                    {
+                      "name": "issue",
+                      "by": "officer",
+                      "after": [
+                        "town-review"
+                      ],
+                      "outcome": true
+                    }
+                  ],
+                  "variants": [
+                    {
+                      "name": "town",
+                      "when": [
+                        {
+                          "fact": {
+                            "field": "town",
+                            "slot": "municipality",
+                            "equals": "A"
+                          }
+                        }
+                      ],
+                      "steps": [
+                        "town-review"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "municipal-permit",
+            "bindings": {
+              "officer": {
+                "kind": "person",
+                "key": "officer-1"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id"
+          },
+          "expect": {
+            "ok": {
+              "variant": {
+                "name": null,
+                "by": null,
+                "since": null,
+                "records": []
+              },
+              "steps": [
+                {
+                  "step": "common",
+                  "status": "owed"
+                },
+                {
+                  "step": "issue",
+                  "status": "blocked"
+                }
+              ],
+              "items": [
+                {
+                  "kind": "act_owed",
+                  "step": "common"
+                },
+                {
+                  "kind": "act_blocked",
+                  "step": "issue",
+                  "waits_on": [
+                    {
+                      "kind": "variant_undecided",
+                      "variant": "town"
+                    }
+                  ]
+                },
+                {
+                  "kind": "variant_undecided",
+                  "variant": "town",
+                  "missing": [
+                    {
+                      "field": "town",
+                      "slot": "municipality",
+                      "places": [
+                        {
+                          "document_type": "municipality-register"
+                        }
+                      ],
+                      "stated_in_part": []
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "waiting": [
     {
       "row": "6894-10",
       "item": 6,

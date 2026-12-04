@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod gap_codes;
+
 use crate::definition::{
     parse_max_age, Action, Condition, FactField, OperationType, ProducedClass, Quantifier,
     Requirement, Rule, RuleStatus, StepRef, StepType, Term, TypeRequirement,
@@ -55,6 +57,9 @@ pub(crate) enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
     },
+    Variant {
+        variant: String,
+    },
     /// A dated statement by `producer` that a status word holds, about the operation or about
     /// `identity`; with `check`, a result of that check (ADR-222 A3.1).
     Observation {
@@ -86,6 +91,7 @@ impl Payload {
             Self::Binding { .. } => "binding",
             Self::Fact { .. } => "fact",
             Self::Act { .. } => "act",
+            Self::Variant { .. } => "variant",
             Self::Observation { .. } => "observation",
             Self::Document { .. } => "document",
         }
@@ -334,6 +340,7 @@ impl State {
                         voided_by: None,
                     });
                 }
+                Payload::Variant { .. } => {}
                 Payload::Observation {
                     word,
                     identity,
@@ -451,6 +458,7 @@ struct Evaluated<'a> {
     state: State,
     evals: HashMap<String, StepEval>,
     rules_by_step: HashMap<&'a str, Vec<(usize, &'a Rule)>>,
+    selection: variants::Selection,
 }
 
 /// What a term is about: the operation, an identity bound in a slot, or a slot nothing is
@@ -905,17 +913,22 @@ fn sought_field<'a>(step: &'a StepRef, need: &'a Requirement) -> (&'a str, Optio
 /// The item kind `missing_item` writes and `missing_sought` reads.
 const INPUT_MISSING: &str = "input_missing";
 
-/// Every (field, slot) an evaluated frontier finds missing, read from the `input_missing`
-/// entries of its top-level `items`, in name order. Places are read only by `missing_item`,
-/// which writes them into those entries' `places` and `stated_in_part`, so a view evaluated
-/// without places names exactly the inputs whose places are worth reading. Objects nested in an
-/// item (an identity, a supplier) and the `groups` copies are not read.
+/// Fields missing from inputs and the first undecided variant, in name order. Only those
+/// entries seek places; unrelated nested objects and the `groups` copies are not read.
 pub(crate) fn missing_sought(view: &Value) -> BTreeSet<(String, Option<String>)> {
     view["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| item["kind"] == INPUT_MISSING)
+        .flat_map(|item| {
+            if item["kind"] == INPUT_MISSING {
+                vec![item]
+            } else if item["kind"] == "variant_undecided" {
+                item["missing"].as_array().into_iter().flatten().collect()
+            } else {
+                Vec::new()
+            }
+        })
         .filter_map(|item| {
             let field = item["field"].as_str()?;
             let slot = item["slot"].as_str().map(str::to_owned);
@@ -1185,144 +1198,32 @@ fn evaluate_steps<'a>(
         }
     }
     let mut evals: HashMap<String, StepEval> = HashMap::new();
+    let selection = variants::select(
+        definition,
+        step_types,
+        &state,
+        records,
+        &rules_by_step,
+        &order,
+    )?;
     for name in &order {
-        let step = definition
-            .steps
-            .iter()
-            .find(|step| &step.name == name)
-            .ok_or_else(|| format!("step {name} is missing from its type"))?;
-        let step_type = step_types
-            .get(name)
-            .ok_or_else(|| format!("step type for {name} is missing"))?;
-        let slot = definition
-            .slot(&step_type.by)
-            .ok_or_else(|| format!("step {name} is by undeclared slot {}", step_type.by))?;
-        let bound = state
-            .bindings
-            .get(&step_type.by)
-            .cloned()
-            .unwrap_or_default();
-        let unbound = bound.is_empty();
-        let identities: Vec<Option<Identity>> = if slot.repeats {
-            bound.into_iter().map(Some).collect()
-        } else {
-            vec![bound.into_iter().next()]
-        };
-        let rules = rules_by_step
-            .get(name.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let has_activate = rules
-            .iter()
-            .any(|(_, rule)| rule.action == Action::Activate);
-        let context = Context {
-            state: &state,
-            evals: &evals,
-            definition,
-            step_types,
-        };
-        let units: Vec<Unit> = identities
-            .into_iter()
-            .map(|identity| {
-                let fires = |rule: &Rule| {
-                    context.firing_alternative(rule, &step_type.by, identity.as_ref())
-                };
-                let skipped = rules
-                    .iter()
-                    .filter(|(_, rule)| rule.action == Action::Skip)
-                    .find_map(|(index, rule)| fires(rule).map(|alternative| (*index, alternative)));
-                let (asked, activation) = if let Some((rule, alternative)) = skipped {
-                    (Asked::Skipped { rule, alternative }, None)
-                } else if !has_activate {
-                    (Asked::Yes, None)
-                } else if let Some((rule, alternative)) = rules
-                    .iter()
-                    .filter(|(_, rule)| rule.action == Action::Activate)
-                    .find_map(|(_, rule)| fires(rule).map(|alternative| (*rule, alternative)))
-                {
-                    (
-                        Asked::Yes,
-                        Some(context.rule_evidence(
-                            rule,
-                            alternative,
-                            &step_type.by,
-                            identity.as_ref(),
-                        )),
-                    )
-                } else {
-                    (Asked::NotActivated, None)
-                };
-                let reference = identity.as_ref().map(Identity::reference);
-                let act = state
-                    .unit_act(name, reference.as_deref(), slot.repeats)
-                    .map(|act| act.sequence);
-                Unit {
-                    identity,
-                    asked,
-                    act,
-                    activation,
-                }
-            })
-            .collect();
-        let asked: Vec<&Unit> = units
-            .iter()
-            .filter(|unit| unit.asked == Asked::Yes)
-            .collect();
-        let is_done = match step_type.quantifier {
-            Some(Quantifier::AllOf) => {
-                !asked.is_empty() && asked.iter().all(|unit| unit.act.is_some())
-            }
-            Some(Quantifier::AtLeastOne) | None => asked.iter().any(|unit| unit.act.is_some()),
-        };
-        // Derived predecessors (ADR-222 A2.3) hold a step back as `after` does, and a
-        // bypassed one passes its own predecessors on in the same way.
-        let mut effective_after: Vec<String> = Vec::new();
-        for after in step.after.iter().chain(step.derived_after.iter()) {
-            let Some(prior) = evals.get(after) else {
-                return Err(format!("step {name} comes after unplaced step {after}"));
-            };
-            let inherited: Vec<String> = if prior.status == Status::Bypassed {
-                prior.effective_after.clone()
-            } else {
-                vec![after.clone()]
-            };
-            for name in inherited {
-                if !effective_after.contains(&name) {
-                    effective_after.push(name);
-                }
-            }
+        if selection.asks(name) {
+            steps::evaluate_step(
+                definition,
+                step_types,
+                &state,
+                &rules_by_step,
+                &mut evals,
+                name,
+                &selection,
+            )?;
         }
-        let ready = effective_after.iter().all(|after| {
-            evals
-                .get(after)
-                .is_some_and(|prior| prior.status == Status::Done)
-        });
-        let optional_unbound = unbound && !slot.required && !is_done;
-        let status = if is_done {
-            Status::Done
-        } else if optional_unbound || (!units.is_empty() && asked.is_empty()) {
-            Status::Bypassed
-        } else if unbound {
-            Status::Held
-        } else if ready {
-            Status::Owed
-        } else {
-            Status::Blocked
-        };
-        evals.insert(
-            name.clone(),
-            StepEval {
-                status,
-                units,
-                effective_after,
-                optional_unbound,
-            },
-        );
     }
     Ok(Evaluated {
         state,
         evals,
         rules_by_step,
+        selection,
     })
 }
 
@@ -2360,6 +2261,7 @@ pub(crate) fn evaluate(
         state,
         evals,
         rules_by_step,
+        selection,
     } = evaluate_steps(definition, step_types, records)?;
     // A requiring line that A12.4 leaves out is neither met nor missing (A12.5): every read of
     // requiring lines below sees only the lines asked.
@@ -2520,7 +2422,7 @@ pub(crate) fn evaluate(
                 None => held.push((step_type.by.clone(), vec![step.name.clone()])),
             },
             Status::Owed | Status::Blocked => {
-                let waits_on: Vec<Value> = eval
+                let mut waits_on: Vec<Value> = eval
                     .effective_after
                     .iter()
                     .filter(|after| {
@@ -2530,6 +2432,15 @@ pub(crate) fn evaluate(
                     })
                     .map(|after| json!({"step": after, "suppliers": suppliers_of(after)}))
                     .collect();
+                if eval
+                    .effective_after
+                    .iter()
+                    .any(|after| !selection.asks(after))
+                {
+                    if let Some(wait) = selection.wait(&opener) {
+                        waits_on.push(wait);
+                    }
+                }
                 let unmet = document_holds.get(&step.name);
                 let mut inputs_missing = false;
                 for (unit, block) in pending {
@@ -2620,6 +2531,9 @@ pub(crate) fn evaluate(
     }
     // Requirement items are given whether or not the outcome is done (A3.2).
     items.extend(requirements.into_iter().flat_map(|(_, items)| items));
+    items.extend(selection.item(places, &opener));
+
+    let uncoded = gap_codes::annotate(definition, step_types, &mut items);
 
     let group_key = |supplier: &Value| -> Value {
         match group_by {
@@ -2685,12 +2599,18 @@ pub(crate) fn evaluate(
         ]),
         "steps": steps_view,
     });
+    if let Some(uncoded) = uncoded {
+        view["uncoded"] = json!(uncoded);
+    }
     if !definition.conditions.is_empty() {
         view["conditions"] = json!(definition
             .conditions
             .iter()
             .map(|condition| context.condition_view(condition))
             .collect::<Vec<_>>());
+    }
+    if !definition.variants.is_empty() {
+        view["variant"] = selection.view();
     }
     Ok(view)
 }
@@ -2714,7 +2634,12 @@ pub(crate) fn check_operation(
     if ordered.is_empty() {
         return Ok(Vec::new());
     }
-    let Evaluated { state, evals, .. } = evaluate_steps(definition, step_types, records)?;
+    let Evaluated {
+        state,
+        evals,
+        selection,
+        ..
+    } = evaluate_steps(definition, step_types, records)?;
     let place: HashMap<i64, usize> = records
         .iter()
         .enumerate()
@@ -2740,6 +2665,9 @@ pub(crate) fn check_operation(
                 continue;
             }
             for step in entry.after.iter().flatten() {
+                if !selection.asks(step) {
+                    continue;
+                }
                 let (Some(eval), Some(step_type)) = (evals.get(step), step_types.get(step)) else {
                     return Err(format!("step {step} is missing from its type"));
                 };
@@ -2807,3 +2735,9 @@ mod missing_sought_tests;
 #[cfg(test)]
 #[path = "frontier_reply_shape_tests.rs"]
 mod reply_shape_tests;
+
+#[cfg(test)]
+#[path = "gap_codes_tests.rs"]
+mod gap_codes_tests;
+mod steps;
+mod variants;
