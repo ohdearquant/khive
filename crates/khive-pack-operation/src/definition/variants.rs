@@ -27,7 +27,7 @@ pub(super) fn compile_variants(
     facts: Option<&[FactField]>,
 ) -> Result<Vec<Variant>, Refusal> {
     let mut seen = BTreeSet::new();
-    inputs
+    let variants = inputs
         .iter()
         .map(|input| {
             check_name("variant", &input.name)?;
@@ -68,7 +68,40 @@ pub(super) fn compile_variants(
             }
             Ok(Variant { name: input.name.clone(), when, steps: input.steps.clone() })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    refuse_selectors_reading_variant_steps(scope, &variants)?;
+    Ok(variants)
+}
+
+/// A step some variant names counts only once a variant naming it is selected, and a
+/// selector is read only while none is, so a selector term on such a step never reads a
+/// counted act (ADR-222 A16).
+fn refuse_selectors_reading_variant_steps(
+    scope: &Scope<'_>,
+    variants: &[Variant],
+) -> Result<(), Refusal> {
+    let variant_steps: BTreeSet<&str> = variants
+        .iter()
+        .flat_map(|variant| variant.steps.iter().map(String::as_str))
+        .collect();
+    for variant in variants {
+        for term in condition_leaves(&variant.when, |name| scope.conditions.get(name).copied()) {
+            let Term::Step(step) = term else {
+                continue;
+            };
+            if variant_steps.contains(step.name.as_str()) {
+                let reads = if step.done { "done" } else { "not done" };
+                return Err(Refusal::new(
+                    "selector_reads_variant_step",
+                    format!(
+                        "{}: variant {} reads step {} {reads}, and step {} belongs to a variant, so it is never done while a selector is read",
+                        scope.type_id, variant.name, step.name, step.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

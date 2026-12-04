@@ -355,13 +355,17 @@ replaying token is a third kind, held by whoever a deployment trusts to measure.
 A stated limit: what the runtime gives a token today. A call that names no namespace writes to
 `local` and reads `local`, the namespaces configured as visible to the caller and the actor's own
 namespace. A call that names a namespace gets a token for that one namespace, for reading and for
-writing, with nothing visible beside it. So the pack publishes types with the type namespace named,
-and opens and records operations with no namespace named, by a caller whose visible set includes the
-type namespace. A caller that names the type namespace reads no operation at all: `frontier` and
-`record` refuse the operation as not found, which is how #6892 section 4.9 row 13 is tested. The
-replaying token above, which writes the type namespace and reads operation namespaces, is not one
-the runtime can issue today, so `operation.replay` waits on a runtime change that lets one token
-write one namespace and read others; its pull request names that change.
+writing, with nothing visible beside it, unless ADR-007 declares the verb. `operation.open` and
+`operation.record` are declared: called with a namespace named, each writes only that namespace and
+reads the caller's default read set beside it. So the pack publishes types with the type namespace
+named, and opens and records operations by a caller whose read set includes the type namespace,
+with no namespace named or with the operation's own namespace named. A `record` that names one
+namespace for an operation found in another namespace of the read set is refused as
+`operation_not_in_write_namespace`, and nothing is written. `frontier`, `check` and `bind` are not
+declared: a caller that names the type namespace reads no operation through them, and they refuse
+the operation as not found, which is how #6892 section 4.9 row 13 is tested. The replaying token
+above, which writes the type namespace and reads operation namespaces, is the same shape, so
+`operation.replay` is declared under ADR-007 in its own pull request.
 
 ### 11. Contract projection and approval by part
 
@@ -3218,8 +3222,10 @@ columns are null (section 9), and `version` and `type_namespace` are refused bes
 applies to the operation and to every binding given with it. Without it, the recorded time is used,
 as for every record.
 
-`open` takes `goals`, a list of terms from the namespace's goal list (A15.2). A goal not in the list
-is refused with `unknown_goal`. A later `goal` item (A15.3) adds a goal; nothing removes one.
+`open` takes `goals`, a list of terms from the goal list of the namespace the operation is written
+in (A15.2). A goal not in that list is refused with `unknown_goal`, naming the goal, and a namespace
+with no goal list refuses every goal that way. A later `goal` item (A15.3) adds a goal; nothing
+removes one.
 
 ### A15.2 Two namespace lists: goals and words
 
@@ -3470,3 +3476,27 @@ The namespace refusal of #7238 and the ADR-007 declaration for `open` and `recor
 step 1. `propose` is declared in step 4's pull request and `approve` in step 5's (A15.6, A15.7).
 Neither step merges before ADR-007's qualification is accepted, so no verb that writes one
 namespace and reads another reaches a release without it.
+
+## Amendment 16 (2026-12-04): a variant's selector does not read a variant's step
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+A5.2 reads the selectors while no variant is selected, and an act on a step outside the selected
+variant counts only once a variant naming that step is selected. A step that some variant names is
+therefore never done while a selector reads it: a term "step S done" fails on every operation and
+"step S not done" holds on every one. A variant whose `when` reads such a step can be selected only
+by a `variant` record, and the person who defined it learns that at the frontier. A later `variant`
+record replaces an earlier one and nothing returns selection to the selectors, so no history makes
+such a term read a counted act.
+
+`define` refuses a variant whose `when` reads, directly or through a named condition (A5.1),
+whether a step that any variant of the type names is done, with `selector_reads_variant_step`,
+naming the variant, the term and the step, and nothing of the document is published. A step that no
+variant names is common and may be read. A type published before this amendment that holds such a
+variant keeps its stored bytes, and its variant is still selected by record alone, as A5.2 reads it.
+
+Acceptance arms: a `when` reading its own variant's step done, one reading another variant's step
+done, one reading a variant step not done, and one reaching a variant step through a named
+condition are each refused with `selector_reads_variant_step` naming the variant, the term and the
+step, with nothing published; a `when` reading a common step done is accepted (control), and the
+frontier selects that variant once the common step's act is recorded.
