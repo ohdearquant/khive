@@ -2313,6 +2313,11 @@ content. Each file holds one definition as a JSON object, and its path says whic
 - `source_order/<version>.json`: one version of the namespace's source order.
 - `slot_decisions/<decision_id>.json`: one slot decision, kept beside the type it names (A10.2).
 
+The fourth fixture part in A10.6, `forms.json`, sits beside `bundle/`, not inside it. Its
+documents go to `forms.load` before `operation.define`; they are not operation definitions. These
+four bundle path kinds remain the complete set. `forms.json` is not an additional bundle path and
+is not part of `operation.export` or the bundle's atomic publication.
+
 `<id>` is the definition's id with every byte outside `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` written as
 `%XX` in upper-case hexadecimal, and `<version>` is the version in decimal with no leading zero. A
 path of any other form, a path given twice, and a file whose `id`, `version` or `decision_id`
@@ -2497,29 +2502,55 @@ stores. That is #6892 section 4.9 row 15.
 This serves #6894 row 14, "the shipped fixtures pass against the pack", and replaces section 13's
 second paragraph.
 
-A shipped fixture is a directory `crates/khive-pack-operation/fixtures/<name>/` holding three things:
+A shipped fixture is a directory `crates/khive-pack-operation/fixtures/<name>/` holding four things:
 
+- `forms.json`: an ordered JSON array of the ordinary Forms document objects that this fixture
+  needs. Each entry is the `document` argument of one existing `forms.load` call. A fixture that
+  needs no Forms data carries `[]`. Every fixture owns this file; there is no shared Forms file,
+  implicit preload from another fixture, or preexisting-store dependency;
 - `bundle/`: the fixture's definitions, one file each, at the paths A10.1 names;
 - `records.json`: one records document (A10.5) holding the fixture's operations;
 - `cases.json`: a list of cases, each an operation id from `records.json`, an as-of time, and the
   frontier expected as of that time, read on observed time, which is `frontier`'s default basis.
 
-A caller runs a fixture against a stand-in of its own through the calls #6894 section 3.2 names.
-Load is `define` with the bundle. Record is `open` for each operation of `records.json`, in document
-order, with its type, version and parent, then `record` with that operation's records in sequence
-order, each as an item (A10.5) carrying its observed time; the caller keeps a map from the
-document's operation ids to the ids `open` returns. Frontier is `frontier` for each case, as of its
-time. A case gives the same frontier this way as after `import_records`: on the observed basis
-`frontier` reads each record's observed time, which the item carries, and no recorded time.
+A caller runs a fixture against a stand-in of its own through the calls #6894 section 3.2 names,
+after one Forms preload phase on that fresh store. In file order, call
+`forms.load(document=entry)` once for each entry of that fixture's `forms.json`, before any
+`define`. A refused preload fails the fixture; the runner does not continue to `define`. This is
+one existing call per Forms document, not a new batch form of `forms.load`. The crate README
+states this order, the fixture-local ownership of `forms.json`, and the need for Forms support.
+
+Load is then `define` with the bundle. Record is `open` for each operation of `records.json`, in
+document order, with its type, version and parent, using that operation's `opened_by` as the
+calling actor, then `record` with that operation's records in sequence order, each as an item
+(A10.5) carrying its observed time. The caller keeps `openmap`, from the document's operation ids
+to the ids `open` returns, and maps a non-null parent through it when opening a child. Frontier is
+`frontier` for each case, as of its time. A case gives the same frontier this way as after
+`import_records`, under the comparison below: on the observed basis `frontier` reads each
+record's observed time, which the item carries, and no recorded time.
 `record` stamps `recorded_at` at the call, so a case read on the recorded basis could not be
 reproduced this way, and no shipped case is read on it.
+
+For comparison on the open/record path, map the actual frontier's top-level `operation_id` and
+non-null `parent` back through the inverse of `openmap`, so they name the document's operations;
+an unmapped id fails the case. On the import path these ids already name the document's
+operations. Remove only the top-level `opened_at` and `recorded_at` from both the actual and
+expected frontier: `open` stamps those times on the open/record path. Compare every other member
+and value, including `namespace`, the whole `type`, `opened_by`, `as_of`, `basis`,
+`records_applied`, `source_order`, `form_revisions` and the frontier items. Do not remove the
+whole header, recursively strip timestamps or ignore unknown members. These header fields are
+the ones emitted by `crates/khive-pack-operation/src/pack.rs:2226–2239` at
+`5c3fac4332042f75f4d8bf63581f173e7b4c8ad6`; the following response members remain compared too.
+This normalization applies only to case-frontier comparison, not to the exact records-document
+round trip.
 
 The fourth call, replay against expected cases, is withdrawn by Amendment 1 (A1.7), and #6894 row 12
 is not built. `cases.json` is read by `frontier` alone. `replay` over histories is build item 8 and
 waits on the token change of section 10; 12c does not depend on it. A stand-in therefore implements
-`define`, `open`, `record` and `frontier`. One that also implements `import_records` and
-`export_records` can run the shorter path: `define`, `import_records`, `frontier` for each case,
-and `export_records` of the same operations, which returns a document equal to `records.json`.
+`forms.load`, `define`, `open`, `record` and `frontier`. One that also implements `import_records`
+and `export_records` can run the shorter path: the same fixture-local Forms preload on a separate
+fresh store, `define`, `import_records`, `frontier` for each case, and `export_records` of the same
+operations, which returns a document equal to `records.json`.
 
 The pack ships five: the #6893
 section 4 fixture, the three domains of #6892 section 4.8, and the permit example of #6894. A case
@@ -2529,10 +2560,11 @@ that checks a refusal, or a verb other than `frontier`, stays in the pack's own 
 The directory sits in the crate, and the crate's published package carries every file under its
 directory (it names no `include` or `exclude`), so the fixtures ship in the published crate and in
 the source tree of every release tag. A test in the pack runs every directory under `fixtures/`
-both ways, each on a fresh store: through `define`, `open`, `record` and `frontier`, and through
-`define`, `import_records`, `frontier` and `export_records`. It fails on any case whose frontier
-differs on either path, on a record that `record` refuses, on a records document that does not
-come back equal, on a directory missing one of its three parts, and when `fixtures/` holds fewer
+both ways, each on a fresh store after loading only that fixture's `forms.json`: through `define`,
+`open`, `record` and `frontier`, and through `define`, `import_records`, `frontier` and
+`export_records`. It fails on any Forms preload refusal, on any case whose frontier differs under
+the stated comparison on either path, on a record that `record` refuses, on a records document
+that does not come back equal, on a directory missing one of its four parts, and when `fixtures/` holds fewer
 than the five fixtures named here. Because every record also passes through `record`, a
 `records.json` cannot hold a record `record` would refuse, which `import_records` alone does not
 check (A10.5).
@@ -2604,12 +2636,20 @@ order moves item 12 ahead of items 6 to 11:
     `operation.import_records` naming the importing actor, and the imported operation keeps the
     document's `opened_by`.
 - 12c: A10.6. Arms:
-  - #6894 row 14. Every shipped fixture passes both ways: through `define`, `open`, `record` and
-    `frontier`, and through `define`, `import_records`, `frontier` and `export_records`.
+  - #6894 row 14. Every shipped fixture passes both ways on separate fresh stores after its own
+    `forms.json` preload: through `define`, `open`, `record` and `frontier`, and through `define`,
+    `import_records`, `frontier` and `export_records`. No shared file or prior fixture supplies
+    Forms vocabulary. The building-permit and permit examples reach `define` with the fields
+    their definitions name already loaded, rather than refusing `unknown_field` and then
+    reaching `open` with no published type.
   - A control on a copy of one fixture whose `records.json` holds a record `record` refuses fails
     on the record path while the import path passes it.
   - A control on a copy of one fixture with one expected frontier changed fails its case, and a
-    copy missing `cases.json` fails as incomplete.
+    copy missing any of `forms.json`, `bundle/`, `records.json` or `cases.json` fails as incomplete.
+  - The open/record path opens as the document's actor and uses `openmap` for `operation_id` and
+    parent comparison. A control changing expected `namespace`, `type`, `opened_by` or `as_of`
+    fails its case. Only top-level `opened_at` and `recorded_at` are excluded; the records-document
+    round trip still compares every field.
 
 12b landed first, with step 2 of A15.12, ahead of 12a and 12c, and `export_records` joined both
 lists then. With no bundle yet, its round trip defines the same type with `document` in the second
@@ -3251,9 +3291,8 @@ no kind and adds none. Each section lands as its own pull request before 0.25.0.
 
 ## Amendment 15 (2026-12-04): work recorded with no type, counted, proposed and read against a type
 
-**Status**: Accepted 2026-12-04 (#7242). It does not change the status of the base ADR. A15.11 and
-the `check` clause of A15.3 stand as written here until their amended text lands; that text then
-replaces them.
+**Status**: Accepted 2026-12-04 (#7242). It does not change the status of the base ADR. The `check`
+clause of A15.3 stands as written here until its amended text lands; that text then replaces it.
 
 Serves #7239 and #7234 to #7237. Section 9 decides operations with no type, their traces and the
 typing record, and the build order places them at item 10, after approvals, replay and proposals.
