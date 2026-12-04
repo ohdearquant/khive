@@ -351,6 +351,19 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
             json!({"goals": [" "]}),
             "goals[0] must be a non-empty string",
         ),
+        (
+            json!({"goals": (0..65).map(|n| format!("g{n}")).collect::<Vec<_>>()}),
+            "too_many_goals",
+        ),
+        (
+            json!({"goals": vec!["zoning permit"; 65]}),
+            "was given 65 goals; one open names at most 64",
+        ),
+        // At the bound the goals are read against the list.
+        (
+            json!({"goals": (0..64).map(|n| format!("g{n}")).collect::<Vec<_>>()}),
+            "unknown_goal",
+        ),
     ] {
         let refused = store.open(params.clone()).await.expect_err("refused");
         assert!(refused.contains(expected), "{params}: {refused}");

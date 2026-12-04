@@ -89,7 +89,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
             param("bindings", "object", false, "Slot name to an identity {kind, key, label?, entity_id?}, or to a list of them for a repeating slot. Not taken yet on an operation opened with no type (kind_not_available)."),
             param("parent", "string", false, "An operation in the caller's namespace this one is part of."),
             param("observed_at", "string", false, "RFC 3339 time the operation was opened, as the caller states it; it applies to the operation and to every binding and goal given with it. Default the time it is recorded."),
-            param("goals", "array of string", false, "Terms of the goal list of the namespace the operation is written in, each recorded as a goal of the operation; a term not in that list, or any goal where the namespace publishes no goal list, is refused as unknown_goal."),
+            param("goals", "array of string", false, "Terms of the goal list of the namespace the operation is written in, each recorded as a goal of the operation; a term not in that list, or any goal where the namespace publishes no goal list, is refused as unknown_goal. One open names at most 64 goals; more are refused as too_many_goals."),
         ],
     },
     HandlerDef {
@@ -107,7 +107,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, a fact's value at most 8192 bytes as JSON, and an observation's about at most 64 record keys of at most 512 bytes each (about_too_large); a call over any limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. An act there gives act_type and one of by, a slot bound on the operation (act_slot_unbound), and role, a loaded role, and may name the document it was done on by document, the key of a document record of the operation (unknown_record), or by document_type, a loaded type; it is placed on no step, and step there is invalid input, as are variants and checks. A binding on a typed operation takes no role or qualifier, and an observation there no about. On a typed operation an act gives step, or act_type with one of by and role: it is placed on every step of the type, and of its resolved variant or of no variant while that is undecided, whose step type's act is act_type and whose by is that slot or a slot carrying that role, leaving out any step an active activate rule conditions; when every such step has one it is refused as act_ambiguous, when none fits as act_unplaced, and each placed step must take the act as an act naming it would be taken. The act's entry in recorded names the steps it was placed on; a replay names those of the first write and places nothing again. Placement reads the records the operation holds before the write; when a record is written to the operation between that read and the write, the call is refused as act_placement_stale and writes nothing, and the same call made again places on what the operation then holds. Items that carry change carry the same one in one call, and it is kept on each record.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, a fact's value at most 8192 bytes as JSON, and an observation's about at most 64 record keys of at most 512 bytes each (about_too_large); a call over any limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. An act there gives act_type and one of by, a slot bound on the operation (act_slot_unbound), and role, a loaded role, and may name the document it was done on by document, the key of a document record of the operation (unknown_record), or by document_type, a loaded type; it is placed on no step, and step there is invalid input, as are variants and checks. A binding on a typed operation takes no role or qualifier, and an observation there no about. On a typed operation an act gives step, or act_type with one of by and role: it is placed on every step of the type, and of its resolved variant or of no variant while that is undecided, whose step type's act is act_type and whose by is that slot or a slot carrying that role, leaving out any step an active activate rule conditions; when every such step has one it is refused as act_ambiguous, when none fits as act_unplaced, and each placed step must take the act as an act naming it would be taken. The act's entry in recorded names the steps it was placed on; a replay names those of the first write and places nothing again. Placement reads the records the operation holds before the write; when a record is written to the operation between that read and the write, the call is refused as act_placement_stale and writes nothing, and the same call made again places on what the operation then holds. On a type that declares variants, a call carrying an act given by act type carries no other new record but goals, since a record of the same call could select the variant the act is placed by (act_placement_mixed): record those first. Items that carry change carry the same one in one call, and it is kept on each record.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -525,7 +525,11 @@ struct Pinned {
     definition: OperationType,
 }
 
-/// The `goals` of an `open`: a list of non-empty strings, each kept once in the order given.
+/// The most goals one `open` names.
+const MAX_OPEN_GOALS: usize = 64;
+
+/// The `goals` of an `open`: at most [`MAX_OPEN_GOALS`] non-empty strings, each kept once in the
+/// order given.
 fn read_goals(params: &Params) -> Result<Vec<String>, RuntimeError> {
     let Some(given) = params.opt_value("goals") else {
         return Ok(Vec::new());
@@ -533,6 +537,15 @@ fn read_goals(params: &Params) -> Result<Vec<String>, RuntimeError> {
     let Some(items) = given.as_array() else {
         return Err(params.invalid("goals must be an array of strings"));
     };
+    if items.len() > MAX_OPEN_GOALS {
+        return Err(params.refused(Refusal::new(
+            "too_many_goals",
+            format!(
+                "operation.open was given {} goals; one open names at most {MAX_OPEN_GOALS}",
+                items.len()
+            ),
+        )));
+    }
     let mut goals: Vec<String> = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let Some(goal) = item.as_str().filter(|goal| !goal.trim().is_empty()) else {
@@ -1277,6 +1290,41 @@ impl OperationPack {
         };
         drop(reader);
         let applied = self.applied(loaded, None, false).await?;
+        // On a type that declares variants, placement reads the variant the operation's records
+        // select, and the records of this call are not among them: a pin, a fact, a check
+        // result, a binding or an act of the same call could select another. A type with no
+        // variants places by its steps alone. An item the operation already holds was read.
+        if !loaded.definition.variants.is_empty() {
+            let fresh: Vec<&Prepared> = prepared
+                .iter()
+                .filter(|item| !applied.iter().any(|record| record.key == item.key))
+                .collect();
+            let act = fresh.iter().find(|item| {
+                matches!(
+                    &item.payload,
+                    Payload::Act {
+                        placed: Some(_),
+                        ..
+                    }
+                )
+            });
+            if let Some(act) = act {
+                if let Some(other) = fresh.iter().find(|item| {
+                    item.key != act.key && !matches!(&item.payload, Payload::Goal { .. })
+                }) {
+                    return Err(params.refused(Refusal::new(
+                        "act_placement_mixed",
+                        format!(
+                            "{}: an act given by act type is placed on the records the operation already holds, and {} declares variants those records select; {} ({}) is new in this call: record it first, then the act",
+                            act.key,
+                            loaded.definition.id,
+                            other.key,
+                            other.payload.kind()
+                        ),
+                    )));
+                }
+            }
+        }
         let mut placed_any = false;
         for item in prepared.iter_mut() {
             let Payload::Act {

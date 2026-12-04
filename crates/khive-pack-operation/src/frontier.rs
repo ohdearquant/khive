@@ -109,8 +109,9 @@ pub(crate) enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issued_on: Option<String>,
         /// The form of its type the document was made on, and that form's revision, as the
-        /// caller states them (ADR-222 A15.3). Every read of the operation reads the type of a
-        /// document that names its form through that form alone.
+        /// caller states them (ADR-222 A15.3). Where every document record of a type names a
+        /// form, reads of the operation take that type through the named forms alone; one record
+        /// of the type with no form reads every form again.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

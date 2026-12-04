@@ -198,6 +198,61 @@ async fn an_act_by_act_type_is_placed_on_every_fitting_step_and_replays_its_plac
     assert!(error.to_string().contains("caller_key_conflict"), "{error}");
 }
 
+/// A3.6 on a type with variants: placement reads the records the operation already holds, so a
+/// call carrying an act by act type beside another new record is refused by name with nothing
+/// written, in either order; an item the operation already holds rides along, and placement
+/// reads it.
+#[tokio::test]
+async fn an_act_by_act_type_rides_with_no_other_new_record_on_a_type_with_variants() {
+    let store = Store::new();
+    let operation = store.opened().await;
+    let before = store.frontier(&operation, D3).await["records_applied"]
+        .as_u64()
+        .expect("records_applied");
+    let town =
+        json!({"kind": "fact", "key": "town", "field": "town", "value": "A", "observed_at": D1});
+    let pin = json!({"kind": "variant", "key": "pin", "variant": "county", "observed_at": D1});
+    let review = by_type("r1", "review", json!({"by": "office"}));
+    for (other, key) in [
+        (town.clone(), "town"),
+        (pin, "pin"),
+        (by_type("s1", "stamp", json!({"by": "office"})), "s1"),
+    ] {
+        for items in [
+            json!([other.clone(), review.clone()]),
+            json!([review.clone(), other.clone()]),
+        ] {
+            let error = store.record(&operation, items.clone()).await.unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("act_placement_mixed")
+                    && message.contains(key)
+                    && message.contains("r1"),
+                "{items}: {error}"
+            );
+        }
+    }
+    assert_eq!(
+        store.frontier(&operation, D3).await["records_applied"],
+        json!(before)
+    );
+
+    store
+        .record(&operation, json!([town.clone()]))
+        .await
+        .unwrap();
+    let recorded = store
+        .record(&operation, json!([town, review]))
+        .await
+        .unwrap();
+    assert_eq!(recorded["recorded"][0]["replayed"], true, "{recorded}");
+    assert_eq!(
+        recorded["recorded"][1]["steps"],
+        json!(["local"]),
+        "{recorded}"
+    );
+}
+
 /// A3.6: the steps considered are the type's and its resolved variant's, or those common to
 /// every variant while it is undecided; a step an activate rule conditions is never chosen; an
 /// act that fits nothing, or names a slot the type lacks, is refused with nothing written. A
