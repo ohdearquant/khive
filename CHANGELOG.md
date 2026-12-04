@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retain acts for later selections (#6894).
 - Operation step inputs and requirements accept gap codes with a responsible party; frontiers attach
   matching codes and count uncoded gaps while preserving replies for types without codes (#6894).
+- `operation.define` refuses a variant whose `when` reads, directly or through a named condition,
+  whether a step that any variant names is done, with `selector_reads_variant_step` naming the
+  variant, the term and the step. Such a selector can never read a counted act. A type published
+  before keeps its stored bytes, and its variant is still selected by record alone.
 - `KhiveRuntime::vector_model_metadata` resolves a registered engine's canonical storage
   identity and effective vector width without opening its index or loading model weights (#6680).
 - `memory.recall` reports `limit_truncated` on successful object responses. Pass

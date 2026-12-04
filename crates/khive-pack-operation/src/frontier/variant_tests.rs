@@ -170,19 +170,36 @@ fn failing_takes_precedence_over_missing_and_none_preserves_requirements() {
 
 #[test]
 fn a_recorded_variant_step_cannot_select_itself_but_a_pin_makes_its_act_count() {
+    // define now refuses this selector (ADR-222 A16); a type stored before keeps it, and its
+    // variant is selected by record alone.
     let mut source = source();
-    source["variants"] =
-        json!([{"name":"town","when":[{"step":{"name":"local","done":true}}],"steps":["local"]}]);
+    source["variants"] = json!([{"name":"town","when":[],"steps":["local"]}]);
+    let (mut definition, steps) = compiled(source);
+    definition.variants[0].when =
+        serde_json::from_value(json!([{"step":{"name":"local","done":true}}])).unwrap();
+    let frontier = |records: &[Applied]| {
+        evaluate(
+            &definition,
+            &steps,
+            &Places::new(),
+            &Requiring::default(),
+            records,
+            "opener",
+            GroupBy::Supplier,
+            100_000_000,
+        )
+        .unwrap()
+    };
     let mut records = bound();
     records.push(record(2, json!({"kind":"act","step":"local"})));
-    let view = frontier(source.clone(), &records, &Places::new());
+    let view = frontier(&records);
     assert_eq!(
         item(&view, "variant_none")["variants"][0]["term"],
         json!({"step":{"name":"local","done":true}})
     );
     assert!(step(&view, "local").is_none());
     records.push(record(3, json!({"kind":"variant","variant":"town"})));
-    let view = frontier(source, &records, &Places::new());
+    let view = frontier(&records);
     assert_eq!(
         view["variant"],
         json!({"name":"town","by":"record","since":crate::pack::format_time(3_000_000),"records":[3]})

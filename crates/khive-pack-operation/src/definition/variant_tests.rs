@@ -79,6 +79,52 @@ fn a_variant_rejects_a_condition_reading_a_repeating_slot() {
 }
 
 #[test]
+fn a_selector_reading_a_variant_step_is_refused_and_a_common_step_is_not() {
+    let refused = |variants: Value, conditions: Option<Value>| {
+        let mut source = source();
+        source["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"regional","by":"municipality"}));
+        source["variants"] = variants;
+        if let Some(conditions) = conditions {
+            source["conditions"] = conditions;
+        }
+        compile(source)
+    };
+    let own =
+        json!([{"name":"town","when":[{"step":{"name":"local","done":true}}],"steps":["local"]}]);
+    let other = json!([
+        {"name":"town","when":[{"step":{"name":"regional","done":true}}],"steps":["local"]},
+        {"name":"county","when":[],"steps":["regional"]}
+    ]);
+    let not_done =
+        json!([{"name":"town","when":[{"step":{"name":"local","done":false}}],"steps":["local"]}]);
+    let through_condition =
+        json!([{"name":"town","when":[{"condition":{"name":"reached"}}],"steps":["local"]}]);
+    let reached = json!([{"name":"reached","holds":[{"step":{"name":"local","done":true}}]}]);
+    for (variants, conditions, step, reads) in [
+        (own, None, "local", "done"),
+        (other, None, "regional", "done"),
+        (not_done, None, "local", "not done"),
+        (through_condition, Some(reached), "local", "done"),
+    ] {
+        let refusal = refused(variants, conditions).unwrap_err();
+        assert_eq!(refusal.code, "selector_reads_variant_step");
+        assert!(
+            refusal
+                .message
+                .contains(&format!("variant town reads step {step} {reads}")),
+            "{}",
+            refusal.message
+        );
+    }
+    let common =
+        json!([{"name":"town","when":[{"step":{"name":"common","done":true}}],"steps":["local"]}]);
+    assert!(refused(common, None).is_ok());
+}
+
+#[test]
 fn variant_facts_obey_the_types_declared_facts() {
     let mut source = source();
     source["facts"] = json!([{"field":"other","slot":"municipality","json_type":"string"}]);
