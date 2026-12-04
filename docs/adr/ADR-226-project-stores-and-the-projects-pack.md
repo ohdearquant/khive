@@ -112,9 +112,11 @@ Three layers, distinguished by a `layer` property set at write time and never ch
 
 Proposals, review events and the event log of all three live in the same file.
 
-The `layer` property is written only by the projects pack, never by a caller: a `layer` key in the properties of a
-`create`, `update`, `propose` or `apply_changeset` under `project` is refused with `invalid_params`. The pack sets it on
-every write path, together with the note lifecycle status the kg handlers already store:
+The `layer` property is written only by the projects pack, never by a caller: a `layer` or `inbox_state` key in the
+properties of a `create`, `update`, `propose` or `apply_changeset` under `project` is refused with `invalid_params`.
+No kg verb takes a note's lifecycle status from a caller: `list` and `search` read it as the `note_status` selector,
+and `update` has no status parameter. The pack sets `layer` on every write path, together with the note lifecycle
+status the kg handlers already store:
 
 | Write path                                                       | `layer`   | Note lifecycle status |
 | ---------------------------------------------------------------- | --------- | --------------------- |
@@ -156,9 +158,11 @@ at main `22f72f08`, in `crates/khive-pack-git/src`):
 - Cursor checkpoints. Rows of the git pack's own table (`ingest/commit_history.rs` lines 270 and 408), not graph
   records; no kg read returns them.
 
-The one change this record makes to another pack's handlers is on the kg side: `create` gains an internal option, not
-on its verb surface and set only by the projects pack while `projects.digest` runs, that stores the note `archived`.
-The projects pack's registry view stamps `layer` `machine` on each `create` the digest dispatches.
+The changes this record makes to another pack's handlers are two internal options on the kg side, neither on a verb
+surface and both set only by the projects pack. `create` gains one, set while `projects.digest` runs, that stores the
+note `archived`; the projects pack's registry view stamps `layer` `machine` on each `create` the digest dispatches.
+`update` gains one, set only by `projects.triage`, that writes an existing note's lifecycle status `archived` in the
+same write as its properties.
 
 A project store never holds memory, tasks, messages, brain profiles, sessions, knowledge domains or tool grants.
 
@@ -255,15 +259,20 @@ proposal would read as the maintainer's own.
 A request on a binding arrives through the binding ingress:
 
 - The ingress authenticates the calling computer by a per-node credential, resolved by reference at call time as the
-  git write surface resolves its credentials (ADR-220, Context), and revocable per node.
+  git write surface resolves its credentials (ADR-220, Context), and revocable per node. Each credential is registered
+  in the daemon configuration under one node name, and the authenticated node is that name, read on the server; no
+  request or frame field names it. `projects.bind` refuses with `invalid_params` a `node` that names no registered
+  credential.
 - The request carries the binding id and the actor the computer authenticated. The ingress refuses the request when
   the binding is unknown, revoked, expired or of an older registration generation, when the node whose credential
-  authenticated the request is not the binding's `node`, or when the asserted actor is not the binding's actor.
+  authenticated the request is not the binding's `node`, or when the asserted actor is not the binding's actor. Each
+  of these refusals is a permission denial with one reason, `binding refused`, so a caller learns nothing about
+  another node's bindings from the reply; the ingress logs which check failed.
 - An admitted operation runs through `dispatch_as` with that actor as a verified actor. Its project is the binding's:
   an operation naming no project gets the bound project when exactly one is bound, and an operation naming a project
   outside the binding is refused with a scope error. Every name in a `search`'s `projects=[...]` is checked against
-  the binding, and one name outside it refuses the whole operation with that scope error. Any `namespace`, `actor` or
-  `visible_namespaces` in the request is refused, as ADR-137 refuses frame-carried identity.
+  the binding, and one name outside it refuses the whole operation with that scope error. Any `node`, `namespace`,
+  `actor` or `visible_namespaces` in the request is refused, as ADR-137 refuses frame-carried identity.
 - Each parsed operation is checked against the role's verbs before dispatch, on the single, parallel and chain paths
   alike, and a refusal names the role. A memory, comm, gtd or any other verb outside the role is refused.
 
@@ -291,15 +300,20 @@ environment.
 `repo_sha`, `inbox_state`, `issue`, `count`, and a dedup key of `surface` plus the normalised `error`. `error` and
 `command` are note properties and pass the secret gate as every note's properties do
 (`check_note_fields_at`, `crates/khive-runtime/src/operations.rs` line 926): a friction note whose text carries a
-credential shape is refused, and the contributor writes it again with the value masked.
+credential shape is refused, and the contributor writes it again with the value masked. The gate covers the note's
+content, name and every property, and `projects.note` runs it before the dedup lookup, so a write that only raises
+`count` passes it too.
 
 Three fields are kept apart. The note lifecycle status (`active`, `archived`) is the kg column Decision 2 sets, and no
 caller writes it under `project`. `inbox_state` is the pack's own property on every inbox note: on a `friction` note
 `open`, `filed`, `fixed` or `dismissed`, and on an `observation` or `question` note `open`, `answered` or
-`dismissed`. `projects.note` writes `open`. `projects.triage(project, note, inbox_state, issue?, reason)` writes, for
-each kind, only `inbox_state` to one of that kind's values other than `open`, with `issue` and `reason`, and in the
-same write sets the lifecycle status `archived`; on a `filed` friction note it may set `fixed`. Nothing else
-writes either field on an inbox note.
+`dismissed`. `projects.note` writes `open`. `projects.triage(project, note, inbox_state, issue?, reason)` takes an
+inbox note in one of two states. On an open note it writes `inbox_state` to one of that kind's values other than
+`open`, with `issue` and `reason`, and in the same write sets the lifecycle status `archived` (Decision 2's `update`
+option). On a `filed` friction note, already archived, it writes `fixed` or `dismissed` with `reason` and leaves the
+status `archived`. Any other note, and any other target value, is refused with `invalid_params` naming the note's
+`inbox_state`; `fixed`, `dismissed` and `answered` are final. Nothing else writes either field on an inbox note: the
+key refusal of Decision 2 covers `inbox_state`, and no verb surface writes the lifecycle status.
 
 An open inbox note is one whose `layer` is `inbox` and whose lifecycle status is `active`, which is the same set as
 `inbox_state` = `open`, since only `projects.triage` moves either and it moves both. `projects.describe` counts that
@@ -323,7 +337,10 @@ one. A project's open friction list is `list(project="<name>", kind="friction")`
   lock. It reads a dump from the entry's local export directory or from `canonical_repo` at a named commit, never from a
   working tree. `projects.export` records each dump's digest, with the project, the registration generation and the
   time, in the main store. `projects.rebuild` computes the digest of the dump it reads and refuses, naming that
-  digest, a dump whose digest no export of that project recorded, before it builds anything. A dump carries the
+  digest, a dump whose digest is not the latest export that project recorded, before it builds anything. An older
+  recorded export is refused naming the latest's digest and time, so a rebuild cannot bring back a record deleted
+  after the latest export or roll back a review. A rebuild does not change the registration, so its generation and
+  the bindings minted under it stay as they are. A dump carries the
   layers, lifecycle statuses, proposals and review events, so text edited in a repository cannot become curated rows
   or review events. Text committed in a repository is therefore history and a recovery point; editing it in a pull
   request changes nothing in the live store.
@@ -397,7 +414,8 @@ maintainer writes.
   node and revocable, and a binding admits only its own node and its own actor, so a compromised node reaches only the
   bindings minted for that node, whatever binding ids it learns.
 - Until the binding ingress exists, project stores are maintainer-only.
-- The main store gains one `project` entity per registered project and the binding records; it holds no project rows.
+- The main store gains one `project` entity per registered project, the binding records and the export digest records
+  of Decision 6; it holds no project rows.
 - Nothing in this record publishes a project store or its text with a repository.
 
 ## Acceptance
@@ -411,8 +429,10 @@ Each arm names its must-fail control, stated before the run.
    gtd verb are each refused naming the role; a known main-store id that the main channel returns is not found on the
    binding; a request carrying another actor than the binding's is refused; `search` with `projects=[A, B]` under the
    binding for A is refused with the scope error and returns no hit from A; node B presenting node A's binding id and
-   the binding's actor is refused. Node control: drop the node check; node B's request is admitted and the arm goes
-   red. Search control: a string that only one
+   the binding's actor is refused as a permission denial with the same reason as an unknown binding id; a request
+   from node B carrying a `node` field naming A is refused; `projects.bind` naming an unregistered node is refused.
+   Node control: drop the node check; node B's request is admitted and the arm goes red. Search control: a string
+   that only one
    main-store record holds is found by `search` on the main channel and is not found by `search` on the binding. From
    inside the agent's environment a direct open of the main store path and of B's store path fails. Control: answer the
    binding's `search` with the server's main coordinator; the search control finds the main-store record and the arm
@@ -432,7 +452,8 @@ Each arm names its must-fail control, stated before the run.
    and the last part goes red.
 6. Export and rebuild. A store rebuilt from its export equals the original row by row and event by event, ids and
    timestamps included. A dump with one byte changed after export, read from `canonical_repo` at a commit that holds
-   it, is refused naming its digest, and the live store is unchanged. Control: drop one table from the export writer;
+   it, is refused naming its digest, and the live store is unchanged; an earlier recorded export of the same project
+   is refused naming the latest export's digest. Control: drop one table from the export writer;
    the comparison names the table. Digest control: skip the digest check; the edited dump rebuilds and the arm goes
    red.
 7. Public guard. `repo:` on a public entry is refused at load; `local:` inside a working tree, directly or through a
@@ -456,11 +477,14 @@ Each arm names its must-fail control, stated before the run.
 12. Layers. On project A, a default `search` and a default `list` return no machine-layer note and no triaged note;
     with `note_status="any"` they return both;
     `search(project="A", note_status="archived", properties={"layer": "machine"})` returns only `projects.digest`
-    notes, and the same call without `note_status` returns none; a `layer` key in the properties of `create`,
-    `update`, `propose` and `apply_changeset` is refused; a `merge` of a curated entity with an inbox record is
-    refused; `neighbors` of the project anchor returns a digest note, and that row carries `layer` = `machine`.
+    notes, and the same call without `note_status` returns none; a `layer` or `inbox_state` key in the properties of
+    `create`, `update`, `propose` and `apply_changeset` is refused; a `merge` of a curated entity with an inbox record
+    is refused; `neighbors` of the project anchor returns a digest note, and that row carries `layer` = `machine`.
+    Triage: an open friction note triaged `filed` leaves default reads and keeps `inbox_state` `filed`; triaged again
+    to `fixed` it stays archived; a `fixed` note triaged again, and an open note triaged `open`, are each refused.
     Control: drop the archived status from kg `create`'s internal option; the default `search` returns a digest note
-    and the arm goes red.
+    and the arm goes red. Triage control: drop the status write from kg `update`'s internal option; the default
+    `list` returns the triaged note and the arm goes red.
 
 ## Open questions
 
