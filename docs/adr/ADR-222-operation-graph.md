@@ -3015,6 +3015,8 @@ Asked, owed by nobody, counted in the frontier's `lines_not_owed`, with one coun
 - `no_necessity`: a requiring line that the form asks, that has no necessity, and that no
   `document` record of its type meets as of the read.
 
+`no_necessity` also holds an explicit `not_stated`, under [ADR-223 A2.1](ADR-223-forms-document-types.md#a21-f6--explicit-unstated-necessity); its other precedence rules are unchanged.
+
 The two are counted apart because they mean different things: an `optional` line is the form's own
 choice, and a line with no necessity is most often a form whose author left the field out. The
 count tells that author where to look; reloading the form with a necessity changes the line.
@@ -3249,7 +3251,9 @@ no kind and adds none. Each section lands as its own pull request before 0.25.0.
 
 ## Amendment 15 (2026-12-04): work recorded with no type, counted, proposed and read against a type
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-04 (#7242). It does not change the status of the base ADR. A15.11 and
+the `check` clause of A15.3 stand as written here until their amended text lands; that text then
+replaces them.
 
 Serves #7239 and #7234 to #7237. Section 9 decides operations with no type, their traces and the
 typing record, and the build order places them at item 10, after approvals, replay and proposals.
@@ -3504,11 +3508,14 @@ second hop names an issue step on that document type (A8.3, A14.1).
 
 ### A15.11 Places and superseded revisions
 
-`places` (A1.4) lists stating lines only from the revision of each form loaded last. The choice
-is the one `forms.subjects(form)` makes when no revision is named: the greatest stored form
-creation time, with its existing revision-string tie-break. It is not the greatest revision
-label or the newest revision among only the lines that state the field. An idempotent reload
-of an existing revision does not make it current again.
+`places` (A1.4) lists stating lines only from the current revision of each form. The current
+revision of a form is the one with the greatest stored form creation time. Where two revisions of
+the form share that time, the one whose stored revision string is greater in byte-wise comparison
+is current, and a revision with no stored revision string ranks below one that has one. This is
+the revision `forms.subjects(form)` returns when no revision is named. It is not the greatest
+revision label or the newest revision among only the lines that state the field. An idempotent
+reload of an existing revision leaves its stored creation time, and so the current revision,
+unchanged.
 
 Apply the same filter to `stated_in_part`, at every broader-field depth. If the current revision
 omits a field or broader-field stating line, no older line substitutes for it. Other forms'
