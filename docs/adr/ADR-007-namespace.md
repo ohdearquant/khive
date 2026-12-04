@@ -251,10 +251,10 @@ A declared verb called with no namespace named behaves exactly as an undeclared 
 verb that does not declare keeps Rule 3 unchanged when a caller calls it:
 `list(namespace="ns-beta")` returns only `ns-beta`.
 
-The first declared verbs are `operation.open` and `operation.record`. Declaring any other verb is a
-change that names that verb in its own pull request, with the arms below run for it.
-`operation.import_records` (ADR-222 A10.5) is declared that way: it writes the named namespace and
-finds the types its operations pin in the default read set.
+The declared verbs are `operation.open`, `operation.record` and `operation.import_records` (ADR-222
+A10.5), which writes the named namespace and finds the types its operations pin in the default read
+set. Declaring any other verb is a change that names that verb in its own pull request, with the
+arms below run for it.
 
 Arms:
 

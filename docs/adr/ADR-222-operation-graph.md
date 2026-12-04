@@ -2451,11 +2451,11 @@ envelope: the payload with the record's `observed_at_us`, or the payload with nu
 that matches is the flag: a record becomes an item again with `observed_at` only when its digest
 is the stated-time envelope. A record whose digest is the null envelope was stored with the time
 of the call as both times, so its `observed_at_us` must equal its `recorded_at_us`, and one that
-differs is refused with `record_integrity`. A payload carrying `placed` is an act given by act type, and its
-digest is over the payload with `steps` removed, the item as submitted, because placement adds
-the steps after the digest is taken; an act given by `step` is digested as stored. The digest
-therefore does not cover the `steps` of an act given by act type, and a changed `steps` there
-imports.
+differs is refused with `record_integrity`. A payload carrying `placed` is an act given by act
+type, and its digest is over the payload with `steps` removed, the item as submitted, because
+placement adds the steps after the digest is taken; an act given by `step` is digested as stored.
+The digest therefore does not cover the `steps` of an act given by act type, and a changed `steps`
+there imports.
 
 Import does not run `record`'s checks against the pinned type again. A record was admitted when it
 was written, and the forms pack those checks read may have changed since. Times are written as
@@ -2477,6 +2477,11 @@ An import is attributed to the actor that makes it. The call leaves the audit ev
 leaves (`khive_gate::AuditEvent`, whose `actor` is the importing actor), and that event is the record
 of who imported. `opened_by` and every time in the written rows are the document's and are not
 stamped again.
+
+Open question, not decided here: import checks each digest against its own record, not that the
+document's `opened_by`, `recorded_by` and times are authentic, so a document whose digests were
+computed again over changed actors or times imports, and its rows read as written by those actors
+at those times.
 
 Importing a document into a store that publishes the same definitions and decisions (a bundle that
 `export` wrote, then `define`) and holds none of its operations, then exporting the same
@@ -2609,12 +2614,11 @@ fixture's; the slot decision arm and `export` wait for 12a. The round trip's rec
 shapes the digest treats differently: a record with a stated time, one without, an act given by act
 type, an act given by `step`, and a record carrying `change`.
 
-`import_records` is declared under ADR-007 in the change after 12b. Called with a namespace named,
-it writes that namespace alone and reads the caller's default read set beside it, where it finds
-the types its operations pin; it dispatches no verb and copies no field it reads into the namespace
-it writes. Before that change, a call naming a namespace read that namespace alone, so the control
-of the type-namespace arm imported into the office namespace of a second store; the import into a
-second office namespace runs with the declaration.
+`import_records` is declared under ADR-007. Called with a namespace named, it writes that namespace
+alone and reads the caller's default read set beside it, where it finds the types its operations
+pin; it dispatches no verb and copies no field it reads into the namespace it writes. The control of
+the type-namespace arm imports into the office namespace of a second store, and the import into a
+second office namespace is the declared call's arms (iii) and (vii).
 
 ## Amendment 11 (2026-11-30): who recorded a record, and a document met through its issuer
 
