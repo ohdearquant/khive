@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   taken on any field. A `goal` record is read against the goal list, on a typed operation too.
   Acts and variants are refused there, and `operation.bind` refuses such an operation, pointing
   to `record`. A typed operation's binding takes no role or qualifier.
+- A document record takes the `form` of its type it was made on and that form's `revision`, a
+  revision only with its form; a form or revision the type does not hold is refused as
+  `form_not_in_type`. Where every document record of a type names a form, frontier reads that
+  type's requiring lines and its places through the named forms alone, so a line of another form
+  of the type owes nothing there; one record of the type with no form reads every form again.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the

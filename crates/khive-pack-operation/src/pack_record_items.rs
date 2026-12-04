@@ -49,6 +49,8 @@ const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "digest",
     "issued_by",
     "issued_on",
+    "form",
+    "revision",
 ];
 const ITEM_FIELDS_GOAL: &[&str] = &["kind", "key", "observed_at", "goal"];
 const LATER_KINDS: &[&str] = &["typing"];
@@ -253,12 +255,21 @@ pub(super) fn parse_item(
                 None | Some(Value::Null) => None,
                 Some(_) => Some(name("issued_on")?),
             };
+            let form = optional_name("form")?;
+            let revision = optional_name("revision")?;
+            if revision.is_some() && form.is_none() {
+                return Err(params.invalid(format!(
+                    "items[{index}].revision is the revision of a form, so it is given only with form"
+                )));
+            }
             Payload::Document {
                 document_type: name("document_type")?,
                 reference: name("reference")?,
                 digest: name("digest")?,
                 issued_by,
                 issued_on,
+                form,
+                revision,
             }
         }
         _ => Payload::Act {
@@ -423,8 +434,8 @@ pub(super) fn check_item(
                 )));
             }
         }
-        // Whether the forms pack has loaded the document's type is read in `record`, before
-        // the unit opens (A8.2).
+        // Whether the forms pack has loaded the document's type, and whether the type contains
+        // the form it names, is read in `record`, before the unit opens (A8.2, A15.3).
         Payload::Document { .. } => {}
         // A goal is read against the goal list of the operation's namespace in `record`,
         // before the unit opens, as `open` reads its goals.

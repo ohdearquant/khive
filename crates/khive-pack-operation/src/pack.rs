@@ -23,9 +23,9 @@ use crate::definition::{
     Refusal, SourceOrder, StepType, Stored, WordList, WordMeans,
 };
 use crate::frontier::{
-    check_operation, document_types_sought, evaluate, form_answers, missing_sought,
-    read_check_reply, subjects_revision, Applied, FormCheck, Found, GroupBy, Identity, Payload,
-    Places, Requiring, RequiringLine,
+    check_operation, document_types_sought, evaluate, form_answers, forms_named, missing_sought,
+    read_check_reply, reads_form, subjects_revision, Applied, FormCheck, Found, GroupBy, Identity,
+    Payload, Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -116,13 +116,13 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
                 "items",
                 "array",
                 true,
-                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (record keys) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?}, the document of that type the operation holds, with the identity that issued it and the day it was issued; goal {goal}, a term of the goal list.",
+                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (record keys) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?, form?, revision?}, the document of that type the operation holds, with the identity that issued it, the day it was issued, and the form of its type it was made on with that form's revision, a revision given only with its form and both refused when the type holds no such form (form_not_in_type); goal {goal}, a term of the goal list.",
             ),
         ],
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no member of its group met, a one_of group being one item whose line carries group and members, the group's asked lines in printed order, each {item, document_type, supplier}, and whose document_type, line item and supplier are the first member's, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step on every item of that type and supplier, in place of its own item, on the member's entry for a group; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a group's item under each member's supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them, or, for a unit no activate rule fires for, why: each active activate rule of its step with each alternative of its when and the fact terms of that alternative that do not hold because no fact is held for the unit (rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}], an alternative missing no fact kept with absent empty). A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}, a one_of group whose every asked member waits being counted once, under its first printed member; an asked requiring line that owes no document, optional or with no necessity, gives no item and, while no document record meets it, is counted in lines_not_owed {optional, no_necessity}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no member of its group met, a one_of group being one item whose line carries group and members, the group's asked lines in printed order, each {item, document_type, supplier}, and whose document_type, line item and supplier are the first member's, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step on every item of that type and supplier, in place of its own item, on the member's entry for a group; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a group's item under each member's supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them, or, for a unit no activate rule fires for, why: each active activate rule of its step with each alternative of its when and the fact terms of that alternative that do not hold because no fact is held for the unit (rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}], an alternative missing no fact kept with absent empty). A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}, a one_of group whose every asked member waits being counted once, under its first printed member; an asked requiring line that owes no document, optional or with no necessity, gives no item and, while no document record meets it, is counted in lines_not_owed {optional, no_necessity}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type whose every document record names a form is read through the forms those records name alone. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -1323,11 +1323,27 @@ impl OperationPack {
         token: &NamespaceToken,
     ) -> Result<(), RuntimeError> {
         let mut named: BTreeMap<&str, &str> = BTreeMap::new();
+        // The documents that name their form: (type, caller key, form, revision).
+        let mut on_form: Vec<(&str, &str, &str, Option<&str>)> = Vec::new();
         for item in items {
-            if let Payload::Document { document_type, .. } = &item.payload {
+            if let Payload::Document {
+                document_type,
+                form,
+                revision,
+                ..
+            } = &item.payload
+            {
                 named
                     .entry(document_type.as_str())
                     .or_insert(item.key.as_str());
+                if let Some(form) = form {
+                    on_form.push((
+                        document_type.as_str(),
+                        item.key.as_str(),
+                        form.as_str(),
+                        revision.as_deref(),
+                    ));
+                }
             }
         }
         if named.is_empty() {
@@ -1338,10 +1354,44 @@ impl OperationPack {
             Target::Untyped { .. } => None,
         };
         for (document_type, key) in named {
-            if document_type_node(registry, token, read_in, document_type)
-                .await?
-                .is_some()
+            if let Some(reply) = document_type_node(registry, token, read_in, document_type).await?
             {
+                // A document that names its form names one the type contains, at the revision
+                // it gives (ADR-222 A15.3).
+                let held: Vec<(&str, &str)> = reply["node"]["forms"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|cited| {
+                        Some((cited["form_id"].as_str()?, cited["revision"].as_str()?))
+                    })
+                    .collect();
+                for (_, item_key, form, revision) in on_form
+                    .iter()
+                    .filter(|(named_type, ..)| *named_type == document_type)
+                {
+                    if held.iter().any(|(form_id, held_revision)| {
+                        form_id == form
+                            && revision.is_none_or(|revision| revision == *held_revision)
+                    }) {
+                        continue;
+                    }
+                    let named_form = match revision {
+                        Some(revision) => format!("revision {revision} of form {form}"),
+                        None => format!("form {form}"),
+                    };
+                    let contained = held
+                        .iter()
+                        .map(|(form_id, held_revision)| format!("{form_id} ({held_revision})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(params.refused(Refusal::new(
+                        "form_not_in_type",
+                        format!(
+                            "{item_key}: document type \"{document_type}\" contains no {named_form}; it contains {contained}"
+                        ),
+                    )));
+                }
                 continue;
             }
             let reason = match target {
@@ -1748,6 +1798,8 @@ impl OperationPack {
             .map_err(|message| {
                 RuntimeError::Internal(format!("operation {operation_id}: {message}"))
             })?;
+        // A type whose documents name their form is read through that form alone (A15.3).
+        let named_forms = forms_named(&applied);
         let (mut requiring, mut requiring_read, forms_of) = read_requiring(
             &params,
             registry,
@@ -1755,6 +1807,7 @@ impl OperationPack {
             &loaded.type_namespace,
             &loaded.definition.id,
             &sought_types,
+            &named_forms,
         )
         .await?;
         // Each form of those document types is checked once with the operation's facts, and
@@ -1783,8 +1836,9 @@ impl OperationPack {
         // missing nothing is read, and the view evaluated without places is the answer.
         let unplaced = evaluate_with(&Places::new())?;
         let missing = missing_sought(&unplaced);
-        let (places, source_order, form_revisions) =
-            self.read_places(&loaded, missing, registry, token).await?;
+        let (places, source_order, form_revisions) = self
+            .read_places(&loaded, missing, &named_forms, registry, token)
+            .await?;
         let mut view = if places.is_empty() {
             unplaced
         } else {
@@ -2035,6 +2089,7 @@ impl OperationPack {
         &self,
         loaded: &Loaded,
         sought: BTreeSet<(String, Option<String>)>,
+        named_forms: &BTreeMap<String, BTreeSet<String>>,
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<(Places, Value, Vec<Value>), RuntimeError> {
@@ -2098,7 +2153,20 @@ impl OperationPack {
                             .map(str::to_owned)
                             .next(),
                     );
-                    stated.insert(at.clone(), stated_by(&reply));
+                    // A line on a form its type's documents do not name is not a place
+                    // (A15.3).
+                    let lines = stated_by(&reply)
+                        .into_iter()
+                        .filter(|row| {
+                            row["document_type"]
+                                .as_str()
+                                .zip(row["form"].as_str())
+                                .is_none_or(|(document_type, form)| {
+                                    reads_form(named_forms, document_type, form)
+                                })
+                        })
+                        .collect();
+                    stated.insert(at.clone(), lines);
                 }
                 match broader.get(&at).cloned().flatten() {
                     Some(up) if up != *field && !chain.contains(&up) => {
@@ -2589,6 +2657,7 @@ async fn read_requiring(
     namespace: &str,
     type_id: &str,
     sought: &BTreeSet<String>,
+    named_forms: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<
     (
         Requiring,
@@ -2619,6 +2688,7 @@ async fn read_requiring(
                 .into_iter()
                 .flatten()
                 .filter_map(|form| form["form_id"].as_str().map(str::to_owned))
+                .filter(|form| reads_form(named_forms, document_type, form))
                 .collect(),
         );
         let mut lines = Vec::new();
@@ -2635,6 +2705,9 @@ async fn read_requiring(
                     "document type {document_type} listed a requiring line without its form, revision, line, item or document type: {row}"
                 )));
             };
+            if !reads_form(named_forms, document_type, form) {
+                continue;
+            }
             read.insert((form.to_owned(), revision.to_owned()));
             lines.push(RequiringLine {
                 form: form.to_owned(),

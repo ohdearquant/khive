@@ -554,9 +554,13 @@ async fn an_operation_opened_with_no_type_records_against_the_forms_pack_and_its
         "{records:?}"
     );
 
-    // `about` may name a document recorded earlier in the same call.
+    // `about` may name a document recorded earlier in the same call, and a document names the
+    // form of its type it was made on.
+    let mut on_form = document("d2", "site-plan");
+    on_form["form"] = json!("SP-1");
+    on_form["revision"] = json!("2030-01");
     record(json!([
-        document("d2", "site-plan"),
+        on_form,
         {"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o3", "word": "returned", "about": ["d2", "d1"]},
     ]))
     .await
@@ -612,6 +616,11 @@ async fn an_operation_opened_with_no_type_records_against_the_forms_pack_and_its
         (
             json!([document("r", "deed")]),
             "is not loaded in the forms pack of local, where operation",
+        ),
+        (
+            json!([{"kind": "document", "key": "r", "document_type": "site-plan", "form": "SP-9",
+                "reference": "ref-r", "digest": format!("sha256:{}", "3".repeat(64))}]),
+            "form_not_in_type",
         ),
         // A refusal inside the write keeps out the items before it.
         (
