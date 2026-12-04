@@ -323,19 +323,564 @@
           }
         }
       ]
-    }
-  ],
-  "waiting": [
+    },
     {
       "row": "6893-3",
-      "item": 4,
-      "reason": "Report an unknown validity requirement for the item and identify the applicant as its supplier."
+      "setup": [
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "joint-filing",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "applicant",
+                      "repeats": true
+                    },
+                    {
+                      "name": "item",
+                      "repeats": true,
+                      "required": false
+                    },
+                    {
+                      "name": "office"
+                    },
+                    {
+                      "name": "preparer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "request",
+                      "by": "preparer"
+                    },
+                    {
+                      "name": "sign",
+                      "by": "applicant",
+                      "after": [
+                        "request"
+                      ]
+                    },
+                    {
+                      "name": "submit",
+                      "by": "preparer",
+                      "after": [
+                        "sign"
+                      ],
+                      "unless": [
+                        [
+                          {
+                            "fact": {
+                              "field": "channel",
+                              "equals": "online"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "name": "issue",
+                      "by": "office",
+                      "after": [
+                        "submit"
+                      ],
+                      "outcome": true
+                    }
+                  ],
+                  "status_words": [
+                    "valid",
+                    "invalid"
+                  ],
+                  "checks": [
+                    {
+                      "name": "validity",
+                      "results": [
+                        "valid",
+                        "invalid"
+                      ]
+                    }
+                  ],
+                  "requirements": [
+                    {
+                      "name": "R1",
+                      "level": "hard",
+                      "resolved_by": "applicant",
+                      "per": "item",
+                      "holds": [
+                        {
+                          "check": {
+                            "name": "validity",
+                            "slot": "item",
+                            "result": "valid"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "joint-filing"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-applicant-1",
+                "slot": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "a1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-applicant-2",
+                "slot": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "a2"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-item-1",
+                "slot": "item",
+                "identity": {
+                  "kind": "artifact",
+                  "key": "item-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-office-1",
+                "slot": "office",
+                "identity": {
+                  "kind": "office",
+                  "key": "registry"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-preparer-1",
+                "slot": "preparer",
+                "identity": {
+                  "kind": "person",
+                  "key": "preparer-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "request-1",
+                "step": "request",
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "sign-a1",
+                "step": "sign",
+                "observed_at": "2030-01-01T10:00:00Z",
+                "identity": {
+                  "kind": "person",
+                  "key": "a1"
+                }
+              },
+              {
+                "kind": "act",
+                "key": "sign-a2",
+                "step": "sign",
+                "observed_at": "2030-01-01T10:00:00Z",
+                "identity": {
+                  "kind": "person",
+                  "key": "a2"
+                }
+              },
+              {
+                "kind": "act",
+                "key": "submit-1",
+                "step": "submit",
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "issue-1",
+                "step": "issue",
+                "observed_at": "2030-01-01T10:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-01T12:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "records_applied": 10,
+              "complete": true,
+              "items": [
+                {
+                  "requirement": "R1",
+                  "level": "hard",
+                  "identity": {
+                    "kind": "artifact",
+                    "key": "item-1"
+                  },
+                  "supplier": {
+                    "slot": "applicant"
+                  },
+                  "candidates": [
+                    {
+                      "kind": "person",
+                      "key": "a1"
+                    },
+                    {
+                      "kind": "person",
+                      "key": "a2"
+                    }
+                  ],
+                  "kind": "requirement_unknown",
+                  "looks_for": [
+                    {
+                      "check": "validity",
+                      "about": {
+                        "slot": "item",
+                        "identity": {
+                          "kind": "artifact",
+                          "key": "item-1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     {
       "row": "6893-4",
-      "item": 4,
-      "reason": "Cite the invalid observation in the unmet requirement."
-    },
+      "setup": [
+        {
+          "verb": "operation.define",
+          "args": {
+            "document": {
+              "operation_types": [
+                {
+                  "id": "joint-filing",
+                  "version": 1,
+                  "slots": [
+                    {
+                      "name": "applicant",
+                      "repeats": true
+                    },
+                    {
+                      "name": "item",
+                      "repeats": true,
+                      "required": false
+                    },
+                    {
+                      "name": "office"
+                    },
+                    {
+                      "name": "preparer"
+                    }
+                  ],
+                  "steps": [
+                    {
+                      "name": "request",
+                      "by": "preparer"
+                    },
+                    {
+                      "name": "sign",
+                      "by": "applicant",
+                      "after": [
+                        "request"
+                      ]
+                    },
+                    {
+                      "name": "submit",
+                      "by": "preparer",
+                      "after": [
+                        "sign"
+                      ],
+                      "unless": [
+                        [
+                          {
+                            "fact": {
+                              "field": "channel",
+                              "equals": "online"
+                            }
+                          }
+                        ]
+                      ]
+                    },
+                    {
+                      "name": "issue",
+                      "by": "office",
+                      "after": [
+                        "submit"
+                      ],
+                      "outcome": true
+                    }
+                  ],
+                  "status_words": [
+                    "valid",
+                    "invalid"
+                  ],
+                  "checks": [
+                    {
+                      "name": "validity",
+                      "results": [
+                        "valid",
+                        "invalid"
+                      ]
+                    }
+                  ],
+                  "requirements": [
+                    {
+                      "name": "R1",
+                      "level": "hard",
+                      "resolved_by": "applicant",
+                      "per": "item",
+                      "holds": [
+                        {
+                          "check": {
+                            "name": "validity",
+                            "slot": "item",
+                            "result": "valid"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.open",
+          "args": {
+            "type": "joint-filing"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "binding-applicant-1",
+                "slot": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "a1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-applicant-2",
+                "slot": "applicant",
+                "identity": {
+                  "kind": "person",
+                  "key": "a2"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-item-1",
+                "slot": "item",
+                "identity": {
+                  "kind": "artifact",
+                  "key": "item-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-office-1",
+                "slot": "office",
+                "identity": {
+                  "kind": "office",
+                  "key": "registry"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "binding",
+                "key": "binding-preparer-1",
+                "slot": "preparer",
+                "identity": {
+                  "kind": "person",
+                  "key": "preparer-1"
+                },
+                "observed_at": "2030-01-01T08:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "request-1",
+                "step": "request",
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "sign-a1",
+                "step": "sign",
+                "observed_at": "2030-01-01T10:00:00Z",
+                "identity": {
+                  "kind": "person",
+                  "key": "a1"
+                }
+              },
+              {
+                "kind": "act",
+                "key": "sign-a2",
+                "step": "sign",
+                "observed_at": "2030-01-01T10:00:00Z",
+                "identity": {
+                  "kind": "person",
+                  "key": "a2"
+                }
+              },
+              {
+                "kind": "act",
+                "key": "submit-1",
+                "step": "submit",
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "act",
+                "key": "issue-1",
+                "step": "issue",
+                "observed_at": "2030-01-01T10:00:00Z"
+              },
+              {
+                "kind": "observation",
+                "key": "valid-item",
+                "identity": {
+                  "kind": "artifact",
+                  "key": "item-1"
+                },
+                "word": "valid",
+                "check": "validity",
+                "producer": "item-register",
+                "observed_at": "2030-01-01T11:00:00Z"
+              },
+              {
+                "kind": "observation",
+                "key": "invalid-item",
+                "identity": {
+                  "kind": "artifact",
+                  "key": "item-1"
+                },
+                "word": "invalid",
+                "check": "validity",
+                "producer": "item-register",
+                "observed_at": "2030-01-02T09:00:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-01T12:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "records_applied": 11,
+              "complete": true,
+              "items": []
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-03T12:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "records_applied": 12,
+              "complete": true,
+              "items": [
+                {
+                  "requirement": "R1",
+                  "level": "hard",
+                  "identity": {
+                    "kind": "artifact",
+                    "key": "item-1"
+                  },
+                  "supplier": {
+                    "slot": "applicant"
+                  },
+                  "candidates": [
+                    {
+                      "kind": "person",
+                      "key": "a1"
+                    },
+                    {
+                      "kind": "person",
+                      "key": "a2"
+                    }
+                  ],
+                  "kind": "requirement_unmet",
+                  "cites": [
+                    12
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "waiting": [
     {
       "row": "6893-5",
       "item": 4,

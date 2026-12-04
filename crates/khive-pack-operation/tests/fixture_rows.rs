@@ -425,6 +425,7 @@ async fn domain_rows() {
             "6892-4.9-8",
             "6892-4.9-9",
             "6892-4.9-10",
+            "6892-4.9-12",
             "6892-4.9-14",
         ],
     )
@@ -436,7 +437,7 @@ async fn joint_filing_rows() {
     run_source(
         &[("joint filing", include_str!("fixtures/table-6893.json"))],
         TABLE_ROWS,
-        &["6893-1", "6893-2", "6893-9"],
+        &["6893-1", "6893-2", "6893-3", "6893-4", "6893-9"],
     )
     .await;
 }
@@ -455,6 +456,28 @@ async fn permit_rows() {
 }
 
 #[tokio::test]
+#[should_panic(expected = "6894-6: operation.frontier.variant.name")]
+async fn permit_variant_requires_the_deciding_fact_about_the_bound_municipality() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/permit-6894.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6894-6")
+        .unwrap();
+    let record = fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.record")
+        .unwrap();
+    record.args["items"][1]["identity"] = json!({"kind":"person","key":"officer-1"});
+    fixture.cases[index].setup.last_mut().unwrap().expect = Expect::Ok {
+        ok: json!({"variant":{"name":"town"}}),
+    };
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
 #[should_panic(expected = "6894-9: forms.load refusal message")]
 async fn permit_alias_clash_rejects_a_different_forms_refusal() {
     let mut fixture: Fixture =
@@ -466,5 +489,75 @@ async fn permit_alias_clash_rejects_a_different_forms_refusal() {
         .unwrap();
     let step = fixture.cases[index].setup.last_mut().unwrap();
     step.args["document"]["fields"][0]["known_as"][0]["vocabulary"] = json!("vocabulary");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6892-4.9-12: operation.frontier.items length")]
+async fn account_move_history_rejects_a_signature_before_the_requested_time() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/domain-account-move.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6892-4.9-12")
+        .unwrap();
+    let records = fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.record")
+        .unwrap()
+        .args["items"]
+        .as_array_mut()
+        .unwrap();
+    records
+        .iter_mut()
+        .find(|record| record["key"] == "signed")
+        .unwrap()["observed_at"] = json!("2030-01-01T10:00:00Z");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-3: operation.frontier.items[0].candidates is missing")]
+async fn unknown_validity_rejects_a_different_supplier() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-3")
+        .unwrap();
+    fixture.cases[index].setup[0].args["document"]["operation_types"][0]["requirements"][0]
+        ["resolved_by"] = json!("office");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-4: operation.frontier.items[0].cites[0]")]
+async fn invalid_validity_rejects_a_different_observation_sequence() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-4")
+        .unwrap();
+    let records = fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.record")
+        .unwrap()
+        .args["items"]
+        .as_array_mut()
+        .unwrap();
+    let valid = records
+        .iter()
+        .position(|record| record["key"] == "valid-item")
+        .unwrap();
+    let invalid = records
+        .iter()
+        .position(|record| record["key"] == "invalid-item")
+        .unwrap();
+    records.swap(valid, invalid);
     setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
 }
