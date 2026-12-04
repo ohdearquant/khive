@@ -70,7 +70,7 @@ where
 {
     let mut last = String::new();
     for _ in 0..WRITE_ATTEMPTS {
-        let graph = Graph::load(ctx.runtime, ctx.token).await?;
+        let graph = Graph::load_written(ctx.runtime, ctx.token).await?;
         let result = attempt(graph).await;
         match result.as_ref().err().and_then(lost_on) {
             Some(what) => last = what,
@@ -2052,7 +2052,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     {
         Ok(committed) => committed,
         Err(failure) if failure.tracked_key_held => {
-            let latest = Graph::load(ctx.runtime, ctx.token).await?;
+            let latest = Graph::load_written(ctx.runtime, ctx.token).await?;
             if let Some(winner) = latest.form_by_key(&key).filter(|form| {
                 prop_text(form, "form_id").as_deref() == Some(form_id.as_str())
                     && prop_text(form, "revision").as_deref() == Some(revision.as_str())

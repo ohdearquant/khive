@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Forms writes (`forms.load`, `forms.add_item`, `forms.same`, `forms.split`, `forms.replay`)
+  decide what is already there from the namespace they write. A request that also reads another
+  namespace holding the same form revision now loads the form into its own namespace, where it
+  failed in storage before (`entity-key-add-live affected 0 row(s)`). Forms reads still see every
+  namespace the request reads.
+
 ## [0.26.0] - 2026-12-04
 
 ### Added
