@@ -24,8 +24,8 @@ use crate::definition::{
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, forms_named, missing_sought,
-    read_check_reply, reads_form, subjects_revision, Applied, FormCheck, Found, GroupBy, Identity,
-    Payload, Places, Requiring, RequiringLine,
+    place_act, read_check_reply, reads_form, subjects_revision, Applied, FormCheck, Found, GroupBy,
+    Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -79,7 +79,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.open",
-        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings here (kind_not_available): operation.record binds them, each naming its role. bind, frontier and check refuse such an operation until they read operations with no type. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The type must be published in another namespace, one the call reads. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
+        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings here (kind_not_available): operation.record binds them, each naming its role. bind, frontier and check refuse such an operation until they read operations with no type. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The reply gives opened_at, that time or else the time of the call, and recorded_at, the time the store wrote the operation. The type must be published in another namespace, one the call reads. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -89,7 +89,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
             param("bindings", "object", false, "Slot name to an identity {kind, key, label?, entity_id?}, or to a list of them for a repeating slot. Not taken yet on an operation opened with no type (kind_not_available)."),
             param("parent", "string", false, "An operation in the caller's namespace this one is part of."),
             param("observed_at", "string", false, "RFC 3339 time the operation was opened, as the caller states it; it applies to the operation and to every binding and goal given with it. Default the time it is recorded."),
-            param("goals", "array of string", false, "Terms of the goal list of the namespace the operation is written in, each recorded as a goal of the operation; a term not in that list, or any goal where the namespace publishes no goal list, is refused as unknown_goal."),
+            param("goals", "array of string", false, "Terms of the goal list of the namespace the operation is written in, each recorded as a goal of the operation; a term not in that list, or any goal where the namespace publishes no goal list, is refused as unknown_goal. One open names at most 64 goals; more are refused as too_many_goals."),
         ],
     },
     HandlerDef {
@@ -107,7 +107,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. Acts there are refused as kind_not_available, and variants and checks as invalid input. A binding on a typed operation takes no role or qualifier, and an observation there no about.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, a fact's value at most 8192 bytes as JSON, and an observation's about at most 64 record keys of at most 512 bytes each (about_too_large); a call over any limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. An act there gives act_type and one of by, a slot bound on the operation (act_slot_unbound), and role, a loaded role, and may name the document it was done on by document, the key of a document record of the operation (unknown_record), or by document_type, a loaded type; it is placed on no step, and step there is invalid input, as are variants and checks. A binding on a typed operation takes no role or qualifier, and an observation there no about. On a typed operation an act gives step, or act_type with one of by and role: it is placed on every step of the type, and of its resolved variant or of no variant while that is undecided, whose step type's act is act_type and whose by is that slot or a slot carrying that role, leaving out any step an active activate rule conditions; when every such step has one it is refused as act_ambiguous, when none fits as act_unplaced, and each placed step must take the act as an act naming it would be taken. The act's entry in recorded names the steps it was placed on; a replay names those of the first write and places nothing again. Placement reads the records the operation holds before the write; when a record is written to the operation between that read and the write, the call is refused as act_placement_stale and writes nothing, and the same call made again places on what the operation then holds. On a type that declares variants, a call carrying an act given by act type carries no other new record but goals, since a record of the same call could select the variant the act is placed by (act_placement_mixed): record those first. Items that carry change carry the same one in one call, and it is kept on each record.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -116,13 +116,13 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
                 "items",
                 "array",
                 true,
-                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (record keys) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?, form?, revision?}, the document of that type the operation holds, with the identity that issued it, the day it was issued, and the form of its type it was made on with that form's revision, a revision given only with its form and both refused when the type holds no such form (form_not_in_type); goal {goal}, a term of the goal list.",
+                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?} or {act_type, by | role, identity?, document?, document_type?}, the second placed on the fitting steps of a typed operation and naming its document only on an operation opened with no type, where identity is required when a step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (at most 64 record keys, each at most 512 bytes) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?, form?, revision?}, the document of that type the operation holds, with the identity that issued it, the day it was issued, and the form of its type it was made on with that form's revision, a revision given only with its form and both refused when the type holds no such form (form_not_in_type); goal {goal}, a term of the goal list. Any item may carry change, a key naming the change it belongs to, the same in every item of the call that gives one.",
             ),
         ],
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no member of its group met, a one_of group being one item whose line carries group and members, the group's asked lines in printed order, each {item, document_type, supplier}, and whose document_type, line item and supplier are the first member's, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step on every item of that type and supplier, in place of its own item, on the member's entry for a group; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a group's item under each member's supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them, or, for a unit no activate rule fires for, why: each active activate rule of its step with each alternative of its when and the fact terms of that alternative that do not hold because no fact is held for the unit (rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}], an alternative missing no fact kept with absent empty). A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}, a one_of group whose every asked member waits being counted once, under its first printed member; an asked requiring line that owes no document, optional or with no necessity, gives no item and, while no document record meets it, is counted in lines_not_owed {optional, no_necessity}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type whose every document record names a form is read through the forms those records name alone. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no member of its group met, a one_of group being one item whose line carries group and members, the group's asked lines in printed order, each {item, document_type, supplier}, and whose document_type, line item and supplier are the first member's, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step on every item of that type and supplier, in place of its own item, on the member's entry for a group; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a group's item under each member's supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them, or, for a unit no activate rule fires for, why: each active activate rule of its step with each alternative of its when and the fact terms of that alternative that do not hold because no fact is held for the unit (rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}], an alternative missing no fact kept with absent empty). A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}, a one_of group whose every asked member waits being counted once, under its first printed member; an asked requiring line that owes no document, optional or with no necessity, gives no item and, while no document record meets it, is counted in lines_not_owed {optional, no_necessity}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type whose every document record names a form is read through the forms those records name alone. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Gives the operation's opened_at and recorded_at, the time the store wrote it, null for an operation opened before the store kept that time. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -197,6 +197,8 @@ impl Pack for OperationPack {
         pack: Self::NAME,
         statements: crate::schema::OPERATION_SCHEMA_STATEMENTS,
     });
+    const SCHEMA_COLUMN_ADDITIONS: &'static [khive_types::PackColumnAddition] =
+        crate::schema::OPERATION_COLUMN_ADDITIONS;
     const SCHEMA_TABLE_REPLACEMENTS: &'static [khive_types::PackTableReplacement] =
         crate::schema::OPERATION_TABLE_REPLACEMENTS;
 }
@@ -525,7 +527,11 @@ struct Pinned {
     definition: OperationType,
 }
 
-/// The `goals` of an `open`: a list of non-empty strings, each kept once in the order given.
+/// The most goals one `open` names.
+const MAX_OPEN_GOALS: usize = 64;
+
+/// The `goals` of an `open`: at most [`MAX_OPEN_GOALS`] non-empty strings, each kept once in the
+/// order given.
 fn read_goals(params: &Params) -> Result<Vec<String>, RuntimeError> {
     let Some(given) = params.opt_value("goals") else {
         return Ok(Vec::new());
@@ -533,6 +539,15 @@ fn read_goals(params: &Params) -> Result<Vec<String>, RuntimeError> {
     let Some(items) = given.as_array() else {
         return Err(params.invalid("goals must be an array of strings"));
     };
+    if items.len() > MAX_OPEN_GOALS {
+        return Err(params.refused(Refusal::new(
+            "too_many_goals",
+            format!(
+                "operation.open was given {} goals; one open names at most {MAX_OPEN_GOALS}",
+                items.len()
+            ),
+        )));
+    }
     let mut goals: Vec<String> = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let Some(goal) = item.as_str().filter(|goal| !goal.trim().is_empty()) else {
@@ -550,6 +565,8 @@ struct Loaded {
     namespace: String,
     opened_by: String,
     opened_at_us: i64,
+    /// When the store wrote the operation; none for one an earlier build opened.
+    recorded_at_us: Option<i64>,
     parent: Option<String>,
     type_namespace: String,
     type_digest: String,
@@ -619,6 +636,18 @@ mod record_items;
 use record_items::{
     check_item, check_untyped_item, parse_item, prepare, Prepared, MAX_RECORD_ITEMS,
 };
+
+#[path = "pack_forms.rs"]
+mod forms_reads;
+pub(crate) use forms_reads::forms_read;
+use forms_reads::*;
+
+#[path = "pack_store.rs"]
+mod store_rows;
+use store_rows::*;
+
+#[path = "pack_resolve.rs"]
+mod resolving;
 
 impl OperationPack {
     async fn define(
@@ -883,7 +912,8 @@ impl OperationPack {
         let operation_id = uuid::Uuid::now_v7().to_string();
         let opened_by = token.actor().id.clone();
         let now = now_us();
-        // The stated time applies to the operation and to every record given with it.
+        // The stated time applies to the operation and to every record given with it; the
+        // operation keeps the time the store wrote it beside that.
         let opened_at_us = observed_at_us.unwrap_or(now);
         let bindings_prepared = bindings
             .iter()
@@ -899,6 +929,7 @@ impl OperationPack {
                     },
                     format!("open:{slot}:{index}"),
                     observed_at_us,
+                    None,
                 )
             });
         // A goal's key starts otherwise than a binding's, so no slot name can take it.
@@ -908,6 +939,7 @@ impl OperationPack {
                 Payload::Goal { goal: goal.clone() },
                 format!("open-goal:{index}"),
                 observed_at_us,
+                None,
             )
         });
         let records: Vec<Prepared> = bindings_prepared
@@ -957,6 +989,7 @@ impl OperationPack {
                             SqlValue::from_opt_text(unit_parent.as_deref()),
                             text(&unit_opened_by),
                             SqlValue::Integer(opened_at_us),
+                            SqlValue::Integer(now),
                         ],
                     ))
                     .await?;
@@ -1010,6 +1043,7 @@ impl OperationPack {
             "parent": parent,
             "opened_by": opened_by,
             "opened_at": format_time(opened_at_us),
+            "recorded_at": format_time(now),
             "slots": slots,
             "goals": goals,
             "goal_list": goal_list,
@@ -1143,13 +1177,13 @@ impl OperationPack {
             role: None,
             qualifier: None,
         };
-        let mut item = prepare(&params, payload, String::new(), observed_at_us)?;
+        let mut item = prepare(&params, payload, String::new(), observed_at_us, None)?;
         item.key = match params.opt_str("key")? {
             Some(key) => key,
             None => format!("bind:{}", item.digest),
         };
         let mut out = self
-            .append(&params, &operation_id, vec![item], token)
+            .append(&params, &operation_id, vec![item], token, None)
             .await?;
         let recorded = out["recorded"][0].take();
         Ok(json!({
@@ -1183,11 +1217,20 @@ impl OperationPack {
                 ),
             )));
         }
-        let prepared = items
+        let mut prepared = items
             .iter()
             .enumerate()
             .map(|(index, value)| parse_item(&params, index, value))
             .collect::<Result<Vec<_>, _>>()?;
+        // The items of one call that carry a change key carry the same one (A15.3).
+        let mut changes = prepared.iter().filter_map(|item| item.change.as_deref());
+        if let Some(first) = changes.next() {
+            if let Some(other) = changes.find(|change| *change != first) {
+                return Err(params.invalid(format!(
+                    "every item of one call carries the same change key, and this call gives {first:?} and {other:?}"
+                )));
+            }
+        }
         let target = self.load_target(&operation_id, token).await?;
         // The forms pack and the lists are read in the caller's namespace, so the operation must
         // be written there before anything is read for it.
@@ -1198,6 +1241,10 @@ impl OperationPack {
                 Target::Untyped { .. } => check_untyped_item(&params, item)?,
             }
         }
+        let placed_at = match &target {
+            Target::Typed(loaded) => self.place_acts(&params, loaded, &mut prepared).await?,
+            Target::Untyped { .. } => None,
+        };
         if let Target::Untyped { namespace, .. } = &target {
             self.check_untyped(&params, namespace, &prepared, registry, token)
                 .await?;
@@ -1215,7 +1262,152 @@ impl OperationPack {
         }
         self.check_documents(&params, &target, &prepared, registry, token)
             .await?;
-        self.append(&params, &operation_id, prepared, token).await
+        self.append(&params, &operation_id, prepared, token, placed_at)
+            .await
+    }
+
+    /// Place each act given by act type on the steps of a typed operation (ADR-222 A3.6), reading
+    /// the records written before this call. The act's bytes name the steps it was placed on,
+    /// and its digest stays that of the item as submitted, so a retry of the same item matches
+    /// it and replays the first placement. An act whose key the operation already holds is not
+    /// placed again: the write replays it or refuses it as a different item.
+    ///
+    /// Returns the operation's next record sequence as read before the records placement read,
+    /// when any act was placed. The write refuses the call when the operation's next sequence is
+    /// another by then, since a record written in between may change the steps an act fits.
+    async fn place_acts(
+        &self,
+        params: &Params,
+        loaded: &Loaded,
+        prepared: &mut [Prepared],
+    ) -> Result<Option<i64>, RuntimeError> {
+        if !prepared.iter().any(|item| {
+            matches!(
+                &item.payload,
+                Payload::Act {
+                    placed: Some(_),
+                    ..
+                }
+            )
+        }) {
+            return Ok(None);
+        }
+        // Read before the records, so a record written between the two reads makes the write
+        // refuse the call rather than go unseen.
+        let mut reader = self.runtime.sql().reader().await?;
+        let Some(SqlValue::Integer(next)) = reader
+            .query_scalar(stmt(
+                include_str!("../sql/next-record-sequence.sql"),
+                vec![text(&loaded.operation_id)],
+            ))
+            .await?
+        else {
+            return Err(RuntimeError::Internal(format!(
+                "operation {}: expected an integer record sequence",
+                loaded.operation_id
+            )));
+        };
+        drop(reader);
+        let applied = self.applied(loaded, None, false).await?;
+        // On a type that declares variants, placement reads the variant the operation's records
+        // select, and the records of this call are not among them: a pin, a fact, a check
+        // result, a binding or an act of the same call could select another. A type with no
+        // variants places by its steps alone. An item the operation already holds was read.
+        if !loaded.definition.variants.is_empty() {
+            let fresh: Vec<&Prepared> = prepared
+                .iter()
+                .filter(|item| !applied.iter().any(|record| record.key == item.key))
+                .collect();
+            let act = fresh.iter().find(|item| {
+                matches!(
+                    &item.payload,
+                    Payload::Act {
+                        placed: Some(_),
+                        ..
+                    }
+                )
+            });
+            if let Some(act) = act {
+                if let Some(other) = fresh.iter().find(|item| {
+                    item.key != act.key && !matches!(&item.payload, Payload::Goal { .. })
+                }) {
+                    return Err(params.refused(Refusal::new(
+                        "act_placement_mixed",
+                        format!(
+                            "{}: an act given by act type is placed on the records the operation already holds, and {} declares variants those records select; {} ({}) is new in this call: record it first, then the act",
+                            act.key,
+                            loaded.definition.id,
+                            other.key,
+                            other.payload.kind()
+                        ),
+                    )));
+                }
+            }
+        }
+        let mut placed_any = false;
+        for item in prepared.iter_mut() {
+            let Payload::Act {
+                placed: Some(placed),
+                ..
+            } = &item.payload
+            else {
+                continue;
+            };
+            if applied.iter().any(|record| record.key == item.key) {
+                continue;
+            }
+            let done_by = match (&placed.by, &placed.role) {
+                (Some(by), _) => format!("by slot {by}"),
+                (None, Some(role)) => format!("by role {role}"),
+                (None, None) => String::new(),
+            };
+            let placement = place_act(&loaded.definition, &loaded.step_types, &applied, placed)
+                .map_err(|message| {
+                    RuntimeError::Internal(format!("operation {}: {message}", loaded.operation_id))
+                })?;
+            let on = match placement {
+                Placement::On(on) => on,
+                Placement::Ambiguous(candidates) => {
+                    return Err(params.refused(Refusal::new(
+                        "act_ambiguous",
+                        format!(
+                            "{}: act type {} {done_by} fits steps {} of {}, and each is asked only when an activate rule fires; record the act by step",
+                            item.key,
+                            placed.act_type,
+                            candidates.join(", "),
+                            loaded.definition.id
+                        ),
+                    )))
+                }
+                Placement::Unplaced => {
+                    return Err(params.refused(Refusal::new(
+                        "act_unplaced",
+                        format!(
+                            "{}: no step of {} asked now has act type {} {done_by}",
+                            item.key, loaded.definition.id, placed.act_type
+                        ),
+                    )))
+                }
+            };
+            let mut payload = item.payload.clone();
+            if let Payload::Act { steps, .. } = &mut payload {
+                *steps = on;
+            }
+            let submitted = item.digest.clone();
+            let mut placed_item = prepare(
+                params,
+                payload,
+                item.key.clone(),
+                item.observed_at_us,
+                item.change.clone(),
+            )?;
+            placed_item.digest = submitted;
+            // Each placed step must take the act as an act naming it would be taken.
+            check_item(params, loaded, &placed_item)?;
+            *item = placed_item;
+            placed_any = true;
+        }
+        Ok(placed_any.then_some(next))
     }
 
     /// Read the items of an operation opened with no type against the forms pack's roles and
@@ -1229,22 +1421,36 @@ impl OperationPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<(), RuntimeError> {
-        let bindings: Vec<(&str, &str, &str)> = items
+        // A binding names the role and kind of its identity; an act given by role names that
+        // role, and the kind of the identity it names.
+        let bindings: Vec<(&str, Option<&str>, Option<&str>)> = items
             .iter()
             .filter_map(|item| match &item.payload {
                 Payload::Binding {
                     identity,
                     role: Some(role),
                     ..
-                } => Some((item.key.as_str(), role.as_str(), identity.kind.as_str())),
+                } => Some((
+                    item.key.as_str(),
+                    Some(role.as_str()),
+                    Some(identity.kind.as_str()),
+                )),
+                Payload::Act {
+                    identity, placed, ..
+                } => Some((
+                    item.key.as_str(),
+                    placed.as_ref().and_then(|placed| placed.role.as_deref()),
+                    identity.as_ref().map(|identity| identity.kind.as_str()),
+                )),
                 _ => None,
             })
+            .filter(|(_, role, kind)| role.is_some() || kind.is_some())
             .collect();
         if !bindings.is_empty() {
             let terms =
                 Terms::from_reply(&forms_read(registry, token, "forms.terms", json!({})).await?);
             for (key, role, kind) in bindings {
-                if !terms.knows("role", role) {
+                if let Some(role) = role.filter(|role| !terms.knows("role", role)) {
                     return Err(params.refused(Refusal::new(
                         "unknown_role",
                         format!(
@@ -1252,7 +1458,7 @@ impl OperationPack {
                         ),
                     )));
                 }
-                if !terms.knows("kind", kind) {
+                if let Some(kind) = kind.filter(|kind| !terms.knows("kind", kind)) {
                     return Err(params.refused(Refusal::new(
                         "unknown_kind",
                         format!(
@@ -1326,6 +1532,17 @@ impl OperationPack {
         // The documents that name their form: (type, caller key, form, revision).
         let mut on_form: Vec<(&str, &str, &str, Option<&str>)> = Vec::new();
         for item in items {
+            // An act on an operation opened with no type may name the type of the document it
+            // was done on, read as a document record's type is (A15.3).
+            if let Payload::Act {
+                document_type: Some(document_type),
+                ..
+            } = &item.payload
+            {
+                named
+                    .entry(document_type.as_str())
+                    .or_insert(item.key.as_str());
+            }
             if let Payload::Document {
                 document_type,
                 form,
@@ -1490,6 +1707,7 @@ impl OperationPack {
             namespace,
             opened_by: col_text(&row, "opened_by")?,
             opened_at_us: col_i64(&row, "opened_at_us")?,
+            recorded_at_us: col_opt_i64(&row, "recorded_at_us")?,
             parent: col_opt_text(&row, "parent_operation_id")?,
             type_namespace,
             type_digest,
@@ -1504,6 +1722,7 @@ impl OperationPack {
         operation_id: &str,
         items: Vec<Prepared>,
         token: &NamespaceToken,
+        placed_at: Option<i64>,
     ) -> Result<Value, RuntimeError> {
         let target = self.load_target(operation_id, token).await?;
         check_write_namespace(params, &target, token)?;
@@ -1586,6 +1805,17 @@ impl OperationPack {
                 else {
                     return Err(corrupt("expected an integer record sequence"));
                 };
+                // Acts given by act type were placed on the records read before this unit
+                // opened; a record written since may change the steps they fit (A3.6).
+                if placed_at.is_some_and(|read| read != next) {
+                    return Err(refuse(
+                        &unit_verb,
+                        Refusal::new(
+                            "act_placement_stale",
+                            format!("operation {unit_id} gained records after this call placed its acts by act type, so nothing was written; make the call again to place them on what it holds now"),
+                        ),
+                    ));
+                }
                 let mut recorded = Vec::with_capacity(items.len());
                 for item in &items {
                     let held = writer
@@ -1605,13 +1835,31 @@ impl OperationPack {
                             ));
                         }
                         // A replay keeps the actor of the first write, null for a row written
-                        // before actors were kept (A11.1).
-                        recorded.push(json!({
+                        // before actors were kept (A11.1), and an act given by act type names
+                        // the steps it was placed on then (A3.6).
+                        let mut replay = json!({
                             "key": item.key,
                             "sequence": col_i64(&row, "sequence")?,
                             "replayed": true,
                             "recorded_by": col_opt_text(&row, "recorded_by")?,
-                        }));
+                        });
+                        if matches!(
+                            item.payload,
+                            Payload::Act {
+                                placed: Some(_),
+                                ..
+                            }
+                        ) {
+                            let first: Payload =
+                                serde_json::from_slice(&col_bytes(&row, "payload_bytes")?)
+                                    .map_err(|e| corrupt(format!("record payload: {e}")))?;
+                            if let Payload::Act { steps, .. } = first {
+                                if !steps.is_empty() {
+                                    replay["steps"] = json!(steps);
+                                }
+                            }
+                        }
+                        recorded.push(replay);
                         continue;
                     }
                     match &item.payload {
@@ -1641,33 +1889,96 @@ impl OperationPack {
                             }
                             held.push(reference);
                         }
-                        Payload::Act { step, identity } => {
-                            let by = act_slots.get(step).cloned().unwrap_or_default();
-                            let held = bound.get(&by).map_or(&[][..], Vec::as_slice);
-                            // A step asked of a required slot waits for that slot to be bound,
-                            // so its act waits too. A binding earlier in this call counts.
-                            if held.is_empty() && required.contains(&by) {
-                                return Err(refuse(
-                                    &unit_verb,
-                                    Refusal::new(
-                                        "act_slot_unbound",
-                                        format!("{}: step {step} is asked of slot {by}, which nobody is bound to yet", item.key),
-                                    ),
-                                ));
-                            }
-                            if let Some(identity) = identity {
-                                let reference = identity.reference();
-                                // A repeating slot is asked of each identity bound there; a slot of
-                                // one identity is asked of the identity bound there, once one is.
-                                let repeats = slots.get(&by).copied().unwrap_or(false);
-                                if (repeats || !held.is_empty()) && !held.contains(&reference) {
+                        Payload::Act {
+                            identity,
+                            placed,
+                            document,
+                            ..
+                        } if !typed => {
+                            // An act on an operation opened with no type is done by a slot bound
+                            // on it, by the identity it names when it names one, and on a
+                            // document record of it (A15.3).
+                            if let Some(Placed { by: Some(by), .. }) = placed {
+                                let held = bound.get(by).map_or(&[][..], Vec::as_slice);
+                                if held.is_empty() {
                                     return Err(refuse(
                                         &unit_verb,
                                         Refusal::new(
-                                            "act_identity_unbound",
-                                            format!("{reference} is not bound to slot {by}, which step {step} is asked of"),
+                                            "act_slot_unbound",
+                                            format!("{}: by names slot {by}, which nobody is bound to on operation {unit_id}", item.key),
                                         ),
                                     ));
+                                }
+                                if let Some(identity) = identity {
+                                    let reference = identity.reference();
+                                    if !held.contains(&reference) {
+                                        return Err(refuse(
+                                            &unit_verb,
+                                            Refusal::new(
+                                                "act_identity_unbound",
+                                                format!("{reference} is not bound to slot {by}, which the act of {} names", item.key),
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(document) = document {
+                                let kind = match writer
+                                    .query_row(stmt(
+                                        include_str!("../sql/record-by-key.sql"),
+                                        vec![text(&unit_id), text(document)],
+                                    ))
+                                    .await?
+                                {
+                                    Some(row) => Some(col_text(&row, "kind")?),
+                                    None => None,
+                                };
+                                if kind.as_deref() != Some("document") {
+                                    return Err(refuse(
+                                        &unit_verb,
+                                        Refusal::new(
+                                            "unknown_record",
+                                            format!(
+                                                "{}: document names {document}, which is no document record of operation {unit_id}",
+                                                item.key
+                                            ),
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        Payload::Act { identity, .. } => {
+                            // An act placed on several steps is checked against each (A3.6).
+                            for step in item.payload.act_steps() {
+                                let by = act_slots.get(step).cloned().unwrap_or_default();
+                                let held = bound.get(&by).map_or(&[][..], Vec::as_slice);
+                                // A step asked of a required slot waits for that slot to be
+                                // bound, so its act waits too. A binding earlier in this call
+                                // counts.
+                                if held.is_empty() && required.contains(&by) {
+                                    return Err(refuse(
+                                        &unit_verb,
+                                        Refusal::new(
+                                            "act_slot_unbound",
+                                            format!("{}: step {step} is asked of slot {by}, which nobody is bound to yet", item.key),
+                                        ),
+                                    ));
+                                }
+                                if let Some(identity) = identity {
+                                    let reference = identity.reference();
+                                    // A repeating slot is asked of each identity bound there; a
+                                    // slot of one identity is asked of the identity bound there,
+                                    // once one is.
+                                    let repeats = slots.get(&by).copied().unwrap_or(false);
+                                    if (repeats || !held.is_empty()) && !held.contains(&reference) {
+                                        return Err(refuse(
+                                            &unit_verb,
+                                            Refusal::new(
+                                                "act_identity_unbound",
+                                                format!("{reference} is not bound to slot {by}, which step {step} is asked of"),
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1754,12 +2065,24 @@ impl OperationPack {
                         &recorded_by,
                     )
                     .await?;
-                    recorded.push(json!({
+                    let mut entry = json!({
                         "key": item.key,
                         "sequence": next,
                         "replayed": false,
                         "recorded_by": recorded_by,
-                    }));
+                    });
+                    // An act given by act type names the steps it was placed on (A3.6).
+                    if let Payload::Act {
+                        placed: Some(_),
+                        steps,
+                        ..
+                    } = &item.payload
+                    {
+                        if !steps.is_empty() {
+                            entry["steps"] = json!(steps);
+                        }
+                    }
+                    recorded.push(entry);
                     next += 1;
                 }
                 Ok(boxed(
@@ -1865,6 +2188,13 @@ impl OperationPack {
             map.insert("parent".to_owned(), json!(loaded.parent));
             map.insert("opened_by".to_owned(), json!(loaded.opened_by));
             map.insert("opened_at".to_owned(), format_time(loaded.opened_at_us));
+            map.insert(
+                "recorded_at".to_owned(),
+                loaded
+                    .recorded_at_us
+                    .map(format_time)
+                    .unwrap_or(Value::Null),
+            );
             map.insert(
                 "as_of".to_owned(),
                 as_of.map(format_time).unwrap_or(Value::Null),
@@ -2054,1283 +2384,6 @@ impl OperationPack {
         }
         Ok((checks, read))
     }
-
-    /// The slot decisions kept beside a type for one form, oldest first.
-    async fn decisions_for(
-        &self,
-        namespace: &str,
-        type_id: &str,
-        form_id: &str,
-    ) -> Result<Vec<Decision>, RuntimeError> {
-        let mut reader = self.runtime.sql().reader().await?;
-        let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/decisions-for.sql"),
-                vec![text(namespace), text(type_id), text(form_id)],
-            ))
-            .await?;
-        drop(reader);
-        let decisions = rows
-            .iter()
-            .map(|row| {
-                Ok(Decision {
-                    id: col_text(row, "decision_id")?,
-                    subjects: subject_ids(row)?,
-                    slot: col_opt_text(row, "slot")?,
-                })
-            })
-            .collect::<StorageResult<_>>()?;
-        Ok(decisions)
-    }
-
-    /// Where each input the frontier finds missing can be found (ADR-222 A1.4), all read in the
-    /// namespace that publishes the type: its newest source order, the lines that state each
-    /// sought field and its parent fields in the forms pack, and the slot each subject of those
-    /// lines fills by A1.3. Nothing is read when nothing is sought. Returns
-    /// the places by (field, slot), the source order read and the form revisions read.
-    async fn read_places(
-        &self,
-        loaded: &Loaded,
-        sought: BTreeSet<(String, Option<String>)>,
-        named_forms: &BTreeMap<String, BTreeSet<String>>,
-        registry: &VerbRegistry,
-        token: &NamespaceToken,
-    ) -> Result<(Places, Value, Vec<Value>), RuntimeError> {
-        if sought.is_empty() {
-            return Ok((Places::new(), Value::Null, Vec::new()));
-        }
-        let mut reader = self.runtime.sql().reader().await?;
-        let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/source-order-newest.sql"),
-                vec![text(&loaded.type_namespace)],
-            ))
-            .await?;
-        drop(reader);
-        let (order, order_view) = match rows.first() {
-            Some(row) => {
-                let held = col_text(row, "digest")?;
-                let bytes = col_bytes(row, "order_bytes")?;
-                if digest(&bytes) != held {
-                    return Err(corrupt(format!(
-                        "source_order v{} does not match its digest",
-                        col_i64(row, "version")?
-                    ))
-                    .into());
-                }
-                let order: SourceOrder = serde_json::from_slice(&bytes)
-                    .map_err(|e| RuntimeError::Internal(format!("source order: {e}")))?;
-                let view = json!({
-                    "namespace": loaded.type_namespace,
-                    "version": order.version,
-                    "digest": held,
-                });
-                (order.places, view)
-            }
-            None => (Vec::new(), Value::Null),
-        };
-
-        // The forms are read where the type is published, beside its source order.
-        let forms_namespace = loaded.type_namespace.as_str();
-        // Each sought field's lines, and the fields it narrows up the chain, nearest first,
-        // each with its lines. The forms pack refuses a cycle of narrows; the walk also stops
-        // at a field it has seen.
-        let mut stated: HashMap<String, Vec<Value>> = HashMap::new();
-        let mut broader: HashMap<String, Option<String>> = HashMap::new();
-        let mut parents: HashMap<String, Vec<String>> = HashMap::new();
-        for field in sought.iter().map(|(field, _)| field) {
-            if parents.contains_key(field) {
-                continue;
-            }
-            let mut chain: Vec<String> = Vec::new();
-            let mut at = field.clone();
-            loop {
-                if let Entry::Vacant(entry) = broader.entry(at.clone()) {
-                    let reply = field_lines(registry, token, forms_namespace, &at).await?;
-                    entry.insert(
-                        reply["broader"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .next(),
-                    );
-                    // A line on a form its type's documents do not name is not a place
-                    // (A15.3).
-                    let lines = stated_by(&reply)
-                        .into_iter()
-                        .filter(|row| {
-                            row["document_type"]
-                                .as_str()
-                                .zip(row["form"].as_str())
-                                .is_none_or(|(document_type, form)| {
-                                    reads_form(named_forms, document_type, form)
-                                })
-                        })
-                        .collect();
-                    stated.insert(at.clone(), lines);
-                }
-                match broader.get(&at).cloned().flatten() {
-                    Some(up) if up != *field && !chain.contains(&up) => {
-                        chain.push(up.clone());
-                        at = up;
-                    }
-                    _ => break,
-                }
-            }
-            parents.insert(field.clone(), chain);
-        }
-
-        // Which slot each subject of each form revision read fills.
-        let revisions: BTreeSet<(String, String)> = stated
-            .values()
-            .flatten()
-            .filter_map(|row| {
-                Some((
-                    row["form"].as_str()?.to_owned(),
-                    row["revision"].as_str()?.to_owned(),
-                ))
-            })
-            .collect();
-        let terms = if revisions.is_empty() {
-            Terms::default()
-        } else {
-            Terms::from_reply(
-                &forms_read(
-                    registry,
-                    token,
-                    "forms.terms",
-                    json!({ "namespace": forms_namespace }),
-                )
-                .await?,
-            )
-        };
-        let mut decisions: HashMap<String, Vec<Decision>> = HashMap::new();
-        let mut slot_of: HashMap<(String, String), HashMap<String, Option<String>>> =
-            HashMap::new();
-        for (form, revision) in &revisions {
-            let declared = forms_read(
-                registry,
-                token,
-                "forms.subjects",
-                json!({ "form": form, "revision": revision, "namespace": forms_namespace }),
-            )
-            .await?;
-            let subjects: Vec<Subject> = declared["subjects"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Subject::from_view)
-                .collect();
-            if !decisions.contains_key(form) {
-                let held = self
-                    .decisions_for(&loaded.type_namespace, &loaded.definition.id, form)
-                    .await?;
-                decisions.insert(form.clone(), held);
-            }
-            let resolution = resolve(
-                &loaded.definition,
-                &terms,
-                &subjects,
-                decisions.get(form).map(Vec::as_slice).unwrap_or_default(),
-            );
-            let slots = resolution
-                .subjects
-                .iter()
-                .filter_map(|view| {
-                    Some((
-                        fold(view["subject"].as_str()?),
-                        view["slot"].as_str().map(str::to_owned),
-                    ))
-                })
-                .collect();
-            slot_of.insert((form.clone(), revision.clone()), slots);
-        }
-
-        // A line answers a requirement about the operation whoever it is about, and a
-        // requirement about a slot when its subject fills that slot.
-        let fills = |row: &Value, slot: &Option<String>| -> bool {
-            let Some(slot) = slot else {
-                return true;
-            };
-            let (Some(form), Some(revision), Some(subject)) = (
-                row["form"].as_str(),
-                row["revision"].as_str(),
-                row["subject"].as_str(),
-            ) else {
-                return false;
-            };
-            slot_of
-                .get(&(form.to_owned(), revision.to_owned()))
-                .and_then(|slots| slots.get(&fold(subject)))
-                .is_some_and(|filled| filled.as_deref() == Some(slot.as_str()))
-        };
-        // The source order's places first, in its order, then the rest by name.
-        let rank = |document_type: &str| -> (usize, String) {
-            (
-                order
-                    .iter()
-                    .position(|place| place == document_type)
-                    .unwrap_or(order.len()),
-                document_type.to_owned(),
-            )
-        };
-        let line = |row: &Value| json!({"form": row["form"], "revision": row["revision"], "subject": row["subject"]});
-        let mut places = Places::new();
-        for (field, slot) in sought {
-            let mut by_place: BTreeMap<(usize, String), (bool, Vec<Value>)> = BTreeMap::new();
-            for row in stated.get(&field).into_iter().flatten() {
-                let Some(document_type) = row["document_type"].as_str() else {
-                    continue;
-                };
-                if !fills(row, &slot) {
-                    continue;
-                }
-                by_place
-                    .entry(rank(document_type))
-                    .or_insert_with(|| (row["system"].as_bool() == Some(true), Vec::new()))
-                    .1
-                    .push(line(row));
-            }
-            let found_places = by_place
-                .into_iter()
-                .map(|((_, document_type), (system, lines))| {
-                    json!({"document_type": document_type, "system": system, "lines": lines})
-                })
-                .collect();
-            // The nearest broader field first, then the next one up; within one, the source
-            // order's places first. A depth names one field of the chain.
-            let mut in_part: Vec<(usize, (usize, String), Value)> = Vec::new();
-            for (depth, parent) in parents.get(&field).into_iter().flatten().enumerate() {
-                for row in stated.get(parent).into_iter().flatten() {
-                    let Some(document_type) = row["document_type"].as_str() else {
-                        continue;
-                    };
-                    if !fills(row, &slot) {
-                        continue;
-                    }
-                    let mut part = line(row);
-                    part["stated"] = json!(parent);
-                    part["required"] = json!(field);
-                    part["document_type"] = json!(document_type);
-                    part["system"] = json!(row["system"].as_bool() == Some(true));
-                    in_part.push((depth, rank(document_type), part));
-                }
-            }
-            in_part.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-            places.insert(
-                (field, slot),
-                Found {
-                    places: found_places,
-                    stated_in_part: in_part.into_iter().map(|(_, _, part)| part).collect(),
-                },
-            );
-        }
-        let read = revisions
-            .into_iter()
-            .map(|(form, revision)| json!({"form": form, "revision": revision}))
-            .collect();
-        Ok((places, order_view, read))
-    }
-
-    async fn resolve(
-        &self,
-        params: Params,
-        registry: &VerbRegistry,
-        token: &NamespaceToken,
-    ) -> Result<Value, RuntimeError> {
-        let type_id = params.str("type")?;
-        let version = params.opt_i64("version")?;
-        if version.is_some_and(|v| v < 1) {
-            return Err(params.invalid("version must be 1 or more"));
-        }
-        let type_namespace = params.opt_str("type_namespace")?;
-        check_type_namespace_readable(&params, token, type_namespace.as_deref())?;
-        let form = params.str("form")?;
-        let revision = params.opt_str("revision")?;
-        let mut reader = self.runtime.sql().reader().await?;
-        let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-find.sql"),
-                vec![
-                    text(&type_id),
-                    text(&visible_namespaces_json(token)),
-                    SqlValue::from_opt_text(type_namespace.as_deref()),
-                    SqlValue::from_opt_i64(version),
-                ],
-            ))
-            .await?;
-        drop(reader);
-        let Some(row) = rows.first() else {
-            return Err(type_not_found(
-                &params,
-                token,
-                &type_id,
-                version,
-                type_namespace.as_deref(),
-            ));
-        };
-        let namespaces: BTreeSet<String> = rows
-            .iter()
-            .map(|row| col_text(row, "namespace"))
-            .collect::<StorageResult<_>>()?;
-        if namespaces.len() > 1 {
-            return Err(params.refused(Refusal::new(
-                "ambiguous_type",
-                format!(
-                    "{type_id} is published in {}; name one as type_namespace",
-                    namespaces.into_iter().collect::<Vec<_>>().join(", ")
-                ),
-            )));
-        }
-        let definition_namespace = col_text(row, "namespace")?;
-        let type_digest = col_text(row, "digest")?;
-        let bytes = checked_definition(row, "operation_type", &type_digest)?;
-        let definition: OperationType = serde_json::from_slice(&bytes)
-            .map_err(|e| RuntimeError::Internal(format!("operation type {type_id}: {e}")))?;
-
-        let mut args = json!({ "form": form });
-        if let Some(revision) = &revision {
-            args["revision"] = json!(revision);
-        }
-        let declared = forms_read(registry, token, "forms.subjects", args).await?;
-        let terms =
-            Terms::from_reply(&forms_read(registry, token, "forms.terms", json!({})).await?);
-        let form_id = declared["form"]["form_id"]
-            .as_str()
-            .ok_or_else(|| RuntimeError::Internal("forms.subjects named no form_id".to_owned()))?
-            .to_owned();
-        let subjects: Vec<Subject> = declared["subjects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Subject::from_view)
-            .collect();
-
-        let decisions = self
-            .decisions_for(&definition_namespace, &type_id, &form_id)
-            .await?;
-        let resolution = resolve(&definition, &terms, &subjects, &decisions);
-        Ok(json!({
-            "type": {
-                "namespace": definition_namespace,
-                "id": definition.id,
-                "version": definition.version,
-                "digest": type_digest,
-            },
-            "form": declared["form"],
-            "subjects": resolution.subjects,
-            "lapsed": resolution.lapsed,
-            "decisions_read": decisions.len(),
-        }))
-    }
-
-    async fn decide(
-        &self,
-        params: Params,
-        registry: &VerbRegistry,
-        token: &NamespaceToken,
-    ) -> Result<Value, RuntimeError> {
-        let type_id = params.str("type")?;
-        let form = params.str("form")?;
-        let reason = params.str("reason")?;
-        let given: Vec<String> = match params.opt_value("subjects") {
-            Some(Value::Array(items)) if !items.is_empty() => items
-                .iter()
-                .map(|item| {
-                    item.as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| params.invalid("subjects is a list of subject ids"))
-                })
-                .collect::<Result<_, _>>()?,
-            _ => return Err(params.invalid("subjects is required: a list of subject ids")),
-        };
-        let slot = params.opt_str("slot")?;
-        let not_this_type = match params.opt_value("not_this_type") {
-            None => false,
-            Some(Value::Bool(flag)) => *flag,
-            Some(_) => return Err(params.invalid("not_this_type must be true or false")),
-        };
-        if slot.is_some() == not_this_type {
-            return Err(params.invalid("give exactly one of slot and not_this_type"));
-        }
-        let namespace = token.namespace().as_str().to_owned();
-        let mut reader = self.runtime.sql().reader().await?;
-        let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/definition-find.sql"),
-                vec![
-                    text(&type_id),
-                    text(&json!([namespace]).to_string()),
-                    text(&namespace),
-                    SqlValue::Null,
-                ],
-            ))
-            .await?;
-        drop(reader);
-        let Some(row) = rows.first() else {
-            return Err(params.refused(Refusal::new(
-                "unknown_type",
-                format!(
-                    "{type_id} is not published in {namespace}; a decision is kept beside its type"
-                ),
-            )));
-        };
-        let type_digest = col_text(row, "digest")?;
-        let bytes = checked_definition(row, "operation_type", &type_digest)?;
-        let definition: OperationType = serde_json::from_slice(&bytes)
-            .map_err(|e| RuntimeError::Internal(format!("operation type {type_id}: {e}")))?;
-        if let Some(slot) = &slot {
-            if definition.slot(slot).is_none() {
-                return Err(params.refused(Refusal::new(
-                    "unknown_slot",
-                    format!("{type_id} v{} has no slot {slot}", definition.version),
-                )));
-            }
-        }
-
-        let declared =
-            forms_read(registry, token, "forms.subjects", json!({ "form": form })).await?;
-        let form_id = declared["form"]["form_id"]
-            .as_str()
-            .ok_or_else(|| RuntimeError::Internal("forms.subjects named no form_id".to_owned()))?
-            .to_owned();
-        let form_revision = declared["form"]["revision"]
-            .as_str()
-            .ok_or_else(|| RuntimeError::Internal("forms.subjects named no revision".to_owned()))?
-            .to_owned();
-        let ids: Vec<String> = declared["subjects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["id"].as_str().map(str::to_owned))
-            .collect();
-        let mut subjects: Vec<String> = Vec::new();
-        for wanted in &given {
-            let Some(id) = ids.iter().find(|id| fold(id) == fold(wanted)) else {
-                return Err(params.refused(Refusal::new(
-                    "unknown_subject",
-                    format!("{form_id}@{form_revision} declares no subject {wanted}"),
-                )));
-            };
-            if !subjects.contains(id) {
-                subjects.push(id.clone());
-            }
-        }
-
-        let decision_id = uuid::Uuid::now_v7().to_string();
-        let decided_by = token.actor().id.clone();
-        let now = now_us();
-        let verb = params.verb.clone();
-        let (unit_ns, unit_id, unit_type, unit_form) = (
-            namespace.clone(),
-            decision_id.clone(),
-            type_id.clone(),
-            form_id.clone(),
-        );
-        let (unit_subjects, unit_slot, unit_reason, unit_by) = (
-            subjects.clone(),
-            slot.clone(),
-            reason.clone(),
-            decided_by.clone(),
-        );
-        let (unit_version, unit_revision) = (definition.version, form_revision.clone());
-        let op: AtomicUnitOp = Box::new(move |writer| {
-            Box::pin(async move {
-                let earlier = writer
-                    .query_all(stmt(
-                        include_str!("../sql/decisions-for.sql"),
-                        vec![text(&unit_ns), text(&unit_type), text(&unit_form)],
-                    ))
-                    .await?;
-                let mut supersedes = Vec::new();
-                for row in &earlier {
-                    let named = subject_ids(row)?;
-                    if named
-                        .iter()
-                        .any(|n| unit_subjects.iter().any(|s| fold(s) == fold(n)))
-                    {
-                        supersedes.push(col_text(row, "decision_id")?);
-                    }
-                }
-                writer
-                    .execute(stmt(
-                        include_str!("../sql/decision-insert.sql"),
-                        vec![
-                            text(&unit_ns),
-                            text(&unit_id),
-                            text(&unit_type),
-                            text(&unit_form),
-                            text(&json!(unit_subjects).to_string()),
-                            SqlValue::Integer(unit_version),
-                            text(&unit_revision),
-                            SqlValue::from_opt_text(unit_slot.as_deref()),
-                            text(&unit_reason),
-                            text(&unit_by),
-                            SqlValue::Integer(now),
-                            text(&json!(supersedes).to_string()),
-                        ],
-                    ))
-                    .await?;
-                Ok(boxed(json!(supersedes)))
-            })
-        });
-        let out = self.runtime.sql().atomic_unit(op).await?;
-        let supersedes = unit_value(out, &verb)?;
-        Ok(json!({
-            "decision": {
-                "id": decision_id,
-                "namespace": namespace,
-                "type": {"id": type_id, "version": definition.version},
-                "form": {"form_id": form_id, "revision": form_revision},
-                "subjects": subjects,
-                "slot": slot,
-                "not_this_type": not_this_type,
-                "reason": reason,
-                "decided_by": decided_by,
-                "decided_at": format_time(now),
-                "supersedes": supersedes,
-            }
-        }))
-    }
-}
-
-/// A read of the forms pack, made as the caller.
-pub(crate) async fn forms_read(
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-    verb: &str,
-    args: Value,
-) -> Result<Value, RuntimeError> {
-    Box::pin(registry.dispatch_with_identity(verb, args, Some(RequestIdentity::from_token(token))))
-        .await
-}
-
-/// A document type's `forms.neighbourhood` reply, read in `namespace` when given and else in
-/// the caller's, or none when the forms pack holds no document type by that id there. Every
-/// caller refuses on none, so a type it cannot read is never taken as one with no lines; a reply
-/// that is not a document type node is an error. Only the forms pack's own answer for a type it
-/// holds no node of means none: any other refusal of the read (a malformed namespace, a namespace
-/// the caller may not read) is returned as an error naming it, never reported as not loaded.
-async fn document_type_node(
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-    namespace: Option<&str>,
-    id: &str,
-) -> Result<Option<Value>, RuntimeError> {
-    let mut args = json!({ "node": format!("document_type:{id}") });
-    if let Some(namespace) = namespace {
-        args["namespace"] = json!(namespace);
-    }
-    match forms_read(registry, token, "forms.neighbourhood", args).await {
-        Ok(reply) if reply["node"]["type"].as_str() == Some("document_type") => Ok(Some(reply)),
-        Ok(reply) => Err(RuntimeError::Internal(format!(
-            "forms.neighbourhood on document_type:{id} answered a node of type {}",
-            reply["node"]["type"]
-        ))),
-        Err(RuntimeError::InvalidInput(message)) if message == not_loaded(id) => Ok(None),
-        Err(RuntimeError::InvalidInput(message)) => Err(RuntimeError::Internal(format!(
-            "forms.neighbourhood refused the read of document_type:{id}{}: {message}",
-            namespace
-                .map(|namespace| format!(" in {namespace}"))
-                .unwrap_or_default()
-        ))),
-        Err(error) => Err(error),
-    }
-}
-
-/// The refusal `forms.neighbourhood` gives when it holds no document type node by `id` in the
-/// namespace read (khive-pack-forms `find_node`).
-fn not_loaded(id: &str) -> String {
-    format!("no document type \"{id}\" is loaded")
-}
-
-/// The requiring lines of each document type in `sought`, read in `namespace` where the type is
-/// published, with the issuer class of each document type those lines require and the form
-/// revisions whose lines were read (ADR-222 A8.3), and the forms of each sought type, which
-/// the frontier checks (A12.1). Nothing is read when nothing is sought. A
-/// type the forms pack does not return there is refused (`unknown_document_type`), as record
-/// refuses it, so the frontier never reports an unreadable type as one that requires nothing.
-async fn read_requiring(
-    params: &Params,
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-    namespace: &str,
-    type_id: &str,
-    sought: &BTreeSet<String>,
-    named_forms: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<
-    (
-        Requiring,
-        BTreeSet<(String, String)>,
-        BTreeMap<String, BTreeSet<String>>,
-    ),
-    RuntimeError,
-> {
-    let unreadable = |document_type: &str| {
-        params.refused(Refusal::new(
-            "unknown_document_type",
-            format!(
-                "document type \"{document_type}\" is not loaded in the forms pack of {namespace}, where {type_id} is published, so the documents it requires cannot be listed; load it with forms.load"
-            ),
-        ))
-    };
-    let mut requiring = Requiring::default();
-    let mut read = BTreeSet::new();
-    let mut forms_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for document_type in sought {
-        let reply = document_type_node(registry, token, Some(namespace), document_type)
-            .await?
-            .ok_or_else(|| unreadable(document_type))?;
-        forms_of.insert(
-            document_type.clone(),
-            reply["node"]["forms"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|form| form["form_id"].as_str().map(str::to_owned))
-                .filter(|form| reads_form(named_forms, document_type, form))
-                .collect(),
-        );
-        let mut lines = Vec::new();
-        for row in reply["node"]["requires"].as_array().into_iter().flatten() {
-            let (Some(form), Some(revision), Some(line), Some(item), Some(required)) = (
-                row["form"].as_str(),
-                row["revision"].as_str(),
-                row["line"].as_str(),
-                row["item"].as_str(),
-                row["document_type"].as_str(),
-            ) else {
-                // A row the frontier cannot key would drop a requiring line unseen.
-                return Err(RuntimeError::Internal(format!(
-                    "document type {document_type} listed a requiring line without its form, revision, line, item or document type: {row}"
-                )));
-            };
-            if !reads_form(named_forms, document_type, form) {
-                continue;
-            }
-            read.insert((form.to_owned(), revision.to_owned()));
-            lines.push(RequiringLine {
-                form: form.to_owned(),
-                revision: revision.to_owned(),
-                line: line.to_owned(),
-                item: item.to_owned(),
-                document_type: required.to_owned(),
-                necessity: row["necessity"].as_str().map(str::to_owned),
-                group: row["group"].as_str().map(str::to_owned),
-            });
-        }
-        requiring.lines.insert(document_type.clone(), lines);
-    }
-    let required: BTreeSet<String> = requiring
-        .lines
-        .values()
-        .flatten()
-        .map(|line| line.document_type.clone())
-        .collect();
-    for document_type in required {
-        let reply = document_type_node(registry, token, Some(namespace), &document_type)
-            .await?
-            .ok_or_else(|| unreadable(&document_type))?;
-        let issuer_class = reply["node"]["issuer_class"].as_str().map(str::to_owned);
-        requiring.issuer_classes.insert(document_type, issuer_class);
-    }
-    Ok((requiring, read, forms_of))
-}
-
-/// Every printed item of a form's outline by id, however deep its sections nest, and each
-/// one's place in printed order, the order the outline lists them in.
-fn outline_items(
-    outline: &Value,
-    items: &mut HashMap<String, Value>,
-    printed: &mut HashMap<String, usize>,
-) {
-    for entry in outline.as_array().into_iter().flatten() {
-        if entry.get("section").is_some() {
-            outline_items(&entry["contents"], items, printed);
-        } else if let Some(id) = entry["id"].as_str() {
-            let place = printed.len();
-            printed.entry(id.to_owned()).or_insert(place);
-            items.insert(id.to_owned(), entry.clone());
-        }
-    }
-}
-
-/// A field's `forms.neighbourhood` reply, read in `namespace`, or null when the forms pack holds
-/// no form, field or term by that name there. Only the forms pack's own answer for a name it
-/// holds no node of means null, so a field it cannot read is never taken as one no line states;
-/// a reply that is not a field node is an error, and any other refusal of the read (a malformed
-/// namespace, a namespace the caller may not read) is returned as an error naming the field and
-/// the namespace.
-async fn field_lines(
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-    namespace: &str,
-    field: &str,
-) -> Result<Value, RuntimeError> {
-    match forms_read(
-        registry,
-        token,
-        "forms.neighbourhood",
-        json!({ "node": field, "namespace": namespace }),
-    )
-    .await
-    {
-        Ok(reply) if reply["node"]["type"].as_str() == Some("field") => Ok(reply),
-        Ok(reply) => Err(RuntimeError::Internal(format!(
-            "forms.neighbourhood on field \"{field}\" in {namespace} answered a node of type {}",
-            reply["node"]["type"]
-        ))),
-        Err(RuntimeError::InvalidInput(message)) if message == not_named(field.trim()) => {
-            Ok(Value::Null)
-        }
-        Err(RuntimeError::InvalidInput(message)) => Err(RuntimeError::Internal(format!(
-            "forms.neighbourhood refused the read of field \"{field}\" in {namespace}: {message}"
-        ))),
-        Err(error) => Err(error),
-    }
-}
-
-/// The refusal `forms.neighbourhood` gives when it holds no form, field or term by `name` in
-/// the namespace read (khive-pack-forms `find_node`).
-fn not_named(name: &str) -> String {
-    format!("no form, field or term is named \"{name}\"")
-}
-
-/// The lines a field reply says state the field (ADR-222 A2.8).
-fn stated_by(reply: &Value) -> Vec<Value> {
-    reply["stated_by"].as_array().cloned().unwrap_or_default()
-}
-
-/// Refuse a type whose slot names a kind, role or relation that is not a term of the
-/// namespace by name or alias. The terms are read only when a slot names one.
-async fn check_terms(
-    params: &Params,
-    compiled: &[Compiled],
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-) -> Result<(), RuntimeError> {
-    let mut named: Vec<(&str, &str, &str, &str)> = Vec::new();
-    for type_ in compiled {
-        for slot in &type_.definition.slots {
-            for (list, term) in [
-                ("kind", slot.kind.as_deref()),
-                ("role", slot.role.as_deref()),
-                (
-                    "relation",
-                    slot.defined_by.as_ref().map(|d| d.relation.as_str()),
-                ),
-            ] {
-                if let Some(term) = term {
-                    named.push((&type_.definition.id, &slot.name, list, term));
-                }
-            }
-        }
-    }
-    if named.is_empty() {
-        return Ok(());
-    }
-    let terms = Terms::from_reply(&forms_read(registry, token, "forms.terms", json!({})).await?);
-    match named.iter().find(|(_, _, list, term)| !terms.knows(list, term)) {
-        Some((type_id, slot, list, term)) => Err(params.refused(Refusal::new(
-            "unknown_term",
-            format!(
-                "{type_id}: slot {slot} names the {list} \"{term}\", which is not a {list} of this namespace by name or alias; load it with forms.load"
-            ),
-        ))),
-        None => Ok(()),
-    }
-}
-
-fn subject_ids(row: &SqlRow) -> StorageResult<Vec<String>> {
-    serde_json::from_str(&col_text(row, "subject_ids")?)
-        .map_err(|e| corrupt(format!("column subject_ids: {e}")))
-}
-
-fn summary(type_: &Compiled) -> Value {
-    json!({
-        "id": type_.operation_type.id,
-        "version": type_.operation_type.version,
-        "digest": type_.operation_type.digest,
-        "steps": type_
-            .step_types
-            .iter()
-            .map(|step| json!({"id": step.id, "version": step.version, "digest": step.digest}))
-            .collect::<Vec<_>>(),
-    })
-}
-
-/// Refuse a requirement or product that names a field the forms pack does not hold, or names
-/// it by anything but its canonical name in some case and spacing. Each distinct name is read
-/// once, through `forms.neighbourhood`. Returns each field by its folded name: its canonical
-/// name and its value type.
-async fn read_fields(
-    params: &Params,
-    named: &BTreeSet<String>,
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-) -> Result<BTreeMap<String, (String, String)>, RuntimeError> {
-    let mut fields = BTreeMap::new();
-    for field in named {
-        let unknown = |why: &str| {
-            params.refused(Refusal::new(
-                "unknown_field",
-                format!("field \"{field}\" {why}; load it with forms.load"),
-            ))
-        };
-        let reply = match forms_read(
-            registry,
-            token,
-            "forms.neighbourhood",
-            json!({ "node": field }),
-        )
-        .await
-        {
-            Ok(reply) => reply,
-            Err(RuntimeError::InvalidInput(message)) => {
-                return Err(unknown(&format!(
-                    "is not a field of this namespace (forms.neighbourhood: {message})"
-                )))
-            }
-            Err(error) => return Err(error),
-        };
-        if reply["node"]["type"].as_str() != Some("field") {
-            return Err(unknown("names a forms node that is not a field"));
-        }
-        let canonical = reply["field"]["name"].as_str().unwrap_or_default();
-        if fold(canonical) != fold(field) {
-            return Err(unknown(&format!(
-                "is not a canonical field name (it answers to \"{canonical}\")"
-            )));
-        }
-        let value_type = reply["field"]["value_type"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        fields.insert(fold(canonical), (canonical.to_owned(), value_type));
-    }
-    Ok(fields)
-}
-
-/// Refuse a requirement whose value type is not its field's (ADR-222 A2.2), the fields being
-/// those `read_fields` returned. A step type pinned from the namespace was checked when it was
-/// published.
-fn check_value_types(
-    params: &Params,
-    document: &Document,
-    fields: &BTreeMap<String, (String, String)>,
-) -> Result<(), RuntimeError> {
-    for stored in document.step_types.iter().chain(
-        document
-            .operation_types
-            .iter()
-            .flat_map(|type_| type_.step_types.iter()),
-    ) {
-        let step_type: StepType = serde_json::from_slice(&stored.bytes)
-            .map_err(|e| RuntimeError::Internal(format!("step type {}: {e}", stored.id)))?;
-        for need in &step_type.requires {
-            let held = fields
-                .get(&fold(&need.field))
-                .map(|(_, value_type)| value_type.as_str())
-                .unwrap_or_default();
-            if held != need.value_type {
-                return Err(params.refused(Refusal::new(
-                    "value_type_mismatch",
-                    format!(
-                        "{}: step {} requires {} as {}, but the field holds {held}",
-                        step_type.id, step_type.name, need.field, need.value_type
-                    ),
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Refuse a source order that names a place the forms pack has not loaded (ADR-222 A2.6). A
-/// place is a document type or system, named by its id; each is read once, through
-/// `forms.neighbourhood` as `document_type:<id>`, as the caller.
-async fn check_places(
-    params: &Params,
-    document: &Document,
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-) -> Result<(), RuntimeError> {
-    let Some((_, order)) = &document.source_order else {
-        return Ok(());
-    };
-    for place in &order.places {
-        let unknown = |why: &str| {
-            params.refused(Refusal::new(
-                "unknown_place",
-                format!("place \"{place}\" {why}; load it with forms.load"),
-            ))
-        };
-        if place.contains('@') {
-            return Err(unknown(
-                "names a form revision, and a place is a document type",
-            ));
-        }
-        let reply = match forms_read(
-            registry,
-            token,
-            "forms.neighbourhood",
-            json!({ "node": format!("document_type:{place}") }),
-        )
-        .await
-        {
-            Ok(reply) => reply,
-            Err(RuntimeError::InvalidInput(message)) => {
-                return Err(unknown(&format!(
-                    "is not a document type of this namespace (forms.neighbourhood: {message})"
-                )))
-            }
-            Err(error) => return Err(error),
-        };
-        if reply["node"]["type"].as_str() != Some("document_type") {
-            return Err(unknown("names a forms node that is not a document type"));
-        }
-    }
-    Ok(())
-}
-
-/// Refuse a step type, or a step given inside a type, whose document type the forms pack has
-/// not loaded in the publishing namespace (ADR-222 A8.1a). Each type is read once, through
-/// `forms.neighbourhood` as `document_type:<id>`, as the caller.
-async fn check_document_types(
-    params: &Params,
-    document: &Document,
-    registry: &VerbRegistry,
-    token: &NamespaceToken,
-) -> Result<(), RuntimeError> {
-    let mut named: BTreeMap<String, String> = BTreeMap::new();
-    for stored in document.step_types.iter().chain(
-        document
-            .operation_types
-            .iter()
-            .flat_map(|type_| type_.step_types.iter()),
-    ) {
-        let step_type: StepType = serde_json::from_slice(&stored.bytes)
-            .map_err(|e| RuntimeError::Internal(format!("step type {}: {e}", stored.id)))?;
-        if let Some(document_type) = step_type.document_type {
-            named
-                .entry(document_type)
-                .or_insert_with(|| stored.id.clone());
-        }
-    }
-    for (document_type, step_type) in &named {
-        if document_type_node(registry, token, None, document_type)
-            .await?
-            .is_none()
-        {
-            return Err(params.refused(Refusal::new(
-                "unknown_document_type",
-                format!(
-                    "step type {step_type} names the document type \"{document_type}\", which the forms pack has not loaded in this namespace; document types load before the operation types that name them, so load it with forms.load first"
-                ),
-            )));
-        }
-    }
-    Ok(())
-}
-
-async fn insert_source_order(
-    writer: &mut dyn SqlWriter,
-    namespace: &str,
-    stored: &Stored,
-    now: i64,
-) -> StorageResult<()> {
-    writer
-        .execute(stmt(
-            include_str!("../sql/source-order-insert.sql"),
-            vec![
-                text(namespace),
-                SqlValue::Integer(stored.version),
-                text(&stored.digest),
-                SqlValue::Blob(stored.bytes.clone()),
-                text(&stored.source),
-                SqlValue::Integer(now),
-            ],
-        ))
-        .await?;
-    Ok(())
-}
-
-/// True when the namespace already holds this source order version with the same digest; a
-/// different order under a held version is refused.
-async fn held_order(
-    writer: &mut dyn SqlWriter,
-    verb: &str,
-    namespace: &str,
-    stored: &Stored,
-) -> StorageResult<bool> {
-    let held = writer
-        .query_row(stmt(
-            include_str!("../sql/source-order-get.sql"),
-            vec![text(namespace), SqlValue::Integer(stored.version)],
-        ))
-        .await?;
-    let Some(row) = held else {
-        return Ok(false);
-    };
-    let held_digest = col_text(&row, "digest")?;
-    if held_digest != stored.digest {
-        return Err(refuse(
-            verb,
-            Refusal::new(
-                "version_conflict",
-                format!(
-                    "source_order v{} is published with a different order ({held_digest}); publish a new version",
-                    stored.version
-                ),
-            ),
-        ));
-    }
-    Ok(true)
-}
-
-async fn insert_namespace_list(
-    writer: &mut dyn SqlWriter,
-    namespace: &str,
-    stored: &Stored,
-    now: i64,
-) -> StorageResult<()> {
-    writer
-        .execute(stmt(
-            include_str!("../sql/namespace-list-insert.sql"),
-            vec![
-                text(namespace),
-                text(stored.kind),
-                SqlValue::Integer(stored.version),
-                text(&stored.digest),
-                SqlValue::Blob(stored.bytes.clone()),
-                text(&stored.source),
-                SqlValue::Integer(now),
-            ],
-        ))
-        .await?;
-    Ok(())
-}
-
-/// True when the namespace already holds this version of the goal list or word list with the
-/// same digest; a different list under a held version is refused.
-async fn held_namespace_list(
-    writer: &mut dyn SqlWriter,
-    verb: &str,
-    namespace: &str,
-    stored: &Stored,
-) -> StorageResult<bool> {
-    let held = writer
-        .query_row(stmt(
-            include_str!("../sql/namespace-list-get.sql"),
-            vec![
-                text(namespace),
-                text(stored.kind),
-                SqlValue::Integer(stored.version),
-            ],
-        ))
-        .await?;
-    let Some(row) = held else {
-        return Ok(false);
-    };
-    let held_digest = col_text(&row, "digest")?;
-    if held_digest != stored.digest {
-        return Err(refuse(
-            verb,
-            Refusal::new(
-                "version_conflict",
-                format!(
-                    "{} v{} is published with a different list ({held_digest}); publish a new version",
-                    stored.kind, stored.version
-                ),
-            ),
-        ));
-    }
-    Ok(true)
-}
-
-/// The newest goal list `namespace` publishes, read back against its digest, or none.
-async fn newest_goal_list(
-    runtime: &KhiveRuntime,
-    namespace: &str,
-) -> Result<Option<(String, GoalList)>, RuntimeError> {
-    newest_namespace_list(runtime, namespace, "goal_list").await
-}
-
-/// The newest word list `namespace` publishes, read back against its digest, or none.
-async fn newest_word_list(
-    runtime: &KhiveRuntime,
-    namespace: &str,
-) -> Result<Option<(String, WordList)>, RuntimeError> {
-    newest_namespace_list(runtime, namespace, "word_list").await
-}
-
-/// The newest version of `list` that `namespace` publishes, read back against its digest, or
-/// none.
-async fn newest_namespace_list<T: serde::de::DeserializeOwned>(
-    runtime: &KhiveRuntime,
-    namespace: &str,
-    list: &str,
-) -> Result<Option<(String, T)>, RuntimeError> {
-    let mut reader = runtime.sql().reader().await?;
-    let Some(row) = reader
-        .query_row(stmt(
-            include_str!("../sql/namespace-list-newest.sql"),
-            vec![text(namespace), text(list)],
-        ))
-        .await?
-    else {
-        return Ok(None);
-    };
-    let held = col_text(&row, "digest")?;
-    let bytes = col_bytes(&row, "list_bytes")?;
-    if digest(&bytes) != held {
-        return Err(corrupt(format!(
-            "{list} v{} of {namespace} does not match its digest",
-            col_i64(&row, "version")?
-        ))
-        .into());
-    }
-    let value: T = serde_json::from_slice(&bytes)
-        .map_err(|e| RuntimeError::Internal(format!("{list} of {namespace}: {e}")))?;
-    Ok(Some((held, value)))
-}
-
-fn stored_summary(stored: &Stored) -> Value {
-    json!({"id": stored.id, "version": stored.version, "digest": stored.digest})
-}
-
-async fn insert_definition(
-    writer: &mut dyn SqlWriter,
-    namespace: &str,
-    stored: &Stored,
-    now: i64,
-) -> StorageResult<()> {
-    writer
-        .execute(stmt(
-            include_str!("../sql/definition-insert.sql"),
-            vec![
-                text(namespace),
-                text(&stored.id),
-                SqlValue::Integer(stored.version),
-                text(stored.kind),
-                text(&stored.digest),
-                SqlValue::Blob(stored.bytes.clone()),
-                text(&stored.source),
-                SqlValue::Integer(now),
-            ],
-        ))
-        .await?;
-    Ok(())
-}
-
-/// True when the definition is already stored with the same digest; a different digest under
-/// the same id and version is refused.
-async fn held_same(
-    writer: &mut dyn SqlWriter,
-    verb: &str,
-    namespace: &str,
-    stored: &crate::definition::Stored,
-) -> StorageResult<bool> {
-    let held = writer
-        .query_row(stmt(
-            include_str!("../sql/definition-get.sql"),
-            vec![
-                text(namespace),
-                text(&stored.id),
-                SqlValue::Integer(stored.version),
-            ],
-        ))
-        .await?;
-    let Some(row) = held else {
-        return Ok(false);
-    };
-    if col_text(&row, "kind")? != stored.kind {
-        return Err(refuse(
-            verb,
-            Refusal::new(
-                "kind_conflict",
-                format!("{} is published in {namespace} as another kind", stored.id),
-            ),
-        ));
-    }
-    let held_digest = col_text(&row, "digest")?;
-    if held_digest != stored.digest {
-        return Err(refuse(
-            verb,
-            Refusal::new(
-                "version_conflict",
-                format!(
-                    "{} v{} is published with a different definition ({held_digest}); publish a new version",
-                    stored.id, stored.version
-                ),
-            ),
-        ));
-    }
-    // Names in vocabularies are not in the published bytes, so the same digest can come with
-    // other names. A version keeps the names it was published with (A2.10).
-    let held_source = col_opt_text(&row, "source_bytes")?.unwrap_or_default();
-    if source_names(stored.kind, &stored.source) != source_names(stored.kind, &held_source) {
-        return Err(refuse(
-            verb,
-            Refusal::new(
-                "version_conflict",
-                format!(
-                    "{} v{} is published with other names in vocabularies; publish a new version to name it otherwise",
-                    stored.id, stored.version
-                ),
-            ),
-        ));
-    }
-    Ok(true)
-}
-
-fn source_names(kind: &str, source: &str) -> Vec<crate::graph::NameSpec> {
-    serde_json::from_str::<Value>(source)
-        .map(|source| crate::graph::names_in_source(kind, &source))
-        .unwrap_or_default()
-}
-
-/// Writes a record and the actor whose call wrote it (ADR-222 A11.1), in the caller's unit.
-async fn insert_record(
-    writer: &mut dyn SqlWriter,
-    operation_id: &str,
-    namespace: &str,
-    sequence: i64,
-    record: &Prepared,
-    now: i64,
-    recorded_by: &str,
-) -> StorageResult<()> {
-    writer
-        .execute(stmt(
-            include_str!("../sql/record-insert.sql"),
-            vec![
-                text(operation_id),
-                SqlValue::Integer(sequence),
-                text(namespace),
-                text(record.payload.kind()),
-                text(&record.key),
-                text(&record.digest),
-                SqlValue::Blob(record.bytes.clone()),
-                SqlValue::Integer(record.observed_at_us.unwrap_or(now)),
-                SqlValue::Integer(now),
-            ],
-        ))
-        .await?;
-    writer
-        .execute(stmt(
-            include_str!("../sql/record-actor-insert.sql"),
-            vec![
-                text(operation_id),
-                SqlValue::Integer(sequence),
-                text(namespace),
-                text(recorded_by),
-            ],
-        ))
-        .await?;
-    Ok(())
 }
 
 #[cfg(test)]

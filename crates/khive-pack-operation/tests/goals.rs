@@ -173,6 +173,7 @@ async fn an_operation_opened_with_no_type_records_its_goals_from_its_namespace_l
     );
     assert_eq!(published["word_list_published"], Value::Null, "{published}");
 
+    let before = now_us();
     let opened = store
         .open(json!({
             "goals": ["zoning permit", "renewal", "zoning permit"],
@@ -180,12 +181,17 @@ async fn an_operation_opened_with_no_type_records_its_goals_from_its_namespace_l
         }))
         .await
         .expect("an operation opens with no type");
+    let after = now_us();
     assert_eq!(opened["type"], Value::Null, "{opened}");
     assert_eq!(opened["slots"], json!([]), "{opened}");
     assert_eq!(opened["goals"], json!(["zoning permit", "renewal"]));
     assert_eq!(opened["goal_list"]["namespace"], OFFICE, "{opened}");
     assert_eq!(opened["goal_list"]["version"], 1, "{opened}");
     assert_eq!(opened["opened_at"], "2030-01-02T03:04:05.000000Z");
+    assert!(
+        opened["recorded_at"].is_string() && opened["recorded_at"] != opened["opened_at"],
+        "{opened}"
+    );
 
     let operation = id(&opened);
     assert_eq!(
@@ -207,6 +213,26 @@ async fn an_operation_opened_with_no_type_records_its_goals_from_its_namespace_l
             .await,
         [format!("{STATED_US}|none")]
     );
+    // The operation keeps the time the store wrote it beside the stated one.
+    let recorded: i64 = store
+        .values(
+            "SELECT CAST(recorded_at_us AS TEXT) AS value FROM operations WHERE operation_id = ?1",
+            &operation,
+        )
+        .await[0]
+        .parse()
+        .expect("the store's time");
+    assert!(
+        (before..=after).contains(&recorded),
+        "{before} {recorded} {after}"
+    );
+}
+
+fn now_us() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch");
+    i64::try_from(elapsed.as_micros()).expect("microseconds")
 }
 
 #[tokio::test]
@@ -320,6 +346,8 @@ async fn a_typed_operation_reads_past_its_goals() {
             .expect("the frontier reads past a goal");
         let applied = frontier["records_applied"].take();
         frontier["operation_id"].take();
+        // Each open is written at its own time.
+        assert!(frontier["recorded_at"].take().is_string());
         frontiers.push((applied, frontier, records.len()));
         store
             .call(
@@ -351,6 +379,19 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
             json!({"goals": [" "]}),
             "goals[0] must be a non-empty string",
         ),
+        (
+            json!({"goals": (0..65).map(|n| format!("g{n}")).collect::<Vec<_>>()}),
+            "too_many_goals",
+        ),
+        (
+            json!({"goals": vec!["zoning permit"; 65]}),
+            "was given 65 goals; one open names at most 64",
+        ),
+        // At the bound the goals are read against the list.
+        (
+            json!({"goals": (0..64).map(|n| format!("g{n}")).collect::<Vec<_>>()}),
+            "unknown_goal",
+        ),
     ] {
         let refused = store.open(params.clone()).await.expect_err("refused");
         assert!(refused.contains(expected), "{params}: {refused}");
@@ -379,8 +420,8 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
         );
     }
 
-    // An act on an operation with no type names an act type, which record does not take yet;
-    // bind takes no role, so it points to record.
+    // An act on an operation with no type names an act type, never a step; bind takes no role,
+    // so it points to record.
     let refused = store
         .call(
             clerk(),
@@ -390,7 +431,7 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
         .await
         .expect_err("a step on an untyped operation");
     assert!(
-        refused.contains("kind_not_available") && refused.contains("recorded by act type"),
+        refused.contains("invalid") && refused.contains("has no step request"),
         "{refused}"
     );
     let refused = store
@@ -605,6 +646,28 @@ async fn an_operation_opened_with_no_type_records_against_the_forms_pack_and_its
             json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned", "about": ["nothing"]}]),
             "unknown_record",
         ),
+        // about names at most 64 keys of at most 512 bytes; 64 keys pass the bound and are
+        // looked up.
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned",
+                "about": (0..65).map(|n| format!("k{n}")).collect::<Vec<_>>()}]),
+            "items[0].about names 65 records; an observation names at most 64",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned",
+                "about": ["k".repeat(513)]}]),
+            "about_too_large",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned",
+                "about": ["d1", "k".repeat(513)]}]),
+            "items[0].about[1] is 513 bytes; a record key named in about holds at most 512",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned",
+                "about": (0..64).map(|n| format!("k{n}")).collect::<Vec<_>>()}]),
+            "about names k0, which is no act or document record",
+        ),
         (
             json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "filed", "check": "c"}]),
             "a check is declared by a type",
@@ -635,6 +698,143 @@ async fn an_operation_opened_with_no_type_records_against_the_forms_pack_and_its
         assert!(refused.contains(expected), "{items}: {refused}");
     }
     assert_eq!(store.records(&operation).await.len(), 8);
+}
+
+/// A15.3: an act on an operation opened with no type gives its act type and the slot or role it
+/// was done by, and may name the document it was done on; it is placed on no step. The records
+/// of one call may carry one change key, kept in each record's bytes.
+#[tokio::test]
+async fn an_act_on_an_operation_opened_with_no_type_names_its_act_type_and_who_did_it() {
+    let store = Store::new().await;
+    store
+        .call(clerk(), "forms.load", json!({"document": office_form()}))
+        .await
+        .expect("the office loads its form");
+    let operation = id(&store.open(json!({})).await.expect("untyped"));
+    let record = |items: Value| {
+        store.call(
+            clerk(),
+            "operation.record",
+            json!({"operation": operation, "items": items}),
+        )
+    };
+    record(json!([
+        {"kind": "binding", "key": "b1", "slot": "applicant", "identity": person("a1"), "role": "applicant"},
+        document("d1", "site-plan"),
+    ]))
+    .await
+    .expect("a binding and a document");
+
+    let recorded = record(json!([
+        {"kind": "act", "key": "a1", "act_type": "submit", "by": "applicant",
+            "identity": person("a1"), "document": "d1", "change": "c1"},
+        {"kind": "act", "key": "a2", "act_type": "prepare", "role": "preparer",
+            "document_type": "site-plan", "change": "c1"},
+        {"kind": "fact", "key": "f1", "field": "parcel number", "value": "17", "change": "c1"},
+    ]))
+    .await
+    .expect("acts by act type");
+    assert!(
+        recorded["recorded"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(|entry| entry.get("steps").is_none())),
+        "{recorded}"
+    );
+    let records = store.records(&operation).await;
+    assert_eq!(records.len(), 5, "{records:?}");
+    assert!(
+        records[2].starts_with("3|act|a1|")
+            && records[2].contains("\"placed\":{\"act_type\":\"submit\",\"by\":\"applicant\"}")
+            && records[2].contains("\"document\":\"d1\"")
+            && records[2].contains("\"change\":\"c1\"")
+            && !records[2].contains("\"step"),
+        "{records:?}"
+    );
+    assert!(
+        records[3].contains("\"placed\":{\"act_type\":\"prepare\",\"role\":\"preparer\"}")
+            && records[3].contains("\"document_type\":\"site-plan\""),
+        "{records:?}"
+    );
+    assert!(
+        records[4].starts_with("5|fact|f1|") && records[4].contains("\"change\":\"c1\""),
+        "{records:?}"
+    );
+    assert!(!records[0].contains("change"), "{records:?}");
+
+    // A retry with the same change replays; with another change it is a different item.
+    let replay = record(json!([
+        {"kind": "fact", "key": "f1", "field": "parcel number", "value": "17", "change": "c1"},
+    ]))
+    .await
+    .expect("replay");
+    assert_eq!(replay["recorded"][0]["replayed"], true, "{replay}");
+
+    let act = |fields: Value| {
+        let mut item = json!({"kind": "act", "key": "r", "act_type": "submit"});
+        for (name, value) in fields.as_object().expect("fields") {
+            item[name] = value.clone();
+        }
+        item
+    };
+    for (items, expected) in [
+        (
+            json!([{"kind": "fact", "key": "f1", "field": "parcel number", "value": "17", "change": "c2"}]),
+            "caller_key_conflict",
+        ),
+        (
+            json!([
+                {"kind": "fact", "key": "f2", "field": "x", "value": 1, "change": "c1"},
+                {"kind": "fact", "key": "f3", "field": "x", "value": 2, "change": "c2"},
+            ]),
+            "carries the same change key",
+        ),
+        (
+            json!([act(json!({}))]),
+            "exactly one of by (a slot) and role",
+        ),
+        (
+            json!([act(json!({"by": "applicant", "role": "applicant"}))]),
+            "exactly one of by (a slot) and role",
+        ),
+        (
+            json!([act(json!({"by": "applicant", "step": "submit"}))]),
+            "step or act_type, not both",
+        ),
+        (
+            json!([act(
+                json!({"by": "applicant", "document": "d1", "document_type": "site-plan"})
+            )]),
+            "not both",
+        ),
+        (
+            json!([{"kind": "act", "key": "r", "by": "applicant"}]),
+            "needs step or act_type",
+        ),
+        (json!([act(json!({"by": "owner"}))]), "act_slot_unbound"),
+        (
+            json!([act(json!({"by": "applicant", "identity": person("a9")}))]),
+            "act_identity_unbound",
+        ),
+        (json!([act(json!({"role": "witness"}))]), "unknown_role"),
+        (
+            json!([act(
+                json!({"role": "applicant", "identity": {"kind": "parcel", "key": "p"}})
+            )]),
+            "unknown_kind",
+        ),
+        (
+            json!([act(json!({"by": "applicant", "document": "b1"}))]),
+            "unknown_record",
+        ),
+        (
+            json!([act(json!({"by": "applicant", "document_type": "deed"}))]),
+            "is not loaded in the forms pack of local",
+        ),
+    ] {
+        let refused = record(items.clone()).await.expect_err("refused");
+        assert!(refused.contains(expected), "{items}: {refused}");
+    }
+    assert_eq!(store.records(&operation).await.len(), 5);
 }
 
 #[tokio::test]
