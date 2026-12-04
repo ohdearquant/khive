@@ -253,6 +253,8 @@ verb that does not declare keeps Rule 3 unchanged when a caller calls it:
 
 The first declared verbs are `operation.open` and `operation.record`. Declaring any other verb is a
 change that names that verb in its own pull request, with the arms below run for it.
+`operation.import_records` (ADR-222 A10.5) is declared that way: it writes the named namespace and
+finds the types its operations pin in the default read set.
 
 Arms:
 

@@ -179,7 +179,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     },
     HandlerDef {
         name: "operation.import_records",
-        description: "Write a records document that operation.export_records returned into the namespace the call writes, in one unit, and return the ids of the operations written in document order, with the count of records. Records are not checked again against the pinned type, and nothing is stamped again: the operations and records keep the document's opened_by, recorded_by and times, so a read as of any time gives the answer it gave in the store the document came from. The call's audit event names the importing actor. Each refusal writes nothing: an unknown format, a key the format does not have, or an operation given twice (invalid_document); an operation id the store holds (operation_present); a pinned type that no namespace the call reads publishes as an operation type (definition_missing), or publishes under another digest (definition_mismatch); a pinned type published in the namespace the call writes (instance_in_type_namespace); a parent that is neither earlier in the document nor an operation of the namespace written (unknown_parent); a record whose sequences do not run 1, 2, 3 and so on, whose caller key an earlier record of its operation holds, whose kind is not its payload's, whose supersedes_sequence is not lower than its own, or whose payload_digest is not one operation.record computes from its payload (record_integrity, naming the operation and record). operation.record digests an item as submitted, with the observed time the item states or with none, and stores the time of the call when it states none; so the digest is accepted over the observed time the record carries or over none, and over the payload without its steps when the payload carries placed, an act given by act type keeping the steps it was placed on beside the digest of the item as submitted. A document over 10000 records or 4194304 bytes of payload is refused as import_too_large. A call that names a namespace reads that namespace alone, so there an operation pinning a type published in another namespace is refused as definition_missing.",
+        description: "Write a records document that operation.export_records returned into the namespace the call writes, in one unit, and return the ids of the operations written in document order, with the count of records. Records are not checked again against the pinned type, and nothing is stamped again: the operations and records keep the document's opened_by, recorded_by and times, so a read as of any time gives the answer it gave in the store the document came from. The call's audit event names the importing actor. Each refusal writes nothing: an unknown format, a key the format does not have, or an operation given twice (invalid_document); an operation id the store holds (operation_present); a pinned type that no namespace the call reads publishes as an operation type (definition_missing), or publishes under another digest (definition_mismatch); a pinned type published in the namespace the call writes (instance_in_type_namespace); a parent that is neither earlier in the document nor an operation of the namespace written (unknown_parent); a record whose sequences do not run 1, 2, 3 and so on, whose caller key an earlier record of its operation holds, whose kind is not its payload's, whose supersedes_sequence is not lower than its own, or whose payload_digest is not one operation.record computes from its payload (record_integrity, naming the operation and record). operation.record digests an item as submitted, with the observed time the item states or with none, and stores the time of the call when it states none; so the digest is accepted over the observed time the record carries or over none, and over the payload without its steps when the payload carries placed, an act given by act type keeping the steps it was placed on beside the digest of the item as submitted. A document over 10000 records or 4194304 bytes of payload is refused as import_too_large. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set), where it finds the pinned types.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
@@ -210,12 +210,17 @@ impl Pack for OperationPack {
     /// resolve reads a form's subjects there. The working type graph is written as kg nodes
     /// and edges that link to the forms pack's fields.
     const REQUIRES: &'static [&'static str] = &["kg", "forms"];
-    /// Called with a namespace named, open and record write that namespace and read the
-    /// caller's default read set beside it (ADR-007, declared verbs): an operation opened in one
-    /// namespace pins a type published in another. Neither dispatches a verb with no namespace
-    /// of its own; record reads a document type in the namespace that publishes the operation's
-    /// type, naming it.
-    const DEFAULT_READ_VERBS: &'static [&'static str] = &["operation.open", "operation.record"];
+    /// Called with a namespace named, open, record and import_records write that namespace and
+    /// read the caller's default read set beside it (ADR-007, declared verbs): an operation opened
+    /// or imported in one namespace pins a type published in another. None dispatches a verb with
+    /// no namespace of its own; record reads a document type in the namespace that publishes the
+    /// operation's type, naming it. import_records copies no field it reads into the namespace it
+    /// writes: every value it writes is the document's.
+    const DEFAULT_READ_VERBS: &'static [&'static str] = &[
+        "operation.import_records",
+        "operation.open",
+        "operation.record",
+    ];
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: Self::NAME,
         statements: crate::schema::OPERATION_SCHEMA_STATEMENTS,

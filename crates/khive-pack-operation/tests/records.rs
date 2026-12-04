@@ -520,7 +520,8 @@ async fn a_type_namespace_token_reaches_no_operation_and_an_import_is_the_import
         .await;
     assert_eq!(document, a.held().await, "ids are ordered by open time");
 
-    // A call that names the type namespace writes there and reads that namespace alone.
+    // A call that names the type namespace writes there; export_records then reads that
+    // namespace alone.
     let types = |verb: &'static str, mut params: Value| {
         params["namespace"] = json!(TYPES);
         let a = &a;

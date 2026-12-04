@@ -2408,14 +2408,15 @@ refused with `not_found`. It returns one document:
   operation), `parent_operation_id`, `opened_by`, `opened_at_us`, `recorded_at_us` (when the store
   wrote the operation, null for one written before that column existed), and its `records` by
   sequence. A record carries `sequence`, `kind`, `caller_key`, `payload`, `payload_digest`,
-  `observed_at_us`, `recorded_at_us` and `supersedes_sequence`. `payload` is the stored payload,
-  written with the field names `record` takes for an item of that kind, so a record becomes an item
-  again by adding its `kind` and its `caller_key` as `key`, and its observed time as `observed_at`
-  only when the item stated one (below; A10.6). An act given by act type is stored with `placed`,
-  its act type and who did it, and the `steps` it was placed on; as an item, the keys of `placed`
-  go to the top and `steps` is left out. A value given by reference is stored as its reference and digest only, so that is what is
-  exported. No verb writes `supersedes_sequence` today; it is carried so that a later item that
-  writes it needs no change to the format.
+  `observed_at_us`, `recorded_at_us`, `supersedes_sequence` and `recorded_by` (A11.2). `payload` is
+  the stored payload, written with the field names `record` takes for an item of that kind, so a
+  record becomes an item again by adding its `kind` and its `caller_key` as `key`, and its observed
+  time as `observed_at` only when the item stated one (below; A10.6). An act given by act type is
+  stored with `placed`, its act type and who did it, and the `steps` it was placed on; as an item,
+  the keys of `placed` go to the top and `steps` is left out. A value given by reference is stored
+  as its reference and digest only, so that is what is exported. No verb writes
+  `supersedes_sequence` today; it is carried so that a later item that writes it needs no change to
+  the format.
 
 Slot decisions are not in the document. They are kept beside the type and travel in the bundle
 (A10.2).
@@ -2431,7 +2432,8 @@ in one unit, returns the ids of the operations it wrote, and writes nothing when
 - an operation already present (`operation_present`, naming it), which is section 13's rule;
 - a pinned type the store does not publish (`definition_missing`), or publishes under another
   digest (`definition_mismatch`);
-- a parent that is neither earlier in the document nor present in the store (`unknown_parent`);
+- a parent that is neither earlier in the document nor an operation of the namespace the call writes
+  (`unknown_parent`);
 - a document of more than 10,000 records or more than 4 MiB of payload (`import_too_large`, naming
   the counts), or an operation given twice in it (`invalid_document`);
 - a record whose `payload_digest` is neither digest `record` could have computed for it (below),
@@ -2602,11 +2604,12 @@ fixture's; the slot decision arm and `export` wait for 12a. The round trip's rec
 shapes the digest treats differently: a record with a stated time, one without, an act given by act
 type, an act given by `step`, and a record carrying `change`.
 
-`import_records` is not yet declared under ADR-007, so a call naming a namespace reads that
-namespace alone, and an operation pinning a type published in another namespace is refused there
-as `definition_missing`. The control of the type-namespace arm therefore imports into the office
-namespace of a second store. Its import into a second office namespace waits on that declaration,
-which is the next pull request.
+`import_records` is declared under ADR-007 in the change after 12b. Called with a namespace named,
+it writes that namespace alone and reads the caller's default read set beside it, where it finds
+the types its operations pin; it dispatches no verb and copies no field it reads into the namespace
+it writes. Before that change, a call naming a namespace read that namespace alone, so the control
+of the type-namespace arm imported into the office namespace of a second store; the import into a
+second office namespace runs with the declaration.
 
 ## Amendment 11 (2026-11-30): who recorded a record, and a document met through its issuer
 

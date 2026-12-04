@@ -69,7 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `operation.import_records` writes such a document into the caller's namespace in one transaction.
   An import checks each record's digest against its payload and refuses, writing nothing, a
   changed payload, a sequence gap, a definition the store does not publish under the same digest,
-  an operation already present, and a document over 10,000 records or 4 MiB of payload.
+  an operation already present, and a document over 10,000 records or 4 MiB of payload. Called
+  with a namespace named, `operation.import_records` writes only there and reads the caller's
+  default read set beside it, where it finds the types the document's operations pin.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the
