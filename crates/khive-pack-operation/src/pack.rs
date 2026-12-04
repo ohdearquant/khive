@@ -1303,8 +1303,8 @@ impl OperationPack {
             }
         };
         let loaded = self.load(&operation_id, token).await?;
-        let applied = self.applied(&loaded, as_of, by_recorded).await?;
         let as_of_us = as_of.unwrap_or_else(now_us);
+        let applied = self.applied(&loaded, as_of_us, by_recorded).await?;
         // The forms pack is read for requiring lines only when a step that names a document
         // type is still open (ADR-222 A8.3).
         let sought_types = document_types_sought(&loaded.definition, &loaded.step_types, &applied)
@@ -1393,7 +1393,9 @@ impl OperationPack {
         let as_of = params.time("as_of")?;
         let (basis, by_recorded) = read_basis(&params)?;
         let loaded = self.load(&operation_id, token).await?;
-        let applied = self.applied(&loaded, as_of, by_recorded).await?;
+        let applied = self
+            .applied(&loaded, as_of.unwrap_or_else(now_us), by_recorded)
+            .await?;
         let findings = check_operation(&loaded.definition, &loaded.step_types, &applied, &basis)
             .map_err(|message| {
                 RuntimeError::Internal(format!("operation {operation_id}: {message}"))
@@ -1410,11 +1412,12 @@ impl OperationPack {
     }
 
     /// An operation's records cut to `as_of` and in section 9's order: observed time and then
-    /// sequence, or sequence alone when `by_recorded`.
+    /// sequence, or sequence alone when `by_recorded`. A read that names no as-of time is cut
+    /// at the time of the read, so a record observed later is not applied yet.
     async fn applied(
         &self,
         loaded: &Loaded,
-        as_of: Option<i64>,
+        as_of: i64,
         by_recorded: bool,
     ) -> Result<Vec<Applied>, RuntimeError> {
         let operation_id = &loaded.operation_id;
@@ -1431,7 +1434,7 @@ impl OperationPack {
             let observed = col_i64(row, "observed_at_us")?;
             let recorded = col_i64(row, "recorded_at_us")?;
             let time = if by_recorded { recorded } else { observed };
-            if as_of.is_some_and(|as_of| time > as_of) {
+            if time > as_of {
                 continue;
             }
             let payload: Payload = serde_json::from_slice(&col_bytes(row, "payload_bytes")?)
