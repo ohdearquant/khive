@@ -307,6 +307,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return each number once when live page boundaries repeat rows. Their help explains that concurrent
   changes can still omit rows.
 
+- Atomic write rollback errors from the graph and runtime use concise failure descriptions,
+  keeping raw storage messages and conflicting key-holder identifiers out of replies (#6996).
 - Lexical search matches canonically equivalent spellings. The text store writes each entity and
   note document's title and body in Unicode NFC and folds every query, short-token signal and
   `term_stats` term the same way, so the CJK compatibility ideograph U+F963 and its unified form

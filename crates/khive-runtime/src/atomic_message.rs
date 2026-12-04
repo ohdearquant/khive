@@ -389,7 +389,7 @@ pub async fn create_notes_atomic_with_extra_statements(
             },
             _,
         )) => Err(RuntimeError::Internal(format!(
-            "atomic multi-note write rolled back at op {failed_op_index}: {failure:?}"
+            "atomic multi-note write rolled back at op {failed_op_index}: {failure}"
         ))),
         Err(e) => Err(RuntimeError::Storage(e.0)),
     }

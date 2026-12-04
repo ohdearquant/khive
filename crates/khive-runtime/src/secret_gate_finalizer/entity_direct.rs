@@ -62,7 +62,7 @@ impl KhiveRuntime {
                 ..
             }) => Ok(EntityCandidateAdmission::Conflict),
             Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(RuntimeError::Internal(
-                format!("entity manifest finalization rolled back: {failure:?}"),
+                format!("entity manifest finalization rolled back: {failure}"),
             )),
             Err(error) => Err(RuntimeError::Storage(error.0)),
         }

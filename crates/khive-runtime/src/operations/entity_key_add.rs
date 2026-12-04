@@ -201,7 +201,7 @@ impl KhiveRuntime {
                 }) => continue,
                 Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
                     return Err(RuntimeError::Internal(format!(
-                        "entity key add rolled back: {failure:?}"
+                        "entity key add rolled back: {failure}"
                     )));
                 }
                 Err(error) => return Err(RuntimeError::Storage(error.0)),

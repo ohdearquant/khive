@@ -1839,7 +1839,7 @@ impl KhiveRuntime {
                 )))
             }
             Ok(PreparedAtomicOutcome::RolledBack(NoteRestoreRefusal::Apply(failure))) => Err(
-                RuntimeError::Internal(format!("note restore rolled back: {failure:?}")),
+                RuntimeError::Internal(format!("note restore rolled back: {failure}")),
             ),
             Ok(PreparedAtomicOutcome::RolledBack(NoteRestoreRefusal::Supersede(error))) => {
                 Err(error)

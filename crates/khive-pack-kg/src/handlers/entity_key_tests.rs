@@ -386,11 +386,14 @@ async fn keyed_create_index_failure_never_commits_entity_or_claim() {
         .dispatch("create", args.clone())
         .await
         .expect_err("an actual FTS write failure refuses the create");
+    let message = error.to_string();
     assert!(
-        error
-            .to_string()
-            .contains("forced keyed create FTS failure"),
-        "{error}"
+        message.contains("fts-insert-map-fts_entities failed in storage"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("forced keyed create FTS failure"),
+        "{message}"
     );
     let entities = concept_count(&registry).await;
     let holder = key_holder(&registry, "paper:smith2024").await;

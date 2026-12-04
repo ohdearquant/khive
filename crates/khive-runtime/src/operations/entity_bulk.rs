@@ -93,7 +93,7 @@ impl KhiveRuntime {
                 failure,
             }) => Err(RuntimeError::Internal(format!(
                 "create_many: atomic batch rolled back at entity index {failed_op_index}: \
-                 {failure:?}"
+                 {failure}"
             ))),
             Err(e) if has_finalizer => Err(RuntimeError::Storage(e.0)),
             Err(e) => Err(RuntimeError::Internal(format!(

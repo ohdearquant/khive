@@ -637,7 +637,7 @@ impl KhiveRuntime {
                     }
                     Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
                         return Err(RuntimeError::Internal(format!(
-                            "entity update finalization rolled back: {failure:?}"
+                            "entity update finalization rolled back: {failure}"
                         )));
                     }
                     Err(error) => return Err(RuntimeError::Storage(error.0)),
@@ -1177,7 +1177,7 @@ impl KhiveRuntime {
             }
             Ok(PreparedAtomicOutcome::RolledBack(EntityUnitFailure::Plan(failure))) => {
                 return Err(RuntimeError::Internal(format!(
-                    "entity update rolled back: {failure:?}"
+                    "entity update rolled back: {failure}"
                 )));
             }
             // Preserve the storage owner's unknown-outcome classification unchanged.
