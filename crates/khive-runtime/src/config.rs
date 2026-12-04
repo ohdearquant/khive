@@ -139,6 +139,10 @@ pub struct NamespaceToken {
     /// The read set this request would have had without an explicit
     /// `namespace` argument. Equal to `visible` unless dispatch narrowed it.
     default_visible: Vec<Namespace>,
+    /// Whether this token reads a declared verb's scope (ADR-007): the default read set
+    /// beside an explicitly named write namespace. A call dispatched inside it with no
+    /// namespace of its own inherits the scope and tells the Gate so.
+    declared_default_read: bool,
     actor: ActorRef,
     actor_verified: bool,
     process_ref: Option<String>,
@@ -172,6 +176,7 @@ impl NamespaceToken {
             request_id: None,
             namespace,
             default_visible: visible.clone(),
+            declared_default_read: false,
             visible,
             actor,
             actor_verified: false,
@@ -268,6 +273,16 @@ impl NamespaceToken {
 
     pub(crate) fn with_default_visible(mut self, default_visible: Vec<Namespace>) -> Self {
         self.default_visible = default_visible;
+        self
+    }
+
+    /// Whether this token reads a declared verb's scope (ADR-007).
+    pub(crate) fn declared_default_read(&self) -> bool {
+        self.declared_default_read
+    }
+
+    pub(crate) fn with_declared_default_read(mut self, declared_default_read: bool) -> Self {
+        self.declared_default_read = declared_default_read;
         self
     }
 

@@ -237,8 +237,9 @@ declared verb, while it runs, dispatches another verb with no namespace of its o
 token: it writes `X` alone and reads the same set. That is the declared call's own read, made
 through another verb, and it gains nothing the outer call did not have. The dispatched call passes
 the Gate as its own request, and the declared verb receives a refusal there as it receives any
-refusal of a call it makes. The dispatched verb need not declare anything, and a caller that calls
-it directly gets Rule 3. A declared verb's pull request lists every verb it dispatches.
+refusal of a call it makes. That request says its read set is the declared one. The dispatched verb
+need not declare anything, and a caller that calls it directly gets Rule 3. A declared verb's pull
+request lists every verb it dispatches.
 
 What a declared verb writes into `X` may carry what it read from the default set; that is what the
 declaration is for, since an operation records the id, version and digest of the type it was opened

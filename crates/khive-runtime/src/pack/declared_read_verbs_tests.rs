@@ -264,7 +264,29 @@ async fn a_verb_the_declared_verb_dispatches_keeps_its_scope() {
     assert_eq!(scope["read"], json!(["local", "shared", "team"]));
     assert_eq!(
         gate.seen(),
-        vec![seen(NESTED, "team", true), seen(PLAIN, "team", false)]
+        vec![seen(NESTED, "team", true), seen(PLAIN, "team", true)]
+    );
+}
+
+#[tokio::test]
+async fn a_verb_an_undeclared_verb_dispatches_keeps_the_named_namespace_alone() {
+    let gate = Arc::new(SeenGate::default());
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_gate(gate.clone());
+    builder.with_visible_namespaces(vec![Namespace::parse("shared").unwrap()]);
+    builder.register_boxed(Box::new(ProbePack {
+        declared: &[DECLARED],
+    }));
+    let registry = builder.build().expect("registry");
+    let scope = registry
+        .dispatch(NESTED, json!({"namespace": "team"}))
+        .await
+        .expect("dispatch");
+    assert_eq!(scope["write"], "team");
+    assert_eq!(scope["read"], json!(["team"]));
+    assert_eq!(
+        gate.seen(),
+        vec![seen(NESTED, "team", false), seen(PLAIN, "team", false)]
     );
 }
 
