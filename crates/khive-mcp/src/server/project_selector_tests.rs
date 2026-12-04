@@ -25,6 +25,10 @@ struct Fixture {
 }
 
 fn fixture(actor: &str) -> Fixture {
+    fixture_with_packs(actor, &["kg"])
+}
+
+fn fixture_with_packs(actor: &str, packs: &[&str]) -> Fixture {
     // SAFETY: the claimed-file observer is installed before this test opens
     // any store, as in the other claimed-store tests of this crate.
     unsafe { khive_db::pool::initialize_claimed_file_observer().unwrap() };
@@ -39,7 +43,7 @@ fn fixture(actor: &str) -> Fixture {
         default_namespace: Namespace::parse("test").unwrap(),
         embedding_model: None,
         additional_embedding_models: vec![],
-        packs: vec!["kg".into()],
+        packs: packs.iter().map(|pack| (*pack).to_string()).collect(),
         actor_id: Some(actor.to_string()),
         volume_lock_dir: Some(locks),
         ..RuntimeConfig::default()
@@ -288,6 +292,56 @@ async fn an_actor_outside_maintainers_is_refused() {
         let answer = request(&server, ops).await;
         assert!(
             refused_with(&answer, "does not hold the maintainer role"),
+            "{ops}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_identity_without_an_actor_is_not_the_server_actor() {
+    let fixture = fixture(MAINTAINER);
+    let serving = serving(&fixture, &["alpha"]);
+    let registry = crate::serve::kg_registry_over(&fixture.main).unwrap();
+    let args = json!({"kind": "entity", "query": "anything", "project": "alpha"});
+    let no_actor = khive_runtime::RequestIdentity {
+        namespace: "local".into(),
+        ..Default::default()
+    };
+    match super::dispatch_via_project(Some(&serving), &registry, "search", &args, Some(&no_actor))
+        .await
+    {
+        Some(Err(failure)) => assert!(
+            format!("{failure:?}").contains("does not hold the maintainer role"),
+            "{failure:?}"
+        ),
+        Some(Ok(_)) => panic!("an identity with no actor was admitted as the server's actor"),
+        None => panic!("the selector did not take a request naming project"),
+    }
+    // Control: with no identity the server's own actor stands, and it is a
+    // maintainer of alpha.
+    let admitted =
+        super::dispatch_via_project(Some(&serving), &registry, "search", &args, None).await;
+    match admitted {
+        Some(Ok(_)) => {}
+        Some(Err(failure)) => panic!("no identity: not admitted: {failure:?}"),
+        None => panic!("no identity: the selector did not take the request"),
+    }
+}
+
+#[tokio::test]
+async fn a_verb_of_another_pack_that_declares_project_keeps_it() {
+    let fixture = fixture_with_packs(MAINTAINER, &["kg", "git"]);
+    let server = server(&fixture, serving(&fixture, &["alpha"]));
+    // Both git verbs take a project anchor of their own: the git pack answers
+    // them, whatever it makes of the value, and the selector stays out.
+    for ops in [
+        r#"git.ingest_cursor(project="00000000-0000-4000-8000-000000000000", source_kind="commits")"#,
+        r#"git.digest(source="not-a-repository", project="alpha")"#,
+    ] {
+        let answer = request(&server, ops).await;
+        let text = answer.to_string();
+        assert!(
+            !text.contains(LIST_REFUSAL) && !text.contains("unknown project"),
             "{ops}: {answer}"
         );
     }

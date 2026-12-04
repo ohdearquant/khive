@@ -412,7 +412,8 @@ impl KhiveMcpServer {
         }
 
         // ADR-226: a graph verb naming `project` is answered by that project's
-        // install, or refused; it never reaches the main store.
+        // install, or refused; it never reaches the main store, except the
+        // code reads, which read the registered code map.
         if let Some(project_result) = super::project_selector::dispatch_via_project(
             self.projects.as_deref(),
             &self.registry,
@@ -714,7 +715,8 @@ impl KhiveMcpServer {
                         }
 
                         // ADR-226: a graph verb naming `project` is answered by
-                        // that project's install, or refused.
+                        // that project's install, or refused; only the code
+                        // reads reach the main store, for the registered code map.
                         if let Some(project_result) = super::project_selector::dispatch_via_project(
                             op_projects.as_deref(),
                             &registry,

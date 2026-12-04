@@ -2,8 +2,9 @@
 //!
 //! A request carrying `project` on a project-capable verb is answered by that
 //! project's own registry, which serves the kg pack over the project's store
-//! file. The main store never answers it, and `project` on any other verb is
-//! refused rather than ignored. Until reader and contributor bindings exist,
+//! file. The main store never answers it, except the code reads, which read
+//! the registered code map, and `project` on any other verb is refused rather
+//! than ignored. Until reader and contributor bindings exist,
 //! every project request is a maintainer request: the caller's actor must be
 //! listed in the entry's `maintainers`.
 //!
@@ -233,7 +234,7 @@ fn declares_own_project_param(registry: &VerbRegistry, tool: &str) -> bool {
     registry
         .all_verbs_with_names()
         .into_iter()
-        .any(|(name, def)| name == tool && def.params.iter().any(|param| param.name == "project"))
+        .any(|(_, def)| def.name == tool && def.params.iter().any(|param| param.name == "project"))
 }
 
 async fn route(
@@ -321,10 +322,13 @@ fn admitted_install<'a>(
             format!("unknown project {name:?}"),
         ));
     };
-    let actor = identity
-        .and_then(|identity| identity.actor_id.as_deref())
-        .or_else(|| main_registry.actor_id())
-        .unwrap_or("local");
+    // The gate's rule: a request's identity decides even when it names no
+    // actor; with no identity, the server's own actor stands.
+    let actor = match identity {
+        Some(identity) => identity.actor_id.as_deref(),
+        None => main_registry.actor_id(),
+    }
+    .unwrap_or("local");
     if !install.project().is_maintainer(actor) {
         return Err(DispatchFailure::before_dispatch(
             tool,
