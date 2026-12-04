@@ -258,7 +258,8 @@ pub(super) fn build_pack_runtime(
     .with_diagnostic_backends(diagnostic_backends)
     .with_diagnostic_observer_from(main_runtime)
     .with_core_embedders_from(main_runtime)
-    .with_code_map_registry_from(main_runtime);
+    .with_code_map_registry_from(main_runtime)
+    .with_project_serving_from(main_runtime);
     Ok(if backend_name != BackendId::MAIN {
         rt.with_core_backend(main_backend.clone())
     } else {

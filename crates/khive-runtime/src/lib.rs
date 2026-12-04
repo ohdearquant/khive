@@ -38,6 +38,8 @@ mod project_registry;
 pub use project_registry::{
     ProjectConfig, ProjectRegistry, ProjectVisibility, RegisteredProject, TextExport,
 };
+mod project_serving;
+pub use project_serving::{ProjectInstall, ProjectServing};
 pub mod config;
 pub mod config_ledger;
 pub mod context;

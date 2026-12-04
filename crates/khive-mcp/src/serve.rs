@@ -140,10 +140,10 @@ pub use events_socket_preflight::{
     preflight_daemon_configuration, preflight_events_socket_for_boot,
     prepare_preflighted_daemon_store_plan,
 };
-#[cfg(test)]
-pub(crate) use project_installs::kg_registry_over;
 pub use project_installs::project_install;
 pub(crate) use project_installs::project_serving_for;
+#[cfg(test)]
+pub(crate) use project_installs::{find_or_create_project_entity, kg_registry_over};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -543,6 +543,10 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         .map(|(k, v)| (k, Arc::new(v)))
         .collect();
 
+    // Built once per boot, after the main store's boot repair, and recorded on
+    // the default runtime, where the server and the projects pack read it.
+    let projects = project_serving_for(khive_cfg, &default_runtime).await?;
+
     Ok(MultiBackendRegistry {
         registry,
         default_namespace: default_namespace.as_str().to_string(),
@@ -551,6 +555,7 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         main_backend,
         default_runtime,
         recipient_ingress,
+        projects,
     })
 }
 

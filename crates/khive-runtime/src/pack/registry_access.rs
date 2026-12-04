@@ -656,6 +656,10 @@ impl VerbRegistry {
         ("operation", "operation.check"),
         ("operation", "operation.resolve"),
         ("operation", "operation.export_records"),
+        // projects (reads of the server's project directory and counts over
+        // each project store; no writes)
+        ("projects", "projects.list"),
+        ("projects", "projects.describe"),
         // Registered rollback-mode map reads: no domain or maintenance writes.
         ("code", "code.deps"),
         ("code", "code.list"),
