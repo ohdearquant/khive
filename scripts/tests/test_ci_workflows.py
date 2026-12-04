@@ -822,7 +822,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
     """
 
     UBUNTU = [{"os": "ubuntu-latest", "shard": 1}, {"os": "ubuntu-latest", "shard": 2}]
-    LINUX_ONLY_PREFIXES = ("codex/", "split/", "app/", "docs/")
+    LINUX_ONLY_PREFIXES = ("codex/", "split/", "app/", "docs" + "/")
 
     def matrix_for(self, event_name, head_ref="", head_repo=None, repository="ohdearquant/khive",
                    ref="refs/heads/main", macos_required="false"):
