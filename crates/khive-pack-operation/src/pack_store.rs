@@ -1,6 +1,12 @@
 //! Rows of the pack's own tables: source orders, namespace lists, definitions and records.
 
-use super::*;
+use serde_json::json;
+
+use super::{
+    col_bytes, col_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text, GoalList,
+    KhiveRuntime, Prepared, Refusal, RuntimeError, SqlValue, SqlWriter, StorageResult, Stored,
+    Value, WordList,
+};
 
 pub(super) async fn insert_source_order(
     writer: &mut dyn SqlWriter,

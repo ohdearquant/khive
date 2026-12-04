@@ -1,7 +1,17 @@
 //! The slot decisions and form places read beside a type, and operation.resolve and
 //! operation.decide (ADR-222 Amendment 1, A1.3).
 
-use super::*;
+use serde_json::json;
+
+use super::forms_reads::{field_lines, stated_by, subject_ids};
+use super::{
+    boxed, check_type_namespace_readable, checked_definition, col_bytes, col_i64, col_opt_text,
+    col_text, corrupt, digest, fold, format_time, forms_read, now_us, reads_form, resolve, stmt,
+    text, type_not_found, unit_value, visible_namespaces_json, AtomicUnitOp, BTreeMap, BTreeSet,
+    Decision, Entry, Found, HashMap, Loaded, NamespaceToken, OperationPack, OperationType, Params,
+    Payload, Places, Refusal, RuntimeError, SourceOrder, SqlValue, StorageResult, Subject, Target,
+    Terms, Value, VerbRegistry,
+};
 use crate::resolve::{resolve_bindings, BoundSlot};
 
 /// A form's `forms.subjects` reply (the revision loaded last unless one is named), the

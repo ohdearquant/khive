@@ -56,6 +56,9 @@ async fn a_rolled_back_note_update_logs_its_cause_once_and_keeps_the_reply_redac
         .with_max_level(tracing::Level::WARN)
         .with_writer(move || writer.clone())
         .finish();
+    // Keep a second dispatcher alive so concurrent tests cannot cache the
+    // rollback callsite as disabled before the capture is registered.
+    let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _subscriber = tracing::subscriber::set_default(subscriber);
     let error = runtime
         .update_note_with_embedding_report(
