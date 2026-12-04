@@ -59,7 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An operation keeps the time the store wrote it in a nullable `recorded_at_us` column of
   `operations`, added to an existing store at start, beside the `opened_at` a caller may state.
   `operation.open` and `operation.frontier` return it as `recorded_at`, null for an operation
-  opened before the column existed, whose `opened_at` is that time.
+  opened before the column existed.
+- `operation.resolve` takes `operation` in place of `type` for an operation opened with no type.
+  Its slots are the operation's bindings as held now, one per distinct slot name, identity kind,
+  role and qualifier, and every one repeats; the relation rung places nothing there and no
+  decision is read. An operation opened with a type is refused as `operation_typed`.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the

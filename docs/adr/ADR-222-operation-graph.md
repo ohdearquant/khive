@@ -3220,7 +3220,8 @@ widens `conform`, lets a first version be proposed without replay, and changes t
 columns are null (section 9), and `version` and `type_namespace` are refused beside an absent
 `type`. `open` takes `observed_at`, the time the operation was opened as the caller states it, which
 applies to the operation and to every binding given with it. Without it, the recorded time is used,
-as for every record.
+as for every record. The operation also keeps `recorded_at`, the time the store wrote it, which
+`open` and `frontier` return; an operation an earlier build opened reads null there.
 
 `open` takes `goals`, a list of terms from the goal list of the namespace the operation is written
 in (A15.2). A goal not in that list is refused with `unknown_goal`, naming the goal, and a namespace
@@ -3280,7 +3281,17 @@ record's payload, left out of the bytes when absent (so no existing digest moves
 those records are one change: an act and what it produced.
 
 `operation.resolve` runs on an untyped operation: the role, relation and carried rungs (A1.3)
-against the operation's bindings in place of a type's slots. A subject it cannot place is
+against the operation's bindings in place of a type's slots. The call gives `operation` in place of
+`type`; `type`, `version` or `type_namespace` beside it is invalid, and an operation opened with a
+type is refused as `operation_typed`, naming its type and version. The bindings read are every
+binding record the operation holds when the call is made, with no as-of time. Each distinct slot
+name, identity kind, role and qualifier among them is a slot: a slot whose bindings differ offers
+each of its entries, a subject matching entries of one slot name takes that slot, and a subject
+whose kind, role and qualifier equal those of slots of different names is `undecided` between them.
+Every such slot repeats, because an untyped slot holds any number of identities, so two subjects
+may reach one slot. No binding defines its slot by a relation, so the relation rung places nothing;
+the carried rung runs as A1.3 states. Decisions are not read: the reply gives `decisions_read` 0
+and an empty `lapsed`, and names the operation in place of the type. A subject it cannot place is
 `undecided`, and its lines are counted under `lines_waiting.subject_unresolved` (A12.4). `decide`
 stays keyed by type.
 
