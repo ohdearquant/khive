@@ -3390,11 +3390,9 @@ bytes, or from a proposal's compiled bytes when given a proposal. Its vocabulary
 through its proposal: `proposal` names the kg change set `propose` returned, it is required for such
 a version (`proposal_required`), and the part digest is checked against that proposal's compiled
 bytes. It refuses a part digest that does not match, and an actor whose role the type, or for a
-version 1 the proposal's `approvers`, does not allow for that part. A version 1's approvers are the
-proposer's choice, so the actor that called `propose` for it may not approve any of its parts
-(`proposer_approval`). For a proposed version 1, the approval that completes every part publishes
-the version in the same transaction (section 12). Approvals keep matching by part digest across
-versions, as section 11 says.
+version 1 the proposal's `approvers`, does not allow for that part. For a proposed version 1, the
+approval that completes every part publishes the version in the same transaction (section 12).
+Approvals keep matching by part digest across versions, as section 11 says.
 
 An approval row belongs to the namespace it is written in. A type read from another namespace
 arrives unapproved in the reading namespace, and it is approved there only when that namespace's
