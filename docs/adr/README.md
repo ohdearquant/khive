@@ -382,11 +382,15 @@ Amendments whose own status reads accepted, independently of the record's header
 - [ADR-222 Amendment 13](ADR-222-operation-graph.md#amendment-13-2026-12-01-an-optional-requiring-line-and-a-one_of-group-reported-once) (2026-12-01): accepted 2026-12-03; a requiring line that owes no document, `optional` or with no necessity, gives no `document_missing` and is counted in a new `lines_not_owed` under `optional` or `no_necessity`, and a `one_of` group not met gives one `document_missing` and one `documents_unmet` entry naming its `members`, where each line gave one.
 - [ADR-222 Amendment 14](ADR-222-operation-graph.md#amendment-14-2026-12-01-an-issuing-step-on-every-missing-line-of-its-type-and-why-a-unit-is-not-activated) (2026-12-01): accepted 2026-12-03; an owed step that issues a missing document type names itself as `issued_by_step` on every `document_missing` item of that type with its supplier, not on the first only, and a `not_activated` entry of `not_asked` gives `rules`, each activate rule's alternatives with the facts each lacks, an alternative lacking none kept with `absent: []`.
 
+- [ADR-223 Amendment 2](ADR-223-forms-document-types.md#amendment-2-2026-12-04-forms-rule-selectors-premises-necessity-and-provenance) (2026-12-04): A2.1–A2.7 accepted 2026-12-04 (#7239), with A2.4 limited to subject scope; explicit `not_stated`, retained field proposals, item order-plus-label selectors, subject-scoped premises, bounded positive alternatives and advisory learned rules, with grouped persistence and `khive.forms/2` semantic replay guards. The separate answer-placement exception in A2.9 remains Proposed. A2.1 also extends ADR-222 A13.1's existing `no_necessity` bucket to explicit `not_stated` without changing precedence.
+
 ## Proposed amendments
 
 - [ADR-056 amendment: Telegram inbound poll heartbeat](ADR-056-channel-transport-layer.md#amendment-2026-11-15----telegram-inbound-poll-heartbeat) (2026-11-15): Accepted. Completed poll observations and elapsed no-success age without changing offset or retry behavior (#6534).
 
 Amendments whose own status reads Proposed. Each needs the sign-off described under [ADR lifecycle](#adr-lifecycle) before it binds. Where this list and an amendment's own status line disagree, the status line is authoritative.
+
+- [ADR-223 A2.9](ADR-223-forms-document-types.md#a29-rule-only-answer-placement) (2026-12-04): Proposed; the narrow rule-only answer-placement exception and its acceptance cases return with the real form that needs them. Accepted A2.4 subject scope does not authorize this exception.
 
 Amendments to accepted records:
 
