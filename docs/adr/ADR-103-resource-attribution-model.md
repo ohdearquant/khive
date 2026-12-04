@@ -164,6 +164,10 @@ Row identity fields already present and reused: `actor`, `verb`, `namespace`, `o
 measure and must be populated at this stage (the persisted audit row currently defaults
 it to 0).
 
+An update dispatch's success row carries resource.record = {kind, text_bytes}: the kind of the
+record updated and the UTF-8 byte length of its stored text after the update; it carries no id
+and no text, and it is not part of units or the response usage.
+
 ### (c) Phase-span `EventKind` variants, extending ADR-094's additive mechanism
 
 Background work that is not itself a verb dispatch (an ANN warm pass, a reindex, a

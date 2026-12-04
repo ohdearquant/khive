@@ -14,7 +14,7 @@ use crate::runtime::NamespaceToken;
 
 use super::audit::{
     enrich_brain_feedback_batch_success, enrich_search_success, enrich_stream_truncate_success,
-    stamp_client_cwd, stamp_error_class,
+    enrich_update_record_success, stamp_client_cwd, stamp_error_class,
 };
 use super::request_identity::edge_endpoint_table;
 #[cfg(doc)]
@@ -497,6 +497,7 @@ impl VerbRegistry {
                 self.enrich_audit_subject_success(&mut event, verb, value);
                 enrich_stream_truncate_success(&mut event, gate_req, value);
                 enrich_search_success(&mut event, gate_req, value, search_arms);
+                enrich_update_record_success(&mut event, gate_req, value);
             }
             Err(error) => stamp_error_class(&mut event, error.audit_error_class()),
         }
@@ -1328,6 +1329,11 @@ impl VerbRegistry {
                                         &gate_req,
                                         value,
                                         search_arms,
+                                    );
+                                    enrich_update_record_success(
+                                        &mut storage_event,
+                                        &gate_req,
+                                        value,
                                     );
                                 }
                                 if let Err(error) = &result {
