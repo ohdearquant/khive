@@ -4,8 +4,9 @@
 //! The released boot applies 0.25.0's operation statements: `sql/` is unchanged since 0.25.0 but
 //! for the kind check, whose released text is `fixtures/operation-records-0.25.0.sql`. Both boots
 //! record through this tree's verbs, whose record SQL is unchanged since 0.25.0 as well, so this
-//! shows the storage side of a released binary. How a released binary decodes a record kind it
-//! does not know is not exercised here.
+//! shows the storage side of a released binary. A released binary's payload enum has no goal
+//! kind, so it decodes a goal record as this tree decodes a `typing` record, a kind it does not
+//! know yet: the operation holding one is refused by name and every other one is read.
 
 use std::path::{Path, PathBuf};
 
@@ -256,16 +257,28 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
-    /// A `goal` row at the operation's next sequence, written directly: no verb writes one yet.
-    /// Its payload is `{"kind":"goal"}`.
-    async fn insert_goal(&self, operation: &str) -> Result<u64, String> {
+    /// A record of `kind` at the operation's next sequence, written directly with the payload
+    /// whose bytes are `payload` in hex.
+    async fn insert_kind(&self, operation: &str, kind: &str, payload: &str) -> Result<u64, String> {
         self.execute(
-            "INSERT INTO operation_records (operation_id, sequence, namespace, kind, caller_key, \
-             payload_digest, payload_bytes, observed_at_us, recorded_at_us) \
-             SELECT operation_id, MAX(sequence) + 1, namespace, 'goal', 'goal-1', 'goal-digest', \
-             x'7b226b696e64223a22676f616c227d', 0, 0 FROM operation_records WHERE operation_id = ?1 \
-             GROUP BY operation_id, namespace",
+            &format!(
+                "INSERT INTO operation_records (operation_id, sequence, namespace, kind, caller_key, \
+                 payload_digest, payload_bytes, observed_at_us, recorded_at_us) \
+                 SELECT operation_id, MAX(sequence) + 1, namespace, '{kind}', '{kind}-1', \
+                 '{kind}-digest', x'{payload}', 0, 0 FROM operation_records \
+                 WHERE operation_id = ?1 GROUP BY operation_id, namespace"
+            ),
             operation,
+        )
+        .await
+    }
+
+    /// A `goal` row whose payload is `{"goal":"permit","kind":"goal"}`.
+    async fn insert_goal(&self, operation: &str) -> Result<u64, String> {
+        self.insert_kind(
+            operation,
+            "goal",
+            "7b22676f616c223a227065726d6974222c226b696e64223a22676f616c227d",
         )
         .await
     }
@@ -351,16 +364,32 @@ async fn a_released_store_is_rebuilt_once_while_the_released_boot_keeps_reading_
         current.frontier(&third).await
     );
 
-    // The rebuilt check admits the new kind. A reader whose record payloads have no goal kind,
-    // as 0.25.0's have none, fails on that operation by its payload and on no other.
+    // The rebuilt check admits the new kind, and this tree reads past a goal: the operation
+    // owes what it owed before, with one more record applied.
+    let mut owed = current.frontier(&third).await;
+    let applied = owed["records_applied"].take();
     current
         .insert_goal(&third)
         .await
         .expect("the rebuilt check admits goal");
+    // A kind the reader does not know, as a goal is to 0.25.0: that operation is refused by
+    // name and no other.
+    let fifth = current.opened().await;
+    current
+        .insert_kind(&fifth, "typing", "7b226b696e64223a22747970696e67227d")
+        .await
+        .expect("the check admits typing");
     for store in [&released, &current] {
-        let error = store.frontier_error(&third).await;
+        let mut read = store.frontier(&third).await;
+        assert_eq!(
+            read["records_applied"].take(),
+            json!(applied.as_u64().expect("a count") + 1)
+        );
+        assert_eq!(read, owed);
+        let error = store.frontier_error(&fifth).await;
         assert!(
-            error.contains("record payload") && error.contains("goal"),
+            error.contains(&format!("operation {fifth}: record payload"))
+                && error.contains("typing"),
             "{error}"
         );
         assert_eq!(store.frontier(&first).await, first_frontier);

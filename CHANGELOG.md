@@ -14,7 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transaction that applies the pack's schema at boot, keeps every row, recreates the tables'
   triggers and indexes, and on any failure rolls back whole and refuses boot with a named error.
 - The operation record kind check accepts `goal`. A store created before it is rebuilt once at
-  boot to take the new kind; no verb writes a goal record yet.
+  boot to take the new kind.
+- `operation.open` takes no `type` to open an operation with no type, `observed_at` for when it
+  was opened, and `goals`, terms of the goal list of the namespace the operation is written in,
+  each recorded as a `goal` record; a goal not in that list, or any goal where the namespace
+  publishes none, is refused as `unknown_goal`. `operation.define` publishes a namespace's
+  versioned `goal_list` and `word_list`. Frontier and check read past goal records. In a
+  0.25.0 binary, frontier and check refuse an operation holding one, naming it (`record
+  payload`), and read every other operation; its record and bind still append to it.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the

@@ -83,6 +83,11 @@ pub(crate) enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issued_on: Option<String>,
     },
+    /// A goal of the namespace's goal list the operation is for (ADR-222 A15.1). Nothing is
+    /// owed for a goal, so the frontier and the check read past it.
+    Goal {
+        goal: String,
+    },
 }
 
 impl Payload {
@@ -94,6 +99,7 @@ impl Payload {
             Self::Variant { .. } => "variant",
             Self::Observation { .. } => "observation",
             Self::Document { .. } => "document",
+            Self::Goal { .. } => "goal",
         }
     }
 }
@@ -340,7 +346,7 @@ impl State {
                         voided_by: None,
                     });
                 }
-                Payload::Variant { .. } => {}
+                Payload::Variant { .. } | Payload::Goal { .. } => {}
                 Payload::Observation {
                     word,
                     identity,

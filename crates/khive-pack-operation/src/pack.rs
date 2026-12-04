@@ -19,8 +19,8 @@ use khive_types::{
 
 use crate::definition::{
     compile_document, declared_subjects, digest, fold, named_fields, step_type_refs,
-    write_canonical_field_names, Available, Compiled, Document, FactField, OperationType, Refusal,
-    SourceOrder, StepType, Stored,
+    write_canonical_field_names, Available, Compiled, Document, FactField, GoalList, OperationType,
+    Refusal, SourceOrder, StepType, Stored,
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, missing_sought,
@@ -67,27 +67,29 @@ const BASIS: ParamDef = param(
 pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
             "document",
             "object",
             true,
-            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, document_type?, documents_required?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, issuer_classes?: [class, ...], known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, document_type?, documents_required?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}}, with at least one of the three. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
+            "{step_types?: [{id, version, by, name?, act?, quantifier?, requires?, produces?, document_type?, documents_required?, known_as?}], operation_types?: [{id, version, known_as?, slots: [{name, repeats?, required?, kind?, role?, qualifier?, defined_by?: {relation, slot}, issuer_classes?: [class, ...], known_as?}], steps: [{name, by, act?, after?, quantifier? all_of|at_least_one, activated_by?, unless?, outcome?, requires?, produces?, supplies?, document_type?, documents_required?, known_as?} or {name, step_type: {id, version}, after?, activated_by?, unless?, outcome?, supplies?}], rules?: [{step, action activate|skip, when, unless?, status?, owner?, citation?}], facts?: [{field, slot?, json_type string|number|boolean|object|array, after?: [step, ...]}]}], source_order?: {version, places: [form_id, ...]}, goal_list?: {version, goals: [{term, known_as?}]}, word_list?: {version, words: [{word, means reached|abandoned|sent_back|none}]}}, with at least one of the five. A requirement is {field, slot?, value_type}; a product is {field, slot?, class read|computed|stated}; a supply {from, field, as} takes the value step from produces as field and gives it to this step's requirement as. A condition list is alternatives of terms, each {fact: {field, slot?, present|equals|one_of}} or {step: {name, done}}. A source order is one per namespace, versioned like a type. known_as is [{vocabulary, name}], the names the node is known by in other vocabularies; a pinned step takes none.",
         )],
     },
     HandlerDef {
         name: "operation.open",
-        description: "Open an operation of a published type in the caller's namespace, pinned to one type version, with any slot bindings known now. The type must be published in another namespace, one the call reads. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
+        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings yet (kind_not_available), and bind, record, frontier and check refuse it until they read operations with no type. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The type must be published in another namespace, one the call reads. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
-            param("type", "string", true, "Operation type id."),
-            param("version", "integer", false, "Type version; default the latest published."),
-            param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. It must be one the call reads (type_namespace_not_visible otherwise); naming it narrows the search and does not widen what the call reads."),
-            param("bindings", "object", false, "Slot name to an identity {kind, key, label?, entity_id?}, or to a list of them for a repeating slot."),
+            param("type", "string", false, "Operation type id; with none the operation is opened with no type."),
+            param("version", "integer", false, "Type version; default the latest published. Given only with type."),
+            param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. It must be one the call reads (type_namespace_not_visible otherwise); naming it narrows the search and does not widen what the call reads. Given only with type."),
+            param("bindings", "object", false, "Slot name to an identity {kind, key, label?, entity_id?}, or to a list of them for a repeating slot. Not taken yet on an operation opened with no type (kind_not_available)."),
             param("parent", "string", false, "An operation in the caller's namespace this one is part of."),
+            param("observed_at", "string", false, "RFC 3339 time the operation was opened, as the caller states it; it applies to the operation and to every binding and goal given with it. Default the time it is recorded."),
+            param("goals", "array of string", false, "Terms of the goal list of the namespace the operation is written in, each recorded as a goal of the operation; a term not in that list, or any goal where the namespace publishes no goal list, is refused as unknown_goal."),
         ],
     },
     HandlerDef {
@@ -514,6 +516,35 @@ pub(crate) fn checked_definition(row: &SqlRow, kind: &str, pinned: &str) -> Stor
     Ok(bytes)
 }
 
+/// The operation type an `open` with a type pins: where it is published, its id, the digest it
+/// is held under and its definition.
+struct Pinned {
+    namespace: String,
+    id: String,
+    digest: String,
+    definition: OperationType,
+}
+
+/// The `goals` of an `open`: a list of non-empty strings, each kept once in the order given.
+fn read_goals(params: &Params) -> Result<Vec<String>, RuntimeError> {
+    let Some(given) = params.opt_value("goals") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = given.as_array() else {
+        return Err(params.invalid("goals must be an array of strings"));
+    };
+    let mut goals: Vec<String> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(goal) = item.as_str().filter(|goal| !goal.trim().is_empty()) else {
+            return Err(params.invalid(format!("goals[{index}] must be a non-empty string")));
+        };
+        if !goals.iter().any(|held| held == goal) {
+            goals.push(goal.to_owned());
+        }
+    }
+    Ok(goals)
+}
+
 struct Loaded {
     operation_id: String,
     namespace: String,
@@ -618,7 +649,27 @@ impl OperationPack {
                         order_published = summary;
                     }
                 }
-                Ok(boxed(json!({
+                // The goal list and the word list are published as the source order is.
+                let mut lists = Map::new();
+                for (list, stored) in [
+                    ("goal_list", document.goal_list.as_ref().map(|(s, _)| s)),
+                    ("word_list", document.word_list.as_ref().map(|(s, _)| s)),
+                ] {
+                    let (mut list_published, mut list_already) = (Value::Null, Value::Null);
+                    if let Some(stored) = stored {
+                        let summary = json!({"version": stored.version, "digest": stored.digest});
+                        if held_namespace_list(&mut *writer, &unit_verb, &namespace, stored).await?
+                        {
+                            list_already = summary;
+                        } else {
+                            insert_namespace_list(&mut *writer, &namespace, stored, now).await?;
+                            list_published = summary;
+                        }
+                    }
+                    lists.insert(format!("{list}_published"), list_published);
+                    lists.insert(format!("{list}_already_published"), list_already);
+                }
+                let mut reply = json!({
                     "namespace": namespace,
                     "published": published,
                     "already_published": already,
@@ -626,7 +677,11 @@ impl OperationPack {
                     "step_types_already_published": step_types_already,
                     "source_order_published": order_published,
                     "source_order_already_published": order_already,
-                })))
+                });
+                if let Value::Object(map) = &mut reply {
+                    map.extend(lists);
+                }
+                Ok(boxed(reply))
             })
         });
         let out = self.runtime.sql().atomic_unit(op).await?;
@@ -674,34 +729,275 @@ impl OperationPack {
     }
 
     async fn open(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
-        let type_id = params.str("type")?;
+        let type_id = params.opt_str("type")?;
         let version = params.opt_i64("version")?;
         if version.is_some_and(|v| v < 1) {
             return Err(params.invalid("version must be 1 or more"));
         }
         let type_namespace = params.opt_str("type_namespace")?;
+        // An operation opened with no type is untyped (ADR-222 A15.1); a version or a type
+        // namespace means nothing without a type.
+        if type_id.is_none() && (version.is_some() || type_namespace.is_some()) {
+            return Err(params.invalid("version and type_namespace are given only with type"));
+        }
         check_type_namespace_readable(&params, token, type_namespace.as_deref())?;
         let parent = params.opt_str("parent")?;
+        let observed_at_us = params.time("observed_at")?;
+        let goals = read_goals(&params)?;
         let namespace = token.namespace().as_str().to_owned();
+        let pinned = match &type_id {
+            Some(type_id) => Some(
+                self.pin_type(
+                    &params,
+                    token,
+                    type_id,
+                    version,
+                    type_namespace.as_deref(),
+                    &namespace,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let mut reader = self.runtime.sql().reader().await?;
+        if let Some(parent) = &parent {
+            let held = reader
+                .query_row(stmt(
+                    include_str!("../sql/operation-get.sql"),
+                    vec![text(parent)],
+                ))
+                .await?;
+            let visible = token.visible_namespace_strs();
+            match held {
+                Some(row) if col_text(&row, "namespace")? == namespace => {}
+                Some(row) if visible.contains(&col_text(&row, "namespace")?.as_str()) => {
+                    return Err(params.refused(Refusal::new(
+                        "parent_in_other_namespace",
+                        format!("parent {parent} is not in {namespace}"),
+                    )))
+                }
+                _ => return Err(RuntimeError::NotFound(format!("operation {parent}"))),
+            }
+        }
+        drop(reader);
+
+        let mut bindings: Vec<(String, Identity)> = Vec::new();
+        if let Some(given) = params.opt_value("bindings") {
+            let Some(given) = given.as_object() else {
+                return Err(params.invalid("bindings must be an object"));
+            };
+            // An untyped operation's binding names a role in place of a slot of a type
+            // (ADR-222 A15.3), and open does not take that form yet.
+            let Some(pinned) = &pinned else {
+                return Err(params.refused(Refusal::new(
+                    "kind_not_available",
+                    "bindings on an operation opened with no type are not taken yet; open it with no bindings",
+                )));
+            };
+            for (slot_name, value) in given {
+                let Some(slot) = pinned.definition.slot(slot_name) else {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_slot",
+                        format!("{} declares no slot {slot_name}", pinned.id),
+                    )));
+                };
+                let listed: Vec<&Value> = match value {
+                    Value::Array(items) => items.iter().collect(),
+                    one => vec![one],
+                };
+                if listed.len() > 1 && !slot.repeats {
+                    return Err(params.refused(Refusal::new(
+                        "slot_holds_one",
+                        format!(
+                            "slot {slot_name} holds one identity, {} were given",
+                            listed.len()
+                        ),
+                    )));
+                }
+                let mut seen = BTreeSet::new();
+                for item in listed {
+                    let identity = parse_identity(&params, &format!("bindings.{slot_name}"), item)?;
+                    if seen.insert(identity.reference()) {
+                        bindings.push((slot_name.clone(), identity));
+                    }
+                }
+            }
+        }
+
+        // The goals are terms of the goal list of the namespace the operation is written in
+        // (ADR-222 A15.1), read before the unit opens.
+        let goal_list = if goals.is_empty() {
+            None
+        } else {
+            Some(self.check_goals(&params, &namespace, &goals).await?)
+        };
+
+        let operation_id = uuid::Uuid::now_v7().to_string();
+        let opened_by = token.actor().id.clone();
+        let now = now_us();
+        // The stated time applies to the operation and to every record given with it.
+        let opened_at_us = observed_at_us.unwrap_or(now);
+        let bindings_prepared = bindings
+            .iter()
+            .enumerate()
+            .map(|(index, (slot, identity))| {
+                prepare(
+                    &params,
+                    Payload::Binding {
+                        slot: slot.clone(),
+                        identity: identity.clone(),
+                    },
+                    format!("open:{slot}:{index}"),
+                    observed_at_us,
+                )
+            });
+        // A goal's key starts otherwise than a binding's, so no slot name can take it.
+        let goals_prepared = goals.iter().enumerate().map(|(index, goal)| {
+            prepare(
+                &params,
+                Payload::Goal { goal: goal.clone() },
+                format!("open-goal:{index}"),
+                observed_at_us,
+            )
+        });
+        let records: Vec<Prepared> = bindings_prepared
+            .chain(goals_prepared)
+            .collect::<Result<_, _>>()?;
+        let verb = params.verb.clone();
+        let (unit_id, unit_ns, unit_parent, unit_opened_by) = (
+            operation_id.clone(),
+            namespace.clone(),
+            parent.clone(),
+            opened_by.clone(),
+        );
+        let unit_pinned = pinned.as_ref().map(|pinned| {
+            (
+                pinned.namespace.clone(),
+                pinned.id.clone(),
+                pinned.definition.version,
+                pinned.digest.clone(),
+            )
+        });
+        let op: AtomicUnitOp = Box::new(move |writer| {
+            Box::pin(async move {
+                let (def_ns, def_id, def_version, def_digest) = match &unit_pinned {
+                    Some((ns, id, version, digest)) => (
+                        SqlValue::Text(ns.clone()),
+                        SqlValue::Text(id.clone()),
+                        SqlValue::Integer(*version),
+                        SqlValue::Text(digest.clone()),
+                    ),
+                    None => (
+                        SqlValue::Null,
+                        SqlValue::Null,
+                        SqlValue::Null,
+                        SqlValue::Null,
+                    ),
+                };
+                writer
+                    .execute(stmt(
+                        include_str!("../sql/operation-insert.sql"),
+                        vec![
+                            text(&unit_id),
+                            text(&unit_ns),
+                            def_ns,
+                            def_id,
+                            def_version,
+                            def_digest,
+                            SqlValue::from_opt_text(unit_parent.as_deref()),
+                            text(&unit_opened_by),
+                            SqlValue::Integer(opened_at_us),
+                        ],
+                    ))
+                    .await?;
+                for (index, record) in records.iter().enumerate() {
+                    insert_record(
+                        &mut *writer,
+                        &unit_id,
+                        &unit_ns,
+                        index as i64 + 1,
+                        record,
+                        now,
+                        &unit_opened_by,
+                    )
+                    .await?;
+                }
+                Ok(boxed(Value::Null))
+            })
+        });
+        let out = self.runtime.sql().atomic_unit(op).await?;
+        unit_value(out, &verb)?;
+
+        let slots: Vec<Value> = pinned
+            .iter()
+            .flat_map(|pinned| pinned.definition.slots.iter())
+            .map(|slot| {
+                let bound: Vec<&Identity> = bindings
+                    .iter()
+                    .filter(|(name, _)| *name == slot.name)
+                    .map(|(_, identity)| identity)
+                    .collect();
+                json!({
+                    "name": slot.name,
+                    "repeats": slot.repeats,
+                    "required": slot.required,
+                    "bound": bound,
+                })
+            })
+            .collect();
+        let type_view = pinned.as_ref().map(|pinned| {
+            json!({
+                "namespace": pinned.namespace,
+                "id": pinned.definition.id,
+                "version": pinned.definition.version,
+                "digest": pinned.digest,
+            })
+        });
+        Ok(json!({
+            "operation_id": operation_id,
+            "namespace": namespace,
+            "type": type_view,
+            "parent": parent,
+            "opened_by": opened_by,
+            "opened_at": format_time(opened_at_us),
+            "slots": slots,
+            "goals": goals,
+            "goal_list": goal_list,
+        }))
+    }
+
+    /// The operation type `open` pins: found in the namespaces the call reads, or in
+    /// `type_namespace` when one is named, and never in the namespace the operation is written
+    /// in.
+    async fn pin_type(
+        &self,
+        params: &Params,
+        token: &NamespaceToken,
+        type_id: &str,
+        version: Option<i64>,
+        type_namespace: Option<&str>,
+        namespace: &str,
+    ) -> Result<Pinned, RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
         let rows = reader
             .query_all(stmt(
                 include_str!("../sql/definition-find.sql"),
                 vec![
-                    text(&type_id),
+                    text(type_id),
                     text(&visible_namespaces_json(token)),
-                    SqlValue::from_opt_text(type_namespace.as_deref()),
+                    SqlValue::from_opt_text(type_namespace),
                     SqlValue::from_opt_i64(version),
                 ],
             ))
             .await?;
+        drop(reader);
         let Some(row) = rows.first() else {
             return Err(type_not_found(
-                &params,
+                params,
                 token,
-                &type_id,
+                type_id,
                 version,
-                type_namespace.as_deref(),
+                type_namespace,
             ));
         };
         let namespaces: BTreeSet<String> = rows
@@ -730,160 +1026,49 @@ impl OperationPack {
         let bytes = checked_definition(row, "operation_type", &type_digest)?;
         let definition: OperationType = serde_json::from_slice(&bytes)
             .map_err(|e| RuntimeError::Internal(format!("operation type {type_id}: {e}")))?;
-        if let Some(parent) = &parent {
-            let held = reader
-                .query_row(stmt(
-                    include_str!("../sql/operation-get.sql"),
-                    vec![text(parent)],
-                ))
-                .await?;
-            let visible = token.visible_namespace_strs();
-            match held {
-                Some(row) if col_text(&row, "namespace")? == namespace => {}
-                Some(row) if visible.contains(&col_text(&row, "namespace")?.as_str()) => {
-                    return Err(params.refused(Refusal::new(
-                        "parent_in_other_namespace",
-                        format!("parent {parent} is not in {namespace}"),
-                    )))
-                }
-                _ => return Err(RuntimeError::NotFound(format!("operation {parent}"))),
-            }
-        }
-        drop(reader);
+        Ok(Pinned {
+            namespace: definition_namespace,
+            id: type_id.to_owned(),
+            digest: type_digest,
+            definition,
+        })
+    }
 
-        let mut bindings: Vec<(String, Identity)> = Vec::new();
-        if let Some(given) = params.opt_value("bindings") {
-            let Some(given) = given.as_object() else {
-                return Err(params.invalid("bindings must be an object"));
+    /// Each goal must be a term of the newest goal list of `namespace`, the namespace the
+    /// operation is written in; a namespace that publishes none refuses every goal. Returns the
+    /// list read, as `{namespace, version, digest}`.
+    async fn check_goals(
+        &self,
+        params: &Params,
+        namespace: &str,
+        goals: &[String],
+    ) -> Result<Value, RuntimeError> {
+        let Some((held, list)) = newest_goal_list(&self.runtime, namespace).await? else {
+            return Err(params.refused(Refusal::new(
+                "unknown_goal",
+                format!(
+                    "goal \"{}\" is not in a goal list: {namespace} publishes none; publish one with operation.define (goal_list)",
+                    goals[0]
+                ),
+            )));
+        };
+        for goal in goals {
+            if list.goals.iter().any(|held| held.term == *goal) {
+                continue;
+            }
+            let reason = match list.goals.iter().find(|held| fold(&held.term) == fold(goal)) {
+                Some(held) => format!(
+                    "goal \"{goal}\" is not in the goal list of {namespace} (v{}); the listed term is \"{}\"",
+                    list.version, held.term
+                ),
+                None => format!(
+                    "goal \"{goal}\" is not in the goal list of {namespace} (v{})",
+                    list.version
+                ),
             };
-            for (slot_name, value) in given {
-                let Some(slot) = definition.slot(slot_name) else {
-                    return Err(params.refused(Refusal::new(
-                        "unknown_slot",
-                        format!("{type_id} declares no slot {slot_name}"),
-                    )));
-                };
-                let listed: Vec<&Value> = match value {
-                    Value::Array(items) => items.iter().collect(),
-                    one => vec![one],
-                };
-                if listed.len() > 1 && !slot.repeats {
-                    return Err(params.refused(Refusal::new(
-                        "slot_holds_one",
-                        format!(
-                            "slot {slot_name} holds one identity, {} were given",
-                            listed.len()
-                        ),
-                    )));
-                }
-                let mut seen = BTreeSet::new();
-                for item in listed {
-                    let identity = parse_identity(&params, &format!("bindings.{slot_name}"), item)?;
-                    if seen.insert(identity.reference()) {
-                        bindings.push((slot_name.clone(), identity));
-                    }
-                }
-            }
+            return Err(params.refused(Refusal::new("unknown_goal", reason)));
         }
-
-        let operation_id = uuid::Uuid::now_v7().to_string();
-        let opened_by = token.actor().id.clone();
-        let now = now_us();
-        let records: Vec<Prepared> = bindings
-            .iter()
-            .enumerate()
-            .map(|(index, (slot, identity))| {
-                prepare(
-                    &params,
-                    Payload::Binding {
-                        slot: slot.clone(),
-                        identity: identity.clone(),
-                    },
-                    format!("open:{slot}:{index}"),
-                    None,
-                )
-            })
-            .collect::<Result<_, _>>()?;
-        let verb = params.verb.clone();
-        let (unit_id, unit_ns, unit_def_ns, unit_type_id) = (
-            operation_id.clone(),
-            namespace.clone(),
-            definition_namespace.clone(),
-            type_id.clone(),
-        );
-        let (unit_version, unit_digest, unit_parent, unit_opened_by) = (
-            definition.version,
-            type_digest.clone(),
-            parent.clone(),
-            opened_by.clone(),
-        );
-        let op: AtomicUnitOp = Box::new(move |writer| {
-            Box::pin(async move {
-                writer
-                    .execute(stmt(
-                        include_str!("../sql/operation-insert.sql"),
-                        vec![
-                            text(&unit_id),
-                            text(&unit_ns),
-                            text(&unit_def_ns),
-                            text(&unit_type_id),
-                            SqlValue::Integer(unit_version),
-                            text(&unit_digest),
-                            SqlValue::from_opt_text(unit_parent.as_deref()),
-                            text(&unit_opened_by),
-                            SqlValue::Integer(now),
-                        ],
-                    ))
-                    .await?;
-                for (index, record) in records.iter().enumerate() {
-                    insert_record(
-                        &mut *writer,
-                        &unit_id,
-                        &unit_ns,
-                        index as i64 + 1,
-                        record,
-                        now,
-                        &unit_opened_by,
-                    )
-                    .await?;
-                }
-                Ok(boxed(Value::Null))
-            })
-        });
-        let out = self.runtime.sql().atomic_unit(op).await?;
-        unit_value(out, &verb)?;
-
-        let slots: Vec<Value> = definition
-            .slots
-            .iter()
-            .map(|slot| {
-                let bound: Vec<&Identity> = bindings
-                    .iter()
-                    .filter(|(name, _)| *name == slot.name)
-                    .map(|(_, identity)| identity)
-                    .collect();
-                json!({
-                    "name": slot.name,
-                    "repeats": slot.repeats,
-                    "required": slot.required,
-                    "bound": bound,
-                })
-            })
-            .collect();
-        Ok(json!({
-            "operation_id": operation_id,
-            "namespace": namespace,
-            "type": {
-                "namespace": definition_namespace,
-                "id": definition.id,
-                "version": definition.version,
-                "digest": type_digest,
-            },
-            "parent": parent,
-            "opened_by": opened_by,
-            "opened_at": format_time(now),
-            "slots": slots,
-        }))
+        Ok(json!({"namespace": namespace, "version": list.version, "digest": held}))
     }
 
     async fn bind(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
@@ -1012,7 +1197,7 @@ impl OperationPack {
             col_opt_text(&row, "definition_digest")?,
         ) else {
             return Err(RuntimeError::InvalidInput(format!(
-                "operation {operation_id} has no pinned type"
+                "operation {operation_id} was opened with no type, and this verb reads an operation of a published type only"
             )));
         };
         let get = |id: &str, version: i64| {
@@ -1257,7 +1442,8 @@ impl OperationPack {
                         Payload::Fact { .. }
                         | Payload::Variant { .. }
                         | Payload::Observation { .. }
-                        | Payload::Document { .. } => {}
+                        | Payload::Document { .. }
+                        | Payload::Goal { .. } => {}
                     }
                     insert_record(
                         &mut *writer,
@@ -2578,6 +2764,95 @@ async fn held_order(
         ));
     }
     Ok(true)
+}
+
+async fn insert_namespace_list(
+    writer: &mut dyn SqlWriter,
+    namespace: &str,
+    stored: &Stored,
+    now: i64,
+) -> StorageResult<()> {
+    writer
+        .execute(stmt(
+            include_str!("../sql/namespace-list-insert.sql"),
+            vec![
+                text(namespace),
+                text(stored.kind),
+                SqlValue::Integer(stored.version),
+                text(&stored.digest),
+                SqlValue::Blob(stored.bytes.clone()),
+                text(&stored.source),
+                SqlValue::Integer(now),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+/// True when the namespace already holds this version of the goal list or word list with the
+/// same digest; a different list under a held version is refused.
+async fn held_namespace_list(
+    writer: &mut dyn SqlWriter,
+    verb: &str,
+    namespace: &str,
+    stored: &Stored,
+) -> StorageResult<bool> {
+    let held = writer
+        .query_row(stmt(
+            include_str!("../sql/namespace-list-get.sql"),
+            vec![
+                text(namespace),
+                text(stored.kind),
+                SqlValue::Integer(stored.version),
+            ],
+        ))
+        .await?;
+    let Some(row) = held else {
+        return Ok(false);
+    };
+    let held_digest = col_text(&row, "digest")?;
+    if held_digest != stored.digest {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "version_conflict",
+                format!(
+                    "{} v{} is published with a different list ({held_digest}); publish a new version",
+                    stored.kind, stored.version
+                ),
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+/// The newest goal list `namespace` publishes, read back against its digest, or none.
+async fn newest_goal_list(
+    runtime: &KhiveRuntime,
+    namespace: &str,
+) -> Result<Option<(String, GoalList)>, RuntimeError> {
+    let mut reader = runtime.sql().reader().await?;
+    let Some(row) = reader
+        .query_row(stmt(
+            include_str!("../sql/namespace-list-newest.sql"),
+            vec![text(namespace), text("goal_list")],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let held = col_text(&row, "digest")?;
+    let bytes = col_bytes(&row, "list_bytes")?;
+    if digest(&bytes) != held {
+        return Err(corrupt(format!(
+            "goal_list v{} of {namespace} does not match its digest",
+            col_i64(&row, "version")?
+        ))
+        .into());
+    }
+    let list: GoalList = serde_json::from_slice(&bytes)
+        .map_err(|e| RuntimeError::Internal(format!("goal list of {namespace}: {e}")))?;
+    Ok(Some((held, list)))
 }
 
 fn stored_summary(stored: &Stored) -> Value {

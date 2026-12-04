@@ -41,7 +41,7 @@ const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "issued_by",
     "issued_on",
 ];
-const LATER_KINDS: &[&str] = &["typing"];
+const LATER_KINDS: &[&str] = &["typing", "goal"];
 
 pub(super) fn prepare(
     params: &Params,
@@ -359,6 +359,9 @@ pub(super) fn check_item(
         // Whether the forms pack has loaded the document's type is read in `record`, before
         // the unit opens (A8.2).
         Payload::Document { .. } => {}
+        // `record` does not take a goal item yet (LATER_KINDS); `open` checks its goals against
+        // the namespace's goal list before its unit opens.
+        Payload::Goal { .. } => {}
     }
     Ok(())
 }
