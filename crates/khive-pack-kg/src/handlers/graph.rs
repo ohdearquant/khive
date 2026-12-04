@@ -184,7 +184,7 @@ impl KgPack {
                         enrich,
                         namespace: namespace.clone(),
                     };
-                    let (raw_hits, entity_kinds) = if origin.is_some() {
+                    let window = if origin.is_some() {
                         self.runtime
                             .neighbors_for_resolved_kg_read_with_entity_kinds(
                                 token, node_id, options,
@@ -200,9 +200,25 @@ impl KgPack {
                             )
                             .await?
                     };
-                    let raw_count = raw_hits.len();
+                    // Records outside the read scope are already gone from the
+                    // window (ADR-007, `neighbors` and `traverse` qualification,
+                    // point 2); ids the graph's backend holds no record for are
+                    // screened on the other backends. The scanned count, taken
+                    // before any screen, decides whether storage is exhausted.
+                    let raw_count = window.scanned;
+                    let entity_kinds = window.entity_kinds;
+                    let outside = registry
+                        .kg_ids_outside_read_scope_elsewhere(
+                            &self.runtime,
+                            token,
+                            window.unresolved.into_iter().collect(),
+                        )
+                        .await?;
                     let mut visible_hits = Vec::with_capacity(raw_count);
-                    for hit in raw_hits {
+                    for hit in window.hits {
+                        if outside.contains(&hit.node_id) {
+                            continue;
+                        }
                         let allowed = match permitted.get(&hit.node_id) {
                             Some(allowed) => *allowed,
                             None => {
@@ -477,6 +493,7 @@ impl KgPack {
         &self,
         token: &NamespaceToken,
         params: Value,
+        registry: &VerbRegistry,
     ) -> Result<Value, RuntimeError> {
         let p: TraverseParams = deser(params)?;
         if p.roots.len() > MAX_TRAVERSAL_ROOTS {
@@ -531,6 +548,7 @@ impl KgPack {
                 roots.push(id);
             }
         }
+        let root_ids = seen;
         let request = TraversalRequest {
             roots,
             options,
@@ -538,7 +556,21 @@ impl KgPack {
             include_properties: p.include_properties.unwrap_or(false),
             execution_budget: TraversalExecutionBudget::default(),
         };
-        let paths = self.runtime.traverse(token, request).await?;
+        let mut paths = self.runtime.traverse(token, request).await?;
+        // The runtime screened its own backend; records the KG read
+        // inventory holds on other backends are screened here.
+        let outside = registry
+            .kg_ids_outside_read_scope_elsewhere(
+                &self.runtime,
+                token,
+                paths
+                    .iter()
+                    .flat_map(|path| path.nodes.iter().map(|node| node.node_id))
+                    .filter(|id| !root_ids.contains(id))
+                    .collect(),
+            )
+            .await?;
+        khive_runtime::KhiveRuntime::drop_path_nodes(&mut paths, &outside);
         to_json(&paths)
     }
 

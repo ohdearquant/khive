@@ -2756,8 +2756,16 @@ async fn merge_entity_rewires_edges_from_other_namespaces() {
         "the ns_b-stamped edge incident to from_id must be discovered and rewired, not missed"
     );
 
+    // Read back as an ns_b caller that also sees ns_a: a neighbor record
+    // outside the reader's read scope is not returned.
+    let reader = rt
+        .authorize_with_visibility(
+            Namespace::parse("ns-b").unwrap(),
+            vec![Namespace::parse("ns-a").unwrap()],
+        )
+        .unwrap();
     let foreign_neighbors = rt
-        .neighbors(&ns_b, foreign_b.id, Direction::Out, None, None)
+        .neighbors(&reader, foreign_b.id, Direction::Out, None, None)
         .await
         .unwrap();
     assert_eq!(

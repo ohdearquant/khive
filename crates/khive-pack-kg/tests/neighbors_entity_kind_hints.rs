@@ -96,7 +96,7 @@ async fn entity_kind_hints_preserve_lightweight_hits_and_visible_scope() {
         .pool()
         .reader_acquisition_snapshot()
         .pooled_checkouts;
-    let (hits, kinds) = runtime
+    let window = runtime
         .neighbors_for_resolved_kg_read_with_entity_kinds(&token, anchor.id, options())
         .await
         .unwrap();
@@ -106,6 +106,12 @@ async fn entity_kind_hints_preserve_lightweight_hits_and_visible_scope() {
         .reader_acquisition_snapshot()
         .pooled_checkouts
         - before;
+    // Every stored row is counted, the deleted neighbor's included; the
+    // foreign neighbor is then dropped: its record is outside the caller's
+    // read scope.
+    assert_eq!(window.scanned, 4);
+    assert!(window.unresolved.is_empty());
+    let (hits, kinds) = (window.hits, window.entity_kinds);
     assert_eq!(
         serde_json::to_value(&hits).unwrap(),
         serde_json::to_value(&old_hits).unwrap()
@@ -118,7 +124,7 @@ async fn entity_kind_hints_preserve_lightweight_hits_and_visible_scope() {
         .iter()
         .all(|hit| hit.kind.is_none() && hit.name.is_none()));
     assert!(hits.iter().any(|hit| hit.node_id == visible.id));
-    assert!(hits.iter().any(|hit| hit.node_id == foreign.id));
+    assert!(hits.iter().all(|hit| hit.node_id != foreign.id));
     assert!(hits.iter().any(|hit| hit.node_id == note.id));
     assert!(hits.iter().all(|hit| hit.node_id != deleted.id));
     assert_eq!(kinds.len(), 1);
