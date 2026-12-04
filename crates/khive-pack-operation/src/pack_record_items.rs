@@ -17,7 +17,15 @@ pub(super) struct Prepared {
     pub(super) observed_at_us: Option<i64>,
 }
 
-const ITEM_FIELDS_BINDING: &[&str] = &["kind", "key", "observed_at", "slot", "identity"];
+const ITEM_FIELDS_BINDING: &[&str] = &[
+    "kind",
+    "key",
+    "observed_at",
+    "slot",
+    "identity",
+    "role",
+    "qualifier",
+];
 const ITEM_FIELDS_FACT: &[&str] = &["kind", "key", "observed_at", "field", "value", "identity"];
 const ITEM_FIELDS_ACT: &[&str] = &["kind", "key", "observed_at", "step", "identity"];
 const ITEM_FIELDS_VARIANT: &[&str] = &["kind", "key", "observed_at", "variant"];
@@ -30,6 +38,7 @@ const ITEM_FIELDS_OBSERVATION: &[&str] = &[
     "identity",
     "check",
     "text",
+    "about",
 ];
 const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "kind",
@@ -40,7 +49,10 @@ const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "digest",
     "issued_by",
     "issued_on",
+    "form",
+    "revision",
 ];
+const ITEM_FIELDS_GOAL: &[&str] = &["kind", "key", "observed_at", "goal"];
 const LATER_KINDS: &[&str] = &["typing"];
 
 pub(super) fn prepare(
@@ -98,6 +110,7 @@ pub(super) fn parse_item(
         "variant" => ITEM_FIELDS_VARIANT,
         "observation" => ITEM_FIELDS_OBSERVATION,
         "document" => ITEM_FIELDS_DOCUMENT,
+        "goal" => ITEM_FIELDS_GOAL,
         later if LATER_KINDS.contains(&later) => {
             return Err(params.refused(Refusal::new(
                 "kind_not_available",
@@ -106,7 +119,7 @@ pub(super) fn parse_item(
         }
         other => {
             return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact, act, observation, document or variant, got {other:?}"
+                "items[{index}].kind must be binding, fact, act, observation, document, variant or goal, got {other:?}"
             )))
         }
     };
@@ -137,6 +150,12 @@ pub(super) fn parse_item(
             _ => Err(params.invalid(format!("items[{index}].{field} must be a non-empty string"))),
         }
     };
+    let optional_name = |field: &str| -> Result<Option<String>, RuntimeError> {
+        match object.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => name(field).map(Some),
+        }
+    };
     let payload = match kind {
         "variant" => Payload::Variant {
             variant: name("variant")?,
@@ -146,6 +165,11 @@ pub(super) fn parse_item(
             identity: identity.ok_or_else(|| {
                 params.invalid(format!("items[{index}]: a binding needs an identity"))
             })?,
+            role: optional_name("role")?,
+            qualifier: optional_name("qualifier")?,
+        },
+        "goal" => Payload::Goal {
+            goal: name("goal")?,
         },
         "fact" => {
             let field = name("field")?;
@@ -187,12 +211,35 @@ pub(super) fn parse_item(
                     return Err(params.invalid(format!("items[{index}].text must be a string")))
                 }
             };
+            let about = match object.get("about") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(keys)) if !keys.is_empty() => {
+                    let mut held: Vec<String> = Vec::with_capacity(keys.len());
+                    for (at, key) in keys.iter().enumerate() {
+                        let Some(key) = key.as_str().filter(|key| !key.trim().is_empty()) else {
+                            return Err(params.invalid(format!(
+                                "items[{index}].about[{at}] must be a non-empty string"
+                            )));
+                        };
+                        if !held.iter().any(|kept| kept == key) {
+                            held.push(key.to_owned());
+                        }
+                    }
+                    Some(held)
+                }
+                Some(_) => {
+                    return Err(params.invalid(format!(
+                        "items[{index}].about must be a non-empty array of record keys"
+                    )))
+                }
+            };
             Payload::Observation {
                 word: name("word")?,
                 producer: name("producer")?,
                 identity,
                 check,
                 text,
+                about,
             }
         }
         "document" => {
@@ -208,12 +255,21 @@ pub(super) fn parse_item(
                 None | Some(Value::Null) => None,
                 Some(_) => Some(name("issued_on")?),
             };
+            let form = optional_name("form")?;
+            let revision = optional_name("revision")?;
+            if revision.is_some() && form.is_none() {
+                return Err(params.invalid(format!(
+                    "items[{index}].revision is the revision of a form, so it is given only with form"
+                )));
+            }
             Payload::Document {
                 document_type: name("document_type")?,
                 reference: name("reference")?,
                 digest: name("digest")?,
                 issued_by,
                 issued_on,
+                form,
+                revision,
             }
         }
         _ => Payload::Act {
@@ -247,7 +303,19 @@ pub(super) fn check_item(
                 )));
             }
         }
-        Payload::Binding { slot, .. } => {
+        Payload::Binding {
+            slot,
+            role,
+            qualifier,
+            ..
+        } => {
+            // A typed operation's slot gives the role and the qualifier (ADR-222 A15.3).
+            if role.is_some() || qualifier.is_some() {
+                return Err(params.invalid(format!(
+                    "{}: a binding on an operation of a published type takes no role or qualifier; slot {slot} of {} gives them",
+                    item.key, loaded.definition.id
+                )));
+            }
             if loaded.definition.slot(slot).is_none() {
                 return Err(params.refused(Refusal::new(
                     "unknown_slot",
@@ -299,8 +367,18 @@ pub(super) fn check_item(
                 }
             }
         }
-        Payload::Observation { word, check, .. } => {
+        Payload::Observation {
+            word, check, about, ..
+        } => {
             let definition = &loaded.definition;
+            // A typed operation's status words are its type's (section 6); `about` belongs to
+            // the word list of an operation opened with no type (ADR-222 A15.3).
+            if about.is_some() {
+                return Err(params.invalid(format!(
+                    "{}: about is taken only on an operation opened with no type",
+                    item.key
+                )));
+            }
             if !definition.status_words.iter().any(|held| held == word) {
                 return Err(params.refused(Refusal::new(
                     "unknown_status_word",
@@ -356,9 +434,46 @@ pub(super) fn check_item(
                 )));
             }
         }
-        // Whether the forms pack has loaded the document's type is read in `record`, before
-        // the unit opens (A8.2).
+        // Whether the forms pack has loaded the document's type, and whether the type contains
+        // the form it names, is read in `record`, before the unit opens (A8.2, A15.3).
         Payload::Document { .. } => {}
+        // A goal is read against the goal list of the operation's namespace in `record`,
+        // before the unit opens, as `open` reads its goals.
+        Payload::Goal { .. } => {}
     }
     Ok(())
+}
+
+/// Checks an item recorded on an operation opened with no type, before the unit opens, for
+/// what needs no read (ADR-222 A15.3). The forms pack's terms, the word list, the goal list
+/// and the document types are read in `record`.
+pub(super) fn check_untyped_item(params: &Params, item: &Prepared) -> Result<(), RuntimeError> {
+    match &item.payload {
+        Payload::Binding { role: None, .. } => Err(params.invalid(format!(
+            "{}: a binding on an operation opened with no type names the role of its identity",
+            item.key
+        ))),
+        Payload::Variant { .. } => Err(params.invalid(format!(
+            "{}: a variant is a variant of a type, and this operation was opened with no type",
+            item.key
+        ))),
+        Payload::Observation { check: Some(_), .. } => Err(params.invalid(format!(
+            "{}: a check is declared by a type, and this operation was opened with no type",
+            item.key
+        ))),
+        // An untyped act names its act type in place of a step (A3.6), a form `record` does
+        // not take yet.
+        Payload::Act { .. } => Err(params.refused(Refusal::new(
+            "kind_not_available",
+            format!(
+                "{}: acts on an operation opened with no type are recorded by act type, which record does not take yet",
+                item.key
+            ),
+        ))),
+        Payload::Binding { .. }
+        | Payload::Fact { .. }
+        | Payload::Observation { .. }
+        | Payload::Document { .. }
+        | Payload::Goal { .. } => Ok(()),
+    }
 }

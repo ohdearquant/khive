@@ -133,5 +133,11 @@ pub(super) fn validate_columns(
     Ok(())
 }
 
+mod replace;
+
+pub(super) use replace::{replace_tables, validate_replacements};
+
+#[cfg(test)]
+mod replace_tests;
 #[cfg(test)]
 mod tests;

@@ -1919,3 +1919,148 @@ async fn a_certificate_meets_both_lines_and_the_issue_step_stays_owed() {
         "{frontier}"
     );
 }
+
+/// A lease application, on `form` at revision 2030-01 when one is given.
+fn lease_application_on(key: &str, form: Option<&str>) -> Value {
+    let mut record = issued(key, LEASE_APPLICATION, None);
+    if let Some(form) = form {
+        record["form"] = json!(form);
+        record["revision"] = json!("2030-01");
+    }
+    record
+}
+
+/// The forms of the revisions a frontier read.
+fn forms_read(frontier: &Value) -> Vec<Value> {
+    frontier["form_revisions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("form_revisions: {frontier}"))
+        .iter()
+        .map(|row| row["form"].clone())
+        .collect()
+}
+
+/// A15.3: a document that names its form has its type read through that form alone. The lease
+/// application's first form holds the tenure group and the optional photograph, its annex the
+/// site plan; a lease application recorded on one form leaves the other form's lines unread,
+/// and one more application on no form reads both again.
+#[tokio::test]
+async fn a_document_on_one_form_reads_its_type_through_that_form_alone() {
+    let store = Store::lease(false).await;
+
+    let first = store.filled_lease(&[]).await;
+    store
+        .record(&first, json!([lease_application_on("la-1", Some("LA-1"))]))
+        .await;
+    let frontier = store.frontier(&first).await;
+    assert_eq!(tenure_items(&frontier).len(), 1, "{frontier}");
+    assert_eq!(
+        frontier["lines_not_owed"],
+        json!({"optional": 1, "no_necessity": 0}),
+        "{frontier}"
+    );
+    assert!(
+        !forms_read(&frontier).contains(&json!("LA-2")),
+        "{frontier}"
+    );
+
+    let annex = store.filled_lease(&[]).await;
+    store
+        .record(&annex, json!([lease_application_on("la-2", Some("LA-2"))]))
+        .await;
+    let frontier = store.frontier(&annex).await;
+    assert!(missing(&frontier).is_empty(), "{frontier}");
+    assert_eq!(
+        frontier["lines_not_owed"],
+        json!({"optional": 0, "no_necessity": 1}),
+        "{frontier}"
+    );
+    assert!(
+        !forms_read(&frontier).contains(&json!("LA-1")),
+        "{frontier}"
+    );
+
+    store
+        .record(&annex, json!([lease_application_on("la-3", None)]))
+        .await;
+    let frontier = store.frontier(&annex).await;
+    assert_eq!(tenure_items(&frontier).len(), 1, "{frontier}");
+    assert_eq!(
+        frontier["lines_not_owed"],
+        json!({"optional": 1, "no_necessity": 1}),
+        "{frontier}"
+    );
+}
+
+/// A15.3: a document names a form its type contains, at a revision loaded for it, and a
+/// revision only with its form. Nothing of a refused call is written.
+#[tokio::test]
+async fn a_document_names_a_form_its_type_contains() {
+    let store = Store::lease(false).await;
+    let operation = store.filled_lease(&[]).await;
+    let before = store.frontier(&operation).await;
+    for (form, revision, expected) in [
+        (json!("TD-1"), Value::Null, "form_not_in_type"),
+        (
+            json!("TD-1"),
+            Value::Null,
+            "contains no form TD-1; it contains ",
+        ),
+        (
+            json!("LA-1"),
+            json!("2031-01"),
+            "contains no revision 2031-01 of form LA-1",
+        ),
+        (Value::Null, json!("2030-01"), "given only with form"),
+    ] {
+        let mut item = lease_application_on("la-1", None);
+        item["form"] = form;
+        item["revision"] = revision;
+        let params = json!({"operation": operation, "items": [item]});
+        let refused = store
+            .refused(office(), "operation.record", params.clone())
+            .await;
+        assert!(refused.contains(expected), "{params}: {refused}");
+    }
+    assert_eq!(
+        store.frontier(&operation).await["records_applied"],
+        before["records_applied"]
+    );
+}
+
+/// A15.3: a document names any revision of its form the forms pack still holds, an earlier one
+/// as well as the one loaded last; a revision never loaded is refused, naming every one held.
+#[tokio::test]
+async fn a_document_names_an_earlier_revision_of_its_form_still_loaded() {
+    let store = Store::lease(false).await;
+    let mut later = lease_application(false);
+    later["revision"] = json!("2031-01");
+    later["source"]["sha256"] = json!("c".repeat(64));
+    let loaded = store
+        .call(author(), "forms.load", json!({"document": later}))
+        .await;
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    let operation = store.filled_lease(&[]).await;
+
+    let earlier = lease_application_on("la-1", Some("LA-1"));
+    assert_eq!(earlier["revision"], "2030-01");
+    let mut current = lease_application_on("la-2", Some("LA-1"));
+    current["revision"] = json!("2031-01");
+    store.record(&operation, json!([earlier, current])).await;
+
+    let mut never = lease_application_on("la-3", Some("LA-1"));
+    never["revision"] = json!("2032-01");
+    let refused = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [never]}),
+        )
+        .await;
+    assert!(
+        refused.contains("contains no revision 2032-01 of form LA-1")
+            && refused.contains("LA-1 (2030-01)")
+            && refused.contains("LA-1 (2031-01)"),
+        "{refused}"
+    );
+}

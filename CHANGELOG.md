@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A pack can declare a rebuild of its own tables for a changed `CHECK` constraint
+  (`Pack::SCHEMA_TABLE_REPLACEMENTS`, ADR-028 Amendment A7). It runs once per store, inside the
+  transaction that applies the pack's schema at boot, keeps every row, recreates the tables'
+  triggers and indexes, and on any failure rolls back whole and refuses boot with a named error.
+- The operation record kind check accepts `goal`. A store created before it is rebuilt once at
+  boot to take the new kind.
+- `operation.open` takes no `type` to open an operation with no type, `observed_at` for when it
+  was opened, and `goals`, terms of the goal list of the namespace the operation is written in,
+  each recorded as a `goal` record; a goal not in that list, or any goal where the namespace
+  publishes none, is refused as `unknown_goal`. `operation.define` publishes a namespace's
+  versioned `goal_list` and `word_list`. Frontier and check read past goal records. In a
+  0.25.0 binary, frontier and check refuse an operation holding one, naming it (`record
+  payload`), and read every other operation; its record and bind still append to it.
+- `operation.record` takes bindings, facts, observations, documents and goals on an operation
+  opened with no type. A binding names the `role` of its identity, with an optional
+  `qualifier`, and its slot holds any number of identities; role and identity kind must be terms
+  the forms pack has loaded (`unknown_role`, `unknown_kind`). An observation's word comes from
+  the word list of the operation's namespace (`unknown_word`), and a word that means `sent_back`
+  may name in `about` the act or document records it sends back (`unknown_record`). A fact is
+  taken on any field. A `goal` record is read against the goal list, on a typed operation too.
+  Acts and variants are refused there, and `operation.bind` refuses such an operation, pointing
+  to `record`. A typed operation's binding takes no role or qualifier.
+- A document record takes the `form` of its type it was made on and that form's `revision`, a
+  revision only with its form; a form or revision the type does not hold is refused as
+  `form_not_in_type`. Where every document record of a type names a form, frontier reads that
+  type's requiring lines and its places through the named forms alone, so a line of another form
+  of the type owes nothing there; one record of the type with no form reads every form again.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the

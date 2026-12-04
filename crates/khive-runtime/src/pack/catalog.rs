@@ -19,8 +19,8 @@ use super::request_identity::extract_table_names;
 use super::VerbPresentationPolicy;
 use super::{
     EdgeEndpointRule, EntityTypeDef, HandlerDef, KindHook, NoteEmbeddingPolicySpec, NoteKindSpec,
-    PackByIdResolver, PackColumnAddition, PackRuntime, SchemaPlan, VerbCategory, VerbRegistry,
-    Visibility, GENERIC_CRUD_PACK,
+    PackByIdResolver, PackColumnAddition, PackRuntime, PackTableReplacement, SchemaPlan,
+    VerbCategory, VerbRegistry, Visibility, GENERIC_CRUD_PACK,
 };
 
 #[derive(Clone)]
@@ -558,14 +558,41 @@ impl VerbRegistry {
 
     /// Schema plans paired with the same owning pack's nullable-column upgrades.
     ///
-    /// Callers applying plans directly must pass both entries to
-    /// `StorageBackend::apply_pack_ddl_statements_with_columns`.
+    /// Callers applying plans directly must pass both entries, with the same
+    /// pack's entry of [`Self::all_schema_table_replacements`], to
+    /// `StorageBackend::apply_pack_schema`.
     pub fn all_schema_plans_with_columns(
         &self,
     ) -> Vec<(SchemaPlan, &'static [PackColumnAddition])> {
         self.packs
             .iter()
             .map(|pack| (pack.schema_plan(), pack.schema_column_additions()))
+            .collect()
+    }
+
+    /// Each registered pack's declared table rebuilds (ADR-028 Amendment A7), in the order of
+    /// [`Self::all_schema_plans_with_columns`].
+    ///
+    /// Callers applying plans directly pass the entry for the same pack to
+    /// `StorageBackend::apply_pack_schema`.
+    pub fn all_schema_table_replacements(&self) -> Vec<&'static [PackTableReplacement]> {
+        self.packs
+            .iter()
+            .map(|pack| pack.schema_table_replacements())
+            .collect()
+    }
+
+    fn schema_plans_with_upgrades(
+        &self,
+    ) -> Vec<(
+        SchemaPlan,
+        &'static [PackColumnAddition],
+        &'static [PackTableReplacement],
+    )> {
+        self.all_schema_plans_with_columns()
+            .into_iter()
+            .zip(self.all_schema_table_replacements())
+            .map(|((plan, additions), replacements)| (plan, additions, replacements))
             .collect()
     }
 
@@ -790,13 +817,11 @@ impl VerbRegistry {
             );
             return;
         }
-        for (plan, additions) in self.all_schema_plans_with_columns() {
-            if plan.is_empty() && additions.is_empty() {
+        for (plan, additions, replacements) in self.schema_plans_with_upgrades() {
+            if plan.is_empty() && additions.is_empty() && replacements.is_empty() {
                 continue;
             }
-            if let Err(e) =
-                backend.apply_pack_ddl_statements_with_columns(plan.statements, additions)
-            {
+            if let Err(e) = backend.apply_pack_schema(plan.statements, additions, replacements) {
                 tracing::warn!(
                     pack = plan.pack,
                     error = %e,
@@ -836,7 +861,10 @@ impl VerbRegistry {
     /// Both single- and multi-backend hosts use this boot path (ADR-028).
     /// An empty map selects the default backend for every pack. Read-only
     /// backends validate declared columns without applying SQL or acquiring a
-    /// writer; missing or incompatible columns refuse boot with the pack name.
+    /// writer; missing or incompatible columns refuse boot with the pack name. They run no
+    /// declared table rebuild (ADR-028 Amendment A7): a snapshot is read in the shape it has.
+    /// On a writable backend a refused or failed rebuild rolls back that pack's whole plan and
+    /// refuses boot with the pack name and the cause.
     pub fn apply_schema_plans_with_map(
         &self,
         backend_for_pack: &HashMap<&str, &khive_db::StorageBackend>,
@@ -846,11 +874,11 @@ impl VerbRegistry {
         // Backend identity is the raw pointer of the underlying connection pool Arc.
         let mut claimed: HashMap<(*const (), String), &'static str> = HashMap::new();
 
-        let plans = self.all_schema_plans_with_columns();
+        let plans = self.schema_plans_with_upgrades();
         // Check every declaration before applying any pack DDL. A collision
         // must not leave earlier plans installed on a failed boot.
-        for (plan, additions) in &plans {
-            if plan.is_empty() && additions.is_empty() {
+        for (plan, additions, replacements) in &plans {
+            if plan.is_empty() && additions.is_empty() && replacements.is_empty() {
                 continue;
             }
             let pack_name = plan.pack;
@@ -879,8 +907,13 @@ impl VerbRegistry {
                     }
                 }
             }
-            for addition in *additions {
-                let table_name = addition.table.to_ascii_lowercase();
+            let upgraded = additions.iter().map(|addition| addition.table).chain(
+                replacements
+                    .iter()
+                    .flat_map(|replacement| replacement.rebuilds.iter().copied()),
+            );
+            for table in upgraded {
+                let table_name = table.to_ascii_lowercase();
                 let key = (backend_ptr, table_name.clone());
                 match claimed.entry(key) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
@@ -888,8 +921,9 @@ impl VerbRegistry {
                     }
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         let prior_pack = *entry.get();
-                        // A pack's full CREATE and its upgrades declare the
-                        // same table; this is one ownership claim.
+                        // A pack's full CREATE, its column upgrades and its
+                        // table rebuilds declare the same table; this is one
+                        // ownership claim.
                         if prior_pack != pack_name {
                             return Err(crate::PackSchemaCollisionError {
                                 pack_a: prior_pack,
@@ -902,8 +936,8 @@ impl VerbRegistry {
             }
         }
 
-        for (plan, additions) in plans {
-            if plan.is_empty() && additions.is_empty() {
+        for (plan, additions, replacements) in plans {
+            if plan.is_empty() && additions.is_empty() && replacements.is_empty() {
                 continue;
             }
             let pack_name = plan.pack;
@@ -923,7 +957,7 @@ impl VerbRegistry {
             }
 
             backend
-                .apply_pack_ddl_statements_with_columns(plan.statements, additions)
+                .apply_pack_schema(plan.statements, additions, replacements)
                 .map_err(|e| crate::PackSchemaCollisionError {
                     pack_a: pack_name,
                     pack_b: pack_name,

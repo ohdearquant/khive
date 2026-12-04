@@ -42,9 +42,17 @@ impl Identity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Payload {
+    /// An identity bound to a slot. On an operation opened with no type the slot name is the
+    /// caller's, and `role` (with an optional `qualifier`) says what the identity is to the
+    /// operation (ADR-222 A15.3); a typed operation's slot gives both, so its bindings carry
+    /// neither.
     Binding {
         slot: String,
         identity: Identity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qualifier: Option<String>,
     },
     Fact {
         field: String,
@@ -71,6 +79,11 @@ pub(crate) enum Payload {
         check: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// On an operation opened with no type, the caller keys of the act or document records
+        /// of the same operation that an observation whose word means `sent_back` sends back
+        /// (ADR-222 A15.3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<Vec<String>>,
     },
     /// A document instance (ADR-222 A8.2): its type, where its bytes live and their digest,
     /// and who issued it on what date as the caller states it. The pack never holds the bytes.
@@ -82,6 +95,18 @@ pub(crate) enum Payload {
         issued_by: Option<Identity>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issued_on: Option<String>,
+        /// The form of its type the document was made on, and that form's revision, as the
+        /// caller states them (ADR-222 A15.3). Every read of the operation reads the type of a
+        /// document that names its form through that form alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
+    /// A goal of the namespace's goal list the operation is for (ADR-222 A15.1). Nothing is
+    /// owed for a goal, so the frontier and the check read past it.
+    Goal {
+        goal: String,
     },
 }
 
@@ -94,8 +119,50 @@ impl Payload {
             Self::Variant { .. } => "variant",
             Self::Observation { .. } => "observation",
             Self::Document { .. } => "document",
+            Self::Goal { .. } => "goal",
         }
     }
+}
+
+/// The forms each document type is read through (ADR-222 A15.3): for a type whose every
+/// document record applied names its form, those forms. A type with no record, or with a
+/// record that names no form, is read through every form it contains and is absent here.
+pub(crate) fn forms_named(applied: &[Applied]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut named: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+    for record in applied {
+        if let Payload::Document {
+            document_type,
+            form,
+            ..
+        } = &record.payload
+        {
+            let entry = named
+                .entry(document_type.clone())
+                .or_insert_with(|| Some(BTreeSet::new()));
+            match (entry.as_mut(), form) {
+                (Some(forms), Some(form)) => {
+                    forms.insert(form.clone());
+                }
+                _ => *entry = None,
+            }
+        }
+    }
+    named
+        .into_iter()
+        .filter_map(|(document_type, forms)| forms.map(|forms| (document_type, forms)))
+        .collect()
+}
+
+/// Whether a read of the operation reads `form` for `document_type`: a type in `named` is read
+/// through the forms its documents name alone (ADR-222 A15.3).
+pub(crate) fn reads_form(
+    named: &BTreeMap<String, BTreeSet<String>>,
+    document_type: &str,
+    form: &str,
+) -> bool {
+    named
+        .get(document_type)
+        .is_none_or(|forms| forms.contains(form))
 }
 
 /// A record as the frontier reads it: its sequence, its observed time and its payload. The
@@ -310,7 +377,7 @@ impl State {
         } in records
         {
             match record {
-                Payload::Binding { slot, identity } => {
+                Payload::Binding { slot, identity, .. } => {
                     let bound = state.bindings.entry(slot.clone()).or_default();
                     if !bound
                         .iter()
@@ -340,7 +407,7 @@ impl State {
                         voided_by: None,
                     });
                 }
-                Payload::Variant { .. } => {}
+                Payload::Variant { .. } | Payload::Goal { .. } => {}
                 Payload::Observation {
                     word,
                     identity,

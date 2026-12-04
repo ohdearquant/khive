@@ -33,8 +33,8 @@ use serde_json::Value;
 pub use khive_types::{
     json_type_name, EdgeEndpointRule, EndpointKind, EntityTypeDef, HandlerDef, IdResolutionMode,
     NoteEmbeddingPolicy, NoteEmbeddingPolicySpec, NoteKindSpec, NoteLifecycleSpec,
-    PackColumnAddition, PackColumnAffinity, PackSchemaPlan, ParamDef, VerbCategory,
-    VerbPresentationPolicy, Visibility, RESERVED_ENVELOPE_ARGS,
+    PackColumnAddition, PackColumnAffinity, PackSchemaPlan, PackTableReplacement, ParamDef,
+    VerbCategory, VerbPresentationPolicy, Visibility, RESERVED_ENVELOPE_ARGS,
 };
 // Backward-compat re-export.
 #[allow(deprecated)]
