@@ -3109,7 +3109,7 @@ It lands as one pull request in item 11, after the code of Amendment 12 and befo
 
 ## Amendment 14 (2026-12-01): an issuing step on every missing line of its type, and why a unit is not activated
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-03. It does not change the status of the base ADR.
 
 Serves #7081 item 3 and #7042. It changes the fold sentence of A8.4 (A14.1) and adds to the
 frontier's `not_asked` entry for a unit that is not activated (A14.2). No other sentence of the
