@@ -56,6 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names no step. Any item of `operation.record` may carry a `change` key, kept with the record,
   and every item of one call carries the same one. The key rides in the record's payload bytes,
   and a 0.25.0 binary reads past it.
+- An operation keeps the time the store wrote it in a nullable `recorded_at_us` column of
+  `operations`, added to an existing store at start, beside the `opened_at` a caller may state.
+  `operation.open` and `operation.frontier` return it as `recorded_at`, null for an operation
+  opened before the column existed, whose `opened_at` is that time.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the

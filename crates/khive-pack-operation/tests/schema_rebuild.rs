@@ -2,7 +2,10 @@
 //! rebuild (ADR-028 Amendment A7), on a store a 0.25.0 boot created and keeps open beside it.
 //!
 //! The released boot applies 0.25.0's operation statements: `sql/` is unchanged since 0.25.0 but
-//! for the kind check, whose released text is `fixtures/operation-records-0.25.0.sql`. Both boots
+//! for the kind check, whose released text is `fixtures/operation-records-0.25.0.sql`, and the
+//! operations table's nullable `recorded_at_us`. This tree's open writes that column, so the released
+//! boot here takes it from `sql/`; a released binary names the columns it inserts and leaves it
+//! null, and the last test adds it to a store created without it. Both boots
 //! record through this tree's verbs, whose record SQL is unchanged since 0.25.0 as well, so this
 //! shows the storage side of a released binary. A released binary's payload enum has no goal
 //! kind, so it decodes a goal record as this tree decodes a `typing` record, a kind it does not
@@ -35,10 +38,23 @@ const RELEASED_STATEMENTS: &[&str] = &[
     include_str!("../sql/006-operation-record-actors.sql"),
 ];
 
+/// The operation pack's schema statements before the operation row kept the store's time.
+const UNSTAMPED_STATEMENTS: &[&str] = &[
+    include_str!("../sql/001-operation-definitions.sql"),
+    include_str!("fixtures/operations-0.25.0.sql"),
+    include_str!("../sql/003-operation-records.sql"),
+    include_str!("../sql/004-operation-slot-decisions.sql"),
+    include_str!("../sql/005-operation-source-orders.sql"),
+    include_str!("../sql/006-operation-record-actors.sql"),
+    include_str!("../sql/007-operation-namespace-lists.sql"),
+];
+
 #[derive(Clone, Copy)]
 enum Boot {
     /// The schema a 0.25.0 binary applies at its start.
     Released,
+    /// The schema before the operation row kept the store's time, with no column additions.
+    Unstamped,
     /// This tree's schema plan, with its declared rebuild.
     Current,
 }
@@ -92,7 +108,7 @@ impl Store {
             Boot::Current => registry
                 .apply_schema_plans_with_map(&Default::default(), runtime.backend())
                 .expect("current schema"),
-            Boot::Released => {
+            Boot::Released | Boot::Unstamped => {
                 for (plan, additions) in registry.all_schema_plans_with_columns() {
                     if plan.pack != OperationPack::NAME {
                         runtime
@@ -103,7 +119,11 @@ impl Store {
                 }
                 runtime
                     .backend()
-                    .apply_pack_ddl_statements(RELEASED_STATEMENTS)
+                    .apply_pack_ddl_statements(if matches!(boot, Boot::Released) {
+                        RELEASED_STATEMENTS
+                    } else {
+                        UNSTAMPED_STATEMENTS
+                    })
                     .expect("released operation schema");
             }
         }
@@ -215,6 +235,15 @@ impl Store {
             .await,
         );
         rows
+    }
+
+    /// The declared type of `operations.recorded_at_us`, none while the table lacks it.
+    async fn recorded_column(&self) -> Vec<String> {
+        self.values(
+            "SELECT type AS value FROM pragma_table_info('operations') \
+             WHERE name = 'recorded_at_us'",
+        )
+        .await
     }
 
     async fn stored_records_table(&self) -> String {
@@ -414,6 +443,54 @@ async fn a_released_store_is_rebuilt_once_while_the_released_boot_keeps_reading_
     );
     drop(released);
     drop(current);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+/// An operation an earlier build opened keeps its time and reads no recorded time. The column is
+/// added once at the next start, and an operation opened after it carries the store's time.
+#[tokio::test]
+async fn an_operation_an_earlier_build_opened_reads_no_recorded_time() {
+    let path = scratch_store();
+    let earlier = Store::open(&path, Boot::Unstamped);
+    earlier.define().await;
+    assert!(earlier.recorded_column().await.is_empty());
+    // The row as that build wrote it, at 2030-01-02T03:04:05Z: its opened_at_us is the time it
+    // was written.
+    let old = uuid::Uuid::now_v7().to_string();
+    earlier
+        .execute(
+            "INSERT INTO operations (operation_id, namespace, definition_namespace, \
+             definition_id, definition_version, definition_digest, opened_by, opened_at_us) \
+             SELECT ?1, 'local', namespace, definition_id, version, digest, 'clerk-x', \
+             1893553445000000 FROM operation_definitions \
+             WHERE kind = 'operation_type' AND definition_id = 'joint-filing'",
+            &old,
+        )
+        .await
+        .expect("an operation as an earlier build writes it");
+    drop(earlier);
+
+    // Two starts: the first adds the column, the second finds it.
+    for _ in 0..2 {
+        let current = Store::open(&path, Boot::Current);
+        assert_eq!(current.recorded_column().await, ["INTEGER"]);
+        let read = current.frontier(&old).await;
+        assert_eq!(read["opened_at"], "2030-01-02T03:04:05.000000Z", "{read}");
+        assert_eq!(read["recorded_at"], Value::Null, "{read}");
+        // Opened with no stated time, an operation is opened when the store writes it.
+        let new = current.opened().await;
+        let read = current.frontier(&new).await;
+        assert!(read["recorded_at"].is_string(), "{read}");
+        assert_eq!(read["recorded_at"], read["opened_at"], "{read}");
+        assert_eq!(
+            current
+                .values("SELECT typeof(recorded_at_us) AS value FROM operations ORDER BY rowid")
+                .await[0],
+            "null"
+        );
+    }
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }

@@ -173,6 +173,7 @@ async fn an_operation_opened_with_no_type_records_its_goals_from_its_namespace_l
     );
     assert_eq!(published["word_list_published"], Value::Null, "{published}");
 
+    let before = now_us();
     let opened = store
         .open(json!({
             "goals": ["zoning permit", "renewal", "zoning permit"],
@@ -180,12 +181,17 @@ async fn an_operation_opened_with_no_type_records_its_goals_from_its_namespace_l
         }))
         .await
         .expect("an operation opens with no type");
+    let after = now_us();
     assert_eq!(opened["type"], Value::Null, "{opened}");
     assert_eq!(opened["slots"], json!([]), "{opened}");
     assert_eq!(opened["goals"], json!(["zoning permit", "renewal"]));
     assert_eq!(opened["goal_list"]["namespace"], OFFICE, "{opened}");
     assert_eq!(opened["goal_list"]["version"], 1, "{opened}");
     assert_eq!(opened["opened_at"], "2030-01-02T03:04:05.000000Z");
+    assert!(
+        opened["recorded_at"].is_string() && opened["recorded_at"] != opened["opened_at"],
+        "{opened}"
+    );
 
     let operation = id(&opened);
     assert_eq!(
@@ -207,6 +213,26 @@ async fn an_operation_opened_with_no_type_records_its_goals_from_its_namespace_l
             .await,
         [format!("{STATED_US}|none")]
     );
+    // The operation keeps the time the store wrote it beside the stated one.
+    let recorded: i64 = store
+        .values(
+            "SELECT CAST(recorded_at_us AS TEXT) AS value FROM operations WHERE operation_id = ?1",
+            &operation,
+        )
+        .await[0]
+        .parse()
+        .expect("the store's time");
+    assert!(
+        (before..=after).contains(&recorded),
+        "{before} {recorded} {after}"
+    );
+}
+
+fn now_us() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch");
+    i64::try_from(elapsed.as_micros()).expect("microseconds")
 }
 
 #[tokio::test]
@@ -320,6 +346,8 @@ async fn a_typed_operation_reads_past_its_goals() {
             .expect("the frontier reads past a goal");
         let applied = frontier["records_applied"].take();
         frontier["operation_id"].take();
+        // Each open is written at its own time.
+        assert!(frontier["recorded_at"].take().is_string());
         frontiers.push((applied, frontier, records.len()));
         store
             .call(
