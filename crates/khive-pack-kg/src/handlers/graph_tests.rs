@@ -1009,3 +1009,89 @@ async fn neighbors_pages_fill_past_dropped_records() {
         assert_eq!(seen, readable, "{case}: every readable neighbor once");
     }
 }
+
+/// A neighbors page whose scan reaches the row cap before it fills hands a
+/// cursor at the last row scanned, so the neighbors ranked behind the cap
+/// stay reachable by paging.
+#[tokio::test]
+async fn neighbors_scan_cap_hands_a_cursor_past_the_last_row_scanned() {
+    let rt = KhiveRuntime::memory().expect("in-memory runtime must succeed");
+    let local = rt.authorize(Namespace::local()).expect("authorize local");
+    let private = rt
+        .authorize(Namespace::parse("private-n").expect("valid namespace"))
+        .expect("authorize private");
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    let registry = builder.build().expect("registry build");
+    let pack = KgPack::new(rt);
+    let call = |private_caller: bool, verb: &'static str, params: serde_json::Value| {
+        let (pack, registry) = (&pack, &registry);
+        let token = if private_caller { &private } else { &local };
+        async move {
+            pack.dispatch(verb, params, registry, token)
+                .await
+                .unwrap_or_else(|error| panic!("{verb}: {error}"))
+        }
+    };
+    let entity = |private_caller: bool, name: String| {
+        let call = &call;
+        async move {
+            call(
+                private_caller,
+                "create",
+                json!({"kind": "entity", "name": name, "entity_kind": "concept"}),
+            )
+            .await["id"]
+                .clone()
+        }
+    };
+
+    let anchor = entity(false, "CapAnchor".into()).await;
+    let readable = entity(false, "CapReadable".into()).await;
+    let link = |target: serde_json::Value, weight: f64| {
+        let (call, anchor) = (&call, &anchor);
+        async move {
+            call(
+                false,
+                "link",
+                json!({"source_id": anchor, "target_id": target, "relation": "supports", "weight": weight}),
+            )
+            .await;
+        }
+    };
+    // More neighbors outside the read scope than one scan may read, all
+    // ranked ahead of the one neighbor the caller may read.
+    for index in 0..=MESSAGE_NEIGHBOR_SCAN_CAP {
+        let target = entity(true, format!("CapDropped {index}")).await;
+        link(target, 0.9).await;
+    }
+    link(readable.clone(), 0.5).await;
+
+    let mut seen = Vec::new();
+    let mut after: Option<String> = None;
+    let mut pages = Vec::new();
+    for _ in 0..4 {
+        let mut params = json!({"id": anchor, "limit": 1, "projection": "summary"});
+        if let Some(cursor) = &after {
+            params["after"] = json!(cursor);
+        }
+        let page = call(false, "neighbors", params).await;
+        let hits = page["neighbors"].as_array().expect("page");
+        pages.push((
+            hits.len(),
+            page.get("scan_incomplete").cloned(),
+            page["next_after"].is_string(),
+        ));
+        seen.extend(hits.iter().map(|hit| hit["id"].clone()));
+        match page["next_after"].as_str() {
+            Some(cursor) => after = Some(cursor.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(
+        pages,
+        vec![(0, Some(json!(true)), true), (1, None, false)],
+        "a capped page hands a cursor; the next page reaches the readable neighbor"
+    );
+    assert_eq!(seen, vec![readable], "the readable neighbor, once");
+}

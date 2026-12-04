@@ -28,6 +28,10 @@ pub struct KgNeighborWindow {
     /// read scope were dropped. A windowed caller compares this with its
     /// window to decide whether storage is exhausted.
     pub scanned: usize,
+    /// The last hit read from storage in the neighbor order, before any
+    /// screen. A windowed caller that stops at its scan budget resumes after
+    /// it, since no later row of this window was read.
+    pub last_scanned: Option<NeighborCursor>,
     /// Hit ids the graph's backend holds no record for. Another backend may
     /// hold them, so they are screened there.
     pub unresolved: HashSet<Uuid>,

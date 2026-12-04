@@ -379,6 +379,25 @@ impl KhiveRuntime {
         // Counted before any screen, so a windowed caller sees a full window
         // as full even when deleted or out-of-scope records fill part of it.
         let scanned = hits.len();
+        let last_scanned = hits
+            .iter()
+            .reduce(|last, hit| {
+                let cursor = khive_storage::types::NeighborCursor {
+                    weight: last.weight,
+                    node_id: last.node_id,
+                    edge_id: last.edge_id,
+                };
+                if cursor.is_after(hit) {
+                    hit
+                } else {
+                    last
+                }
+            })
+            .map(|hit| khive_storage::types::NeighborCursor {
+                weight: hit.weight,
+                node_id: hit.node_id,
+                edge_id: hit.edge_id,
+            });
         // Filter out soft-deleted entity and note nodes.
         if !screen.deleted.is_empty() {
             hits.retain(|h| !screen.deleted.contains(&h.node_id));
@@ -412,6 +431,7 @@ impl KhiveRuntime {
             hits,
             entity_kinds: screen.entity_kinds,
             scanned,
+            last_scanned,
             unresolved,
         })
     }

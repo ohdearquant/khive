@@ -157,8 +157,8 @@ impl KgPack {
             query.limit = None;
         }
         let admitted_target = query.limit;
-        let (mut hits, scan_incomplete) = if !anchor_permitted {
-            (Vec::new(), false)
+        let (mut hits, scan_incomplete, resume_after) = if !anchor_permitted {
+            (Vec::new(), false, None)
         } else {
             let namespaces = if admitted_target.is_some() {
                 token
@@ -172,6 +172,9 @@ impl KgPack {
             };
             let mut merged = Vec::new();
             let mut scan_incomplete = false;
+            // The earliest row, across namespaces, at which a scan stopped at
+            // the cap. Rows after it were not read in that namespace.
+            let mut resume_after: Option<NeighborCursor> = None;
             for namespace in namespaces {
                 let mut windows = admitted_target
                     .map(|first| DoublingWindowIter::new(first, MESSAGE_NEIGHBOR_SCAN_CAP));
@@ -206,6 +209,7 @@ impl KgPack {
                     // screened on the other backends. The scanned count, taken
                     // before any screen, decides whether storage is exhausted.
                     let raw_count = window.scanned;
+                    let last_scanned = window.last_scanned;
                     let entity_kinds = window.entity_kinds;
                     let outside = registry
                         .kg_ids_outside_read_scope_elsewhere(
@@ -259,6 +263,23 @@ impl KgPack {
                     if window >= MESSAGE_NEIGHBOR_SCAN_CAP {
                         merged.extend(visible_hits);
                         scan_incomplete = true;
+                        resume_after = match (resume_after, last_scanned) {
+                            (Some(current), Some(last)) => Some(
+                                if khive_score::cmp_desc_then_id_f64(
+                                    last.weight,
+                                    &(last.node_id, last.edge_id),
+                                    current.weight,
+                                    &(current.node_id, current.edge_id),
+                                )
+                                .is_lt()
+                                {
+                                    last
+                                } else {
+                                    current
+                                },
+                            ),
+                            (current, last) => current.or(last),
+                        };
                         break;
                     }
                     if let Some(windows) = windows.as_mut() {
@@ -269,7 +290,13 @@ impl KgPack {
             merged.sort_by_key(|hit| (hit.node_id, hit.edge_id));
             merged.dedup_by_key(|hit| (hit.node_id, hit.edge_id));
             merged.sort_by(compare_neighbor_hits);
-            (merged, scan_incomplete)
+            // A capped namespace was read only up to its last scanned row, so
+            // the page ends there; rows after it in other namespaces belong
+            // to a later page.
+            if let Some(boundary) = &resume_after {
+                merged.retain(|hit| !boundary.is_after(hit));
+            }
+            (merged, scan_incomplete, resume_after)
         };
         // entity_type is a cheap String field already fetched in the same
         // entity batch, so the clear happens handler-side rather than
@@ -295,7 +322,9 @@ impl KgPack {
                 edge_id: hit.edge_id,
             })
         } else {
-            None
+            // A page cut short by the scan cap resumes after the last row
+            // scanned, so the rows behind the cap stay reachable.
+            resume_after
         };
         let edges: Vec<Option<(Uuid, Uuid, Option<Value>)>> = match projection {
             NeighborProjection::Summary => vec![None; hits.len()],
