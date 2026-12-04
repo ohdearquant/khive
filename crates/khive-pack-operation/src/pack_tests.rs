@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use khive_pack_forms as _;
 use khive_pack_kg as _;
 
-use super::{document_type_node, field_lines, OperationPack};
+use super::forms_reads::field_lines;
+use super::{document_type_node, parse_item, OperationPack, Params};
 
 const TYPES: &str = "permit-types";
 const CERTIFICATE: &str = "zoning-certificate";
@@ -185,6 +186,120 @@ async fn a_refused_field_read_is_an_error_never_a_field_no_line_states() {
         ) && message.contains("invalid namespace"),
         "{message}"
     );
+}
+
+/// Placement reads the operation's records before the write (ADR-222 A3.6). A record written to
+/// the operation in between refuses the write by name, with nothing written; placed again on
+/// what the operation then holds, the act is written.
+#[tokio::test]
+async fn an_act_placed_before_a_record_landed_is_refused_and_written_once_placed_again() {
+    let store = Store::new().await;
+    let author = RequestIdentity {
+        namespace: TYPES.to_owned(),
+        actor_id: Some("type-author".to_owned()),
+        ..Default::default()
+    };
+    store
+        .registry
+        .dispatch_with_identity(
+            "operation.define",
+            json!({"namespace": TYPES, "document": {"operation_types": [{
+                "id": "permit", "version": 1,
+                "slots": [{"name": "office", "kind": "party", "role": "holder"}],
+                "steps": [
+                    {"name": "stamp", "by": "office", "act": "stamp"},
+                    {"name": "issue", "by": "office", "act": "issue", "after": ["stamp"], "outcome": true}
+                ]
+            }]}}),
+            Some(author),
+        )
+        .await
+        .expect("the permit type is published");
+    let clerk = RequestIdentity {
+        namespace: "local".to_owned(),
+        actor_id: Some("clerk".to_owned()),
+        visible_namespaces: vec![TYPES.to_owned()],
+        ..Default::default()
+    };
+    let opened = store
+        .registry
+        .dispatch_with_identity(
+            "operation.open",
+            json!({"type": "permit", "bindings": {"office": {"kind": "party", "key": "clerk"}}}),
+            Some(clerk.clone()),
+        )
+        .await
+        .expect("the permit opens");
+    let operation = opened["operation_id"]
+        .as_str()
+        .expect("operation id")
+        .to_owned();
+    let frontier = || {
+        store.registry.dispatch_with_identity(
+            "operation.frontier",
+            json!({"operation": operation, "as_of": "2100-01-01T00:00:00.000000Z"}),
+            Some(clerk.clone()),
+        )
+    };
+
+    let pack = OperationPack::new(store.runtime.clone());
+    let token = store
+        .runtime
+        .authorize(Namespace::parse("local").expect("namespace"))
+        .expect("token for the operation's namespace");
+    let loaded = pack
+        .load(&operation, &token)
+        .await
+        .expect("an operation of a published type");
+    let params = Params::new("operation.record", json!({"operation": operation})).expect("params");
+    let stamp = json!({"kind": "act", "key": "s1", "act_type": "stamp", "by": "office"});
+
+    let mut prepared = vec![parse_item(&params, 0, &stamp).expect("the act parses")];
+    let placed_at = pack
+        .place_acts(&params, &loaded, &mut prepared)
+        .await
+        .expect("the act is placed");
+    // The binding open wrote is record 1.
+    assert_eq!(placed_at, Some(2));
+    store
+        .registry
+        .dispatch_with_identity(
+            "operation.record",
+            json!({"operation": operation, "items": [
+                {"kind": "fact", "key": "f1", "field": "town", "value": "A"}
+            ]}),
+            Some(clerk.clone()),
+        )
+        .await
+        .expect("a fact lands between placement and the write");
+    let refused = pack
+        .append(&params, &operation, prepared, &token, placed_at)
+        .await
+        .expect_err("the act was placed on records the operation has since gained");
+    assert!(
+        refused.to_string().contains("act_placement_stale"),
+        "{refused}"
+    );
+    let read = frontier().await.expect("frontier");
+    assert_eq!(read["records_applied"], 2, "{read}");
+
+    let mut prepared = vec![parse_item(&params, 0, &stamp).expect("the act parses")];
+    let placed_at = pack
+        .place_acts(&params, &loaded, &mut prepared)
+        .await
+        .expect("the act is placed again");
+    assert_eq!(placed_at, Some(3));
+    let written = pack
+        .append(&params, &operation, prepared, &token, placed_at)
+        .await
+        .expect("nothing landed in between");
+    assert_eq!(
+        written["recorded"][0]["steps"],
+        json!(["stamp"]),
+        "{written}"
+    );
+    let read = frontier().await.expect("frontier");
+    assert_eq!(read["records_applied"], 3, "{read}");
 }
 
 #[tokio::test]

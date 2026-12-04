@@ -9,6 +9,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A pack can declare a rebuild of its own tables for a changed `CHECK` constraint
+  (`Pack::SCHEMA_TABLE_REPLACEMENTS`, ADR-028 Amendment A7). It runs once per store, inside the
+  transaction that applies the pack's schema at boot, keeps every row, recreates the tables'
+  triggers and indexes, and on any failure rolls back whole and refuses boot with a named error.
+- The operation record kind check accepts `goal`. A store created before it is rebuilt once at
+  boot to take the new kind.
+- `operation.open` takes no `type` to open an operation with no type, `observed_at` for when it
+  was opened, and `goals`, terms of the goal list of the namespace the operation is written in,
+  each recorded as a `goal` record; a goal not in that list, or any goal where the namespace
+  publishes none, is refused as `unknown_goal`; one open names at most 64 goals, and more are
+  refused as `too_many_goals`. `operation.define` publishes a namespace's versioned `goal_list`
+  and `word_list`. Frontier and check read past goal records. In a
+  0.25.0 binary, frontier and check refuse an operation holding one, naming it (`record
+  payload`), and read every other operation; its record and bind still append to it.
+- `operation.record` takes bindings, facts, observations, documents and goals on an operation
+  opened with no type. A binding names the `role` of its identity, with an optional
+  `qualifier`, and its slot holds any number of identities; role and identity kind must be terms
+  the forms pack has loaded (`unknown_role`, `unknown_kind`). An observation's word comes from
+  the word list of the operation's namespace (`unknown_word`), and a word that means `sent_back`
+  may name in `about` the act or document records it sends back (`unknown_record`), at most 64
+  keys of at most 512 bytes each (`about_too_large`). A fact is
+  taken on any field. A `goal` record is read against the goal list, on a typed operation too.
+  Variants are refused there, and `operation.bind` refuses such an operation, pointing to
+  `record`. A typed operation's binding takes no role or qualifier.
+- A document record takes the `form` of its type it was made on and that form's `revision`, a
+  revision only with its form; a form or revision the type does not hold is refused as
+  `form_not_in_type`. Where every document record of a type names a form, frontier reads that
+  type's requiring lines and its places through the named forms alone, so a line of another form
+  of the type owes nothing there; one record of the type with no form reads every form again.
+- An act on a typed operation may name its `act_type` and who did it, a slot (`by`) or a `role`,
+  in place of `step`. It is placed on every step asked now (the type's and its chosen variant's,
+  or those common to every variant while none is chosen) that has that act type and that party,
+  leaving out steps an activate rule conditions; the reply names them in `steps`, and a retry of
+  the item replays its first placement. An act that fits only conditioned steps is refused as
+  `act_ambiguous`, one that fits none as `act_unplaced`. Placement reads the operation's records
+  before the write; a call whose operation gained a record in between is refused as
+  `act_placement_stale` and writes nothing. On a type that declares variants, such an act rides in
+  a call with no other new record but goals, since a record of the same call could select the
+  variant it is placed by (`act_placement_mixed`). In a 0.25.0 binary, frontier and check refuse an
+  operation holding such an act, naming it (`record payload: missing field `step``), and read
+  every other operation; its record and bind still append to it.
+- An act on an operation opened with no type names its `act_type` and `by` (a bound slot,
+  `act_slot_unbound`, holding the identity it names, `act_identity_unbound`) or `role`, and may
+  name the document record it was done on (`document`) or a document type (`document_type`); it
+  names no step. Any item of `operation.record` may carry a `change` key, kept with the record,
+  and every item of one call carries the same one. The key rides in the record's payload bytes,
+  and a 0.25.0 binary reads past it.
+- An operation keeps the time the store wrote it in a nullable `recorded_at_us` column of
+  `operations`, added to an existing store at start, beside the `opened_at` a caller may state.
+  `operation.open` and `operation.frontier` return it as `recorded_at`, null for an operation
+  opened before the column existed.
+- `operation.resolve` takes `operation` in place of `type` for an operation opened with no type.
+  Its slots are the operation's bindings as held now, one per distinct slot name, identity kind,
+  role and qualifier, and every one repeats; the relation rung places nothing there and no
+  decision is read. An operation opened with a type is refused as `operation_typed`.
+- `operation.export_records` returns the operations of the caller's namespace, or those named by
+  `ids` or of one `type`, with every record, as one `khive.operation.records.v1` document, and
+  `operation.import_records` writes such a document into the caller's namespace in one transaction.
+  An import checks each record's digest against its payload and refuses, writing nothing, a
+  changed payload, a sequence gap, a definition the store does not publish under the same digest,
+  an operation already present, and a document over 10,000 records or 4 MiB of payload. Called
+  with a namespace named, `operation.import_records` writes only there and reads the caller's
+  default read set beside it, where it finds the types the document's operations pin.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the
@@ -18,6 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retain acts for later selections (#6894).
 - Operation step inputs and requirements accept gap codes with a responsible party; frontiers attach
   matching codes and count uncoded gaps while preserving replies for types without codes (#6894).
+- `operation.define` refuses a variant whose `when` reads, directly or through a named condition,
+  whether a step that any variant names is done, with `selector_reads_variant_step` naming the
+  variant, the term and the step. Such a selector can never read a counted act. A type published
+  before keeps its stored bytes, and its variant is still selected by record alone.
 - `KhiveRuntime::vector_model_metadata` resolves a registered engine's canonical storage
   identity and effective vector width without opening its index or loading model weights (#6680).
 - `memory.recall` reports `limit_truncated` on successful object responses. Pass
@@ -220,6 +287,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A write unit that rolls back now logs one warning with the index of the failed step and its
+  storage cause. The reply still names only the failed statement, so the cause is in the server
+  log and not in what the caller sees.
 - `operation.open` and `operation.record` called with a namespace named write only that
   namespace and read the caller's default read set beside it (ADR-007, declared verbs), and their
   help says so with `reads_default_set`. An open that names the namespace to write in now finds a
@@ -304,6 +374,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `operation.frontier` and `operation.check` called without `as_of` now read the history as of
+  the time of the call, as their help says. They applied every record, so a variant pin or an act
+  observed at a later time already counted.
 - `memory.recall` no longer refuses a query of real words as meaningless because a word repeats
   its letters. A word counted as repeated when its distinct letters were under 40% of its letters,
   which refused words such as Mississippi and hex identifiers; it now also needs three or fewer

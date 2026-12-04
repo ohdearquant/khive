@@ -14,6 +14,7 @@ const TYPES: &str = "variant-types";
 const D1: &str = "2030-01-01T09:00:00.000000Z";
 const D2: &str = "2030-01-02T09:00:00.000000Z";
 const D3: &str = "2030-01-03T09:00:00.000000Z";
+const PAST: &str = "2020-01-01T09:00:00.000000Z";
 
 struct Store {
     registry: VerbRegistry,
@@ -101,6 +102,13 @@ impl Store {
         )
         .await
         .unwrap()
+    }
+
+    /// The frontier with no as-of time, which reads the history as of now.
+    async fn frontier_now(&self, operation: &str) -> Value {
+        self.call("operation.frontier", json!({"operation":operation}))
+            .await
+            .unwrap()
     }
 
     async fn record(&self, operation: &str, items: Value) -> Result<Value, RuntimeError> {
@@ -205,4 +213,68 @@ async fn unknown_variant_refuses_the_whole_call_and_variant_keys_remain_idempote
         .unwrap_err()
         .to_string()
         .contains("takes no field"));
+}
+
+#[tokio::test]
+async fn a_pin_observed_after_the_as_of_time_is_not_selected_until_that_time() {
+    let store = Store::new();
+    let later = store.opened().await;
+    // Town B fails the town selector, so without a pin the selector picks county.
+    store
+        .record(
+            &later,
+            json!([
+                {"kind":"fact","key":"town-fact","field":"town","value":"B","observed_at":PAST},
+                pin("town-pin", "town", D2)
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.frontier(&later, D1).await["variant"]["name"],
+        "county"
+    );
+    assert_eq!(store.frontier(&later, D2).await["variant"]["name"], "town");
+    assert_eq!(store.frontier(&later, D3).await["variant"]["name"], "town");
+    // No as-of time reads as of now, and now is before D2.
+    let now = store.frontier_now(&later).await;
+    assert_eq!(now["variant"]["name"], "county");
+    assert_eq!(now["variant"]["by"], "selector");
+    // A pin observed before now is applied by the same read.
+    let earlier = store.opened().await;
+    store
+        .record(&earlier, json!([pin("town-pin", "town", PAST)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.frontier_now(&earlier).await["variant"]["name"],
+        "town"
+    );
+}
+
+#[tokio::test]
+async fn of_two_pins_observed_at_the_same_time_the_later_sequence_wins() {
+    let store = Store::new();
+    for (first, second) in [("county", "town"), ("town", "county")] {
+        let operation = store.opened().await;
+        let one = store
+            .record(&operation, json!([pin("first", first, D1)]))
+            .await
+            .unwrap();
+        let two = store
+            .record(&operation, json!([pin("second", second, D1)]))
+            .await
+            .unwrap();
+        assert!(
+            two["recorded"][0]["sequence"].as_i64().unwrap()
+                > one["recorded"][0]["sequence"].as_i64().unwrap()
+        );
+        for time in [D1, D2] {
+            let view = store.frontier(&operation, time).await;
+            assert_eq!(
+                view["variant"]["name"], second,
+                "{first} then {second} at {time}"
+            );
+        }
+    }
 }

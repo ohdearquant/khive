@@ -539,6 +539,10 @@ impl<P: khive_runtime::pack::PackRuntime> khive_runtime::pack::PackRuntime for B
         self.0.schema_column_additions()
     }
 
+    fn schema_table_replacements(&self) -> &'static [khive_types::PackTableReplacement] {
+        self.0.schema_table_replacements()
+    }
+
     fn validation_rules(&self) -> &'static [khive_runtime::ValidationRule] {
         self.0.validation_rules()
     }

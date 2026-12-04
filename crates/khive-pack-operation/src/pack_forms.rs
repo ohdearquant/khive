@@ -1,0 +1,448 @@
+//! Reads of the forms pack and the checks operation.define makes against what it has loaded.
+
+use serde_json::json;
+
+use super::{
+    col_text, corrupt, fold, reads_form, BTreeMap, BTreeSet, Compiled, Document, HashMap,
+    NamespaceToken, Params, Refusal, RequestIdentity, Requiring, RequiringLine, RuntimeError,
+    SqlRow, StepType, StorageResult, Terms, Value, VerbRegistry,
+};
+
+/// A read of the forms pack, made as the caller.
+pub(crate) async fn forms_read(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    verb: &str,
+    args: Value,
+) -> Result<Value, RuntimeError> {
+    Box::pin(registry.dispatch_with_identity(verb, args, Some(RequestIdentity::from_token(token))))
+        .await
+}
+
+/// A document type's `forms.neighbourhood` reply, read in `namespace` when given and else in
+/// the caller's, or none when the forms pack holds no document type by that id there. Every
+/// caller refuses on none, so a type it cannot read is never taken as one with no lines; a reply
+/// that is not a document type node is an error. Only the forms pack's own answer for a type it
+/// holds no node of means none: any other refusal of the read (a malformed namespace, a namespace
+/// the caller may not read) is returned as an error naming it, never reported as not loaded.
+pub(super) async fn document_type_node(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: Option<&str>,
+    id: &str,
+) -> Result<Option<Value>, RuntimeError> {
+    let mut args = json!({ "node": format!("document_type:{id}") });
+    if let Some(namespace) = namespace {
+        args["namespace"] = json!(namespace);
+    }
+    match forms_read(registry, token, "forms.neighbourhood", args).await {
+        Ok(reply) if reply["node"]["type"].as_str() == Some("document_type") => Ok(Some(reply)),
+        Ok(reply) => Err(RuntimeError::Internal(format!(
+            "forms.neighbourhood on document_type:{id} answered a node of type {}",
+            reply["node"]["type"]
+        ))),
+        Err(RuntimeError::InvalidInput(message)) if message == not_loaded(id) => Ok(None),
+        Err(RuntimeError::InvalidInput(message)) => Err(RuntimeError::Internal(format!(
+            "forms.neighbourhood refused the read of document_type:{id}{}: {message}",
+            namespace
+                .map(|namespace| format!(" in {namespace}"))
+                .unwrap_or_default()
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+/// The refusal `forms.neighbourhood` gives when it holds no document type node by `id` in the
+/// namespace read (khive-pack-forms `find_node`).
+pub(super) fn not_loaded(id: &str) -> String {
+    format!("no document type \"{id}\" is loaded")
+}
+
+/// The requiring lines of each document type in `sought`, read in `namespace` where the type is
+/// published, with the issuer class of each document type those lines require and the form
+/// revisions whose lines were read (ADR-222 A8.3), and the forms of each sought type, which
+/// the frontier checks (A12.1). Nothing is read when nothing is sought. A
+/// type the forms pack does not return there is refused (`unknown_document_type`), as record
+/// refuses it, so the frontier never reports an unreadable type as one that requires nothing.
+pub(super) async fn read_requiring(
+    params: &Params,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    type_id: &str,
+    sought: &BTreeSet<String>,
+    named_forms: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<
+    (
+        Requiring,
+        BTreeSet<(String, String)>,
+        BTreeMap<String, BTreeSet<String>>,
+    ),
+    RuntimeError,
+> {
+    let unreadable = |document_type: &str| {
+        params.refused(Refusal::new(
+            "unknown_document_type",
+            format!(
+                "document type \"{document_type}\" is not loaded in the forms pack of {namespace}, where {type_id} is published, so the documents it requires cannot be listed; load it with forms.load"
+            ),
+        ))
+    };
+    let mut requiring = Requiring::default();
+    let mut read = BTreeSet::new();
+    let mut forms_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for document_type in sought {
+        let reply = document_type_node(registry, token, Some(namespace), document_type)
+            .await?
+            .ok_or_else(|| unreadable(document_type))?;
+        forms_of.insert(
+            document_type.clone(),
+            reply["node"]["forms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|form| form["form_id"].as_str().map(str::to_owned))
+                .filter(|form| reads_form(named_forms, document_type, form))
+                .collect(),
+        );
+        let mut lines = Vec::new();
+        for row in reply["node"]["requires"].as_array().into_iter().flatten() {
+            let (Some(form), Some(revision), Some(line), Some(item), Some(required)) = (
+                row["form"].as_str(),
+                row["revision"].as_str(),
+                row["line"].as_str(),
+                row["item"].as_str(),
+                row["document_type"].as_str(),
+            ) else {
+                // A row the frontier cannot key would drop a requiring line unseen.
+                return Err(RuntimeError::Internal(format!(
+                    "document type {document_type} listed a requiring line without its form, revision, line, item or document type: {row}"
+                )));
+            };
+            if !reads_form(named_forms, document_type, form) {
+                continue;
+            }
+            read.insert((form.to_owned(), revision.to_owned()));
+            lines.push(RequiringLine {
+                form: form.to_owned(),
+                revision: revision.to_owned(),
+                line: line.to_owned(),
+                item: item.to_owned(),
+                document_type: required.to_owned(),
+                necessity: row["necessity"].as_str().map(str::to_owned),
+                group: row["group"].as_str().map(str::to_owned),
+            });
+        }
+        requiring.lines.insert(document_type.clone(), lines);
+    }
+    let required: BTreeSet<String> = requiring
+        .lines
+        .values()
+        .flatten()
+        .map(|line| line.document_type.clone())
+        .collect();
+    for document_type in required {
+        let reply = document_type_node(registry, token, Some(namespace), &document_type)
+            .await?
+            .ok_or_else(|| unreadable(&document_type))?;
+        let issuer_class = reply["node"]["issuer_class"].as_str().map(str::to_owned);
+        requiring.issuer_classes.insert(document_type, issuer_class);
+    }
+    Ok((requiring, read, forms_of))
+}
+
+/// Every printed item of a form's outline by id, however deep its sections nest, and each
+/// one's place in printed order, the order the outline lists them in.
+pub(super) fn outline_items(
+    outline: &Value,
+    items: &mut HashMap<String, Value>,
+    printed: &mut HashMap<String, usize>,
+) {
+    for entry in outline.as_array().into_iter().flatten() {
+        if entry.get("section").is_some() {
+            outline_items(&entry["contents"], items, printed);
+        } else if let Some(id) = entry["id"].as_str() {
+            let place = printed.len();
+            printed.entry(id.to_owned()).or_insert(place);
+            items.insert(id.to_owned(), entry.clone());
+        }
+    }
+}
+
+/// A field's `forms.neighbourhood` reply, read in `namespace`, or null when the forms pack holds
+/// no form, field or term by that name there. Only the forms pack's own answer for a name it
+/// holds no node of means null, so a field it cannot read is never taken as one no line states;
+/// a reply that is not a field node is an error, and any other refusal of the read (a malformed
+/// namespace, a namespace the caller may not read) is returned as an error naming the field and
+/// the namespace.
+pub(super) async fn field_lines(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    field: &str,
+) -> Result<Value, RuntimeError> {
+    match forms_read(
+        registry,
+        token,
+        "forms.neighbourhood",
+        json!({ "node": field, "namespace": namespace }),
+    )
+    .await
+    {
+        Ok(reply) if reply["node"]["type"].as_str() == Some("field") => Ok(reply),
+        Ok(reply) => Err(RuntimeError::Internal(format!(
+            "forms.neighbourhood on field \"{field}\" in {namespace} answered a node of type {}",
+            reply["node"]["type"]
+        ))),
+        Err(RuntimeError::InvalidInput(message)) if message == not_named(field.trim()) => {
+            Ok(Value::Null)
+        }
+        Err(RuntimeError::InvalidInput(message)) => Err(RuntimeError::Internal(format!(
+            "forms.neighbourhood refused the read of field \"{field}\" in {namespace}: {message}"
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+/// The refusal `forms.neighbourhood` gives when it holds no form, field or term by `name` in
+/// the namespace read (khive-pack-forms `find_node`).
+pub(super) fn not_named(name: &str) -> String {
+    format!("no form, field or term is named \"{name}\"")
+}
+
+/// The lines a field reply says state the field (ADR-222 A2.8).
+pub(super) fn stated_by(reply: &Value) -> Vec<Value> {
+    reply["stated_by"].as_array().cloned().unwrap_or_default()
+}
+
+/// Refuse a type whose slot names a kind, role or relation that is not a term of the
+/// namespace by name or alias. The terms are read only when a slot names one.
+pub(super) async fn check_terms(
+    params: &Params,
+    compiled: &[Compiled],
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+) -> Result<(), RuntimeError> {
+    let mut named: Vec<(&str, &str, &str, &str)> = Vec::new();
+    for type_ in compiled {
+        for slot in &type_.definition.slots {
+            for (list, term) in [
+                ("kind", slot.kind.as_deref()),
+                ("role", slot.role.as_deref()),
+                (
+                    "relation",
+                    slot.defined_by.as_ref().map(|d| d.relation.as_str()),
+                ),
+            ] {
+                if let Some(term) = term {
+                    named.push((&type_.definition.id, &slot.name, list, term));
+                }
+            }
+        }
+    }
+    if named.is_empty() {
+        return Ok(());
+    }
+    let terms = Terms::from_reply(&forms_read(registry, token, "forms.terms", json!({})).await?);
+    match named.iter().find(|(_, _, list, term)| !terms.knows(list, term)) {
+        Some((type_id, slot, list, term)) => Err(params.refused(Refusal::new(
+            "unknown_term",
+            format!(
+                "{type_id}: slot {slot} names the {list} \"{term}\", which is not a {list} of this namespace by name or alias; load it with forms.load"
+            ),
+        ))),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn subject_ids(row: &SqlRow) -> StorageResult<Vec<String>> {
+    serde_json::from_str(&col_text(row, "subject_ids")?)
+        .map_err(|e| corrupt(format!("column subject_ids: {e}")))
+}
+
+pub(super) fn summary(type_: &Compiled) -> Value {
+    json!({
+        "id": type_.operation_type.id,
+        "version": type_.operation_type.version,
+        "digest": type_.operation_type.digest,
+        "steps": type_
+            .step_types
+            .iter()
+            .map(|step| json!({"id": step.id, "version": step.version, "digest": step.digest}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Refuse a requirement or product that names a field the forms pack does not hold, or names
+/// it by anything but its canonical name in some case and spacing. Each distinct name is read
+/// once, through `forms.neighbourhood`. Returns each field by its folded name: its canonical
+/// name and its value type.
+pub(super) async fn read_fields(
+    params: &Params,
+    named: &BTreeSet<String>,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+) -> Result<BTreeMap<String, (String, String)>, RuntimeError> {
+    let mut fields = BTreeMap::new();
+    for field in named {
+        let unknown = |why: &str| {
+            params.refused(Refusal::new(
+                "unknown_field",
+                format!("field \"{field}\" {why}; load it with forms.load"),
+            ))
+        };
+        let reply = match forms_read(
+            registry,
+            token,
+            "forms.neighbourhood",
+            json!({ "node": field }),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(RuntimeError::InvalidInput(message)) => {
+                return Err(unknown(&format!(
+                    "is not a field of this namespace (forms.neighbourhood: {message})"
+                )))
+            }
+            Err(error) => return Err(error),
+        };
+        if reply["node"]["type"].as_str() != Some("field") {
+            return Err(unknown("names a forms node that is not a field"));
+        }
+        let canonical = reply["field"]["name"].as_str().unwrap_or_default();
+        if fold(canonical) != fold(field) {
+            return Err(unknown(&format!(
+                "is not a canonical field name (it answers to \"{canonical}\")"
+            )));
+        }
+        let value_type = reply["field"]["value_type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        fields.insert(fold(canonical), (canonical.to_owned(), value_type));
+    }
+    Ok(fields)
+}
+
+/// Refuse a requirement whose value type is not its field's (ADR-222 A2.2), the fields being
+/// those `read_fields` returned. A step type pinned from the namespace was checked when it was
+/// published.
+pub(super) fn check_value_types(
+    params: &Params,
+    document: &Document,
+    fields: &BTreeMap<String, (String, String)>,
+) -> Result<(), RuntimeError> {
+    for stored in document.step_types.iter().chain(
+        document
+            .operation_types
+            .iter()
+            .flat_map(|type_| type_.step_types.iter()),
+    ) {
+        let step_type: StepType = serde_json::from_slice(&stored.bytes)
+            .map_err(|e| RuntimeError::Internal(format!("step type {}: {e}", stored.id)))?;
+        for need in &step_type.requires {
+            let held = fields
+                .get(&fold(&need.field))
+                .map(|(_, value_type)| value_type.as_str())
+                .unwrap_or_default();
+            if held != need.value_type {
+                return Err(params.refused(Refusal::new(
+                    "value_type_mismatch",
+                    format!(
+                        "{}: step {} requires {} as {}, but the field holds {held}",
+                        step_type.id, step_type.name, need.field, need.value_type
+                    ),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a source order that names a place the forms pack has not loaded (ADR-222 A2.6). A
+/// place is a document type or system, named by its id; each is read once, through
+/// `forms.neighbourhood` as `document_type:<id>`, as the caller.
+pub(super) async fn check_places(
+    params: &Params,
+    document: &Document,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+) -> Result<(), RuntimeError> {
+    let Some((_, order)) = &document.source_order else {
+        return Ok(());
+    };
+    for place in &order.places {
+        let unknown = |why: &str| {
+            params.refused(Refusal::new(
+                "unknown_place",
+                format!("place \"{place}\" {why}; load it with forms.load"),
+            ))
+        };
+        if place.contains('@') {
+            return Err(unknown(
+                "names a form revision, and a place is a document type",
+            ));
+        }
+        let reply = match forms_read(
+            registry,
+            token,
+            "forms.neighbourhood",
+            json!({ "node": format!("document_type:{place}") }),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(RuntimeError::InvalidInput(message)) => {
+                return Err(unknown(&format!(
+                    "is not a document type of this namespace (forms.neighbourhood: {message})"
+                )))
+            }
+            Err(error) => return Err(error),
+        };
+        if reply["node"]["type"].as_str() != Some("document_type") {
+            return Err(unknown("names a forms node that is not a document type"));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a step type, or a step given inside a type, whose document type the forms pack has
+/// not loaded in the publishing namespace (ADR-222 A8.1a). Each type is read once, through
+/// `forms.neighbourhood` as `document_type:<id>`, as the caller.
+pub(super) async fn check_document_types(
+    params: &Params,
+    document: &Document,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+) -> Result<(), RuntimeError> {
+    let mut named: BTreeMap<String, String> = BTreeMap::new();
+    for stored in document.step_types.iter().chain(
+        document
+            .operation_types
+            .iter()
+            .flat_map(|type_| type_.step_types.iter()),
+    ) {
+        let step_type: StepType = serde_json::from_slice(&stored.bytes)
+            .map_err(|e| RuntimeError::Internal(format!("step type {}: {e}", stored.id)))?;
+        if let Some(document_type) = step_type.document_type {
+            named
+                .entry(document_type)
+                .or_insert_with(|| stored.id.clone());
+        }
+    }
+    for (document_type, step_type) in &named {
+        if document_type_node(registry, token, None, document_type)
+            .await?
+            .is_none()
+        {
+            return Err(params.refused(Refusal::new(
+                "unknown_document_type",
+                format!(
+                    "step type {step_type} names the document type \"{document_type}\", which the forms pack has not loaded in this namespace; document types load before the operation types that name them, so load it with forms.load first"
+                ),
+            )));
+        }
+    }
+    Ok(())
+}

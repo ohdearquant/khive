@@ -355,13 +355,17 @@ replaying token is a third kind, held by whoever a deployment trusts to measure.
 A stated limit: what the runtime gives a token today. A call that names no namespace writes to
 `local` and reads `local`, the namespaces configured as visible to the caller and the actor's own
 namespace. A call that names a namespace gets a token for that one namespace, for reading and for
-writing, with nothing visible beside it. So the pack publishes types with the type namespace named,
-and opens and records operations with no namespace named, by a caller whose visible set includes the
-type namespace. A caller that names the type namespace reads no operation at all: `frontier` and
-`record` refuse the operation as not found, which is how #6892 section 4.9 row 13 is tested. The
-replaying token above, which writes the type namespace and reads operation namespaces, is not one
-the runtime can issue today, so `operation.replay` waits on a runtime change that lets one token
-write one namespace and read others; its pull request names that change.
+writing, with nothing visible beside it, unless ADR-007 declares the verb. `operation.open` and
+`operation.record` are declared: called with a namespace named, each writes only that namespace and
+reads the caller's default read set beside it. So the pack publishes types with the type namespace
+named, and opens and records operations by a caller whose read set includes the type namespace,
+with no namespace named or with the operation's own namespace named. A `record` that names one
+namespace for an operation found in another namespace of the read set is refused as
+`operation_not_in_write_namespace`, and nothing is written. `frontier`, `check` and `bind` are not
+declared: a caller that names the type namespace reads no operation through them, and they refuse
+the operation as not found, which is how #6892 section 4.9 row 13 is tested. The replaying token
+above, which writes the type namespace and reads operation namespaces, is the same shape, so
+`operation.replay` is declared under ADR-007 in its own pull request.
 
 ### 11. Contract projection and approval by part
 
@@ -2398,26 +2402,32 @@ type, and a bundle built from that export defines only where the step type is al
 This replaces section 13's last paragraph.
 
 `operation.export_records(ids?, type?)`, assertive. `ids` names operations; `type` names an
-operation type id, every version; with neither, every operation in the caller's namespace. An
-operation id that names nothing is refused with `not_found`. It returns one document:
+operation type id, every version; with neither, every operation in the caller's namespace. `ids`
+and `type` given together are refused as invalid parameters. An operation id that names nothing is
+refused with `not_found`. It returns one document:
 
 - `format`: `khive.operation.records.v1`.
 - `operations`: one entry per operation, ordered by open time and then id, with `operation_id`,
   `definition` (`namespace`, `id`, `version` and `digest` of the pinned type, or null for an untyped
-  operation), `parent_operation_id`, `opened_by` and `opened_at_us`, and its `records` by
+  operation), `parent_operation_id`, `opened_by`, `opened_at_us`, `recorded_at_us` (when the store
+  wrote the operation, null for one written before that column existed), and its `records` by
   sequence. A record carries `sequence`, `kind`, `caller_key`, `payload`, `payload_digest`,
-  `observed_at_us`, `recorded_at_us` and `supersedes_sequence`. `payload` is the stored payload,
-  written with the field names `record` takes for an item of that kind, so a record becomes an item
-  again by adding its `kind`, its `caller_key` as `key`, and its observed time as `observed_at`
-  (A10.6). A value given by reference is stored as its reference and digest only, so that is what is
-  exported. No verb writes `supersedes_sequence` today; it is carried so that a later item that
-  writes it needs no change to the format.
+  `observed_at_us`, `recorded_at_us`, `supersedes_sequence` and `recorded_by` (A11.2). `payload` is
+  the stored payload, written with the field names `record` takes for an item of that kind, so a
+  record becomes an item again by adding its `kind` and its `caller_key` as `key`, and its observed
+  time as `observed_at` only when the item stated one (below; A10.6). An act given by act type is
+  stored with `placed`, its act type and who did it, and the `steps` it was placed on; as an item,
+  the keys of `placed` go to the top and `steps` is left out. A value given by reference is stored
+  as its reference and digest only, so that is what is exported. No verb writes
+  `supersedes_sequence` today; it is carried so that a later item that writes it needs no change to
+  the format.
 
 Slot decisions are not in the document. They are kept beside the type and travel in the bundle
 (A10.2).
 
 The call is refused with `export_too_large`, naming the counts, when the document would hold more
-than 10,000 records or more than 4 MiB of payload, and the caller narrows `ids` or `type`.
+than 10,000 operations, more than 10,000 records or more than 4 MiB of payload, and the caller
+narrows `ids` or `type`. The totals stop at the first operation that takes them over a bound.
 
 `operation.import_records(document)`, commissive. Writes the document into the caller's namespace
 in one unit, returns the ids of the operations it wrote, and writes nothing when it refuses:
@@ -2427,10 +2437,29 @@ in one unit, returns the ids of the operations it wrote, and writes nothing when
 - an operation already present (`operation_present`, naming it), which is section 13's rule;
 - a pinned type the store does not publish (`definition_missing`), or publishes under another
   digest (`definition_mismatch`);
-- a parent that is neither earlier in the document nor present in the store (`unknown_parent`);
-- a record whose `payload_digest` is not the digest `record` computes from that payload and its
-  `observed_at_us`, sequences that are not 1, 2, 3 and so on, or a `supersedes_sequence` not lower
-  than its own (`record_integrity`, naming the operation and sequence).
+- a parent that is neither earlier in the document nor an operation of the namespace the call writes
+  (`unknown_parent`);
+- a document of more than 10,000 operations, more than 10,000 records or more than 4 MiB of
+  payload (`import_too_large`, naming the counts; operations and records are counted before any
+  record is read, and payload as records are read, before the digest of each), or an operation
+  given twice in it (`invalid_document`);
+- a record whose `payload_digest` is neither digest `record` could have computed for it (below),
+  a payload that is not an item of its `kind`, a `caller_key` given twice in one operation,
+  sequences that are not 1, 2, 3 and so on, or a `supersedes_sequence` not lower than its own
+  (`record_integrity`, naming the operation and sequence).
+
+`record` digests an item over its payload and its stated observed time, or over its payload and
+null when the item stated none, and the row keeps the stated time or, with none, the time of the
+call. The document carries no flag for which. `record_integrity` therefore accepts either
+envelope: the payload with the record's `observed_at_us`, or the payload with null. The envelope
+that matches is the flag: a record becomes an item again with `observed_at` only when its digest
+is the stated-time envelope. A record whose digest is the null envelope was stored with the time
+of the call as both times, so its `observed_at_us` must equal its `recorded_at_us`, and one that
+differs is refused with `record_integrity`. A payload carrying `placed` is an act given by act
+type, and its digest is over the payload with `steps` removed, the item as submitted, because
+placement adds the steps after the digest is taken; an act given by `step` is digested as stored.
+The digest therefore does not cover the `steps` of an act given by act type, and a changed `steps`
+there imports.
 
 Import does not run `record`'s checks against the pinned type again. A record was admitted when it
 was written, and the forms pack those checks read may have changed since. Times are written as
@@ -2452,6 +2481,11 @@ An import is attributed to the actor that makes it. The call leaves the audit ev
 leaves (`khive_gate::AuditEvent`, whose `actor` is the importing actor), and that event is the record
 of who imported. `opened_by` and every time in the written rows are the document's and are not
 stamped again.
+
+Open question, not decided here: import checks each digest against its own record, not that the
+document's `opened_by`, `recorded_by` and times are authentic, so a document whose digests were
+computed again over changed actors or times imports, and its rows read as written by those actors
+at those times.
 
 Importing a document into a store that publishes the same definitions and decisions (a bundle that
 `export` wrote, then `define`) and holds none of its operations, then exporting the same
@@ -2517,7 +2551,7 @@ table. The format keeps its name while keys are only added; import refuses a key
 `VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS` and ADR-103 Amendment 3's list.
 `operation.import_records` writes and joins neither. `define` gains `bundle`, and the new table
 `operation_definition_files` is outside every digest, so no digest moves. The published verb totals
-grow by three.
+count the default packs, and the operation pack is not one, so they do not move.
 
 It lands as three pull requests, after item 5 and after the text of Amendments 6 to 9, and the build
 order moves item 12 ahead of items 6 to 11:
@@ -2576,6 +2610,19 @@ order moves item 12 ahead of items 6 to 11:
     on the record path while the import path passes it.
   - A control on a copy of one fixture with one expected frontier changed fails its case, and a
     copy missing `cases.json` fails as incomplete.
+
+12b landed first, with step 2 of A15.12, ahead of 12a and 12c, and `export_records` joined both
+lists then. With no bundle yet, its round trip defines the same type with `document` in the second
+store in place of the exported bundle, and its operations are a permit type's rather than the #6893
+fixture's; the slot decision arm and `export` wait for 12a. The round trip's records hold the five
+shapes the digest treats differently: a record with a stated time, one without, an act given by act
+type, an act given by `step`, and a record carrying `change`.
+
+`import_records` is declared under ADR-007. Called with a namespace named, it writes that namespace
+alone and reads the caller's default read set beside it, where it finds the types its operations
+pin; it dispatches no verb and copies no field it reads into the namespace it writes. The control of
+the type-namespace arm imports into the office namespace of a second store, and the import into a
+second office namespace is the declared call's arms (iii) and (vii).
 
 ## Amendment 11 (2026-11-30): who recorded a record, and a document met through its issuer
 
@@ -3216,10 +3263,13 @@ widens `conform`, lets a first version be proposed without replay, and changes t
 columns are null (section 9), and `version` and `type_namespace` are refused beside an absent
 `type`. `open` takes `observed_at`, the time the operation was opened as the caller states it, which
 applies to the operation and to every binding given with it. Without it, the recorded time is used,
-as for every record.
+as for every record. The operation also keeps `recorded_at`, the time the store wrote it, which
+`open` and `frontier` return; an operation an earlier build opened reads null there.
 
-`open` takes `goals`, a list of terms from the namespace's goal list (A15.2). A goal not in the list
-is refused with `unknown_goal`. A later `goal` item (A15.3) adds a goal; nothing removes one.
+`open` takes `goals`, a list of terms from the goal list of the namespace the operation is written
+in (A15.2). A goal not in that list is refused with `unknown_goal`, naming the goal, and a namespace
+with no goal list refuses every goal that way. A later `goal` item (A15.3) adds a goal; nothing
+removes one.
 
 ### A15.2 Two namespace lists: goals and words
 
@@ -3239,6 +3289,9 @@ operations only.
 
 `record` takes on an untyped operation the items it takes on a typed one, read as follows. Anything
 a typed operation checks against its type is checked here against the forms pack and the two lists.
+The forms pack's terms and document types, the goal list and the word list are read in the
+namespace the operation is written in, as `open` reads its goals; a namespace that publishes no
+word list refuses every word (`unknown_word`).
 
 - `binding`: `{slot, identity, role, qualifier?}`. The slot name is the caller's. `role` must be a
   role the forms pack has loaded (A1.1), and `identity.kind` a kind it has loaded, else
@@ -3259,17 +3312,29 @@ a typed operation checks against its type is checked here against the forms pack
   that names none voids nothing.
 - `goal`: `{kind: "goal", key, observed_at?, goal}` adds a goal (A15.1). It is a new record kind, so
   the record kind list in `operation_records` gains `goal`, and one sequence carries it through
-  export and import. That is a schema change of an append-only table with triggers, made by one
-  replacing migration with its own already-applied arm. The migration's pull request runs it on a
-  copy of a populated store, with the row count and every row's digest equal before and after; the
-  stores released with 0.25.0 are the population.
+  export and import. That is a schema change of an append-only table with triggers, made by the
+  pack's declared table rebuild at boot (ADR-028 Amendment A7), which runs only while the stored
+  table lacks the new kind. Its test boots the 0.25.0 statements on a scratch store and records
+  through them, then boots this version on the same store while the first boot stays open: every
+  row, every trigger and index and the foreign key check are equal before and after, the tables
+  stay append-only, and each boot reads what the other writes.
 
 Every item of one `record` call may carry the same optional `change` key. It is kept on each
 record's payload, left out of the bytes when absent (so no existing digest moves), and it says that
 those records are one change: an act and what it produced.
 
 `operation.resolve` runs on an untyped operation: the role, relation and carried rungs (A1.3)
-against the operation's bindings in place of a type's slots. A subject it cannot place is
+against the operation's bindings in place of a type's slots. The call gives `operation` in place of
+`type`; `type`, `version` or `type_namespace` beside it is invalid, and an operation opened with a
+type is refused as `operation_typed`, naming its type and version. The bindings read are every
+binding record the operation holds when the call is made, with no as-of time. Each distinct slot
+name, identity kind, role and qualifier among them is a slot: a slot whose bindings differ offers
+each of its entries, a subject matching entries of one slot name takes that slot, and a subject
+whose kind, role and qualifier equal those of slots of different names is `undecided` between them.
+Every such slot repeats, because an untyped slot holds any number of identities, so two subjects
+may reach one slot. No binding defines its slot by a relation, so the relation rung places nothing;
+the carried rung runs as A1.3 states. Decisions are not read: the reply gives `decisions_read` 0
+and an empty `lapsed`, and names the operation in place of the type. A subject it cannot place is
 `undecided`, and its lines are counted under `lines_waiting.subject_unresolved` (A12.4). `decide`
 stays keyed by type.
 
@@ -3470,3 +3535,32 @@ The namespace refusal of #7238 and the ADR-007 declaration for `open` and `recor
 step 1. `propose` is declared in step 4's pull request and `approve` in step 5's (A15.6, A15.7).
 Neither step merges before ADR-007's qualification is accepted, so no verb that writes one
 namespace and reads another reaches a release without it.
+
+Step 2 landed as five changes, in this order: `record` on an untyped operation with the `change`
+key, documents with their form, A3.6's act form for typed operations, `resolve` on an untyped
+operation, and `export_records` with `import_records`, item 12's 12b (A10.8), ahead of 12a and
+12c.
+
+## Amendment 16 (2026-12-04): a variant's selector does not read a variant's step
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+A5.2 reads the selectors while no variant is selected, and an act on a step outside the selected
+variant counts only once a variant naming that step is selected. A step that some variant names is
+therefore never done while a selector reads it: a term "step S done" fails on every operation and
+"step S not done" holds on every one. A variant whose `when` reads such a step can be selected only
+by a `variant` record, and the person who defined it learns that at the frontier. A later `variant`
+record replaces an earlier one and nothing returns selection to the selectors, so no history makes
+such a term read a counted act.
+
+`define` refuses a variant whose `when` reads, directly or through a named condition (A5.1),
+whether a step that any variant of the type names is done, with `selector_reads_variant_step`,
+naming the variant, the term and the step, and nothing of the document is published. A step that no
+variant names is common and may be read. A type published before this amendment that holds such a
+variant keeps its stored bytes, and its variant is still selected by record alone, as A5.2 reads it.
+
+Acceptance arms: a `when` reading its own variant's step done, one reading another variant's step
+done, one reading a variant step not done, and one reaching a variant step through a named
+condition are each refused with `selector_reads_variant_step` naming the variant, the term and the
+step, with nothing published; a `when` reading a common step done is accepted (control), and the
+frontier selects that variant once the common step's act is recorded.

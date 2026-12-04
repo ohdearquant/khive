@@ -650,11 +650,12 @@ impl VerbRegistry {
         ("forms", "forms.export"),
         ("forms", "forms.terms"),
         ("forms", "forms.subjects"),
-        // operation (SQL reader and forms reads only; the five writers commit one atomic
+        // operation (SQL reader and forms reads only; the six writers commit one atomic
         // unit each)
         ("operation", "operation.frontier"),
         ("operation", "operation.check"),
         ("operation", "operation.resolve"),
+        ("operation", "operation.export_records"),
         // projects (reads of the server's project directory and counts over
         // each project store; no writes)
         ("projects", "projects.list"),

@@ -749,6 +749,7 @@ pub(crate) async fn run_atomic_unit_with_note_versions(
                     }
                 }
             }
+            tracing::warn!(failed_op_index, failure = ?failure, "atomic unit rolled back");
             if let Some(source) = native_source {
                 return Err(AtomicRunnerError(StorageError::WriterTaskRequestFailed {
                     request_state: khive_storage::WriterTaskRequestState::TransactionRolledBack,
@@ -878,3 +879,7 @@ mod tests;
 #[cfg(test)]
 #[path = "atomic_failure_display_tests.rs"]
 mod failure_display_tests;
+
+#[cfg(test)]
+#[path = "atomic_rollback_logging_tests.rs"]
+mod rollback_logging_tests;

@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use khive_runtime::RuntimeError;
 
 use crate::definition::{canonical_json, declared_subjects, digest, fold, Refusal};
-use crate::frontier::Payload;
+use crate::frontier::{Payload, Placed};
 
 use super::{parse_identity, parse_time, Loaded, Params};
 
@@ -15,11 +15,32 @@ pub(super) struct Prepared {
     pub(super) digest: String,
     pub(super) bytes: Vec<u8>,
     pub(super) observed_at_us: Option<i64>,
+    /// The change the record belongs to (ADR-222 A15.3), kept in its payload bytes.
+    pub(super) change: Option<String>,
 }
 
-const ITEM_FIELDS_BINDING: &[&str] = &["kind", "key", "observed_at", "slot", "identity"];
+const ITEM_FIELDS_BINDING: &[&str] = &[
+    "kind",
+    "key",
+    "observed_at",
+    "slot",
+    "identity",
+    "role",
+    "qualifier",
+];
 const ITEM_FIELDS_FACT: &[&str] = &["kind", "key", "observed_at", "field", "value", "identity"];
-const ITEM_FIELDS_ACT: &[&str] = &["kind", "key", "observed_at", "step", "identity"];
+const ITEM_FIELDS_ACT: &[&str] = &[
+    "kind",
+    "key",
+    "observed_at",
+    "step",
+    "identity",
+    "act_type",
+    "by",
+    "role",
+    "document",
+    "document_type",
+];
 const ITEM_FIELDS_VARIANT: &[&str] = &["kind", "key", "observed_at", "variant"];
 const ITEM_FIELDS_OBSERVATION: &[&str] = &[
     "kind",
@@ -30,6 +51,7 @@ const ITEM_FIELDS_OBSERVATION: &[&str] = &[
     "identity",
     "check",
     "text",
+    "about",
 ];
 const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "kind",
@@ -40,17 +62,27 @@ const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "digest",
     "issued_by",
     "issued_on",
+    "form",
+    "revision",
 ];
+const ITEM_FIELDS_GOAL: &[&str] = &["kind", "key", "observed_at", "goal"];
 const LATER_KINDS: &[&str] = &["typing"];
 
+/// Encode an item: its payload bytes and the digest a retry of the same item matches. A
+/// `change` key is written into the payload's bytes beside its fields, and left out when
+/// absent, so the bytes of an item without one do not move (ADR-222 A15.3).
 pub(super) fn prepare(
     params: &Params,
     payload: Payload,
     key: String,
     observed_at_us: Option<i64>,
+    change: Option<String>,
 ) -> Result<Prepared, RuntimeError> {
     let encode_error = |error| params.invalid(format!("could not encode record: {error}"));
-    let payload_value = serde_json::to_value(&payload).map_err(encode_error)?;
+    let mut payload_value = serde_json::to_value(&payload).map_err(encode_error)?;
+    if let (Some(change), Value::Object(fields)) = (&change, &mut payload_value) {
+        fields.insert("change".to_owned(), Value::String(change.clone()));
+    }
     let bytes = canonical_json(&payload_value)
         .map_err(encode_error)?
         .into_bytes();
@@ -68,6 +100,7 @@ pub(super) fn prepare(
         digest,
         bytes,
         observed_at_us,
+        change,
     })
 }
 
@@ -78,6 +111,13 @@ pub(crate) const MAX_RECORD_ITEMS: usize = 1000;
 /// Bytes a fact's value may hold, measured as its compact JSON. A fact is stored whole and read
 /// back by every frontier of its operation.
 pub(crate) const MAX_FACT_VALUE_BYTES: usize = 8192;
+
+/// Record keys one observation's `about` names. Each is looked up inside the write unit, so
+/// this bounds the reads one item makes there.
+pub(crate) const MAX_ABOUT_KEYS: usize = 64;
+
+/// Bytes one record key named in `about` may hold.
+pub(crate) const MAX_ABOUT_KEY_BYTES: usize = 512;
 
 pub(super) fn parse_item(
     params: &Params,
@@ -98,6 +138,7 @@ pub(super) fn parse_item(
         "variant" => ITEM_FIELDS_VARIANT,
         "observation" => ITEM_FIELDS_OBSERVATION,
         "document" => ITEM_FIELDS_DOCUMENT,
+        "goal" => ITEM_FIELDS_GOAL,
         later if LATER_KINDS.contains(&later) => {
             return Err(params.refused(Refusal::new(
                 "kind_not_available",
@@ -106,11 +147,15 @@ pub(super) fn parse_item(
         }
         other => {
             return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact, act, observation, document or variant, got {other:?}"
+                "items[{index}].kind must be binding, fact, act, observation, document, variant or goal, got {other:?}"
             )))
         }
     };
-    if let Some(name) = object.keys().find(|name| !allowed.contains(&name.as_str())) {
+    // Every kind takes the `change` key of its call (A15.3).
+    if let Some(name) = object
+        .keys()
+        .find(|name| *name != "change" && !allowed.contains(&name.as_str()))
+    {
         return Err(params.invalid(format!("items[{index}]: {kind} takes no field {name:?}")));
     }
     let key = match object.get("key") {
@@ -137,6 +182,13 @@ pub(super) fn parse_item(
             _ => Err(params.invalid(format!("items[{index}].{field} must be a non-empty string"))),
         }
     };
+    let optional_name = |field: &str| -> Result<Option<String>, RuntimeError> {
+        match object.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => name(field).map(Some),
+        }
+    };
+    let change = optional_name("change")?;
     let payload = match kind {
         "variant" => Payload::Variant {
             variant: name("variant")?,
@@ -146,6 +198,11 @@ pub(super) fn parse_item(
             identity: identity.ok_or_else(|| {
                 params.invalid(format!("items[{index}]: a binding needs an identity"))
             })?,
+            role: optional_name("role")?,
+            qualifier: optional_name("qualifier")?,
+        },
+        "goal" => Payload::Goal {
+            goal: name("goal")?,
         },
         "fact" => {
             let field = name("field")?;
@@ -187,12 +244,53 @@ pub(super) fn parse_item(
                     return Err(params.invalid(format!("items[{index}].text must be a string")))
                 }
             };
+            let about = match object.get("about") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(keys)) if !keys.is_empty() => {
+                    if keys.len() > MAX_ABOUT_KEYS {
+                        return Err(params.refused(Refusal::new(
+                            "about_too_large",
+                            format!(
+                                "items[{index}].about names {} records; an observation names at most {MAX_ABOUT_KEYS}",
+                                keys.len()
+                            ),
+                        )));
+                    }
+                    let mut held: Vec<String> = Vec::with_capacity(keys.len());
+                    for (at, key) in keys.iter().enumerate() {
+                        let Some(key) = key.as_str().filter(|key| !key.trim().is_empty()) else {
+                            return Err(params.invalid(format!(
+                                "items[{index}].about[{at}] must be a non-empty string"
+                            )));
+                        };
+                        if key.len() > MAX_ABOUT_KEY_BYTES {
+                            return Err(params.refused(Refusal::new(
+                                "about_too_large",
+                                format!(
+                                    "items[{index}].about[{at}] is {} bytes; a record key named in about holds at most {MAX_ABOUT_KEY_BYTES}",
+                                    key.len()
+                                ),
+                            )));
+                        }
+                        if !held.iter().any(|kept| kept == key) {
+                            held.push(key.to_owned());
+                        }
+                    }
+                    Some(held)
+                }
+                Some(_) => {
+                    return Err(params.invalid(format!(
+                        "items[{index}].about must be a non-empty array of record keys"
+                    )))
+                }
+            };
             Payload::Observation {
                 word: name("word")?,
                 producer: name("producer")?,
                 identity,
                 check,
                 text,
+                about,
             }
         }
         "document" => {
@@ -208,20 +306,80 @@ pub(super) fn parse_item(
                 None | Some(Value::Null) => None,
                 Some(_) => Some(name("issued_on")?),
             };
+            let form = optional_name("form")?;
+            let revision = optional_name("revision")?;
+            if revision.is_some() && form.is_none() {
+                return Err(params.invalid(format!(
+                    "items[{index}].revision is the revision of a form, so it is given only with form"
+                )));
+            }
             Payload::Document {
                 document_type: name("document_type")?,
                 reference: name("reference")?,
                 digest: name("digest")?,
                 issued_by,
                 issued_on,
+                form,
+                revision,
             }
         }
-        _ => Payload::Act {
-            step: name("step")?,
-            identity,
-        },
+        _ => {
+            let step = optional_name("step")?;
+            let act_type = optional_name("act_type")?;
+            let by = optional_name("by")?;
+            let role = optional_name("role")?;
+            let document = optional_name("document")?;
+            let document_type = optional_name("document_type")?;
+            // A3.6: an act names its step, or its act type and exactly one of the slot and
+            // the role it was done by.
+            let placed = match (step.is_some(), act_type) {
+                (true, Some(_)) => {
+                    return Err(params.invalid(format!(
+                        "items[{index}]: an act gives step or act_type, not both"
+                    )))
+                }
+                (false, None) => {
+                    return Err(
+                        params.invalid(format!("items[{index}]: an act needs step or act_type"))
+                    )
+                }
+                (true, None) => {
+                    if by.is_some()
+                        || role.is_some()
+                        || document.is_some()
+                        || document_type.is_some()
+                    {
+                        return Err(params.invalid(format!(
+                            "items[{index}]: by, role, document and document_type are given with act_type, in place of step"
+                        )));
+                    }
+                    None
+                }
+                (false, Some(act_type)) => {
+                    if by.is_some() == role.is_some() {
+                        return Err(params.invalid(format!(
+                            "items[{index}]: an act given by act_type names exactly one of by (a slot) and role"
+                        )));
+                    }
+                    if document.is_some() && document_type.is_some() {
+                        return Err(params.invalid(format!(
+                            "items[{index}]: an act names its document by document or by document_type, not both"
+                        )));
+                    }
+                    Some(Placed { act_type, by, role })
+                }
+            };
+            Payload::Act {
+                step,
+                steps: Vec::new(),
+                identity,
+                placed,
+                document,
+                document_type,
+            }
+        }
     };
-    prepare(params, payload, key, observed_at_us)
+    prepare(params, payload, key, observed_at_us, change)
 }
 
 /// Checks an item against the pinned type before the unit opens.
@@ -247,7 +405,19 @@ pub(super) fn check_item(
                 )));
             }
         }
-        Payload::Binding { slot, .. } => {
+        Payload::Binding {
+            slot,
+            role,
+            qualifier,
+            ..
+        } => {
+            // A typed operation's slot gives the role and the qualifier (ADR-222 A15.3).
+            if role.is_some() || qualifier.is_some() {
+                return Err(params.invalid(format!(
+                    "{}: a binding on an operation of a published type takes no role or qualifier; slot {slot} of {} gives them",
+                    item.key, loaded.definition.id
+                )));
+            }
             if loaded.definition.slot(slot).is_none() {
                 return Err(params.refused(Refusal::new(
                     "unknown_slot",
@@ -299,8 +469,18 @@ pub(super) fn check_item(
                 }
             }
         }
-        Payload::Observation { word, check, .. } => {
+        Payload::Observation {
+            word, check, about, ..
+        } => {
             let definition = &loaded.definition;
+            // A typed operation's status words are its type's (section 6); `about` belongs to
+            // the word list of an operation opened with no type (ADR-222 A15.3).
+            if about.is_some() {
+                return Err(params.invalid(format!(
+                    "{}: about is taken only on an operation opened with no type",
+                    item.key
+                )));
+            }
             if !definition.status_words.iter().any(|held| held == word) {
                 return Err(params.refused(Refusal::new(
                     "unknown_status_word",
@@ -332,33 +512,96 @@ pub(super) fn check_item(
                 }
             }
         }
-        Payload::Act { step, identity } => {
-            let Some(step_type) = loaded.step_types.get(step) else {
-                return Err(params.refused(Refusal::new(
-                    "unknown_step",
-                    format!(
-                        "{}: {} declares no step {step}",
-                        item.key, loaded.definition.id
-                    ),
-                )));
-            };
-            let repeats = loaded
-                .definition
-                .slot(&step_type.by)
-                .is_some_and(|slot| slot.repeats);
-            if repeats && identity.is_none() {
-                return Err(params.refused(Refusal::new(
-                    "act_identity_required",
-                    format!(
-                        "{}: step {step} is asked of each identity in {}, so its act names which",
-                        item.key, step_type.by
-                    ),
+        Payload::Act {
+            identity,
+            placed,
+            document,
+            document_type,
+            ..
+        } => {
+            // The document an act was done on is named on an operation opened with no type;
+            // a typed operation's step gives it (A15.3).
+            if document.is_some() || document_type.is_some() {
+                return Err(params.invalid(format!(
+                    "{}: an act names its document or document_type only on an operation opened with no type; the step of {} gives it",
+                    item.key, loaded.definition.id
                 )));
             }
+            if let Some(Placed { by: Some(by), .. }) = placed {
+                if loaded.definition.slot(by).is_none() {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_slot",
+                        format!(
+                            "{}: {} declares no slot {by}",
+                            item.key, loaded.definition.id
+                        ),
+                    )));
+                }
+            }
+            // An act placed on several steps is accepted only as an act naming each would be
+            // (A3.6).
+            for step in item.payload.act_steps() {
+                let Some(step_type) = loaded.step_types.get(step) else {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_step",
+                        format!(
+                            "{}: {} declares no step {step}",
+                            item.key, loaded.definition.id
+                        ),
+                    )));
+                };
+                let repeats = loaded
+                    .definition
+                    .slot(&step_type.by)
+                    .is_some_and(|slot| slot.repeats);
+                if repeats && identity.is_none() {
+                    return Err(params.refused(Refusal::new(
+                        "act_identity_required",
+                        format!(
+                            "{}: step {step} is asked of each identity in {}, so its act names which",
+                            item.key, step_type.by
+                        ),
+                    )));
+                }
+            }
         }
-        // Whether the forms pack has loaded the document's type is read in `record`, before
-        // the unit opens (A8.2).
+        // Whether the forms pack has loaded the document's type, and whether the type contains
+        // the form it names, is read in `record`, before the unit opens (A8.2, A15.3).
         Payload::Document { .. } => {}
+        // A goal is read against the goal list of the operation's namespace in `record`,
+        // before the unit opens, as `open` reads its goals.
+        Payload::Goal { .. } => {}
     }
     Ok(())
+}
+
+/// Checks an item recorded on an operation opened with no type, before the unit opens, for
+/// what needs no read (ADR-222 A15.3). The forms pack's terms, the word list, the goal list
+/// and the document types are read in `record`.
+pub(super) fn check_untyped_item(params: &Params, item: &Prepared) -> Result<(), RuntimeError> {
+    match &item.payload {
+        Payload::Binding { role: None, .. } => Err(params.invalid(format!(
+            "{}: a binding on an operation opened with no type names the role of its identity",
+            item.key
+        ))),
+        Payload::Variant { .. } => Err(params.invalid(format!(
+            "{}: a variant is a variant of a type, and this operation was opened with no type",
+            item.key
+        ))),
+        Payload::Observation { check: Some(_), .. } => Err(params.invalid(format!(
+            "{}: a check is declared by a type, and this operation was opened with no type",
+            item.key
+        ))),
+        // An untyped act names its act type in place of a step, and is placed on none (A15.3).
+        Payload::Act { step: Some(step), .. } => Err(params.invalid(format!(
+            "{}: an operation opened with no type has no step {step}; its act names act_type and by or role",
+            item.key
+        ))),
+        Payload::Binding { .. }
+        | Payload::Act { .. }
+        | Payload::Fact { .. }
+        | Payload::Observation { .. }
+        | Payload::Document { .. }
+        | Payload::Goal { .. } => Ok(()),
+    }
 }

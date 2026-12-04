@@ -90,8 +90,8 @@ pub use pack::VerbDef;
 pub use pack::{
     EdgeEndpointRule, EndpointKind, HandlerDef, IdResolutionMode, NoteEmbeddingPolicy,
     NoteEmbeddingPolicySpec, NoteKindSpec, NoteLifecycleSpec, NotePropertyPolicySpec, Pack,
-    PackColumnAddition, PackColumnAffinity, PackSchemaPlan, ParamDef, PropertyPolicy, VerbCategory,
-    VerbPresentationPolicy, Visibility, RESERVED_ENVELOPE_ARGS,
+    PackColumnAddition, PackColumnAffinity, PackSchemaPlan, PackTableReplacement, ParamDef,
+    PropertyPolicy, VerbCategory, VerbPresentationPolicy, Visibility, RESERVED_ENVELOPE_ARGS,
 };
 pub use refusal::RefusalReason;
 pub use sql_like::escape_like_literal;

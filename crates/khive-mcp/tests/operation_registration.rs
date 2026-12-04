@@ -43,6 +43,8 @@ fn operation_is_linked_for_explicit_selection_and_exposes_its_verbs() {
             "operation.check",
             "operation.resolve",
             "operation.decide",
+            "operation.export_records",
+            "operation.import_records",
         ]
     );
 }
