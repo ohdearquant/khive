@@ -3199,3 +3199,232 @@ No definition's bytes change, so no digest moves. No verb is added. The frontier
 `document_missing` items and `not_asked` entries change a published read, so each carries a
 CHANGELOG line and an update to the verb's description. Replay counts item kinds, and A14.1 removes
 no kind and adds none. Each section lands as its own pull request before 0.25.0.
+
+## Amendment 15 (2026-12-04): work recorded with no type, counted, proposed and read against a type
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+Serves #7239 and #7234 to #7237. Section 9 decides operations with no type, their traces and the
+typing record, and the build order places them at item 10, after approvals, replay and proposals.
+This amendment says what section 9 leaves open for that use, adds `list`, `get` and `approve`,
+widens `conform`, lets a first version be proposed without replay, and changes the build order
+(A15.12).
+
+### A15.1 Opening with no type
+
+`operation.open` takes `type` optionally. With no type the operation is untyped: its definition
+columns are null (section 9), and `version` and `type_namespace` are refused beside an absent
+`type`. `open` takes `observed_at`, the time the operation was opened as the caller states it, which
+applies to the operation and to every binding given with it. Without it, the recorded time is used,
+as for every record.
+
+`open` takes `goals`, a list of terms from the namespace's goal list (A15.2). A goal not in the list
+is refused with `unknown_goal`. A later `goal` item (A15.3) adds a goal; nothing removes one.
+
+### A15.2 Two namespace lists: goals and words
+
+`define` takes, beside `source_order`, two more documents that are one per namespace and versioned
+as a source order is:
+
+- `goal_list: {version, goals: [{term, known_as?}]}`. A goal is what a piece of work is for. It
+  names no form and is not a purpose (section 15): which forms a goal uses is what its operations
+  show.
+- `word_list: {version, words: [{word, means}]}`, the status words an untyped operation's
+  observations use. `means` is one of `reached`, `abandoned`, `sent_back` or `none`.
+
+A typed operation keeps its type's status words (section 6); the word list applies to untyped
+operations only.
+
+### A15.3 Records on an untyped operation
+
+`record` takes on an untyped operation the items it takes on a typed one, read as follows. Anything
+a typed operation checks against its type is checked here against the forms pack and the two lists.
+
+- `binding`: `{slot, identity, role, qualifier?}`. The slot name is the caller's. `role` must be a
+  role the forms pack has loaded (A1.1), and `identity.kind` a kind it has loaded, else
+  `unknown_role` or `unknown_kind`. A binding on a typed operation does not take `role` or
+  `qualifier`; its slot gives them.
+- `act`: A3.6's form with `act_type` and one of `by` (a slot bound on the operation) or `role`, and
+  optionally `document` (the caller key of a `document` record of the same operation) or
+  `document_type` (a loaded type), not both. `step` is refused on an untyped operation. Nothing is
+  placed on steps.
+- `document`: as A8.2, with optional `form` and `revision`. When given, the document type must
+  contain that form (`form_not_in_type`), and every read of the operation uses that form alone for
+  that document. A `form` item is also taken on a typed operation.
+- `fact`: on a field the forms pack has not loaded, the fact is accepted and `operation.check` names
+  it as a `field_not_loaded` finding.
+- `observation`: `word` from the word list, `unknown_word` otherwise. An observation whose word means
+  `sent_back` may give `about`, a list of caller keys of act or document records of the same
+  operation that it sends back. A key that names no such record is refused (`unknown_record`). One
+  that names none voids nothing.
+- `goal`: `{kind: "goal", key, observed_at?, goal}` adds a goal (A15.1). It is a new record kind, so
+  the record kind list in `operation_records` gains `goal`, and one sequence carries it through
+  export and import. That is a schema change of an append-only table with triggers, made by one
+  replacing migration with its own already-applied arm. The migration's pull request runs it on a
+  copy of a populated store, with the row count and every row's digest equal before and after; the
+  stores released with 0.25.0 are the population.
+
+Every item of one `record` call may carry the same optional `change` key. It is kept on each
+record's payload, left out of the bytes when absent (so no existing digest moves), and it says that
+those records are one change: an act and what it produced.
+
+`operation.resolve` runs on an untyped operation: the role, relation and carried rungs (A1.3)
+against the operation's bindings in place of a type's slots. A subject it cannot place is
+`undecided`, and its lines are counted under `lines_waiting.subject_unresolved` (A12.4). `decide`
+stays keyed by type.
+
+### A15.4 The trace
+
+An element of a trace is `(act_type, document_type, role)`, each possibly null:
+
+- An act gives its act type, the document type its `document` or `document_type` names (null if
+  neither), and its role: the `role` it gives, or the role of the binding its `by` names.
+- A `document` record that no act of the operation names gives `(null, its document type, the role
+  of the binding its issued_by identity fills, or null)`.
+
+The trace is the multiset of elements with a partial order. An element comes before another only
+when it was observed earlier and the later element's document type needs what the earlier
+element's document type issues: one of its requiring lines, read as A15.10 reads them, names the
+earlier document type or a field that type states, directly or through further requiring lines,
+with a visited guard. This uses A15.10's reading of requiring lines and not the frontier verb, so it
+needs nothing of A15.10 built. Every other pair is unordered, the same observed time included, and
+an element with no document type is unordered with every other. Under `voided=drop` the records an
+observation sent back (A15.3) are left out before the order is read. Under `voided=keep` they stay.
+The trace key is the digest of the canonical form of the sorted multiset of pairs (element, sorted
+multiset of the elements before it). Field names are not in the key. Two traces that are the same
+order have the same key; the key does not separate two orders in which every element has the same
+elements before it, and the help of `traces` says so.
+
+`operation.trace(operation, voided?)` returns the elements, the key, and beside each element the
+elements directly before it and the names of the fields that had a value before it and after it,
+never a value. Each element's act type and document type carry their keys in the working graph
+(section 2), so a caller can draw a trace over the form graph.
+
+`operation.traces(goal?, document_type?, act_type?, typed?, voided?)` groups the operations the
+token reads by trace key. Per group: the key, its elements, n (operations in the group) of N
+(operations matched by the filter), and per element the field names with their counts. Under
+`voided=keep` each group also gives how many of its operations had a record sent back. It writes
+nothing and returns no identity.
+
+### A15.5 Finding operations
+
+`operation.list(goal?, opened_from?, opened_to?, typed?, trace?, identity?, page?)` returns headers,
+paged, of the operations the token reads: id, goals, opened_at, type and version or null, parent,
+and the latest observation's word and its meaning. Filters apply in that order of precedence for the
+index. `trace` is a trace key from `traces` and selects that group's operations. `identity` selects
+operations where it is bound.
+
+`operation.get(id)` returns one header. Records are read with `trace` or `export_records`.
+Operations stay out of the graph (section 10).
+
+### A15.6 A first version proposed from a trace group
+
+`operation.propose` takes, for a type that has no published version, `goal`, `trace` (a key from
+`traces` under that goal), `type` (the new id) and `approvers`, which says which roles may approve
+each part (section 11). There is no namespace default for approvers. It builds version 1:
+
+- one slot per role and qualifier the group's elements carry, with that role and qualifier and the
+  kind its bindings share. When the bindings under one role and qualifier do not share a kind, the
+  call is refused with `slot_kind_mixed`, and the reply names the group and the role for a person to
+  split it.
+- one step per element that has an act type, by the slot of its role and qualifier, on its document
+  type. Its `after` names the steps of the elements with an act type that the trace places before
+  its element and that have no such element between them and it. A step comes after another only
+  where the trace orders their elements; steps whose elements the trace leaves unordered are
+  unordered in version 1. A2.3's derived edges are read as for any type, and an edge `after` already
+  states is not derived again.
+- each step's `requires` and `produces` read from the facts and documents that share a `change` key
+  with its act; when no change key is given, none are read, and the step has none;
+- the outcome step: the last element before the first observation whose word means `reached`. A
+  group with no such observation is refused with `no_outcome`, and the reply names the group for a
+  person to name one.
+
+Every line carries an `observed` source (section 8) whose producer is a traces read: the trace key,
+the goal, n of N, the time of the count, the digest of the set counted and the digest of the traces
+reply. This widens section 8: an observed source names its producer, a replay or a traces read. A
+line the form graph also states (a requiring line of the step's document type, or a field that
+document type states) carries a `declared` source as well. Version 1 has no fork: no variant and no
+rule that skips or activates.
+
+Its measure is the count above and `conform` of the compiled, unpublished version over all N
+operations of the goal (A15.8), not over the group alone, whose members conform by construction.
+This holds for version 1 only. Every later proposal replays the current and the changed version as
+section 12 says. A replay-backed observed source supersedes a traces-backed one by naming it.
+
+As section 12 says of every proposal, it submits a kg change set through kg `propose` and returns
+that change set's id, which names the proposal. The proposal is not published until approved
+(A15.7). The token limit of section 10 applies: a propose that writes the type namespace and reads
+operation namespaces is a declared verb under ADR-007's qualification for such verbs, and is
+declared in its own pull request.
+
+### A15.7 Approval
+
+`operation.contract(type, version)` returns the parts and their digests, computed from the published
+bytes, or from a proposal's compiled bytes when given a proposal. Its vocabulary rendering and
+`check(mode="sources")` (item 6) come later and change nothing here.
+
+`operation.approve(type, version, part, part_digest)` writes one row of `operation_approvals` with
+every column section 11 names. It refuses a part digest that does not match, and an actor whose role
+the type, or for a version 1 the proposal's `approvers`, does not allow for that part. For a
+proposed version 1, the approval that completes every part publishes the version in the same
+transaction (section 12). Approvals keep matching by part digest across versions, as section 11
+says.
+
+An approval row belongs to the namespace it is written in. A type read from another namespace
+arrives unapproved in the reading namespace, and it is approved there only when that namespace's
+own approvals cover every part, matched by part digest as section 11 matches them. An approval in
+the publishing namespace approves nothing elsewhere.
+
+### A15.8 conform as a read against any type
+
+`operation.conform(operation, type?, version?, proposal?)` reads an operation against its own type
+when only `operation` is given (section 12). With `type` and `version`, or with `proposal`, it reads
+the operation against that type or that proposal's compiled bytes, typed or not, and writes nothing.
+`proposal` is a new parameter: the id of the kg change set `operation.propose` returned (A15.6,
+section 12), for a version 1 as for a later version. A finished operation is only ever read this
+way. Placement of acts given by act type uses A3.6's fit rule against the version read.
+
+### A15.9 The typing record
+
+A `typing` item binds an untyped operation to a published, approved version from then on. The pack
+never types an operation by itself. Records before the typing record are not rewritten. Their acts
+are placed on steps at each read by A3.6's fit rule against the bound version, computed and not
+written, as a variant is (A5.2). An act that fits no step, or only steps with an activating
+condition, is not refused: it is history, and `conform` lists it as a departure.
+
+### A15.10 A frontier for an untyped operation
+
+After the chain. `frontier` on an untyped operation reads the forms its document records name (by
+`form`, or every form of the type when none is named) and the forms the call names. For each it
+gives `value_missing` and `document_missing` as A8.3 and Amendment 12 give them, with the
+operation's facts as answers, from the revision loaded last. A missing document's supplier is its
+issuer class, with the identity bound under a role that carries it when there is one. Several
+document types that state a missing field come in the namespace's `source_order`, then those it
+does not list, in name order, as A1.4 point 3 orders places, and the frontier names the
+`source_order` version it read. From each document type it adds, it follows that type's requiring
+lines, read exactly as A8.3 reads a line under a step, to any depth, with a visited guard, and each
+item gives the depth it was reached at. The typed frontier is unchanged: a type that wants the
+second hop names an issue step on that document type (A8.3, A14.1).
+
+### A15.11 Places and superseded revisions
+
+`places` (A1.4) lists stating lines from the revision of each form loaded last, as A8.3 reads
+requiring lines. A superseded revision is not a place. This holds for the typed and the untyped
+frontier alike. It changes a published read: CHANGELOG and help.
+
+### A15.12 Build order
+
+These replace items 6 to 10 of the build order, in this order, each its own pull request:
+
+1. `open` with no type, `observed_at` and `goals`; the goal list and the word list (A15.1, A15.2).
+2. `record` on an untyped operation, including A3.6's act form for typed operations, documents with
+   their form, the `change` key, the `goal` record and resolve (A15.3); `import_records` (A10.5).
+3. `trace` and `traces` (A15.4).
+4. `propose` for a version 1 (A15.6).
+5. `contract` parts and digests, `operation_approvals` and `approve` (A15.7).
+6. `conform` (A15.8).
+
+Then `list` and `get` (A15.5), the typing record (A15.9), the untyped frontier (A15.10), forks in a
+later proposal, and items 8 and 9 of the build order as written, replay first. Items 11 to 13 are
+unchanged. The namespace refusal of #7238 and the ADR-007 declaration for `open` and `record` come
+before step 1.
