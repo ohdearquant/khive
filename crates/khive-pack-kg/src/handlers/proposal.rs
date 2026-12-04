@@ -24,6 +24,32 @@ use khive_runtime::micros_to_iso;
 
 const PROPOSAL_LIST_CAP: u32 = 500;
 
+/// Count the proposals in `namespace` whose status is `open` and that are not
+/// archived. The projects pack reports this number for a project store.
+pub async fn count_open_proposals(
+    runtime: &khive_runtime::KhiveRuntime,
+    namespace: &str,
+) -> Result<u64, RuntimeError> {
+    let sql = runtime.sql();
+    let mut reader = sql.reader().await.map_err(RuntimeError::Storage)?;
+    let rows = reader
+        .query_all(SqlStatement {
+            sql: sql!("proposals_count_open").to_string(),
+            params: vec![SqlValue::Text(namespace.to_owned())],
+            label: Some("proposals_open.count".into()),
+        })
+        .await
+        .map_err(RuntimeError::Storage)?;
+    let count = rows
+        .first()
+        .and_then(|row| row.i64_or_none("open_count"))
+        .ok_or_else(|| {
+            RuntimeError::Internal("the open proposal count returned no row".to_string())
+        })?;
+    u64::try_from(count)
+        .map_err(|_| RuntimeError::Internal(format!("negative open proposal count {count}")))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProposalCleanupParams {

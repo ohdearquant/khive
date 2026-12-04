@@ -13,11 +13,7 @@
 //! rank; scores from different files are never compared, because text ranks
 //! carry per-file term statistics. Each fused hit names its `project`.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use khive_db::ConnectionPool;
-use khive_runtime::{KhiveRuntime, RegisteredProject, RequestIdentity, VerbRegistry};
+use khive_runtime::{RequestIdentity, VerbRegistry};
 use khive_storage::note::NoteStatusSelector;
 use serde_json::{json, Map, Value};
 
@@ -91,114 +87,9 @@ fn project_capable_verbs_text() -> String {
     project_capable_verbs().collect::<Vec<_>>().join(", ")
 }
 
-/// One registered project as the server serves it: the validated entry, the
-/// runtime over its store file, and a registry holding the kg pack over that
-/// runtime alone.
-pub struct ProjectInstall {
-    project: RegisteredProject,
-    runtime: Arc<KhiveRuntime>,
-    registry: VerbRegistry,
-}
-
-impl ProjectInstall {
-    /// Pair an entry with the runtime and registry built over its store.
-    pub fn new(
-        project: RegisteredProject,
-        runtime: Arc<KhiveRuntime>,
-        registry: VerbRegistry,
-    ) -> Self {
-        Self {
-            project,
-            runtime,
-            registry,
-        }
-    }
-
-    /// The validated registry entry.
-    pub fn project(&self) -> &RegisteredProject {
-        &self.project
-    }
-
-    /// The runtime over the project's store file.
-    pub fn runtime(&self) -> &Arc<KhiveRuntime> {
-        &self.runtime
-    }
-
-    /// The registry that answers requests naming this project.
-    pub fn registry(&self) -> &VerbRegistry {
-        &self.registry
-    }
-}
-
-/// Every project a server serves, by name.
-#[derive(Default)]
-pub struct ProjectServing {
-    installs: BTreeMap<String, ProjectInstall>,
-    /// Registered projects whose install failed, with the stage that failed.
-    unserved: BTreeMap<String, &'static str>,
-}
-
-impl ProjectServing {
-    /// Index installs by project name. Names are unique because the registry
-    /// rejects duplicates at load.
-    pub fn new(installs: impl IntoIterator<Item = ProjectInstall>) -> Self {
-        Self {
-            installs: installs
-                .into_iter()
-                .map(|install| (install.project.name().to_string(), install))
-                .collect(),
-            unserved: BTreeMap::new(),
-        }
-    }
-
-    /// Record registered projects that are not served, each with the install
-    /// stage that failed, so a request naming one is answered as such.
-    pub fn with_unserved(
-        mut self,
-        unserved: impl IntoIterator<Item = (String, &'static str)>,
-    ) -> Self {
-        self.unserved.extend(unserved);
-        self
-    }
-
-    /// The install stage that failed for a registered project that is not
-    /// served.
-    pub fn unserved_stage(&self, name: &str) -> Option<&'static str> {
-        self.unserved.get(name).copied()
-    }
-
-    /// The install serving `name`, if one is registered.
-    pub fn get(&self, name: &str) -> Option<&ProjectInstall> {
-        self.installs.get(name)
-    }
-
-    /// Registered project names in order.
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.installs.keys().map(String::as_str)
-    }
-
-    /// Number of served projects.
-    pub fn len(&self) -> usize {
-        self.installs.len()
-    }
-
-    /// Whether no project is served.
-    pub fn is_empty(&self) -> bool {
-        self.installs.is_empty()
-    }
-
-    /// The pool of every served project store that is file-backed and
-    /// writable, for the WAL checkpoint task and the session sweep.
-    pub fn checkpoint_pools(&self) -> Vec<Arc<ConnectionPool>> {
-        self.installs
-            .values()
-            .filter_map(|install| {
-                let backend = install.runtime().backend();
-                (backend.is_file_backed() && !backend.is_read_only()).then(|| backend.pool_arc())
-            })
-            .collect()
-    }
-}
+/// The installs live on the main runtime, which the projects pack reads too:
+/// the server builds them at boot and records them there once.
+pub use khive_runtime::{ProjectInstall, ProjectServing};
 
 /// Route a request that names `project` or `projects`.
 ///

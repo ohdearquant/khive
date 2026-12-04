@@ -105,6 +105,7 @@ fn packs() -> Vec<(&'static str, &'static [HandlerDef])> {
         ("knowledge", khive_pack_knowledge::KnowledgePack::HANDLERS),
         ("memory", khive_pack_memory::MemoryPack::HANDLERS),
         ("operation", khive_pack_operation::OperationPack::HANDLERS),
+        ("projects", khive_pack_projects::ProjectsPack::HANDLERS),
         ("schedule", khive_pack_schedule::SchedulePack::HANDLERS),
         ("session", khive_pack_session::SessionPack::HANDLERS),
         ("tool", khive_pack_tool::ToolPack::HANDLERS),
@@ -123,10 +124,11 @@ fn packs() -> Vec<(&'static str, &'static [HandlerDef])> {
 /// each paired with whether this build links it. A deployment that links one
 /// turns it on by configuration, with no rebuild, so its descriptions reach
 /// callers and belong in this scan.
-const PACKS_OUTSIDE_THE_SHIPPED_SET: [(&str, bool); 6] = [
+const PACKS_OUTSIDE_THE_SHIPPED_SET: [(&str, bool); 7] = [
     ("charter", true),
     ("forms", true),
     ("operation", true),
+    ("projects", true),
     ("agent", cfg!(feature = "pack-agent")),
     ("telemetry", cfg!(feature = "pack-telemetry")),
     ("web", cfg!(feature = "pack-web")),
