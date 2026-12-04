@@ -1436,6 +1436,122 @@ async fn a_token_for_the_type_namespace_alone_reads_no_operation() {
     store.frontier(&operation, json!({})).await;
 }
 
+/// The office again, calling with a second namespace it owns named. Such a call reads that
+/// namespace alone: owning the type's namespace too does not make it read (#7238).
+fn office_in(namespace: &'static str) -> Caller {
+    let mut caller = who(PREPARER, Some(namespace), &[TYPES]);
+    caller.identity.owned_namespaces = vec![namespace.to_owned(), TYPES.to_owned()];
+    caller
+}
+
+#[tokio::test]
+async fn a_type_namespace_the_call_does_not_read_is_refused_with_the_way_across() {
+    let store = Store::new();
+    store.defined().await;
+    for (verb, mut params) in [
+        ("operation.open", json!({})),
+        ("operation.resolve", json!({"form": "any-form"})),
+    ] {
+        params["type"] = json!("joint-filing");
+        params["type_namespace"] = json!(TYPES);
+        let refused = store.refused(office_in("office-2"), verb, params).await;
+        assert!(
+            refused.contains("type_namespace_not_visible"),
+            "{verb}: {refused}"
+        );
+        assert!(
+            refused.contains("open its operations with no namespace named"),
+            "{verb}: {refused}"
+        );
+        assert!(!refused.contains("not found"), "{verb}: {refused}");
+    }
+
+    // Without type_namespace the call searched office-2 alone and names no other namespace.
+    let refused = store
+        .refused(
+            office_in("office-2"),
+            "operation.open",
+            json!({"type": "joint-filing"}),
+        )
+        .await;
+    assert!(refused.contains("type_not_found"), "{refused}");
+    assert!(refused.contains("is published in office-2;"), "{refused}");
+    assert!(!refused.contains(TYPES), "{refused}");
+}
+
+#[tokio::test]
+async fn a_type_published_nowhere_is_not_found_naming_the_namespaces_searched() {
+    let store = Store::new();
+    store.defined().await;
+    let refused = store
+        .refused(office(), "operation.open", json!({"type": "no-such-type"}))
+        .await;
+    assert!(refused.contains("type_not_found"), "{refused}");
+    assert!(
+        refused.contains(&format!(
+            "no operation type no-such-type is published in local, {TYPES}, {PREPARER};"
+        )),
+        "{refused}"
+    );
+    let refused = store
+        .refused(
+            office(),
+            "operation.open",
+            json!({"type": "joint-filing", "version": 9}),
+        )
+        .await;
+    assert!(
+        refused.contains("no operation type joint-filing version 9 is published in"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_type_namespace_the_call_reads_opens_as_before() {
+    let store = Store::new();
+    store.defined().await;
+    let opened = store
+        .call(
+            office(),
+            "operation.open",
+            json!({"type": "joint-filing", "type_namespace": TYPES}),
+        )
+        .await;
+    assert!(opened["operation_id"].is_string(), "{opened}");
+}
+
+#[tokio::test]
+async fn a_refusal_names_nothing_held_in_a_namespace_the_call_does_not_read() {
+    let store = Store::new();
+    store.defined().await;
+    let outsider = who("outsider", None, &[]);
+    let refused = store
+        .refused(
+            outsider.clone(),
+            "operation.open",
+            json!({"type": "joint-filing"}),
+        )
+        .await;
+    assert!(refused.contains("type_not_found"), "{refused}");
+    assert!(
+        refused.contains("is published in local, outsider;"),
+        "{refused}"
+    );
+    assert!(!refused.contains(TYPES), "{refused}");
+
+    // The namespace the caller named is echoed back; whether it holds the type is not said.
+    let refused = store
+        .refused(
+            outsider,
+            "operation.open",
+            json!({"type": "joint-filing", "type_namespace": TYPES}),
+        )
+        .await;
+    assert!(refused.contains("type_namespace_not_visible"), "{refused}");
+    assert!(!refused.contains("joint-filing"), "{refused}");
+    assert!(!refused.contains("is published in"), "{refused}");
+}
+
 #[tokio::test]
 async fn the_namespace_holding_the_type_opens_and_records_nothing() {
     let store = Store::new();
