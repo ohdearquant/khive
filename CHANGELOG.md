@@ -64,6 +64,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Its slots are the operation's bindings as held now, one per distinct slot name, identity kind,
   role and qualifier, and every one repeats; the relation rung places nothing there and no
   decision is read. An operation opened with a type is refused as `operation_typed`.
+- `operation.export_records` returns the operations of the caller's namespace, or those named by
+  `ids` or of one `type`, with every record, as one `khive.operation.records.v1` document, and
+  `operation.import_records` writes such a document into the caller's namespace in one transaction.
+  An import checks each record's digest against its payload and refuses, writing nothing, a
+  changed payload, a sequence gap, a definition the store does not publish under the same digest,
+  an operation already present, and a document over 10,000 records or 4 MiB of payload.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the

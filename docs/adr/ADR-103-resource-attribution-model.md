@@ -951,7 +951,7 @@ only cannot pass unnoticed.
 - knowledge: `knowledge.get`, `knowledge.list`, `knowledge.export`, `knowledge.stats`, `knowledge.fold`,
   `knowledge.topic`;
 - moodboard: `moodboard.model`, `moodboard.search`, `moodboard.preference`;
-- operation: `operation.frontier`, `operation.check`, `operation.resolve`;
+- operation: `operation.frontier`, `operation.check`, `operation.resolve`, `operation.export_records`;
 - schedule: `schedule.agenda`;
 - session: `session.list`, `session.resume`, `session.export`, `session.search`, `session.stats`;
 - tool: `tool.suggest`, `tool.describe`, `tool.list`, `tool.requests`, `tool.policies`.

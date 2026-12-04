@@ -1,0 +1,639 @@
+//! operation.export_records and operation.import_records (ADR-222 A10.5): operations carried
+//! out of one store and into another as one records document, the refusals that write nothing,
+//! and the digest each record carries checked against the one operation.record computes.
+
+use std::sync::{Arc, Mutex};
+
+use khive_pack_operation::OperationPack;
+use khive_runtime::{
+    AllowAllGate, Gate, GateDecision, GateError, GateRequest, KhiveRuntime, PackRegistry,
+    RequestIdentity, RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
+};
+use khive_types::Pack;
+use serde_json::{json, Map, Value};
+
+use khive_pack_forms as _;
+use khive_pack_kg as _;
+
+const TYPES: &str = "permit-types";
+const OFFICE: &str = "local";
+const D1: &str = "2030-01-01T09:00:00.000000Z";
+const D2: &str = "2030-01-02T09:00:00.000000Z";
+const D3: &str = "2030-01-03T09:00:00.000000Z";
+const LATER: &str = "2100-01-01T00:00:00.000000Z";
+
+/// The verb and actor of every request the gate is asked about, which are those of the audit
+/// event the dispatch leaves.
+#[derive(Debug, Default)]
+struct Seen {
+    requests: Mutex<Vec<(String, String)>>,
+}
+
+impl Gate for Seen {
+    fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+        self.requests
+            .lock()
+            .expect("seen requests")
+            .push((request.verb.clone(), request.actor.id.clone()));
+        AllowAllGate.check(request)
+    }
+}
+
+struct Store {
+    registry: VerbRegistry,
+    _runtime: KhiveRuntime,
+    seen: Arc<Seen>,
+}
+
+impl Store {
+    fn new() -> Self {
+        let packs = vec![
+            "kg".to_owned(),
+            "forms".to_owned(),
+            OperationPack::NAME.to_owned(),
+        ];
+        let runtime = KhiveRuntime::new(RuntimeConfig {
+            db_path: None,
+            packs: packs.clone(),
+            actor_id: Some("clerk".to_owned()),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .expect("in-memory runtime");
+        let seen = Arc::new(Seen::default());
+        let mut builder = VerbRegistryBuilder::new();
+        builder.with_actor_id(Some("clerk".to_owned()));
+        builder.with_gate(seen.clone());
+        PackRegistry::register_packs(&packs, runtime.clone(), &mut builder).expect("packs");
+        let registry = builder.build().expect("registry");
+        registry
+            .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+            .expect("schema");
+        runtime.install_edge_rules(registry.all_edge_rules());
+        Self {
+            registry,
+            _runtime: runtime,
+            seen,
+        }
+    }
+
+    async fn as_actor(
+        &self,
+        namespace: &str,
+        actor: &str,
+        verb: &str,
+        params: Value,
+    ) -> Result<Value, RuntimeError> {
+        let identity = RequestIdentity {
+            namespace: namespace.to_owned(),
+            actor_id: Some(actor.to_owned()),
+            visible_namespaces: vec![TYPES.to_owned()],
+            ..Default::default()
+        };
+        self.registry
+            .dispatch_with_identity(verb, params, Some(identity))
+            .await
+    }
+
+    async fn call(&self, verb: &str, params: Value) -> Value {
+        self.as_actor(OFFICE, "clerk", verb, params.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{verb} {params}: {e}"))
+    }
+
+    async fn refused(&self, verb: &str, params: Value) -> String {
+        self.as_actor(OFFICE, "clerk", verb, params)
+            .await
+            .expect_err("refused")
+            .to_string()
+    }
+
+    /// A permit whose office reviews it, stamps and seals it (two steps of one act type) and
+    /// issues it once all three are done.
+    async fn define(&self) {
+        self.as_actor(
+            TYPES,
+            "author",
+            "operation.define",
+            json!({"namespace": TYPES, "document": {"operation_types": [{
+                "id": "permit", "version": 1,
+                "slots": [{"name": "office"}, {"name": "registry"}],
+                "steps": [
+                    {"name": "review", "by": "office", "act": "review"},
+                    {"name": "stamp", "by": "office", "act": "stamp"},
+                    {"name": "seal", "by": "office", "act": "stamp"},
+                    {"name": "issue", "by": "office", "act": "issue",
+                        "after": ["review", "stamp", "seal"], "outcome": true}
+                ]
+            }]}}),
+        )
+        .await
+        .expect("define");
+    }
+
+    async fn open(&self, params: Value) -> String {
+        self.call("operation.open", params).await["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_owned()
+    }
+
+    async fn record(&self, operation: &str, items: Value) -> Value {
+        self.call(
+            "operation.record",
+            json!({"operation": operation, "items": items}),
+        )
+        .await
+    }
+
+    /// Every operation of the office namespace, as a records document.
+    async fn held(&self) -> Value {
+        self.call("operation.export_records", json!({})).await
+    }
+
+    async fn import(&self, document: &Value) -> Result<Value, RuntimeError> {
+        self.as_actor(
+            OFFICE,
+            "clerk",
+            "operation.import_records",
+            json!({"document": document}),
+        )
+        .await
+    }
+
+    async fn frontier(&self, operation: &str, as_of: &str) -> Value {
+        self.call(
+            "operation.frontier",
+            json!({"operation": operation, "as_of": as_of}),
+        )
+        .await
+    }
+}
+
+/// A parent permit and a child permit whose records hold every shape the digest covers
+/// differently: bindings and a fact recorded with no stated time, an act by step and an act by
+/// act type recorded at a stated time, and a fact carrying a change.
+async fn office_store() -> (Store, String, String) {
+    let store = Store::new();
+    store.define().await;
+    let bindings = json!({
+        "office": {"kind": "party", "key": "clerk-1"},
+        "registry": {"kind": "party", "key": "registrar-1"}
+    });
+    let parent = store
+        .open(json!({"type": "permit", "bindings": bindings}))
+        .await;
+    let child = store
+        .open(json!({"type": "permit", "bindings": bindings, "parent": parent}))
+        .await;
+    store
+        .record(
+            &child,
+            json!([{"kind": "act", "key": "review-1", "step": "review", "observed_at": D1}]),
+        )
+        .await;
+    store
+        .record(
+            &child,
+            json!([{"kind": "fact", "key": "town", "field": "town", "value": "Hillside", "change": "change-1"}]),
+        )
+        .await;
+    let stamped = store
+        .record(
+            &child,
+            json!([{"kind": "act", "key": "stamp-1", "act_type": "stamp", "by": "office", "observed_at": D2}]),
+        )
+        .await;
+    assert_eq!(
+        stamped["recorded"][0]["steps"],
+        json!(["stamp", "seal"]),
+        "{stamped}"
+    );
+    (store, parent, child)
+}
+
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for key in keys {
+                out.insert(key.clone(), sorted(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The digest of a record's payload as submitted (an act given by act type without the steps
+/// it was placed on) with the given observed time.
+fn digest_of(payload: &Value, observed: Value) -> String {
+    let mut submitted = payload.clone();
+    if submitted.get("placed").is_some() {
+        submitted.as_object_mut().expect("payload").remove("steps");
+    }
+    let envelope = json!({"payload": submitted, "observed_at_us": observed});
+    let bytes = serde_json::to_string(&sorted(&envelope)).expect("envelope");
+    format!("blake3:{}", blake3::hash(bytes.as_bytes()).to_hex())
+}
+
+/// Whether the record's item stated its observed time: its digest is the stated-time envelope.
+/// A digest that is neither envelope fails the test.
+fn stated(record: &Value) -> bool {
+    let held = record["payload_digest"].as_str().expect("digest");
+    if held == digest_of(&record["payload"], record["observed_at_us"].clone()) {
+        return true;
+    }
+    assert_eq!(
+        held,
+        digest_of(&record["payload"], Value::Null),
+        "neither envelope: {record}"
+    );
+    false
+}
+
+/// A record turned back into the item operation.record took: its kind and fields, its caller
+/// key as key, an act given by act type with its act type and slot at the top and no steps, and
+/// observed_at only when the item stated it.
+fn to_item(record: &Value) -> Value {
+    let mut item = record["payload"].as_object().expect("payload").clone();
+    if let Some(Value::Object(placed)) = item.remove("placed") {
+        item.remove("steps");
+        item.extend(placed);
+    }
+    item.insert("key".to_owned(), record["caller_key"].clone());
+    if stated(record) {
+        let micros = record["observed_at_us"].as_i64().expect("observed");
+        let time = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(micros)
+            .expect("time")
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        item.insert("observed_at".to_owned(), json!(time));
+    }
+    Value::Object(item)
+}
+
+fn records_of<'a>(document: &'a Value, operation: &str) -> &'a Vec<Value> {
+    document["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .find(|entry| entry["operation_id"] == operation)
+        .and_then(|entry| entry["records"].as_array())
+        .expect("the operation's records")
+}
+
+fn by_key<'a>(records: &'a [Value], key: &str) -> &'a Value {
+    records
+        .iter()
+        .find(|record| record["caller_key"] == key)
+        .unwrap_or_else(|| panic!("no record {key}"))
+}
+
+/// A frontier with what names the operation itself, and its parent, taken out.
+fn frontier_body(mut frontier: Value) -> Value {
+    let fields = frontier.as_object_mut().expect("frontier");
+    for name in ["operation_id", "opened_at", "recorded_at", "parent"] {
+        fields.remove(name);
+    }
+    frontier
+}
+
+/// Changes one character of the first text in a payload other than its kind.
+fn change_one_byte(value: &mut Value, top: bool) -> bool {
+    match value {
+        Value::String(text) => {
+            let last = text.pop().expect("non-empty text");
+            text.push(if last == 'z' { 'y' } else { 'z' });
+            true
+        }
+        Value::Object(fields) => fields
+            .iter_mut()
+            .filter(|(name, _)| !(top && name.as_str() == "kind"))
+            .any(|(_, field)| change_one_byte(field, false)),
+        Value::Array(items) => items.iter_mut().any(|item| change_one_byte(item, false)),
+        _ => false,
+    }
+}
+
+/// Section 4.9 row 15 without the bundle (12a): a second store that publishes the same type
+/// imports the document, exports it again equal, and gives equal frontiers; a second import is
+/// refused and writes nothing.
+#[tokio::test]
+async fn a_records_document_imports_into_a_second_store_and_exports_again_equal() {
+    let (a, parent, child) = office_store().await;
+    let document = a.held().await;
+    assert_eq!(document["format"], "khive.operation.records.v1");
+    let operations = document["operations"].as_array().expect("operations");
+    assert_eq!(operations.len(), 2, "{document}");
+    assert_eq!(operations[0]["operation_id"], parent.as_str());
+    assert_eq!(operations[1]["parent_operation_id"], parent.as_str());
+    assert_eq!(operations[1]["definition"]["id"], "permit");
+    assert!(operations[1]["recorded_at_us"].is_i64(), "{document}");
+
+    // The five shapes are present, and the digest tells a stated time from an unstated one.
+    let records = records_of(&document, &child);
+    let binding = by_key(records, "open:office:0");
+    let review = by_key(records, "review-1");
+    let town = by_key(records, "town");
+    let stamp = by_key(records, "stamp-1");
+    assert_eq!(review["payload"]["step"], "review");
+    assert_eq!(stamp["payload"]["placed"]["act_type"], "stamp");
+    assert_eq!(stamp["payload"]["steps"], json!(["stamp", "seal"]));
+    assert_eq!(town["payload"]["change"], "change-1");
+    assert_eq!(town["recorded_by"], "clerk");
+    assert!(stated(review) && stated(stamp));
+    assert!(!stated(binding) && !stated(town));
+
+    let b = Store::new();
+    b.define().await;
+    let imported = b.import(&document).await.expect("import");
+    assert_eq!(imported["operations"], json!([parent, child]));
+    assert_eq!(imported["records"], 2 + 5);
+    assert_eq!(b.held().await, document);
+    for as_of in [D1, D2, D3, LATER] {
+        assert_eq!(
+            a.frontier(&child, as_of).await,
+            b.frontier(&child, as_of).await,
+            "{as_of}"
+        );
+    }
+
+    let again = b.import(&document).await.expect_err("present").to_string();
+    assert!(again.contains("operation_present"), "{again}");
+    assert!(again.contains(&parent), "{again}");
+    assert_eq!(b.held().await, document);
+}
+
+/// Every record of the document turned into an item is taken by operation.record as the same
+/// item: a third store computes the digest the document carries, gives the same frontier on the
+/// observed basis, and replays each item. A one-byte change to the payload of any record fails
+/// the import with record_integrity, and the unchanged document then imports.
+#[tokio::test]
+async fn each_record_is_the_item_record_took_and_a_changed_byte_fails_the_import() {
+    let (a, _parent, child) = office_store().await;
+    let document = a.held().await;
+    let records = records_of(&document, &child).clone();
+
+    let c = Store::new();
+    c.define().await;
+    let replica = c.open(json!({"type": "permit"})).await;
+    let items: Vec<Value> = records.iter().map(to_item).collect();
+    for item in &items {
+        let recorded = c.record(&replica, json!([item])).await;
+        assert_eq!(recorded["recorded"][0]["replayed"], false, "{recorded}");
+    }
+    let copied = c.held().await;
+    let copied = records_of(&copied, &replica);
+    assert_eq!(copied.len(), records.len());
+    for (original, copy) in records.iter().zip(copied) {
+        assert_eq!(copy["caller_key"], original["caller_key"]);
+        assert_eq!(copy["payload"], original["payload"], "{original}");
+        assert_eq!(
+            copy["payload_digest"], original["payload_digest"],
+            "{original}"
+        );
+    }
+    for item in &items {
+        let replay = c.record(&replica, json!([item])).await;
+        assert_eq!(replay["recorded"][0]["replayed"], true, "{replay}");
+    }
+    for as_of in [D1, D2, D3, LATER] {
+        assert_eq!(
+            frontier_body(a.frontier(&child, as_of).await),
+            frontier_body(c.frontier(&replica, as_of).await),
+            "{as_of}"
+        );
+    }
+
+    let d = Store::new();
+    d.define().await;
+    let position = document["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .position(|entry| entry["operation_id"] == child.as_str())
+        .expect("child");
+    for index in 0..records.len() {
+        let mut changed = document.clone();
+        let payload = &mut changed["operations"][position]["records"][index]["payload"];
+        assert!(change_one_byte(payload, true), "{payload}");
+        let refused = d.import(&changed).await.expect_err("changed").to_string();
+        assert!(refused.contains("record_integrity"), "{refused}");
+        assert!(
+            refused.contains(&format!("operation {child}, record {}", index + 1)),
+            "{refused}"
+        );
+    }
+    assert_eq!(d.held().await["operations"], json!([]));
+    d.import(&document).await.expect("the unchanged document");
+    assert_eq!(d.held().await, document);
+}
+
+/// Each refusal names its code and writes nothing.
+#[tokio::test]
+async fn an_import_refused_writes_nothing() {
+    let (a, parent, child) = office_store().await;
+    let document = a.held().await;
+    let position = |id: &str| {
+        document["operations"]
+            .as_array()
+            .expect("operations")
+            .iter()
+            .position(|entry| entry["operation_id"] == id)
+            .expect("operation")
+    };
+    let (p, c) = (position(&parent), position(&child));
+
+    let undefined = Store::new();
+    let refused = undefined.import(&document).await.expect_err("missing");
+    assert!(
+        refused.to_string().contains("definition_missing"),
+        "{refused}"
+    );
+    assert_eq!(undefined.held().await["operations"], json!([]));
+
+    let store = Store::new();
+    store.define().await;
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut mismatch = document.clone();
+    mismatch["operations"][c]["definition"]["digest"] = json!(format!("blake3:{}", "0".repeat(64)));
+    cases.push(("definition_mismatch", mismatch));
+    let orphan = json!({"format": document["format"], "operations": [document["operations"][c]]});
+    cases.push(("unknown_parent", orphan));
+    let mut gap = document.clone();
+    gap["operations"][c]["records"]
+        .as_array_mut()
+        .expect("records")
+        .remove(1);
+    cases.push(("record_integrity", gap));
+    let mut later = document.clone();
+    later["operations"][c]["records"][2]["supersedes_sequence"] = json!(3);
+    cases.push(("record_integrity", later));
+    let mut repeated_key = document.clone();
+    let first_key = repeated_key["operations"][p]["records"][0]["caller_key"].clone();
+    repeated_key["operations"][p]["records"][1]["caller_key"] = first_key;
+    cases.push(("record_integrity", repeated_key));
+    let mut kind = document.clone();
+    kind["operations"][c]["records"][2]["kind"] = json!("fact");
+    cases.push(("record_integrity", kind));
+    let mut decisions = document.clone();
+    decisions["decisions"] = json!([]);
+    cases.push(("invalid_document", decisions));
+    let mut operation_key = document.clone();
+    operation_key["operations"][p]["sources"] = json!([]);
+    cases.push(("invalid_document", operation_key));
+    let mut record_key = document.clone();
+    record_key["operations"][c]["records"][0]["approved_by"] = json!("x");
+    cases.push(("invalid_document", record_key));
+    let mut format = document.clone();
+    format["format"] = json!("khive.operation.records.v2");
+    cases.push(("invalid_document", format));
+    let twice = json!({"format": document["format"], "operations": [document["operations"][p], document["operations"][p]]});
+    cases.push(("invalid_document", twice));
+    let too_many: Vec<Value> = (0..10_001).map(|_| json!({})).collect();
+    let mut large = document.clone();
+    large["operations"][p]["records"] = json!(too_many);
+    cases.push(("import_too_large", large));
+
+    for (code, case) in cases {
+        let refused = store.import(&case).await.expect_err(code).to_string();
+        assert!(refused.contains(code), "{code}: {refused}");
+        assert_eq!(store.held().await["operations"], json!([]), "{code}");
+    }
+    store
+        .import(&document)
+        .await
+        .expect("the unchanged document");
+    assert_eq!(store.held().await, document);
+}
+
+/// A token for the type namespace reaches no operation through either verb; the office's token
+/// exports the operations and the office of a second store imports them. The import's audit event names the
+/// importing actor, and the rows keep the document's actors.
+#[tokio::test]
+async fn a_type_namespace_token_reaches_no_operation_and_an_import_is_the_importers() {
+    let (a, parent, child) = office_store().await;
+    let document = a
+        .call("operation.export_records", json!({"ids": [child, parent]}))
+        .await;
+    assert_eq!(document, a.held().await, "ids are ordered by open time");
+
+    // A call that names the type namespace writes there and reads that namespace alone.
+    let types = |verb: &'static str, mut params: Value| {
+        params["namespace"] = json!(TYPES);
+        let a = &a;
+        async move { a.as_actor(TYPES, "author", verb, params).await }
+    };
+    for params in [json!({}), json!({"type": "permit"})] {
+        let refused = types("operation.export_records", params)
+            .await
+            .expect_err("type token");
+        assert!(
+            refused.to_string().contains("instance_in_type_namespace"),
+            "{refused}"
+        );
+    }
+    let refused = types("operation.export_records", json!({"ids": [child]}))
+        .await
+        .expect_err("not readable");
+    assert!(matches!(refused, RuntimeError::NotFound(_)), "{refused}");
+    assert_eq!(refused.to_string().matches(OFFICE).count(), 0, "{refused}");
+
+    let b = Store::new();
+    b.define().await;
+    let refused = b
+        .as_actor(
+            TYPES,
+            "author",
+            "operation.import_records",
+            json!({"document": document, "namespace": TYPES}),
+        )
+        .await
+        .expect_err("type namespace");
+    assert_eq!(b.held().await["operations"], json!([]));
+    assert!(
+        refused.to_string().contains("instance_in_type_namespace"),
+        "{refused}"
+    );
+    b.seen.requests.lock().expect("seen").clear();
+    let imported = b
+        .as_actor(
+            OFFICE,
+            "importer",
+            "operation.import_records",
+            json!({"document": document}),
+        )
+        .await
+        .expect("a second office imports");
+    assert_eq!(imported["operations"], json!([parent, child]));
+    let seen = b.seen.requests.lock().expect("seen").clone();
+    assert_eq!(
+        seen,
+        vec![("operation.import_records".to_owned(), "importer".to_owned())]
+    );
+    let exported = b.held().await;
+    assert_eq!(exported, document);
+    assert_eq!(exported["operations"][1]["opened_by"], "clerk");
+    assert_eq!(records_of(&exported, &child)[0]["recorded_by"], "clerk");
+}
+
+/// An operation opened with no type exports with a null definition and imports into a store
+/// that publishes nothing.
+#[tokio::test]
+async fn an_untyped_operation_travels_with_no_definition() {
+    let a = Store::new();
+    let untyped = a.open(json!({})).await;
+    a.record(
+        &untyped,
+        json!([{"kind": "fact", "key": "note", "field": "note", "value": {"text": "filed"}, "observed_at": D1}]),
+    )
+    .await;
+    let document = a.held().await;
+    assert_eq!(document["operations"][0]["definition"], Value::Null);
+    let b = Store::new();
+    b.import(&document).await.expect("import");
+    assert_eq!(b.held().await, document);
+}
+
+/// export_records takes ids or type, not both; an unknown id is not found; a document over the
+/// payload bound is refused naming its counts, and a smaller one passes.
+#[tokio::test]
+async fn an_export_is_bounded_and_names_its_operations_one_way() {
+    let (a, parent, child) = office_store().await;
+    let both = a
+        .refused(
+            "operation.export_records",
+            json!({"ids": [parent], "type": "permit"}),
+        )
+        .await;
+    assert!(both.contains("not given together"), "{both}");
+    let unknown = a
+        .as_actor(
+            OFFICE,
+            "clerk",
+            "operation.export_records",
+            json!({"ids": ["no-such"]}),
+        )
+        .await
+        .expect_err("unknown");
+    assert!(matches!(unknown, RuntimeError::NotFound(_)), "{unknown}");
+    let by_type = a
+        .call("operation.export_records", json!({"type": "permit"}))
+        .await;
+    assert_eq!(by_type, a.held().await);
+
+    let text = "x".repeat(8000);
+    let facts: Vec<Value> = (0..560)
+        .map(|index| json!({"kind": "fact", "key": format!("page-{index}"), "field": "page", "value": text}))
+        .collect();
+    a.record(&child, json!(facts)).await;
+    let refused = a.refused("operation.export_records", json!({})).await;
+    assert!(refused.contains("export_too_large"), "{refused}");
+    assert!(refused.contains("567 records"), "{refused}");
+    let small = a
+        .call("operation.export_records", json!({"ids": [parent]}))
+        .await;
+    assert_eq!(small["operations"].as_array().expect("operations").len(), 1);
+}
