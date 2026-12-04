@@ -432,9 +432,14 @@ pub(super) async fn build_server_from_prepared(
         } else {
             None
         };
+        let projects = super::project_serving_for(&khive_cfg, &runtime);
         let server = KhiveMcpServer::new_with_mounts_and_config(runtime, Some(&khive_cfg))
             .await
             .map(|s| {
+                let s = match projects {
+                    Some(projects) => s.with_projects(projects),
+                    None => s,
+                };
                 s.with_default_output_format(fmt)
                     .with_catalog_verbosity(args.catalog_verbosity)
                     .with_bridge_read_only(bridge_read_only)
@@ -1027,6 +1032,7 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
     let secondary_pools = secondary_file_backed_pools(&multi);
     let fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
     let default_runtime = multi.default_runtime.clone();
+    let projects = super::project_serving_for(khive_cfg, &default_runtime);
 
     let server = KhiveMcpServer::from_registry_with_meta(
         multi.registry,
@@ -1048,6 +1054,10 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
 
     let server = match coordinator {
         Some(c) => server.with_coordinator(c),
+        None => server,
+    };
+    let server = match projects {
+        Some(projects) => server.with_projects(projects),
         None => server,
     };
 

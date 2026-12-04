@@ -215,6 +215,19 @@ impl DispatchFailure {
         }
     }
 
+    /// A request the selector refuses before any registry sees it, shaped as
+    /// the registry shapes an `InvalidInput` refusal.
+    pub(super) fn invalid_params(tool: &str, message: impl Into<String>) -> Self {
+        Self {
+            entry: khive_runtime::failure_entry_parts(khive_runtime::FailureEntrySource::Runtime {
+                error: RuntimeError::InvalidInput(message.into()),
+                boundary: DomainDisposition::NotCommitted,
+            })
+            .into_entry(tool),
+            reason: None,
+        }
+    }
+
     pub(super) fn into_entry(mut self) -> Value {
         if let Some(reason) = self.reason {
             self.entry["reason"] = json!(reason.as_str());

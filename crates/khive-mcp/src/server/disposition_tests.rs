@@ -1239,6 +1239,11 @@ const EXTERNAL_ERROR_MODULES: &[(&str, &str, &str)] = &[
     ),
     (
         "khive-mcp/src/server.rs",
+        "project_selector",
+        "khive-mcp/src/server/project_selector.rs",
+    ),
+    (
+        "khive-mcp/src/server.rs",
         "rendering",
         "khive-mcp/src/server/rendering.rs",
     ),

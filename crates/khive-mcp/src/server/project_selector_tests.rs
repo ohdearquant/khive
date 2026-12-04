@@ -1,0 +1,443 @@
+//! The `project` selector (ADR-226 Decision 3): read parity and store
+//! separation (arm 3), the closed verb list (arm 9), each with its control,
+//! and the maintainer, key and fusion rules.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use khive_runtime::{KhiveRuntime, Namespace, ProjectConfig, ProjectRegistry, RuntimeConfig};
+use serde_json::{json, Map, Value};
+
+use super::{
+    fuse_by_rank, is_project_capable, refuse_pack_owned_keys, stamp_changeset, ProjectInstall,
+    ProjectServing,
+};
+use crate::server::KhiveMcpServer;
+use crate::tools::request::RequestParams;
+
+const MAINTAINER: &str = "maintainer";
+const LIST_REFUSAL: &str = "the verbs that take project are";
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+    main: KhiveRuntime,
+}
+
+fn fixture(actor: &str) -> Fixture {
+    // SAFETY: the claimed-file observer is installed before this test opens
+    // any store, as in the other claimed-store tests of this crate.
+    unsafe { khive_db::pool::initialize_claimed_file_observer().unwrap() };
+    let directory = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(directory.path()).unwrap();
+    let root = base.join("projects");
+    let locks = base.join("locks");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&locks).unwrap();
+    let main = KhiveRuntime::new(RuntimeConfig {
+        db_path: Some(base.join("main.db")),
+        default_namespace: Namespace::parse("test").unwrap(),
+        embedding_model: None,
+        additional_embedding_models: vec![],
+        packs: vec!["kg".into()],
+        actor_id: Some(actor.to_string()),
+        volume_lock_dir: Some(locks),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    Fixture {
+        _directory: directory,
+        root,
+        main,
+    }
+}
+
+fn entry(name: &str, root: &Path) -> ProjectConfig {
+    ProjectConfig {
+        name: Some(name.to_string()),
+        path: Some(root.join(format!("{name}.db")).display().to_string()),
+        repo: Some(format!("owner/{name}")),
+        visibility: Some("private".to_string()),
+        canonical_repo: Some(format!("/srv/mirrors/{name}.git")),
+        default_ref: Some("refs/remotes/origin/main".to_string()),
+        maintainers: Some(vec![MAINTAINER.to_string()]),
+        embed: Some(false),
+        ..ProjectConfig::default()
+    }
+}
+
+fn registry(fixture: &Fixture, names: &[&str]) -> ProjectRegistry {
+    let entries: Vec<ProjectConfig> = names
+        .iter()
+        .map(|name| entry(name, &fixture.root))
+        .collect();
+    let registry = ProjectRegistry::load_for_runtime(
+        &fixture.main,
+        Some(fixture.root.to_str().unwrap()),
+        &entries,
+    );
+    assert_eq!(
+        registry.len(),
+        names.len(),
+        "every fixture project registers"
+    );
+    registry
+}
+
+fn serving(fixture: &Fixture, names: &[&str]) -> Arc<ProjectServing> {
+    let installs: Vec<ProjectInstall> = registry(fixture, names)
+        .iter()
+        .map(|project| crate::serve::project_install(project.clone(), &fixture.main).unwrap())
+        .collect();
+    Arc::new(ProjectServing::new(installs))
+}
+
+fn server(fixture: &Fixture, serving: Arc<ProjectServing>) -> KhiveMcpServer {
+    KhiveMcpServer::new(fixture.main.clone())
+        .unwrap()
+        .with_projects(serving)
+}
+
+async fn request(server: &KhiveMcpServer, ops: &str) -> Value {
+    let raw = server
+        .dispatch_request_local(RequestParams {
+            plan: None,
+            ops: ops.into(),
+            presentation: Some("verbose".into()),
+            presentation_per_op: None,
+            save_to: None,
+            format: Some("json".into()),
+            format_per_op: None,
+            request_id: None,
+        })
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    body["results"][0].clone()
+}
+
+async fn create_concept(server: &KhiveMcpServer, name: &str, project: Option<&str>) -> String {
+    let selector = project
+        .map(|project| format!(", project=\"{project}\""))
+        .unwrap_or_default();
+    let created = request(
+        server,
+        &format!(r#"create(kind="entity", entity_kind="concept", name="{name}"{selector})"#),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    created["result"]["id"].as_str().unwrap().to_string()
+}
+
+fn hit_ids(answer: &Value) -> Vec<String> {
+    answer["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("search answered with a list: {answer}"))
+        .iter()
+        .map(|hit| hit["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn record_keys(record: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = record
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| key.as_str() != "properties")
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn refused_with(answer: &Value, text: &str) -> bool {
+    answer["ok"] == false && answer.to_string().contains(text)
+}
+
+#[tokio::test]
+async fn a_project_read_answers_from_the_project_store_as_main_answers_from_main() {
+    let fixture = fixture(MAINTAINER);
+    let server = server(&fixture, serving(&fixture, &["alpha"]));
+    let in_project = create_concept(&server, "Gamma Lattice", Some("alpha")).await;
+    let in_main = create_concept(&server, "Gamma Lattice", None).await;
+
+    let project_get = request(
+        &server,
+        &format!(r#"get(id="{in_project}", project="alpha")"#),
+    )
+    .await;
+    let main_get = request(&server, &format!(r#"get(id="{in_main}")"#)).await;
+    assert_eq!(project_get["ok"], true, "{project_get}");
+    assert_eq!(main_get["ok"], true, "{main_get}");
+    assert_eq!(
+        record_keys(&project_get["result"]),
+        record_keys(&main_get["result"]),
+        "a project read returns the record shape a main read returns"
+    );
+    assert_eq!(project_get["result"]["properties"]["layer"], "curated");
+
+    let main_asked_for_project_row = request(&server, &format!(r#"get(id="{in_project}")"#)).await;
+    assert_eq!(
+        main_asked_for_project_row["ok"], false,
+        "{main_asked_for_project_row}"
+    );
+    let project_asked_for_main_row =
+        request(&server, &format!(r#"get(id="{in_main}", project="alpha")"#)).await;
+    assert_eq!(
+        project_asked_for_main_row["ok"], false,
+        "{project_asked_for_main_row}"
+    );
+
+    let project_search = request(
+        &server,
+        r#"search(query="Gamma Lattice", kind="entity", project="alpha")"#,
+    )
+    .await;
+    let main_search = request(&server, r#"search(query="Gamma Lattice", kind="entity")"#).await;
+    assert_eq!(hit_ids(&project_search), vec![in_project]);
+    assert_eq!(hit_ids(&main_search), vec![in_main]);
+}
+
+/// Control for arm 3: an install built over the main runtime writes the main
+/// store, so the separation assertion above fails against it.
+#[tokio::test]
+async fn control_an_install_over_the_main_runtime_writes_the_main_store() {
+    let fixture = fixture(MAINTAINER);
+    let project = registry(&fixture, &["alpha"])
+        .iter()
+        .next()
+        .unwrap()
+        .clone();
+    let over_main = ProjectInstall::new(
+        project,
+        Arc::new(fixture.main.clone()),
+        crate::serve::kg_registry_over(&fixture.main).unwrap(),
+    );
+    let server = server(&fixture, Arc::new(ProjectServing::new([over_main])));
+    let in_project = create_concept(&server, "Gamma Lattice", Some("alpha")).await;
+    let main_get = request(&server, &format!(r#"get(id="{in_project}")"#)).await;
+    assert_eq!(main_get["ok"], true, "{main_get}");
+}
+
+fn unlisted_kg_verbs(fixture: &Fixture) -> Vec<&'static str> {
+    let registry = crate::serve::kg_registry_over(&fixture.main).unwrap();
+    let verbs: Vec<&'static str> = registry
+        .pack_verbs("kg")
+        .unwrap()
+        .iter()
+        .map(|handler| handler.name)
+        .filter(|name| !is_project_capable(name))
+        .collect();
+    assert!(!verbs.is_empty(), "the kg table has verbs outside the list");
+    verbs
+}
+
+#[tokio::test]
+async fn project_on_every_unlisted_kg_verb_is_refused_naming_the_list() {
+    let fixture = fixture(MAINTAINER);
+    let server = server(&fixture, serving(&fixture, &["alpha"]));
+    let mut answered = Vec::new();
+    for verb in unlisted_kg_verbs(&fixture) {
+        let answer = request(&server, &format!(r#"{verb}(project="alpha")"#)).await;
+        if !refused_with(&answer, LIST_REFUSAL) {
+            answered.push(format!("{verb}: {answer}"));
+        }
+    }
+    assert!(
+        answered.is_empty(),
+        "unlisted verbs not refused: {answered:#?}"
+    );
+
+    let projects_on_get = request(
+        &server,
+        r#"get(id="00000000-0000-0000-0000-000000000000", projects=["alpha", "beta"])"#,
+    )
+    .await;
+    assert!(
+        refused_with(&projects_on_get, "projects is taken by search alone"),
+        "{projects_on_get}"
+    );
+}
+
+/// Control for arm 9: the same walk sent past the selector, straight to the
+/// registry, finds verbs that do not refuse naming the list.
+#[tokio::test]
+async fn control_the_walk_past_the_selector_finds_unrefused_verbs() {
+    let fixture = fixture(MAINTAINER);
+    let registry = crate::serve::kg_registry_over(&fixture.main).unwrap();
+    let mut answered = Vec::new();
+    for verb in unlisted_kg_verbs(&fixture) {
+        let outcome = registry
+            .dispatch_with_disposition(verb, json!({"project": "alpha"}), None)
+            .await;
+        if !format!("{outcome:?}").contains(LIST_REFUSAL) {
+            answered.push(verb);
+        }
+    }
+    assert!(!answered.is_empty());
+}
+
+#[tokio::test]
+async fn an_actor_outside_maintainers_is_refused() {
+    let fixture = fixture("outsider");
+    let server = server(&fixture, serving(&fixture, &["alpha"]));
+    for ops in [
+        r#"search(query="anything", project="alpha")"#,
+        r#"create(kind="entity", entity_kind="concept", name="x", project="alpha")"#,
+    ] {
+        let answer = request(&server, ops).await;
+        assert!(
+            refused_with(&answer, "does not hold the maintainer role"),
+            "{ops}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_projects_and_pack_owned_keys_are_refused() {
+    let fixture = fixture(MAINTAINER);
+    let server = server(&fixture, serving(&fixture, &["alpha"]));
+    let unknown = request(&server, r#"search(query="x", project="nope")"#).await;
+    assert!(refused_with(&unknown, "unknown project"), "{unknown}");
+    for key in ["layer", "inbox_state"] {
+        let answer = request(
+            &server,
+            &format!(
+                r#"create(kind="entity", entity_kind="concept", name="x", properties={{"{key}": "inbox"}}, project="alpha")"#
+            ),
+        )
+        .await;
+        assert!(
+            refused_with(&answer, "is written by the projects pack"),
+            "{key}: {answer}"
+        );
+    }
+    let attached = request(
+        &server,
+        r#"create(kind="entity", entity_kind="concept", name="x", attachment={"role": "r"}, project="alpha")"#,
+    )
+    .await;
+    assert!(
+        refused_with(&attached, "a project store holds no attachments"),
+        "{attached}"
+    );
+}
+
+#[tokio::test]
+async fn search_over_projects_fuses_by_rank_and_names_each_hit_project() {
+    let fixture = fixture(MAINTAINER);
+    let server = server(&fixture, serving(&fixture, &["alpha", "beta"]));
+    let in_alpha = create_concept(&server, "Shared Lattice", Some("alpha")).await;
+    let in_beta = create_concept(&server, "Shared Lattice", Some("beta")).await;
+
+    let fused = request(
+        &server,
+        r#"search(query="Shared Lattice", kind="entity", projects=["alpha", "beta"])"#,
+    )
+    .await;
+    assert_eq!(fused["ok"], true, "{fused}");
+    let named: Vec<(String, String)> = fused["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["id"].as_str().unwrap().to_string(),
+                hit["project"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            (in_alpha, "alpha".to_string()),
+            (in_beta, "beta".to_string())
+        ]
+    );
+
+    for (ops, text) in [
+        (
+            r#"search(query="x", projects=["alpha"])"#,
+            "projects takes 2 to 8 names",
+        ),
+        (
+            r#"search(query="x", projects=["alpha", "alpha"])"#,
+            "is named twice",
+        ),
+        (
+            r#"search(query="x", projects=["alpha", "nope"])"#,
+            "unknown project",
+        ),
+        (
+            r#"search(query="x", project="alpha", projects=["alpha", "beta"])"#,
+            "not both",
+        ),
+    ] {
+        let answer = request(&server, ops).await;
+        assert!(refused_with(&answer, text), "{ops}: {answer}");
+    }
+}
+
+#[test]
+fn fusion_orders_by_rank_then_by_the_order_of_projects() {
+    let fused = fuse_by_rank(
+        vec![
+            ("alpha", vec![json!({"id": "a1"}), json!({"id": "a2"})]),
+            ("beta", vec![json!({"id": "b1"})]),
+        ],
+        10,
+    );
+    let order: Vec<(&str, &str)> = fused
+        .iter()
+        .map(|hit| {
+            (
+                hit["id"].as_str().unwrap(),
+                hit["project"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec![("a1", "alpha"), ("b1", "beta"), ("a2", "alpha")]
+    );
+    let limited = fuse_by_rank(
+        vec![("alpha", vec![json!({"id": "a1"}), json!({"id": "a2"})])],
+        1,
+    );
+    assert_eq!(limited.len(), 1);
+}
+
+#[test]
+fn a_changeset_create_is_stamped_curated_and_every_other_line_is_kept() {
+    let envelope = r#"{"format":"changeset"}"#;
+    let create = json!({"op": "create", "id": "c1", "namespace": "test", "target": {"kind": "entity", "name": "n"}});
+    let link = json!({"op": "link", "id": "l1"});
+    let mut args = Map::new();
+    args.insert(
+        "delta".to_string(),
+        Value::String(format!("{envelope}\n{create}\n{link}\n")),
+    );
+    stamp_changeset("apply_changeset", &mut args).unwrap();
+    let delta = args["delta"].as_str().unwrap();
+    assert!(delta.ends_with('\n'));
+    let lines: Vec<&str> = delta.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], envelope);
+    let stamped: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(stamped["target"]["properties"]["layer"], "curated");
+    assert_eq!(serde_json::from_str::<Value>(lines[2]).unwrap(), link);
+}
+
+#[test]
+fn a_pack_owned_key_inside_a_changeset_line_is_refused() {
+    let line = json!({"op": "update", "id": "u1", "properties": {"inbox_state": "open"}});
+    let mut fields = Map::new();
+    fields.insert(
+        "delta".to_string(),
+        Value::String(format!("{{\"format\":\"changeset\"}}\n{line}\n")),
+    );
+    assert!(refuse_pack_owned_keys("apply_changeset", &fields).is_err());
+    let mut clean = Map::new();
+    clean.insert("properties".to_string(), json!({"topic": "x"}));
+    assert!(refuse_pack_owned_keys("create", &clean).is_ok());
+}

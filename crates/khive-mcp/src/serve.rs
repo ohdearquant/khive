@@ -129,6 +129,8 @@ use runtime_config::{
 use runtime_config::{open_single_backend, resolve_runtime_wal_ceiling, volume_lock_disclosure};
 
 use disk_policy::{disk_guard_numbers, open_backend_with_policies, validate_disk_guard_topology};
+#[path = "serve/project_installs.rs"]
+mod project_installs;
 #[path = "serve/runtime_hooks.rs"]
 mod runtime_hooks;
 #[cfg(test)]
@@ -138,6 +140,10 @@ pub use events_socket_preflight::{
     preflight_daemon_configuration, preflight_events_socket_for_boot,
     prepare_preflighted_daemon_store_plan,
 };
+#[cfg(test)]
+pub(crate) use project_installs::kg_registry_over;
+pub use project_installs::project_install;
+pub(crate) use project_installs::project_serving_for;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;

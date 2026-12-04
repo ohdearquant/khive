@@ -89,6 +89,10 @@ use config_id::{canonical_fingerprint_path, encode_backend_topology, format_serv
 pub use config_id::{compute_config_id, compute_config_id_with_storage_mode};
 
 mod server_core;
+pub use project_selector::{
+    is_project_capable, ProjectInstall, ProjectServing, MAX_SEARCH_PROJECTS,
+    PROJECT_PROPOSAL_VERBS, PROJECT_READ_VERBS, PROJECT_WRITE_VERBS,
+};
 #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
 pub(crate) use server_core::ChannelLoopAdmission;
 pub use server_core::{builtin_pack_names, KhiveMcpServer, PackRegError, PackRegFailure};
@@ -115,6 +119,7 @@ mod computer_pipe_tests;
 mod computer_routing;
 mod dispatch_helpers;
 mod execution;
+mod project_selector;
 mod rendering;
 mod request_dispatch;
 
@@ -242,6 +247,7 @@ impl KhiveMcpServer {
             spawn_config: None,
             spawn_db: None,
             coordinator: None,
+            projects: None,
             pool: None,
             secondary_pools: Vec::new(),
             default_output_format: OutputFormat::Json,
@@ -361,6 +367,14 @@ impl KhiveMcpServer {
     /// through `VerbRegistry` unchanged).
     pub fn with_coordinator(mut self, coordinator: Arc<dyn CoordinatorService>) -> Self {
         self.coordinator = Some(coordinator);
+        self
+    }
+
+    /// Attach the registered projects (ADR-226). A server without them
+    /// refuses every request that names `project` on a graph verb as an
+    /// unknown project.
+    pub fn with_projects(mut self, projects: Arc<ProjectServing>) -> Self {
+        self.projects = Some(projects);
         self
     }
 

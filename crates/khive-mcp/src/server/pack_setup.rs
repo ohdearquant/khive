@@ -130,6 +130,7 @@ impl KhiveMcpServer {
             spawn_config: None,
             spawn_db: None,
             coordinator: None,
+            projects: None,
             pool,
             secondary_pools: Vec::new(),
             default_output_format: OutputFormat::Json,
