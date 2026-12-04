@@ -684,7 +684,10 @@ async fn a_source_order_names_loaded_document_types_and_its_version_holds_one_or
 /// ADR-222 A15.3: on an operation opened with no type, the slots are the operation's bindings.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operation_opened_with_no_type_resolves_against_its_bindings() {
-    let held = Store::with_a().await;
+    // Form A is loaded and no type is published yet, so the namespace opens an operation with
+    // no type.
+    let held = Store::new();
+    held.load(form_a("2026-01", 1, true)).await;
     let store = &held;
     let opened = |params: Value| async move {
         store.call("operation.open", params).await["operation_id"]
@@ -769,6 +772,10 @@ async fn an_operation_opened_with_no_type_resolves_against_its_bindings() {
         neither.contains("type is required, or operation"),
         "{neither}"
     );
+    // Once the namespace publishes the type it opens no operation, with a type or without one.
+    store.define(1, true).await;
+    let refused = store.refused("operation.open", json!({})).await;
+    assert!(refused.contains("instance_in_type_namespace"), "{refused}");
     // A type's operations are opened outside the namespace that publishes it.
     let office = RequestIdentity {
         namespace: "permit-office".to_owned(),
