@@ -211,6 +211,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `operation.open` and `operation.record` called with a namespace named write only that
+  namespace and read the caller's default read set beside it (ADR-007, declared verbs), and their
+  help says so with `reads_default_set`. An open that names the namespace to write in now finds a
+  type published in a namespace the caller reads by default, and pins its namespace, id, version
+  and digest in the operation. Before, such a call read the named namespace alone and refused the
+  type as not found. A type published under one id in two namespaces of that read set is refused
+  as `ambiguous_type`, naming both; name one as `type_namespace`.
 - Connected comma-separated GQL MATCH queries now default to 8,192 visible binding
   tuples before grouping, `DISTINCT`, ordering or paging. Previously successful queries
   can now be refused with the cap and the observed lower bound. Operators can raise
@@ -283,6 +290,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `memory.recall` no longer refuses a query of real words as meaningless because a word repeats
+  its letters. A word counted as repeated when its distinct letters were under 40% of its letters,
+  which refused words such as Mississippi and hex identifiers; it now also needs three or fewer
+  distinct letters.
 - Lexical search matches canonically equivalent spellings. The text store writes each entity and
   note document's title and body in Unicode NFC and folds every query, short-token signal and
   `term_stats` term the same way, so the CJK compatibility ideograph U+F963 and its unified form

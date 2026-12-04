@@ -43,7 +43,7 @@ use khive_pack_workspace::WorkspacePack as _;
 
 /// The declared verbs, sorted. A change here names the verb in its own pull request, with the
 /// ADR-007 arms run for it.
-const DECLARED: &[&str] = &[];
+const DECLARED: &[&str] = &["operation.open", "operation.record"];
 
 /// Packs kkernel links beyond the shipping set (`RuntimeConfig::built_in_packs`). With that set
 /// they are the packs this list covers; each must be discovered, or the list proves nothing.

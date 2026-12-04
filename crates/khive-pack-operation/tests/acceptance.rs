@@ -1197,8 +1197,8 @@ async fn a_step_term_cites_the_units_first_act_in_apply_order() {
 }
 
 /// #6892 section 4.9 row 13: a caller that reads only the namespace the types are published in
-/// reads no operation opened under them. Each verb that names an operation refuses it as not
-/// found, with the words an operation id that does not exist gets, and writes nothing.
+/// reads no operation opened under them. Each undeclared verb that names an operation refuses it
+/// as not found, with the words an operation id that does not exist gets, and nothing is written.
 #[tokio::test]
 async fn a_caller_that_reads_only_the_types_reads_no_operation() {
     let store = Store::new();
@@ -1212,10 +1212,6 @@ async fn a_caller_that_reads_only_the_types_reads_no_operation() {
         [
             ("operation.frontier", json!({"operation": id})),
             ("operation.check", json!({"operation": id})),
-            (
-                "operation.record",
-                json!({"operation": id, "items": [act("sign-a1", "sign", Some("a1"))]}),
-            ),
         ]
     };
     for ((verb, params), (_, missing)) in calls(&operation).into_iter().zip(calls(unknown)) {
@@ -1224,6 +1220,21 @@ async fn a_caller_that_reads_only_the_types_reads_no_operation() {
         assert!(refused.contains("not found"), "{verb}: {refused}");
         assert_eq!(refused, absent.replace(unknown, &operation), "{verb}");
     }
+    // operation.record is declared (ADR-007): named with the types' namespace, it also reads the
+    // caller's default read set, which always holds local, where this operation is. It finds the
+    // operation there and refuses to write it anywhere but the namespace named.
+    let record = |id: &str| json!({"operation": id, "items": [act("sign-a1", "sign", Some("a1"))]});
+    let refused = store
+        .refused(author(), "operation.record", record(&operation))
+        .await;
+    assert!(
+        refused.contains("operation_not_in_write_namespace"),
+        "{refused}"
+    );
+    let absent = store
+        .refused(author(), "operation.record", record(unknown))
+        .await;
+    assert!(absent.contains("not found"), "{absent}");
     let after = store.frontier(&operation, json!({})).await;
     assert_eq!(after["records_applied"], before["records_applied"]);
     assert_eq!(after["items"], before["items"]);
@@ -1417,10 +1428,6 @@ async fn a_token_for_the_type_namespace_alone_reads_no_operation() {
     for (verb, params) in [
         ("operation.frontier", json!({"operation": operation})),
         (
-            "operation.record",
-            json!({"operation": operation, "items": [act("x", "request", None)]}),
-        ),
-        (
             "operation.bind",
             json!({"operation": operation, "slot": "applicant", "identity": person("a3")}),
         ),
@@ -1432,12 +1439,28 @@ async fn a_token_for_the_type_namespace_alone_reads_no_operation() {
             "{verb} names nothing of the operation: {refused}"
         );
     }
-    // The control: the office's own token reads it.
-    store.frontier(&operation, json!({})).await;
+    // The declared record also reads the caller's default read set, which holds local, where the
+    // operation is, and refuses to write it outside the namespace named.
+    let refused = store
+        .refused(
+            type_only,
+            "operation.record",
+            json!({"operation": operation, "items": [act("x", "request", None)]}),
+        )
+        .await;
+    assert!(
+        refused.contains("operation_not_in_write_namespace"),
+        "{refused}"
+    );
+    assert!(!refused.contains("joint-filing"), "{refused}");
+    // The control: the office's own token reads it, and nothing was recorded.
+    let frontier = store.frontier(&operation, json!({})).await;
+    assert_eq!(frontier["records_applied"], 4, "{frontier}");
 }
 
-/// The office again, calling with a second namespace it owns named. Such a call reads that
-/// namespace alone: owning the type's namespace too does not make it read (#7238).
+/// The office again, calling with a second namespace it owns named. An undeclared verb called so
+/// reads that namespace alone: owning the type's namespace too does not make it read (#7238).
+/// operation.open is declared (ADR-007) and reads the office's default read set beside it.
 fn office_in(namespace: &'static str) -> Caller {
     let mut caller = who(PREPARER, Some(namespace), &[TYPES]);
     caller.identity.owned_namespaces = vec![namespace.to_owned(), TYPES.to_owned()];
@@ -1448,35 +1471,45 @@ fn office_in(namespace: &'static str) -> Caller {
 async fn a_type_namespace_the_call_does_not_read_is_refused_with_the_way_across() {
     let store = Store::new();
     store.defined().await;
-    for (verb, mut params) in [
-        ("operation.open", json!({})),
-        ("operation.resolve", json!({"form": "any-form"})),
-    ] {
-        params["type"] = json!("joint-filing");
-        params["type_namespace"] = json!(TYPES);
-        let refused = store.refused(office_in("office-2"), verb, params).await;
-        assert!(
-            refused.contains("type_namespace_not_visible"),
-            "{verb}: {refused}"
-        );
-        assert!(
-            refused.contains("open its operations with no namespace named"),
-            "{verb}: {refused}"
-        );
-        assert!(!refused.contains("not found"), "{verb}: {refused}");
-    }
-
-    // Without type_namespace the call searched office-2 alone and names no other namespace.
     let refused = store
         .refused(
             office_in("office-2"),
-            "operation.open",
-            json!({"type": "joint-filing"}),
+            "operation.resolve",
+            json!({"type": "joint-filing", "type_namespace": TYPES, "form": "any-form"}),
+        )
+        .await;
+    assert!(refused.contains("type_namespace_not_visible"), "{refused}");
+    assert!(
+        refused
+            .contains("operation.resolve called with a namespace named reads that namespace alone"),
+        "{refused}"
+    );
+    assert!(!refused.contains("not found"), "{refused}");
+
+    // Without type_namespace resolve searched office-2 alone and names no other namespace.
+    let refused = store
+        .refused(
+            office_in("office-2"),
+            "operation.resolve",
+            json!({"type": "joint-filing", "form": "any-form"}),
         )
         .await;
     assert!(refused.contains("type_not_found"), "{refused}");
     assert!(refused.contains("is published in office-2;"), "{refused}");
     assert!(!refused.contains(TYPES), "{refused}");
+
+    // The declared open reads the type's namespace beside office-2, with type_namespace named
+    // and without, and opens its operation in office-2.
+    for params in [
+        json!({"type": "joint-filing", "type_namespace": TYPES}),
+        json!({"type": "joint-filing"}),
+    ] {
+        let opened = store
+            .call(office_in("office-2"), "operation.open", params)
+            .await;
+        assert_eq!(opened["namespace"], "office-2", "{opened}");
+        assert_eq!(opened["type"]["namespace"], TYPES, "{opened}");
+    }
 }
 
 #[tokio::test]
@@ -1568,7 +1601,10 @@ async fn the_namespace_holding_the_type_opens_and_records_nothing() {
             json!({"operation": operation, "items": [act("x", "request", None)]}),
         )
         .await;
-    assert!(refused.contains("not found"), "{refused}");
+    assert!(
+        refused.contains("operation_not_in_write_namespace"),
+        "{refused}"
+    );
     let frontier = store.frontier(&operation, json!({})).await;
     assert_eq!(
         frontier["records_applied"], 4,
