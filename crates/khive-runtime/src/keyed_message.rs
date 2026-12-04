@@ -161,7 +161,7 @@ pub async fn create_keyed_message_pair_with_extra_statements(
             failed_op_index,
             failure,
         }) => Err(RuntimeError::Internal(format!(
-            "atomic message pair rolled back at op {failed_op_index}: {failure:?}"
+            "atomic message pair rolled back at op {failed_op_index}: {failure}"
         ))),
         Err(error) => Err(RuntimeError::Storage(error.0)),
     }

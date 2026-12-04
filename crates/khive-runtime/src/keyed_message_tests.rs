@@ -13,6 +13,62 @@ fn specs(token: &NamespaceToken) -> [AtomicNoteSpec<'_>; 2] {
 }
 
 #[tokio::test]
+async fn rolled_back_message_reports_the_statement_without_its_storage_message() {
+    let runtime = KhiveRuntime::memory().unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let result = create_keyed_message_pair_with_extra_statements(
+        &runtime,
+        specs(&token).into(),
+        "display-rollback",
+        &[],
+        vec![SqlStatement {
+            sql: "INSERT INTO private_storage_marker_6996 VALUES (1)".into(),
+            params: vec![],
+            label: Some("message-extra-witness".into()),
+        }],
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("a missing table must roll back the message pair")
+    };
+    let message = error.to_string();
+    assert!(message.contains("rolled back"), "{message}");
+    assert!(
+        message.contains("message-extra-witness failed in storage"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("private_storage_marker_6996"),
+        "{message}"
+    );
+    assert!(!message.contains("SqlError"), "{message}");
+    assert!(runtime
+        .list_notes(&token, None, 100, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(
+        find_keyed_message_holder(&runtime, "local", "display-rollback")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let control = create_keyed_message_pair(&runtime, specs(&token), "display-rollback")
+        .await
+        .unwrap();
+    assert!(matches!(control, KeyedMessageWrite::Created { .. }));
+    assert_eq!(
+        runtime
+            .list_notes(&token, None, 100, 0)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn keyed_message_claim_refuses_its_physical_key_before_unkeyed_preparation() {
     let runtime = KhiveRuntime::memory().unwrap();
     let token = runtime.authorize(Namespace::local()).unwrap();

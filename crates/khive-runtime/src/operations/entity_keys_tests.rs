@@ -471,10 +471,12 @@ async fn a_failed_index_write_frees_the_key() {
         let error = keyed(&rt, &tok, "concept", "k", "First", None, vec![])
             .await
             .expect_err("injected FTS failure");
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("injected FTS failure"),
-            "{error}"
+            message.contains("fts-insert-fts_entities failed in storage"),
+            "{message}"
         );
+        assert!(!message.contains("injected FTS failure"), "{message}");
     }
     assert_eq!(holder_id(&rt, &tok, "concept", "k").await, None);
     assert_eq!(live_count(&rt, &tok, "concept").await, 0);
@@ -516,10 +518,12 @@ async fn a_claim_on_a_held_key_writes_nothing() {
     assert_eq!(live_count(&rt, &tok, "concept").await, 1);
     assert_eq!(holder_id(&rt, &tok, "concept", "k").await, Some(first.id));
     let next = keyed(&rt, &tok, "concept", "next", "Next", None, vec![]).await;
-    assert!(next
-        .unwrap_err()
-        .to_string()
-        .contains("injected FTS failure"));
+    let message = next.unwrap_err().to_string();
+    assert!(
+        message.contains("fts-insert-fts_entities failed in storage"),
+        "{message}"
+    );
+    assert!(!message.contains("injected FTS failure"), "{message}");
     assert_eq!(holder_id(&rt, &tok, "concept", "next").await, None);
     created(
         keyed(&rt, &tok, "concept", "next", "Next", None, vec![])

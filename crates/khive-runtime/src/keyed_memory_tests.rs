@@ -595,11 +595,14 @@ async fn keyed_memory_annotation_failure_rolls_back_all_prior_writes() {
     )
     .await
     .expect_err("failed annotation must fail the keyed create");
+    let message = error.to_string();
     assert!(
-        error
-            .to_string()
-            .contains("injected keyed annotation failure"),
+        message.contains("memory-annotation-endpoint failed in storage"),
         "unexpected failure: {error:?}"
+    );
+    assert!(
+        !message.contains("injected keyed annotation failure"),
+        "{message}"
     );
     assert_rows(&runtime, &token, 0, 0).await;
     let mut writer = runtime.sql().writer().await.expect("sql writer");
@@ -939,7 +942,8 @@ async fn keyed_memory_source_deleted_after_prepare_rolls_back_at_endpoint_guard(
         .expect("worker must not panic")
         .expect_err("required annotation endpoint guard must refuse the transaction");
     assert!(
-        matches!(&error, RuntimeError::Internal(message) if message.contains("GuardFailed")),
+        matches!(&error, RuntimeError::Internal(message)
+            if message.contains("memory-annotation-endpoint affected 0 row(s) where 1 were expected")),
         "expected endpoint guard failure, not key conflict: {error:?}"
     );
     assert!(

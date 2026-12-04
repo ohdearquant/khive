@@ -455,7 +455,7 @@ impl KhiveRuntime {
                         Err(PlanExecutionFailure::Operation(failure)) => {
                             return Err(PreparedAtomicError::Refused {
                                 failure: invalid(format!(
-                                    "import entity precondition failed: {failure:?}"
+                                    "import entity precondition failed: {failure}"
                                 )),
                                 message: "import entity precondition failed".into(),
                             });

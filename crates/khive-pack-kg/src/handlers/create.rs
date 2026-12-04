@@ -914,7 +914,7 @@ impl KgPack {
                 Ok(write)
             }
             Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err((
-                RuntimeError::Internal(format!("create: item write rolled back: {failure:?}")),
+                RuntimeError::Internal(format!("create: item write rolled back: {failure}")),
                 DomainDisposition::NotCommitted,
             )),
             // The transaction seam itself failed rather than any op's guard

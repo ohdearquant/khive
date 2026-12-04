@@ -443,7 +443,8 @@ async fn exempt_create_never_retries_unrelated_finalization_failure() {
         .expect_err("a non-key write failure stays a finalization failure");
     assert!(
         matches!(error, RuntimeError::Internal(ref message)
-        if message.contains("entity manifest finalization failed at RecordWrite")),
+        if message.contains("entity finalization rolled back: entity-manifest-finalization failed in storage")
+            && !message.contains("entity manifest finalization failed at RecordWrite")),
         "{error:?}"
     );
     assert_eq!(fixture.holder(KEY).await, Some(peer.id));
