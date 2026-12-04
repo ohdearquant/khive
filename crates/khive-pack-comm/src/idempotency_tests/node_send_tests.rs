@@ -448,10 +448,12 @@ async fn node_send_failure_at_the_transport_write_leaves_no_half_pair() {
             .dispatch("comm.send", args)
             .await
             .expect_err("the injected transport failure must fail the send");
+        let shown = format!("{err:?}");
         assert!(
-            format!("{err:?}").contains("injected transport write failure"),
-            "{err:?}"
+            shown.contains("sender-transport-insert failed in storage"),
+            "{shown}"
         );
+        assert!(!shown.contains("injected transport write failure"), "{shown}");
         assert_eq!(
             message_count(&runtime, false).await,
             0,

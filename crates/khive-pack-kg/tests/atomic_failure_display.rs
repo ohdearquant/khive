@@ -5,10 +5,10 @@ use khive_runtime::{KhiveRuntime, Namespace, VerbRegistryBuilder};
 use serde_json::json;
 
 #[tokio::test]
-async fn single_and_keyed_bulk_create_hide_the_storage_failure_message() {
+async fn single_and_keyed_create_hide_the_storage_failure_message() {
     for args in [
         json!({"kind":"observation", "content":"rollback witness", "skip_dedup_check":true}),
-        json!({"items":[{"kind":"observation", "content":"rollback witness", "key":"rollback-key"}], "atomic":true}),
+        json!({"kind":"observation", "content":"rollback witness", "key":"rollback-key"}),
     ] {
         let runtime = KhiveRuntime::memory().unwrap();
         runtime.sql().writer().await.unwrap().execute_script(

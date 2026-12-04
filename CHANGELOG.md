@@ -81,6 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retain acts for later selections (#6894).
 - Operation step inputs and requirements accept gap codes with a responsible party; frontiers attach
   matching codes and count uncoded gaps while preserving replies for types without codes (#6894).
+- `operation.define` refuses a variant whose `when` reads, directly or through a named condition,
+  whether a step that any variant names is done, with `selector_reads_variant_step` naming the
+  variant, the term and the step. Such a selector can never read a counted act. A type published
+  before keeps its stored bytes, and its variant is still selected by record alone.
 - `KhiveRuntime::vector_model_metadata` resolves a registered engine's canonical storage
   identity and effective vector width without opening its index or loading model weights (#6680).
 - `memory.recall` reports `limit_truncated` on successful object responses. Pass
@@ -283,6 +287,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A write unit that rolls back now logs one warning with the index of the failed step and its
+  storage cause. The reply still names only the failed statement, so the cause is in the server
+  log and not in what the caller sees.
 - `operation.open` and `operation.record` called with a namespace named write only that
   namespace and read the caller's default read set beside it (ADR-007, declared verbs), and their
   help says so with `reads_default_set`. An open that names the namespace to write in now finds a
@@ -367,6 +374,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `operation.frontier` and `operation.check` called without `as_of` now read the history as of
+  the time of the call, as their help says. They applied every record, so a variant pin or an act
+  observed at a later time already counted.
 - `memory.recall` no longer refuses a query of real words as meaningless because a word repeats
   its letters. A word counted as repeated when its distinct letters were under 40% of its letters,
   which refused words such as Mississippi and hex identifiers; it now also needs three or fewer

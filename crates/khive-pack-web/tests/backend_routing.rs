@@ -614,10 +614,20 @@ async fn routed_hard_delete_interrupted_cleanup_leaves_only_orphan_attachments()
             .dispatch("delete", json!({ "id": entity.id, "hard": true }))
             .await
             .expect_err("selected backend refuses its injected DELETE");
-        assert!(
-            error.to_string().contains(fault_marker),
-            "delete must fail at the selected injected transaction ({fault_marker}): {error}"
-        );
+        let shown = error.to_string();
+        if fail_core {
+            assert!(
+                shown.contains("attachment-delete-record-entity failed in storage"),
+                "delete must fail at the core attachment cleanup: {shown}"
+            );
+            assert!(!shown.contains(fault_marker), "{shown}");
+        } else {
+            assert!(
+                shown.contains("entity-delete-hard failed in storage"),
+                "delete must fail at the routed entity delete: {shown}"
+            );
+            assert!(!shown.contains(fault_marker), "{shown}");
+        }
         let token = fixture.main.authorize(Namespace::local()).unwrap();
         let remaining = fixture
             .routed
@@ -724,9 +734,9 @@ async fn routed_delete_cleanup_retry_keeps_indexes_and_event_consistent() {
         .dispatch("delete", json!({ "id": entity.id, "hard": true }))
         .await
         .unwrap_err();
-    assert!(first
-        .to_string()
-        .contains("injected attachment cleanup failure"));
+    let shown = first.to_string();
+    assert!(shown.contains("attachment-delete-record-entity failed in storage"));
+    assert!(!shown.contains("injected attachment cleanup failure"));
     {
         let writer = fixture.main_backend.pool().try_writer().unwrap();
         writer

@@ -3041,6 +3041,99 @@
               ]
             }
           }
+        },
+        {
+          "verb": "operation.record",
+          "args": {
+            "operation": "$prev.operation_id",
+            "items": [
+              {
+                "kind": "binding",
+                "key": "municipality",
+                "slot": "municipality",
+                "identity": {
+                  "kind": "municipality",
+                  "key": "town-A"
+                },
+                "observed_at": "2030-01-02T08:00:00Z"
+              },
+              {
+                "kind": "fact",
+                "key": "municipality-town",
+                "field": "town",
+                "value": "A",
+                "identity": {
+                  "kind": "municipality",
+                  "key": "town-A"
+                },
+                "observed_at": "2030-01-02T08:15:00Z"
+              }
+            ]
+          },
+          "expect": {
+            "ok": {
+              "recorded": [
+                {
+                  "sequence": 2
+                },
+                {
+                  "sequence": 3
+                }
+              ]
+            }
+          }
+        },
+        {
+          "verb": "operation.frontier",
+          "args": {
+            "operation": "$prev.operation_id",
+            "as_of": "2030-01-02T09:00:00Z"
+          },
+          "expect": {
+            "ok": {
+              "variant": {
+                "name": "town",
+                "by": "selector",
+                "since": "2030-01-02T08:15:00.000000Z",
+                "records": [
+                  3
+                ]
+              },
+              "steps": [
+                {
+                  "step": "common",
+                  "status": "owed"
+                },
+                {
+                  "step": "town-review",
+                  "status": "owed"
+                },
+                {
+                  "step": "issue",
+                  "status": "blocked"
+                }
+              ],
+              "items": [
+                {
+                  "kind": "act_owed",
+                  "step": "common"
+                },
+                {
+                  "kind": "act_owed",
+                  "step": "town-review"
+                },
+                {
+                  "kind": "act_blocked",
+                  "step": "issue",
+                  "waits_on": [
+                    {
+                      "step": "town-review"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
         }
       ]
     }
