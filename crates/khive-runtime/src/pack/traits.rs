@@ -23,8 +23,9 @@ use super::{PackFactory, PackRegistry};
 ///
 /// Declares `CREATE TABLE IF NOT EXISTS` statements for pack-owned tables that
 /// are NOT part of the core substrate schema (entities, notes, edges, events).
-/// Applied at boot via `StorageBackend::apply_pack_ddl_statements_with_columns`,
-/// together with [`PackRuntime::schema_column_additions`].
+/// Applied at boot via `StorageBackend::apply_pack_schema`, together with
+/// [`PackRuntime::schema_column_additions`] and
+/// [`PackRuntime::schema_table_replacements`].
 ///
 /// Core substrate tables evolve through versioned migrations. Pack schema is
 /// strictly for pack-auxiliary tables (e.g. GTD lifecycle audit, memory index).

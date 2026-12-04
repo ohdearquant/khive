@@ -886,7 +886,8 @@ original plan.
 **Context.** A pack's schema plan is idempotent DDL applied at every start. As built it is not
 versioned: the runtime passes the plan's statements and its nullable-column additions to
 `StorageBackend::apply_pack_ddl_statements_with_columns`, and nothing records which plan a store
-last saw. `CREATE TABLE IF NOT EXISTS` leaves an existing table alone, so a `CHECK` constraint is
+last saw. Section 5 describes pack migrations recorded one row each in `_schema_versions`; pack
+plans as built do not use that ledger. `CREATE TABLE IF NOT EXISTS` leaves an existing table alone, so a `CHECK` constraint is
 fixed once a store has created its table, and SQLite cannot change a check in place. The
 operation pack's record kinds are such a check: `operation_records.kind` lists the seven kinds of
 0.25.0, and every store created before the next kind, `goal`, would refuse it.

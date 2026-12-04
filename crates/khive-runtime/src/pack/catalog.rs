@@ -558,8 +558,9 @@ impl VerbRegistry {
 
     /// Schema plans paired with the same owning pack's nullable-column upgrades.
     ///
-    /// Callers applying plans directly must pass both entries to
-    /// `StorageBackend::apply_pack_ddl_statements_with_columns`.
+    /// Callers applying plans directly must pass both entries, with the same
+    /// pack's entry of [`Self::all_schema_table_replacements`], to
+    /// `StorageBackend::apply_pack_schema`.
     pub fn all_schema_plans_with_columns(
         &self,
     ) -> Vec<(SchemaPlan, &'static [PackColumnAddition])> {
