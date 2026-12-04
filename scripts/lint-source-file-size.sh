@@ -51,7 +51,8 @@
 # under a directory named target like any other, and build output left in the
 # directory is counted rather than skipped. A symlinked .rs file under crates/
 # is refused, as the stub-marker scan refuses every symlink there in the
-# committed tree. It applies the same population rule, and counts lines the
+# committed tree, and so is a symlinked directory, which the walk would not
+# descend. It applies the same population rule, and counts lines the
 # way `git grep -c` does: a final line with no newline counts, and an empty file
 # is left out. The allow-list is the tree's own copy. The growth arm runs only
 # when `--base-allowlist <file>` names the base branch copy of the allow-list,
@@ -115,8 +116,9 @@ count_lines() {
 # printable ASCII, a double quote or a backslash) is quoted here too, so
 # count_lines refuses it in both modes. A symlinked .rs file is refused before
 # anything is counted: -type f would skip it, and a skipped file is a file the
-# check never judged. find exits nonzero when an awk run fails, and the caller
-# reads that status.
+# check never judged. A symlinked directory is refused for the same reason: find
+# does not descend it, so every file under it would go uncounted. find exits
+# nonzero when an awk run fails, and the caller reads that status.
 tree_counts() {
     if [ ! -d "$1/crates" ]; then
         echo "source-file-size lint: $1 has no crates directory -- the check would silently be a no-op" >&2
@@ -129,6 +131,16 @@ tree_counts() {
     if [ -n "$tc_links" ]; then
         printf '%s\n' "$tc_links" | awk -v prefix="$1/" "$AWK_SAFE"'
         { printf "source-file-size lint: a symlinked .rs file cannot be counted, commit the file itself: %s\n", safe(substr($0, length(prefix) + 1)) > "/dev/stderr" }
+        '
+        return 1
+    fi
+    tc_dir_links="$(find "$1/crates" -type l -exec test -d {} \; -print)" || {
+        echo "source-file-size lint: walking $1/crates for directory symlinks failed -- refusing to count a partial listing" >&2
+        return 1
+    }
+    if [ -n "$tc_dir_links" ]; then
+        printf '%s\n' "$tc_dir_links" | awk -v prefix="$1/" "$AWK_SAFE"'
+        { printf "source-file-size lint: a symlinked directory is not walked, commit its files instead: %s\n", safe(substr($0, length(prefix) + 1)) > "/dev/stderr" }
         '
         return 1
     fi
@@ -637,6 +649,11 @@ self_test() {
         run_case tree-without-symlink "$tmp/population-head" tree pass "1 listed over the $CAP-line cap: OK" ""
         ln -s big.rs "$tmp/population-head/crates/fixture/src/link.rs"
         run_case tree-symlink-refused "$tmp/population-head" tree fail "a symlinked .rs file cannot be counted, commit the file itself: crates/fixture/src/link.rs" ""
+        # A symlinked directory is refused too: the walk does not descend it,
+        # so the .rs files under it would never be counted.
+        rm "$tmp/population-head/crates/fixture/src/link.rs"
+        ln -s src "$tmp/population-head/crates/fixture/linked-src"
+        run_case tree-directory-symlink-refused "$tmp/population-head" tree fail "a symlinked directory is not walked, commit its files instead: crates/fixture/linked-src" ""
     else
         echo "self-test FAILED: could not write the population fixture's HEAD out with git archive"
         status=1
