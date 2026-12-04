@@ -459,7 +459,9 @@ async fn dispatch_explicit_namespace_param_is_precise_not_widened_adr007_rev4() 
     );
 }
 
-/// ADR-007 Rev 4 Rule 0: a non-local `default_namespace` actor config never routes write/read storage. See `docs/api/namespace-dispatch.md`.
+/// ADR-007 Rev 4 Rule 0: a non-local `default_namespace`, whether it comes from the actor config
+/// or from `--namespace` / `KHIVE_NAMESPACE`, never routes write/read storage: a create that names
+/// no namespace stores in `local`. See `docs/api/namespace-dispatch.md`.
 #[tokio::test]
 async fn non_local_actor_config_does_not_route_storage_adr007_rule0() {
     let rt = KhiveRuntime::memory().expect("in-memory runtime");
