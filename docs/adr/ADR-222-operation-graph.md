@@ -2422,7 +2422,8 @@ Slot decisions are not in the document. They are kept beside the type and travel
 (A10.2).
 
 The call is refused with `export_too_large`, naming the counts, when the document would hold more
-than 10,000 records or more than 4 MiB of payload, and the caller narrows `ids` or `type`.
+than 10,000 operations, more than 10,000 records or more than 4 MiB of payload, and the caller
+narrows `ids` or `type`. The totals stop at the first operation that takes them over a bound.
 
 `operation.import_records(document)`, commissive. Writes the document into the caller's namespace
 in one unit, returns the ids of the operations it wrote, and writes nothing when it refuses:
@@ -2434,8 +2435,10 @@ in one unit, returns the ids of the operations it wrote, and writes nothing when
   digest (`definition_mismatch`);
 - a parent that is neither earlier in the document nor an operation of the namespace the call writes
   (`unknown_parent`);
-- a document of more than 10,000 records or more than 4 MiB of payload (`import_too_large`, naming
-  the counts), or an operation given twice in it (`invalid_document`);
+- a document of more than 10,000 operations, more than 10,000 records or more than 4 MiB of
+  payload (`import_too_large`, naming the counts; operations and records are counted before any
+  record is read, and payload as records are read, before the digest of each), or an operation
+  given twice in it (`invalid_document`);
 - a record whose `payload_digest` is neither digest `record` could have computed for it (below),
   a payload that is not an item of its `kind`, a `caller_key` given twice in one operation,
   sequences that are not 1, 2, 3 and so on, or a `supersedes_sequence` not lower than its own
@@ -2446,7 +2449,9 @@ null when the item stated none, and the row keeps the stated time or, with none,
 call. The document carries no flag for which. `record_integrity` therefore accepts either
 envelope: the payload with the record's `observed_at_us`, or the payload with null. The envelope
 that matches is the flag: a record becomes an item again with `observed_at` only when its digest
-is the stated-time envelope. A payload carrying `placed` is an act given by act type, and its
+is the stated-time envelope. A record whose digest is the null envelope was stored with the time
+of the call as both times, so its `observed_at_us` must equal its `recorded_at_us`, and one that
+differs is refused with `record_integrity`. A payload carrying `placed` is an act given by act type, and its
 digest is over the payload with `steps` removed, the item as submitted, because placement adds
 the steps after the digest is taken; an act given by `step` is digested as stored. The digest
 therefore does not cover the `steps` of an act given by act type, and a changed `steps` there

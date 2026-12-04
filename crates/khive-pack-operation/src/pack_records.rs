@@ -13,6 +13,9 @@ use crate::definition::canonical_json;
 /// The name of the records document's format (ADR-222 A10.5).
 pub(crate) const RECORDS_FORMAT: &str = "khive.operation.records.v1";
 
+/// Operations one records document holds, on export and on import.
+pub(crate) const MAX_DOCUMENT_OPERATIONS: usize = 10_000;
+
 /// Records one records document holds, on export and on import.
 pub(crate) const MAX_DOCUMENT_RECORDS: usize = 10_000;
 
@@ -82,6 +85,24 @@ fn integrity(params: &Params, operation: &str, sequence: usize, message: &str) -
     params.refused(Refusal::new(
         "record_integrity",
         format!("operation {operation}, record {sequence}: {message}"),
+    ))
+}
+
+fn import_too_large(params: &Params, holds: String) -> RuntimeError {
+    params.refused(Refusal::new(
+        "import_too_large",
+        format!(
+            "the document holds {holds}; one import takes at most {MAX_DOCUMENT_OPERATIONS} operations, {MAX_DOCUMENT_RECORDS} records and {MAX_DOCUMENT_PAYLOAD_BYTES} bytes of payload"
+        ),
+    ))
+}
+
+fn export_too_large(params: &Params, holds: String) -> RuntimeError {
+    params.refused(Refusal::new(
+        "export_too_large",
+        format!(
+            "the document would hold {holds}; one export holds at most {MAX_DOCUMENT_OPERATIONS} operations, {MAX_DOCUMENT_RECORDS} records and {MAX_DOCUMENT_PAYLOAD_BYTES} bytes of payload, so name fewer operations by ids or type"
+        ),
     ))
 }
 
@@ -223,6 +244,7 @@ fn parse_record(
     index: usize,
     value: &Value,
     keys: &mut BTreeSet<String>,
+    payload_bytes: &mut usize,
 ) -> Result<ImportedRecord, RuntimeError> {
     let what = format!("operation {operation_id} records[{index}]");
     let object = object_of(params, &what, value)?;
@@ -266,6 +288,16 @@ fn parse_record(
             &format!("its kind is {kind} and its payload is a {}", parsed.kind()),
         ));
     }
+    let encode_error = |e: serde_json::Error| params.invalid(format!("{what}: {e}"));
+    let bytes = canonical_json(payload).map_err(encode_error)?.into_bytes();
+    // Counted before the digest, so a document over the payload bound costs no further digest.
+    *payload_bytes += bytes.len();
+    if *payload_bytes > MAX_DOCUMENT_PAYLOAD_BYTES {
+        return Err(import_too_large(
+            params,
+            format!("more than {MAX_DOCUMENT_PAYLOAD_BYTES} bytes of payload by operation {operation_id}, record {position}"),
+        ));
+    }
     let observed_at_us = integer_of(params, &what, object, "observed_at_us")?;
     let recorded_at_us = integer_of(params, &what, object, "recorded_at_us")?;
     let supersedes_sequence = opt_integer_of(params, &what, object, "supersedes_sequence")?;
@@ -278,11 +310,8 @@ fn parse_record(
         ));
     }
     let payload_digest = text_of(params, &what, object, "payload_digest")?;
-    let encode_error = |e: serde_json::Error| params.invalid(format!("{what}: {e}"));
-    if !record_digests(payload, observed_at_us)
-        .map_err(encode_error)?
-        .contains(&payload_digest)
-    {
+    let [stated, unstated] = record_digests(payload, observed_at_us).map_err(encode_error)?;
+    if payload_digest != stated && payload_digest != unstated {
         return Err(integrity(
             params,
             operation_id,
@@ -290,7 +319,15 @@ fn parse_record(
             "payload_digest is not the digest operation.record computes from its payload and observed time",
         ));
     }
-    let bytes = canonical_json(payload).map_err(encode_error)?.into_bytes();
+    // operation.record stores the time of the call as both times when the item states none.
+    if payload_digest != stated && observed_at_us != recorded_at_us {
+        return Err(integrity(
+            params,
+            operation_id,
+            position,
+            "its digest is over no stated observed time, so it was observed when it was recorded, and its observed_at_us is not its recorded_at_us",
+        ));
+    }
     Ok(ImportedRecord {
         sequence,
         kind,
@@ -333,21 +370,19 @@ fn parse_document(
         ));
     };
     // Counted before any record is read, so an oversized document costs no digest.
+    if entries.len() > MAX_DOCUMENT_OPERATIONS {
+        return Err(import_too_large(
+            params,
+            format!("{} operations", entries.len()),
+        ));
+    }
     let records: usize = entries
         .iter()
         .filter_map(|entry| entry.get("records").and_then(Value::as_array))
         .map(Vec::len)
         .sum();
-    let too_large = |holds: String| {
-        params.refused(Refusal::new(
-            "import_too_large",
-            format!(
-                "the document holds {holds}; one import takes at most {MAX_DOCUMENT_RECORDS} records and {MAX_DOCUMENT_PAYLOAD_BYTES} bytes of payload"
-            ),
-        ))
-    };
     if records > MAX_DOCUMENT_RECORDS {
-        return Err(too_large(format!("{records} records")));
+        return Err(import_too_large(params, format!("{records} records")));
     }
     let mut operations: Vec<ImportedOperation> = Vec::with_capacity(entries.len());
     let mut ids = BTreeSet::new();
@@ -373,12 +408,17 @@ fn parse_document(
         let parsed = items
             .iter()
             .enumerate()
-            .map(|(position, item)| parse_record(params, &operation_id, position, item, &mut keys))
+            .map(|(position, item)| {
+                parse_record(
+                    params,
+                    &operation_id,
+                    position,
+                    item,
+                    &mut keys,
+                    &mut payload_bytes,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        payload_bytes += parsed
-            .iter()
-            .map(|record| record.bytes.len())
-            .sum::<usize>();
         operations.push(ImportedOperation {
             definition: parse_definition(params, &what, object.get("definition"))?,
             parent: opt_text_of(params, &what, object, "parent_operation_id")?,
@@ -388,11 +428,6 @@ fn parse_document(
             records: parsed,
             operation_id,
         });
-    }
-    if payload_bytes > MAX_DOCUMENT_PAYLOAD_BYTES {
-        return Err(too_large(format!(
-            "{records} records and {payload_bytes} bytes of payload"
-        )));
     }
     Ok(operations)
 }
@@ -452,6 +487,13 @@ impl OperationPack {
         let mut reader = self.runtime.sql().reader().await?;
         let mut rows = match (ids, type_id) {
             (Some(ids), _) => {
+                let unique: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+                if unique.len() > MAX_DOCUMENT_OPERATIONS {
+                    return Err(export_too_large(
+                        &params,
+                        format!("{} operations", unique.len()),
+                    ));
+                }
                 let visible = token.visible_namespace_strs();
                 let mut seen = BTreeSet::new();
                 let mut rows = Vec::new();
@@ -524,7 +566,14 @@ impl OperationPack {
             ));
         }
         keyed.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        if keyed.len() > MAX_DOCUMENT_OPERATIONS {
+            return Err(export_too_large(
+                &params,
+                format!("{} operations", keyed.len()),
+            ));
+        }
 
+        // Stops at the first operation that takes the totals over a bound.
         let (mut records, mut payload_bytes) = (0usize, 0usize);
         for (_, operation_id, _) in &keyed {
             let Some(totals) = reader
@@ -540,14 +589,12 @@ impl OperationPack {
             payload_bytes = payload_bytes.saturating_add(
                 usize::try_from(col_i64(&totals, "payload_bytes")?).unwrap_or(usize::MAX),
             );
-        }
-        if records > MAX_DOCUMENT_RECORDS || payload_bytes > MAX_DOCUMENT_PAYLOAD_BYTES {
-            return Err(params.refused(Refusal::new(
-                "export_too_large",
-                format!(
-                    "the document would hold {records} records and {payload_bytes} bytes of payload; one export holds at most {MAX_DOCUMENT_RECORDS} records and {MAX_DOCUMENT_PAYLOAD_BYTES} bytes of payload, so name fewer operations by ids or type"
-                ),
-            )));
+            if records > MAX_DOCUMENT_RECORDS || payload_bytes > MAX_DOCUMENT_PAYLOAD_BYTES {
+                return Err(export_too_large(
+                    &params,
+                    format!("at least {records} records and {payload_bytes} bytes of payload"),
+                ));
+            }
         }
 
         let mut operations = Vec::with_capacity(keyed.len());

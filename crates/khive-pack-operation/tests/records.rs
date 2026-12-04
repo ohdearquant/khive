@@ -496,6 +496,17 @@ async fn an_import_refused_writes_nothing() {
     let mut large = document.clone();
     large["operations"][p]["records"] = json!(too_many);
     cases.push(("import_too_large", large));
+    let crowded = json!({"format": document["format"], "operations": too_many});
+    cases.push(("import_too_large", crowded));
+    // town was recorded with no stated time, so it was observed when it was recorded.
+    let town = records_of(&document, &child)
+        .iter()
+        .position(|record| record["caller_key"] == "town")
+        .expect("town");
+    let mut backdated = document.clone();
+    let observed = &mut backdated["operations"][c]["records"][town]["observed_at_us"];
+    *observed = json!(observed.as_i64().expect("observed") - 1);
+    cases.push(("record_integrity", backdated));
 
     for (code, case) in cases {
         let refused = store.import(&case).await.expect_err(code).to_string();
@@ -507,6 +518,48 @@ async fn an_import_refused_writes_nothing() {
         .await
         .expect("the unchanged document");
     assert_eq!(store.held().await, document);
+}
+
+/// The payload is counted as records are read, before each record's digest: a document that
+/// crosses the payload bound is refused as too large, not by the digest of the record that
+/// crosses it.
+#[tokio::test]
+async fn the_payload_bound_is_counted_before_each_digest() {
+    let (a, _parent, child) = office_store().await;
+    let document = a.held().await;
+    let c = document["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .position(|entry| entry["operation_id"] == child.as_str())
+        .expect("child");
+    let town = records_of(&document, &child)
+        .iter()
+        .position(|record| record["caller_key"] == "town")
+        .expect("town");
+    let mut large = document.clone();
+    let value = &mut large["operations"][c]["records"][town]["payload"]["value"];
+    assert_eq!(*value, json!("Hillside"));
+    *value = json!("x".repeat(5 * 1024 * 1024));
+
+    let b = Store::new();
+    b.define().await;
+    let refused = b.import(&large).await.expect_err("large").to_string();
+    assert!(refused.contains("import_too_large"), "{refused}");
+    assert!(!refused.contains("record_integrity"), "{refused}");
+    assert_eq!(b.held().await["operations"], json!([]));
+}
+
+/// An export of more operations than the bound is refused naming the count.
+#[tokio::test]
+async fn an_export_of_more_operations_than_the_bound_is_refused() {
+    let store = Store::new();
+    for _ in 0..10_001 {
+        store.open(json!({})).await;
+    }
+    let refused = store.refused("operation.export_records", json!({})).await;
+    assert!(refused.contains("export_too_large"), "{refused}");
+    assert!(refused.contains("10001 operations"), "{refused}");
 }
 
 /// A token for the type namespace reaches no operation through either verb; the office's token
@@ -598,8 +651,9 @@ async fn an_untyped_operation_travels_with_no_definition() {
     assert_eq!(b.held().await, document);
 }
 
-/// export_records takes ids or type, not both; an unknown id is not found; a document over the
-/// payload bound is refused naming its counts, and a smaller one passes.
+/// export_records takes ids or type, not both; an unknown id is not found; more ids than the
+/// operation bound are refused before any is read; a document over the payload bound is refused
+/// naming its counts, which stop at the operation that crosses it, and a smaller one passes.
 #[tokio::test]
 async fn an_export_is_bounded_and_names_its_operations_one_way() {
     let (a, parent, child) = office_store().await;
@@ -620,6 +674,14 @@ async fn an_export_is_bounded_and_names_its_operations_one_way() {
         .await
         .expect_err("unknown");
     assert!(matches!(unknown, RuntimeError::NotFound(_)), "{unknown}");
+    let many: Vec<String> = (0..10_001)
+        .map(|index| format!("no-such-{index}"))
+        .collect();
+    let crowded = a
+        .refused("operation.export_records", json!({"ids": many}))
+        .await;
+    assert!(crowded.contains("export_too_large"), "{crowded}");
+    assert!(crowded.contains("10001 operations"), "{crowded}");
     let by_type = a
         .call("operation.export_records", json!({"type": "permit"}))
         .await;
@@ -630,9 +692,16 @@ async fn an_export_is_bounded_and_names_its_operations_one_way() {
         .map(|index| json!({"kind": "fact", "key": format!("page-{index}"), "field": "page", "value": text}))
         .collect();
     a.record(&child, json!(facts)).await;
+    // Opened after child, so it is counted after the operation that crosses the bound.
+    let later = a.open(json!({})).await;
+    a.record(
+        &later,
+        json!([{"kind": "fact", "key": "note", "field": "note", "value": "filed"}]),
+    )
+    .await;
     let refused = a.refused("operation.export_records", json!({})).await;
     assert!(refused.contains("export_too_large"), "{refused}");
-    assert!(refused.contains("567 records"), "{refused}");
+    assert!(refused.contains("at least 567 records"), "{refused}");
     let small = a
         .call("operation.export_records", json!({"ids": [parent]}))
         .await;
