@@ -1,6 +1,7 @@
-//! Operations opened with no type, the goal list and word list of a namespace, and the goals an
-//! operation is opened for (ADR-222 A15.1 and A15.2), against an in-memory store holding the
-//! joint filing of the acceptance cases.
+//! Operations opened with no type, the goal list and word list of a namespace, the goals an
+//! operation is opened for, and what `record` takes on an operation opened with no type
+//! (ADR-222 A15.1 to A15.3), against an in-memory store holding the joint filing of the
+//! acceptance cases.
 
 use khive_pack_operation::OperationPack;
 use khive_runtime::{
@@ -367,10 +368,6 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
             "operation.check",
             json!({"operation": operation, "as_of": AS_OF}),
         ),
-        (
-            "operation.record",
-            json!({"operation": operation, "items": [{"kind": "act", "key": "k", "step": "request"}]}),
-        ),
     ] {
         let refused = store
             .call(clerk(), verb, params)
@@ -381,28 +378,325 @@ async fn what_an_untyped_open_does_not_take_is_refused_by_name() {
             "{verb}: {refused}"
         );
     }
-}
 
-#[tokio::test]
-async fn record_does_not_take_a_goal_item_yet() {
-    let store = Store::new().await;
-    let operation = id(&store
-        .open(json!({"type": "joint-filing"}))
-        .await
-        .expect("typed"));
+    // An act on an operation with no type names an act type, which record does not take yet;
+    // bind takes no role, so it points to record.
     let refused = store
         .call(
             clerk(),
             "operation.record",
-            json!({"operation": operation, "items": [{"kind": "goal", "key": "g", "goal": "x"}]}),
+            json!({"operation": operation, "items": [{"kind": "act", "key": "k", "step": "request"}]}),
         )
         .await
-        .expect_err("a goal item");
+        .expect_err("a step on an untyped operation");
     assert!(
-        refused.contains("kind_not_available")
-            && refused.contains("goal records are not taken yet"),
+        refused.contains("kind_not_available") && refused.contains("recorded by act type"),
         "{refused}"
     );
+    let refused = store
+        .call(
+            clerk(),
+            "operation.bind",
+            json!({"operation": operation, "slot": "applicant", "identity": person("a1")}),
+        )
+        .await
+        .expect_err("bind takes no role");
+    assert!(
+        refused.contains(&format!("operation {operation} was opened with no type"))
+            && refused.contains("bind with operation.record"),
+        "{refused}"
+    );
+    assert_eq!(store.records(&operation).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_goal_record_is_read_against_the_goal_list_of_the_operations_namespace() {
+    let store = Store::new().await;
+    let typed = id(&store
+        .open(json!({"type": "joint-filing"}))
+        .await
+        .expect("typed"));
+    let untyped = id(&store.open(json!({})).await.expect("untyped"));
+    let record = |operation: &str, goal: &str| {
+        store.call(
+            clerk(),
+            "operation.record",
+            json!({"operation": operation, "items": [
+                {"kind": "goal", "key": "g", "goal": goal, "observed_at": "2030-01-02T03:04:05Z"}
+            ]}),
+        )
+    };
+    for operation in [&typed, &untyped] {
+        let refused = record(operation, "zoning permit")
+            .await
+            .expect_err("the office publishes no goal list");
+        assert!(
+            refused.contains("unknown_goal")
+                && refused.contains(&format!("{OFFICE} publishes none")),
+            "{refused}"
+        );
+    }
+    store
+        .define(clerk(), goal_list(1, &["zoning permit"]))
+        .await
+        .expect("goal list");
+    for operation in [&typed, &untyped] {
+        let before = store.records(operation).await.len();
+        let refused = record(operation, "Zoning  Permit")
+            .await
+            .expect_err("another spelling");
+        assert!(
+            refused.contains("unknown_goal")
+                && refused.contains("the listed term is \"zoning permit\""),
+            "{refused}"
+        );
+        let recorded = record(operation, "zoning permit")
+            .await
+            .expect("a listed goal");
+        assert_eq!(recorded["recorded"][0]["replayed"], false, "{recorded}");
+        let records = store.records(operation).await;
+        assert_eq!(records.len(), before + 1, "{records:?}");
+        assert_eq!(
+            records.last(),
+            Some(&format!(
+                "{}|goal|g|{STATED_US}|{{\"goal\":\"zoning permit\",\"kind\":\"goal\"}}",
+                before + 1
+            ))
+        );
+    }
+}
+
+fn words() -> Value {
+    json!({"word_list": {"version": 1, "words": [
+        {"word": "filed", "means": "reached"},
+        {"word": "withdrawn", "means": "abandoned"},
+        {"word": "returned", "means": "sent_back"},
+        {"word": "noted", "means": "none"},
+    ]}})
+}
+
+/// A form of the office's own: the document type `site-plan`, the kind `person` and the roles
+/// `applicant` and `preparer`.
+fn office_form() -> Value {
+    json!({
+        "form_id": "SP-1",
+        "revision": "2030-01",
+        "title": "Site plan",
+        "source": {"url": "https://forms.example/SP-1.pdf", "sha256": "5".repeat(64)},
+        "document_type": {"id": "site-plan", "name": "Site plan", "origin": "applicant"},
+        "subjects": [{"id": "applicant", "kind": "person", "role": "applicant"}],
+        "terms": {"kinds": ["person"], "roles": ["applicant", "preparer"]},
+        "fields": [{"name": "parcel number", "definition": "The number of the parcel.", "value_type": "text"}],
+        "items": [{"label": "Parcel", "page": 1, "order": 1, "item_kind": "text",
+            "relation": "states", "about": "applicant", "field": "parcel number"}]
+    })
+}
+
+fn document(key: &str, document_type: &str) -> Value {
+    json!({"kind": "document", "key": key, "document_type": document_type,
+        "reference": format!("ref-{key}"), "digest": format!("sha256:{}", "3".repeat(64))})
+}
+
+#[tokio::test]
+async fn an_operation_opened_with_no_type_records_against_the_forms_pack_and_its_word_list() {
+    let store = Store::new().await;
+    let loaded = store
+        .call(clerk(), "forms.load", json!({"document": office_form()}))
+        .await
+        .expect("the office loads its form");
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    store.define(clerk(), words()).await.expect("word list");
+    let operation = id(&store.open(json!({})).await.expect("untyped"));
+    let record = |items: Value| {
+        store.call(
+            clerk(),
+            "operation.record",
+            json!({"operation": operation, "items": items}),
+        )
+    };
+
+    // A slot named by the caller holds any number of identities; a fact is taken on a field
+    // the forms pack has not loaded; `about` names a document recorded before it.
+    let recorded = record(json!([
+        {"kind": "binding", "key": "b1", "slot": "applicant", "identity": person("a1"), "role": "applicant"},
+        {"kind": "binding", "key": "b2", "slot": "applicant", "identity": person("a2"),
+            "role": "applicant", "qualifier": "additional"},
+        document("d1", "site-plan"),
+        {"kind": "fact", "key": "f1", "field": "a field nobody loaded", "value": "x"},
+        {"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o1", "word": "returned", "about": ["d1"]},
+        {"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o2", "word": "noted"},
+    ]))
+    .await
+    .expect("the items of an untyped operation");
+    assert_eq!(
+        recorded["recorded"].as_array().map(Vec::len),
+        Some(6),
+        "{recorded}"
+    );
+    let records = store.records(&operation).await;
+    assert_eq!(records.len(), 6, "{records:?}");
+    assert!(
+        records[0].starts_with("1|binding|b1|")
+            && records[0].contains("\"role\":\"applicant\"")
+            && !records[0].contains("qualifier"),
+        "{records:?}"
+    );
+    assert!(
+        records[1].contains("\"qualifier\":\"additional\""),
+        "{records:?}"
+    );
+    assert!(
+        records[4].starts_with("5|observation|o1|") && records[4].contains("\"about\":[\"d1\"]"),
+        "{records:?}"
+    );
+    assert!(
+        records[5].starts_with("6|observation|o2|") && !records[5].contains("about"),
+        "{records:?}"
+    );
+
+    // `about` may name a document recorded earlier in the same call.
+    record(json!([
+        document("d2", "site-plan"),
+        {"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o3", "word": "returned", "about": ["d2", "d1"]},
+    ]))
+    .await
+    .expect("about names a document recorded earlier in the call");
+    assert_eq!(store.records(&operation).await.len(), 8);
+
+    for (items, expected) in [
+        (
+            json!([{"kind": "binding", "key": "r", "slot": "x", "identity": person("a3")}]),
+            "names the role of its identity",
+        ),
+        (
+            json!([{"kind": "binding", "key": "r", "slot": "x", "identity": person("a3"), "role": "witness"}]),
+            "unknown_role",
+        ),
+        (
+            json!([{"kind": "binding", "key": "r", "slot": "x",
+                "identity": {"kind": "parcel", "key": "p1"}, "role": "applicant"}]),
+            "unknown_kind",
+        ),
+        (
+            json!([{"kind": "binding", "key": "r", "slot": "applicant", "identity": person("a1"), "role": "applicant"}]),
+            "identity_already_bound",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "closed"}]),
+            "unknown_word",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "Returned"}]),
+            "the listed word is \"returned\"",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "noted", "about": ["d1"]}]),
+            "\"noted\" means none",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned", "about": ["f1"]}]),
+            "unknown_record",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "returned", "about": ["nothing"]}]),
+            "unknown_record",
+        ),
+        (
+            json!([{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "r", "word": "filed", "check": "c"}]),
+            "a check is declared by a type",
+        ),
+        (
+            json!([{"kind": "variant", "key": "r", "variant": "v"}]),
+            "a variant is a variant of a type",
+        ),
+        (
+            json!([document("r", "deed")]),
+            "is not loaded in the forms pack of local, where operation",
+        ),
+        // A refusal inside the write keeps out the items before it.
+        (
+            json!([
+                {"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o4", "word": "noted"},
+                {"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o5", "word": "returned", "about": ["missing"]},
+            ]),
+            "unknown_record",
+        ),
+    ] {
+        let refused = record(items.clone()).await.expect_err("refused");
+        assert!(refused.contains(expected), "{items}: {refused}");
+    }
+    assert_eq!(store.records(&operation).await.len(), 8);
+}
+
+#[tokio::test]
+async fn words_come_from_the_namespace_the_operation_is_written_in_and_typed_records_take_none_of_the_untyped_fields(
+) {
+    let store = Store::new().await;
+    store
+        .define(author(), words())
+        .await
+        .expect("the type namespace publishes a word list");
+    let operation = id(&store.open(json!({})).await.expect("untyped"));
+    let refused = store
+        .call(
+            clerk(),
+            "operation.record",
+            json!({"operation": operation, "items": [{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o", "word": "filed"}]}),
+        )
+        .await
+        .expect_err("the office publishes no word list");
+    assert!(
+        refused.contains("unknown_word") && refused.contains(&format!("{OFFICE} publishes none")),
+        "{refused}"
+    );
+
+    // An actor writing in another namespace is refused before anything is read for it.
+    let other = RequestIdentity {
+        namespace: TYPES.to_owned(),
+        actor_id: Some("type-author".to_owned()),
+        visible_namespaces: vec![OFFICE.to_owned()],
+        ..Default::default()
+    };
+    let refused = store
+        .call(
+            other,
+            "operation.record",
+            json!({"operation": operation, "namespace": TYPES, "items": [{"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o", "word": "filed"}]}),
+        )
+        .await
+        .expect_err("another namespace");
+    assert!(
+        refused.contains("operation_not_in_write_namespace"),
+        "{refused}"
+    );
+
+    let typed = id(&store
+        .open(json!({"type": "joint-filing"}))
+        .await
+        .expect("typed"));
+    let before = store.records(&typed).await;
+    for (item, expected) in [
+        (
+            json!({"kind": "binding", "key": "b", "slot": "preparer", "identity": person("p"), "role": "applicant"}),
+            "takes no role or qualifier",
+        ),
+        (
+            json!({"kind": "observation", "observed_at": "2030-01-02T03:04:05Z", "producer": "registry", "key": "o", "word": "filed", "about": ["x"]}),
+            "about is taken only on an operation opened with no type",
+        ),
+    ] {
+        let refused = store
+            .call(
+                clerk(),
+                "operation.record",
+                json!({"operation": typed, "items": [item]}),
+            )
+            .await
+            .expect_err("refused on a typed operation");
+        assert!(refused.contains(expected), "{item}: {refused}");
+    }
+    assert_eq!(store.records(&typed).await, before);
+    assert_eq!(store.records(&operation).await, Vec::<String>::new());
 }
 
 #[tokio::test]

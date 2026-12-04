@@ -3239,6 +3239,9 @@ operations only.
 
 `record` takes on an untyped operation the items it takes on a typed one, read as follows. Anything
 a typed operation checks against its type is checked here against the forms pack and the two lists.
+The forms pack's terms and document types, the goal list and the word list are read in the
+namespace the operation is written in, as `open` reads its goals; a namespace that publishes no
+word list refuses every word (`unknown_word`).
 
 - `binding`: `{slot, identity, role, qualifier?}`. The slot name is the caller's. `role` must be a
   role the forms pack has loaded (A1.1), and `identity.kind` a kind it has loaded, else

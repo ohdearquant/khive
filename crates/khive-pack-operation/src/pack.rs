@@ -20,7 +20,7 @@ use khive_types::{
 use crate::definition::{
     compile_document, declared_subjects, digest, fold, named_fields, step_type_refs,
     write_canonical_field_names, Available, Compiled, Document, FactField, GoalList, OperationType,
-    Refusal, SourceOrder, StepType, Stored,
+    Refusal, SourceOrder, StepType, Stored, WordList, WordMeans,
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, missing_sought,
@@ -79,7 +79,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.open",
-        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings yet (kind_not_available), and bind, record, frontier and check refuse it until they read operations with no type. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The type must be published in another namespace, one the call reads. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
+        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings here (kind_not_available): operation.record binds them, each naming its role. bind, frontier and check refuse such an operation until they read operations with no type. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The type must be published in another namespace, one the call reads. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -94,7 +94,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.bind",
-        description: "Record that an identity fills a slot of an operation. A slot of one identity takes one; binding the same identity again is a replay. The reply names recorded_by, the actor whose call first wrote the binding, or null for a binding written before the pack kept it.",
+        description: "Record that an identity fills a slot of an operation. A slot of one identity takes one; binding the same identity again is a replay. The reply names recorded_by, the actor whose call first wrote the binding, or null for a binding written before the pack kept it. An operation opened with no type is refused: operation.record binds there, naming the role.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -107,7 +107,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. Acts there are refused as kind_not_available, and variants and checks as invalid input. A binding on a typed operation takes no role or qualifier, and an observation there no about.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -116,7 +116,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
                 "items",
                 "array",
                 true,
-                "Items, each {kind, key, observed_at?} with: binding {slot, identity}; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results; document {document_type, reference, digest, issued_by?, issued_on?}, the document of that type the operation holds, with the identity that issued it and the day it was issued.",
+                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (record keys) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?}, the document of that type the operation holds, with the identity that issued it and the day it was issued; goal {goal}, a term of the goal list.",
             ),
         ],
     },
@@ -557,6 +557,52 @@ struct Loaded {
     step_types: HashMap<String, StepType>,
 }
 
+/// An operation as a write reads it: one of a published type, or one opened with no type
+/// (ADR-222 A15).
+enum Target {
+    Typed(Box<Loaded>),
+    Untyped {
+        operation_id: String,
+        namespace: String,
+    },
+}
+
+impl Target {
+    fn operation_id(&self) -> &str {
+        match self {
+            Target::Typed(loaded) => &loaded.operation_id,
+            Target::Untyped { operation_id, .. } => operation_id,
+        }
+    }
+
+    fn namespace(&self) -> &str {
+        match self {
+            Target::Typed(loaded) => &loaded.namespace,
+            Target::Untyped { namespace, .. } => namespace,
+        }
+    }
+}
+
+/// Refuse a write to an operation recorded in a namespace other than the caller's.
+fn check_write_namespace(
+    params: &Params,
+    target: &Target,
+    token: &NamespaceToken,
+) -> Result<(), RuntimeError> {
+    let namespace = token.namespace().as_str();
+    if target.namespace() != namespace {
+        return Err(params.refused(Refusal::new(
+            "operation_not_in_write_namespace",
+            format!(
+                "operation {} is recorded in {}, not in {namespace}",
+                target.operation_id(),
+                target.namespace()
+            ),
+        )));
+    }
+    Ok(())
+}
+
 impl Loaded {
     fn type_view(&self) -> Value {
         json!({
@@ -570,7 +616,9 @@ impl Loaded {
 
 #[path = "pack_record_items.rs"]
 mod record_items;
-use record_items::{check_item, parse_item, prepare, Prepared, MAX_RECORD_ITEMS};
+use record_items::{
+    check_item, check_untyped_item, parse_item, prepare, Prepared, MAX_RECORD_ITEMS,
+};
 
 impl OperationPack {
     async fn define(
@@ -791,7 +839,7 @@ impl OperationPack {
             let Some(pinned) = &pinned else {
                 return Err(params.refused(Refusal::new(
                     "kind_not_available",
-                    "bindings on an operation opened with no type are not taken yet; open it with no bindings",
+                    "bindings on an operation opened with no type are not taken by open; open it with no bindings and bind with operation.record, naming the role",
                 )));
             };
             for (slot_name, value) in given {
@@ -846,6 +894,8 @@ impl OperationPack {
                     Payload::Binding {
                         slot: slot.clone(),
                         identity: identity.clone(),
+                        role: None,
+                        qualifier: None,
                     },
                     format!("open:{slot}:{index}"),
                     observed_at_us,
@@ -1080,7 +1130,19 @@ impl OperationPack {
             .ok_or_else(|| params.invalid("identity is required"))?;
         let identity = parse_identity(&params, "identity", &identity_value)?;
         let observed_at_us = params.time("observed_at")?;
-        let payload = Payload::Binding { slot, identity };
+        // An operation opened with no type binds through `record`, with the role of the
+        // identity (ADR-222 A15.3); `bind` takes no role.
+        if let Target::Untyped { .. } = self.load_target(&operation_id, token).await? {
+            return Err(params.invalid(format!(
+                "operation {operation_id} was opened with no type; bind with operation.record, a binding item that names the role of its identity"
+            )));
+        }
+        let payload = Payload::Binding {
+            slot,
+            identity,
+            role: None,
+            qualifier: None,
+        };
         let mut item = prepare(&params, payload, String::new(), observed_at_us)?;
         item.key = match params.opt_str("key")? {
             Some(key) => key,
@@ -1126,17 +1188,136 @@ impl OperationPack {
             .enumerate()
             .map(|(index, value)| parse_item(&params, index, value))
             .collect::<Result<Vec<_>, _>>()?;
-        self.check_documents(&params, &operation_id, &prepared, registry, token)
+        let target = self.load_target(&operation_id, token).await?;
+        // The forms pack and the lists are read in the caller's namespace, so the operation must
+        // be written there before anything is read for it.
+        check_write_namespace(&params, &target, token)?;
+        for item in &prepared {
+            match &target {
+                Target::Typed(loaded) => check_item(&params, loaded, item)?,
+                Target::Untyped { .. } => check_untyped_item(&params, item)?,
+            }
+        }
+        if let Target::Untyped { namespace, .. } = &target {
+            self.check_untyped(&params, namespace, &prepared, registry, token)
+                .await?;
+        }
+        let goals: Vec<String> = prepared
+            .iter()
+            .filter_map(|item| match &item.payload {
+                Payload::Goal { goal } => Some(goal.clone()),
+                _ => None,
+            })
+            .collect();
+        if !goals.is_empty() {
+            self.check_goals(&params, target.namespace(), &goals)
+                .await?;
+        }
+        self.check_documents(&params, &target, &prepared, registry, token)
             .await?;
         self.append(&params, &operation_id, prepared, token).await
     }
 
+    /// Read the items of an operation opened with no type against the forms pack's roles and
+    /// kinds and the word list of `namespace`, the namespace the operation is written in
+    /// (ADR-222 A15.3). Each is read once.
+    async fn check_untyped(
+        &self,
+        params: &Params,
+        namespace: &str,
+        items: &[Prepared],
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<(), RuntimeError> {
+        let bindings: Vec<(&str, &str, &str)> = items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                Payload::Binding {
+                    identity,
+                    role: Some(role),
+                    ..
+                } => Some((item.key.as_str(), role.as_str(), identity.kind.as_str())),
+                _ => None,
+            })
+            .collect();
+        if !bindings.is_empty() {
+            let terms =
+                Terms::from_reply(&forms_read(registry, token, "forms.terms", json!({})).await?);
+            for (key, role, kind) in bindings {
+                if !terms.knows("role", role) {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_role",
+                        format!(
+                            "{key}: \"{role}\" is not a role of {namespace} by name or alias; load it with forms.load"
+                        ),
+                    )));
+                }
+                if !terms.knows("kind", kind) {
+                    return Err(params.refused(Refusal::new(
+                        "unknown_kind",
+                        format!(
+                            "{key}: \"{kind}\" is not a kind of {namespace} by name or alias; load it with forms.load"
+                        ),
+                    )));
+                }
+            }
+        }
+        let observations: Vec<(&str, &str, bool)> = items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                Payload::Observation { word, about, .. } => {
+                    Some((item.key.as_str(), word.as_str(), about.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        let Some(&(first_key, first_word, _)) = observations.first() else {
+            return Ok(());
+        };
+        let Some((_, list)) = newest_word_list(&self.runtime, namespace).await? else {
+            return Err(params.refused(Refusal::new(
+                "unknown_word",
+                format!(
+                    "{first_key}: word \"{first_word}\" is not in a word list: {namespace} publishes none; publish one with operation.define (word_list)"
+                ),
+            )));
+        };
+        for (key, word, about) in observations {
+            let Some(held) = list.words.iter().find(|held| held.word == word) else {
+                let reason = match list.words.iter().find(|held| fold(&held.word) == fold(word)) {
+                    Some(held) => format!(
+                        "{key}: word \"{word}\" is not in the word list of {namespace} (v{}); the listed word is \"{}\"",
+                        list.version, held.word
+                    ),
+                    None => format!(
+                        "{key}: word \"{word}\" is not in the word list of {namespace} (v{})",
+                        list.version
+                    ),
+                };
+                return Err(params.refused(Refusal::new("unknown_word", reason)));
+            };
+            if about && held.means != WordMeans::SentBack {
+                let means = match held.means {
+                    WordMeans::Reached => "reached",
+                    WordMeans::Abandoned => "abandoned",
+                    WordMeans::SentBack => "sent_back",
+                    WordMeans::Nothing => "none",
+                };
+                return Err(params.invalid(format!(
+                    "{key}: about is taken only with a word that means sent_back, and \"{word}\" means {means} in the word list of {namespace}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a `document` item whose type the forms pack has not loaded where the operation's
-    /// type is published (ADR-222 A8.2), before anything is written. Each type is read once.
+    /// type is published (ADR-222 A8.2), or, for an operation opened with no type, where the
+    /// operation is written (A15.3), before anything is written. Each type is read once.
     async fn check_documents(
         &self,
         params: &Params,
-        operation_id: &str,
+        target: &Target,
         items: &[Prepared],
         registry: &VerbRegistry,
         token: &NamespaceToken,
@@ -1152,29 +1333,54 @@ impl OperationPack {
         if named.is_empty() {
             return Ok(());
         }
-        let loaded = self.load(operation_id, token).await?;
+        let read_in = match target {
+            Target::Typed(loaded) => Some(loaded.type_namespace.as_str()),
+            Target::Untyped { .. } => None,
+        };
         for (document_type, key) in named {
-            if document_type_node(registry, token, Some(&loaded.type_namespace), document_type)
+            if document_type_node(registry, token, read_in, document_type)
                 .await?
-                .is_none()
+                .is_some()
             {
-                return Err(params.refused(Refusal::new(
-                    "unknown_document_type",
-                    format!(
-                        "{key}: document type \"{document_type}\" is not loaded in the forms pack of {}, where {} is published; load it with forms.load",
-                        loaded.type_namespace, loaded.definition.id
-                    ),
-                )));
+                continue;
             }
+            let reason = match target {
+                Target::Typed(loaded) => format!(
+                    "{key}: document type \"{document_type}\" is not loaded in the forms pack of {}, where {} is published; load it with forms.load",
+                    loaded.type_namespace, loaded.definition.id
+                ),
+                Target::Untyped {
+                    operation_id,
+                    namespace,
+                } => format!(
+                    "{key}: document type \"{document_type}\" is not loaded in the forms pack of {namespace}, where operation {operation_id} is written; load it with forms.load"
+                ),
+            };
+            return Err(params.refused(Refusal::new("unknown_document_type", reason)));
         }
         Ok(())
     }
 
+    /// The operation, read for a verb that reads an operation of a published type only.
     async fn load(
         &self,
         operation_id: &str,
         token: &NamespaceToken,
     ) -> Result<Loaded, RuntimeError> {
+        match self.load_target(operation_id, token).await? {
+            Target::Typed(loaded) => Ok(*loaded),
+            Target::Untyped { .. } => Err(RuntimeError::InvalidInput(format!(
+                "operation {operation_id} was opened with no type, and this verb reads an operation of a published type only"
+            ))),
+        }
+    }
+
+    /// The operation with its pinned type, or the operation opened with no type.
+    async fn load_target(
+        &self,
+        operation_id: &str,
+        token: &NamespaceToken,
+    ) -> Result<Target, RuntimeError> {
         let mut reader = self.runtime.sql().reader().await?;
         let not_found = || RuntimeError::NotFound(format!("operation {operation_id}"));
         let Some(row) = reader
@@ -1196,9 +1402,10 @@ impl OperationPack {
             col_opt_i64(&row, "definition_version")?,
             col_opt_text(&row, "definition_digest")?,
         ) else {
-            return Err(RuntimeError::InvalidInput(format!(
-                "operation {operation_id} was opened with no type, and this verb reads an operation of a published type only"
-            )));
+            return Ok(Target::Untyped {
+                operation_id: col_text(&row, "operation_id")?,
+                namespace,
+            });
         };
         let get = |id: &str, version: i64| {
             stmt(
@@ -1228,7 +1435,7 @@ impl OperationPack {
                 .map_err(|e| RuntimeError::Internal(format!("step type {}: {e}", pinned.id)))?;
             step_types.insert(step.name.clone(), step_type);
         }
-        Ok(Loaded {
+        Ok(Target::Typed(Box::new(Loaded {
             operation_id: col_text(&row, "operation_id")?,
             namespace,
             opened_by: col_text(&row, "opened_by")?,
@@ -1238,7 +1445,7 @@ impl OperationPack {
             type_digest,
             definition,
             step_types,
-        })
+        })))
     }
 
     async fn append(
@@ -1248,17 +1455,9 @@ impl OperationPack {
         items: Vec<Prepared>,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
-        let loaded = self.load(operation_id, token).await?;
+        let target = self.load_target(operation_id, token).await?;
+        check_write_namespace(params, &target, token)?;
         let namespace = token.namespace().as_str().to_owned();
-        if loaded.namespace != namespace {
-            return Err(params.refused(Refusal::new(
-                "operation_not_in_write_namespace",
-                format!(
-                    "operation {operation_id} is recorded in {}, not in {namespace}",
-                    loaded.namespace
-                ),
-            )));
-        }
         let mut keys = BTreeSet::new();
         for item in &items {
             if !keys.insert(item.key.clone()) {
@@ -1267,31 +1466,48 @@ impl OperationPack {
                     format!("key {} appears twice in one request", item.key),
                 )));
             }
-            check_item(params, &loaded, item)?;
+            match &target {
+                Target::Typed(loaded) => check_item(params, loaded, item)?,
+                Target::Untyped { .. } => check_untyped_item(params, item)?,
+            }
         }
-        let slots: HashMap<String, bool> = loaded
-            .definition
-            .slots
-            .iter()
-            .map(|slot| (slot.name.clone(), slot.repeats))
-            .collect();
-        let act_slots: HashMap<String, String> = loaded
-            .step_types
-            .iter()
-            .map(|(name, step_type)| (name.clone(), step_type.by.clone()))
-            .collect();
-        let required: BTreeSet<String> = loaded
-            .definition
-            .slots
-            .iter()
-            .filter(|slot| slot.required)
-            .map(|slot| slot.name.clone())
-            .collect();
-        let facts = loaded.definition.facts.clone();
-        let type_id = loaded.definition.id.clone();
+        // An operation opened with no type has no declared slots, steps or facts: a slot named
+        // by the caller holds any number of identities (ADR-222 A15.3).
+        let typed = matches!(target, Target::Typed(_));
+        let (slots, act_slots, required, facts, type_id) = match &target {
+            Target::Typed(loaded) => (
+                loaded
+                    .definition
+                    .slots
+                    .iter()
+                    .map(|slot| (slot.name.clone(), slot.repeats))
+                    .collect::<HashMap<String, bool>>(),
+                loaded
+                    .step_types
+                    .iter()
+                    .map(|(name, step_type)| (name.clone(), step_type.by.clone()))
+                    .collect::<HashMap<String, String>>(),
+                loaded
+                    .definition
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.required)
+                    .map(|slot| slot.name.clone())
+                    .collect::<BTreeSet<String>>(),
+                loaded.definition.facts.clone(),
+                loaded.definition.id.clone(),
+            ),
+            Target::Untyped { .. } => (
+                HashMap::new(),
+                HashMap::new(),
+                BTreeSet::new(),
+                None,
+                String::new(),
+            ),
+        };
         let verb = params.verb.clone();
         let unit_verb = verb.clone();
-        let unit_id = loaded.operation_id.clone();
+        let unit_id = target.operation_id().to_owned();
         let recorded_by = token.actor().id.clone();
         let now = now_us();
         let op: AtomicUnitOp = Box::new(move |writer| {
@@ -1307,7 +1523,7 @@ impl OperationPack {
                     let payload: Payload =
                         serde_json::from_slice(&col_bytes(&row, "payload_bytes")?)
                             .map_err(|e| corrupt(format!("record payload: {e}")))?;
-                    if let Payload::Binding { slot, identity } = payload {
+                    if let Payload::Binding { slot, identity, .. } = payload {
                         bound.entry(slot).or_default().push(identity.reference());
                     }
                 }
@@ -1349,7 +1565,7 @@ impl OperationPack {
                         continue;
                     }
                     match &item.payload {
-                        Payload::Binding { slot, identity } => {
+                        Payload::Binding { slot, identity, .. } => {
                             let reference = identity.reference();
                             let held = bound.entry(slot.clone()).or_default();
                             if held.contains(&reference) {
@@ -1361,7 +1577,10 @@ impl OperationPack {
                                     ),
                                 ));
                             }
-                            if !slots.get(slot).copied().unwrap_or(false) && !held.is_empty() {
+                            if typed
+                                && !slots.get(slot).copied().unwrap_or(false)
+                                && !held.is_empty()
+                            {
                                 return Err(refuse(
                                     &unit_verb,
                                     Refusal::new(
@@ -1436,6 +1655,36 @@ impl OperationPack {
                                 for fact in matched {
                                     fact.check_value(&item.key, value)
                                         .map_err(|refusal| refuse(&unit_verb, refusal))?;
+                                }
+                            }
+                        }
+                        // An observation sends back act or document records of this operation,
+                        // written before it or earlier in this call (A15.3).
+                        Payload::Observation {
+                            about: Some(about), ..
+                        } => {
+                            for named in about {
+                                let kind = match writer
+                                    .query_row(stmt(
+                                        include_str!("../sql/record-by-key.sql"),
+                                        vec![text(&unit_id), text(named)],
+                                    ))
+                                    .await?
+                                {
+                                    Some(row) => Some(col_text(&row, "kind")?),
+                                    None => None,
+                                };
+                                if !matches!(kind.as_deref(), Some("act" | "document")) {
+                                    return Err(refuse(
+                                        &unit_verb,
+                                        Refusal::new(
+                                            "unknown_record",
+                                            format!(
+                                                "{}: about names {named}, which is no act or document record of operation {unit_id}",
+                                                item.key
+                                            ),
+                                        ),
+                                    ));
                                 }
                             }
                         }
@@ -2831,11 +3080,29 @@ async fn newest_goal_list(
     runtime: &KhiveRuntime,
     namespace: &str,
 ) -> Result<Option<(String, GoalList)>, RuntimeError> {
+    newest_namespace_list(runtime, namespace, "goal_list").await
+}
+
+/// The newest word list `namespace` publishes, read back against its digest, or none.
+async fn newest_word_list(
+    runtime: &KhiveRuntime,
+    namespace: &str,
+) -> Result<Option<(String, WordList)>, RuntimeError> {
+    newest_namespace_list(runtime, namespace, "word_list").await
+}
+
+/// The newest version of `list` that `namespace` publishes, read back against its digest, or
+/// none.
+async fn newest_namespace_list<T: serde::de::DeserializeOwned>(
+    runtime: &KhiveRuntime,
+    namespace: &str,
+    list: &str,
+) -> Result<Option<(String, T)>, RuntimeError> {
     let mut reader = runtime.sql().reader().await?;
     let Some(row) = reader
         .query_row(stmt(
             include_str!("../sql/namespace-list-newest.sql"),
-            vec![text(namespace), text("goal_list")],
+            vec![text(namespace), text(list)],
         ))
         .await?
     else {
@@ -2845,14 +3112,14 @@ async fn newest_goal_list(
     let bytes = col_bytes(&row, "list_bytes")?;
     if digest(&bytes) != held {
         return Err(corrupt(format!(
-            "goal_list v{} of {namespace} does not match its digest",
+            "{list} v{} of {namespace} does not match its digest",
             col_i64(&row, "version")?
         ))
         .into());
     }
-    let list: GoalList = serde_json::from_slice(&bytes)
-        .map_err(|e| RuntimeError::Internal(format!("goal list of {namespace}: {e}")))?;
-    Ok(Some((held, list)))
+    let value: T = serde_json::from_slice(&bytes)
+        .map_err(|e| RuntimeError::Internal(format!("{list} of {namespace}: {e}")))?;
+    Ok(Some((held, value)))
 }
 
 fn stored_summary(stored: &Stored) -> Value {

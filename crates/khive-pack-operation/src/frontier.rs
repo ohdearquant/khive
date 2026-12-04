@@ -42,9 +42,17 @@ impl Identity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Payload {
+    /// An identity bound to a slot. On an operation opened with no type the slot name is the
+    /// caller's, and `role` (with an optional `qualifier`) says what the identity is to the
+    /// operation (ADR-222 A15.3); a typed operation's slot gives both, so its bindings carry
+    /// neither.
     Binding {
         slot: String,
         identity: Identity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qualifier: Option<String>,
     },
     Fact {
         field: String,
@@ -71,6 +79,11 @@ pub(crate) enum Payload {
         check: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// On an operation opened with no type, the caller keys of the document records of
+        /// the same operation that an observation whose word means `sent_back` sends back
+        /// (ADR-222 A15.3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<Vec<String>>,
     },
     /// A document instance (ADR-222 A8.2): its type, where its bytes live and their digest,
     /// and who issued it on what date as the caller states it. The pack never holds the bytes.
@@ -316,7 +329,7 @@ impl State {
         } in records
         {
             match record {
-                Payload::Binding { slot, identity } => {
+                Payload::Binding { slot, identity, .. } => {
                     let bound = state.bindings.entry(slot.clone()).or_default();
                     if !bound
                         .iter()

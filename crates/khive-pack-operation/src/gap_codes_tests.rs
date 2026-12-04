@@ -63,6 +63,8 @@ fn view(source: &Value, lien: Option<bool>) -> Value {
         key: "officer".to_owned(),
         recorded_by: None,
         payload: Payload::Binding {
+            role: None,
+            qualifier: None,
             slot: "officer".to_owned(),
             identity: Identity {
                 kind: "person".to_owned(),

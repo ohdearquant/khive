@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   versioned `goal_list` and `word_list`. Frontier and check read past goal records. In a
   0.25.0 binary, frontier and check refuse an operation holding one, naming it (`record
   payload`), and read every other operation; its record and bind still append to it.
+- `operation.record` takes bindings, facts, observations, documents and goals on an operation
+  opened with no type. A binding names the `role` of its identity, with an optional
+  `qualifier`, and its slot holds any number of identities; role and identity kind must be terms
+  the forms pack has loaded (`unknown_role`, `unknown_kind`). An observation's word comes from
+  the word list of the operation's namespace (`unknown_word`), and a word that means `sent_back`
+  may name in `about` the act or document records it sends back (`unknown_record`). A fact is
+  taken on any field. A `goal` record is read against the goal list, on a typed operation too.
+  Acts and variants are refused there, and `operation.bind` refuses such an operation, pointing
+  to `record`. A typed operation's binding takes no role or qualifier.
 - `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
   filter while counts, total and truncation still describe the unfiltered read.
 - `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the
