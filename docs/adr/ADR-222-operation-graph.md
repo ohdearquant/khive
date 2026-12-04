@@ -3288,12 +3288,20 @@ element's document type issues: one of its requiring lines, read as A15.10 reads
 earlier document type or a field that type states, directly or through further requiring lines,
 with a visited guard. This uses A15.10's reading of requiring lines and not the frontier verb, so it
 needs nothing of A15.10 built. Every other pair is unordered, the same observed time included, and
-an element with no document type is unordered with every other. Under `voided=drop` the records an
-observation sent back (A15.3) are left out before the order is read. Under `voided=keep` they stay.
-The trace key is the digest of the canonical form of the sorted multiset of pairs (element, sorted
-multiset of the elements before it). Field names are not in the key. Two traces that are the same
-order have the same key; the key does not separate two orders in which every element has the same
-elements before it, and the help of `traces` says so.
+an element with no document type is unordered with every other. The order is transitive. Under
+`voided=drop` the records an observation sent back (A15.3) are left out before the order is read.
+Under `voided=keep`, the default of every verb that takes `voided`, they stay.
+
+A stated time cannot order two elements the form graph leaves unordered: every ordered pair is one
+whose later document type needs the earlier one. A time stated earlier or later can only leave such
+a pair unordered or, where each of the two document types needs the other, choose which comes first.
+
+The trace key is the digest of the canonical form of the `voided` mode and the sorted multiset of
+pairs (element, sorted multiset of every element before it, directly or not). Field names,
+qualifiers and binding kinds are not in the key, and a key taken under one mode selects nothing
+under the other. Two traces that are the same order have the same key; the key does not separate
+two orders in which every element has the same elements before it, and the help of `traces` says
+so.
 
 `operation.trace(operation, voided?)` returns the elements, the key, and beside each element the
 elements directly before it and the names of the fields that had a value before it and after it,
@@ -3303,15 +3311,19 @@ never a value. Each element's act type and document type carry their keys in the
 `operation.traces(goal?, document_type?, act_type?, typed?, voided?)` groups the operations the
 token reads by trace key. Per group: the key, its elements, n (operations in the group) of N
 (operations matched by the filter), and per element the field names with their counts. Under
-`voided=keep` each group also gives how many of its operations had a record sent back. It writes
-nothing and returns no identity.
+`voided=keep` each group also gives how many of its operations had a record sent back, and under
+`voided=drop` how many records it left out. Each group gives `reordered`: how many of its operations
+hold a record whose stated time is earlier than that of a record taken before it, which is where a
+stated time, and not the order of recording, set the trace. It writes nothing and returns no
+identity.
 
 ### A15.5 Finding operations
 
-`operation.list(goal?, opened_from?, opened_to?, typed?, trace?, identity?, page?)` returns headers,
-paged, of the operations the token reads: id, goals, opened_at, type and version or null, parent,
-and the latest observation's word and its meaning. Filters apply in that order of precedence for the
-index. `trace` is a trace key from `traces` and selects that group's operations. `identity` selects
+`operation.list(goal?, opened_from?, opened_to?, typed?, trace?, voided?, identity?, page?)` returns
+headers, paged, of the operations the token reads: id, goals, opened_at, type and version or null,
+parent, and the latest observation's word and its meaning. Filters apply in that order of precedence
+for the index. `trace` is a trace key from `traces` and selects that group's operations, read under
+the mode given as `voided`, which must be the mode the key was taken in. `identity` selects
 operations where it is bound.
 
 `operation.get(id)` returns one header. Records are read with `trace` or `export_records`.
@@ -3320,28 +3332,38 @@ Operations stay out of the graph (section 10).
 ### A15.6 A first version proposed from a trace group
 
 `operation.propose` takes, for a type that has no published version, `goal`, `trace` (a key from
-`traces` under that goal), `type` (the new id) and `approvers`, which says which roles may approve
-each part (section 11). There is no namespace default for approvers. It builds version 1:
+`traces` under that goal), `voided` (the mode the key was taken in), `type` (the new id) and
+`approvers`, which says which roles may approve each part (section 11). There is no namespace
+default for approvers. It builds version 1:
 
-- one slot per role and qualifier the group's elements carry, with that role and qualifier and the
-  kind its bindings share. When the bindings under one role and qualifier do not share a kind, the
-  call is refused with `slot_kind_mixed`, and the reply names the group and the role for a person to
-  split it.
-- one step per element that has an act type, by the slot of its role and qualifier, on its document
-  type. Its `after` names the steps of the elements with an act type that the trace places before
+- one slot per role and qualifier among the bindings of the group's operations whose role an element
+  of the group carries, with that role and qualifier and the kind those bindings share. Qualifier
+  and kind are read from those bindings; neither is part of an element. When the bindings under one
+  role and qualifier do not share a kind, the call is refused with `slot_kind_mixed`, and the reply
+  names the group and the role for a person to split it.
+- one step per element that has an act type, on its document type, by the slot of the binding its
+  acts' `by` names, matched by role and qualifier. An act that gives `role` alone takes the slot of
+  that role with no qualifier. When the acts of one element are performed under more than one
+  qualifier across the group, or give a role under which the group binds nothing without a
+  qualifier, the call is refused with `slot_unresolved`, and the reply names the group and the
+  element. Its `after` names the steps of the elements with an act type that the trace places before
   its element and that have no such element between them and it. A step comes after another only
   where the trace orders their elements; steps whose elements the trace leaves unordered are
   unordered in version 1. A2.3's derived edges are read as for any type, and an edge `after` already
   states is not derived again.
 - each step's `requires` and `produces` read from the facts and documents that share a `change` key
   with its act; when no change key is given, none are read, and the step has none;
-- the outcome step: the last element before the first observation whose word means `reached`. A
-  group with no such observation is refused with `no_outcome`, and the reply names the group for a
-  person to name one.
+- the outcome step. Each operation's records are read in order of observed time and then sequence,
+  as an as-of read applies them (section 9). An operation's outcome element is the element of its
+  last act before its first observation whose word means `reached`. The outcome step is the step of
+  that element when every operation of the group gives the same one. A group with an operation that
+  has no such observation is refused with `no_outcome`, and one whose operations give different
+  outcome elements with `outcome_mixed`. Each reply names the group, and `outcome_mixed` names the
+  elements with their counts, for a person to name one.
 
-Every line carries an `observed` source (section 8) whose producer is a traces read: the trace key,
-the goal, n of N, the time of the count, the digest of the set counted and the digest of the traces
-reply. This widens section 8: an observed source names its producer, a replay or a traces read. A
+Every line carries an `observed` source (section 8) whose producer is a traces read: the trace key
+and its mode, the goal, n of N, `reordered`, under `voided=drop` the records left out, the time of
+the count, the digest of the set counted and the digest of the traces reply. This widens section 8: an observed source names its producer, a replay or a traces read. A
 line the form graph also states (a requiring line of the step's document type, or a field that
 document type states) carries a `declared` source as well. Version 1 has no fork: no variant and no
 rule that skips or activates.
@@ -3355,25 +3377,31 @@ As section 12 says of every proposal, it submits a kg change set through kg `pro
 that change set's id, which names the proposal. The proposal is not published until approved
 (A15.7). The token limit of section 10 applies: a propose that writes the type namespace and reads
 operation namespaces is a declared verb under ADR-007's qualification for such verbs, and is
-declared in its own pull request.
+declared in step 4's pull request (A15.12).
 
 ### A15.7 Approval
 
 `operation.contract(type, version)` returns the parts and their digests, computed from the published
 bytes, or from a proposal's compiled bytes when given a proposal. Its vocabulary rendering and
-`check(mode="sources")` (item 6) come later and change nothing here.
+`check(mode="sources")` (build order item 6, which A15.12 places later) change nothing here.
 
-`operation.approve(type, version, part, part_digest)` writes one row of `operation_approvals` with
-every column section 11 names. It refuses a part digest that does not match, and an actor whose role
-the type, or for a version 1 the proposal's `approvers`, does not allow for that part. For a
-proposed version 1, the approval that completes every part publishes the version in the same
-transaction (section 12). Approvals keep matching by part digest across versions, as section 11
-says.
+`operation.approve(type, version, part, part_digest, proposal?)` writes one row of
+`operation_approvals` with every column section 11 names. A version not yet published is approved
+through its proposal: `proposal` names the kg change set `propose` returned, it is required for such
+a version (`proposal_required`), and the part digest is checked against that proposal's compiled
+bytes. It refuses a part digest that does not match, and an actor whose role the type, or for a
+version 1 the proposal's `approvers`, does not allow for that part. A version 1's approvers are the
+proposer's choice, so the actor that called `propose` for it may not approve any of its parts
+(`proposer_approval`). For a proposed version 1, the approval that completes every part publishes
+the version in the same transaction (section 12). Approvals keep matching by part digest across
+versions, as section 11 says.
 
 An approval row belongs to the namespace it is written in. A type read from another namespace
 arrives unapproved in the reading namespace, and it is approved there only when that namespace's
 own approvals cover every part, matched by part digest as section 11 matches them. An approval in
-the publishing namespace approves nothing elsewhere.
+the publishing namespace approves nothing elsewhere. Approving a type read from another namespace
+writes the reading namespace and reads the publishing one, so for that use `approve` is a declared
+verb under ADR-007's qualification, declared in step 5's pull request (A15.12).
 
 ### A15.8 conform as a read against any type
 
@@ -3383,6 +3411,11 @@ the operation against that type or that proposal's compiled bytes, typed or not,
 `proposal` is a new parameter: the id of the kg change set `operation.propose` returned (A15.6,
 section 12), for a version 1 as for a later version. A finished operation is only ever read this
 way. Placement of acts given by act type uses A3.6's fit rule against the version read.
+
+The type, version or proposal is looked up only in the namespaces the call reads, and one in a
+namespace the call does not read is refused as `open` refuses it (#7238), so a per-element result
+never shows the structure of a type the caller cannot read. `contract`, `approve` and `propose`
+look types and proposals up the same way.
 
 ### A15.9 The typing record
 
@@ -3414,7 +3447,8 @@ frontier alike. It changes a published read: CHANGELOG and help.
 
 ### A15.12 Build order
 
-These replace items 6 to 10 of the build order, in this order, each its own pull request:
+These six come next, in this order, each its own pull request, ahead of what remains of items 6 to
+10 of the build order:
 
 1. `open` with no type, `observed_at` and `goals`; the goal list and the word list (A15.1, A15.2).
 2. `record` on an untyped operation, including A3.6's act form for typed operations, documents with
@@ -3427,7 +3461,14 @@ These replace items 6 to 10 of the build order, in this order, each its own pull
 Step 4 builds the conformance read that its measure needs (A15.6), over a proposal's compiled
 bytes, with no verb of its own; step 6 adds `operation.conform` as the verb over that read.
 
-Then `list` and `get` (A15.5), the typing record (A15.9), the untyped frontier (A15.10), forks in a
-later proposal, and items 8 and 9 of the build order as written, replay first. Items 11 to 13 are
-unchanged. The namespace refusal of #7238 and the ADR-007 declaration for `open` and `record` come
-before step 1.
+They take over these parts of items 6 to 10: `contract` with part digests from item 6, item 7
+whole, `conform` from item 8, a version 1 from item 9, and untyped operations, `trace` and `traces`
+from item 10. Then, in this order: `list` and `get` (A15.5), the typing record (A15.9), the untyped
+frontier (A15.10), the rest of item 6 (sources of three kinds, the disagreement list and
+`check(mode="sources")`), and the rest of items 8 and 9 as written, replay first, with forks in a
+later proposal under item 9. Items 11 to 13 are unchanged.
+
+The namespace refusal of #7238 and the ADR-007 declaration for `open` and `record` come before
+step 1. `propose` is declared in step 4's pull request and `approve` in step 5's (A15.6, A15.7).
+Neither step merges before ADR-007's qualification is accepted, so no verb that writes one
+namespace and reads another reaches a release without it.
