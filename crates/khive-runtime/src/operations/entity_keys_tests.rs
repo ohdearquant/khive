@@ -957,3 +957,6 @@ async fn a_replanned_bulk_row_keeps_its_id_and_takes_the_new_payload() {
     assert_eq!(stored.name, "Second");
     assert_eq!(live_count(&rt, &tok, "concept").await, 1);
 }
+
+#[path = "entity_key_contention_tests.rs"]
+mod contention;

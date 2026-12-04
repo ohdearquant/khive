@@ -146,6 +146,7 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
             || context.request_state == khive_storage::WriterTaskRequestState::SideEffectsUnknown
     });
     let receipt_projection = crate::visibility_receipts::receipt_error_projection(&error);
+    let mut named_retryable = None;
     let named_disposition = match &error {
         RuntimeError::Storage(error) if error.is_write_outcome_unknown() => Some("unknown"),
         RuntimeError::Storage(error)
@@ -176,6 +177,10 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
                 Some("key_conflict" | "fence_conflict" | "idempotency_key_conflict"),
             ) => Some("not_committed"),
             (khive_types::ErrorKind::Unavailable, Some("key_holder_unresolved")) => Some("unknown"),
+            (khive_types::ErrorKind::Unavailable, Some("entity_key_contention")) => {
+                named_retryable = Some(k.retry_hint() == khive_types::RetryHint::Retryable);
+                Some("not_committed")
+            }
             // ADR-174 A1.1: a stream member refusal carries
             // `domain_disposition: not_committed` wherever it surfaces. In
             // per-member mode it is the member's own value and the runtime
@@ -501,7 +506,8 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
         value["sqlite_primary_code"] = json!(failure.primary_code);
         value["sqlite_extended_code"] = json!(failure.extended_code);
     }
-    if let Some((retryable, _)) = receipt_projection {
+    if let Some(retryable) = named_retryable.or(receipt_projection.map(|(retryable, _)| retryable))
+    {
         value["retryable"] = json!(retryable);
     }
     value["domain_disposition"] = json!(disposition.as_str());

@@ -3,7 +3,10 @@
 use std::sync::{Arc, Mutex};
 
 use khive_db::stores::{
-    entity::{entity_insert_if_absent_statement, entity_replace_if_unchanged_statement},
+    entity::{
+        entity_insert_if_absent_statement, entity_replace_if_unchanged_statement,
+        ENTITY_KEY_CLAIM_LABEL,
+    },
     event::event_insert_statements,
 };
 use khive_storage::{Entity, Event, SqlAccess, SqlStatement, SqlValue, SqlWriter, StorageError};
@@ -216,11 +219,21 @@ impl EntityFinalizationPlan {
                 .execute(statement.statement.clone())
                 .await
                 .map_err(|source| self.fail(FailureClass::RecordWrite, Some(source)))?;
-            if statement
-                .guard
-                .is_some_and(|guard| !guard.holds_for(affected))
-            {
-                return Err(self.fail(FailureClass::RecordWrite, None));
+            if let Some(guard) = statement.guard.filter(|guard| !guard.holds_for(affected)) {
+                let failure = self.fail(FailureClass::RecordWrite, None);
+                if affected == 0
+                    && guard == AffectedRowGuard::exactly(1)
+                    && statement.statement.label.as_deref() == Some(ENTITY_KEY_CLAIM_LABEL)
+                {
+                    // Keep the ordinary finalizer failure audit. The caller may
+                    // retry only after rollback proves this exact claim lost.
+                    return Err(AtomicOpFailure::GuardFailed {
+                        statement_label: statement.statement.label.clone(),
+                        expected: guard,
+                        observed: affected,
+                    });
+                }
+                return Err(failure);
             }
         }
         if super::faults::consume_success_audit_fail(&self.prepared.entity.namespace) {
