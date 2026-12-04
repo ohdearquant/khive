@@ -1308,7 +1308,10 @@ impl OperationPack {
             )));
         };
         drop(reader);
-        let applied = self.applied(loaded, None, false).await?;
+        // Every record the operation holds, observed later than now included: placement reads
+        // what was written before this call, the replay check below matches keys, and the
+        // write's stale check counts sequences, none of which a read time cuts.
+        let applied = self.applied(loaded, i64::MAX, false).await?;
         // On a type that declares variants, placement reads the variant the operation's records
         // select, and the records of this call are not among them: a pin, a fact, a check
         // result, a binding or an act of the same call could select another. A type with no
