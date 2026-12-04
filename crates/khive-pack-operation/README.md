@@ -149,13 +149,22 @@ subject. It keeps applying to later type versions and form revisions while its s
 slot exist. When its slot is gone, the subject is offered what the other rungs would offer and
 the decision is named as lapsed; when its subject is gone, the decision is listed under `lapsed`.
 
-| Verb                 | Writes                                            |
-| -------------------- | ------------------------------------------------- |
-| `operation.define`   | operation types and their step types              |
-| `operation.open`     | an operation and the bindings known when it opens |
-| `operation.bind`     | one binding                                       |
-| `operation.record`   | bindings, facts, acts and documents               |
-| `operation.frontier` | nothing                                           |
-| `operation.check`    | nothing                                           |
-| `operation.resolve`  | nothing                                           |
-| `operation.decide`   | one decision                                      |
+`operation.export_records` writes operations and their records as one document: every operation
+of the caller's namespace, or those named by `ids`, or those of one `type`. `operation.import_records`
+writes such a document into another store in one transaction, keeping every time and actor the
+document gives, after checking each record's digest against its payload and that the store
+publishes each pinned type under the same digest. A record whose item stated no observed time is
+told apart by its digest, so it becomes an item again without one.
+
+| Verb                       | Writes                                            |
+| -------------------------- | ------------------------------------------------- |
+| `operation.define`         | operation types and their step types              |
+| `operation.open`           | an operation and the bindings known when it opens |
+| `operation.bind`           | one binding                                       |
+| `operation.record`         | bindings, facts, acts and documents               |
+| `operation.frontier`       | nothing                                           |
+| `operation.check`          | nothing                                           |
+| `operation.resolve`        | nothing                                           |
+| `operation.decide`         | one decision                                      |
+| `operation.export_records` | nothing                                           |
+| `operation.import_records` | operations and their records                      |
