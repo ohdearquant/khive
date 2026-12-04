@@ -314,6 +314,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Atomic write rollback errors from the graph and runtime use concise failure descriptions,
   keeping raw storage messages and conflicting key-holder identifiers out of replies (#6996).
+- Forms loads keep one edge when a rule repeats a premise or conclusion, and warn when an item's
+  kind disagrees with its field or choice-value binding. Lint recognizes fields and values used
+  only by a printed rule. A required question and a `one_of` group on the same answer slot give
+  one missing finding; groups spanning different answer slots retain their own finding.
 - Lexical search matches canonically equivalent spellings. The text store writes each entity and
   note document's title and body in Unicode NFC and folds every query, short-token signal and
   `term_stats` term the same way, so the CJK compatibility ideograph U+F963 and its unified form

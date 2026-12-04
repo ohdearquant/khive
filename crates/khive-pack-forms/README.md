@@ -2,24 +2,29 @@
 
 A typed graph of printed forms for khive. It stores who issues a form, what kind of document each revision is, the form's sections and items, the field each item means, the allowed values of a choice field and the rules printed on the form, and keeps one field per meaning however many forms print it and however they word it.
 
+The input to `forms.load` is a document description supplied by the caller, with a form id,
+revision and source URL and digest. It does not read a PDF or visit an entry screen. A screen can
+be described with the same items, sections and optional widget metadata; the caller supplies its
+revision and source evidence just as for a printed document.
+
 The pack is linked into the server and selected by name (`--pack forms`, beside `kg`).
 
 ## Verbs
 
-| Verb | What it does |
-| --- | --- |
-| `forms.load` | Load one form from a document in one transaction. |
-| `forms.add_item` | Add an item to a loaded form and report which fields its label matches. |
-| `forms.same` | Record that an item means an existing field, or a new one. |
-| `forms.split` | Record that one label names two things: rename, add, and a general field over both. |
-| `forms.resolve` | Find the field a wording means, from the exact wording down to its initials and its words; a shared wording resolves as ambiguous, and a miss names the nearest fields. With `form`, only the labels that form prints count. |
-| `forms.neighbourhood` | Read one node with its typed edges. |
-| `forms.terms` | List the loaded kinds, roles, relations, purposes and counting qualifiers, each with its definition and aliases, and whether a relation carries. |
-| `forms.subjects` | List the subjects one form revision declares; the revision loaded last unless one is named. |
-| `forms.check` | Check a set of forms and answers against the printed rules. |
-| `forms.lint` | List nodes that break the store's invariants. |
-| `forms.export` | Export the forms graph keyed by content. |
-| `forms.replay` | Write an export into another namespace. |
+| Verb                  | What it does                                                                                                                                                                                                                 |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `forms.load`          | Load one form from a document in one transaction.                                                                                                                                                                            |
+| `forms.add_item`      | Add an item to a loaded form and report which fields its label matches.                                                                                                                                                      |
+| `forms.same`          | Record that an item means an existing field, or a new one.                                                                                                                                                                   |
+| `forms.split`         | Record that one label names two things: rename, add, and a general field over both.                                                                                                                                          |
+| `forms.resolve`       | Find the field a wording means, from the exact wording down to its initials and its words; a shared wording resolves as ambiguous, and a miss names the nearest fields. With `form`, only the labels that form prints count. |
+| `forms.neighbourhood` | Read one node with its typed edges.                                                                                                                                                                                          |
+| `forms.terms`         | List the loaded kinds, roles, relations, purposes and counting qualifiers, each with its definition and aliases, and whether a relation carries.                                                                             |
+| `forms.subjects`      | List the subjects one form revision declares; the revision loaded last unless one is named.                                                                                                                                  |
+| `forms.check`         | Check a set of forms and answers against the printed rules.                                                                                                                                                                  |
+| `forms.lint`          | List nodes that break the store's invariants.                                                                                                                                                                                |
+| `forms.export`        | Export the forms graph keyed by content.                                                                                                                                                                                     |
+| `forms.replay`        | Write an export into another namespace.                                                                                                                                                                                      |
 
 ## Types and edges
 
@@ -31,11 +36,21 @@ A document may relate its form to other forms (`relations`: a relation and a for
 
 Every form revision belongs to a document type, which contains it. A document may declare its type (`document_type`: `id`, `name`, `origin` of `applicant`, `third_party` or `work`, and an optional `issuer_class`). A form that declares none gets a type minted from its form id and title, with origin `applicant` and marked `minted`; a later revision that declares the type under that id replaces the guess, and a declaration that disagrees with a declared type is refused. `forms.lint` lists minted types and forms that no type contains, and neither keeps the graph from being clean.
 
+`origin` identifies which side produces the document: `applicant` for the applying side,
+`third_party` for an outside issuer, and `work` for a document produced by the work itself. It is
+document-type metadata; it does not record that a particular document has been produced.
+
 An item says what it does with its field (`relation`): it `asks` for it (the default), `states` it, or `requires` an attached document. A stating line is a value every document of the type carries printed on it; it names its subject and field and nothing else, `forms.check` never asks it, and an answer keyed to it comes back unplaced. A requiring line is an `attachment` item naming the id of the type it takes (`document_type`), with a writer and a necessity like an asking line; the type must already be loaded and must not be the form's own, so two types that require each other cannot both load. `forms.check` does not yet report a requiring line, because no answer attaches a document. The decisions are recorded in [ADR-223](../../docs/adr/ADR-223-forms-document-types.md).
 
 An outside system that holds values about a subject, such as a permit portal, is declared the way a document type is, with `system: true` in place of an `origin`: its record is loaded once as a form whose subjects and stating lines say which fields it holds for whom. Every line of a system's record states its field; a document that gives one an asking or requiring line is refused at `forms.load` and at `forms.add_item`, a declaration with both `system` and `origin`, or with neither, is refused, and a type minted for a form already loaded is never declared a system. The mark comes from [ADR-222](../../docs/adr/ADR-222-operation-graph.md) Amendment 1, A1.4 point 2.
 
 ## Subjects and lines
+
+A **line** is one item on one revision of a form, such as a question, an option or an attachment
+slot. Its label is the wording the form shows; its field is the meaning of the answer. Two lines
+can share a label or field and still differ by form, subject, state or printed position. In the
+`requiring` output of `forms.check`, `line` is the item's UUID and `item` is its label. A `missing`
+finding lists the items one answer would fill under `lines`.
 
 A field is role-free: `legal name`, never "the applicant's legal name". Whose value a line asks for is a subject the form revision declares: a party or a thing, with a kind and a role from term lists the caller loads (`terms` in the document), an optional qualifier, an optional row count (`repeats`, from 1 to 100) and named relations to other subjects of the same form. A subject belongs to its revision and is never merged with another form's.
 
@@ -56,3 +71,14 @@ A form may hold two of its lines to match or to differ (`constraints`: `must` is
 `forms.check` takes answers keyed by subject, field, row and state, fills only the lines they belong to, and reports each line a necessity leaves open as a `missing` finding. An answer that names no subject fills only lines about none; where the checked forms ask for its field only of subjects, it comes back unplaced. A line whose subject, section or item is enabled by a rule whose premise does not hold is not asked, and counted apart. An answer that fills only lines that are not asked comes back under `answers_not_asked` and holds no premise, so it brings nothing else into play. This holds for forms loaded without subjects as well: an answer to a line that a printed rule brings into play, given while the rule's premise does not hold, makes the check inconsistent. A required line that is bound to no field yet is reported as `line_without_field`. A constraint whose two lines are answered and asked, and whose answers break it, is reported as `constraint_unmet` naming both lines; one that cannot be compared, such as a `key` comparison with an answer that gives no key, comes back under `constraints_unchecked`. A `missing` finding names who writes the line and who already holds it. Answers that fit no subject or line come back with the reason.
 
 Two limits hold for now. A `one_of` group counts a choice line by its field, so the options of one choice cannot sit in different groups. A line repeats at most 100 times, because a check reports each unfilled row.
+
+A required question and its options in a `one_of` group report one missing answer when all the
+group's lines share that answer slot. A group spanning different fields remains a separate
+requirement. A rule can repeat a premise or conclusion without creating duplicate edges.
+`forms.lint` recognizes a field or choice value referenced by a printed rule as sourced by that
+rule, even when no item asks for it. `forms.load` warns when a choice item binds a non-choice field,
+or when a non-choice item binds a choice field or value; it keeps the supplied item for inspection.
+
+The accepted necessities are `required`, `optional`, `one_of` and `at_least_one_row`.
+`not_stated` is not an accepted value. Omitting necessity defaults a written line to `required`
+when its form declares subjects; on a form with no subjects, it remains absent.
