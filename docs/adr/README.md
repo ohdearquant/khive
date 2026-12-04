@@ -387,6 +387,8 @@ Amendments whose own status reads Proposed. Each needs the sign-off described un
 
 Amendments to accepted records:
 
+- [ADR-008 Amendment 4](ADR-008-query-layer-separation.md#amendment-4-bound-connected-match-tuples-2026-11-28)
+  proposes a deployment cap on visible binding tuples in connected comma-separated GQL matches (#6715).
 - [ADR-016 Amendment 4](ADR-016-request-dsl.md#amendment-4-2026-12-02-optional-pack-index-discovery-catalog) (2026-12-02): proposed opt-in `--catalog-verbosity index`, one row per pack with its verb count and a `verbs(pack=...)` pointer, so discovery text grows with packs rather than verbs; `full` stays the default and byte-identical (#7130).
 - [ADR-014 Amendment 8](ADR-014-curation-operations.md#amendment-8-edge-property-updates-merge-at-the-top-level-6243) (2026-10-28): proposed top-level merge of an edge `update`'s `properties` into the stored metadata on the direct and prepared atomic paths, with the rule entity and note updates use; a `null` value is stored as `null` (#6243).
 - [ADR-015 amendment: live entity list indexes](ADR-015-schema-migrations.md#proposed-amendment-live-entity-list-indexes-2026-10-04) (2026-10-04): proposed V50 live entity namespace/order and namespace/type/order indexes, bounded eligible first-page plans, and one unforced retry for a missing index (#3689).

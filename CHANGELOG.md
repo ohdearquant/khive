@@ -191,6 +191,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Connected comma-separated GQL MATCH queries now default to 8,192 visible binding
+  tuples before grouping, `DISTINCT`, ordering or paging. Previously successful queries
+  can now be refused with the cap and the observed lower bound. Operators can raise
+  `KHIVE_GQL_MATCH_TUPLE_LIMIT` or set it to `0` to disable the limit (#6715).
 - The MCP server and the computer bridge use rmcp 3.12.1. The two advisory exceptions kept for rmcp 2.2
   (RUSTSEC-2026-0457 and RUSTSEC-2026-0462) are removed, as both are fixed from rmcp 3.9. A `tools/list` reply
   carries `resultType: "complete"` to a client on protocol version 2026-07-28, and the bridge's HTTP client

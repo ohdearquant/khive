@@ -2,8 +2,16 @@
 
 use crate::ast::*;
 use crate::error::QueryError;
-use crate::language::read_only_error;
-use crate::validate::{validate_with_warnings, MAX_DEPTH, SYNTHETIC_RELATIONS};
+use crate::validate::{MAX_DEPTH, SYNTHETIC_RELATIONS};
+
+#[path = "entrypoints.rs"]
+mod entrypoints;
+#[cfg(test)]
+use entrypoints::assert_select_only;
+pub use entrypoints::{
+    compile, compile_with_mailbox, compile_with_mailbox_and_match_tuple_probe,
+    CompiledMatchTupleProbe,
+};
 
 #[path = "mailbox.rs"]
 mod mailbox;
@@ -185,73 +193,6 @@ fn effective_limit(
             }),
         ),
     }
-}
-
-/// Compiles `query` to parameterized, read-only SQL under `opts`.
-///
-/// The returned parameter vector is ordered to match the statement's `?N` placeholders.
-///
-/// # Errors
-///
-/// Returns [`QueryError`] when validation fails, a construct is unsupported,
-/// a projection cannot be lowered, or a bound limit/value is invalid.
-/// See `crates/khive-query/docs/api/sql-compilation.md` for compilation paths.
-pub fn compile(query: &GqlQuery, opts: &CompileOptions) -> Result<CompiledQuery, QueryError> {
-    compile_scoped(query, opts, None)
-}
-
-/// Compiles under a caller-derived message partition before matching and paging.
-///
-/// This is a pure lowering API, not an authorization or actor-resolution boundary.
-/// Namespace filtering and all other [`compile`] behavior remain unchanged.
-///
-/// # Errors
-///
-/// Returns the same validation and lowering errors as [`compile`].
-pub fn compile_with_mailbox(
-    query: &GqlQuery,
-    opts: &CompileOptions,
-    mailbox: &QueryMailboxScope,
-) -> Result<CompiledQuery, QueryError> {
-    compile_scoped(query, opts, Some(mailbox))
-}
-
-fn compile_scoped(
-    query: &GqlQuery,
-    opts: &CompileOptions,
-    mailbox: Option<&QueryMailboxScope>,
-) -> Result<CompiledQuery, QueryError> {
-    if query.pattern.elements.is_empty() {
-        return Err(QueryError::Compile("empty pattern".into()));
-    }
-
-    let mut query = query.clone();
-    let warnings = validate_with_warnings(&mut query)?;
-
-    let mut compiled = if query.pattern.has_variable_length() {
-        if query.pattern.edges().count() > 1 {
-            compile_mixed_length(&query, opts, mailbox)?
-        } else {
-            compile_variable_length(&query, opts, mailbox)?
-        }
-    } else {
-        compile_fixed_length(&query, opts, mailbox)?
-    };
-    compiled.warnings.extend(warnings);
-
-    // Fail closed if a future lowering path accidentally emits a mutation.
-    assert_select_only(&compiled.sql)?;
-
-    Ok(compiled)
-}
-
-/// Enforces the compiler's SELECT/WITH-only invariant; the reader is the security boundary.
-fn assert_select_only(sql: &str) -> Result<(), QueryError> {
-    let first = sql.split_whitespace().next().unwrap_or("").to_uppercase();
-    if first == "SELECT" || first == "WITH" {
-        return Ok(());
-    }
-    Err(read_only_error(QueryError::Compile))
 }
 
 fn in_placeholders(indices: impl IntoIterator<Item = usize>) -> String {
@@ -545,7 +486,8 @@ fn compile_fixed_length(
     query: &GqlQuery,
     opts: &CompileOptions,
     mailbox: Option<&QueryMailboxScope>,
-) -> Result<CompiledQuery, QueryError> {
+    witness_limit: Option<i64>,
+) -> Result<(CompiledQuery, Option<CompiledMatchTupleProbe>), QueryError> {
     let mut params: Vec<QueryValue> = Vec::new();
     let mailbox = mailbox.map(|scope| MailboxLowering::bind(scope, &mut params));
     let mailbox = mailbox.as_ref();
@@ -872,6 +814,26 @@ fn compile_fixed_length(
         where_parts.push(where_sql);
     }
 
+    let matched_input = format!(
+        "FROM {} {} WHERE {}",
+        from_parts.join(", "),
+        join_parts.join(" "),
+        where_parts.join(" AND "),
+    );
+    // Projection and order terms can add bind parameters. The witness uses
+    // only the shared joined input and the cap, before any result shaping.
+    let probe = witness_limit
+        .filter(|_| !query.additional_patterns.is_empty())
+        .map(|limit| {
+            let mut params = params.clone();
+            params.push(QueryValue::Integer(limit));
+            let sql = format!(
+                "SELECT COUNT(*) AS tuple_count FROM (SELECT 1 {matched_input} LIMIT ?{})",
+                params.len(),
+            );
+            CompiledMatchTupleProbe { sql, params }
+        });
+
     for item in &query.return_items {
         let var = item.variable();
         if let Some((alias, kind)) = var_to_alias.get(var) {
@@ -1019,23 +981,21 @@ fn compile_fixed_length(
     let distinct = if query.distinct { "DISTINCT " } else { "" };
     let group_by = result_values.group_by(has_counts);
     let sql = format!(
-        "SELECT {distinct}{} FROM {} {} WHERE {}{group_by} ORDER BY {} LIMIT ?{} OFFSET ?{}",
+        "SELECT {distinct}{} {matched_input}{group_by} ORDER BY {} LIMIT ?{} OFFSET ?{}",
         select_parts.join(", "),
-        from_parts.join(", "),
-        join_parts.join(" "),
-        where_parts.join(" AND "),
         order_parts.join(", "),
         limit_param,
         offset_param,
     );
 
-    Ok(CompiledQuery {
+    let result = CompiledQuery {
         sql,
         params,
         return_vars: query.return_items.clone(),
         warnings: Vec::new(),
         truncation_check,
-    })
+    };
+    Ok((result, probe))
 }
 
 /// Compiles a `WhereExpr` while preserving its boolean grouping.
