@@ -3259,10 +3259,12 @@ a typed operation checks against its type is checked here against the forms pack
   that names none voids nothing.
 - `goal`: `{kind: "goal", key, observed_at?, goal}` adds a goal (A15.1). It is a new record kind, so
   the record kind list in `operation_records` gains `goal`, and one sequence carries it through
-  export and import. That is a schema change of an append-only table with triggers, made by one
-  replacing migration with its own already-applied arm. The migration's pull request runs it on a
-  copy of a populated store, with the row count and every row's digest equal before and after; the
-  stores released with 0.25.0 are the population.
+  export and import. That is a schema change of an append-only table with triggers, made by the
+  pack's declared table rebuild at boot (ADR-028 Amendment A7), which runs only while the stored
+  table lacks the new kind. Its test boots the 0.25.0 statements on a scratch store and records
+  through them, then boots this version on the same store while the first boot stays open: every
+  row, every trigger and index and the foreign key check are equal before and after, the tables
+  stay append-only, and each boot reads what the other writes.
 
 Every item of one `record` call may carry the same optional `change` key. It is kept on each
 record's payload, left out of the bytes when absent (so no existing digest moves), and it says that
