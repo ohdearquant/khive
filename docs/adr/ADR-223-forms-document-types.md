@@ -437,7 +437,11 @@ The release notes of the first version writing these rule features must carry th
 All new validation runs before the existing single write transaction; refused loads/replays/adds leave no partial nodes, keys or edges. Current namespace authorization, guarded binding and field ownership rules remain. Keep production Rust files within the repository's 3000-line cap, using bounded modules for predicate parsing and evaluation. Acceptance is behavior-focused and includes operation integration for F6; the implementation must pass native acceptance tests before it is considered complete.
 
 **Acceptance of the shared guard.** A legacy-only document and an F7-only document may keep
-`khive.forms/1` and retain their prior behavior. A document using explicit `not_stated`, a
+`khive.forms/1` and retain their prior behavior. An F7-only document can keep version 1 because
+`proposed_field` is passive evidence that a build without F7 carries unchanged: the version-1
+replay stores an item's properties as given and the version-1 export writes them back, so such a
+document replayed and exported by an older build keeps the proposal whole, and that build acts on
+nothing in it. F7's acceptance includes that round trip. A document using explicit `not_stated`, a
 scoped/grouped premise or learned origin exports as `khive.forms/2`; replay preserves the
 feature and its meaning with fresh local UUIDs. Changing that document's marker to version 1
 refuses before any write. A replay that does not implement version 2 refuses its marker rather
