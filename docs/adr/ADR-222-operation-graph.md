@@ -3015,6 +3015,8 @@ Asked, owed by nobody, counted in the frontier's `lines_not_owed`, with one coun
 - `no_necessity`: a requiring line that the form asks, that has no necessity, and that no
   `document` record of its type meets as of the read.
 
+`no_necessity` also holds an explicit `not_stated`, under [ADR-223 A2.1](ADR-223-forms-document-types.md#a21-f6--explicit-unstated-necessity); its other precedence rules are unchanged.
+
 The two are counted apart because they mean different things: an `optional` line is the form's own
 choice, and a line with no necessity is most often a form whose author left the field out. The
 count tells that author where to look; reloading the form with a necessity changes the line.
