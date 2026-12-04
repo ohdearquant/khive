@@ -1725,6 +1725,7 @@ where
 /// - `[[backends]]`: storage backend declarations (ADR-028)
 /// - `[packs.<name>]`: per-pack backend assignments (ADR-028)
 /// - `code_map_root` and `[[code_maps]]`: registered code maps (ADR-139)
+/// - `project_root` and `[[projects]]`: registered project stores (ADR-226)
 /// - `[display]`: rendering timezone (ADR-169)
 /// - `[mcp]`: stdio bridge options
 /// - `[blob]`: server-local file-transfer opt-in
@@ -1819,6 +1820,14 @@ pub struct KhiveConfig {
     /// Operator-registered code-map database files (ADR-139).
     #[serde(default)]
     pub code_maps: Vec<CodeMapConfig>,
+
+    /// Absolute directory that bounds registered project stores (ADR-226).
+    #[serde(default)]
+    pub project_root: Option<String>,
+
+    /// Operator-registered projects, one store file each (ADR-226).
+    #[serde(default)]
+    pub projects: Vec<crate::ProjectConfig>,
 
     /// Per-pack backend assignments (ADR-028).
     ///

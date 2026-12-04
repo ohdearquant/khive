@@ -34,6 +34,10 @@ pub use code_map_runtime::{
 };
 pub mod comm_recipient;
 pub mod comm_transport;
+mod project_registry;
+pub use project_registry::{
+    ProjectConfig, ProjectRegistry, ProjectVisibility, RegisteredProject, TextExport,
+};
 pub mod config;
 pub mod config_ledger;
 pub mod context;
