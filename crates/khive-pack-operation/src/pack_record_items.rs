@@ -20,6 +20,7 @@ pub(super) struct Prepared {
 const ITEM_FIELDS_BINDING: &[&str] = &["kind", "key", "observed_at", "slot", "identity"];
 const ITEM_FIELDS_FACT: &[&str] = &["kind", "key", "observed_at", "field", "value", "identity"];
 const ITEM_FIELDS_ACT: &[&str] = &["kind", "key", "observed_at", "step", "identity"];
+const ITEM_FIELDS_VARIANT: &[&str] = &["kind", "key", "observed_at", "variant"];
 const ITEM_FIELDS_OBSERVATION: &[&str] = &[
     "kind",
     "key",
@@ -40,7 +41,7 @@ const ITEM_FIELDS_DOCUMENT: &[&str] = &[
     "issued_by",
     "issued_on",
 ];
-const LATER_KINDS: &[&str] = &["variant", "typing"];
+const LATER_KINDS: &[&str] = &["typing"];
 
 pub(super) fn prepare(
     params: &Params,
@@ -94,6 +95,7 @@ pub(super) fn parse_item(
         "binding" => ITEM_FIELDS_BINDING,
         "fact" => ITEM_FIELDS_FACT,
         "act" => ITEM_FIELDS_ACT,
+        "variant" => ITEM_FIELDS_VARIANT,
         "observation" => ITEM_FIELDS_OBSERVATION,
         "document" => ITEM_FIELDS_DOCUMENT,
         later if LATER_KINDS.contains(&later) => {
@@ -104,7 +106,7 @@ pub(super) fn parse_item(
         }
         other => {
             return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact, act, observation or document, got {other:?}"
+                "items[{index}].kind must be binding, fact, act, observation, document or variant, got {other:?}"
             )))
         }
     };
@@ -136,6 +138,9 @@ pub(super) fn parse_item(
         }
     };
     let payload = match kind {
+        "variant" => Payload::Variant {
+            variant: name("variant")?,
+        },
         "binding" => Payload::Binding {
             slot: name("slot")?,
             identity: identity.ok_or_else(|| {
@@ -226,6 +231,22 @@ pub(super) fn check_item(
     item: &Prepared,
 ) -> Result<(), RuntimeError> {
     match &item.payload {
+        Payload::Variant { variant } => {
+            if !loaded
+                .definition
+                .variants
+                .iter()
+                .any(|declared| declared.name == *variant)
+            {
+                return Err(params.refused(Refusal::new(
+                    "unknown_variant",
+                    format!(
+                        "{}: {} declares no variant {variant}",
+                        item.key, loaded.definition.id
+                    ),
+                )));
+            }
+        }
         Payload::Binding { slot, .. } => {
             if loaded.definition.slot(slot).is_none() {
                 return Err(params.refused(Refusal::new(

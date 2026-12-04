@@ -1247,6 +1247,7 @@ impl OperationPack {
                             }
                         }
                         Payload::Fact { .. }
+                        | Payload::Variant { .. }
                         | Payload::Observation { .. }
                         | Payload::Document { .. } => {}
                     }
