@@ -1721,8 +1721,15 @@ the receipt's result carry `refusal_case`, with one of these two values:
 
 1. **`remote_rejected`**. The destination row starts with `!`, regardless of the push's exit status.
    The response's `remote_status_line` carries that single porcelain line, including the reason,
-   after credential stripping. The stripper removes userinfo from any URL in the line and every
-   occurrence of the credential this call used. Other output and stderr are excluded.
+   after credential stripping. The stripper removes every occurrence of the credential this call
+   used, and from any URL in the line everything between its `://` and the last `@` in the rest of
+   the line. A userinfo holding an unencoded `/`, space or `@` goes whole, and the text between a
+   URL and an unrelated later `@`, such as an address or a second URL's host, goes with it: the
+   line cannot show where such a userinfo ends.
+   Other output and stderr are excluded.
+   Before stripping, the line loses the characters Amendment 15 removes (controls other than the
+   row's own tabs, format characters, and the line and paragraph separators), and after stripping
+   it is cut at 1,000 Unicode scalar values, a cut line ending with a space and `[cut at 1000 characters]`.
 2. **`already_at_target`**. The destination row starts with `=` and the push exits zero. The preflight saw a different
    remote tip, so the remote reached the candidate between the check and the push. The call
    returns a refusal and omits `remote_status_line`. A preflight that already sees the candidate

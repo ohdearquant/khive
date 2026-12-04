@@ -27,6 +27,41 @@ pub enum RemoteError {
     InvalidResponse,
 }
 
+/// Why the remote did not move a push's destination ref, read from the push's own status row
+/// (ADR-182 Amendment 26). It travels beside `RemoteError`, which stays as published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushRefusal {
+    /// The destination row starts with `!`. `status_line` is that one row, reason included, with
+    /// the userinfo of every URL in it and every occurrence of the call's credential removed.
+    RemoteRejected { status_line: String },
+    /// The destination row starts with `=` and the push exited zero: the remote already held the
+    /// candidate, so this call did not move the ref.
+    AlreadyAtTarget,
+}
+
+/// A push that did not complete: a refusal its status row explains, or a remote error as `push`
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushFailure {
+    Refused(PushRefusal),
+    Remote(RemoteError),
+}
+
+impl From<RemoteError> for PushFailure {
+    fn from(error: RemoteError) -> Self {
+        Self::Remote(error)
+    }
+}
+
+impl From<PushFailure> for RemoteError {
+    fn from(failure: PushFailure) -> Self {
+        match failure {
+            PushFailure::Refused(_) => RemoteError::Refused,
+            PushFailure::Remote(error) => error,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApiRequest {
     pub method: &'static str,
@@ -99,6 +134,16 @@ pub trait RemoteTransport: Send + Sync {
         branch: &str,
     ) -> Result<Option<String>, RemoteError>;
     async fn push(&self, token: Option<&str>, request: PushRequest) -> Result<(), RemoteError>;
+    /// `push`, naming the refusal case when the push's status row shows this call did not move
+    /// the ref (ADR-182 Amendment 26). A transport without this report refuses exactly as its
+    /// `push` does, with no case.
+    async fn push_reported(
+        &self,
+        token: Option<&str>,
+        request: PushRequest,
+    ) -> Result<(), PushFailure> {
+        self.push(token, request).await.map_err(PushFailure::Remote)
+    }
     /// Fetch `request.source` into the clone's object store. No ref of the clone is written.
     async fn fetch(
         &self,
@@ -594,6 +639,14 @@ impl RemoteTransport for GhTransport {
         push_native(&self.program, token, request, token.is_none()).await
     }
 
+    async fn push_reported(
+        &self,
+        token: Option<&str>,
+        request: PushRequest,
+    ) -> Result<(), PushFailure> {
+        push_native_reported(&self.program, token, request, token.is_none()).await
+    }
+
     /// Two processes. The first sends the credential to the platform's API host and reads the
     /// redirect without following it. The second fetches the location that redirect names, and is
     /// never given the credential.
@@ -649,6 +702,59 @@ pub(crate) async fn push_native(
     request: PushRequest,
     allow_file: bool,
 ) -> Result<(), RemoteError> {
+    push_native_reported(program, token, request, allow_file)
+        .await
+        .map_err(RemoteError::from)
+}
+
+/// Longest status row a caller reads, in Unicode scalar values (ADR-182 Amendment 26).
+pub(crate) const STATUS_LINE_LIMIT: usize = 1000;
+
+/// The status row a caller may read (ADR-182 Amendment 26). The row is text the remote wrote and
+/// it reaches a reply a model may read, so it first loses the characters Amendment 15 removes
+/// from platform text: controls other than the row's own tabs, format characters, and the line
+/// and paragraph separators. Then every occurrence of the call's credential is removed, then the
+/// userinfo of every URL in the row, and the result is cut at [`STATUS_LINE_LIMIT`] scalar values
+/// with a visible mark. Cleaning comes first, so a hidden character placed inside the credential
+/// cannot keep it whole.
+///
+/// A URL loses everything between its `://` and the last `@` in the rest of the row. The row
+/// cannot show where a userinfo ends: one holding an unencoded `/`, space or `@`, which RFC 3986
+/// does not allow but a remote can still print, looks like a host, a path and further text, so
+/// any boundary before the row's last `@` can keep part of a credential. The cost is the text
+/// between a URL and an unrelated later `@`, an address or a second URL's host included, which
+/// goes with it. Once stripped, the rest of the row holds no `@`, so the scan reads the row once.
+pub(crate) fn strip_status_line(line: &str, token: Option<&str>) -> String {
+    let line: String = line
+        .chars()
+        .filter(|&c| c == '\t' || !crate::remote_handlers::hidden(c))
+        .collect();
+    let line = match token.filter(|token| !token.is_empty()) {
+        Some(token) => line.replace(token, ""),
+        None => line,
+    };
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line.as_str();
+    while let Some(at) = rest.find("://") {
+        let (scheme, tail) = rest.split_at(at + 3);
+        out.push_str(scheme);
+        // The row's last `@`: a password can itself contain one, a `/` or a space.
+        rest = tail.rfind('@').map_or(tail, |at| &tail[at + 1..]);
+    }
+    out.push_str(rest);
+    if let Some((cut, _)) = out.char_indices().nth(STATUS_LINE_LIMIT) {
+        out.truncate(cut);
+        out.push_str(&format!(" [cut at {STATUS_LINE_LIMIT} characters]"));
+    }
+    out
+}
+
+pub(crate) async fn push_native_reported(
+    program: &Path,
+    token: Option<&str>,
+    request: PushRequest,
+    allow_file: bool,
+) -> Result<(), PushFailure> {
     let scratch = bare(program).await?;
     let objects = crate::local_git::object_directory(program, &request.repo)
         .await
@@ -700,19 +806,21 @@ pub(crate) async fn push_native(
         .args(args);
     let (success, bytes) = run(command, None, true).await?;
     let text = std::str::from_utf8(&bytes).map_err(|_| RemoteError::Unknown)?;
-    let status = text.lines().find_map(|line| {
+    let row = text.lines().find_map(|line| {
         let mut parts = line.split('\t');
         let flag = parts.next()?;
         let pair = parts.next()?;
         let (_source, target) = pair.split_once(':')?;
-        (target == reference).then_some(flag)
+        (target == reference).then_some((flag, line))
     });
-    match (success, status) {
-        (true, Some(" " | "*")) => Ok(()),
-        (_, Some("!")) => Err(RemoteError::Refused),
+    match (success, row) {
+        (true, Some((" " | "*", _))) => Ok(()),
+        (_, Some(("!", line))) => Err(PushFailure::Refused(PushRefusal::RemoteRejected {
+            status_line: strip_status_line(line, token),
+        })),
         // '=' is a no-op, not evidence that this operation moved the ref.
-        (true, Some("=")) => Err(RemoteError::Refused),
-        _ => Err(RemoteError::Unknown),
+        (true, Some(("=", _))) => Err(PushFailure::Refused(PushRefusal::AlreadyAtTarget)),
+        _ => Err(PushFailure::Remote(RemoteError::Unknown)),
     }
 }
 
