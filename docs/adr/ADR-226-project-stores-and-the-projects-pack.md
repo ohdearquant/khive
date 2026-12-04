@@ -107,8 +107,8 @@ Three layers, distinguished by a `layer` property set at write time and never ch
   proposal.
 - **Machine.** What tools write: `git.digest` notes and code findings. Excluded from default reads, and never linted for
   path existence, since history points at deleted paths by nature.
-- **Inbox.** What contributors write: `friction`, `observation` and `question` notes, each with a `status`, a dedup key
-  and an age.
+- **Inbox.** What contributors write: `friction`, `observation` and `question` notes, each with an `inbox_state`
+  (Decision 5), a dedup key and an age.
 
 Proposals, review events and the event log of all three live in the same file.
 
@@ -128,10 +128,11 @@ every write path, together with the note lifecycle status the kg handlers alread
 Default reads leave out the machine layer and triaged notes through that lifecycle status, with no new filter in the
 handlers: `list` and `search` select `active` notes unless the caller passes `note_status`
 (`crates/khive-pack-kg/src/handlers/note_list.rs` lines 79 and 181; `crates/khive-pack-kg/src/handlers/search.rs` line
-364). On those two verbs `note_status="archived"` or `"any"` returns them, and `properties={"layer": "machine"}` on
-`search` narrows to the machine layer. `get` by id returns any live record. `neighbors`, `traverse` and `context` follow
-edges and apply no lifecycle default, so they return machine-layer and triaged notes an edge reaches; every row carries
-its `layer`, which is how a caller tells the layers apart there.
+364). On those two verbs `note_status="archived"` or `"any"` returns them. The machine layer alone is
+`search(project="<name>", note_status="archived", properties={"layer": "machine"})`; `properties` without
+`note_status` returns no machine note, because every machine note is stored `archived`. `get` by id returns any live
+record. `neighbors`, `traverse` and `context` follow edges and apply no lifecycle default, so they return machine-layer
+and triaged notes an edge reaches; every row carries its `layer`, which is how a caller tells the layers apart there.
 
 `projects.digest` runs the git pack's digest handler against the project runtime with the store's anchor as its
 `project` argument. The handler writes through the kg verbs it dispatches, and these are all its records (line numbers
@@ -219,7 +220,7 @@ The pack's own verbs:
 | `projects.list`          | reader      | The entries the caller may see: name, repo, visibility, schema version.                          |
 | `projects.describe`      | reader      | One entry with counts per layer, open proposals, open inbox notes and the oldest open inbox age. |
 | `projects.note`          | contributor | Writes an inbox note (Decision 5).                                                               |
-| `projects.triage`        | maintainer  | Sets an inbox note's `status`, with `issue` and `reason`.                                        |
+| `projects.triage`        | maintainer  | Sets an inbox note's `inbox_state` and archives it, with `issue` and `reason` (Decision 5).      |
 | `projects.lint`          | maintainer  | Decision 6.                                                                                      |
 | `projects.export`        | maintainer  | Decision 6.                                                                                      |
 | `projects.rebuild`       | maintainer  | Decision 6.                                                                                      |
@@ -240,8 +241,9 @@ The maintainer role is held on the ordinary local channel, under the same trust 
 reader and contributor roles exist only on bindings, and a binding never carries the maintainer role, so `review`,
 `create`, `update` and `link` are never reachable on a binding.
 
-A binding is minted by `projects.bind(projects, role, actor, expires_at)` and returned as an opaque id. It records
-`(projects, role, actor, expires_at, generation)` in the main store; `projects.unbind` revokes it at once.
+A binding is minted by `projects.bind(projects, role, actor, node, expires_at)` and returned as an opaque id. `node`
+names the computer whose per-node credential the binding's requests must arrive under. It records
+`(projects, role, actor, node, expires_at, generation)` in the main store; `projects.unbind` revokes it at once.
 
 `projects.bind` refuses, at mint and with `invalid_params`, an actor that is empty or whitespace only and the actor
 `local`. `local` is the identity of every anonymous caller on the local channel: the self-approval check exempts it
@@ -255,12 +257,13 @@ A request on a binding arrives through the binding ingress:
 - The ingress authenticates the calling computer by a per-node credential, resolved by reference at call time as the
   git write surface resolves its credentials (ADR-220, Context), and revocable per node.
 - The request carries the binding id and the actor the computer authenticated. The ingress refuses the request when
-  the binding is unknown, revoked, expired or of an older registration generation, or when the asserted actor is not
-  the binding's actor.
+  the binding is unknown, revoked, expired or of an older registration generation, when the node whose credential
+  authenticated the request is not the binding's `node`, or when the asserted actor is not the binding's actor.
 - An admitted operation runs through `dispatch_as` with that actor as a verified actor. Its project is the binding's:
   an operation naming no project gets the bound project when exactly one is bound, and an operation naming a project
-  outside the binding is refused with a scope error. Any `namespace`, `actor` or `visible_namespaces` in the request is
-  refused, as ADR-137 refuses frame-carried identity.
+  outside the binding is refused with a scope error. Every name in a `search`'s `projects=[...]` is checked against
+  the binding, and one name outside it refuses the whole operation with that scope error. Any `namespace`, `actor` or
+  `visible_namespaces` in the request is refused, as ADR-137 refuses frame-carried identity.
 - Each parsed operation is checked against the role's verbs before dispatch, on the single, parallel and chain paths
   alike, and a refusal names the role. A memory, comm, gtd or any other verb outside the role is refused.
 
@@ -285,10 +288,24 @@ environment.
 ### 5. Friction
 
 `friction` is an inbox note kind the pack adds. Properties: `surface`, `command` or `path`, `error` verbatim, `cost`,
-`repo_sha`, `status` (`open`, `filed`, `fixed`, `dismissed`), `issue`, `count`, and a dedup key of `surface` plus the
-normalised `error`. A second `projects.note` with the same key raises `count` on the open note and records the writer
-and time; it does not add a note. `projects.describe` reports the open count and the oldest open age; a project's
-friction list is a `list` with `kind="friction"` and `status="open"`.
+`repo_sha`, `inbox_state`, `issue`, `count`, and a dedup key of `surface` plus the normalised `error`. `error` and
+`command` are note properties and pass the secret gate as every note's properties do
+(`check_note_fields_at`, `crates/khive-runtime/src/operations.rs` line 926): a friction note whose text carries a
+credential shape is refused, and the contributor writes it again with the value masked.
+
+Three fields are kept apart. The note lifecycle status (`active`, `archived`) is the kg column Decision 2 sets, and no
+caller writes it under `project`. `inbox_state` is the pack's own property on every inbox note: on a `friction` note
+`open`, `filed`, `fixed` or `dismissed`, and on an `observation` or `question` note `open`, `answered` or
+`dismissed`. `projects.note` writes `open`. `projects.triage(project, note, inbox_state, issue?, reason)` writes, for
+each kind, only `inbox_state` to one of that kind's values other than `open`, with `issue` and `reason`, and in the
+same write sets the lifecycle status `archived`; on a `filed` friction note it may set `fixed`. Nothing else
+writes either field on an inbox note.
+
+An open inbox note is one whose `layer` is `inbox` and whose lifecycle status is `active`, which is the same set as
+`inbox_state` = `open`, since only `projects.triage` moves either and it moves both. `projects.describe` counts that
+set per kind and reports its oldest age. A second `projects.note` with the same key raises `count` on the open note
+with that key and records the writer and time; it does not add a note, and with no open note of that key it adds
+one. A project's open friction list is `list(project="<name>", kind="friction")`, which selects `active` notes.
 
 ### 6. Clean and maintainable
 
@@ -304,8 +321,12 @@ friction list is a `list` with `kind="friction"` and `status="open"`.
   stream cannot carry proposals, review events or cursors.
 - **Rebuild.** `projects.rebuild(project, from)` builds a new store file from a dump and swaps it in under the daemon's
   lock. It reads a dump from the entry's local export directory or from `canonical_repo` at a named commit, never from a
-  working tree. Text committed in a repository is therefore history and a recovery point; editing it in a pull request
-  changes nothing in the live store.
+  working tree. `projects.export` records each dump's digest, with the project, the registration generation and the
+  time, in the main store. `projects.rebuild` computes the digest of the dump it reads and refuses, naming that
+  digest, a dump whose digest no export of that project recorded, before it builds anything. A dump carries the
+  layers, lifecycle statuses, proposals and review events, so text edited in a repository cannot become curated rows
+  or review events. Text committed in a repository is therefore history and a recovery point; editing it in a pull
+  request changes nothing in the live store.
 - **Where text goes.** `text_export = "local:<dir>"` is refused at load when the real path of `<dir>` lies inside any
   registered `canonical_repo` or any working tree of one. `text_export = "repo:<path>"` on an entry with
   `visibility = "public"` is refused at load.
@@ -352,7 +373,9 @@ then on, new repository knowledge is written to the project store.
 - One open handle, one kg install and one coordinator per registered project for the daemon's lifetime.
 
 What it buys: a project can be exported, rebuilt, archived or dropped without touching any other, and a query bug in
-one project's scope cannot return another project's rows, because the rows are not in the file.
+one project's scope cannot return another project's rows, because the rows are not in the file. A `reference` note in
+one project carries another project's name and a record id by design; what cannot cross is the rows, not the ids a
+maintainer writes.
 
 ## Options considered
 
@@ -371,8 +394,8 @@ one project's scope cannot return another project's rows, because the rows are n
 ## Consequences
 
 - The computer that forwards a binding's requests is the trust root for every actor it asserts. Its credential is per
-  node and revocable, and a binding admits only its own actor, so a compromised node reaches only the bindings minted
-  for actors on that node.
+  node and revocable, and a binding admits only its own node and its own actor, so a compromised node reaches only the
+  bindings minted for that node, whatever binding ids it learns.
 - Until the binding ingress exists, project stores are maintainer-only.
 - The main store gains one `project` entity per registered project and the binding records; it holds no project rows.
 - Nothing in this record publishes a project store or its text with a repository.
@@ -386,7 +409,10 @@ Each arm names its must-fail control, stated before the run.
    entry at a sibling directory sharing the root's prefix is accepted and the arm goes red.
 2. Reader binding for project A. A read on A answers; a read naming B is refused with a scope error; a memory, comm and
    gtd verb are each refused naming the role; a known main-store id that the main channel returns is not found on the
-   binding; a request carrying another actor than the binding's is refused. Search control: a string that only one
+   binding; a request carrying another actor than the binding's is refused; `search` with `projects=[A, B]` under the
+   binding for A is refused with the scope error and returns no hit from A; node B presenting node A's binding id and
+   the binding's actor is refused. Node control: drop the node check; node B's request is admitted and the arm goes
+   red. Search control: a string that only one
    main-store record holds is found by `search` on the main channel and is not found by `search` on the binding. From
    inside the agent's environment a direct open of the main store path and of B's store path fails. Control: answer the
    binding's `search` with the server's main coordinator; the search control finds the main-store record and the arm
@@ -405,7 +431,10 @@ Each arm names its must-fail control, stated before the run.
    check; the `review` reaches the handler, is refused there as a self-approval, the refusal no longer names the role,
    and the last part goes red.
 6. Export and rebuild. A store rebuilt from its export equals the original row by row and event by event, ids and
-   timestamps included. Control: drop one table from the export writer; the comparison names the table.
+   timestamps included. A dump with one byte changed after export, read from `canonical_repo` at a commit that holds
+   it, is refused naming its digest, and the live store is unchanged. Control: drop one table from the export writer;
+   the comparison names the table. Digest control: skip the digest check; the edited dump rebuilds and the arm goes
+   red.
 7. Public guard. `repo:` on a public entry is refused at load; `local:` inside a working tree, directly or through a
    symlink, is refused. Control: `repo:` on a private entry loads.
 8. Lint. One fixture per rule of Decision 6, each reported, against a working tree that differs from `default_ref`
@@ -425,11 +454,13 @@ Each arm names its must-fail control, stated before the run.
     check, on an entry listing `local` among its maintainers; a contributor bound as `local` withdraws a proposal the
     maintainer made on the local channel, and the arm goes red.
 12. Layers. On project A, a default `search` and a default `list` return no machine-layer note and no triaged note;
-    with `note_status="any"` they return both, and `properties={"layer": "machine"}` on `search` returns only
-    `projects.digest` notes; a `layer` key in the properties of `create`, `update`, `propose` and `apply_changeset` is
-    refused; a `merge` of a curated entity with an inbox record is refused; `neighbors` of the project anchor returns a
-    digest note, and that row carries `layer` = `machine`. Control: drop the archived status from kg `create`'s
-    internal option; the default `search` returns a digest note and the arm goes red.
+    with `note_status="any"` they return both;
+    `search(project="A", note_status="archived", properties={"layer": "machine"})` returns only `projects.digest`
+    notes, and the same call without `note_status` returns none; a `layer` key in the properties of `create`,
+    `update`, `propose` and `apply_changeset` is refused; a `merge` of a curated entity with an inbox record is
+    refused; `neighbors` of the project anchor returns a digest note, and that row carries `layer` = `machine`.
+    Control: drop the archived status from kg `create`'s internal option; the default `search` returns a digest note
+    and the arm goes red.
 
 ## Open questions
 
