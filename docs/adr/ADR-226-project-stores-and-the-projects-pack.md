@@ -316,10 +316,11 @@ status `archived`. Any other note, and any other target value, is refused with `
 key refusal of Decision 2 covers `inbox_state`, and no verb surface writes the lifecycle status.
 
 An open inbox note is one whose `layer` is `inbox` and whose lifecycle status is `active`, which is the same set as
-`inbox_state` = `open`, since only `projects.triage` moves either and it moves both. `projects.describe` counts that
-set per kind and reports its oldest age. A second `projects.note` with the same key raises `count` on the open note
-with that key and records the writer and time; it does not add a note, and with no open note of that key it adds
-one. A project's open friction list is `list(project="<name>", kind="friction")`, which selects `active` notes.
+`inbox_state` = `open`: only `projects.triage` moves either, and every move it makes out of `open` also archives the
+note. Its other move, from `filed`, changes `inbox_state` alone on a note already archived. `projects.describe`
+counts that set per kind and reports its oldest age. A second `projects.note` with the same key raises `count` on the
+open note with that key and records the writer and time; it does not add a note, and with no open note of that key it
+adds one. A project's open friction list is `list(project="<name>", kind="friction")`, which selects `active` notes.
 
 ### 6. Clean and maintainable
 
@@ -339,7 +340,7 @@ one. A project's open friction list is `list(project="<name>", kind="friction")`
   time, in the main store. `projects.rebuild` computes the digest of the dump it reads and refuses, naming that
   digest, a dump whose digest is not the latest export that project recorded, before it builds anything. An older
   recorded export is refused naming the latest's digest and time, so a rebuild cannot bring back a record deleted
-  after the latest export or roll back a review. A rebuild does not change the registration, so its generation and
+  before the latest export. A rebuild does not change the registration, so its generation and
   the bindings minted under it stay as they are. A dump carries the
   layers, lifecycle statuses, proposals and review events, so text edited in a repository cannot become curated rows
   or review events. Text committed in a repository is therefore history and a recovery point; editing it in a pull
@@ -488,9 +489,23 @@ Each arm names its must-fail control, stated before the run.
 
 ## Open questions
 
-Both questions stay open in this record. Neither is settled in code first: step 2 of the order of work waits on the
-first, and contributor bindings name one project until the second is answered here.
+These questions stay open in this record. None is settled in code first: step 2 of the order of work waits on the
+first, contributor bindings name one project until the second is answered here, and each of the others names the step
+that waits on it.
 
 - The wire shape of the binding ingress, and how the computer presents the binding id and the asserted actor: the
   computer is specified outside this repository, and the ingress contract is settled with it before step 2.
 - Whether a contributor binding may name several projects, or only a reader binding.
+- What an operation that names no project gets on the binding ingress when the binding names several projects.
+  Decision 4 covers exactly one bound project, and the rule that a request without `project` is answered by the main
+  store (Decision 3) does not say whether it holds on that ingress. Step 2 waits on it.
+- Whether a `merge` of two inbox notes is refused, or which `inbox_state` and lifecycle status the survivor keeps.
+  Decision 3 refuses a merge only across layers, and a merge folds the loser's properties into the survivor under the
+  caller's strategy, so it can write `inbox_state`, which Decision 5 leaves to `projects.triage` alone. Step 3 waits
+  on it.
+- How text that a contributor, or the author of a digested commit or issue, wrote is marked when it reaches another
+  agent: `neighbors`, `traverse` and `context` return machine and inbox rows with their `layer` and nothing more.
+  Whether those reads also carry the writer, and mark the text as data, is part of step 3's read contract.
+- What a rebuild does to the writes made after the latest export. It builds from that dump, so every later write,
+  triage and review events included, is absent from the rebuilt store. Whether `projects.rebuild` refuses while such
+  writes exist, exports first, or names what it drops is settled before step 4.

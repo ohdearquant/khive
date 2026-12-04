@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-04
+
 ### Added
 
 - A pack can declare a rebuild of its own tables for a changed `CHECK` constraint
@@ -284,6 +286,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first backend that refuses or fails, reports the later ones as not run and exits nonzero; the
   same command run again resumes, and a backend already moved reports zero. Every backend must be
   at this build's current schema; the command never creates or migrates a file. No verb reaches it.
+- Project stores (ADR-226). A server loads the project stores its configuration registers and
+  serves them beside its default store: the project registry names each project and its store,
+  graph verbs take a project selector to read one project's store, and search fuses results across
+  the selected projects. Serving projects is limited to maintainers for now. The projects pack
+  verbs are not in this release (#7265, #7280, #7284).
+- `exec.run` holds every caller to its own actor. A tool registration may declare network access;
+  the declaration is registered and staged, and a run it does not cover is refused by name. An
+  honoured networked tool runs under an outbound sandbox template that allows egress by name over
+  IPv4 (#7204, #7210).
+- `tool.grant` can bind a grant to one call's arguments, so it admits that call alone, and an
+  approved call can be run again by its request id (#7197).
 
 ### Changed
 
@@ -430,9 +443,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RuntimeConfig::node_send_route.install` before the runtime is constructed.
 - `RuntimeConfig` has a new public field, `node_send_route`; a struct literal that names every field
   needs it (`..RuntimeConfig::default()` or another constructor covers it).
-- `khive_types::event::EventKind` adds `ToolSourceCorrected` and `khive_types::event::EventPayload`
-  adds `ToolSourceCorrected(ToolSourceCorrectedPayload)`, so an exhaustive match must handle them.
-  The variant is declared last, so no existing discriminant moves. `EventKind::ALL` holds 45 kinds.
 
 ## [0.25.0] - 2026-12-01
 

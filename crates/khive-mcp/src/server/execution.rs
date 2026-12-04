@@ -411,6 +411,22 @@ impl KhiveMcpServer {
             ));
         }
 
+        // ADR-226: a graph verb naming `project` is answered by that project's
+        // install, or refused; it never reaches the main store, except the
+        // code reads, which read the registered code map.
+        if let Some(project_result) = super::project_selector::dispatch_via_project(
+            self.projects.as_deref(),
+            &self.registry,
+            &tool,
+            &args_value,
+            identity,
+        )
+        .await
+        {
+            return project_result
+                .and_then(|result| chain_ok_envelope_or_depth_error(tool, result));
+        }
+
         // Multi-backend interception: route link/search through the coordinator (ADR-029 D3/D4).
         // Single-backend and non-link/search verbs fall through to the registry unchanged.
         if let Some(coord_result) = self
@@ -617,6 +633,7 @@ impl KhiveMcpServer {
                     let participants = conflict_ops[i].clone();
                     let registry = self.registry.clone();
                     let coord = coordinator.clone();
+                    let op_projects = self.projects.clone();
                     let schedule_ticker_last_tick_micros =
                         schedule_ticker_last_tick_micros.clone();
                     let op_identity = identity_owned.clone();
@@ -695,6 +712,31 @@ impl KhiveMcpServer {
                                 "permission denied for verb {tool:?}: verb '{tool}' is an \
                                  internal subhandler and cannot be invoked via the MCP request surface"
                             )), DomainDisposition::NotCommitted);
+                        }
+
+                        // ADR-226: a graph verb naming `project` is answered by
+                        // that project's install, or refused; only the code
+                        // reads reach the main store, for the registered code map.
+                        if let Some(project_result) = super::project_selector::dispatch_via_project(
+                            op_projects.as_deref(),
+                            &registry,
+                            &tool,
+                            &args_value,
+                            op_identity.as_ref(),
+                        )
+                        .await
+                        {
+                            return match project_result {
+                                Ok(result) => present_ok_envelope_or_depth_error(
+                                    tool,
+                                    result,
+                                    effective_mode,
+                                    now_unix,
+                                    presentation_policy,
+                                    NoteContentScope::None,
+                                ),
+                                Err(failure) => failure.into_entry(),
+                            };
                         }
 
                         // Multi-backend interception: route link/search through the coordinator
