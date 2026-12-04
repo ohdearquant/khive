@@ -33,6 +33,8 @@ use khive_pack_memory::MemoryPack as _;
 #[allow(unused_imports)]
 use khive_pack_operation::OperationPack as _;
 #[allow(unused_imports)]
+use khive_pack_projects::ProjectsPack as _;
+#[allow(unused_imports)]
 use khive_pack_schedule::SchedulePack as _;
 #[allow(unused_imports)]
 use khive_pack_session::SessionPack as _;
@@ -47,7 +49,7 @@ const DECLARED: &[&str] = &["operation.open", "operation.record"];
 
 /// Packs kkernel links beyond the shipping set (`RuntimeConfig::built_in_packs`). With that set
 /// they are the packs this list covers; each must be discovered, or the list proves nothing.
-const LINKED_BEYOND_SHIPPING: &[&str] = &["charter", "forms", "operation"];
+const LINKED_BEYOND_SHIPPING: &[&str] = &["charter", "forms", "operation", "projects"];
 
 #[test]
 fn the_declared_verbs_across_the_default_packs_are_exactly_the_listed_ones() {

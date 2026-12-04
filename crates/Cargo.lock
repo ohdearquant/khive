@@ -2333,6 +2333,7 @@ dependencies = [
  "khive-pack-memory",
  "khive-pack-moodboard",
  "khive-pack-operation",
+ "khive-pack-projects",
  "khive-pack-schedule",
  "khive-pack-session",
  "khive-pack-telemetry",
@@ -2805,6 +2806,19 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "khive-pack-projects"
+version = "0.25.0"
+dependencies = [
+ "async-trait",
+ "inventory",
+ "khive-pack-kg",
+ "khive-runtime",
+ "khive-storage",
+ "khive-types",
+ "serde_json",
 ]
 
 [[package]]
@@ -3287,6 +3301,7 @@ dependencies = [
  "khive-pack-memory",
  "khive-pack-moodboard",
  "khive-pack-operation",
+ "khive-pack-projects",
  "khive-pack-schedule",
  "khive-pack-session",
  "khive-pack-telemetry",

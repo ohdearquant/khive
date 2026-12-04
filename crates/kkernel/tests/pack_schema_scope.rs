@@ -46,6 +46,7 @@ fn declarations() -> Vec<Declared> {
         declared::<khive_pack_knowledge::KnowledgePack>(),
         declared::<khive_pack_memory::MemoryPack>(),
         declared::<khive_pack_operation::OperationPack>(),
+        declared::<khive_pack_projects::ProjectsPack>(),
         declared::<khive_pack_schedule::SchedulePack>(),
         declared::<khive_pack_session::SessionPack>(),
         declared::<khive_pack_template::TemplatePack>(),
@@ -418,6 +419,7 @@ fn every_repository_pack_schema_stays_auxiliary() {
     expected.insert("charter".into());
     expected.insert("forms".into());
     expected.insert("operation".into());
+    expected.insert("projects".into());
     for (name, enabled) in [
         ("agent", cfg!(feature = "pack-agent")),
         ("telemetry", cfg!(feature = "pack-telemetry")),
@@ -429,7 +431,7 @@ fn every_repository_pack_schema_stays_auxiliary() {
             expected.insert(name.into());
         }
     }
-    let expected_count = 18
+    let expected_count = 19
         + [
             cfg!(feature = "pack-agent"),
             cfg!(feature = "pack-telemetry"),

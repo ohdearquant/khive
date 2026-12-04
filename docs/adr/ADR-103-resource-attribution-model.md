@@ -929,7 +929,7 @@ the per-dispatch audit row for a verb on `VerbRegistry::ADMISSION_DEGRADE_SAFE_V
 dropped best-effort instead of failing the dispatch. The caller still receives the read's
 successful result. The set is the constant `VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS`
 (`crates/khive-runtime/src/pack/registry_access.rs`), and the list below is that constant grouped by
-owning pack. Its count is taken from the code: at this revision the constant holds 80 entries. A
+owning pack. Its count is taken from the code: at this revision the constant holds 82 entries. A
 test fails when this list or this count differs from the constant, so an entry added on one side
 only cannot pass unnoticed.
 
@@ -952,6 +952,7 @@ only cannot pass unnoticed.
   `knowledge.topic`;
 - moodboard: `moodboard.model`, `moodboard.search`, `moodboard.preference`;
 - operation: `operation.frontier`, `operation.check`, `operation.resolve`;
+- projects: `projects.list`, `projects.describe`;
 - schedule: `schedule.agenda`;
 - session: `session.list`, `session.resume`, `session.export`, `session.search`, `session.stats`;
 - tool: `tool.suggest`, `tool.describe`, `tool.list`, `tool.requests`, `tool.policies`.

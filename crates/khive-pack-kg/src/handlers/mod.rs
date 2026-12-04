@@ -15,6 +15,7 @@ mod message_scope;
 mod note_list;
 mod params;
 mod proposal;
+pub use proposal::count_open_proposals;
 mod redirect;
 mod resolve;
 mod scan;

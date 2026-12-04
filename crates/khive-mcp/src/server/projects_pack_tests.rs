@@ -1,0 +1,253 @@
+//! The projects pack over the installs the server records on the main
+//! runtime: `projects.list`, `projects.describe`, and the boot that records
+//! the installs once and anchors each store.
+
+use std::sync::Arc;
+
+use khive_runtime::{KhiveConfig, KhiveRuntime, Namespace, ProjectConfig, ProjectRegistry};
+use serde_json::{json, Value};
+
+use super::{
+    entry, fixture_with_packs, refused_with, request, server, Fixture, ProjectInstall,
+    ProjectServing, MAINTAINER,
+};
+
+const PACKS: &[&str] = &["kg", "projects"];
+
+/// alpha and gamma served, beta registered and not served; gamma is
+/// maintained by someone else. The serving is recorded on the main runtime,
+/// where the pack reads it, and handed to the server, as the boot does.
+fn three_projects(fixture: &Fixture) -> Arc<ProjectServing> {
+    let mut gamma = entry("gamma", &fixture.root);
+    gamma.maintainers = Some(vec!["someone-else".to_string()]);
+    let entries: Vec<ProjectConfig> = vec![
+        entry("alpha", &fixture.root),
+        entry("beta", &fixture.root),
+        gamma,
+    ];
+    let registered = ProjectRegistry::load_for_runtime(
+        &fixture.main,
+        Some(fixture.root.to_str().unwrap()),
+        &entries,
+    );
+    assert_eq!(registered.len(), 3, "every fixture project registers");
+    let installs: Vec<ProjectInstall> = registered
+        .iter()
+        .filter(|project| project.name() != "beta")
+        .map(|project| crate::serve::project_install(project.clone(), &fixture.main).unwrap())
+        .collect();
+    let beta = registered
+        .iter()
+        .find(|project| project.name() == "beta")
+        .unwrap()
+        .clone();
+    let serving = Arc::new(ProjectServing::new(installs).with_unserved([(beta, "store open")]));
+    fixture
+        .main
+        .set_project_serving(Arc::clone(&serving))
+        .unwrap();
+    serving
+}
+
+fn names(listed: &Value) -> Vec<&str> {
+    listed["result"]["projects"]
+        .as_array()
+        .unwrap_or_else(|| panic!("projects.list answered with a list: {listed}"))
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect()
+}
+
+fn token(runtime: &KhiveRuntime) -> khive_runtime::NamespaceToken {
+    runtime
+        .authorize(Namespace::parse("test").unwrap())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn list_names_the_projects_the_caller_maintains_served_or_not() {
+    let fixture = fixture_with_packs(MAINTAINER, PACKS);
+    let mine = server(&fixture, three_projects(&fixture));
+
+    let listed = request(&mine, "projects.list()").await;
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(names(&listed), vec!["alpha", "beta"], "{listed}");
+    let alpha = &listed["result"]["projects"][0];
+    assert_eq!(alpha["repo"], "owner/alpha");
+    assert_eq!(alpha["visibility"], "private");
+    assert_eq!(alpha["served"], true);
+    assert!(alpha["schema_version"].as_u64().unwrap() > 0, "{alpha}");
+    let beta = &listed["result"]["projects"][1];
+    assert_eq!(beta["served"], false);
+    assert_eq!(beta["unserved_stage"], "store open");
+
+    // Control: gamma is served, and listed to its own maintainer.
+    let other = fixture_with_packs("someone-else", PACKS);
+    let other_server = server(&other, three_projects(&other));
+    let theirs = request(&other_server, "projects.list()").await;
+    assert_eq!(names(&theirs), vec!["gamma"], "{theirs}");
+}
+
+#[tokio::test]
+async fn describe_counts_each_layer_open_inbox_notes_and_proposals() {
+    let fixture = fixture_with_packs(MAINTAINER, PACKS);
+    let serving = three_projects(&fixture);
+    let server = server(&fixture, Arc::clone(&serving));
+
+    // A maintainer write under project lands in the curated layer.
+    let created = request(
+        &server,
+        r#"create(kind="entity", entity_kind="concept", name="Gamma Lattice", project="alpha")"#,
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    // The other layers are the pack's own writes in later steps; the store
+    // is written here directly.
+    let alpha = serving.get("alpha").unwrap().runtime();
+    // A create through the server with no namespace writes `local`, and
+    // the caller reads it there; these notes go beside it.
+    let alpha_token = alpha.authorize(Namespace::local()).unwrap();
+    for (kind, properties) in [
+        ("observation", Some(json!({"layer": "inbox"}))),
+        ("question", Some(json!({"layer": "inbox"}))),
+        ("observation", Some(json!({"layer": "machine"}))),
+        ("observation", None),
+    ] {
+        alpha
+            .create_note(&alpha_token, kind, None, "a note", None, properties, vec![])
+            .await
+            .unwrap();
+    }
+
+    let described = request(&server, r#"projects.describe(project="alpha")"#).await;
+    assert_eq!(described["ok"], true, "{described}");
+    let result = &described["result"];
+    assert_eq!(result["name"], "alpha");
+    assert_eq!(
+        result["entities"],
+        json!({"total": 1, "curated": 1, "machine": 0, "inbox": 0, "unlayered": 0})
+    );
+    assert_eq!(
+        result["notes"],
+        json!({"total": 4, "curated": 0, "machine": 1, "inbox": 2, "unlayered": 1})
+    );
+    assert_eq!(result["open_inbox"]["total"], 2);
+    assert_eq!(
+        result["open_inbox"]["by_kind"],
+        json!({"friction": 0, "observation": 1, "question": 1})
+    );
+    assert!(
+        result["open_inbox"]["oldest_created_at"].is_string(),
+        "{result}"
+    );
+    assert!(
+        result["open_inbox"]["oldest_age_seconds"].is_u64(),
+        "{result}"
+    );
+    assert_eq!(result["open_proposals"], 0);
+
+    // Control: the main store's own records are not counted for a project.
+    let in_main = request(
+        &server,
+        r#"create(kind="entity", entity_kind="concept", name="Main Only")"#,
+    )
+    .await;
+    assert_eq!(in_main["ok"], true, "{in_main}");
+    let again = request(&server, r#"projects.describe(project="alpha")"#).await;
+    assert_eq!(again["result"]["entities"]["total"], 1, "{again}");
+}
+
+#[tokio::test]
+async fn describe_refuses_an_unknown_an_unserved_and_an_unmaintained_project() {
+    let fixture = fixture_with_packs(MAINTAINER, PACKS);
+    let server = server(&fixture, three_projects(&fixture));
+
+    let unknown = request(&server, r#"projects.describe(project="nope")"#).await;
+    assert!(refused_with(&unknown, "unknown project"), "{unknown}");
+    let unserved = request(&server, r#"projects.describe(project="beta")"#).await;
+    assert!(
+        refused_with(
+            &unserved,
+            "is registered, not served: its install failed at store open"
+        ),
+        "{unserved}"
+    );
+    let unmaintained = request(&server, r#"projects.describe(project="gamma")"#).await;
+    assert!(
+        refused_with(&unmaintained, "does not hold the maintainer role"),
+        "{unmaintained}"
+    );
+    // Control: the same caller is answered for a project it maintains.
+    let maintained = request(&server, r#"projects.describe(project="alpha")"#).await;
+    assert_eq!(maintained["ok"], true, "{maintained}");
+}
+
+async fn project_entities(runtime: &KhiveRuntime) -> Vec<(String, Value)> {
+    let mut found: Vec<(String, Value)> = runtime
+        .list_entities(&token(runtime), Some("project"), None, 10, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entity| {
+            let properties = serde_json::to_value(&entity.properties).unwrap();
+            (entity.name, properties)
+        })
+        .collect();
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found
+}
+
+#[tokio::test]
+async fn boot_records_the_installs_once_and_anchors_each_store() {
+    let fixture = fixture_with_packs(MAINTAINER, PACKS);
+    // A main-store project entity that already exists is found, not doubled.
+    let main_server = crate::server::KhiveMcpServer::new(fixture.main.clone()).unwrap();
+    let existing = request(
+        &main_server,
+        r#"create(kind="entity", entity_kind="project", name="beta", namespace="test")"#,
+    )
+    .await;
+    assert_eq!(existing["ok"], true, "{existing}");
+    let before = project_entities(&fixture.main).await;
+    assert_eq!(before.len(), 1, "{existing} {before:?}");
+
+    let config = KhiveConfig {
+        project_root: Some(fixture.root.to_str().unwrap().to_string()),
+        projects: vec![entry("alpha", &fixture.root), entry("beta", &fixture.root)],
+        ..KhiveConfig::default()
+    };
+    let serving = crate::serve::project_serving_for(&config, &fixture.main)
+        .await
+        .unwrap()
+        .expect("two projects are registered");
+    assert!(Arc::ptr_eq(
+        &serving,
+        fixture.main.project_serving().unwrap()
+    ));
+    assert_eq!(serving.names().collect::<Vec<_>>(), vec!["alpha", "beta"]);
+
+    // Each project store holds its own anchor, in the curated layer.
+    for name in ["alpha", "beta"] {
+        let anchors = project_entities(serving.get(name).unwrap().runtime()).await;
+        assert_eq!(anchors.len(), 1, "{name}: {anchors:?}");
+        assert_eq!(anchors[0].0, name);
+        assert_eq!(anchors[0].1["layer"], "curated");
+        assert_eq!(anchors[0].1["repo"], format!("owner/{name}"));
+    }
+    // The main store holds one per registered project: alpha created with
+    // its name and repository slug only, beta found as it was.
+    let in_main = project_entities(&fixture.main).await;
+    let main_names: Vec<&str> = in_main.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(main_names, vec!["alpha", "beta"], "{in_main:?}");
+    assert_eq!(in_main[0].1, json!({"repo": "owner/alpha"}));
+    assert!(in_main[1].1.get("repo").is_none(), "{in_main:?}");
+
+    // A second record on the same runtime is refused, and the first stays.
+    let again = crate::serve::project_serving_for(&config, &fixture.main).await;
+    let error = again.err().expect("a second fill is refused");
+    assert!(error.to_string().contains("already recorded"), "{error:#}");
+    assert!(Arc::ptr_eq(
+        &serving,
+        fixture.main.project_serving().unwrap()
+    ));
+}
