@@ -172,23 +172,29 @@ fn retrieval_round_report(
     report
 }
 
-/// `include_timings`: attach the report to the response this call would
-/// otherwise return. An array response becomes `{results, timings}`; an
-/// object envelope keeps every field it has and gains `timings`.
-fn with_stage_timings(response: Value, report: Option<&Value>, recall_start: Instant) -> Value {
-    let Some(report) = report else {
-        return response;
+fn with_response_metadata(
+    response: Value,
+    timings_report: Option<&Value>,
+    recall_start: Instant,
+    include_result_status: bool,
+    limit_truncated: bool,
+) -> Value {
+    let mut response = if response.is_array() && (include_result_status || timings_report.is_some())
+    {
+        json!({ "results": response })
+    } else {
+        response
     };
-    let mut timings = report.clone();
-    timings["total_us"] =
-        json!(u64::try_from(recall_start.elapsed().as_micros()).unwrap_or(u64::MAX));
-    match response {
-        Value::Object(mut envelope) => {
+    if let Some(envelope) = response.as_object_mut() {
+        envelope.insert("limit_truncated".to_string(), json!(limit_truncated));
+        if let Some(report) = timings_report {
+            let mut timings = report.clone();
+            timings["total_us"] =
+                json!(u64::try_from(recall_start.elapsed().as_micros()).unwrap_or(u64::MAX));
             envelope.insert("timings".to_string(), timings);
-            Value::Object(envelope)
         }
-        results => json!({ "results": results, "timings": timings }),
     }
+    response
 }
 
 async fn load_brain_profile(
@@ -513,31 +519,37 @@ impl MemoryPack {
         let mut profile_state: Option<khive_brain_core::BalancedRecallState> = None;
         // Shared-pool factor carried by the serving profile; stays 1 when no profile serves.
         let mut local_factor: f32 = 1.0;
-        let (served_by_profile_id, serve_attribution): (Option<String>, ServeAttribution) =
-            if let Some(ref pid) = p.profile_id {
-                let resp = load_brain_profile(registry, token, pid)
-                    .await
-                    .map_err(|e| {
-                        RuntimeError::InvalidInput(format!(
-                            "profile_id {pid:?} is not a known profile: {e}"
-                        ))
-                    })?;
-                reject_archived_brain_profile(&resp, pid)?;
-                profile_state = super::common::balanced_recall_state_from_profile_response(&resp);
-                local_factor = super::common::local_factor_from_profile_response(&resp);
-                (Some(pid.clone()), ServeAttribution::Profile)
-            } else {
-                let resolved =
-                    super::common::resolve_serving_profile(&self.brain_profile, token, registry)
-                        .await;
-                if let Some(profile_id) = resolved {
+        use khive_brain_core::profile::ConsumerProfileResolution;
+        let (served_by_profile_id, serve_attribution, configured_defaults) = if let Some(ref pid) =
+            p.profile_id
+        {
+            let resp = load_brain_profile(registry, token, pid)
+                .await
+                .map_err(|e| {
+                    RuntimeError::InvalidInput(format!(
+                        "profile_id {pid:?} is not a known profile: {e}"
+                    ))
+                })?;
+            reject_archived_brain_profile(&resp, pid)?;
+            profile_state = super::common::balanced_recall_state_from_profile_response(&resp);
+            local_factor = super::common::local_factor_from_profile_response(&resp);
+            (Some(pid.clone()), ServeAttribution::Profile, false)
+        } else {
+            match super::common::resolve_serving_profile_observed(
+                &self.brain_profile,
+                token,
+                registry,
+            )
+            .await
+            {
+                ConsumerProfileResolution::Bound(profile_id) => {
                     match load_brain_profile(registry, token, &profile_id).await {
                         Ok(resp) => {
                             reject_archived_brain_profile(&resp, &profile_id)?;
                             profile_state =
                                 super::common::balanced_recall_state_from_profile_response(&resp);
                             local_factor = super::common::local_factor_from_profile_response(&resp);
-                            (Some(profile_id), ServeAttribution::Profile)
+                            (Some(profile_id), ServeAttribution::Profile, false)
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -549,13 +561,16 @@ impl MemoryPack {
                             // stamping it would credit downstream feedback to a profile that
                             // had no effect on ranking. A readable record with a null snapshot
                             // (new profile) still stamps — that is the posterior bootstrap path.
-                            (None, ServeAttribution::Unattributed)
+                            (None, ServeAttribution::Unattributed, false)
                         }
                     }
-                } else {
-                    (None, ServeAttribution::Unspecified)
                 }
-            };
+                ConsumerProfileResolution::NoBinding => (None, ServeAttribution::Unspecified, true),
+                ConsumerProfileResolution::Unavailable => {
+                    (None, ServeAttribution::Unspecified, false)
+                }
+            }
+        };
 
         // A served profile scores with the configured default weights. The weights its
         // posteriors project to are computed only to report each hit's `profile_component`
@@ -605,6 +620,7 @@ impl MemoryPack {
         let mut current_candidate_limit = candidate_limit;
         let mut recall_stage_timings = RecallStageTimings::default();
         let include_timings = p.include_timings.unwrap_or(false);
+        let include_result_status = p.include_result_status.unwrap_or(false);
         let mut round_reports: Vec<Value> = Vec::new();
         // A strategy that discards an arm's hits at fusion never runs that
         // arm, in the first round or in any widening round.
@@ -838,6 +854,7 @@ impl MemoryPack {
         }
 
         if fused.is_empty() {
+            // Neither empty response has an eligible ID entering ranking.
             khive_storage::ensure_request_read_active("memory.recall")?;
             self.track_recall_serve(
                 token,
@@ -846,6 +863,7 @@ impl MemoryPack {
                     query_raw: query_trimmed,
                     served_by_profile_id: served_by_profile_id.as_deref(),
                     serve_attribution,
+                    configured_defaults,
                     target_ids: Vec::new(),
                     latency_us: recall_start.elapsed().as_micros() as i64,
                     ann_degraded,
@@ -879,18 +897,22 @@ impl MemoryPack {
                     // collect_model_ann_hits_inner / collect_model_ann_hits).
                     "degraded_reason": reason,
                 }))?;
-                return Ok(with_stage_timings(
+                return Ok(with_response_metadata(
                     response,
                     timings_report.as_ref(),
                     recall_start,
+                    include_result_status,
+                    false,
                 ));
             }
             khive_storage::ensure_request_read_active("memory.recall")?;
             let response = to_json(&Vec::<Value>::new())?;
-            return Ok(with_stage_timings(
+            return Ok(with_response_metadata(
                 response,
                 timings_report.as_ref(),
                 recall_start,
+                include_result_status,
+                false,
             ));
         }
 
@@ -1265,6 +1287,7 @@ impl MemoryPack {
             first.extend(rest);
             ranked = first;
         }
+        let limit_truncated = ranked.len() > limit;
         ranked.truncate(limit);
 
         let pre_budget_count = ranked.len();
@@ -1453,6 +1476,7 @@ impl MemoryPack {
                 query_raw: query_trimmed,
                 served_by_profile_id: served_by_profile_id.as_deref(),
                 serve_attribution,
+                configured_defaults,
                 target_ids,
                 latency_us: recall_start.elapsed().as_micros() as i64,
                 ann_degraded,
@@ -1537,10 +1561,12 @@ impl MemoryPack {
                 "budget_capped": budget_capped,
                 "truncated_for_budget": truncated_for_budget,
             }))?;
-            return Ok(with_stage_timings(
+            return Ok(with_response_metadata(
                 response,
                 timings_report.as_ref(),
                 recall_start,
+                include_result_status,
+                limit_truncated,
             ));
         }
 
@@ -1575,10 +1601,12 @@ impl MemoryPack {
             }
             khive_storage::ensure_request_read_active("memory.recall")?;
             let response = to_json(&envelope)?;
-            return Ok(with_stage_timings(
+            return Ok(with_response_metadata(
                 response,
                 timings_report.as_ref(),
                 recall_start,
+                include_result_status,
+                limit_truncated,
             ));
         }
 
@@ -1600,19 +1628,23 @@ impl MemoryPack {
                 // collect_model_ann_hits_inner / collect_model_ann_hits).
                 "degraded_reason": reason,
             }))?;
-            return Ok(with_stage_timings(
+            return Ok(with_response_metadata(
                 response,
                 timings_report.as_ref(),
                 recall_start,
+                include_result_status,
+                limit_truncated,
             ));
         }
 
         khive_storage::ensure_request_read_active("memory.recall")?;
         let response = to_json(&results)?;
-        Ok(with_stage_timings(
+        Ok(with_response_metadata(
             response,
             timings_report.as_ref(),
             recall_start,
+            include_result_status,
+            limit_truncated,
         ))
     }
 
@@ -1626,6 +1658,7 @@ impl MemoryPack {
             query_raw,
             served_by_profile_id,
             serve_attribution,
+            configured_defaults,
             target_ids,
             latency_us,
             ann_degraded,
@@ -1648,13 +1681,19 @@ impl MemoryPack {
             // there is nothing to record, so skip the guaranteed-failed
             // dispatch (and its per-recall warn) entirely.
             if registry.has_verb("brain.record_serve") {
+                let ledger_attribution = if configured_defaults {
+                    "configured_defaults"
+                } else {
+                    serve_attribution.as_str()
+                };
                 let mut ledger_params = json!({
                     "namespace": namespace,
                     "consumer_kind": "recall",
                     "target_ids": target_ids.clone(),
+                    "ordered_targets": true,
                     "query_raw": query_raw.clone(),
                     "served_at": served_at_us,
-                    "serve_attribution": serve_attribution,
+                    "serve_attribution": ledger_attribution,
                 });
                 if let Some(ref profile_id) = served_by_profile_id {
                     ledger_params["served_by_profile_id"] = json!(profile_id);
@@ -1702,6 +1741,7 @@ struct RecallServeFields<'a> {
     query_raw: &'a str,
     served_by_profile_id: Option<&'a str>,
     serve_attribution: ServeAttribution,
+    configured_defaults: bool,
     target_ids: Vec<String>,
     latency_us: i64,
     /// #836: at least one vector leg was served FTS-only for this recall. The
@@ -1860,6 +1900,10 @@ mod loop_3711_tests;
 #[cfg(test)]
 #[path = "recall_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "recall_result_status_tests.rs"]
+mod result_status_tests;
 
 #[cfg(test)]
 #[path = "recall_audit_batch_tests.rs"]

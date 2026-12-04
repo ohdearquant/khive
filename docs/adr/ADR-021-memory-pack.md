@@ -1445,3 +1445,53 @@ incoming-relation scope, namespace visibility, the memory backend, filtering bef
 one batch, insertion/keyed/offset continuation at the scan ceiling, strict scope/type refusals, cancellation,
 graph-read failures and presentation metadata. These tests are part of the change that implements this amendment and
 ran in its CI.
+
+## Amendment: disclosing a ranked result cut (2026-11-28)
+
+**Status:** Proposed.
+
+[Issue #6870](https://github.com/ohdearquant/khive/issues/6870) asks whether the result limit removed
+ranked memories. A page that contains exactly the requested number of hits can also be complete.
+
+### Record the count cut
+
+Compute `limit_truncated` from the final eligible ranked IDs immediately before the effective count limit
+truncates them. It is true exactly when the ranked set examined contains at least one additional eligible
+ID. Apply the existing effective limit, including the `top_k` override, default, clamp and zero. The witness
+comes after visibility and eligibility checks, scoring, selection rules and preferred-tag ordering. One
+additional eligible candidate may be sought within the same work, deadline and permission bounds. Raw ANN
+or lexical counts and rejected candidates cannot serve as witnesses. False means the examined ranked set
+showed no cut. It makes no claim about unexamined records or a subsequent page.
+
+Apply the existing response-byte budget after this count decision. If a result was cut by both limits,
+report the count signal and the existing budget evidence independently. Degraded retrieval keeps its
+existing diagnostics. Either degradation stamp, `ann_unavailable` or `short_term_scan_bound`, means the
+examined set is partial, so a reply can carry a stamp together with either value of `limit_truncated`;
+there a false value says nothing about the failed arm or the unread rows. For a recall that admits several queries,
+make the decision once on
+the final unique ranked IDs. The serve event, ledger, hooks and projected result rows receive only their
+existing selected targets. The lookahead adds no served target.
+
+### Response and help
+
+Where recall already produces an object envelope, include the top-level boolean `limit_truncated` on every
+successful answer, including false. Preserve existing fields on timing, verbose multi-model, degraded-empty
+and budget-empty envelopes. A response whose existing form is a bare list stays a list by default.
+`include_result_status=true` always returns an object with `results` and `limit_truncated`, including an
+empty list and calls without a count cut. An existing envelope gets the same field once. Row field selection
+and compact presentation preserve the top-level boolean. A refusal keeps its existing error shape.
+
+The verb help states: “A bare list carries no result-limit signal; use `include_result_status=true` to see
+whether the count limit cut the ranked results examined.”
+
+### Acceptance
+
+1. Exercise fewer, exactly as many, and more eligible ranked IDs than the effective limit. Check `top_k`
+   precedence, clamping and zero with and without a ranked witness. Verify that excluded IDs and the
+   candidate working-set cap alone cannot turn the signal on.
+2. Check default bare lists with and without a cut and the opt-in envelope for both. Check already-wrapped
+   successes with true and false, including empty, timing and multi-model results. Exercise an independent
+   response-byte cutoff, concurrent cuts and a degraded result. Keep the existing diagnostic fields.
+3. Compare canonical and Agent output with and without explicit row fields. The count signal is at envelope
+   scope. A bare list's existing bytes, selected IDs and order stay unchanged. Check the same one logical
+   serve, ledger target IDs/order and hook outcome as an equivalent call without the status option.

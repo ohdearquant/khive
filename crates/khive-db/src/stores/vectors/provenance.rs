@@ -31,3 +31,7 @@ pub(super) fn provenance_read_sql(table: &str, has_sidecar: bool) -> String {
         )
     }
 }
+
+pub(super) fn matches_embedding_digest(embedding: &[u8], stored: Option<&str>) -> bool {
+    stored.is_some_and(|stored| blake3::hash(embedding).to_hex().as_str() == stored)
+}

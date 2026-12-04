@@ -35,6 +35,7 @@ pub(crate) struct TaskCreateInput {
     pub(crate) assignee: Option<String>,
     pub(crate) priority: Option<String>,
     pub(crate) status: Option<String>,
+    pub(crate) revisit_at: Option<String>,
     pub(crate) due: Option<String>,
     /// IANA zone the date-only `due` is anchored in. Absent means the server's
     /// configured display timezone, which is one process-wide value serving every
@@ -130,6 +131,7 @@ impl TaskCreateInput {
             "status",
             "properties.status",
         )?);
+        let revisit_at = optional_string_field(&properties, "revisit_at", "properties.revisit_at")?;
         let due = optional_string_field(args, "due", "due")?.or(optional_string_field(
             &properties,
             "due",
@@ -172,6 +174,7 @@ impl TaskCreateInput {
                 "assignee",
                 "priority",
                 "status",
+                "revisit_at",
                 "due",
                 "timezone",
                 "start",
@@ -192,6 +195,7 @@ impl TaskCreateInput {
             assignee,
             priority,
             status,
+            revisit_at,
             due,
             timezone,
             start,
@@ -211,9 +215,20 @@ pub(crate) struct PreparedTaskCreate {
     pub(crate) salience: f64,
     pub(crate) properties: Value,
     pub(crate) annotates: Vec<Uuid>,
+    revisit_at: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
 impl PreparedTaskCreate {
+    pub(crate) fn matches_replay(&self, note: &khive_storage::note::Note) -> bool {
+        note.content == self.content
+            && crate::revisit::matches_date(
+                note.properties
+                    .as_ref()
+                    .and_then(|p| p.get(crate::revisit::PROPERTY)),
+                self.revisit_at,
+            )
+    }
+
     /// Write the prepared fields back into the generic create path's args in
     /// the shape `khive-pack-kg`'s `create` handler expects (`name`,
     /// `content`, `salience`, `properties`, top-level `annotates`).
@@ -294,6 +309,14 @@ pub(crate) async fn prepare_task_create(
             "cannot create task in terminal state {status:?}; \
              use one of: inbox, next, waiting, someday, active"
         )));
+    }
+    let revisit_at = input
+        .revisit_at
+        .as_deref()
+        .map(crate::revisit::parse_date)
+        .transpose()?;
+    if revisit_at.is_some() {
+        crate::revisit::require_parked(status)?;
     }
 
     let mut props = input.properties;
@@ -395,6 +418,7 @@ pub(crate) async fn prepare_task_create(
     }
 
     obj.insert("status".into(), json!(status.to_string()));
+    crate::revisit::set_date(obj, revisit_at);
     obj.insert("priority".into(), json!(priority_value));
     if let Some(ref desc) = input.description {
         obj.insert("description".into(), json!(desc));
@@ -465,6 +489,7 @@ pub(crate) async fn prepare_task_create(
         salience,
         properties: props,
         annotates,
+        revisit_at,
     })
 }
 

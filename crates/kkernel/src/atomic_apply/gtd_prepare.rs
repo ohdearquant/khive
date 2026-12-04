@@ -1,7 +1,46 @@
 //! GTD prepare (kept in kkernel; see the parent module doc for the crate-direction
 //! rationale): turns the `khive-pack-gtd` decide step into an atomic plan.
 
+use khive_runtime::gtd_audit::{
+    gtd_batch_anchor_statements, prepare_gtd_write, GtdBatchMember, GtdWrite,
+};
+use khive_storage::SqlStatement;
+
 use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct GtdBatchContext {
+    pub member: GtdBatchMember,
+    pub needs_anchor: bool,
+}
+
+fn lifecycle_statements(
+    token: &NamespaceToken,
+    note: &khive_storage::Note,
+    update: SqlStatement,
+    write: GtdWrite,
+    batch: Option<GtdBatchContext>,
+) -> anyhow::Result<Vec<PlanStatement>> {
+    let mut statements = vec![PlanStatement {
+        statement: update,
+        guard: Some(AffectedRowGuard::exactly(1)),
+    }];
+    if let Some(batch) = batch {
+        let anchor = if batch.needs_anchor {
+            gtd_batch_anchor_statements(token, batch.member.batch_event_id)?
+        } else {
+            Vec::new()
+        };
+        let event = prepare_gtd_write(token, &note.namespace, note.id, write, Some(batch.member))?;
+        statements.extend(anchor.into_iter().chain(event.statements).map(|statement| {
+            PlanStatement {
+                statement,
+                guard: Some(AffectedRowGuard::exactly(1)),
+            }
+        }));
+    }
+    Ok(statements)
+}
 
 fn require_str<'a>(args: &'a Value, key: &str) -> anyhow::Result<&'a str> {
     args.as_object()
@@ -21,10 +60,20 @@ fn require_str<'a>(args: &'a Value, key: &str) -> anyhow::Result<&'a str> {
 /// mutation-free assertion, and the write case turns the decided patch into a
 /// `PlanStatement` via `khive_pack_gtd::handlers::duplicate::transition_statement`
 /// — the same DML builder canonical's `atomic_gtd_transition` calls.
+#[cfg(test)]
 pub(super) async fn prepare_gtd_transition(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
     args: &Value,
+) -> anyhow::Result<AtomicOpPlan> {
+    prepare_gtd_transition_in_batch(runtime, token, args, None).await
+}
+
+pub(super) async fn prepare_gtd_transition_in_batch(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    args: &Value,
+    batch: Option<GtdBatchContext>,
 ) -> anyhow::Result<AtomicOpPlan> {
     let raw_id = require_str(args, "id")?;
     let raw_status = require_str(args, "status")?;
@@ -42,7 +91,10 @@ pub(super) async fn prepare_gtd_transition(
         token,
         raw_id,
         raw_status,
-        note_arg,
+        khive_pack_gtd::handlers::TransitionEdit {
+            note: note_arg,
+            revisit_at: args.get("revisit_at"),
+        },
         khive_pack_gtd::handlers::DependencyOptions {
             ignore_dependencies,
         },
@@ -88,12 +140,19 @@ pub(super) async fn prepare_gtd_transition(
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+            let statements = lifecycle_statements(
+                token,
+                &note,
+                statement,
+                GtdWrite::Transition {
+                    from_status: current.clone(),
+                    to_status: target.clone(),
+                },
+                batch,
+            )?;
             Ok(AtomicOpPlan::GtdTransition(GtdTransitionPlan::new(
                 note.id,
-                vec![PlanStatement {
-                    statement,
-                    guard: Some(AffectedRowGuard::exactly(1)),
-                }],
+                statements,
                 false,
                 PostCommitEffect::GtdAudit {
                     task_id: note.id,
@@ -111,10 +170,20 @@ pub(super) async fn prepare_gtd_transition(
 /// [`prepare_gtd_transition`] above: `khive_pack_gtd::handlers::duplicate::
 /// prepare_complete` is the single decide step both this function and
 /// `handle_complete` call.
+#[cfg(test)]
 pub(super) async fn prepare_gtd_complete(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
     args: &Value,
+) -> anyhow::Result<AtomicOpPlan> {
+    prepare_gtd_complete_in_batch(runtime, token, args, None).await
+}
+
+pub(super) async fn prepare_gtd_complete_in_batch(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    args: &Value,
+    batch: Option<GtdBatchContext>,
 ) -> anyhow::Result<AtomicOpPlan> {
     let raw_id = require_str(args, "id")?;
     let status_arg = args
@@ -154,12 +223,19 @@ pub(super) async fn prepare_gtd_complete(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    let statements = lifecycle_statements(
+        token,
+        &decision.note,
+        statement,
+        GtdWrite::Completion {
+            from_status: decision.current.clone(),
+            to_status: decision.target.to_owned(),
+        },
+        batch,
+    )?;
     Ok(AtomicOpPlan::GtdComplete(GtdCompletePlan::new(
         decision.note.id,
-        vec![PlanStatement {
-            statement,
-            guard: Some(AffectedRowGuard::exactly(1)),
-        }],
+        statements,
         PostCommitEffect::GtdAudit {
             task_id: decision.note.id,
             from_status: decision.current,

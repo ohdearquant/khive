@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use clap::Parser;
 use khive_mcp::{
     args::{Args, CatalogVerbosity},
+    pack::PackRegistry,
     serve::build_server,
     server::KhiveMcpServer,
 };
@@ -686,6 +687,88 @@ operation in the request; `bridge.diagnostics(help=true)` describes its schema."
             assert_eq!(help["params"][0]["required"], true);
             assert_eq!(result(&compact[3]), json!({"message":"wire payload"}));
             assert_eq!(result(&compact[3]), result(&full[3]));
+        },
+    );
+}
+
+#[test]
+#[serial_test::serial(config_ledger)]
+fn recall_result_status_is_discoverable_in_full_and_compact_catalogs() {
+    isolated(
+        "recall_result_status_is_discoverable_in_full_and_compact_catalogs",
+        async {
+            let mut schema = None;
+            for mode in [CatalogVerbosity::Full, CatalogVerbosity::Compact] {
+                let runtime = KhiveRuntime::new(RuntimeConfig {
+                    db_path: None,
+                    ..RuntimeConfig::no_embeddings()
+                })
+                .unwrap();
+                let mut builder = VerbRegistryBuilder::new();
+                PackRegistry::register_packs(
+                    &["kg".to_owned(), "memory".to_owned()],
+                    runtime,
+                    &mut builder,
+                )
+                .unwrap();
+                let registry = builder.build().unwrap();
+                let server =
+                    KhiveMcpServer::from_registry(registry.clone()).with_catalog_verbosity(mode);
+                let replies = exchange(
+                    server,
+                    &[
+                        Action::List,
+                        Action::Call(r#"verbs(pack="memory")"#),
+                        Action::Call("memory.recall(help=true)"),
+                    ],
+                    None,
+                )
+                .await;
+                registry.shutdown_audit_batch().await.unwrap();
+
+                let catalog = description(tool(&replies[0]));
+                if mode == CatalogVerbosity::Full {
+                    let row = catalog
+                        .lines()
+                        .find(|line| line.starts_with("  memory.recall — "))
+                        .expect("full memory.recall catalog row");
+                    assert!(row.contains("include_result_status=true"), "{row}");
+                } else {
+                    assert!(compact_rows(catalog)
+                        .iter()
+                        .any(|(name, _)| *name == "memory.recall"));
+                }
+                let verbs = result(&replies[1]);
+                let recall = verbs["verbs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|verb| verb["verb"] == "memory.recall")
+                    .unwrap();
+                assert!(recall["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("include_result_status=true"));
+
+                let help = result(&replies[2]);
+                let param = help["params"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|parameter| parameter["name"] == "include_result_status")
+                    .unwrap();
+                assert_eq!(param["type"], "boolean");
+                assert_eq!(param["required"], false);
+                assert!(param["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("limit_truncated"));
+                if let Some(full_help) = &schema {
+                    assert_eq!(full_help, &help);
+                } else {
+                    schema = Some(help);
+                }
+            }
         },
     );
 }

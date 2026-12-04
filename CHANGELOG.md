@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `KhiveRuntime::vector_model_metadata` resolves a registered engine's canonical storage
+  identity and effective vector width without opening its index or loading model weights (#6680).
+- `memory.recall` reports `limit_truncated` on successful object responses. Pass
+  `include_result_status=true` to request that count-limit signal on any recall (#6701).
+- `brain.event_counts(include_serve_ledger=true)` adds committed recall-target counts by UTC day,
+  resolved actor, accounting profile and serve attribution (#6701).
+- `brain.record_serve` accepts `ordered_targets=true` to record each target's position in the
+  returned order, and `serve_attribution="configured_defaults"` for a serve that used the
+  configured defaults with no profile (#6701).
+- Waiting and someday tasks accept a revisit date. Use `gtd.revisit` to edit it in place,
+  `gtd.tasks(revisit_due=true)` to find elapsed dates, and
+  `gtd.counts(include_revisit=true)` to count dated and undated parked tasks (#6697).
+- `gtd.tasks` and `gtd.next` accept `paged=true` for an explicit page envelope
+  with a continuation offset. A separate `include_total=true` adds a count (#6695).
+- Committed GTD writes record task, actor, and lifecycle facts in `payload.gtd_write`.
+  Request audit rows carry `payload.gtd_write_diagnostic`, including links to committed
+  events and evidence of unknown settlement or withheld events. In `brain.event_counts`,
+  `group_by=["from_status","to_status","actor"]` returns `counts_by_transition_and_actor`,
+  `missing_transition_evidence`, `settlement_unknown_count`, and
+  `withheld_gtd_write_event_count`. The counts and event page report
+  `scope.gtd_write_coverage` when GTD writes to a separate store (#6698).
+- `khive-runtime` adds public `note_write::GtdAssignment` and
+  `KhiveRuntime::create_gtd_assignment` for writing a task with its event. The doc-hidden public
+  `KhiveRuntime::mark_gtd_event_coverage_gap` and `gtd_audit` module support pack
+  and server integration (#6698).
 - `fusion_strategy` in a new `[memory]` config section sets the strategy `memory.recall` uses when a
   request names none: `rrf`, `weighted`, `union`, `vector_only` or `keyword_only`. A request naming
   its own strategy, or passing a whole `config`, still decides its own recall, and brain tuning keeps
@@ -21,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `kkernel sync` reports `entities_without_vectors` and names `kkernel reindex --stale-only` on
   stderr when any entity has no vector; `kkernel sync --embed` runs that reindex on the rebuilt
   database and prints its report as a second JSON line.
+- `khive_vcs::sync` exposes `run_sync_with_engines` for an explicit model selection
+  and `PreviousTarget` for the prior database's read status (#6702).
 - A bulk `create(items=[...])` answers `vectors_pending` with the count of created rows the
   configured engines would embed and the command that embeds them; absent when there are none.
 - `kkernel engine retire` removes what an embedding engine left in the store after it was dropped
@@ -184,6 +211,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Connected comma-separated GQL MATCH queries now default to 8,192 visible binding
+  tuples before grouping, `DISTINCT`, ordering or paging. Previously successful queries
+  can now be refused with the cap and the observed lower bound. Operators can raise
+  `KHIVE_GQL_MATCH_TUPLE_LIMIT` or set it to `0` to disable the limit (#6715).
+- Writable runtime assembly with reduced-width peers fails if embedding model registration fails.
+  The infallible Rust constructors `KhiveRuntime::from_backend` and
+  `KhiveRuntime::from_backend_in_domain` panic in that case. Use their fallible counterparts to
+  handle the startup error (#6680).
+
+- `kkernel sync` selects models from `--config`, `KHIVE_CONFIG`, or config-file discovery,
+  in that order. Invalid selected configuration fails before writes, including a file found
+  by discovery. Sync carries verified entity vectors without inference and retires the old
+  derived ANN state before publishing its replacement. The report adds `vectors_carried`,
+  `vectors_embedded`, `vectors_missing`, and `previous_target` (#6702).
+- `operation.open` and `operation.resolve` say why a type was not found. A `type_namespace` the call
+  does not read is refused as `type_namespace_not_visible` before anything is read, and a type found
+  in none of the namespaces the call reads is refused as `type_not_found`, naming the namespaces
+  searched; both were `not found: operation type <id>` before. Each refusal ends with the way across
+  two namespaces: a call that names a namespace reads that namespace alone, so a type is published
+  with its namespace named and its operations are opened with none named. Neither refusal names
+  anything a namespace the call does not read holds. The help of `operation.open` gives an example
+  (#7238).
 - The MCP server and the computer bridge use rmcp 3.12.1. The two advisory exceptions kept for rmcp 2.2
   (RUSTSEC-2026-0457 and RUSTSEC-2026-0462) are removed, as both are fixed from rmcp 3.9. A `tools/list` reply
   carries `resultType: "complete"` to a client on protocol version 2026-07-28, and the bridge's HTTP client
@@ -249,6 +298,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust crates)
 
+- `khive_vcs::sync::SyncReport` gains four public fields and becomes `#[non_exhaustive]`.
+  External Rust callers can read its fields. Struct literals fail to compile outside
+  `khive-vcs`, and external struct patterns require `..` (#6702).
 - `khive_types::event::EventKind` adds `ToolSourceCorrected`, `ToolRegistrationRestored` and
   `ToolCalled`, and `khive_types::event::EventPayload` adds
   `ToolSourceCorrected(ToolSourceCorrectedPayload)`,
@@ -766,6 +818,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `session.list` retains `sessions: []` on empty pages in Agent presentation (#6696).
 - A routed computer call that fails before connecting (a name that does not resolve, a refused
   connection, a failed TLS handshake) is reported as not sent, and a computer that answers a
   request with JSON that is not a JSON-RPC message is refused as an unusable answer that may have

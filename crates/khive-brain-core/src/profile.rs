@@ -159,11 +159,30 @@ pub async fn resolve_consumer_profile(
     token: &khive_runtime::NamespaceToken,
     consumer_kind: ConsumerKind,
 ) -> Option<String> {
+    match resolve_consumer_profile_observed(registry, token, consumer_kind).await {
+        ConsumerProfileResolution::Bound(id) => Some(id),
+        ConsumerProfileResolution::NoBinding | ConsumerProfileResolution::Unavailable => None,
+    }
+}
+
+/// The observed tier-2 result before the consumer decides how to fall back.
+pub enum ConsumerProfileResolution {
+    Bound(String),
+    NoBinding,
+    Unavailable,
+}
+
+/// Resolve a consumer profile while distinguishing a successful miss from no evidence.
+pub async fn resolve_consumer_profile_observed(
+    registry: &khive_runtime::VerbRegistry,
+    token: &khive_runtime::NamespaceToken,
+    consumer_kind: ConsumerKind,
+) -> ConsumerProfileResolution {
     // Without the brain pack loaded there is no binding table to consult;
     // skip the dispatch entirely rather than paying a guaranteed-failed
     // call (and its audit write) on every consumer invocation.
     if !registry.has_verb("brain.resolve") {
-        return None;
+        return ConsumerProfileResolution::Unavailable;
     }
     let actor = token.actor().binding_id();
     let namespace = token.namespace().as_str();
@@ -179,20 +198,16 @@ pub async fn resolve_consumer_profile(
     ))
     .await
     {
-        Ok(v) => {
-            let matched_binding = v
-                .get("matched_binding")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            if matched_binding {
-                v.get("resolved_profile_id")
-                    .and_then(|id| id.as_str())
-                    .map(str::to_owned)
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
+        Ok(v) => match v.get("matched_binding").and_then(|value| value.as_bool()) {
+            Some(true) => v
+                .get("resolved_profile_id")
+                .and_then(|id| id.as_str())
+                .map(|id| ConsumerProfileResolution::Bound(id.to_owned()))
+                .unwrap_or(ConsumerProfileResolution::Unavailable),
+            Some(false) => ConsumerProfileResolution::NoBinding,
+            None => ConsumerProfileResolution::Unavailable,
+        },
+        Err(_) => ConsumerProfileResolution::Unavailable,
     }
 }
 

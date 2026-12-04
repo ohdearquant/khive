@@ -208,6 +208,12 @@ pub enum FilterOp {
     /// Matches JSON boolean true or the exact JSON text "true", not numeric 1.
     /// `PropertyFilter.value` is unused.
     TrueOrTextTrue,
+    /// Matches a JSON string accepted by the strict RFC 3339 parser, including
+    /// its required timezone. `PropertyFilter.value` is unused.
+    StrictRfc3339Valid,
+    /// Matches a strict RFC 3339 string at or before the supplied UTC instant.
+    /// `PropertyFilter.value` must be a `SqlValue::Timestamp`.
+    StrictRfc3339Lte,
     /// Matches rows where the JSON field is absent or explicitly JSON `null`,
     /// while constraining its index key to the empty recipient key. This is
     /// the index-friendly legacy-recipient partition used with

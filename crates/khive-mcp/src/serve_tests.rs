@@ -4052,6 +4052,51 @@ fn sqlite_multi_backend_config(main_path: PathBuf, secondary_path: PathBuf) -> K
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+async fn multi_backend_boot_returns_error_for_incompatible_reduced_secondary_index() {
+    let model = lattice_embed::EmbeddingModel::EmbeddingGemma2;
+    let name = "embeddinggemma-2@256";
+    for actual_width in [256, 768] {
+        let temp = tempfile::tempdir().unwrap();
+        let secondary = temp.path().join("secondary.db");
+        {
+            let backend = StorageBackend::sqlite_for_test(&secondary).unwrap();
+            backend.prepare_core_schema().unwrap();
+            backend
+                .register_embedding_model(name, model.model_id(), model.key_version(), 256)
+                .unwrap();
+            backend
+                .vectors("embeddinggemma_2_256", name, actual_width)
+                .unwrap();
+        }
+
+        let config = sqlite_multi_backend_config(temp.path().join("main.db"), secondary);
+        let mut base = base_runtime_config_for_multi_backend();
+        base.volume_lock_dir = Some(temp.path().to_path_buf());
+        base.engines = Some(vec![khive_runtime::EngineConfig {
+            name: model.to_string(),
+            dims: Some(256),
+            weight: 1.0,
+        }]);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            build_server_multi_backend(base, &config, None),
+        )
+        .await
+        .expect("multi-backend boot must complete");
+        if actual_width == 256 {
+            assert!(result.is_ok(), "compatible secondary must boot");
+        } else {
+            let error = result.err().expect("incompatible secondary must fail boot");
+            let message = format!("{error:#}");
+            for fragment in ["backend \"secondary\"", name, "incompatible dimensions"] {
+                assert!(message.contains(fragment), "{message}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn code_pack_runtime_receives_every_declared_sqlite_backend_path() {
     let temp = tempfile::tempdir().unwrap();
     let main_path = temp.path().join("main.db");

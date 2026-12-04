@@ -76,8 +76,8 @@ pub(super) async fn replay_final_states(
         if store.is_none() && !ids.is_empty() {
             // A persisted literal-model scope must not read a canonical alias's rows.
             if rt
-                .resolve_embedding_model(Some(model))
-                .is_ok_and(|resolved| resolved.to_string() != model)
+                .vector_model_metadata(model)
+                .is_ok_and(|(resolved, _)| resolved != model)
             {
                 return Err(format!(
                     "replay model {model} is not canonical (contradiction -> Cold)"

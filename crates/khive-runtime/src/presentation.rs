@@ -954,6 +954,10 @@ pub fn present_with_policy_at(
     match mode {
         PresentationMode::Verbose | PresentationMode::Human => value,
         PresentationMode::Agent => {
+            let gtd_terminal_page = policy == VerbPresentationPolicy::GtdTaskPage
+                && value.get("has_more").and_then(Value::as_bool) == Some(false)
+                && value.get("next_offset").is_some_and(Value::is_null)
+                && value.get("items").is_some_and(Value::is_array);
             // These root paths are selected by the registered agenda handler,
             // never by a payload marker or a nested lookalike. The cursor's
             // timestamp spelling and full UUID jointly define its seek position.
@@ -961,11 +965,17 @@ pub fn present_with_policy_at(
             let agenda_next = (policy == VerbPresentationPolicy::AgendaContinuation)
                 .then(|| value.as_object_mut().and_then(|map| map.remove("next")))
                 .flatten();
-            let agenda_empty = policy == VerbPresentationPolicy::AgendaContinuation
-                && value
-                    .get("events")
+            let empty_collection = match policy {
+                VerbPresentationPolicy::AgendaContinuation => Some("events"),
+                VerbPresentationPolicy::SessionList => Some("sessions"),
+                _ => None,
+            }
+            .filter(|key| {
+                value
+                    .get(*key)
                     .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty);
+                    .is_some_and(Vec::is_empty)
+            });
             let config = AgentTransformConfig {
                 preserved_nulls: LIFECYCLE_NULL_PRESERVE.iter().copied().collect(),
                 scores: SCORE_FIELDS.iter().copied().collect(),
@@ -987,11 +997,16 @@ pub fn present_with_policy_at(
                 },
             );
             if let Some(map) = value.as_object_mut() {
+                if gtd_terminal_page {
+                    map.insert("next_offset".into(), Value::Null);
+                    map.entry("items")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                }
                 if let Some(next) = agenda_next {
                     map.insert("next".into(), next);
                 }
-                if agenda_empty {
-                    map.insert("events".into(), Value::Array(Vec::new()));
+                if let Some(key) = empty_collection {
+                    map.insert(key.into(), Value::Array(Vec::new()));
                 }
             }
             value

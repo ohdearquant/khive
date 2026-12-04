@@ -4,7 +4,8 @@
 
 use crate::receipts::{self, Disposition, Receipt};
 use crate::remote_transport::{
-    ApiRequest, Download, FetchRequest, Fetched, PushRequest, RemoteError, RemoteTransport,
+    ApiRequest, Download, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest,
+    RemoteError, RemoteTransport,
 };
 use crate::GitPack;
 use async_trait::async_trait;
@@ -95,6 +96,9 @@ struct State {
     push_calls: usize,
     writes: usize,
     remote_race: Option<String>,
+    /// A destination status row the push reports in place of running, as a platform's
+    /// receiving end would write it.
+    push_rejection: Option<String>,
     merge_race: Option<String>,
     lost_ack: bool,
     api_failure: bool,
@@ -209,21 +213,38 @@ impl RemoteTransport for Recording {
         }
         Ok(remote_head(&self.bare))
     }
-    async fn push(&self, token: Option<&str>, mut request: PushRequest) -> Result<(), RemoteError> {
-        let (race, lost) = {
+    async fn push(&self, token: Option<&str>, request: PushRequest) -> Result<(), RemoteError> {
+        self.push_reported(token, request)
+            .await
+            .map_err(RemoteError::from)
+    }
+    async fn push_reported(
+        &self,
+        token: Option<&str>,
+        mut request: PushRequest,
+    ) -> Result<(), PushFailure> {
+        let (race, lost, rejected) = {
             let mut s = self.state.lock().unwrap();
             s.push_calls += 1;
             s.calls.push(json!({"op":"push","sha":request.expected_local,"expected_remote":request.expected_remote}));
-            (s.remote_race.take(), s.lost_ack)
+            (s.remote_race.take(), s.lost_ack, s.push_rejection.take())
         };
         if let Some(sha) = race {
             git(&self.bare, &["update-ref", "refs/heads/work", &sha]);
         }
+        // A status row as a platform's receiving end writes it, run through the same reading as
+        // a native push's own rows.
+        if let Some(row) = rejected {
+            return Err(PushFailure::Refused(PushRefusal::RemoteRejected {
+                status_line: crate::remote_transport::strip_status_line(&row, token),
+            }));
+        }
         request.remote = self.bare.display().to_string();
-        crate::remote_transport::push_native(Path::new("git"), token, request, true).await?;
+        crate::remote_transport::push_native_reported(Path::new("git"), token, request, true)
+            .await?;
         self.state.lock().unwrap().writes += 1;
         if lost {
-            Err(RemoteError::Unknown)
+            Err(PushFailure::Remote(RemoteError::Unknown))
         } else {
             Ok(())
         }
@@ -710,6 +731,7 @@ impl Fixture {
                 push_calls: 0,
                 writes: 0,
                 remote_race: None,
+                push_rejection: None,
                 merge_race: None,
                 lost_ack: false,
                 api_failure: false,

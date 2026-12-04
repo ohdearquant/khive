@@ -22,6 +22,7 @@ use khive_storage::note::{
 use khive_storage::SqlValue;
 
 use crate::handlers::{render_task, DEFAULT_PRIORITY, DEFAULT_STATUS};
+use crate::revisit::PARKED_STATUSES;
 use crate::schema::{is_terminal, TASK_STATUSES};
 use crate::GtdPack;
 
@@ -44,6 +45,8 @@ struct CountsParams {
     tag: Option<String>,
     /// Row cap for the tag block, 1..=200, default 50. Validated even when `tag` is absent.
     limit: Option<u32>,
+    #[serde(default)]
+    include_revisit: bool,
 }
 
 /// Namespaces the caller can see, in the shape `NoteFilter.namespaces` expects.
@@ -217,6 +220,20 @@ impl GtdPack {
                 vec![tag.clone()],
             ));
         }
+        let revisit_start = filters.len();
+        if p.include_revisit {
+            filters.extend(PARKED_STATUSES.iter().map(|status| {
+                task_filter(
+                    &namespaces,
+                    vec![
+                        status_filter(status),
+                        assignee_filter(&p.assignee),
+                        crate::revisit::date_filter(FilterOp::StrictRfc3339Valid, SqlValue::Null),
+                    ],
+                    Vec::new(),
+                )
+            }));
+        }
 
         let notes = self.runtime().notes(token)?;
         let counts = notes
@@ -250,6 +267,23 @@ impl GtdPack {
             "open": open,
             "total": total,
         });
+        if p.include_revisit {
+            let mut revisit = Map::new();
+            for (status, with_date) in PARKED_STATUSES.iter().zip(&counts[revisit_start..]) {
+                let position = TASK_STATUSES
+                    .iter()
+                    .position(|known| known == status)
+                    .expect("every parked status is a task status");
+                let without_date = counts[position].checked_sub(*with_date).ok_or_else(|| {
+                    RuntimeError::Internal("revisit date count exceeded parked status count".into())
+                })?;
+                revisit.insert(
+                    (*status).into(),
+                    json!({ "with_date": with_date, "without_date": without_date }),
+                );
+            }
+            result["revisit"] = Value::Object(revisit);
+        }
 
         if let Some(tag) = p.tag.as_ref() {
             let tag_open = counts[TASK_STATUSES.len()];

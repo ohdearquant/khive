@@ -28,6 +28,7 @@ fn sample_req_with_session() -> GateRequest {
         session_id: Some("sess-abc".into()),
         timestamp: None,
         source: Some("mcp".into()),
+        declared_default_read: false,
     })
 }
 

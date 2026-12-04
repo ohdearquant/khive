@@ -110,7 +110,7 @@ async fn plan(runtime: &KhiveRuntime, id: Uuid, partner: Uuid) -> AtomicOpPlan {
         &token,
         &id.to_string(),
         "cancelled",
-        None,
+        khive_pack_gtd::handlers::TransitionEdit::default(),
         DependencyOptions::default(),
         Some(&partner.to_string()),
         None,

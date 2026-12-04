@@ -28,6 +28,20 @@ fn is_meaningful_query_rejects_repeated_gibberish() {
 }
 
 #[test]
+fn recall_query_accepts_low_diversity_words_with_many_distinct_characters() {
+    for query in [
+        "Mississippi",
+        "deadbeefdeadbeef",
+        "absentmemoryanneede18edeb00aeb3b0a0",
+    ] {
+        assert!(is_meaningful_recall_query(query), "{query:?}");
+    }
+    for query in ["abcabcabcabc", "aaaa bbbb cccc", "aaaaab"] {
+        assert!(!is_meaningful_recall_query(query), "{query:?}");
+    }
+}
+
+#[test]
 #[allow(deprecated)]
 fn is_meaningful_query_accepts_normal_queries() {
     assert!(is_meaningful_query("what is the capital of France"));

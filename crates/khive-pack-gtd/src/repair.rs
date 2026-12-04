@@ -2,6 +2,10 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
+use khive_runtime::gtd_audit::{
+    gtd_writer_failure, note_gtd_no_change, prepare_gtd_write, GtdNoChange, GtdWrite,
+    PreparedGtdEvent,
+};
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::{SqlRow, SqlStatement, SqlValue, StorageCapability, StorageError};
 use serde::Deserialize;
@@ -56,7 +60,7 @@ struct RepairChange {
 
 struct PreparedRepair {
     result: Value,
-    statements: Option<(SqlStatement, SqlStatement)>,
+    statements: Option<(SqlStatement, SqlStatement, PreparedGtdEvent)>,
 }
 
 fn invalid(message: impl Into<String>) -> RuntimeError {
@@ -200,9 +204,10 @@ fn repair_history(row: &SqlRow) -> Result<Option<Value>, RuntimeError> {
 
 async fn prepare_row(
     runtime: &KhiveRuntime,
-    actor: &str,
+    token: &NamespaceToken,
     item: &RepairItem,
 ) -> Result<PreparedRepair, RuntimeError> {
+    let actor = token.actor().id.as_str();
     let mut result = json!({
         "id": item.id,
         "accepted": false,
@@ -395,10 +400,28 @@ async fn prepare_row(
         ],
         label: Some("gtd_repair_audit".into()),
     };
+    let event = prepare_gtd_write(
+        token,
+        text(&row, "namespace")?,
+        item.id
+            .parse()
+            .map_err(|_| invalid("invalid prepared task ID"))?,
+        GtdWrite::Repair {
+            from_status: new_status.map(|_| {
+                khive_runtime::secret_gate::mask_for_redaction_surface(
+                    khive_runtime::secret_gate::RedactionSurface::GateProbe,
+                    &from,
+                )
+                .into_owned()
+            }),
+            to_status: new_status.map(str::to_owned),
+        },
+        None,
+    )?;
     result["accepted"] = json!(true);
     Ok(PreparedRepair {
         result,
-        statements: Some((update, audit)),
+        statements: Some((update, audit, event)),
     })
 }
 
@@ -406,7 +429,9 @@ async fn commit_prepared(
     runtime: &KhiveRuntime,
     update: SqlStatement,
     audit: SqlStatement,
+    event: PreparedGtdEvent,
 ) -> Result<bool, RuntimeError> {
+    let receipt = event.receipt();
     let result = runtime
         .sql()
         .atomic_unit(Box::new(move |writer| {
@@ -422,14 +447,21 @@ async fn commit_prepared(
                         message: "repair and audit must each affect exactly one row".into(),
                     });
                 }
+                event.append_on_writer(writer).await?;
                 Ok(Box::new(true) as Box<dyn Any + Send>)
             })
         }))
-        .await?;
-    result
+        .await
+        .map_err(gtd_writer_failure)?;
+    let applied = *result
         .downcast::<bool>()
-        .map(|applied| *applied)
-        .map_err(|_| RuntimeError::Internal("gtd.repair: invalid transaction outcome".into()))
+        .map_err(|_| RuntimeError::Internal("gtd.repair: invalid transaction outcome".into()))?;
+    if applied {
+        receipt.committed();
+    } else {
+        note_gtd_no_change(GtdNoChange::RefusedAfterHandler);
+    }
+    Ok(applied)
 }
 
 impl GtdPack {
@@ -442,14 +474,16 @@ impl GtdPack {
         let mut results = Vec::with_capacity(params.items.len());
         let mut audit_schema_ready = false;
         for item in params.items {
-            let mut plan = prepare_row(self.runtime(), &token.actor().id, &item).await?;
+            let mut plan = prepare_row(self.runtime(), token, &item)
+                .await
+                .inspect_err(|_| note_gtd_no_change(GtdNoChange::RefusedAfterHandler))?;
             if params.apply {
-                if let Some((update, audit)) = plan.statements {
+                if let Some((update, audit, event)) = plan.statements {
                     if !audit_schema_ready {
                         crate::handlers::ensure_audit_schema(self.runtime()).await;
                         audit_schema_ready = true;
                     }
-                    if commit_prepared(self.runtime(), update, audit).await? {
+                    if commit_prepared(self.runtime(), update, audit, event).await? {
                         plan.result["applied"] = json!(true);
                     } else {
                         plan.result["accepted"] = json!(false);
@@ -462,6 +496,11 @@ impl GtdPack {
         }
         let accepted = results.iter().filter(|row| row["accepted"] == true).count();
         let applied = results.iter().filter(|row| row["applied"] == true).count();
+        if !params.apply {
+            note_gtd_no_change(GtdNoChange::RepairDryRun);
+        } else if applied == 0 {
+            note_gtd_no_change(GtdNoChange::RefusedAfterHandler);
+        }
         Ok(
             json!({"apply": params.apply, "accepted": accepted, "applied": applied, "refused": results.len() - accepted, "results": results}),
         )
@@ -515,14 +554,14 @@ mod tests {
                     },
                 )]),
             };
-            let plan = prepare_row(&runtime, &token.actor().id, &item)
+            let plan = prepare_row(&runtime, &token, &item)
                 .await
                 .expect("prepare repair");
             assert_eq!(
                 plan.result["accepted"], true,
                 "REPAIR_RACE_FIXTURE_ACCEPTED"
             );
-            let (update, audit) = plan.statements.expect("prepared repair statements");
+            let (update, audit, event) = plan.statements.expect("prepared repair statements");
             {
                 let mut writer = runtime.sql().writer().await.expect("concurrent writer");
                 writer
@@ -536,7 +575,7 @@ mod tests {
             }
             let before_commit = snapshot(&runtime, &id).await;
             assert!(
-                !commit_prepared(&runtime, update, audit)
+                !commit_prepared(&runtime, update, audit, event)
                     .await
                     .expect("guarded commit"),
                 "REPAIR_PREPARED_SNAPSHOT_CHANGE_REFUSED: {mutation}"

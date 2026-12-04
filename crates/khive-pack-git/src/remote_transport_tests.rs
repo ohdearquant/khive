@@ -823,3 +823,155 @@ fn curl_config_carries_the_credential_only_when_given_and_refuses_unquotable_tex
         );
     }
 }
+
+#[test]
+fn status_line_loses_the_credential_and_every_url_userinfo_and_keeps_text_before_the_first_url() {
+    let row = "!\trefs/heads/w:refs/heads/w\t[remote rejected] (see https://x-access-token:tok_1@host.invalid/o/r.git and tok_1; also http://u:p@ss@h2.invalid ok)";
+    assert_eq!(
+        strip_status_line(row, Some("tok_1")),
+        "!\trefs/heads/w:refs/heads/w\t[remote rejected] (see https://h2.invalid ok)"
+    );
+    // Without a credential only the userinfo goes; an address with no scheme separator before
+    // the URL is kept.
+    assert_eq!(
+        strip_status_line("! a git@h.invalid:o/r https://u@h.invalid/x", None),
+        "! a git@h.invalid:o/r https://h.invalid/x"
+    );
+    // An empty credential removes nothing, and a line with no URL comes back whole.
+    let plain = "!\trefs/heads/w:refs/heads/w\t[rejected] (stale info)";
+    assert_eq!(strip_status_line(plain, Some("")), plain);
+    assert_eq!(strip_status_line(plain, None), plain);
+    assert_eq!(strip_status_line("see https://", None), "see https://");
+}
+
+#[test]
+fn status_line_loses_hidden_characters_keeps_its_tabs_and_is_cut_with_a_mark() {
+    let mark = " [cut at 1000 characters]";
+    let reason = "r".repeat(5_000);
+    // A hidden character inside the credential does not keep it whole.
+    let row = format!(
+        "!\trefs/heads/w:refs/heads/w\t[remote rejected] (\u{202E}\u{7}tok\u{200B}_1 {reason})"
+    );
+    let line = strip_status_line(&row, Some("tok_1"));
+    assert!(
+        line.starts_with("!\trefs/heads/w:refs/heads/w\t[remote rejected] ( rrr"),
+        "{line:?}"
+    );
+    assert!(
+        !line.contains(['\u{202E}', '\u{7}', '\u{200B}']),
+        "{line:?}"
+    );
+    assert!(!line.contains("tok"), "{line:?}");
+    assert!(line.ends_with(&format!("r{mark}")), "{line:?}");
+    assert_eq!(
+        line.chars().count(),
+        STATUS_LINE_LIMIT + mark.chars().count()
+    );
+    // A row at the limit comes back whole, and the cut counts scalar values, not bytes.
+    let whole = "\u{e9}".repeat(STATUS_LINE_LIMIT);
+    assert_eq!(strip_status_line(&whole, None), whole);
+    assert_eq!(
+        strip_status_line(&format!("{whole}\u{e9}"), None),
+        format!("{whole}{mark}")
+    );
+    // The line and paragraph separators go; accented letters stay.
+    assert_eq!(
+        strip_status_line("! caf\u{e9}\u{2028}x\u{2029}y\u{feff}", None),
+        "! caf\u{e9}xy"
+    );
+}
+
+#[test]
+fn a_userinfo_holding_an_unencoded_slash_goes_whole() {
+    // Everything up to the row's last `@` goes, the slash included.
+    assert_eq!(
+        strip_status_line("! see https://u:pa/ss@h.invalid/o/r.git", None),
+        "! see https://h.invalid/o/r.git"
+    );
+    assert_eq!(
+        strip_status_line("! see https://u:tok_1/x@h.invalid/o", Some("tok_1")),
+        "! see https://h.invalid/o"
+    );
+    // A path holding an `@` loses the host with it, and so does the text up to a later `@`.
+    assert_eq!(
+        strip_status_line("! see https://h.invalid/o/r@v1 ok", None),
+        "! see https://v1 ok"
+    );
+    assert_eq!(
+        strip_status_line("! https://u:p@h.invalid/x and a@b", None),
+        "! https://b"
+    );
+}
+
+#[test]
+fn a_slash_before_a_space_inside_the_userinfo_does_not_end_it() {
+    assert_eq!(
+        strip_status_line("! see https://u/x y:p@h.invalid/o z", None),
+        "! see https://h.invalid/o z"
+    );
+    assert_eq!(
+        strip_status_line("https://us/er:p ss@h.invalid/o", None),
+        "https://h.invalid/o"
+    );
+    assert_eq!(
+        strip_status_line(
+            "fatal: unable to access 'https://user:pa/ss word@host/repo.git/'",
+            None
+        ),
+        "fatal: unable to access 'https://host/repo.git/'"
+    );
+}
+
+#[test]
+fn a_userinfo_holding_an_unencoded_space_goes_whole() {
+    // The boundary is the first whitespace after the URL's first `/`, so a space before it is
+    // inside the URL.
+    assert_eq!(
+        strip_status_line("! see https://us er:pa ss@h.invalid/o/r.git rejected", None),
+        "! see https://h.invalid/o/r.git rejected"
+    );
+    assert_eq!(
+        strip_status_line("! see https://u s/er:p@h.invalid/o x", None),
+        "! see https://h.invalid/o x"
+    );
+    // The text cannot tell a later address from a userinfo, so everything up to the row's last
+    // `@` goes.
+    assert_eq!(
+        strip_status_line("! see https://h.invalid/x mail me@e.invalid", None),
+        "! see https://e.invalid"
+    );
+    assert_eq!(
+        strip_status_line("! see https://u s:p@h.invalid then me@e.invalid", None),
+        "! see https://e.invalid"
+    );
+    // A second URL's userinfo goes with the first; a URL after the last `@` keeps its host.
+    assert_eq!(
+        strip_status_line(
+            "! https://a b@h.invalid/x and https://c d@g.invalid/y",
+            None
+        ),
+        "! https://g.invalid/y"
+    );
+    assert_eq!(
+        strip_status_line("! https://a@h.invalid/x and https://g.invalid/y", None),
+        "! https://h.invalid/x and https://g.invalid/y"
+    );
+}
+
+#[test]
+fn a_push_failure_reads_as_the_published_remote_error() {
+    assert_eq!(
+        RemoteError::from(PushFailure::Refused(PushRefusal::AlreadyAtTarget)),
+        RemoteError::Refused
+    );
+    assert_eq!(
+        RemoteError::from(PushFailure::Refused(PushRefusal::RemoteRejected {
+            status_line: "!".into()
+        })),
+        RemoteError::Refused
+    );
+    assert_eq!(
+        RemoteError::from(PushFailure::Remote(RemoteError::Unknown)),
+        RemoteError::Unknown
+    );
+}

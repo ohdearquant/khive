@@ -379,16 +379,29 @@ pub(super) async fn resolve_serving_profile(
     token: &NamespaceToken,
     registry: &VerbRegistry,
 ) -> Option<String> {
-    if let Some(profile_id) = brain_profile {
-        return Some(profile_id.clone());
+    use khive_brain_core::profile::ConsumerProfileResolution;
+
+    match resolve_serving_profile_observed(brain_profile, token, registry).await {
+        ConsumerProfileResolution::Bound(id) => Some(id),
+        ConsumerProfileResolution::NoBinding | ConsumerProfileResolution::Unavailable => None,
     }
-    // Boxed for the same reason as the profile load: the resolution
-    // dispatches through the registry.
-    Box::pin(khive_brain_core::resolve_consumer_profile(
-        registry,
-        token,
-        khive_brain_core::ConsumerKind::Recall,
-    ))
+}
+
+pub(super) async fn resolve_serving_profile_observed(
+    brain_profile: &Option<String>,
+    token: &NamespaceToken,
+    registry: &VerbRegistry,
+) -> khive_brain_core::profile::ConsumerProfileResolution {
+    if let Some(profile_id) = brain_profile {
+        return khive_brain_core::profile::ConsumerProfileResolution::Bound(profile_id.clone());
+    }
+    Box::pin(
+        khive_brain_core::profile::resolve_consumer_profile_observed(
+            registry,
+            token,
+            khive_brain_core::ConsumerKind::Recall,
+        ),
+    )
     .await
 }
 
@@ -534,6 +547,7 @@ pub(super) struct RecallParams {
     /// per-stage retrieval wall time and per-round candidate counts.
     #[serde(default)]
     pub(super) include_timings: Option<bool>,
+    pub(super) include_result_status: Option<bool>,
     /// Entity names to boost in scoring.
     #[serde(default)]
     pub(super) entity_names: Option<Vec<String>>,

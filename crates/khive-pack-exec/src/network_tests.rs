@@ -3,11 +3,11 @@
 //! `lo0` addresses and counts each reader's calls, and a probe counts digest
 //! reads of the registered file.
 //!
-//! This build has no outbound profile, so a run that meets every condition,
-//! and whose staged executable matches its stored digest, reaches the interim
-//! refusal. Each test that asserts it calls `assert_interim`; the honoured-run
-//! build turns each into the honoured control. A second seam drives the
-//! staging of the executable (`staging_tests`).
+//! A run that meets every condition, and whose staged executable matches its
+//! stored digest, goes on to the tree; a test with no tree to load sees that
+//! as the tree load's refusal (`assert_reaches_tree`). A second seam drives
+//! the staging of the executable and holds or fails the spawn
+//! (`staging_tests`, `honoured_tests`).
 
 use super::staging::seams as staging_seams;
 use super::*;
@@ -27,7 +27,6 @@ const OWNER: &str = "owner:net";
 const AGENT: &str = "agent:net";
 const TOOL: &str = "net-tool";
 const BUILD: &str = "26B118";
-const INTERIM: &str = "the outbound profile is not in this build";
 
 /// The registered file's bytes.
 const CONTENT: &[u8] = b"registered tool";
@@ -102,9 +101,21 @@ impl Fixture {
     /// A host with this `[exec.network]`, running build `BUILD` with the
     /// measured `lo0` addresses unless a test changes the seam.
     fn new(network: ExecNetworkConfig) -> Self {
+        Self::configured(network, false, false)
+    }
+
+    /// The same host with `[exec] keep` as given and, when `cache` is set,
+    /// the cache root `<base>/cache`, a directory every run can write.
+    fn configured(network: ExecNetworkConfig, keep: bool, cache: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let root = base.join("exec-root");
+        let cache_roots = if cache {
+            std::fs::create_dir(base.join("cache")).unwrap();
+            vec![base.join("cache").to_string_lossy().into_owned()]
+        } else {
+            Vec::new()
+        };
         let binary = base.join("net-tool");
         std::fs::write(&binary, CONTENT).unwrap();
         let runtime = KhiveRuntime::new(RuntimeConfig {
@@ -112,11 +123,17 @@ impl Fixture {
             exec: ExecSectionConfig {
                 root: Some(root.to_string_lossy().into_owned()),
                 network,
+                keep,
+                cache_roots,
                 ..Default::default()
             },
             ..RuntimeConfig::no_embeddings()
         })
         .unwrap();
+        let blobs = khive_db::stores::blob::FsBlobStore::new(base.join("blobs"), 0).unwrap();
+        runtime
+            .install_blob_store(Arc::new(blobs) as Arc<dyn khive_storage::BlobStore>)
+            .unwrap();
         let mut builder = VerbRegistryBuilder::new();
         builder.register(KgPack::new(runtime.clone()));
         builder.register(BlobPack::new(runtime.clone()));
@@ -305,31 +322,26 @@ impl Fixture {
         assert_eq!(receipt["tree_out"], Value::Null, "{receipt}");
     }
 
-    /// The interim refusal of a run that met every condition: the registered
-    /// file was read once, its staged copy matched the stored digest, the
-    /// refusal names the copy and its digest, the tree was not read, and the
-    /// staging directory, the one thing made under the exec root, is gone.
-    async fn assert_interim(&self, error: &RuntimeError, actor: &str) {
+    /// A run that met every condition and whose staged copy matched the
+    /// stored digest goes on to the tree, and with no tree to load is refused
+    /// there: the registered file was read `digests` times in all, one
+    /// executable was prepared, and its staging directory, the one thing made
+    /// under the exec root, went with that later refusal (ADR-181 Amendment 14
+    /// item 1).
+    async fn assert_reaches_tree(&self, error: &RuntimeError, actor: &str, digests: usize) {
         let text = error.to_string();
-        assert!(text.contains(UNHONOURED), "{text}");
-        assert!(text.contains(INTERIM), "{text}");
-        assert!(!text.contains("tree:"), "refused before the tree: {text}");
-        assert_eq!(self.digests.load(SeqCst), 1, "one digest read: {text}");
-        let (_, detail) = refusal_of(error);
-        assert_eq!(detail["executable_digest"], file_digest(), "{detail}");
-        let root = self.root.to_string_lossy().into_owned();
+        assert!(text.contains("tree:"), "reached the tree: {text}");
         assert!(
-            detail["executable"]
-                .as_str()
-                .is_some_and(|path| path.starts_with(&root) && path.ends_with(".stage/executable")),
-            "{detail}"
+            !text.contains(UNHONOURED) && !text.contains(INVALID),
+            "{text}"
         );
+        assert_eq!(self.digests.load(SeqCst), digests, "digest reads: {text}");
         assert!(
-            self.root.is_dir(),
-            "the copy was staged under the exec root"
+            !self.staging.branches.lock().unwrap().is_empty(),
+            "an executable was prepared: {text}"
         );
         self.assert_root_empty();
-        self.assert_denied_receipt(actor, UNHONOURED).await;
+        self.assert_denied_receipt(actor, "tree:").await;
     }
 
     /// Nothing is left under the exec root.
@@ -361,15 +373,45 @@ async fn granted(network: ExecNetworkConfig) -> Fixture {
 }
 
 /// A granted, named run on a listed build whose staged copy matches the
-/// stored digest still ends in the interim refusal, so placing the refusal
-/// after the staging opens no run.
+/// stored digest passes every condition and goes on to the tree, and its
+/// staging directory goes with the tree load's refusal.
 #[tokio::test]
-async fn a_granted_named_run_on_a_listed_build_reaches_the_interim_refusal() {
+async fn a_granted_named_run_on_a_listed_build_goes_on_to_the_tree() {
     let f = granted(on()).await;
     let error = f.refused(Some(AGENT), AGENT).await;
-    f.assert_interim(&error, AGENT).await;
+    f.assert_reaches_tree(&error, AGENT, 1).await;
     assert_eq!(f.receipt(AGENT).await["decision"]["source"], "grant");
     assert_eq!(f.reads(), [1, 1, 1]);
+}
+
+/// Arm 61: a stored `executable_digest` changed through storage from one
+/// digest to another, under an active grant, ends that grant. `tool.check`
+/// answers the default, and a run is refused as asked from default before
+/// the file is read. A grant that outlived the change would let the run go
+/// on to compare the file with the new digest.
+#[tokio::test]
+async fn a_digest_changed_under_an_active_grant_ends_that_grant() {
+    let f = granted(on()).await;
+    let check = json!({ "tool": TOOL, "actor": AGENT });
+    let before = f.ok_as(Some(OWNER), "tool.check", check.clone()).await;
+    assert_eq!(before["decision"], "allow", "{before}");
+    assert_eq!(before["source"], "grant", "{before}");
+    let other = blake3::hash(b"another executable").to_hex().to_string();
+    assert_ne!(other, file_digest());
+    f.declare(Some(json!("outbound")), Some(json!(other))).await;
+
+    let after = f.ok_as(Some(OWNER), "tool.check", check).await;
+    assert_eq!(after["decision"], "ask", "{after}");
+    assert_eq!(after["source"], "default", "{after}");
+    let error = f.run(Some(AGENT), AGENT).await;
+    assert!(error.contains("= ask from default"), "{error}");
+    assert!(!error.contains("network_"), "{error}");
+    assert_eq!(f.digests.load(SeqCst), 0, "{error}");
+    assert!(!f.root.exists(), "{error}");
+    let receipt = f.receipt(AGENT).await;
+    assert_eq!(receipt["denied"], true, "{receipt}");
+    assert_eq!(receipt["decision"]["decision"], "ask", "{receipt}");
+    assert_eq!(receipt["decision"]["source"], "default", "{receipt}");
 }
 
 /// Arm 60, run half: with the setting off the row is refused naming the
@@ -453,7 +495,7 @@ async fn the_build_and_the_loopback_addresses_are_refused_naming_what_was_read()
         let f = granted(on()).await;
         *f.seam.loopback.lock().unwrap() = Some(Ok(addresses));
         let error = f.refused(Some(AGENT), AGENT).await;
-        f.assert_interim(&error, AGENT).await;
+        f.assert_reaches_tree(&error, AGENT, 1).await;
     }
 }
 
@@ -677,7 +719,8 @@ async fn of_two_failed_conditions_the_earlier_is_named() {
         executable_digest: file_digest(),
         via_policy: false,
         anonymous: false,
-        expected: (UNHONOURED, INTERIM),
+        // Every case names its own refusal.
+        expected: ("", ""),
     };
     let cases = [
         Case {
@@ -765,3 +808,6 @@ async fn of_two_failed_conditions_the_earlier_is_named() {
 
 #[path = "staging_tests.rs"]
 mod staging_tests;
+
+#[path = "honoured_tests.rs"]
+mod honoured_tests;

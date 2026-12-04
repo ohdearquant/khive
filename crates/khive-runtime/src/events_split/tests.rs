@@ -1931,3 +1931,96 @@ async fn contradictory_writer_outcome_evidence_is_refused() {
         assert!(!error.is_retryable());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn committed_gtd_core_evidence_survives_split_outage_and_redelivery() {
+    use crate::gtd_audit::{prepare_gtd_write, GtdWrite};
+    use khive_storage::event::EventAppendDisposition;
+    use std::any::Any;
+
+    let dir = crate::test_process::private_tempdir_builder()
+        .tempdir()
+        .unwrap();
+    let _guard = TestRegistryGuard::new(dir.path());
+    let runtime = crate::KhiveRuntime::memory().unwrap();
+    let token = runtime
+        .authorize(crate::Namespace::parse("test").unwrap())
+        .unwrap();
+    let core = runtime.backend().events_for_namespace("test").unwrap();
+    let (_, live_lane) = store_pair(dir.path());
+    let dead_client = EventsSplitClient::new(dir.path().join("offline-lane.sock")).unwrap();
+    let offline = SplitEventStore::new(
+        Arc::clone(&core),
+        Arc::new(ForwardingEventStore::new("test", dead_client)),
+    );
+    let task_id = Uuid::new_v4();
+    let prepared = prepare_gtd_write(
+        &token,
+        "test",
+        task_id,
+        GtdWrite::Transition {
+            from_status: "next".into(),
+            to_status: "done".into(),
+        },
+        None,
+    )
+    .unwrap();
+    let event_id = prepared.receipt().id;
+    runtime
+        .sql()
+        .atomic_unit(Box::new(move |writer| {
+            Box::pin(async move {
+                prepared.append_on_writer(writer).await?;
+                Ok(Box::new(()) as Box<dyn Any + Send>)
+            })
+        }))
+        .await
+        .unwrap();
+    let committed = core
+        .get_event(event_id)
+        .await
+        .unwrap()
+        .expect("core writer evidence");
+    assert_eq!(
+        committed.payload["gtd_write"]["task_id"],
+        serde_json::json!(task_id)
+    );
+
+    let filter = EventFilter {
+        ids: vec![event_id],
+        ..Default::default()
+    };
+    assert!(offline
+        .query_events(
+            filter.clone(),
+            PageRequest {
+                offset: 0,
+                limit: 2
+            }
+        )
+        .await
+        .is_err());
+    let repeated = offline
+        .append_events_idempotent(vec![committed.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        repeated.rows,
+        vec![EventAppendDisposition::AlreadyPresentIdentical]
+    );
+
+    let recovered = SplitEventStore::new(core, Arc::clone(&live_lane));
+    let rows = recovered
+        .query_events(
+            filter.clone(),
+            PageRequest {
+                offset: 0,
+                limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.items, vec![committed]);
+    assert_eq!(live_lane.count_events(filter).await.unwrap(), 0);
+}

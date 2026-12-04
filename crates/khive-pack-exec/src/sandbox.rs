@@ -802,17 +802,48 @@ pub fn render_tool_rules(profile: &ToolProfile) -> String {
     out
 }
 
-/// The profile for one run of a tool: the template, then the tool's
-/// additions when the operator configured some. With no tool profile the
-/// result is `render_profile`'s, byte for byte.
+/// The rules the outbound template appends to the template (ADR-181
+/// Amendment 13 Decision item 5): outbound traffic to any remote IPv4 address
+/// and to the resolver's socket, never to `localhost`, and the reads name
+/// resolution needs. The `localhost` deny does not cover the IPv4-mapped IPv6
+/// form of a host address, and no filter can name that prefix, so the allow
+/// names IPv4 alone and no IPv6 destination matches it. Nothing allows bind,
+/// listen or inbound traffic, so the template's default deny keeps refusing
+/// them.
+pub const OUTBOUND_RULES: &str = "(allow network-outbound (remote ip4 \"*:*\"))\n\
+(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n\
+(deny network-outbound (remote ip \"localhost:*\"))\n\
+(allow file-read-metadata (literal \"/etc\") (literal \"/var\") (literal \"/private/var/run\"))\n\
+(allow file-read* (literal \"/private/var/run/resolv.conf\"))\n";
+
+/// The template a run gets: the outbound template for an honoured networked
+/// run, the template without network for every other run.
+pub fn render_template(
+    run_dir: &Path,
+    read_roots: &[PathBuf],
+    cache_roots: &[PathBuf],
+    never: &[PathBuf],
+    outbound: bool,
+) -> String {
+    let mut profile = render_profile(run_dir, read_roots, cache_roots, never);
+    if outbound {
+        profile.push_str(OUTBOUND_RULES);
+    }
+    profile
+}
+
+/// The profile for one run of a tool: the template `outbound` selects, then
+/// the tool's additions when the operator configured some. With no tool
+/// profile the result is `render_template`'s, byte for byte.
 pub fn render_profile_for_tool(
     run_dir: &Path,
     read_roots: &[PathBuf],
     cache_roots: &[PathBuf],
     never: &[PathBuf],
     tool: Option<&ToolProfile>,
+    outbound: bool,
 ) -> String {
-    let mut profile = render_profile(run_dir, read_roots, cache_roots, never);
+    let mut profile = render_template(run_dir, read_roots, cache_roots, never, outbound);
     if let Some(tool) = tool {
         profile.push_str(&render_tool_rules(tool));
     }
@@ -823,6 +854,11 @@ pub fn render_profile_for_tool(
 /// the profile shape independently of any run.
 pub fn template_digest() -> String {
     digest_hex(render_profile(Path::new("/"), &[], &[], &[]).as_bytes())
+}
+
+/// Digest of the outbound template, computed as [`template_digest`] is.
+pub fn template_digest_outbound() -> String {
+    digest_hex(render_template(Path::new("/"), &[], &[], &[], true).as_bytes())
 }
 
 /// Why a registered binary may not run.

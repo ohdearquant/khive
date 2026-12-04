@@ -28,18 +28,41 @@ visible as the "current" state.
    `-shm` sidecar. The target must be closed by every SQLite client before
    sync. The lock serializes concurrent sync calls; SQLite clients do not
    participate in it. Recover/checkpoint a stale WAL with SQLite instead of
-   deleting a nonempty WAL file. Build the working database in a unique sibling file.
-4. Upsert entities and populate the FTS5 index. Vector embeddings are
-   skipped — they're local-only derived state repaired explicitly via
-   `kkernel reindex` (ADR-035 §5).
+   deleting a nonempty WAL file. Open the old database as a read-only snapshot
+   and build the working database in a unique sibling staging directory.
+4. Upsert entities and populate the FTS5 index.
 5. Upsert edges without normalizing their wire provenance: `properties` map to
    storage `metadata`, and `created_at`/`updated_at` remain independent.
-6. Checkpoint the WAL (`PRAGMA wal_checkpoint(TRUNCATE)`).
-7. Recheck target sidecars, rename the completed database over `<db_path>`,
-   then reopen it and verify entity and edge counts. Errors before the rename
-   leave the previous DB intact. An error during post-rename verification may
-   leave the new database visible. Failure cleanup removes the unique temporary
-   main file and its `-wal`/`-shm` companions; the lock file remains for reuse.
+6. Carry a prior live entity vector only if its namespace and model binding
+   match, and its BLOB-bound provenance verifies the exact document input
+   prepared from the imported record. Preserve the vector bytes and original
+   provenance timestamp. This sync carries audited stock model vectors at the
+   model's registered full width. Reduced-width model pairs in the old database
+   are omitted and counted as missing. If the prior database cannot be read,
+   discard any partial carry and rebuild the sibling with zero vectors. If
+   discard fails, fail before publication. Sync runs no embedding inference.
+7. Checkpoint the WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), close the staging
+   runtime and await its SQLite writer. Recheck target sidecars, retire old
+   derived ANN state, rename the completed database over `<db_path>`, then
+   reopen it and verify its counts. Errors before the rename leave the
+   previous DB intact. Stage cleanup or verification can fail after the new
+   database becomes visible. The staging directory owns the temporary database
+   and its companions. The target sync lock file remains for reuse.
+
+`kkernel sync` selects embedding models from `--config`, then `KHIVE_CONFIG`,
+then the usual config-file discovery. Model configuration does not change
+the input repository, target database, or import namespace. An invalid selected
+file, including a file found by discovery, fails before sync writes anything.
+
+The JSON report retains `entities`, `edges`, and `db_path`.
+
+- `vectors_carried` counts published entity/model pairs. `vectors_missing`
+  counts eligible pairs with no published vector.
+- `vectors_embedded` is zero.
+- `entities_without_vectors` counts distinct imported entities with no vector,
+  including when no models are configured.
+- `previous_target.status` is `absent`, `readable`, or `unavailable`. An
+  unavailable target includes a `reason`.
 
 Records are converted and written in chunks of `SYNC_CHUNK_SIZE` (10,000 in
 production, 5 in test builds) rather than all at once, so peak

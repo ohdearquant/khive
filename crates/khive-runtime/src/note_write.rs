@@ -248,6 +248,38 @@ impl NoteWriteOptions {
     }
 }
 
+/// A task prepared by the GTD pack, whose initial state and event commit together.
+pub struct GtdAssignment<'a> {
+    pub title: &'a str,
+    pub content: &'a str,
+    pub salience: f64,
+    pub properties: serde_json::Value,
+    pub annotates: Vec<Uuid>,
+    pub key: Option<&'a str>,
+}
+
+fn prepare_assignment_event(
+    enabled: bool,
+    keyed: bool,
+    token: &NamespaceToken,
+    note: &khive_storage::note::Note,
+    prepared: &mut crate::atomic_message::PreparedAtomicNotes,
+) -> RuntimeResult<Option<crate::gtd_audit::GtdEventReceipt>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let status = note
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| RuntimeError::Internal("prepared task has no status".into()))?;
+    let event = crate::gtd_audit::prepare_gtd_assignment_event(token, note, status, keyed)?;
+    let receipt = event.receipt();
+    crate::atomic_message::append_extra_statements(prepared, event.statements)?;
+    Ok(Some(receipt))
+}
+
 /// The candidate identity and fully-validated payload a keyed singleton
 /// `create` is claiming: kind and key resolve the live holder, and content
 /// plus properties let [`NoteWriteGuard::classify_refusal`] decide, inside
@@ -1238,6 +1270,35 @@ impl KhiveRuntime {
         .await
     }
 
+    /// Use the guarded note-create path for both keyed and unkeyed GTD assignment.
+    pub async fn create_gtd_assignment(
+        &self,
+        token: &NamespaceToken,
+        assignment: GtdAssignment<'_>,
+    ) -> RuntimeResult<(
+        khive_storage::note::Note,
+        crate::retrieval::EmbeddingTruncationReport,
+    )> {
+        self.create_note_with_options_inner(
+            token,
+            "task",
+            Some(assignment.title),
+            assignment.content,
+            None,
+            Some(assignment.salience),
+            None,
+            Some(assignment.properties),
+            std::future::ready(Ok(assignment.annotates)),
+            None,
+            NoteWriteOptions {
+                key: assignment.key.map(str::to_owned),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+    }
+
     /// Defer annotation target resolution until a keyed-create holder check
     /// has decided whether this request is an exact replay. Resolution errors
     /// still take part in the final holder recheck before they are returned.
@@ -1255,6 +1316,45 @@ impl KhiveRuntime {
         annotations: F,
         embedding_model: Option<&str>,
         options: NoteWriteOptions,
+    ) -> RuntimeResult<(
+        khive_storage::note::Note,
+        crate::retrieval::EmbeddingTruncationReport,
+    )>
+    where
+        F: std::future::Future<Output = RuntimeResult<Vec<Uuid>>> + Send,
+    {
+        self.create_note_with_options_inner(
+            token,
+            kind,
+            name,
+            content,
+            embedding_content,
+            salience,
+            decay_factor,
+            properties,
+            annotations,
+            embedding_model,
+            options,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_note_with_options_inner<F>(
+        &self,
+        token: &NamespaceToken,
+        kind: &str,
+        name: Option<&str>,
+        content: &str,
+        embedding_content: Option<&str>,
+        salience: Option<f64>,
+        decay_factor: Option<f64>,
+        properties: Option<serde_json::Value>,
+        annotations: F,
+        embedding_model: Option<&str>,
+        options: NoteWriteOptions,
+        gtd_assignment: bool,
     ) -> RuntimeResult<(
         khive_storage::note::Note,
         crate::retrieval::EmbeddingTruncationReport,
@@ -1323,8 +1423,13 @@ impl KhiveRuntime {
             )
             .await?;
             let note = prepared.notes.remove(0);
+            let event =
+                prepare_assignment_event(gtd_assignment, false, token, &note, &mut prepared)?;
             return match run_atomic_unit(self.sql().as_ref(), prepared.plans).await {
                 Ok(AtomicRunOutcome::Committed { .. }) => {
+                    if let Some(event) = event {
+                        event.committed();
+                    }
                     self.fire_note_mutation_hook(&note.kind, note.id).await;
                     Ok((note, prepared.embedding_truncation))
                 }
@@ -1335,6 +1440,7 @@ impl KhiveRuntime {
                 Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(RuntimeError::Internal(
                     format!("note creation rolled back: {failure:?}"),
                 )),
+                Err(error) if gtd_assignment => Err(crate::gtd_audit::gtd_writer_failure(error.0)),
                 Err(error) => Err(RuntimeError::Storage(error.0)),
             };
         };
@@ -1429,8 +1535,13 @@ impl KhiveRuntime {
         match prep_result {
             Ok((mut prepared, _)) => {
                 let note = prepared.notes.remove(0);
+                let event =
+                    prepare_assignment_event(gtd_assignment, true, token, &note, &mut prepared)?;
                 match run_atomic_unit(self.sql().as_ref(), prepared.plans).await {
                     Ok(AtomicRunOutcome::Committed { .. }) => {
+                        if let Some(event) = event {
+                            event.committed();
+                        }
                         self.fire_note_mutation_hook(&note.kind, note.id).await;
                         Ok((note, prepared.embedding_truncation))
                     }
@@ -1441,6 +1552,9 @@ impl KhiveRuntime {
                     Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(
                         RuntimeError::Internal(format!("note creation rolled back: {failure:?}")),
                     ),
+                    Err(error) if gtd_assignment => {
+                        Err(crate::gtd_audit::gtd_writer_failure(error.0))
+                    }
                     Err(error) => Err(RuntimeError::Storage(error.0)),
                 }
             }

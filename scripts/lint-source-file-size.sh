@@ -45,10 +45,27 @@
 # command. Every rendered path goes through safe(), which replaces each byte
 # outside a plain path alphabet.
 #
+# Tree mode: `--tree <dir>` counts a directory that holds exactly the tracked
+# files, such as a checkout with no repository beside it, where git cannot run.
+# It walks every directory under crates/, because git mode counts a tracked file
+# under a directory named target like any other, and build output left in the
+# directory is counted rather than skipped. A symlinked .rs file under crates/
+# is refused, as the stub-marker scan refuses every symlink there in the
+# committed tree, and so is a symlinked directory, which the walk would not
+# descend. It applies the same population rule, and counts lines the
+# way `git grep -c` does: a final line with no newline counts, and an empty file
+# is left out. The allow-list is the tree's own copy. The growth arm runs only
+# when `--base-allowlist <file>` names the base branch copy of the allow-list,
+# read outside the run; without it the lint says the arm was not run, and a
+# named file that is missing or malformed fails. Tree mode is opt-in and never
+# chosen for the caller: with no flag a tree without a HEAD commit still
+# refuses, so scripts/ci.sh keeps judging the committed tree. The self-test
+# checks that both modes count the same files with the same line counts.
+#
 # Exit status: 0 pass, 1 a violation or a read that failed (fail closed),
 # 2 usage.
 #
-# Usage: lint-source-file-size.sh [--self-test]
+# Usage: lint-source-file-size.sh [--self-test | --tree <dir> [--base-allowlist <file>]]
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -89,6 +106,54 @@ count_lines() {
     }
     END { exit bad }
     ' "$1"
+}
+
+# Tree mode: prints the listing `git grep -c -a -e '' HEAD -- 'crates/*/src/*.rs'`
+# would print ("HEAD:<path>:<lines>") for the directory $1 instead of the
+# committed tree, so count_lines judges both alike. awk counts a final line with
+# no newline as git grep does, and an empty file yields no record and is left
+# out as git grep leaves it out. A path git would quote (a byte outside
+# printable ASCII, a double quote or a backslash) is quoted here too, so
+# count_lines refuses it in both modes. A symlinked .rs file is refused before
+# anything is counted: -type f would skip it, and a skipped file is a file the
+# check never judged. A symlinked directory is refused for the same reason: find
+# does not descend it, so every file under it would go uncounted. find exits
+# nonzero when an awk run fails, and the caller reads that status.
+tree_counts() {
+    if [ ! -d "$1/crates" ]; then
+        echo "source-file-size lint: $1 has no crates directory -- the check would silently be a no-op" >&2
+        return 1
+    fi
+    tc_links="$(find "$1/crates" -name '*.rs' -type l)" || {
+        echo "source-file-size lint: walking $1/crates for symlinks failed -- refusing to count a partial listing" >&2
+        return 1
+    }
+    if [ -n "$tc_links" ]; then
+        printf '%s\n' "$tc_links" | awk -v prefix="$1/" "$AWK_SAFE"'
+        { printf "source-file-size lint: a symlinked .rs file cannot be counted, commit the file itself: %s\n", safe(substr($0, length(prefix) + 1)) > "/dev/stderr" }
+        '
+        return 1
+    fi
+    tc_dir_links="$(find "$1/crates" -type l -exec test -d {} \; -print)" || {
+        echo "source-file-size lint: walking $1/crates for directory symlinks failed -- refusing to count a partial listing" >&2
+        return 1
+    }
+    if [ -n "$tc_dir_links" ]; then
+        printf '%s\n' "$tc_dir_links" | awk -v prefix="$1/" "$AWK_SAFE"'
+        { printf "source-file-size lint: a symlinked directory is not walked, commit its files instead: %s\n", safe(substr($0, length(prefix) + 1)) > "/dev/stderr" }
+        '
+        return 1
+    fi
+    find "$1/crates" -name '*.rs' -type f -exec awk -v prefix="$1/" '
+        function emit() {
+            rel = substr(prev, length(prefix) + 1)
+            if (rel ~ /[^ -~]/ || index(rel, "\"") || index(rel, "\\")) rel = "\"" rel "\""
+            print "HEAD:" rel ":" n
+        }
+        FNR == 1 && prev != "" { emit() }
+        { prev = FILENAME; n = FNR }
+        END { if (prev != "") emit() }
+        ' {} +
 }
 
 # Validates the allow-list in $1 (messages carry the label $2) and prints one
@@ -211,37 +276,57 @@ pull_request_base() {
     return 0
 }
 
-# Every step reports its own failure: the self-test calls this inside an `if`,
-# where `set -e` does not apply.
+# Writes $3/counts ("<path><TAB><lines>" per counted file) for $1: from the
+# committed tree when $2 is 0 or 1, from the directory itself when it is tree.
+list_counts() {
+    lc_root="$1"
+    lc_mode="$2"
+    lc_work="$3"
+    if [ "$lc_mode" = tree ]; then
+        if ! tree_counts "$lc_root" > "$lc_work/grep.out"; then
+            echo "source-file-size lint: counting $lc_root/crates in tree mode failed -- refusing to count a partial listing" >&2
+            return 1
+        fi
+    else
+        if ! git -C "$lc_root" rev-parse --verify HEAD > /dev/null 2>&1; then
+            echo "source-file-size lint: $lc_root has no valid HEAD commit -- the committed tree is the population, refusing to guess" >&2
+            return 1
+        fi
+        grep_rc=0
+        git -C "$lc_root" grep -c -a -e '' HEAD -- 'crates/*/src/*.rs' > "$lc_work/grep.out" || grep_rc=$?
+        if [ "$grep_rc" -eq 1 ]; then
+            echo "source-file-size lint: no .rs files under crates/*/src at HEAD -- the check would silently be a no-op; fix the file-layout selection" >&2
+            return 1
+        elif [ "$grep_rc" -ne 0 ]; then
+            echo "source-file-size lint: git grep over the HEAD tree failed (exit $grep_rc) -- refusing to count a partial listing" >&2
+            return 1
+        fi
+    fi
+    if ! count_lines "$lc_work/grep.out" > "$lc_work/counts"; then
+        return 1
+    fi
+    if [ ! -s "$lc_work/counts" ]; then
+        echo "source-file-size lint: no counted source files -- the check would silently be a no-op; fix the population rule" >&2
+        return 1
+    fi
+}
+
+# $1 = root, $2 = mode (0 committed tree, 1 committed tree with the pull
+# request arm, tree the directory itself), $3 = work directory, $4 = the base
+# allow-list file in tree mode, or empty. Every step reports its own failure:
+# the self-test calls this inside an `if`, where `set -e` does not apply.
 check_tree_in() {
     root="$1"
-    pr_mode="$2"
+    mode="$2"
     work="$3"
+    base_file="$4"
     allowlist="$root/$ALLOWLIST_REL"
 
     if [ ! -f "$allowlist" ]; then
         echo "source-file-size lint: allow-list not found: $ALLOWLIST_REL" >&2
         return 1
     fi
-    if ! git -C "$root" rev-parse --verify HEAD > /dev/null 2>&1; then
-        echo "source-file-size lint: $root has no valid HEAD commit -- the committed tree is the population, refusing to guess" >&2
-        return 1
-    fi
-
-    grep_rc=0
-    git -C "$root" grep -c -a -e '' HEAD -- 'crates/*/src/*.rs' > "$work/grep.out" || grep_rc=$?
-    if [ "$grep_rc" -eq 1 ]; then
-        echo "source-file-size lint: no .rs files under crates/*/src at HEAD -- the check would silently be a no-op; fix the file-layout selection" >&2
-        return 1
-    elif [ "$grep_rc" -ne 0 ]; then
-        echo "source-file-size lint: git grep over the HEAD tree failed (exit $grep_rc) -- refusing to count a partial listing" >&2
-        return 1
-    fi
-    if ! count_lines "$work/grep.out" > "$work/counts"; then
-        return 1
-    fi
-    if [ ! -s "$work/counts" ]; then
-        echo "source-file-size lint: no counted source files -- the check would silently be a no-op; fix the population rule" >&2
+    if ! list_counts "$root" "$mode" "$work"; then
         return 1
     fi
     if ! read_allowlist "$allowlist" "allow-list" > "$work/rows"; then
@@ -249,7 +334,18 @@ check_tree_in() {
     fi
 
     base_rows=""
-    if [ "$pr_mode" = 1 ]; then
+    if [ "$mode" = tree ]; then
+        if [ -z "$base_file" ]; then
+            echo "source-file-size lint: no --base-allowlist was given, so the allow-list growth arm was not run"
+        elif [ ! -f "$base_file" ]; then
+            echo "source-file-size lint: base allow-list not found: $base_file" >&2
+            return 1
+        elif ! read_allowlist "$base_file" "base allow-list" > "$work/base"; then
+            return 1
+        else
+            base_rows="$work/base"
+        fi
+    elif [ "$mode" = 1 ]; then
         if ! pull_request_base "$root" "$work"; then
             return 1
         fi
@@ -263,11 +359,12 @@ check_tree_in() {
     compare_rows "$work/counts" "$work/rows" "$base_rows"
 }
 
-# $1 = repo root, $2 = 1 when the pull request arm applies.
+# $1 = root, $2 = mode (0, 1 or tree, as for check_tree_in), $3 = the base
+# allow-list file in tree mode, or empty.
 check_tree() {
     work="$(mktemp -d)"
     tree_rc=0
-    check_tree_in "$1" "$2" "$work" || tree_rc=$?
+    check_tree_in "$1" "$2" "$work" "${3:-}" || tree_rc=$?
     rm -rf "$work"
     return "$tree_rc"
 }
@@ -322,12 +419,46 @@ pull_request_fixture() {
     ( cd "$pr_dir" && git checkout -q - && git merge -q --no-ff --no-verify -m merge pr-head )
 }
 
-# $1 = label, $2 = repo, $3 = pull request arm (0 or 1), $4 = pass or fail, $5
-# = text the log must contain, $6 = extended regex the log must not match.
+# Writes HEAD's crates/ from repository $1 into directory $2 with git archive:
+# the committed files alone, with no working-tree edit and no untracked file.
+write_head() {
+    mkdir -p "$2"
+    git -C "$1" archive --format=tar -o "$2.tar" HEAD crates && tar -xf "$2.tar" -C "$2"
+}
+
+# $1 = label, $2 = a git repository, $3 = its HEAD written out by write_head.
+# Fails the self-test unless git mode on $2 and tree mode on $3 count the same
+# files with the same line counts. Both listings must be non-empty: two empty
+# listings agree and prove nothing.
+compare_counts() {
+    cc_work="$tmp/$1-counts"
+    mkdir -p "$cc_work/git" "$cc_work/tree"
+    if ! list_counts "$2" 0 "$cc_work/git" > "$cc_work/git.log" 2>&1 \
+        || ! list_counts "$3" tree "$cc_work/tree" > "$cc_work/tree.log" 2>&1; then
+        echo "self-test FAILED: $1: counting failed"
+        cat "$cc_work/git.log" "$cc_work/tree.log"
+        status=1
+        return 0
+    fi
+    LC_ALL=C sort "$cc_work/git/counts" > "$cc_work/git.sorted"
+    LC_ALL=C sort "$cc_work/tree/counts" > "$cc_work/tree.sorted"
+    if [ ! -s "$cc_work/git.sorted" ] || [ ! -s "$cc_work/tree.sorted" ]; then
+        echo "self-test FAILED: $1: a mode counted no file, which proves nothing"
+        status=1
+    elif ! cmp -s "$cc_work/git.sorted" "$cc_work/tree.sorted"; then
+        echo "self-test FAILED: $1: --tree and git mode count differently (< git mode, > --tree):"
+        diff "$cc_work/git.sorted" "$cc_work/tree.sorted" || true
+        status=1
+    fi
+}
+
+# $1 = label, $2 = repo, $3 = mode (0, 1 or tree; tree mode reads the base
+# allow-list named by $tree_base), $4 = pass or fail, $5 = text the log must
+# contain, $6 = extended regex the log must not match.
 run_case() {
     case_label="$1"
     case_log="$tmp/$case_label.log"
-    if check_tree "$2" "$3" > "$case_log" 2>&1; then
+    if check_tree "$2" "$3" "$tree_base" > "$case_log" 2>&1; then
         case_got=pass
     else
         case_got=fail
@@ -354,17 +485,21 @@ self_test() {
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     status=0
+    tree_base=""
     big=$((CAP + 10))
 
     # Population: one counted file over the cap, one exactly at the cap, and
     # every shape the population rule must leave out, each far over the cap.
     # The unlisted case is the known-positive control for that rule: its log
-    # must name big.rs and none of the ignored files in the same run.
+    # must name big.rs and none of the ignored files in the same run. deep.rs
+    # sits under a directory named target inside the sources: it is counted,
+    # and the agreement case below shows tree mode counts it too.
     repo="$tmp/population"
     fixture_init "$repo"
-    mkdir -p "$repo/crates/fixture/src/tests" "$repo/crates/fixture/tests"
+    mkdir -p "$repo/crates/fixture/src/tests" "$repo/crates/fixture/tests" "$repo/crates/fixture/src/target"
     fixture_lines "$big" > "$repo/crates/fixture/src/big.rs"
     fixture_lines "$CAP" > "$repo/crates/fixture/src/exact.rs"
+    fixture_lines 3 > "$repo/crates/fixture/src/target/deep.rs"
     for ignored in src/tests.rs src/big_tests.rs src/big_test.rs src/test_support.rs src/tests/deep.rs tests/it.rs src/notes.txt; do
         fixture_lines "$((CAP + 50))" > "$repo/crates/fixture/$ignored"
     done
@@ -445,6 +580,104 @@ self_test() {
         run_case pr-shallow-checkout "$tmp/pr-shallow" 1 pass "1 listed over the $CAP-line cap: OK" ""
     fi
 
+    # Tree mode on the population fixture: the directory is walked instead of
+    # the committed tree, and the population rule reads the same.
+    printf '' | write_allowlist "$repo"
+    run_case tree-unlisted-over-cap "$repo" tree fail "crates/fixture/src/big.rs: $big lines is over the $CAP-line cap" "$ignored_re"
+
+    printf '%s\n' "crates/fixture/src/big.rs $big" | write_allowlist "$repo"
+    run_case tree-listed-within-ceiling "$repo" tree pass "1 listed over the $CAP-line cap: OK" ""
+    run_case tree-without-base "$repo" tree pass "growth arm was not run" ""
+
+    # The growth arm in tree mode reads the base copy from the named file, and
+    # a named file it cannot read fails instead of skipping the arm.
+    tree_base="$tmp/no-such-base.txt"
+    run_case tree-base-missing "$repo" tree fail "base allow-list not found: $tmp/no-such-base.txt" ""
+
+    printf '%s\n' "crates/fixture/src/big.rs lots" > "$tmp/base-malformed.txt"
+    tree_base="$tmp/base-malformed.txt"
+    run_case tree-base-malformed "$repo" tree fail "base allow-list: malformed row at line 1" ""
+
+    printf '%s\n' "crates/fixture/src/big.rs $((CAP + 5))" > "$tmp/base-lower.txt"
+    tree_base="$tmp/base-lower.txt"
+    run_case tree-base-raised "$repo" tree fail "crates/fixture/src/big.rs: allow-list ceiling raised from $((CAP + 5)) to $big" ""
+
+    printf '%s\n' "crates/fixture/src/big.rs $big" > "$tmp/base-same.txt"
+    tree_base="$tmp/base-same.txt"
+    run_case tree-base-unchanged "$repo" tree pass "1 listed over the $CAP-line cap: OK" "growth arm was not run"
+    tree_base=""
+
+    # Line counts: a final line with no newline counts, as git grep counts it,
+    # and an empty file is not counted at all. A ceiling must equal the count,
+    # so tail.rs listed at exactly CAP + 1 passes only when it is counted as
+    # CAP + 1 lines; counted as CAP it would fail as a stale row. The pass line
+    # names one counted file, so empty.rs was left out in both modes.
+    edge="$tmp/edge"
+    fixture_init "$edge"
+    mkdir -p "$edge/crates/fixture/src"
+    { fixture_lines "$CAP"; printf '%s' '// last line, no newline'; } > "$edge/crates/fixture/src/tail.rs"
+    : > "$edge/crates/fixture/src/empty.rs"
+    printf '%s\n' "crates/fixture/src/tail.rs $((CAP + 1))" | write_allowlist "$edge"
+    fixture_commit "$edge" seed
+    run_case edge-git-mode "$edge" 0 pass "1 file(s) counted, 1 listed over the $CAP-line cap: OK" ""
+    run_case edge-tree-mode "$edge" tree pass "1 file(s) counted, 1 listed over the $CAP-line cap: OK" ""
+
+    # Agreement: for the same commit both modes count the same files with the
+    # same line counts, on the fixture and on this repository's own HEAD.
+    if write_head "$edge" "$tmp/edge-head"; then
+        compare_counts edge "$edge" "$tmp/edge-head"
+        # The walk is opt-in: without --tree, a directory with no HEAD commit
+        # still refuses, and with it the same directory is counted.
+        printf '%s\n' "crates/fixture/src/tail.rs $((CAP + 1))" | write_allowlist "$tmp/edge-head"
+        run_case no-git-without-tree "$tmp/edge-head" 0 fail "has no valid HEAD commit" ""
+        run_case no-git-with-tree "$tmp/edge-head" tree pass "1 file(s) counted, 1 listed over the $CAP-line cap: OK" ""
+    else
+        echo "self-test FAILED: could not write the edge fixture's HEAD out with git archive"
+        status=1
+    fi
+    # The population fixture holds every shape the rule leaves out and a
+    # counted file under a directory named target: both modes must count the
+    # same files. A symlinked .rs file added to the written-out tree is then
+    # refused by tree mode, never skipped.
+    if write_head "$repo" "$tmp/population-head"; then
+        compare_counts population "$repo" "$tmp/population-head"
+        if ! grep -qF 'crates/fixture/src/target/deep.rs' "$tmp/population-counts/tree/counts"; then
+            echo "self-test FAILED: tree mode did not count the file under src/target"
+            status=1
+        fi
+        printf '%s\n' "crates/fixture/src/big.rs $big" | write_allowlist "$tmp/population-head"
+        run_case tree-without-symlink "$tmp/population-head" tree pass "1 listed over the $CAP-line cap: OK" ""
+        ln -s big.rs "$tmp/population-head/crates/fixture/src/link.rs"
+        run_case tree-symlink-refused "$tmp/population-head" tree fail "a symlinked .rs file cannot be counted, commit the file itself: crates/fixture/src/link.rs" ""
+        # A symlinked directory is refused too: the walk does not descend it,
+        # so the .rs files under it would never be counted.
+        rm "$tmp/population-head/crates/fixture/src/link.rs"
+        ln -s src "$tmp/population-head/crates/fixture/linked-src"
+        run_case tree-directory-symlink-refused "$tmp/population-head" tree fail "a symlinked directory is not walked, commit its files instead: crates/fixture/linked-src" ""
+    else
+        echo "self-test FAILED: could not write the population fixture's HEAD out with git archive"
+        status=1
+    fi
+    if write_head "$ROOT" "$tmp/root-head"; then
+        compare_counts repository "$ROOT" "$tmp/root-head"
+    else
+        echo "self-test FAILED: could not write this repository's HEAD out with git archive"
+        status=1
+    fi
+
+    # Usage: --tree needs a directory, and --base-allowlist needs --tree and a
+    # file name.
+    for usage_args in "--tree" "--tree $tmp/no-such-dir" "--base-allowlist $tmp/base-same.txt" "--tree $tmp/edge-head --base-allowlist"; do
+        usage_rc=0
+        # shellcheck disable=SC2086 # the arguments are split on purpose
+        sh "$0" $usage_args > "$tmp/usage.log" 2>&1 || usage_rc=$?
+        if [ "$usage_rc" -ne 2 ]; then
+            echo "self-test FAILED: '$usage_args' should exit 2 (usage), got $usage_rc"
+            cat "$tmp/usage.log"
+            status=1
+        fi
+    done
+
     if [ "$status" -eq 0 ]; then
         echo "lint-source-file-size self-test: OK"
     fi
@@ -455,6 +688,22 @@ case "${1:-}" in
     --self-test)
         self_test
         ;;
+    --tree)
+        # Opt-in count of a checkout where git cannot run; see the header.
+        if [ "$#" -eq 2 ]; then
+            tree_base=""
+        elif [ "$#" -eq 4 ] && [ "$3" = --base-allowlist ] && [ -n "$4" ]; then
+            tree_base="$4"
+        else
+            echo "usage: $0 [--self-test | --tree <dir> [--base-allowlist <file>]]" >&2
+            exit 2
+        fi
+        if [ -z "$2" ] || [ ! -d "$2" ]; then
+            echo "usage: $0 [--self-test | --tree <dir> [--base-allowlist <file>]]" >&2
+            exit 2
+        fi
+        check_tree "$2" tree "$tree_base"
+        ;;
     "")
         if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
             check_tree "$ROOT" 1
@@ -463,7 +712,7 @@ case "${1:-}" in
         fi
         ;;
     *)
-        echo "usage: $0 [--self-test]" >&2
+        echo "usage: $0 [--self-test | --tree <dir> [--base-allowlist <file>]]" >&2
         exit 2
         ;;
 esac

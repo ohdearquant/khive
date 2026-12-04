@@ -15,7 +15,37 @@ use khive_storage::types::{SqlStatement, SqlValue};
 use khive_storage::{SqlAccess, SqlReader, SqlWriter};
 
 pub use khive_brain_core::compute_query_class;
-use khive_brain_core::ServeAttribution;
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerServeAttribution {
+    Profile,
+    Unattributed,
+    Unspecified,
+    ConfiguredDefaults,
+}
+
+impl LedgerServeAttribution {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::Unattributed => "unattributed",
+            Self::Unspecified => "unspecified",
+            Self::ConfiguredDefaults => "configured_defaults",
+        }
+    }
+
+    fn from_column(value: Option<&str>) -> Option<Self> {
+        match value? {
+            "profile" => Some(Self::Profile),
+            "unattributed" => Some(Self::Unattributed),
+            "unspecified" => Some(Self::Unspecified),
+            "configured_defaults" => Some(Self::ConfiguredDefaults),
+            _ => None,
+        }
+    }
+}
 
 /// One row of `brain_serve_ledger` (ADR-081 §4 normative schema).
 pub struct ServeLedgerRow {
@@ -31,11 +61,15 @@ pub struct ServeLedgerRow {
     /// read back here rather than recomputed, so a future change to the generated
     /// expression cannot silently diverge from what the fold gate reads.
     pub accounting_profile_id: Option<String>,
-    /// The tri-state marker stamped at serve time (ADR-081 amendment), or
+    /// The ledger marker stamped at serve time (ADR-081), or
     /// `None` for a legacy row written before the column existed, or one
     /// where the marker was unrecognized.
-    pub serve_attribution: Option<ServeAttribution>,
+    pub serve_attribution: Option<LedgerServeAttribution>,
     pub target_id: String,
+    #[allow(dead_code)]
+    pub rank: Option<i64>,
+    #[allow(dead_code)]
+    pub served_to_actor: Option<String>,
     #[allow(dead_code)]
     pub query_class: String,
     #[allow(dead_code)]
@@ -54,6 +88,7 @@ pub struct ServeLedgerRow {
 pub(crate) struct ServeLedgerInsert {
     pub id: String,
     pub target_id: String,
+    pub rank: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,6 +109,7 @@ fn serve_ledger_insert_statement(
     query_raw: &str,
     served_at: i64,
     serve_attribution: Option<&str>,
+    served_to_actor: Option<&str>,
 ) -> SqlStatement {
     SqlStatement {
         sql: sql!("brain_serve_ledger_insert").into(),
@@ -92,9 +128,9 @@ fn serve_ledger_insert_statement(
             SqlValue::Text(query_class.to_string()),
             SqlValue::Text(query_raw.to_string()),
             SqlValue::Integer(served_at),
-            serve_attribution
-                .map(|s| SqlValue::Text(s.to_string()))
-                .unwrap_or(SqlValue::Null),
+            SqlValue::from_opt_text(serve_attribution),
+            SqlValue::from_opt_i64(row.rank),
+            SqlValue::from_opt_text(served_to_actor),
         ],
         label: Some("brain_serve_ledger_insert".into()),
     }
@@ -113,6 +149,7 @@ pub(crate) async fn record_serves(
     query_raw: &str,
     served_at: i64,
     serve_attribution: Option<&str>,
+    served_to_actor: Option<&str>,
 ) -> Result<ServeLedgerBatchSummary, RuntimeError> {
     if rows.is_empty() {
         return Ok(ServeLedgerBatchSummary::default());
@@ -132,6 +169,7 @@ pub(crate) async fn record_serves(
                 query_raw,
                 served_at,
                 serve_attribution,
+                served_to_actor,
             )
         })
         .collect();
@@ -178,6 +216,7 @@ pub async fn record_serve(
     let rows = [ServeLedgerInsert {
         id: id.to_string(),
         target_id: target_id.to_string(),
+        rank: None,
     }];
     let summary = record_serves(
         sql,
@@ -191,6 +230,7 @@ pub async fn record_serve(
         query_raw,
         served_at,
         serve_attribution,
+        None,
     )
     .await?;
     Ok(summary.written == 1)
@@ -237,8 +277,12 @@ async fn get_serve_row_on_reader(
         served_by_profile_id: row.text_or_none("served_by_profile_id").map(str::to_owned),
         resolved_profile_id: row.text_or_none("resolved_profile_id").map(str::to_owned),
         resolved_at: row.i64_or_none("resolved_at"),
+        rank: row.i64_or_none("rank"),
+        served_to_actor: row.text_or_none("served_to_actor").map(str::to_owned),
         accounting_profile_id: row.text_or_none("accounting_profile_id").map(str::to_owned),
-        serve_attribution: ServeAttribution::from_column(row.text_or_none("serve_attribution")),
+        serve_attribution: LedgerServeAttribution::from_column(
+            row.text_or_none("serve_attribution"),
+        ),
         target_id: row
             .text("target_id")
             .map(str::to_owned)
@@ -302,7 +346,7 @@ pub enum ServeLedgerResolution {
     Found {
         already_graded: bool,
         accounting_profile_id: Option<String>,
-        serve_attribution: Option<ServeAttribution>,
+        serve_attribution: Option<LedgerServeAttribution>,
     },
     /// No row exists for `serve_ledger_id`.
     NotFound,

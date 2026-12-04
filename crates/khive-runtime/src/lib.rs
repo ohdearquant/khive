@@ -67,12 +67,15 @@ pub mod hooks;
 mod index_repair;
 #[cfg(feature = "native-rerank")]
 pub mod native_reranker;
+mod query_tuple_limit;
 pub use index_repair::IndexRepairReport;
 pub mod channel_section;
 #[cfg(test)]
 mod channel_section_tests;
 pub mod channel_send;
 pub mod graph_lint;
+#[doc(hidden)]
+pub mod gtd_audit;
 pub mod input_schema;
 pub mod keyed_memory;
 #[cfg(test)]

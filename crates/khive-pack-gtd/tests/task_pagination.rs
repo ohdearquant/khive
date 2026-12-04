@@ -521,3 +521,186 @@ async fn task_fields_compose_with_existing_compact_rows() {
         compact
     );
 }
+
+#[tokio::test]
+async fn opted_in_tasks_lookahead_counts_filtered_matches_and_keeps_empty_pages() {
+    let runtime = rt();
+    let fixture = pack(runtime.clone());
+    let ids = seed_tasks_with(&runtime, 5, |index, props| {
+        if index == 4 {
+            props["assignee"] = json!("other");
+        }
+        if index == 1 {
+            props["status"] = json!("done");
+        }
+    })
+    .await;
+    let before = stored_notes(&runtime).await;
+    let first = fixture
+        .dispatch(
+            "gtd.tasks",
+            json!({
+                "assignee":"page-reader", "status":"next", "paged":true, "limit":2,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_keys(&first, &["items", "has_more", "next_offset"]);
+    assert_ids(first["items"].as_array().unwrap(), &ids[1..3]);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["next_offset"], 2);
+
+    let tail = fixture
+        .dispatch(
+            "gtd.tasks",
+            json!({
+                "assignee":"page-reader","status":"next","paged":true,"include_total":true,
+                "offset":first["next_offset"],"limit":2,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_keys(&tail, &["items", "has_more", "next_offset", "total"]);
+    assert_ids(tail["items"].as_array().unwrap(), &ids[4..]);
+    assert_eq!(tail["has_more"], false);
+    assert_eq!(tail["next_offset"], Value::Null);
+    assert_eq!(tail["total"], 3);
+
+    let empty = fixture
+        .dispatch(
+            "gtd.tasks",
+            json!({
+                "assignee":"page-reader","status":"next","paged":true,"include_total":true,
+                "offset":100,"limit":2,"compact":true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        empty,
+        json!({"items":[],"has_more":false,"next_offset":null,"total":3})
+    );
+    assert_eq!(stored_notes(&runtime).await, before);
+}
+
+#[tokio::test]
+async fn opted_in_page_keeps_the_default_filter_hint_and_explicit_clamp() {
+    let fixture = pack(rt());
+    let task = assign(
+        &fixture,
+        json!({"title":"closed", "status":"next", "assignee":"closed-reader"}),
+    )
+    .await;
+    fixture
+        .dispatch("gtd.complete", json!({"id":task["full_id"]}))
+        .await
+        .unwrap();
+    let page = fixture
+        .dispatch(
+            "gtd.tasks",
+            json!({
+                "assignee":"closed-reader","paged":true,"include_total":true,"limit":201,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["items"], json!([]));
+    assert_eq!(page["has_more"], false);
+    assert_eq!(page["next_offset"], Value::Null);
+    assert_eq!(page["total"], 0);
+    assert_eq!(
+        page["filter_excluded"],
+        json!(["done", "cancelled", "unrecognized_status"])
+    );
+    assert!(page["hint"].as_str().unwrap().contains("status=\"done\""));
+    assert_eq!(page["requested_limit"], 201);
+    assert_eq!(page["effective_limit"], 200);
+    assert_eq!(page["limit_clamped"], true);
+    assert!(page.get("tasks").is_none());
+}
+
+#[tokio::test]
+async fn opted_in_next_pages_the_final_dependency_filtered_priority_order() {
+    let runtime = rt();
+    let fixture = pack(runtime.clone());
+    let ids = seed_tasks_with(&runtime, 5, |index, props| {
+        if [0, 3].contains(&index) {
+            props["priority"] = json!("p0");
+        }
+    })
+    .await;
+    let ready_order = [ids[4], ids[2], ids[3]];
+    let expected = [
+        ready_order[0],
+        ready_order[1],
+        ready_order[2],
+        ids[1],
+        ids[0],
+    ];
+    for (include_blocked, want) in [(false, &expected[..3]), (true, &expected[..])] {
+        let mut offset = 0;
+        for chunk in want.chunks(2) {
+            let page = fixture
+                .dispatch(
+                    "gtd.next",
+                    json!({
+                        "assignee":"page-reader","paged":true,"include_total":true,
+                        "include_blocked":include_blocked,"limit":2,"offset":offset,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_ids(page["items"].as_array().unwrap(), chunk);
+            assert_eq!(page["total"], want.len());
+            offset += chunk.len();
+            assert_eq!(page["has_more"], offset < want.len());
+            assert_eq!(
+                page["next_offset"],
+                json!((offset < want.len()).then_some(offset))
+            );
+        }
+    }
+    let empty = fixture
+        .dispatch("gtd.next", json!({"paged":true,"offset":10,"limit":500}))
+        .await
+        .unwrap();
+    assert_eq!(
+        empty,
+        json!({"items":[],"has_more":false,"next_offset":null,
+        "requested_limit":500,"effective_limit":200,"limit_clamped":true})
+    );
+}
+
+#[tokio::test]
+async fn explicit_total_and_next_offset_require_opted_in_pagination() {
+    let fixture = pack(rt());
+    for verb in ["gtd.tasks", "gtd.next"] {
+        let error = fixture
+            .dispatch(verb, json!({"include_total":true}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requires paged=true"), "{error}");
+        let legacy = fixture
+            .dispatch(verb, json!({"include_total":false}))
+            .await
+            .unwrap();
+        assert_eq!(legacy, json!([]));
+    }
+    for offset in [json!(0), Value::Null] {
+        let error = fixture
+            .dispatch("gtd.next", json!({"offset":offset}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("offset requires paged=true"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        fixture
+            .dispatch("gtd.tasks", json!({"offset":5}))
+            .await
+            .unwrap(),
+        json!([])
+    );
+}

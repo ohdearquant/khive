@@ -35,7 +35,11 @@ use arg_validation::{normalize_atomic_args, validate_atomic_args};
 mod reindex_report;
 use reindex_report::{add_post_commit_embedding_warning, model_degradations};
 mod gtd_prepare;
+#[cfg(test)]
 use gtd_prepare::{prepare_gtd_complete, prepare_gtd_transition};
+use gtd_prepare::{
+    prepare_gtd_complete_in_batch, prepare_gtd_transition_in_batch, GtdBatchContext,
+};
 
 #[cfg(test)]
 mod partial_indexing_tests;
@@ -484,6 +488,8 @@ async fn execute_atomic_ops_file_with_runtime_setup(
     // can re-derive natural keys (e.g. a link's canonical edge lookup)
     // without re-parsing the ops file.
     let mut resolved_args_list: Vec<Value> = Vec::with_capacity(ops.len());
+    let batch_event_id = Uuid::now_v7();
+    let mut needs_gtd_anchor = true;
     for (op_index, op) in ops.iter().enumerate() {
         // Prepared event statements keep parser provenance when the atomic
         // writer later executes outside this request scope. Ops-file values are
@@ -492,13 +498,32 @@ async fn execute_atomic_ops_file_with_runtime_setup(
             op_index: u32::try_from(op_index).expect("ops-file bounds operation count"),
             ref_resolution: khive_types::RefResolution::Literal,
         };
+        let gtd_batch = GtdBatchContext {
+            member: khive_runtime::gtd_audit::GtdBatchMember {
+                batch_event_id,
+                op_index: operation.op_index,
+            },
+            needs_anchor: needs_gtd_anchor,
+        };
         match khive_storage::operation_context::scope_operation_attribution(
             operation,
-            prepare_one(&runtime, &token, &verb_registry, &op.tool, &op.args),
+            prepare_one_in_batch(
+                &runtime,
+                &token,
+                &verb_registry,
+                &op.tool,
+                &op.args,
+                Some(gtd_batch),
+            ),
         )
         .await
         {
             Ok((plan, resolved_args)) => {
+                if matches!(&plan, AtomicOpPlan::GtdComplete(_))
+                    || matches!(&plan, AtomicOpPlan::GtdTransition(change) if !change.is_idempotent_noop())
+                {
+                    needs_gtd_anchor = false;
+                }
                 plans.push(plan);
                 resolved_args_list.push(resolved_args);
             }
@@ -721,6 +746,7 @@ fn describe_failure(failure: &AtomicOpFailure) -> String {
 /// id-rewritten form `resolve_kg_ids_in_args` produces, carried forward so
 /// the post-commit result-rendering pass can re-derive natural
 /// keys (e.g. a link's canonical edge lookup) without re-resolving ids.
+#[cfg(test)]
 async fn prepare_one(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
@@ -728,16 +754,27 @@ async fn prepare_one(
     tool: &str,
     args: &Value,
 ) -> anyhow::Result<(AtomicOpPlan, Value)> {
+    prepare_one_in_batch(runtime, token, registry, tool, args, None).await
+}
+
+async fn prepare_one_in_batch(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    registry: &VerbRegistry,
+    tool: &str,
+    args: &Value,
+    gtd_batch: Option<GtdBatchContext>,
+) -> anyhow::Result<(AtomicOpPlan, Value)> {
     let normalized = normalize_atomic_args(tool, args)?;
     let args = &normalized;
     validate_atomic_args(tool, args)?;
     match tool {
         "gtd.transition" => {
-            let plan = prepare_gtd_transition(runtime, token, args).await?;
+            let plan = prepare_gtd_transition_in_batch(runtime, token, args, gtd_batch).await?;
             Ok((plan, args.clone()))
         }
         "gtd.complete" => {
-            let plan = prepare_gtd_complete(runtime, token, args).await?;
+            let plan = prepare_gtd_complete_in_batch(runtime, token, args, gtd_batch).await?;
             Ok((plan, args.clone()))
         }
         "update" => {

@@ -2,7 +2,11 @@
 
 #[path = "vectors/provenance.rs"]
 mod provenance;
+mod sync_snapshot;
+
 use provenance::{provenance_read_sql, provenance_sidecar_exists};
+#[doc(hidden)]
+pub use sync_snapshot::EntityVectorSnapshot;
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};

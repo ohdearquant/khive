@@ -25,8 +25,9 @@
 
 ### VCS and sync (ADR-010, ADR-020)
 
-- `kkernel sync` delegates to `khive_vcs::sync::run_sync` — the NDJSON-to-SQLite
-  rebuild logic is owned by `khive-vcs`, not by `kkernel`.
+- `kkernel sync` passes the selected embedding settings to
+  `khive_vcs::sync::run_sync_with_engines`. The SQLite rebuild is owned by
+  `khive-vcs`.
 - `kkernel kg fetch` (alias: `kkernel kg sync`) fetches a remote KG archive and
   populates the local remote cache under `.khive/kg/remotes/<remote>/`.
 

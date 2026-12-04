@@ -237,7 +237,7 @@ pub(super) fn build_pack_runtime(
     main_runtime: &KhiveRuntime,
     declared_backend_db_paths: Arc<[PathBuf]>,
     diagnostic_backends: Arc<[OpenedDiagnosticBackend]>,
-) -> KhiveRuntime {
+) -> anyhow::Result<KhiveRuntime> {
     // Map declarations are loaded once by the main runtime. Avoid repeating
     // their filesystem checks and rejection logs for each pack runtime.
     rt_config.code_map_root = None;
@@ -245,24 +245,25 @@ pub(super) fn build_pack_runtime(
     // Every pack runtime carries main's embedder wiring for core(): a
     // main-assigned pack has no core pointer, but with `no_embed` its own
     // registry is empty and core-routed concept writes must still embed.
-    let rt = KhiveRuntime::from_backend_in_domain(
+    let rt = KhiveRuntime::try_from_backend_in_domain(
         backend,
         rt_config,
         main_runtime
             .background_root()
-            .expect("main runtime owns its background domain"),
+            .context("main runtime has no background admission domain")?,
     )
+    .with_context(|| format!("initialize pack runtime for backend {backend_name:?}"))?
     .with_outbound_email_policy(main_runtime.outbound_email_policy().clone())
     .with_declared_backend_db_paths(declared_backend_db_paths)
     .with_diagnostic_backends(diagnostic_backends)
     .with_diagnostic_observer_from(main_runtime)
     .with_core_embedders_from(main_runtime)
     .with_code_map_registry_from(main_runtime);
-    if backend_name != BackendId::MAIN {
+    Ok(if backend_name != BackendId::MAIN {
         rt.with_core_backend(main_backend.clone())
     } else {
         rt
-    }
+    })
 }
 
 /// Resolve the `--db`/`KHIVE_DB` value into the anchor used for tier-3
@@ -1001,7 +1002,8 @@ mod code_map_registry_tests {
             &main_runtime,
             Vec::new().into(),
             Vec::new().into(),
-        );
+        )
+        .expect("main pack runtime");
 
         let main_generation = main_runtime
             .code_map_registry()

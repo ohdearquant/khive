@@ -56,7 +56,17 @@ pub(super) struct Executable {
     pub(super) digest: String,
     /// Held so the staging directory lives exactly as long as this value;
     /// `None` for a file that runs in place.
-    _staging: Option<Arc<StagingDir>>,
+    staging: Option<Arc<StagingDir>>,
+}
+
+impl Executable {
+    /// The staging directory the copy sits in, which the run's profile
+    /// grants as a read-only root; `None` for a file that runs in place.
+    pub(super) fn staging_dir(&self) -> Option<&Path> {
+        self.staging
+            .as_deref()
+            .map(|staging| staging.path.as_path())
+    }
 }
 
 /// Why the executable was not prepared.
@@ -146,6 +156,8 @@ pub(crate) enum Point {
     Open,
     /// The source handle is returned and the clone not yet made.
     Clone,
+    /// The clone is made and not yet checked against the deadline.
+    CloneDone,
     /// Before each read of the source in a byte copy.
     CopyRead,
     /// The staged read that reached the end of the staged copy.
@@ -303,7 +315,7 @@ fn work(
         return Ok(Executable {
             path,
             digest,
-            _staging: None,
+            staging: None,
         });
     }
     let staging = Arc::new(make_staging_dir(job)?);
@@ -319,6 +331,9 @@ fn work(
     #[cfg(not(test))]
     let clones = true;
     let cloned = clones && clone_file(&source, &staged)?;
+    if cloned {
+        hold(seam, Point::CloneDone);
+    }
     budget.check()?;
     if cloned {
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o500))?;
@@ -335,7 +350,7 @@ fn work(
     Ok(Executable {
         path: staged,
         digest,
-        _staging: Some(staging),
+        staging: Some(staging),
     })
 }
 
@@ -648,6 +663,72 @@ pub(crate) mod seams {
         pub(crate) source_bytes: AtomicU64,
         /// How each prepared executable was made: `in_place`, `clone`, `copy`.
         pub(crate) branches: Mutex<Vec<&'static str>>,
+        /// Holds a run after the digest comparison and before the spawn.
+        pub(crate) before_spawn: Mutex<Option<Arc<Pause>>>,
+        /// Fails the spawn, as a `sandbox-exec` that cannot be launched would.
+        pub(crate) fail_spawn: AtomicBool,
+        /// The program each run reaching the spawn would hand `sandbox-exec`.
+        pub(crate) spawned: Mutex<Vec<PathBuf>>,
+    }
+
+    /// An async hold: the run waits here, without blocking a thread, until
+    /// the test releases it.
+    pub(crate) struct Pause {
+        entered: AtomicBool,
+        released: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl Pause {
+        // Only the macOS tests hold a run: a run on another host is refused
+        // before it reaches the seam.
+        #[cfg(target_os = "macos")]
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: AtomicBool::new(false),
+                released: tokio::sync::watch::Sender::new(false),
+            })
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(crate) fn entered(&self) -> bool {
+            self.entered.load(Ordering::SeqCst)
+        }
+
+        #[cfg(target_os = "macos")]
+        pub(crate) fn release(&self) {
+            self.released.send_replace(true);
+        }
+
+        async fn wait(&self) {
+            let mut released = self.released.subscribe();
+            self.entered.store(true, Ordering::SeqCst);
+            while !*released.borrow_and_update() {
+                if released.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The point in `execute` after the digest comparison and before the
+    /// spawn of `program`: recorded, held while the seam's pause is, then
+    /// failed when the seam says the spawn fails.
+    pub(crate) async fn before_spawn(
+        cfg: &Resolved,
+        program: &std::path::Path,
+    ) -> Result<(), String> {
+        let Some(seam) = find(cfg) else {
+            return Ok(());
+        };
+        seam.spawned.lock().unwrap().push(program.to_path_buf());
+        let pause = seam.before_spawn.lock().unwrap().clone();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
+        if seam.fail_spawn.load(Ordering::SeqCst) {
+            return Err("the launch failed (a test seam)".into());
+        }
+        Ok(())
     }
 
     impl Seam {

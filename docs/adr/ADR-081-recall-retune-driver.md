@@ -520,3 +520,76 @@ selects the first/global correlation, abstention or an unselected value is valid
 correlation populates the scorer pair or grants namespace/profile authority, or a
 duplicate event overwrites its predecessor. These are acceptance requirements, not
 claims of executed tests; implementation and native/control evidence are pending.
+
+## Amendment 2 (2026-11-28): observed serve rank, attribution and counts
+
+**Status**: Proposed.
+
+[#6701](https://github.com/ohdearquant/khive/issues/6701) asks how many memories an actor
+was served on each day under each profile. [#6775](https://github.com/ohdearquant/khive/issues/6775)
+asks where a served target appeared in the returned order. [#6776](https://github.com/ohdearquant/khive/issues/6776)
+asks how to account for a recall scored with the configured defaults when no profile was
+selected. Brain owns the existing `brain_serve_ledger` and its ledger reader. Extend each
+committed target row with facts captured at serve time.
+
+### Contract diff
+
+| Field                                                                  | Existing contract                                                                             | Proposed write and historical read                                                                                                                       |
+| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rank`                                                                 | Absent                                                                                        | Nullable zero-based position in the final returned hits. Old rows read null.                                                                             |
+| `served_to_actor`                                                      | Absent                                                                                        | Caller's resolved actor identity used by the dispatch gate. Old rows and callers with no resolved actor read null.                                       |
+| `serve_attribution`                                                    | Nullable `profile`, `unattributed` or `unspecified`                                           | Add `configured_defaults` for a positively established no-profile selection that used the configured defaults. Preserve legacy nulls and unknown values. |
+| `served_by_profile_id`, `resolved_profile_id`, `accounting_profile_id` | The generated accounting key selects the serve-time ID first and the recorded fallback second | Keep `COALESCE(served_by_profile_id, resolved_profile_id)`. Defaults have no synthetic profile ID. Unknown historical scoring identity stays unknown.    |
+| `served_at`, `namespace`, `consumer_kind`, `target_id`                 | Existing serve timestamp and row dimensions                                                   | Count the existing committed recall target row using its recorded namespace and UTC serve time.                                                          |
+
+`memory.recall` hands the writer the final ordered target IDs and explicitly identifies its
+list as the returned order. Capture each original position before skipping an already
+recorded row. Other producers leave `rank` null unless they guarantee final response
+order. Existing conflict handling keeps the original row and its captured facts.
+No migration backfills rank or actor from timestamps, event rows, query text or grade data.
+
+A known serving profile retains `profile`. A failed explicit profile request produces
+no served row. An unreadable bound profile retains `unattributed` when the recall falls
+back. Record `configured_defaults` only when resolution established that no profile served
+and configured defaults were used. If resolution is missing or failed and `memory.recall`
+writes a serve row, it stores `unspecified` in `serve_attribution`. This rule names the recall
+writer only: a `brain.record_serve` call that names neither `serve_attribution` nor
+`served_by_profile_id` stores no marker, and feedback reads that row at zero weight. A later grade or
+binding cannot turn a configured-defaults serve into a named-profile serve. The
+`accounting_profile_id` rule remains applicable to existing rows, including a known
+score-time fallback. A fallback ID alone cannot establish which profile scored the recall.
+
+Proposed [Amendment 1](#amendment-1-2026-10-06-declared-recall-event-correlation)
+declares a per-invocation `recall_event_id` for correlating hits and feedback with a
+best-effort recall event. Its event identity supplies neither the ordered target position
+nor a receipt for committing a target to the ledger. This amendment works with the
+existing per-target ledger identity and requires no join to the proposed event ID.
+
+### Counts and coverage
+
+Add an opt-in serve-ledger breakdown to `brain.event_counts`. Select committed
+`consumer_kind="recall"` rows in the authorized namespace and serve-time window. Group by
+authenticated actor, UTC date, accounting profile and recorded attribution. One unit is
+one persisted target row. Repeat serves count according to their existing row identities.
+Use one read snapshot for both the grouped rows and coverage totals. Missing actor or
+attribution appears as an explicit unknown bucket and contributes once to the authorized
+total. Disclose how many visible rows lack each dimension. A scoped actor read excludes
+unattributable rows and other actors' rows. Namespace-wide unknown totals require the
+existing fleet-reader authority. Never expose a foreign actor or profile through a
+coverage subtotal. Report configured defaults as their own category even though their
+accounting profile ID is null. Refuse an over-budget exact read instead of returning a
+partial number as an exact window total.
+
+Report the number of committed serve rows observed in that snapshot. The recall schedules
+the ledger write asynchronously and can return hits when admission or persistence fails.
+The number of returned hits for which no row was written is **unknown** from this ledger.
+Expose that coverage as unknown, including for an empty window. A drained isolated fixture
+with a known offered count can report its observed numerator and denominator. Production
+reporting must never assume complete capture or infer a denominator from feedback counts.
+
+Acceptance covers ordered ranks with a skipped duplicate, a producer without ordered
+output, a named profile, configured defaults, an unreadable binding, missing historical
+dimensions, and the original generated accounting key. A two-actor, two-namespace fixture
+crosses midnight UTC and checks filtered and authorized fleet counts. Exercise delayed,
+failed and duplicate background writes and check the exact committed row count alongside
+unknown response coverage.

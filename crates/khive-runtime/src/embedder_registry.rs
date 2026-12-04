@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use lattice_embed::{
-    CachedEmbeddingService, EmbeddingModel, EmbeddingRole, EmbeddingService,
+    CachedEmbeddingService, EmbeddingModel, EmbeddingRole, EmbeddingService, ModelConfig,
     NativeEmbeddingService, TokenCount, DEFAULT_MAX_BATCH_SIZE, MAX_TEXT_BYTES,
 };
 use tokio::sync::{mpsc, Notify, OnceCell};
@@ -518,6 +518,21 @@ impl EmbedderRegistry {
     /// registration with the same name replaces it in place. Afterwards,
     /// duplicate registration leaves the bound or serving provider unchanged.
     pub fn register<P: EmbedderProvider + 'static>(&mut self, provider: P) -> RuntimeResult<()> {
+        let name = provider.name();
+        if crate::engine_config::width_qualified_model(name).is_some() {
+            return Err(RuntimeError::InvalidInput(format!(
+                "embedding provider {name:?} uses a reserved built-in width identity"
+            )));
+        }
+        let key = crate::config::sanitize_key(name);
+        if let Some(other) = self.entries.keys().find(|other| {
+            crate::engine_config::width_qualified_model(other).is_some()
+                && crate::config::sanitize_key(other).eq_ignore_ascii_case(&key)
+        }) {
+            return Err(RuntimeError::InvalidInput(format!(
+                "embedding provider {name:?} collides with {other:?} at storage key {key:?}"
+            )));
+        }
         self.insert(provider, false)
     }
 
@@ -829,16 +844,20 @@ impl EmbedderEntry {
 /// `KhiveRuntime` construction. External callers do not need to use this type
 /// unless they are constructing a custom registry from scratch.
 pub struct LatticeEmbedderProvider {
-    model: EmbeddingModel,
-    /// Cached `to_string()` result so `name()` can return `&str`.
+    config: ModelConfig,
+    /// Canonical engine name, including the output width for a reduced peer.
     name: String,
 }
 
 impl LatticeEmbedderProvider {
     /// Create a new provider wrapping the given lattice model.
     pub fn new(model: EmbeddingModel) -> Self {
-        let name = model.to_string();
-        Self { model, name }
+        Self::from_config(ModelConfig::new(model))
+    }
+
+    pub(crate) fn from_config(config: ModelConfig) -> Self {
+        let name = crate::engine_config::builtin_engine_name(config);
+        Self { config, name }
     }
 }
 
@@ -849,11 +868,15 @@ impl EmbedderProvider for LatticeEmbedderProvider {
     }
 
     fn dimensions(&self) -> usize {
-        self.model.dimensions()
+        self.config.dimensions()
     }
 
     async fn build(&self) -> RuntimeResult<Arc<dyn EmbeddingService>> {
-        let native = Arc::new(NativeEmbeddingService::with_model(self.model));
+        let native = Arc::new(if self.config.output_dim.is_some() {
+            NativeEmbeddingService::with_model_config(self.config)?
+        } else {
+            NativeEmbeddingService::with_model(self.config.model)
+        });
         native.ensure_loaded().await?;
         // Embedder loading frees transient heap that glibc would otherwise retain.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]

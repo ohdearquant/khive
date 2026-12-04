@@ -1421,10 +1421,62 @@ async fn mixed_document_batch_stays_one_ordered_provider_call() {
 }
 
 #[tokio::test]
+async fn audited_document_proof_matches_embedding_without_initializing_a_provider() {
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let model = EmbeddingModel::MultilingualE5Small;
+    let name = model.to_string();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    runtime.register_test_audited_embedder(
+        model,
+        CapturingEmbedderProvider {
+            name: name.clone(),
+            captured: Arc::clone(&captured),
+        },
+    );
+
+    let prefix = "passage: ";
+    let full_prefix = "x".repeat(MAX_TEXT_BYTES - prefix.len() - 1);
+    let text = format!("{full_prefix}éremaining");
+    let proof = runtime.audited_document_model(&name).unwrap().unwrap();
+    let expected = proof.fingerprint(&text);
+    assert!(
+        !runtime.embedder_has_cached_service(&name),
+        "offline proof initialized the provider"
+    );
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "offline proof ran inference"
+    );
+
+    let outcome = runtime
+        .embed_document_batch_with_model_outcomes(&name, &[text])
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let actual_input = format!("{prefix}{full_prefix}");
+    assert_eq!(
+        captured.lock().unwrap().as_slice(),
+        [vec![actual_input.clone()]]
+    );
+    assert_eq!(expected, VectorRecord::fingerprint_text(&actual_input));
+    assert_eq!(outcome.prepared_text_fingerprint, Some(expected));
+    assert!(outcome.truncated);
+}
+
+#[tokio::test]
 async fn canonical_name_override_has_no_exact_input_fingerprint() {
     let model = EmbeddingModel::MultilingualE5Small;
     let model_name = model.to_string();
     let (runtime, captured) = runtime_with_capturing_embedder(model);
+    assert!(runtime
+        .audited_document_model(&model_name)
+        .unwrap()
+        .is_none());
     let input = "x".repeat(document_embedding_budget(&model_name) + 3);
     let outcomes = runtime
         .embed_document_batch_with_model_outcomes(&model_name, std::slice::from_ref(&input))
@@ -1455,6 +1507,10 @@ async fn ordinary_custom_document_provider_has_no_exact_input_fingerprint() {
         captured: std::sync::Arc::clone(&captured),
     });
 
+    assert!(runtime
+        .audited_document_model("custom-document-provider")
+        .unwrap()
+        .is_none());
     let outcome = runtime
         .embed_document_with_model_outcome("custom-document-provider", "document")
         .await

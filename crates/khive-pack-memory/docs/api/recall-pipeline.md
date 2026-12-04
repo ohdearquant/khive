@@ -145,7 +145,13 @@ Recall resolves legacy missing properties at read time: memory type defaults to 
 
 Results sort deterministically by descending score with stable tie behavior. Optional score breakdowns expose component contributions and profile effects. `full_content = false` truncates returned content to 200 characters; ranking always uses full stored content.
 
-Superseded candidates are suppressed by inbound `supersedes` graph edges, with the archive-compatible property shortcut as a secondary route. The inbound-edge lookup walks stable storage pages to exhaustion, so multiple superseders of one candidate cannot hide an edge targeting another candidate. MMR reduces near-duplicate prefixes, and the token budget bounds aggregate response text. Both token-budget factors must be positive and their effective character-budget product must be representable; invalid configurations fail before retrieval. Default responses are arrays; when the budget removes candidates, surviving results carry `truncated: true`. When the budget removes every ranked candidate, the default response becomes `{ "results": [], "truncated": true }` so the cutoff stays distinguishable from a genuine no-match, which remains an unadorned empty array.
+Superseded candidates are suppressed by inbound `supersedes` graph edges, with the archive-compatible property shortcut as a secondary route. The inbound-edge lookup walks stable storage pages to exhaustion, so multiple superseders of one candidate cannot hide an edge targeting another candidate. MMR reduces near-duplicate prefixes, and the token budget bounds aggregate response text. Both token-budget factors must be positive and their effective character-budget product must be representable; invalid configurations fail before retrieval. Default responses are arrays; when the budget removes candidates, surviving results carry `truncated: true`. When the budget removes every ranked candidate, the default response becomes `{ "results": [], "truncated": true, "limit_truncated": bool }` so the cutoff stays distinguishable from a genuine no-match, which remains an unadorned empty array.
+
+Successful object responses also carry `limit_truncated`, which indicates whether the effective result count
+(`top_k` when supplied, otherwise `limit`, capped at 200) cut the eligible ranked set examined. The count cut
+precedes the response budget and both signals can be true. False reports that the bounded ranking found no
+additional eligible ID. Pass `include_result_status=true` to receive `{results, limit_truncated}` for calls that
+would otherwise return a bare list.
 
 ## Row projection and presentation
 
@@ -154,8 +160,8 @@ means no projection. A supplied list must be a nonempty array of exact,
 case-sensitive names from this closed list:
 
 ```text
-id, full_id, name, score, rank_score, raw_score, content, salience,
-decay_factor, memory_type, created_at, namespace, tags, properties,
+id, full_id, name, score, rank_score, raw_score, content,
+salience, decay_factor, memory_type, created_at, namespace, tags, properties,
 hidden_incoming_edges, source_id, breakdown, served_by_profile_id,
 serve_attribution, degraded, degraded_reason, truncated
 ```
@@ -242,9 +248,9 @@ The ten-second threshold follows the `knowledge.compose` precedent (#887 / PR #9
 
 `include_timings = true` returns the same stage attribution for one call, in
 microseconds, without any environment variable. The response gains a `timings`
-object: an array response becomes `{results, timings}` and an object response
-(truncated, degraded, or verbose multi-model) keeps its fields and gains
-`timings`. The object carries `total_us` (handler time up to the response),
+object. An array response becomes `{results, timings, limit_truncated}`. An
+object response (truncated, degraded, or verbose multi-model) keeps its fields,
+including `limit_truncated`, and gains `timings`. The object carries `total_us` (handler time up to the response),
 `embed_us`, `fts_us`, `ann_us`, `fresh_tail_us`, and `hydrate_us` accumulated
 over all rounds with the same concurrency rules as the slow-request warning,
 `retrieval_rounds`, and `rounds[]`. Each round reports its `candidate_limit`,

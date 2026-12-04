@@ -7,6 +7,9 @@ use khive_types::{EventKind, EventOutcome, Namespace, Visibility};
 use serde_json::Value;
 
 use crate::error::{AuditObligationFailure, DispatchError, RuntimeError};
+use crate::gtd_audit::{
+    capture_dispatch_evidence, is_gtd_write_verb, GtdDispatchCapture, DIAGNOSTIC_KEY,
+};
 use crate::runtime::NamespaceToken;
 
 use super::audit::{
@@ -118,6 +121,9 @@ impl VerbRegistry {
                         {
                             envelope["input_schema"] = schema;
                         }
+                    }
+                    if self.default_read_verbs.contains(verb) {
+                        envelope["reads_default_set"] = Value::Bool(true);
                     }
                     if verb == "link" {
                         envelope["endpoint_rules"] = Value::Array(edge_endpoint_table(&self.packs));
@@ -787,11 +793,21 @@ impl VerbRegistry {
         // Resolved once via the shared actor-identity policy and reused for
         // token minting below, so the gate's notion of "who is the caller"
         // and the storage token's notion can never drift apart.
-        let gate_req = self
+        let mut gate_req = self
             .gate_request_with_identity(verb, &params, identity.as_ref())
             .map_err(DispatchError::before_dispatch)?;
         let ns = gate_req.namespace.clone();
         let resolved_actor = gate_req.actor.clone();
+        // ADR-007 declared verbs: a call that names a namespace keeps the default read set
+        // beside it, and the Gate is told so before it decides. A call dispatched with no
+        // namespace of its own inside a declared call reads that call's set, and its own
+        // Gate request says so.
+        let declared_default_read = if explicit_namespace {
+            self.default_read_verbs.contains(verb)
+        } else {
+            scope.is_some_and(NamespaceToken::declared_default_read)
+        };
+        gate_req.context.declared_default_read = declared_default_read;
 
         // Consult the gate.
         //
@@ -984,12 +1000,18 @@ impl VerbRegistry {
             // Explicit escape: precise single-namespace scope, read+write. NOT widened.
             let default_visible = NamespaceToken::mint_with_visibility(
                 Namespace::local(),
-                default_extra,
+                default_extra.clone(),
                 resolved_actor.clone(),
             )
             .visible_namespaces()
             .to_vec();
-            NamespaceToken::mint_with_visibility(ns.clone(), vec![], resolved_actor)
+            // A declared verb writes `ns` and reads the default set beside it (ADR-007).
+            let read_extra = if declared_default_read {
+                default_extra
+            } else {
+                Vec::new()
+            };
+            NamespaceToken::mint_with_visibility(ns.clone(), read_extra, resolved_actor)
                 .with_default_visible(default_visible)
         } else if let Some(scope) = scope {
             // A nested dispatch with no namespace of its own keeps the outer
@@ -1005,6 +1027,7 @@ impl VerbRegistry {
             NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
         }
         .with_gate_namespace(ns.clone())
+        .with_declared_default_read(declared_default_read)
         .with_gate_explicit_namespace(
             params
                 .get("namespace")
@@ -1083,20 +1106,28 @@ impl VerbRegistry {
                 let capture_recall_hook = verb == "memory.recall"
                     && self.dispatch_hook.is_some()
                     && params.get("fields").is_some_and(|fields| !fields.is_null());
-                let ((mut result, recall_evidence), search_arms) = crate::search_audit::capture(
+                let ((result, recall_evidence), search_arms) = crate::search_audit::capture(
                     verb == "search",
                     crate::recall_hook::capture(capture_recall_hook, async {
-                        match definition {
-                            Ok(Some(definition)) => {
-                                pack.dispatch_mounted(&definition, verb, params, self, &token)
-                                    .await
+                        let handler = async {
+                            match definition {
+                                Ok(Some(definition)) => {
+                                    pack.dispatch_mounted(&definition, verb, params, self, &token)
+                                        .await
+                                }
+                                Ok(None) => pack.dispatch(verb, params, self, &token).await,
+                                Err(error) => Err(error),
                             }
-                            Ok(None) => pack.dispatch(verb, params, self, &token).await,
-                            Err(error) => Err(error),
+                        };
+                        if pack.name() == "gtd" && is_gtd_write_verb(verb) {
+                            capture_dispatch_evidence(handler).await
+                        } else {
+                            (handler.await, GtdDispatchCapture::default())
                         }
                     }),
                 )
                 .await;
+                let (mut result, gtd_evidence) = result;
                 let domain_succeeded = result.is_ok();
                 let dispatch_us = dispatch_start.elapsed().as_micros() as i64;
 
@@ -1304,6 +1335,12 @@ impl VerbRegistry {
                                         &mut storage_event,
                                         error.audit_error_class(),
                                     );
+                                }
+                                if let Some(diagnostic) =
+                                    gtd_evidence.diagnostic(&gate_req.namespace)
+                                {
+                                    storage_event.payload[DIAGNOSTIC_KEY] =
+                                        serde_json::json!(diagnostic);
                                 }
                                 if let Some(metadata) = &mounted_audit {
                                     storage_event.payload["mounted_tool"] = metadata.clone();

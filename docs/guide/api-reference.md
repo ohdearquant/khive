@@ -20,7 +20,7 @@ An always-machine-readable copy of this page is at
 | Pack        | Verbs | Load with                                  | Optional?           |
 | ----------- | ----- | ------------------------------------------ | ------------------- |
 | `kg`        | 31    | `KHIVE_PACKS=kg`                           | No — base substrate |
-| `gtd`       | 8     | `KHIVE_PACKS=kg,gtd`                       | Yes                 |
+| `gtd`       | 9     | `KHIVE_PACKS=kg,gtd`                       | Yes                 |
 | `memory`    | 6     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
 | `brain`     | 17    | `KHIVE_PACKS=kg,brain`                     | Yes                 |
 | `comm`      | 20    | `KHIVE_PACKS=kg,comm`                      | Yes                 |
@@ -1560,7 +1560,7 @@ was not loaded.
 
 ---
 
-## `gtd` pack — 8 verbs
+## `gtd` pack — 9 verbs
 
 GTD task lifecycle over notes (`kind="task"`). Optional; load with
 `KHIVE_PACKS=kg,gtd`.
@@ -1576,15 +1576,16 @@ Create a GTD task (note with `kind=task`).
 | `priority`          | string          | no       | `p0`\|`p1`\|`p2`\|`p3` (default `p2`).                                                                                                                               |
 | `assignee`          | string          | no       | Assignee identifier.                                                                                                                                                 |
 | `due`               | string          | no       | ISO-8601 due date.                                                                                                                                                   |
+| `revisit_at`        | string          | no       | Timezone-bearing RFC 3339 revisit instant, supported for `waiting` and `someday`.                                                                                    |
 | `depends_on`        | array\<uuid\>   | no       | Blocking task complete UUIDs or unique 8+ hex prefixes resolved in the caller's primary namespace.                                                                   |
 | `context_entity_id` | uuid            | no       | Full UUID of a related KG entity. Prefixes are rejected because the stored relationship is an explicit stable reference; Agent responses preserve it canonically.    |
 | `tags`              | array\<string\> | no       | Tag list.                                                                                                                                                            |
 | `idempotency_key`   | string          | no       | Key scoped to the caller's namespace, at most 512 UTF-8 bytes, no NUL. See the replay rule below.                                                                    |
 | `properties`        | object          | no       | Further task properties, written with the task. A field this verb takes as a parameter, or a reserved key, is refused there.                                         |
 
-With `idempotency_key`, a replay whose stored content matches the original, and whose
-`properties` carry the values stored for them, returns the original task with `replayed=true`
-and records no new dependency edges. Different content under the same
+With `idempotency_key`, a replay whose content and revisit instant match the stored task, and
+whose `properties` carry the values stored for them, returns it with `replayed=true` and records
+no new dependency edges. A difference under the same
 key is refused with the conflict error `idempotency_key_conflict`; its details carry `reason`,
 `key` and `existing_id` (the task that holds the key).
 
@@ -1597,15 +1598,22 @@ request(ops="gtd.assign(title=\"Ship API reference\", priority=\"p1\", assignee=
 List actionable tasks (status `next` or `active`) by priority. By default, tasks with
 unfinished or structurally broken dependencies are omitted.
 
-| Param             | Type            | Required | Notes                                                                             |
-| ----------------- | --------------- | -------- | --------------------------------------------------------------------------------- |
-| `limit`           | integer         | no       | Default 10.                                                                       |
-| `assignee`        | string          | no       | Filter to this assignee.                                                          |
-| `include_blocked` | boolean         | no       | Include blocked/broken candidates after ready work for diagnosis (default false). |
-| `fields`          | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.           |
+| Param             | Type            | Required | Notes                                                                                                                       |
+| ----------------- | --------------- | -------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `limit`           | integer         | no       | Default 10.                                                                                                                 |
+| `assignee`        | string          | no       | Filter to this assignee.                                                                                                    |
+| `include_blocked` | boolean         | no       | Include blocked/broken candidates after ready work for diagnosis (default false).                                           |
+| `fields`          | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.                                                     |
+| `paged`           | boolean         | no       | Return the `items`, `has_more` and `next_offset` envelope.                                                                  |
+| `include_total`   | boolean         | no       | Requires `paged=true`. Add the number of eligible tasks before offset and limit. Counting can require visiting all matches. |
+| `offset`          | integer         | no       | Beginning position in the final priority order. Requires `paged=true`; defaults to zero.                                    |
 
 `fields` selects only row fields, preserving the normal result shape. See
 [task field names](../../crates/khive-pack-gtd/docs/api/task-query.md#select-task-fields).
+
+A terminal opted-in page has `has_more: false` and `next_offset: null`. Continue
+with the returned offset and the same filters. Dependencies are filtered before
+paging and the 20,000-candidate bound still applies.
 
 ```
 request(ops="gtd.next(assignee=\"agent:docs\", limit=10)")
@@ -1648,7 +1656,10 @@ and a `blocked_by` array whose entries carry a `state` of `pending`, `cancelled`
 | `context_entity_id` | uuid            | no       | Full UUID only; compares its canonical spelling with the stored context reference, without an entity lookup. Omitted/null adds no restriction. |
 | `duplicate_of`      | uuid            | no       | Kept task UUID or unique 8+ hex prefix. Defaults to `status="cancelled"` when status is omitted; an explicit status overrides that default.    |
 | `limit`             | integer         | no       | Default 50; clamped to 1–200. A requested zero selects one row without an upper-limit clamp report.                                            |
+| `revisit_due`       | boolean         | no       | Select live waiting and someday tasks with valid revisit dates at or before the UTC instant captured for this request.                         |
 | `offset`            | integer         | no       | Default 0. Advance by the number of returned tasks, keeping the same filters.                                                                  |
+| `paged`             | boolean         | no       | Return the `items`, `has_more` and `next_offset` envelope.                                                                                     |
+| `include_total`     | boolean         | no       | Requires `paged=true`. Add the number of eligible tasks before offset and limit. Counting can require visiting all matches.                    |
 | `fields`            | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.                                                                        |
 
 `fields` selects from the [closed task field list](../../crates/khive-pack-gtd/docs/api/task-query.md#select-task-fields).
@@ -1658,17 +1669,21 @@ Filters apply before pagination in stable `created_at DESC, id ASC` order. See
 [task-query.md](../../crates/khive-pack-gtd/docs/api/task-query.md) for filter,
 namespace, retained-reference and dependency semantics.
 
-An incomplete page returns `{tasks: [...], has_more: true}`. An exhausted ordinary
+Without `paged=true`, an incomplete page returns `{tasks: [...], has_more: true}`. An exhausted ordinary
 page returns an array, even when it is exactly full. A limit above 200 produces an
 object with `tasks`, `requested_limit`, `effective_limit` and `limit_clamped: true`;
 it includes `has_more: true` only if another matching row exists. An empty default
 page may instead include `filter_excluded` and `hint` when a matching task was
 excluded by status. No `has_more: false` field is added.
 
-Accept either a bare array or an object's `tasks` array, and continue when
+For that default mode, accept either a bare array or an object's `tasks` array, and continue when
 `has_more` is true. An object or a full page alone does not establish continuation.
 Successive offset pages use separate snapshots; concurrent changes can shift later
 pages. Blocked and broken tasks remain in the page with their diagnostics.
+
+With `paged=true`, an empty page still returns `items: []`. A terminal page
+carries `has_more: false` and `next_offset: null`. Follow `next_offset` when
+`has_more` is true. The same clamp and default-filter notes still apply.
 
 ```
 request(ops="gtd.tasks(status=\"active\", assignee=\"agent:docs\")")
@@ -1678,12 +1693,13 @@ request(ops="gtd.tasks(status=\"active\", assignee=\"agent:docs\")")
 
 Explicit GTD status transition with lifecycle validation.
 
-| Param              | Type    | Required | Notes                                      |
-| ------------------ | ------- | -------- | ------------------------------------------ |
-| `id`               | uuid    | yes      | Task to transition.                        |
-| `status`           | string  | yes      | Target status (same set/aliases as above). |
-| `note`             | string  | no       | Note attached to the transition.           |
-| `expected_version` | integer | no       | Version the caller read; stale is refused. |
+| Param              | Type           | Required | Notes                                                                                                                       |
+| ------------------ | -------------- | -------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `id`               | uuid           | yes      | Task to transition.                                                                                                         |
+| `status`           | string         | yes      | Target status (same set/aliases as above).                                                                                  |
+| `note`             | string         | no       | Note attached to the transition.                                                                                            |
+| `expected_version` | integer        | no       | Version the caller read; stale is refused.                                                                                  |
+| `revisit_at`       | string or null | no       | Set a date on a real transition into a parked status, or clear it with null. Omission preserves it between parked statuses. |
 
 With `expected_version`, a task now at another version is refused with
 `reason=version_conflict` and `expected_version`/`current_version` in the details, and nothing is
@@ -1698,6 +1714,22 @@ audit row is written, and a `note` passed with the request is not persisted, rep
 ```
 request(ops="gtd.transition(id=\"<task-id>\", status=\"active\")")
 ```
+
+### `gtd.revisit` — Declaration
+
+Set or clear `revisit_at` while a task is in `waiting` or `someday`.
+The task remains in its current status. The writer checks the supplied
+parked status and the resolved task revision. An equal date succeeds
+without a write.
+
+| Param             | Type           | Required | Notes                                                           |
+| ----------------- | -------------- | -------- | --------------------------------------------------------------- |
+| `id`              | uuid           | yes      | Full UUID or unique 8+ character hex prefix.                    |
+| `expected_status` | string         | yes      | The parked status you observed, `waiting` or `someday`.         |
+| `revisit_at`      | string or null | yes      | A timezone-bearing RFC 3339 instant, or null to clear the date. |
+
+The receipt identifies the task and resulting date, with `changed` indicating
+whether the date was written. See [revisit dates](../../crates/khive-pack-gtd/docs/api/task-query.md#parked-task-revisit-dates).
 
 ### `gtd.census` — Assertive
 
@@ -1725,11 +1757,12 @@ open tasks carrying exactly that tag, each row only id, title, status, priority 
 ordered by priority and then oldest update, at most `limit`; `truncated` is true exactly when
 `open` exceeds the rows returned.
 
-| Param      | Type    | Required | Notes                                                    |
-| ---------- | ------- | -------- | -------------------------------------------------------- |
-| `assignee` | string  | yes      | Exact stored assignee, as in `gtd.tasks`.                |
-| `tag`      | string  | no       | Exact tag; adds the tag block. Empty string is rejected. |
-| `limit`    | integer | no       | Tag rows, default 50, 1..=200; out of range is rejected. |
+| Param             | Type    | Required | Notes                                                                                                            |
+| ----------------- | ------- | -------- | ---------------------------------------------------------------------------------------------------------------- |
+| `assignee`        | string  | yes      | Exact stored assignee, as in `gtd.tasks`.                                                                        |
+| `tag`             | string  | no       | Exact tag; adds the tag block. Empty string is rejected.                                                         |
+| `limit`           | integer | no       | Tag rows, default 50, 1..=200; out of range is rejected.                                                         |
+| `include_revisit` | boolean | no       | Add a `revisit` object with `with_date` and `without_date` counts for each parked status from the same snapshot. |
 
 ```
 request(ops='gtd.counts(assignee="agent:alice", tag="sprint:12")')
@@ -1795,27 +1828,28 @@ Recall memory notes with decay-aware hybrid ranking. Each hit carries resolved
 (read-model) values — `memory_type` defaults to `episodic` when unset; `salience` and
 `decay_factor` reflect the effective defaults used for ranking.
 
-| Param               | Type            | Required | Notes                                                                                                                              |
-| ------------------- | --------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `query`             | string          | yes      | Semantic recall query.                                                                                                             |
-| `limit`             | integer         | no       | Default 10.                                                                                                                        |
-| `top_k`             | integer         | no       | Overrides `limit` (max 100).                                                                                                       |
-| `min_score`         | number          | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.                                                                |
-| `score_floor`       | number          | no       | Alias for `min_score`.                                                                                                             |
-| `min_salience`      | number          | no       | Salience floor.                                                                                                                    |
-| `memory_type`       | string          | no       | Filter to this type.                                                                                                               |
-| `fusion_strategy`   | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`. Omitted: `[memory] fusion_strategy` from the config if set, else `rrf`. |
-| `embedding_model`   | string          | no       | Registered model name; defaults to pack config.                                                                                    |
-| `include_breakdown` | bool            | no       | Include per-component score breakdown; see below.                                                                                  |
-| `include_timings`   | bool            | no       | Return per-stage retrieval timings; see below.                                                                                     |
-| `entity_names`      | array           | no       | Names to boost; matches get a 1.3x multiplier.                                                                                     |
-| `full_content`      | bool            | no       | Default true; false truncates content to 200 chars.                                                                                |
-| `tags`              | array           | no       | Filter by `properties.tags`.                                                                                                       |
-| `tag_mode`          | string          | no       | `any` (default, OR) or `all` (AND).                                                                                                |
-| `prefer_tags`       | array           | no       | Memories with any of these tags rank first; others fill the rest.                                                                  |
-| `namespace`         | string          | no       | Exact-match read scope; absent uses the caller's visible namespace set.                                                            |
-| `label`             | string          | no       | Caller tag stored on the `RecallExecuted` event; see below.                                                                        |
-| `fields`            | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.                                                            |
+| Param                   | Type            | Required | Notes                                                                                                                              |
+| ----------------------- | --------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `query`                 | string          | yes      | Semantic recall query.                                                                                                             |
+| `limit`                 | integer         | no       | Default 10.                                                                                                                        |
+| `top_k`                 | integer         | no       | Overrides `limit` (max 100).                                                                                                       |
+| `min_score`             | number          | no       | Floor on `rank_score`; see below. Typical production floor 0.3–0.7.                                                                |
+| `score_floor`           | number          | no       | Alias for `min_score`.                                                                                                             |
+| `min_salience`          | number          | no       | Salience floor.                                                                                                                    |
+| `memory_type`           | string          | no       | Filter to this type.                                                                                                               |
+| `fusion_strategy`       | string          | no       | `rrf`\|`weighted`\|`union`\|`vector_only`\|`keyword_only`. Omitted: `[memory] fusion_strategy` from the config if set, else `rrf`. |
+| `embedding_model`       | string          | no       | Registered model name; defaults to pack config.                                                                                    |
+| `include_breakdown`     | bool            | no       | Include per-component score breakdown; see below.                                                                                  |
+| `include_timings`       | bool            | no       | Return per-stage retrieval timings; see below.                                                                                     |
+| `include_result_status` | bool            | no       | Return an object with `results` and `limit_truncated`. Default false.                                                              |
+| `entity_names`          | array           | no       | Names to boost; matches get a 1.3x multiplier.                                                                                     |
+| `full_content`          | bool            | no       | Default true; false truncates content to 200 chars.                                                                                |
+| `tags`                  | array           | no       | Filter by `properties.tags`.                                                                                                       |
+| `tag_mode`              | string          | no       | `any` (default, OR) or `all` (AND).                                                                                                |
+| `prefer_tags`           | array           | no       | Memories with any of these tags rank first; others fill the rest.                                                                  |
+| `namespace`             | string          | no       | Exact-match read scope; absent uses the caller's visible namespace set.                                                            |
+| `label`                 | string          | no       | Caller tag stored on the `RecallExecuted` event; see below.                                                                        |
+| `fields`                | array of string | no       | Nonempty selection of row fields. Omission or null keeps ordinary rows.                                                            |
 
 `fields` selects from the [closed recall field list](../../crates/khive-pack-memory/docs/api/recall-pipeline.md#row-projection-and-presentation).
 Projection preserves actual row diagnostics `degraded`, `degraded_reason` and
@@ -1869,10 +1903,17 @@ the serving profile's posteriors project to, divided by its composite under the 
 stage did not run; the text and vector searches run concurrently, so the stages do
 not add up), `retrieval_rounds`, and `rounds[]` with each round's
 `candidate_limit`, `text_hits`, `vector_hits`, `hydrated` and `eligible` counts
-and stage times. An array response becomes `{results, timings}`; an object
-response keeps its fields and gains `timings`. `hidden_incoming_us` measures the
+and stage times. An array response becomes `{results, timings, limit_truncated}`.
+An object response keeps its fields and gains `timings`. `hidden_incoming_us` measures the
 post-ranking hidden incoming count, including graph access and the awaited query;
 it is `null` when the step is skipped and remains numeric when the count is zero.
+
+Every successful object response carries `limit_truncated`, including the empty
+budget-capped or degraded response, the verbose multi-model response, and the
+timings response. `include_result_status=true` wraps a bare list (including an
+empty one) as `{results, limit_truncated}`. The flag says whether the count limit
+removed an eligible ID from the bounded ranked set examined. It is computed
+before the response budget trims results. A bare list carries no count-limit flag.
 
 ```
 request(ops="memory.recall(query=\"ADR-016 DSL grammar\", limit=5, min_score=0.3)")

@@ -726,3 +726,311 @@ async fn query_comma_patterns_refuse_unsupported_shapes_and_preserve_single_path
     );
     assert_preserved(&runtime, &registry, &before, &history).await;
 }
+
+fn enter_tuple_limit_fixture(test: &str, limit: &str) -> bool {
+    const MARKER: &str = "KHIVE_GQL_TUPLE_LIMIT_TEST_FIXTURE";
+    if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(test)) {
+        return true;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(MARKER, test)
+        .env("KHIVE_GQL_MATCH_TUPLE_LIMIT", limit)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    false
+}
+
+fn assert_tuple_refusal(error: RuntimeError, cap: &str, witness: &str) {
+    let RuntimeError::Khive(error) = error else {
+        panic!("expected a typed tuple-limit refusal, got {error:?}");
+    };
+    let error = serde_json::to_value(error).unwrap();
+    assert_eq!(error["kind"], "invalid_input");
+    assert_eq!(error["details"]["reason"], "gql_match_tuple_limit");
+    assert_eq!(error["details"]["cap"], cap);
+    assert_eq!(error["details"]["observed_at_least"], witness);
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("binding tuples"));
+    assert!(error.get("rows").is_none());
+    assert!(error.get("next_offset").is_none());
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn tuple_limit_counts_binding_occurrences_before_query_result_shaping() {
+    let test = "tuple_limit_counts_binding_occurrences_before_query_result_shaping";
+    if !enter_tuple_limit_fixture(test, "2") {
+        return;
+    }
+    let runtime = runtime();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let registry = registry(&runtime, false);
+    let center = entity(&runtime, &token, "tuple hub").await;
+    let anchor = entity(&runtime, &token, "tuple anchor").await;
+    link(
+        &runtime,
+        &token,
+        center.id,
+        anchor.id,
+        EdgeRelation::Extends,
+        json!({}),
+    )
+    .await;
+
+    for name in ["bravo", "alpha"] {
+        let target = entity(&runtime, &token, name).await;
+        link(
+            &runtime,
+            &token,
+            center.id,
+            target.id,
+            EdgeRelation::VariantOf,
+            json!({}),
+        )
+        .await;
+    }
+    let prefix = format!(
+        "MATCH (a:concept)-[:extends]->(b:concept), (a)-[:variant_of]->(c:concept) WHERE a.id = '{}'",
+        center.id,
+    );
+    let ordered = format!("{prefix} RETURN c.name ORDER BY c.name");
+
+    let ast = khive_query::parse_auto(&ordered).unwrap();
+    let (page_sql, probe_sql) = khive_query::compile_with_mailbox_and_match_tuple_probe(
+        &ast,
+        &khive_query::CompileOptions {
+            scopes: vec!["local".into()],
+            max_limit: 1,
+        },
+        &khive_query::QueryMailboxScope {
+            actor_id: "anon".into(),
+            legacy_local: true,
+        },
+        3,
+    )
+    .unwrap();
+    let probe_sql = probe_sql.unwrap();
+    for (sql, params, sorts) in [
+        (page_sql.sql, page_sql.params, true),
+        (probe_sql.sql, probe_sql.params, false),
+    ] {
+        let bindings = params
+            .into_iter()
+            .map(|value| match value {
+                khive_query::QueryValue::Integer(value) => SqlValue::Integer(value),
+                khive_query::QueryValue::Text(value) => SqlValue::Text(value),
+                other => panic!("unexpected tuple fixture bind {other:?}"),
+            })
+            .collect();
+        let plan = stored_rows(&runtime, &format!("EXPLAIN QUERY PLAN {sql}"), bindings).await;
+        assert_eq!(
+            plan.iter()
+                .any(|row| row.text("detail").unwrap().contains("ORDER BY")),
+            sorts,
+            "{plan:?}",
+        );
+    }
+    assert_page(
+        &query(&registry, &ordered, 1).await,
+        &[json!({"c_name":"alpha"})],
+        0,
+        1,
+        true,
+    );
+    assert_page(
+        &query(&registry, &format!("{ordered} SKIP 1"), 1).await,
+        &[json!({"c_name":"bravo"})],
+        1,
+        1,
+        false,
+    );
+    let bag = query(&registry, &format!("{prefix} RETURN a.name"), 3).await;
+    assert_eq!(
+        bag["rows"],
+        json!([{"a_name":"tuple hub"},{"a_name":"tuple hub"}])
+    );
+    let distinct = query(&registry, &format!("{prefix} RETURN DISTINCT a.name"), 3).await;
+    assert_eq!(distinct["rows"], json!([{"a_name":"tuple hub"}]));
+    let grouped = query(&registry, &format!("{prefix} RETURN a.name, count(c)"), 3).await;
+    assert_eq!(grouped["rows"], json!([{"a_name":"tuple hub","count_c":2}]));
+
+    let extra = entity(&runtime, &token, "charlie").await;
+    link(
+        &runtime,
+        &token,
+        center.id,
+        extra.id,
+        EdgeRelation::VariantOf,
+        json!({}),
+    )
+    .await;
+    for (source, page_size) in [
+        (ordered.clone(), 10),
+        (format!("{ordered} SKIP 100 LIMIT 1"), 1),
+        (format!("{ordered} LIMIT 0"), 1),
+        (format!("{prefix} RETURN DISTINCT a.name LIMIT 1"), 1),
+        (format!("{prefix} RETURN a.name, count(c) LIMIT 1"), 1),
+    ] {
+        let error = registry
+            .dispatch("query", json!({"query": source, "page_size": page_size}))
+            .await
+            .unwrap_err();
+        assert_tuple_refusal(error, "2", "3");
+    }
+
+    let single = query(&registry, "MATCH (a:concept) RETURN a.id", 1).await;
+    assert_eq!(single["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(single["next_offset"], 1);
+    let sparql = query(&registry, "SELECT ?a ?c WHERE { ?a :variant_of ?c . }", 1).await;
+    assert_eq!(sparql["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(sparql["has_more"], true);
+    assert!(sparql.get("next_offset").is_none());
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn tuple_limit_counts_only_visible_where_matching_occurrences() {
+    let test = "tuple_limit_counts_only_visible_where_matching_occurrences";
+    if !enter_tuple_limit_fixture(test, "1") {
+        return;
+    }
+    let runtime = runtime();
+    let local = runtime.authorize(Namespace::local()).unwrap();
+    let foreign = runtime
+        .authorize(Namespace::parse("tuple-foreign").unwrap())
+        .unwrap();
+    let registry = registry(&runtime, true);
+    let center = observation(&runtime, &local).await;
+    let blocker = runtime
+        .create_note(
+            &local,
+            "observation",
+            Some("tuple absence blocker"),
+            "Fixture for correlated absence",
+            None,
+            None,
+            vec![],
+        )
+        .await
+        .unwrap()
+        .id;
+    let anchor = inbound_message(
+        &runtime,
+        &registry,
+        &local,
+        "reader",
+        "tuple-anchor",
+        "Anchor",
+    )
+    .await;
+    link(
+        &runtime,
+        &local,
+        anchor,
+        center,
+        EdgeRelation::Supports,
+        json!({"branch":"anchor"}),
+    )
+    .await;
+    let mut first = None;
+    for (name, actor, branch, scope) in [
+        ("visible", "reader", "include", &local),
+        ("other-mailbox", "other", "include", &local),
+        ("deleted", "reader", "include", &local),
+        ("namespace", "reader", "include", &foreign),
+        ("where-filtered", "reader", "exclude", &local),
+        ("absence-filtered", "reader", "include", &local),
+    ] {
+        let message = inbound_message(
+            &runtime,
+            &registry,
+            &local,
+            actor,
+            &format!("tuple-{name}"),
+            name,
+        )
+        .await;
+        let edge = link(
+            &runtime,
+            scope,
+            message,
+            center,
+            EdgeRelation::Supports,
+            json!({"branch":branch}),
+        )
+        .await;
+        match name {
+            "visible" => first = Some(message),
+            "deleted" => {
+                assert!(runtime
+                    .delete_edge(&local, edge.id.into(), false)
+                    .await
+                    .unwrap());
+            }
+            "absence-filtered" => {
+                link(
+                    &runtime,
+                    &local,
+                    message,
+                    blocker,
+                    EdgeRelation::Supports,
+                    json!({}),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+    let source = format!(
+        "MATCH (anchor:message)-[:supports]->(a:observation), (m:message)-[f:supports]->(a) \
+         WHERE anchor.id = '{anchor}' AND f.metadata.branch = 'include' \
+         AND NOT EXISTS {{ (m)-[:supports]->(o:observation {{name:'tuple absence blocker'}}) }} \
+         RETURN m.id ORDER BY m.id",
+    );
+    let page = query_as(&registry, "reader", &source, 1).await;
+    assert_page(
+        &page,
+        &[json!({"m_id":first.unwrap().to_string()})],
+        0,
+        1,
+        false,
+    );
+
+    let extra = inbound_message(
+        &runtime,
+        &registry,
+        &local,
+        "reader",
+        "tuple-extra",
+        "Extra candidate",
+    )
+    .await;
+    link(
+        &runtime,
+        &local,
+        extra,
+        center,
+        EdgeRelation::Supports,
+        json!({"branch":"include"}),
+    )
+    .await;
+    let error = registry
+        .dispatch_as(
+            "query",
+            json!({"query": source, "page_size": 1}),
+            VerifiedActor::new("reader").unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_tuple_refusal(error, "1", "2");
+}

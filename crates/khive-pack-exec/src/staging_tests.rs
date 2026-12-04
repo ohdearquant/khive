@@ -54,15 +54,15 @@ async fn assert_budget_refusal(f: &Fixture, error: &RuntimeError, code: &str) ->
 }
 
 /// A staged copy that matches the stored digest, made by a clone or by a
-/// byte copy, still ends in the interim refusal, and its staging directory
-/// is removed.
+/// byte copy, goes on to the tree, and its staging directory is removed
+/// with the tree load's refusal.
 #[tokio::test]
-async fn a_matching_clone_or_byte_copy_ends_in_the_interim_refusal() {
+async fn a_matching_clone_or_byte_copy_goes_on_to_the_tree() {
     for clones in [true, false] {
         let f = granted(on()).await;
         f.staging.clones_unavailable.store(!clones, SeqCst);
         let error = f.refused(Some(AGENT), AGENT).await;
-        f.assert_interim(&error, AGENT).await;
+        f.assert_reaches_tree(&error, AGENT, 1).await;
         let made = f.staging.branches.lock().unwrap().clone();
         let expected = if clones && cfg!(target_os = "macos") {
             "clone"
@@ -107,9 +107,7 @@ async fn changed_bytes_are_refused_naming_both_digests() {
 
     std::fs::write(&f.binary, CONTENT).unwrap();
     let error = f.refused(Some(AGENT), AGENT).await;
-    assert!(error.to_string().contains(INTERIM), "{error}");
-    assert_eq!(f.digests.load(SeqCst), 2);
-    f.assert_root_empty();
+    f.assert_reaches_tree(&error, AGENT, 2).await;
 }
 
 /// A source over the byte budget is refused `binary_digest_byte_limit`: a
@@ -157,9 +155,10 @@ async fn a_source_extended_during_the_copy_is_refused_at_the_budget() {
 }
 
 /// The points the work can be held at, with clones available or not.
-const HELD: [(Point, bool); 9] = [
+const HELD: [(Point, bool); 10] = [
     (Point::Open, true),
     (Point::Clone, true),
+    (Point::CloneDone, true),
     (Point::CopyRead, false),
     (Point::FinalStagedRead, false),
     (Point::FinalStagedRead, true),
@@ -169,12 +168,19 @@ const HELD: [(Point, bool); 9] = [
     (Point::Handoff, true),
 ];
 
+/// `HELD` less the points this platform's staging never reaches: a clone is
+/// made on macOS only.
+fn held() -> impl Iterator<Item = (Point, bool)> {
+    HELD.into_iter()
+        .filter(|(point, _)| *point != Point::CloneDone || cfg!(target_os = "macos"))
+}
+
 /// With the work held at any point, the owner refuses at the deadline
 /// without waiting for the worker, and the staging directory goes once the
 /// held worker lets go.
 #[tokio::test]
 async fn the_owner_refuses_at_the_deadline_wherever_the_work_is_held() {
-    for (point, clones) in HELD {
+    for (point, clones) in held() {
         let (f, clock) = on_manual_clock(clones).await;
         let hold = f.staging.hold_at(point);
         let started = std::time::Instant::now();
@@ -208,7 +214,7 @@ async fn the_owner_refuses_at_the_deadline_wherever_the_work_is_held() {
 /// reads the clock before the deadline again once the worker is done.
 #[tokio::test]
 async fn the_worker_refuses_a_step_that_ends_past_the_deadline() {
-    for (point, clones) in HELD {
+    for (point, clones) in held() {
         if point == Point::Handoff {
             continue;
         }
@@ -233,7 +239,7 @@ async fn the_worker_refuses_a_step_that_ends_past_the_deadline() {
 /// A result handed over before the deadline, by a clone or a byte copy, is
 /// admitted only when the owner's own read of the clock is before the
 /// deadline: at the deadline it is refused, a millisecond before it the run
-/// goes on to the interim refusal.
+/// goes on to the tree.
 #[tokio::test]
 async fn a_ready_result_is_admitted_only_before_the_deadline() {
     for (at, admitted, clones) in [
@@ -250,10 +256,83 @@ async fn a_ready_result_is_admitted_only_before_the_deadline() {
             clock.set(at);
         });
         if admitted {
-            f.assert_interim(&error, AGENT).await;
+            f.assert_reaches_tree(&error, AGENT, 1).await;
         } else {
             assert_budget_refusal(&f, &error, TIME_LIMIT).await;
         }
+    }
+}
+
+/// The copy-then-digest case, in each staging branch. The open is delayed
+/// and completes before the deadline set before it; the copy, a byte copy or
+/// a clone in its place, finishes before that deadline; the digest of the
+/// staged copy would end past it by less than the copy took, so inside a
+/// deadline restarted after the open or after the copy, or one that carries
+/// the time left before the copy past its end. With the budget clock held at
+/// the deadline set before the open, and the staged digest still held, the
+/// run is refused before any further advance; the clock then moves to the
+/// planned release and the digest completes.
+#[tokio::test]
+async fn a_digest_crossing_the_deadline_set_before_the_open_is_refused() {
+    const OPENED: Duration = Duration::from_secs(2);
+    const COPIED: Duration = Duration::from_secs(5);
+    // Past the deadline by one second, less than the three the copy took.
+    const RELEASED: Duration = Duration::from_secs(11);
+    let branches: &[bool] = if cfg!(target_os = "macos") {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &clones in branches {
+        let (f, clock) = on_manual_clock(clones).await;
+        let open = f.staging.hold_at(Point::Open);
+        let copy = f.staging.hold_at(if clones {
+            Point::CloneDone
+        } else {
+            Point::CopyRead
+        });
+        let digest = f.staging.hold_at(Point::FinalStagedRead);
+        let drive = async {
+            entered(&open).await;
+            clock.set(OPENED);
+            open.release();
+            entered(&copy).await;
+            clock.set(COPIED);
+            copy.release();
+            entered(&digest).await;
+            clock.set(DEADLINE);
+        };
+        let (error, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(f.refused(Some(AGENT), AGENT), drive)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("clones {clones}: no refusal with the clock at the deadline set before the open")
+        });
+        assert_eq!(
+            clock.now(),
+            DEADLINE,
+            "clones {clones}: refused before any advance"
+        );
+        assert_eq!(
+            f.staging.workers_finished.load(SeqCst),
+            0,
+            "clones {clones}: refused while the staged digest is held"
+        );
+        clock.set(RELEASED);
+        digest.release();
+        let detail = assert_budget_refusal(&f, &error, TIME_LIMIT).await;
+        assert_eq!(detail["time_cap_ms"], 10_000, "clones {clones}: {detail}");
+        assert!(
+            detail["elapsed_ms"].as_u64().unwrap() >= 10_000,
+            "clones {clones}: {detail}"
+        );
+        assert!(
+            detail.get("executable_digest").is_none(),
+            "clones {clones}: no digest: {detail}"
+        );
+        let made = f.staging.branches.lock().unwrap().clone();
+        assert_eq!(made, [if clones { "clone" } else { "copy" }]);
     }
 }
 
@@ -291,6 +370,28 @@ fn only_a_plain_path_on_the_root_snapshot_runs_in_place() {
     }
 }
 
+/// On the Data volume: the directory that holds every home directory, and
+/// `/usr/local` where the host has it, do not run in place. Each exists and
+/// is no link, so only the mount check can refuse it. Inside an exec run
+/// `/Users` is unreadable, so the hosted macOS job is its acceptance.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_path_on_the_data_volume_does_not_run_in_place() {
+    use super::super::staging::on_root_snapshot;
+    let mut data_volume = vec!["/Users"];
+    if Path::new("/usr/local").exists() {
+        data_volume.push("/usr/local");
+    } else {
+        eprintln!("no /usr/local on this host");
+    }
+    for path in data_volume {
+        let metadata =
+            std::fs::symlink_metadata(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert!(!metadata.file_type().is_symlink(), "{path} is a link");
+        assert!(!on_root_snapshot(path), "{path:?}");
+    }
+}
+
 /// A file on the root snapshot is digested at its path and no staging
 /// directory is made; a symbolic link to it from outside the snapshot is
 /// staged from the file it resolves to.
@@ -308,12 +409,9 @@ async fn a_file_on_the_root_snapshot_is_digested_in_place() {
         .await;
     f.grant(AGENT).await;
     let error = f.refused(Some(AGENT), AGENT).await;
-    assert!(error.to_string().contains(INTERIM), "{error}");
-    let (_, detail) = refusal_of(&error);
-    assert_eq!(detail["executable"], "/usr/bin/true", "{detail}");
-    assert_eq!(detail["executable_digest"], pinned, "{detail}");
+    assert!(error.to_string().contains("tree:"), "matched: {error}");
     assert_eq!(*f.staging.branches.lock().unwrap(), ["in_place"]);
-    assert!(!f.root.exists(), "no staging directory: {detail}");
+    assert!(!f.root.exists(), "no staging directory: {error}");
 
     let f = Fixture::new(on());
     let link = f.root.with_file_name("true-link");
@@ -323,15 +421,8 @@ async fn a_file_on_the_root_snapshot_is_digested_in_place() {
         .await;
     f.grant(AGENT).await;
     let error = f.refused(Some(AGENT), AGENT).await;
-    assert!(error.to_string().contains(INTERIM), "{error}");
-    let (_, detail) = refusal_of(&error);
-    assert!(
-        detail["executable"]
-            .as_str()
-            .is_some_and(|path| path.ends_with(".stage/executable")),
-        "{detail}"
-    );
-    assert_eq!(detail["executable_digest"], pinned, "{detail}");
+    assert!(error.to_string().contains("tree:"), "matched: {error}");
     assert_eq!(*f.staging.branches.lock().unwrap(), ["copy"]);
+    assert!(f.root.is_dir(), "the link was staged under the exec root");
     f.assert_root_empty();
 }

@@ -150,6 +150,34 @@ fn agent(v: Value) -> Value {
     present(v, PresentationMode::Agent, NOW)
 }
 
+#[test]
+fn gtd_pagination_preserves_only_the_required_terminal_root_fields() {
+    let bare = json!({"items":[],"has_more":false,"next_offset":null});
+    assert_eq!(agent(bare.clone()), json!({"has_more":false}));
+    assert_eq!(
+        present_with_policy(
+            bare.clone(),
+            PresentationMode::Agent,
+            NOW,
+            VerbPresentationPolicy::GtdTaskPage
+        ),
+        bare
+    );
+    let nested = json!({
+        "items":[{"title":"task","items":[],"next_offset":null}],
+        "has_more":false,"next_offset":null,"other_list":[]
+    });
+    assert_eq!(
+        present_with_policy(
+            nested,
+            PresentationMode::Agent,
+            NOW,
+            VerbPresentationPolicy::GtdTaskPage
+        ),
+        json!({"items":[{"title":"task"}],"has_more":false,"next_offset":null})
+    );
+}
+
 include!("presentation_tests/agent_properties_and_empty_value_tests.rs");
 
 include!("presentation_tests/heartbeat_null_and_ranking_display_tests.rs");

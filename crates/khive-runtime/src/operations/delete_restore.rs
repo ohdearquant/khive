@@ -14,17 +14,26 @@ use khive_types::{EventKind, SubstrateKind};
 use crate::atomic_plan::{
     AffectedRowGuard, DeletePlan, PlanStatement, PostCommitEffect, UpdatePlan,
 };
-use crate::atomic_runner::{run_atomic_unit, AtomicOpFailure, AtomicOpPlan, AtomicRunOutcome};
+use crate::atomic_runner::{
+    apply_plan, run_atomic_unit, run_prepared_atomic_unit, AtomicOpFailure, AtomicOpPlan,
+    AtomicRunOutcome, EntityRestoreKeyConflict, PreparedAtomicError, PreparedAtomicOp,
+    PreparedAtomicOutcome,
+};
 use crate::curation::entity_fts_document;
+use crate::entity_write::read_released_keys;
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::runtime::{KhiveRuntime, NamespaceToken};
 
+use super::entity_keys::{exhausted_entity_restore, restore_entity_key_conflict};
 #[cfg(any(test, feature = "fault-injection"))]
 use super::{consume_fault, FTS_FAIL_NS, ROLLBACK_CLEANUP_FAIL_NS};
 use super::{
     legacy_post_commit_result, live_merged_entity_refused, merge_tombstone_restore_refused,
     record_post_commit_degradation, restore_reindex_failed, PostCommitDegradation,
 };
+
+/// Total direct restore attempts, including the initial claim.
+const ENTITY_KEY_RESTORE_ATTEMPTS: usize = 3;
 
 impl KhiveRuntime {
     /// Hard-delete a single graph node (entity, note, or edge-as-node row) AND purge its
@@ -172,43 +181,90 @@ impl KhiveRuntime {
         if entity.deleted_at.is_none() {
             return Ok(Some((entity, false)));
         }
-        // ADR-221 section 1: restore takes back every key the delete
-        // released, or none. The restoring UPDATE's trigger reclaims them, and
-        // the held-key index aborts it when one is taken; this read names the
-        // taken keys before any write.
-        self.refuse_restore_over_taken_keys(token, id, disclose)
-            .await?;
         let (restored, plan) =
-            Self::prepare_entity_restore_plan(entity, Utc::now().timestamp_micros())?;
+            Self::prepare_entity_restore_plan(entity.clone(), Utc::now().timestamp_micros())?;
         let plan = AtomicOpPlan::Update(Box::new(plan));
-        match run_atomic_unit(self.sql().as_ref(), vec![plan]).await {
-            Ok(AtomicRunOutcome::Committed { .. }) => {
-                // Embeddings are rebuilt after the commit; the row and its
-                // text index are already live, so a failure here names that.
-                #[cfg(any(test, feature = "fault-injection"))]
-                if consume_fault(&FTS_FAIL_NS, &restored.namespace) {
-                    return Err(restore_reindex_failed(
-                        "entity",
-                        id,
-                        RuntimeError::Internal("injected FTS failure".to_string()),
-                    ));
+        let mut last_taken = Vec::new();
+        for attempt in 1..=ENTITY_KEY_RESTORE_ATTEMPTS {
+            match self
+                .restore_entity_attempt(entity.clone(), plan.clone())
+                .await?
+            {
+                PreparedAtomicOutcome::Committed { .. } => {
+                    // Embeddings are rebuilt after the commit; the row and its
+                    // text index are already live, so a failure here names that.
+                    #[cfg(any(test, feature = "fault-injection"))]
+                    if consume_fault(&FTS_FAIL_NS, &restored.namespace) {
+                        return Err(restore_reindex_failed(
+                            "entity",
+                            id,
+                            RuntimeError::Internal("injected FTS failure".to_string()),
+                        ));
+                    }
+                    self.reindex_entity(token, &restored)
+                        .await
+                        .map_err(|e| restore_reindex_failed("entity", id, e))?;
+                    return Ok(Some((restored, true)));
                 }
-                self.reindex_entity(token, &restored)
-                    .await
-                    .map_err(|e| restore_reindex_failed("entity", id, e))?;
-                Ok(Some((restored, true)))
+                PreparedAtomicOutcome::RolledBack(AtomicOpFailure::RestoreKeyConflict(
+                    conflict,
+                )) => {
+                    // Only the final settled writer's witness proves a conflict
+                    // at exhaustion, even if it has already been released.
+                    if attempt == ENTITY_KEY_RESTORE_ATTEMPTS {
+                        last_taken = conflict.taken_keys;
+                        break;
+                    }
+                    let mut reader = self.sql().reader().await?;
+                    let taken = read_released_keys(reader.as_mut(), &entity)
+                        .await?
+                        .map_or_else(Vec::new, |keys| keys.taken);
+                    if !taken.is_empty() {
+                        return Err(restore_entity_key_conflict(id, &taken, disclose, None));
+                    }
+                }
+                PreparedAtomicOutcome::RolledBack(failure) => {
+                    return Err(RuntimeError::Internal(format!(
+                        "entity restore rolled back: {failure:?}"
+                    )));
+                }
             }
-            Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
-                // A key taken between the read above and the UPDATE aborts
-                // the restore inside the transaction; name it the same way.
-                self.refuse_restore_over_taken_keys(token, id, disclose)
-                    .await?;
-                Err(RuntimeError::Internal(format!(
-                    "entity restore rolled back: {failure:?}"
-                )))
-            }
-            Err(error) => Err(RuntimeError::Storage(error.0)),
         }
+        Err(exhausted_entity_restore(id, &last_taken, disclose))
+    }
+
+    async fn restore_entity_attempt(
+        &self,
+        entity: Entity,
+        plan: AtomicOpPlan,
+    ) -> RuntimeResult<PreparedAtomicOutcome<(), AtomicOpFailure>> {
+        let op: PreparedAtomicOp<(), AtomicOpFailure> = Box::new(move |writer| {
+            Box::pin(async move {
+                let refused = |failure| PreparedAtomicError::Refused {
+                    failure,
+                    message: "entity restore refused in writer transaction".into(),
+                };
+                let Some(keys) = read_released_keys(writer, &entity).await? else {
+                    return Err(refused(AtomicOpFailure::SqlError {
+                        statement_label: Some("entity-restore".into()),
+                        message: "entity restore keys no longer match the tombstone".into(),
+                    }));
+                };
+                if !keys.taken.is_empty() {
+                    return Err(refused(AtomicOpFailure::RestoreKeyConflict(
+                        EntityRestoreKeyConflict {
+                            target_id: entity.id,
+                            taken_keys: keys.taken,
+                        },
+                    )));
+                }
+                apply_plan(writer, &plan, false).await.map_err(refused)?;
+                Ok(((), Vec::new()))
+            })
+        });
+        run_prepared_atomic_unit(self.sql().as_ref(), op)
+            .await
+            .map_err(RuntimeError::Storage)
     }
 
     pub(crate) fn project_entity_restore(entity: &mut Entity, now: i64) -> RuntimeResult<()> {
