@@ -149,3 +149,39 @@ async fn full_and_short_sources_keep_annotation_targets_for_both_parameter_names
         }
     }
 }
+
+#[tokio::test]
+async fn replay_reports_the_annotation_edge_to_a_source_in_another_namespace() {
+    let (registry, source, _) = fixture().await;
+    let args = json!({
+        "content": "Replayed sourced memory",
+        "memory_type": "semantic",
+        "source_id": source,
+        "idempotency_key": "replay-source-in-another-namespace",
+    });
+    let first = registry
+        .dispatch("memory.remember", args.clone())
+        .await
+        .unwrap();
+    let memory = registry
+        .dispatch("get", json!({"id": first["id"]}))
+        .await
+        .unwrap();
+    let target = registry
+        .dispatch("get", json!({"id": source}))
+        .await
+        .unwrap();
+    assert!(memory["namespace"].is_string() && target["namespace"].is_string());
+    assert_ne!(
+        memory["namespace"], target["namespace"],
+        "the memory and its source are held in different namespaces"
+    );
+    assert!(first["edge_id"].is_string(), "first write reports its edge");
+    let replay = registry.dispatch("memory.remember", args).await.unwrap();
+    assert_eq!(replay["replayed"], json!(true));
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(
+        replay["edge_id"], first["edge_id"],
+        "a replay reports the edge to a source in another namespace"
+    );
+}
