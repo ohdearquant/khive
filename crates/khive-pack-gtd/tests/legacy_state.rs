@@ -129,7 +129,7 @@ async fn legacy_state_refusal_preserves_history_on_canonical_and_atomic_prepare_
         &token,
         &id,
         "cancelled",
-        None,
+        khive_pack_gtd::handlers::TransitionEdit::default(),
         khive_pack_gtd::handlers::DependencyOptions::default(),
     )
     .await

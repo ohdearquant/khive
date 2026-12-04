@@ -33,10 +33,20 @@ changes to filters, identity or authorized scope can invalidate a cursor.
 
 Each event includes its canonical `id`, kind, actor, namespace, verb, outcome, original
 payload, metadata and microsecond RFC3339 `created_at`. The event's `id` is distinct
-from any ID inside its payload. Current and historical GTD event-plane audit rows
-lack task ID and prior/new task status. These fields remain absent; the reader does
-not infer them from the current task or join lifecycle records. Future typed GTD
-success-audit enrichment is separate work, not a prerequisite for this reader.
+from any ID inside its payload. Committed GTD write rows carry
+`payload.gtd_write` with the resolved `task_id`, the recorded actor when known,
+and the facts observed by the task writer. An assignment carries an initial
+`to_status`, a real lifecycle change carries both status fields, and an atomic
+member carries its batch event ID and operation index. The reader preserves
+historical gaps. The generic request audit may link to the committed core
+event or name a confirmed no-lifecycle-change outcome. Uncertain writer
+settlement records `settlement_unknown` with no status pair. A committed event
+in another namespace contributes only a withheld count to the local
+diagnostic.
+
+If the GTD and Brain packs use different stores, the response sets
+`scope.gtd_write_coverage` to `uncovered_separate_gtd_store`. The page still
+reports the authorized Brain store window.
 
 The response declares `consistency: "live_ordered_window"`. Pages are independent
 live reads, not a snapshot. They order by stored microsecond time and physical ID

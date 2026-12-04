@@ -239,3 +239,114 @@ fn config_id_matches_for_tilde_and_equivalent_absolute_db_override() {
     }
     outcome.expect("test body panicked");
 }
+
+#[tokio::test]
+#[serial]
+#[serial_test::serial(config_ledger)]
+async fn gtd_and_brain_separate_files_report_uncovered_gtd_events() {
+    use khive_runtime::PackConfig;
+    use khive_storage::{EventFilter, PageRequest};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let backends = ["main", "tasks"]
+        .into_iter()
+        .map(|name| BackendConfig {
+            name: name.into(),
+            kind: BackendKind::Sqlite,
+            path: Some(dir.path().join(format!("{name}.db"))),
+            cache_mb: None,
+            journal_mode: None,
+            wal_ceiling_bytes: None,
+            disk_reserve_bytes: None,
+            disk_guard_deadline_ms: None,
+            served_kinds: None,
+            read_only: false,
+        })
+        .collect();
+    let topology = KhiveConfig {
+        backends,
+        packs: [(
+            "gtd".into(),
+            PackConfig {
+                backend: "tasks".into(),
+                verbs_disabled: Vec::new(),
+                no_embed: true,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let mut config = base_runtime_config_for_multi_backend();
+    config.packs = vec!["kg".into(), "gtd".into(), "brain".into()];
+    config.actor_id = Some("placement-fixture".into());
+    let served = build_registry_for_multi_backend(config, &topology, None)
+        .await
+        .unwrap();
+
+    let assigned = served
+        .registry
+        .dispatch(
+            "gtd.assign",
+            json!({
+                "title":"only in the GTD database", "status":"inbox",
+            }),
+        )
+        .await
+        .unwrap();
+    let task_id = assigned["full_id"].as_str().unwrap().parse().unwrap();
+    let gtd = &served.per_pack_runtimes["gtd"];
+    let gtd_events = gtd
+        .backend()
+        .events()
+        .unwrap()
+        .query_events(
+            EventFilter::default(),
+            PageRequest {
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(gtd_events
+        .items
+        .iter()
+        .any(|row| row.target_id == Some(task_id)
+            && row.payload["gtd_write"]["kind"] == "assignment"));
+
+    let page = served
+        .registry
+        .dispatch(
+            "brain.event_page",
+            json!({
+                "since":"2020-01-01T00:00:00Z",
+            }),
+        )
+        .await
+        .unwrap();
+    let counts = served
+        .registry
+        .dispatch(
+            "brain.event_counts",
+            json!({
+                "since":"2020-01-01T00:00:00Z", "group_by":["from_status","to_status","actor"],
+            }),
+        )
+        .await
+        .unwrap();
+    for read in [&page, &counts] {
+        assert_eq!(
+            read["scope"]["gtd_write_coverage"],
+            "uncovered_separate_gtd_store",
+        );
+        assert!(!read.to_string().contains("tasks.db"));
+    }
+    assert!(page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["payload"].get("gtd_write").is_none()));
+    assert_eq!(counts["counts_by_transition_and_actor"], json!([]));
+}

@@ -88,7 +88,7 @@ async fn canonical_transition_refuses_stale_decision_snapshot() {
         &token,
         &task.id.as_hyphenated().to_string(),
         "next",
-        None,
+        TransitionEdit::default(),
         DependencyOptions::default(),
     )
     .await
@@ -108,7 +108,16 @@ async fn canonical_transition_refuses_stale_decision_snapshot() {
 
     let concurrent_revision = install_concurrent_mirrored_update(&runtime, &token, &snapshot).await;
     let affected = atomic_gtd_transition(
-        &runtime, &snapshot, &current, &target, &props, updated_at, None,
+        &runtime,
+        &token,
+        &snapshot,
+        GtdWrite::Transition {
+            from_status: current,
+            to_status: target,
+        },
+        &props,
+        updated_at,
+        None,
     )
     .await
     .expect("execute guarded transition");
@@ -124,7 +133,7 @@ async fn canonical_transition_guard_closes_soft_delete_without_revision_change()
         &token,
         &task.id.as_hyphenated().to_string(),
         "next",
-        None,
+        TransitionEdit::default(),
         DependencyOptions::default(),
     )
     .await
@@ -161,7 +170,16 @@ async fn canonical_transition_guard_closes_soft_delete_without_revision_change()
     assert!(tombstone.deleted_at.is_some());
 
     let affected = atomic_gtd_transition(
-        &runtime, &snapshot, &current, &target, &props, updated_at, None,
+        &runtime,
+        &token,
+        &snapshot,
+        GtdWrite::Transition {
+            from_status: current,
+            to_status: target,
+        },
+        &props,
+        updated_at,
+        None,
     )
     .await
     .expect("execute guarded transition");
@@ -187,9 +205,12 @@ async fn canonical_complete_refuses_stale_decision_snapshot() {
         install_concurrent_mirrored_update(&runtime, &token, &decision.note).await;
     let affected = atomic_gtd_transition(
         &runtime,
+        &token,
         &decision.note,
-        &decision.current,
-        decision.target,
+        GtdWrite::Completion {
+            from_status: decision.current,
+            to_status: decision.target.into(),
+        },
         &decision.props,
         decision.updated_at,
         None,
@@ -213,7 +234,7 @@ async fn lost_duplicate_partner_conflict_names_both_causes() {
         &token,
         &task.id.as_hyphenated().to_string(),
         "cancelled",
-        None,
+        TransitionEdit::default(),
         DependencyOptions::default(),
         Some(&kept.id.as_hyphenated().to_string()),
         None,
@@ -237,7 +258,16 @@ async fn lost_duplicate_partner_conflict_names_both_causes() {
         .expect("soft delete partner"));
 
     let affected = atomic_gtd_transition(
-        &runtime, &snapshot, &current, &target, &props, updated_at, partner,
+        &runtime,
+        &token,
+        &snapshot,
+        GtdWrite::Transition {
+            from_status: current.clone(),
+            to_status: target,
+        },
+        &props,
+        updated_at,
+        partner,
     )
     .await
     .expect("execute guarded transition");

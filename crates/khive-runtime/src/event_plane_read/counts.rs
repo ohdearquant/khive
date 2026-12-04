@@ -254,6 +254,9 @@ impl KhiveRuntime {
                 "other_namespaces": scope_other,
             },
         });
+        if self.gtd_event_coverage_gap {
+            result["scope"]["gtd_write_coverage"] = json!(crate::gtd_audit::GTD_COVERAGE_GAP);
+        }
         result[truncatable_total_key("total", truncated)] = json!(total);
         counts.add_to_result(&mut result, truncated);
         if let Some(serve_ledger) = serve_ledger {

@@ -129,6 +129,17 @@ async fn memory_recall_full_id_chains_to_feedback_in_agent_mode() -> anyhow::Res
     Ok(())
 }
 
+#[tokio::test]
+async fn empty_session_list_keeps_its_array_in_agent_and_verbose() -> anyhow::Result<()> {
+    let client = connect_full().await?;
+    let op = r#"session.list(provider="empty-session-list-fixture", limit=1)"#;
+    let expected =
+        json!({"ok": true, "count": 0, "total": 0, "limit": 1, "offset": 0, "sessions": []});
+    assert_eq!(agent_one(&client, op).await?, expected);
+    assert_eq!(ok_one(&client, op).await?, expected);
+    Ok(())
+}
+
 /// #1762: session summaries keep a canonical cross-request handle even though
 /// Agent presentation may compact their display-oriented `id` field.
 #[tokio::test]

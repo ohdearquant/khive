@@ -339,6 +339,41 @@ fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
     );
 }
 
+#[tokio::test]
+async fn default_registry_exposes_nine_gtd_and_183_public_verbs() {
+    let names = RuntimeConfig::built_in_packs();
+    assert_eq!(names.len(), 14);
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        brain_profile: None,
+        packs: names.clone(),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    PackRegistry::register_packs(&names, runtime, &mut builder).unwrap();
+    let registry = builder.build().unwrap();
+    let all = registry
+        .dispatch("verbs", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(all["total"], 183);
+    let gtd = registry
+        .dispatch("verbs", serde_json::json!({"pack":"gtd"}))
+        .await
+        .unwrap();
+    assert_eq!(gtd["total"], 9);
+    assert_eq!(
+        gtd["verbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["verb"] == "gtd.revisit")
+            .count(),
+        1
+    );
+}
+
 fn fixture_param(name: &'static str, param_type: &'static str) -> ParamView {
     ParamView {
         verb: "fresh.lookup",

@@ -57,7 +57,7 @@ To build from a source checkout instead, see [Quick start](#quick-start).
 
 | Capability                  | How                                                                                                                                                      |
 | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **182 verbs, 14 packs**     | KG, GTD, memory, brain, comm, schedule, knowledge, session, tool, exec, git, code, workspace, blob: all load by default                                  |
+| **183 verbs, 14 packs**     | KG, GTD, memory, brain, comm, schedule, knowledge, session, tool, exec, git, code, workspace, blob: all load by default                                  |
 | **Typed entities**          | 9 closed kinds: concept, document, dataset, project, person, org, artifact, service, resource                                                            |
 | **Typed edges**             | 20 closed relations in 10 categories (structure, derivation, provenance, temporal, dependency, impl, lateral, annotation, epistemic, ownership)          |
 | **Typed notes**             | 5 closed kinds: observation, insight, question, decision, reference                                                                                      |
@@ -95,14 +95,14 @@ request(ops="[v1(...), v2(...), v3(...)]")             # parallel batch (max 100
 request(ops="[{\"tool\":\"v1\",\"args\":{...}}, ...]") # equivalent JSON form
 ```
 
-All 14 packs load by default, giving **182 verbs** out of the box (updated from the
+All 14 packs load by default, giving **183 verbs** out of the box (updated from the
 current handler declarations; verify again with `request(ops="verbs()")`
 before editing this table):
 
 | Pack          | Prefix       | Verbs | What it does                                                                                                                                                                                                                                  |
 | ------------- | ------------ | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **kg**        | _(bare)_     | 31    | Entities, edges, notes, graph queries, reference resolution, caller identity, WAL diagnostics                                                                                                                                                 |
-| **gtd**       | `gtd.`       | 8     | Task lifecycle, per-assignee counts, timestamp census, and explicit historical repair                                                                                                                                                         |
+| **gtd**       | `gtd.`       | 9     | Task lifecycle, parked revisit dates, per-assignee counts, timestamp census, and explicit historical repair                                                                                                                                   |
 | **memory**    | `memory.`    | 6     | Salience-weighted remember / decay-ranked recall                                                                                                                                                                                              |
 | **brain**     | `brain.`     | 17    | Bayesian user profiles + feedback loop                                                                                                                                                                                                        |
 | **comm**      | `comm.`      | 20    | Threaded messaging with sender-side internal delivery confirmation, and forum topics with numbered posts                                                                                                                                      |
@@ -172,7 +172,7 @@ records what's connected, in which direction, and why.
                             ↕ VerbRegistry dispatch
 ┌──────────────────────────────────────────────────────────────┐
 │  khive-pack-kg:        KG vocabulary + 31 public verbs        │
-│  khive-pack-gtd:       task lifecycle (8 verbs)               │
+│  khive-pack-gtd:       task lifecycle (9 verbs)               │
 │  khive-pack-memory:    salience + decay recall (6 verbs)      │
 │  khive-pack-brain:     Bayesian profiles (17 verbs)           │
 │  khive-pack-comm:      threaded messaging (20 verbs)          │
@@ -310,7 +310,7 @@ kkernel --version   # confirms the binary and version you just installed
 ```
 
 All 14 packs load by default, a background daemon auto-spawns to keep the runtime warm, and any
-MCP client discovers the `request` tool with the full 182-verb catalog.
+MCP client discovers the `request` tool with the full 183-verb catalog.
 
 ### Usage
 
@@ -419,7 +419,7 @@ Docs: [ohdearquant.github.io/khive](https://ohdearquant.github.io/khive/) (agent
 
 ## Status
 
-182 verbs across 14 packs, 9 entity kinds, 20 edge relations, daemon warm startup
+183 verbs across 14 packs, 9 entity kinds, 20 edge relations, daemon warm startup
 (ADR-049), knowledge search with embedding rerank, Bayesian brain profiles, threaded messaging,
 scheduled verb execution.
 Ready for use with Claude Code and any MCP-compatible agent.

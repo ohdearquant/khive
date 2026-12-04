@@ -17,10 +17,15 @@ async fn pack_metadata_matches_trait_consts() {
     assert!(verbs.contains(&"gtd.census"));
     assert!(verbs.contains(&"gtd.counts"));
     assert!(verbs.contains(&"gtd.repair"));
+    assert!(verbs.contains(&"gtd.revisit"));
     assert!(verbs.contains(&"gtd.next"));
     assert!(verbs.contains(&"gtd.complete"));
     assert!(verbs.contains(&"gtd.tasks"));
     assert!(verbs.contains(&"gtd.transition"));
+    assert_eq!(
+        verbs.iter().filter(|verb| verb.starts_with("gtd.")).count(),
+        9
+    );
 }
 
 #[tokio::test]

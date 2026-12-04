@@ -292,7 +292,7 @@ def main():
             + "\n".join(f"  - {error}" for error in guide_table_errors)
         )
         # Surface-contract tripwire: the default config (no --pack, KHIVE_PACKS
-        # unset) loads 14 production packs and exposes 173 MCP-callable verbs
+        # unset) loads 14 production packs and exposes 174 MCP-callable verbs
         # (count what verbs() returns, not internal dispatch arms). The session
         # pack contributes seven verbs: 4 agent-facing T1 verbs
         # (store/list/resume/export), promoted from internal subhandlers to
@@ -348,8 +348,8 @@ def main():
         # (ADR-040, forum topics amendment).
         # Update this number when the pack set or verb surface changes; a
         # silent drift here is the bug this assertion exists to catch.
-        assert verbs_result["total"] == 182, (
-            f"expected 182 user-facing verbs from the 14 default packs "
+        assert verbs_result["total"] == 183, (
+            f"expected 183 user-facing verbs from the 14 default packs "
             f"(session contributes 4 T1 verbs promoted to Visibility::Verb per "
             f"ADR-083 plus dependency-gated transcript search, stats and vacuum; "
             f"context is the 17th kg-substrate bare verb per ADR-089; "
@@ -379,7 +379,7 @@ def main():
             f"knowledge contributes knowledge.lint; "
             f"kg contributes attach, which records a rendition of a record and "
             f"hydrates the selected roles; "
-            f"gtd contributes gtd.counts; "
+            f"gtd contributes gtd.counts and gtd.revisit; "
             f"memory contributes memory.apply_batch; "
             f"comm.quiet is bounded cooperative background deferral; "
             f"comm.topic_open, comm.post and comm.topic_members write forum topics; "
@@ -389,6 +389,11 @@ def main():
         assert "gtd.repair" in verb_names, (
             f"'gtd.repair' (ADR-019 Amendment 7) must appear in verbs listing: {verb_names}"
         )
+        assert "gtd.revisit" in verb_names, (
+            f"'gtd.revisit' (ADR-019 Amendment 9) must appear in verbs listing: {verb_names}"
+        )
+        gtd_verbs = call_verb(proc, "verbs", {"pack": "gtd"})
+        assert gtd_verbs["total"] == len(gtd_verbs["verbs"]) == 9, gtd_verbs
         assert "gtd.counts" in verb_names, (
             f"'gtd.counts' must appear in verbs listing: {verb_names}"
         )

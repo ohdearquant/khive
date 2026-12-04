@@ -183,7 +183,7 @@ async fn prepared_transition_write_is_fenced_on_the_version_it_read() {
         &token,
         &id.to_string(),
         "next",
-        None,
+        khive_pack_gtd::handlers::TransitionEdit::default(),
         DependencyOptions::default(),
         None,
         None,

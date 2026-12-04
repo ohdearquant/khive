@@ -295,6 +295,8 @@ Amendments whose own status reads accepted, independently of the record's header
 - [ADR-016 Amendment 3](ADR-016-request-dsl.md#amendment-3-2026-11-14-optional-compact-discovery-catalog) (2026-11-14): accepted 2026-11-14 (#6630); optional compact MCP discovery text with an unchanged full default, complete callable names, explicit shortening disclosure, and full help (#6604).
 - [ADR-019 Amendment 3](ADR-019-gtd-pack.md#amendment-3-2026-09-14-additive-task-query-filters-2678) (2026-09-14): accepted 2026-11-14; additive task-query filters (#2678).
 - [ADR-019 Amendment 8](ADR-019-gtd-pack.md#amendment-8-2026-11-13-disclose-task-page-continuation-6549) (2026-11-13): accepted 2026-11-14; disclose incomplete task pages with `tasks` and `has_more`, preserving exhausted-page shapes (#6549).
+- [ADR-019 Amendment 9](ADR-019-gtd-pack.md#amendment-9-2026-11-28-revisit-dates-for-parked-tasks-6697) (2026-11-28): accepted 2026-11-28; guarded revisit dates and due queries for parked tasks (#6697).
+- [ADR-019 Amendment 11](ADR-019-gtd-pack.md#amendment-11-2026-11-28-opt-in-task-page-envelopes-6695) (2026-11-28): accepted 2026-11-28; opt-in task pages with continuation and optional totals (#6695).
 - [ADR-020 amendment: import conflict modes](ADR-020-git-native-kg-implementation.md#amendment-2026-10-19-import-conflict-modes-over-edges-the-update-projection-and-the-force-flag-4766) (2026-10-19): accepted 2026-10-21; `kkernel kg import` conflict modes applied to edge UUIDs as well as records, the `update` projection, and what `--force` bypasses (#4766).
 - [ADR-021 amendment: attributed semantic writes and caller properties](ADR-021-memory-pack.md#amendment-attributed-semantic-writes-and-caller-properties-2026-11-01) (2026-11-01): accepted 2026-11-02; a write with no namespace goes to the caller's actor namespace for both memory types, an anonymous write is flagged `attribution: unresolved`, and `memory.remember` takes a `properties` object for provenance kept out of the embedded content.
 - [ADR-021 amendment: batch apply for memory rewrites](ADR-021-memory-pack.md#amendment-batch-apply-for-memory-rewrites-2026-11-02) (2026-11-02): accepted 2026-11-02; `memory.apply_batch` checks each row before its write, defaults to a dry run, writes a supersede as a new memory plus a `supersedes` edge and keeps the old row, and re-runs a chunk without writing duplicates.
@@ -387,6 +389,7 @@ Amendments whose own status reads Proposed. Each needs the sign-off described un
 
 Amendments to accepted records:
 
+- [ADR-019 Amendment 10](ADR-019-gtd-pack.md#amendment-10-2026-11-28-committed-gtd-transition-evidence-6698) (2026-11-28): proposed typed evidence and actor grouping for committed lifecycle changes (#6698).
 - [ADR-008 Amendment 4](ADR-008-query-layer-separation.md#amendment-4-bound-connected-match-tuples-2026-11-28)
   proposes a deployment cap on visible binding tuples in connected comma-separated GQL matches (#6715).
 - [ADR-020 incremental entity vectors][sv6702] (2026-11-28)

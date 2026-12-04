@@ -9,8 +9,9 @@ pub(super) const HANDLER: HandlerDef = HandlerDef {
     name: "brain.event_page",
     description: "Page stored event rows and payloads in ascending timestamp/ID order. The cursor \
         is a live-window position, not a snapshot: only greater stored keys can appear later. \
-        Current and historical GTD audit rows lack task ID and prior/new status; no fields are \
-        inferred.",
+        Committed GTD write rows may carry typed payload.gtd_write with task identity, actor \
+        and status facts recorded by the writer. Historical missing facts are left absent. A \
+        separate uncovered GTD store is indicated in scope.gtd_write_coverage.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
     params: &[

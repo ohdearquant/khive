@@ -7,27 +7,33 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::counts::{event_cost_unit, event_work_class, truncatable_total_key};
+use super::gtd_grouping::GtdTransitionCounts;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventCountDimension {
     Verb,
     Actor,
+    FromStatus,
+    ToStatus,
 }
 
 #[derive(Clone, Copy, Deserialize)]
-#[serde(try_from = "[EventCountDimension; 2]")]
+#[serde(try_from = "Vec<EventCountDimension>")]
 pub enum EventCountGroupBy {
     VerbActor,
+    GtdTransitionActor,
 }
 
-impl TryFrom<[EventCountDimension; 2]> for EventCountGroupBy {
+impl TryFrom<Vec<EventCountDimension>> for EventCountGroupBy {
     type Error = &'static str;
 
-    fn try_from(dimensions: [EventCountDimension; 2]) -> Result<Self, Self::Error> {
-        match dimensions {
-            [EventCountDimension::Verb, EventCountDimension::Actor] => Ok(Self::VerbActor),
-            _ => Err("group_by supports only [\"verb\", \"actor\"] in that order"),
+    fn try_from(dimensions: Vec<EventCountDimension>) -> Result<Self, Self::Error> {
+        use EventCountDimension::{Actor, FromStatus, ToStatus, Verb};
+        match dimensions.as_slice() {
+            [Verb, Actor] => Ok(Self::VerbActor),
+            [FromStatus, ToStatus, Actor] => Ok(Self::GtdTransitionActor),
+            _ => Err("group_by supports [\"verb\", \"actor\"] or [\"from_status\", \"to_status\", \"actor\"] in that order"),
         }
     }
 }
@@ -41,11 +47,22 @@ impl EventCountGroupBy {
         default_actor: Option<&str>,
         truncated: bool,
     ) {
-        let mut cross = EventCountCross::default();
-        for event in items {
-            cross.observe(event, default_actor);
+        match self {
+            Self::VerbActor => {
+                let mut cross = EventCountCross::default();
+                for event in items {
+                    cross.observe(event, default_actor);
+                }
+                cross.add_to_result(result, truncated);
+            }
+            Self::GtdTransitionActor => {
+                let mut counts = GtdTransitionCounts::default();
+                for event in items {
+                    counts.observe(event);
+                }
+                counts.add_to_result(result, truncated);
+            }
         }
-        cross.add_to_result(result, truncated);
     }
 }
 
@@ -75,6 +92,7 @@ impl EventCountCross {
 pub struct EventCountsAccumulator {
     default_actor: Option<String>,
     group_counts: Option<EventCountCross>,
+    gtd_counts: Option<GtdTransitionCounts>,
     counts_by_kind: std::collections::BTreeMap<String, u64>,
     counts_by_actor: std::collections::BTreeMap<String, u64>,
     counts_by_verb: std::collections::BTreeMap<String, u64>,
@@ -98,7 +116,10 @@ impl EventCountsAccumulator {
     pub fn new(default_actor: Option<&str>, group_by: Option<EventCountGroupBy>) -> Self {
         Self {
             default_actor: default_actor.map(str::to_owned),
-            group_counts: group_by.map(|_| Default::default()),
+            group_counts: matches!(group_by, Some(EventCountGroupBy::VerbActor))
+                .then(EventCountCross::default),
+            gtd_counts: matches!(group_by, Some(EventCountGroupBy::GtdTransitionActor))
+                .then(GtdTransitionCounts::default),
             ..Default::default()
         }
     }
@@ -183,6 +204,9 @@ impl EventCountsAccumulator {
         if let Some(cross) = &mut self.group_counts {
             cross.observe(event, self.default_actor.as_deref());
         }
+        if let Some(gtd_counts) = &mut self.gtd_counts {
+            gtd_counts.observe(event);
+        }
         if event.kind == EventKind::Audit
             && event.outcome == EventOutcome::Success
             && matches!(
@@ -218,6 +242,9 @@ impl EventCountsAccumulator {
         }
         if let Some(cross) = self.group_counts {
             cross.add_to_result(result, truncated);
+        }
+        if let Some(gtd_counts) = self.gtd_counts {
+            gtd_counts.add_to_result(result, truncated);
         }
         if !self.by_profile.is_empty() {
             result["by_profile"] = json!(self.by_profile);

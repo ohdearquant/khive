@@ -84,11 +84,12 @@ async fn assign_over_embedding_budget_records_dependencies_and_discloses_truncat
     use khive_storage::EdgeRelation;
 
     let rt = rt();
-    register_embedder(&rt, "gtd-truncation-test");
+    let calls = register_embedder(&rt, "gtd-truncation-test");
     let pack = pack(rt.clone());
 
     let blocker = assign(&pack, json!({"title": "write spec"})).await;
     let blocker_full = blocker["full_id"].as_str().unwrap();
+    let calls_before = calls.load(Ordering::SeqCst);
     let dependent = assign(
         &pack,
         json!({
@@ -99,6 +100,11 @@ async fn assign_over_embedding_budget_records_dependencies_and_discloses_truncat
     )
     .await;
 
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_before + 1,
+        "unkeyed assignment embeds once even when its input must be truncated"
+    );
     assert_eq!(
         dependent["warnings"],
         json!([khive_runtime::retrieval::EMBEDDING_INPUT_TRUNCATED_WARNING]),

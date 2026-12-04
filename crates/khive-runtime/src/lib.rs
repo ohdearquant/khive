@@ -74,6 +74,8 @@ pub mod channel_section;
 mod channel_section_tests;
 pub mod channel_send;
 pub mod graph_lint;
+#[doc(hidden)]
+pub mod gtd_audit;
 pub mod input_schema;
 pub mod keyed_memory;
 #[cfg(test)]

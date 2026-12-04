@@ -1,4 +1,4 @@
-//! Agenda's trusted root continuation survives the machine presentation seam.
+//! Registered page policies preserve their root fields during machine presentation.
 
 use khive_runtime::presentation::{
     prepare_format_value, present_with_policy_at, OutputFormat, PresentationMode,
@@ -70,4 +70,20 @@ fn agenda_empty_completion_signals_survive_only_the_registered_policy() {
             empty
         );
     }
+}
+
+#[test]
+fn empty_sessions_are_preserved_only_at_the_registered_root() {
+    let original = json!({"sessions": [], "count": 0, "nested": {"sessions": [], "count": 0}});
+    let shown = machine(original.clone(), "session.list");
+    assert_eq!(
+        shown,
+        json!({"sessions": [], "count": 0, "nested": {"count": 0}})
+    );
+    assert_eq!(
+        machine(original, "session.search"),
+        json!({"count": 0, "nested": {"count": 0}})
+    );
+    let absent = json!({"count": 0});
+    assert_eq!(machine(absent.clone(), "session.list"), absent);
 }

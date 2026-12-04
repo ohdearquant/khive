@@ -367,6 +367,8 @@ pub struct KhiveRuntime {
     /// Pools opened during serving host composition, grouped by canonical
     /// database file.
     diagnostic_backends: Arc<[OpenedDiagnosticBackend]>,
+    /// This event reader is routed to a different store from the GTD writer.
+    pub(crate) gtd_event_coverage_gap: bool,
     /// Pools opened later by this serving runtime and its pack handles.
     /// Weak references keep diagnostics from extending their lifetime.
     late_diagnostic_backends: Arc<Mutex<Vec<LateOpenedDiagnosticBackend>>>,
@@ -909,6 +911,7 @@ impl KhiveRuntime {
             outbound_email_policy: Default::default(),
             declared_backend_db_paths: Vec::new().into(),
             diagnostic_backends: Vec::new().into(),
+            gtd_event_coverage_gap: false,
             late_diagnostic_backends: Arc::new(Mutex::new(Vec::new())),
             ann_fresh_tail_enabled,
             gql_match_tuple_limit,
@@ -1103,6 +1106,7 @@ impl KhiveRuntime {
                     outbound_email_policy: self.outbound_email_policy.clone(),
                     declared_backend_db_paths: self.declared_backend_db_paths.clone(),
                     diagnostic_backends: self.diagnostic_backends.clone(),
+                    gtd_event_coverage_gap: false,
                     late_diagnostic_backends: self.late_diagnostic_backends.clone(),
                     ann_fresh_tail_enabled: self.ann_fresh_tail_enabled,
                     gql_match_tuple_limit: self.gql_match_tuple_limit,
@@ -1173,6 +1177,12 @@ impl KhiveRuntime {
     pub fn with_diagnostic_backends(mut self, backends: Arc<[OpenedDiagnosticBackend]>) -> Self {
         self.diagnostic_backends = backends;
         self
+    }
+
+    /// Record a serving-time GTD/Brain route separation without exposing a store identity.
+    #[doc(hidden)]
+    pub fn mark_gtd_event_coverage_gap(&mut self) {
+        self.gtd_event_coverage_gap = true;
     }
 
     /// Share late-opened diagnostics with pack runtimes from the same serving

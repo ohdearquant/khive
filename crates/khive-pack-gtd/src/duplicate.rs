@@ -1,6 +1,6 @@
 //! Duplicate judgments share the ordinary lifecycle decision and guarded write.
 
-use super::{CompleteDecision, DependencyOptions, TransitionDecision};
+use super::{CompleteDecision, DependencyOptions, TransitionDecision, TransitionEdit};
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use khive_storage::note::Note;
 use khive_storage::types::{SqlStatement, SqlValue};
@@ -52,13 +52,13 @@ pub async fn prepare_transition(
     token: &NamespaceToken,
     raw_id: &str,
     raw_status: &str,
-    note_arg: Option<&str>,
+    edit: TransitionEdit<'_>,
     options: DependencyOptions,
     duplicate_of: Option<&str>,
     expected_version: Option<i64>,
 ) -> Result<(TransitionDecision, Option<Uuid>), RuntimeError> {
     let mut decision =
-        super::prepare_transition(runtime, token, raw_id, raw_status, note_arg, options).await?;
+        super::prepare_transition(runtime, token, raw_id, raw_status, edit, options).await?;
     let (note, target) = match &decision {
         TransitionDecision::NoOp { note, target, .. }
         | TransitionDecision::Write { note, target, .. } => (note, target),
