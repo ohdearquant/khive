@@ -456,6 +456,28 @@ async fn permit_rows() {
 }
 
 #[tokio::test]
+#[should_panic(expected = "6894-6: operation.frontier.variant.name")]
+async fn permit_variant_requires_the_deciding_fact_about_the_bound_municipality() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/permit-6894.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6894-6")
+        .unwrap();
+    let record = fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.record")
+        .unwrap();
+    record.args["items"][1]["identity"] = json!({"kind":"person","key":"officer-1"});
+    fixture.cases[index].setup.last_mut().unwrap().expect = Expect::Ok {
+        ok: json!({"variant":{"name":"town"}}),
+    };
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
 #[should_panic(expected = "6894-9: forms.load refusal message")]
 async fn permit_alias_clash_rejects_a_different_forms_refusal() {
     let mut fixture: Fixture =
