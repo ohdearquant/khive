@@ -1,0 +1,90 @@
+//! Every verb a pack declares to keep the caller's default read set when a call names a
+//! namespace (ADR-007, declared verbs), across the packs kkernel links by default. Declaring a
+//! verb changes this list, so a declaration is always a visible change to this file.
+
+use khive_runtime::pack::{PackRegistry, VerbRegistryBuilder};
+use khive_runtime::{KhiveRuntime, RuntimeConfig};
+
+// Link every default pack crate so its `inventory::submit!` block runs in this test binary.
+#[allow(unused_imports)]
+use khive_pack_blob::BlobPack as _;
+#[allow(unused_imports)]
+use khive_pack_brain::BrainPack as _;
+#[allow(unused_imports)]
+use khive_pack_charter::CharterPack as _;
+#[allow(unused_imports)]
+use khive_pack_code::CodePack as _;
+#[allow(unused_imports)]
+use khive_pack_comm::CommPack as _;
+#[allow(unused_imports)]
+use khive_pack_exec::ExecPack as _;
+#[allow(unused_imports)]
+use khive_pack_forms::FormsPack as _;
+#[allow(unused_imports)]
+use khive_pack_git::GitPack as _;
+#[allow(unused_imports)]
+use khive_pack_gtd::GtdPack as _;
+#[allow(unused_imports)]
+use khive_pack_kg::KgPack as _;
+#[allow(unused_imports)]
+use khive_pack_knowledge::KnowledgePack as _;
+#[allow(unused_imports)]
+use khive_pack_memory::MemoryPack as _;
+#[allow(unused_imports)]
+use khive_pack_operation::OperationPack as _;
+#[allow(unused_imports)]
+use khive_pack_schedule::SchedulePack as _;
+#[allow(unused_imports)]
+use khive_pack_session::SessionPack as _;
+#[allow(unused_imports)]
+use khive_pack_tool::ToolPack as _;
+#[allow(unused_imports)]
+use khive_pack_workspace::WorkspacePack as _;
+
+/// The declared verbs, sorted. A change here names the verb in its own pull request, with the
+/// ADR-007 arms run for it.
+const DECLARED: &[&str] = &[];
+
+/// Packs whose verbs this list covers; each must be discovered, or the list proves nothing.
+const COVERED_PACKS: &[&str] = &[
+    "blob",
+    "brain",
+    "charter",
+    "code",
+    "comm",
+    "exec",
+    "forms",
+    "git",
+    "gtd",
+    "kg",
+    "knowledge",
+    "memory",
+    "operation",
+    "schedule",
+    "session",
+    "tool",
+    "workspace",
+];
+
+#[test]
+fn the_declared_verbs_across_the_default_packs_are_exactly_the_listed_ones() {
+    let discovered = PackRegistry::discovered_names();
+    for pack in COVERED_PACKS {
+        assert!(
+            discovered.contains(pack),
+            "pack {pack} is not linked into this test: {discovered:?}"
+        );
+    }
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        embedding_model: None,
+        additional_embedding_models: vec![],
+        ..RuntimeConfig::default()
+    })
+    .expect("runtime");
+    let names: Vec<String> = discovered.into_iter().map(str::to_string).collect();
+    let mut builder = VerbRegistryBuilder::new();
+    PackRegistry::register_packs(&names, runtime, &mut builder).expect("packs register");
+    let registry = builder.build_metadata().expect("pack metadata build");
+    assert_eq!(registry.default_read_verbs(), DECLARED);
+}

@@ -552,6 +552,10 @@ impl VerbRegistryBuilder {
                 disabled_verbs.insert(handler.name);
             }
         }
+        let default_read_verbs: HashSet<&'static str> = ordered_packs
+            .iter()
+            .flat_map(|pack| pack.default_read_verbs().iter().copied())
+            .collect();
         let note_property_policies = collect_note_property_policies(&ordered_packs)?;
         if activate {
             for pack in &ordered_packs {
@@ -740,6 +744,7 @@ impl VerbRegistryBuilder {
             dispatch_hook: self.dispatch_hook,
             available_verbs: Arc::new(available_verbs),
             disabled_verbs: Arc::new(disabled_verbs),
+            default_read_verbs: Arc::new(default_read_verbs),
             handler_by_name: Arc::new(handler_by_name),
             reviewed_native_reads: Arc::new(reviewed_native_reads),
             degrade_safe_verbs: Arc::new(degrade_safe_verbs),
@@ -1018,6 +1023,11 @@ impl PackMetadataRegistry {
 
     pub fn pack_names(&self) -> Vec<&str> {
         self.registry.pack_names()
+    }
+
+    /// Public verbs declared to keep the default read set under an explicit `namespace`.
+    pub fn default_read_verbs(&self) -> Vec<&'static str> {
+        self.registry.default_read_verbs()
     }
 
     /// Factory-reported version, if this pack was registered through a factory.
