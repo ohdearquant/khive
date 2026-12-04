@@ -3249,7 +3249,9 @@ no kind and adds none. Each section lands as its own pull request before 0.25.0.
 
 ## Amendment 15 (2026-12-04): work recorded with no type, counted, proposed and read against a type
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-04 (#7242). It does not change the status of the base ADR. A15.11 and
+the `check` clause of A15.3 stand as written here until their amended text lands; that text then
+replaces them.
 
 Serves #7239 and #7234 to #7237. Section 9 decides operations with no type, their traces and the
 typing record, and the build order places them at item 10, after approvals, replay and proposals.
