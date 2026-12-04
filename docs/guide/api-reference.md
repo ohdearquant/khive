@@ -2045,7 +2045,9 @@ request(ops='brain.event_counts(since="2026-09-01T00:00:00Z", until="2026-09-02T
 Optional `verb` is applied in the query beside `kind` and `actor`, before the
 window cap, so `window_event_total`, every `counts_by_*` map and
 `counts_by_error_class` describe the named verbs alone. The result echoes `verb`
-as it echoes `kind`. The failure classes of one verb then take one call:
+as it echoes `kind`. An array holds at most 64 names, repeats included, and a
+repeated name matches once; a longer array is refused with `invalid_params`.
+The failure classes of one verb then take one call:
 
 ```text
 request(ops='brain.event_counts(since="2026-09-01T00:00:00Z", until="2026-09-02T00:00:00Z", kind="audit", verb="search", exhaustive=true)')

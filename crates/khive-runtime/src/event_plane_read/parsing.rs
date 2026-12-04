@@ -28,10 +28,15 @@ pub(super) fn parse_event_kind(raw: &str) -> Result<khive_types::EventKind, Runt
     })
 }
 
+/// The most entries a `verb` array may hold, repeats included. Each distinct
+/// name becomes one bound value in the event query.
+const VERB_FILTER_LIMIT: usize = 64;
+
 /// Parse `brain.event_counts`' optional `verb` filter: one verb name, or a
-/// non-empty array of names. Absent or null means no verb restriction. A name
-/// no stored row carries is not refused; it matches nothing, as an unused kind
-/// does. Repeated names collapse to one. The refusal never echoes the value.
+/// non-empty array of at most [`VERB_FILTER_LIMIT`] names. Absent or null
+/// means no verb restriction. A name no stored row carries is not refused; it
+/// matches nothing, as an unused kind does. Repeated names collapse to one,
+/// in first-seen order. The refusal never echoes the value.
 pub(super) fn parse_verb_filter(raw: Option<&Value>) -> Result<Vec<String>, RuntimeError> {
     const SHAPE: &str = "invalid `verb`: expected one verb name or a non-empty array of verb \
                          names, e.g. \"search\" or [\"search\", \"recall\"]";
@@ -41,11 +46,19 @@ pub(super) fn parse_verb_filter(raw: Option<&Value>) -> Result<Vec<String>, Runt
         Some(single @ Value::String(_)) => vec![single],
         Some(_) => return Err(RuntimeError::InvalidInput(SHAPE.to_string())),
     };
+    if names.len() > VERB_FILTER_LIMIT {
+        return Err(RuntimeError::InvalidInput(format!(
+            "invalid `verb`: at most {VERB_FILTER_LIMIT} verb names, got {}",
+            names.len()
+        )));
+    }
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(names.len());
     let mut verbs: Vec<String> = Vec::with_capacity(names.len());
     for name in names {
         match name.as_str() {
             Some(verb) if !verb.trim().is_empty() => {
-                if !verbs.iter().any(|seen| seen == verb) {
+                if seen.insert(verb) {
                     verbs.push(verb.to_string());
                 }
             }

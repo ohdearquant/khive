@@ -99,7 +99,7 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
             Only that ordered pair is supported; omission/null adds no cross. Grouping reuses the \
             existing actor scope and event-row caps, with no distinct-cell budget. Use kind=\"audit\" \
             for a dispatch-audit census and exhaustive=true when the complete window is needed. \
-            Pass verb (one name or an array of names) to restrict every count, window_event_total \
+            Pass verb (one name or an array of at most 64 names) to restrict every count, window_event_total \
             and counts_by_error_class to those verbs' rows, so one verb's failure classes take one \
             call; a name no row carries counts zero rather than being refused, and the result \
             echoes verb as it echoes kind. \
@@ -201,7 +201,7 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
                 name: "verb",
                 param_type: "string | array<string>",
                 required: false,
-                description: "Filter to one verb name (e.g. \"search\") or a non-empty array of names, matched exactly against each row's stored verb in the query before the window cap. A name no row carries counts zero rather than being refused. Omit for all verbs.",
+                description: "Filter to one verb name (e.g. \"search\") or a non-empty array of at most 64 names (repeats count toward the limit and match once), matched exactly against each row's stored verb in the query before the window cap. A longer array is refused as invalid input. A name no row carries counts zero rather than being refused. Omit for all verbs.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {

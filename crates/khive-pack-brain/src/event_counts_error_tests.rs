@@ -394,3 +394,59 @@ async fn verb_filter_refuses_malformed_values_without_echoing_them() {
         assert!(!message.contains("name\": \"search"), "{verb}: {message}");
     }
 }
+
+#[tokio::test]
+async fn verb_filter_caps_the_array_at_64_names_and_matches_repeats_once() {
+    let (runtime, registry) = fixture();
+    seed_two_verbs(&runtime).await;
+    let mut args = window();
+    args["kind"] = json!("audit");
+
+    let mut names: Vec<Value> = (0..63)
+        .map(|i| json!(format!("no.such_verb_{i}")))
+        .collect();
+    names.push(json!("search"));
+    args["verb"] = Value::Array(names.clone());
+    let at_limit = registry
+        .dispatch("brain.event_counts", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(at_limit["window_event_total"], 3);
+
+    names.push(json!("recall"));
+    args["verb"] = Value::Array(names);
+    let error = registry
+        .dispatch("brain.event_counts", args.clone())
+        .await
+        .expect_err("65 names must be refused");
+    assert!(
+        matches!(error, khive_runtime::RuntimeError::InvalidInput(_)),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("invalid `verb`: at most 64 verb names, got 65"),
+        "{message}"
+    );
+    assert!(!message.contains("no.such_verb"), "{message}");
+
+    // Repeats count toward the limit and match once.
+    args["verb"] = json!(vec!["search"; 64]);
+    let repeated = registry
+        .dispatch("brain.event_counts", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(repeated["window_event_total"], 3);
+    assert_eq!(repeated["counts_by_verb"], json!({"search": 3}));
+    args["verb"] = json!(vec!["search"; 65]);
+    let error = registry
+        .dispatch("brain.event_counts", args)
+        .await
+        .expect_err("65 repeated names must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("invalid `verb`: at most 64 verb names, got 65"),
+        "{error}"
+    );
+}
