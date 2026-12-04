@@ -1,6 +1,7 @@
-//! `operation.open` and `operation.record` as declared verbs (ADR-007, declared verbs): called with
-//! a namespace named, each writes that namespace alone and reads the caller's default read set
-//! beside it. Run against an in-memory store with the joint filing of the acceptance cases.
+//! `operation.open`, `operation.record` and `operation.import_records` as declared verbs (ADR-007,
+//! declared verbs): called with a namespace named, each writes that namespace alone and reads the
+//! caller's default read set beside it. Run against an in-memory store with the joint filing of the
+//! acceptance cases.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,7 @@ const TYPES: &str = "filing-types";
 const OTHER_TYPES: &str = "filing-types-2";
 const PREPARER: &str = "preparer-1";
 const OFFICE: &str = "office-2";
+const SECOND_OFFICE: &str = "office-3";
 
 /// Keeps the verb, the namespace and the declared flag of every request the gate is asked about.
 #[derive(Debug, Default)]
@@ -96,6 +98,15 @@ fn outsider() -> Caller {
         actor: PREPARER,
         named: Some(OFFICE),
         visible: &[],
+    }
+}
+
+/// Names a second office's namespace and reads the types by default.
+fn second_office() -> Caller {
+    Caller {
+        actor: "clerk-2",
+        named: Some(SECOND_OFFICE),
+        visible: &[TYPES],
     }
 }
 
@@ -386,4 +397,125 @@ async fn a_type_in_two_namespaces_of_the_read_set_is_ambiguous() {
         .await;
     assert_eq!(opened["namespace"], OFFICE, "{opened}");
     assert_eq!(opened["type"]["namespace"], OTHER_TYPES, "{opened}");
+}
+
+/// The office's operation, opened and with one act recorded, exported as a records document from
+/// a store of its own.
+async fn office_document() -> Value {
+    let store = Store::new();
+    store.define(TYPES).await;
+    let opened = store.call(&office(), "operation.open", opening()).await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    store
+        .call(
+            &office(),
+            "operation.record",
+            json!({
+                "operation": operation,
+                "items": [{"kind": "act", "key": "request-1", "step": "request"}],
+            }),
+        )
+        .await;
+    store
+        .call(&office(), "operation.export_records", json!({}))
+        .await
+}
+
+/// A store that publishes the types and holds no operation.
+async fn types_store() -> Store {
+    let store = Store::new();
+    store.define(TYPES).await;
+    store.seen.take();
+    store
+}
+
+// Arm (i) for import_records: a caller whose default read set does not hold the namespace that
+// publishes the pinned type imports nothing, and no row is written.
+#[tokio::test]
+async fn a_named_import_reads_nothing_outside_the_default_read_set() {
+    let document = office_document().await;
+    let store = types_store().await;
+    let before = store.rows().await;
+    let refused = store
+        .refused(
+            &outsider(),
+            "operation.import_records",
+            json!({"document": document}),
+        )
+        .await;
+    assert!(refused.contains("definition_missing"), "{refused}");
+    assert_eq!(store.rows().await, before);
+}
+
+// Arms (iii) and (vii) for import_records: a second office imports the office's operation into its
+// own namespace, finding the pinned type in its default read set. Rows land in that namespace
+// alone, the Gate is told the call is declared, and the import dispatches nothing of its own.
+// Exported again from there, the document is the one imported.
+#[tokio::test]
+async fn a_second_office_imports_into_its_own_namespace_alone() {
+    let document = office_document().await;
+    let store = types_store().await;
+    let before = store.rows().await;
+    let imported = store
+        .call(
+            &second_office(),
+            "operation.import_records",
+            json!({"document": document}),
+        )
+        .await;
+    assert_eq!(
+        imported["operations"].as_array().map(Vec::len),
+        Some(1),
+        "{imported}"
+    );
+    let after = store.rows().await;
+    assert_eq!(
+        changed(&before, &after),
+        vec![
+            ("operations".to_owned(), SECOND_OFFICE.to_owned()),
+            ("records".to_owned(), SECOND_OFFICE.to_owned()),
+        ],
+        "{before:?} -> {after:?}"
+    );
+    assert_eq!(
+        store.seen.take(),
+        vec![(
+            "operation.import_records".to_owned(),
+            SECOND_OFFICE.to_owned(),
+            true
+        )]
+    );
+    let exported = store
+        .call(&second_office(), "operation.export_records", json!({}))
+        .await;
+    assert_eq!(exported, document);
+}
+
+// Arm (v) for import_records: the same import with no namespace named writes local, as before the
+// declaration, and the Gate is told the call is not declared.
+#[tokio::test]
+async fn an_unnamed_import_writes_local_as_before() {
+    let document = office_document().await;
+    let store = types_store().await;
+    let before = store.rows().await;
+    store
+        .call(
+            &office_unnamed(),
+            "operation.import_records",
+            json!({"document": document}),
+        )
+        .await;
+    let after = store.rows().await;
+    assert_eq!(
+        changed(&before, &after),
+        vec![
+            ("operations".to_owned(), "local".to_owned()),
+            ("records".to_owned(), "local".to_owned()),
+        ],
+        "{before:?} -> {after:?}"
+    );
+    let seen = store.seen.take();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, "operation.import_records");
+    assert!(!seen[0].2, "{seen:?}");
 }

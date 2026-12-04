@@ -650,11 +650,12 @@ impl VerbRegistry {
         ("forms", "forms.export"),
         ("forms", "forms.terms"),
         ("forms", "forms.subjects"),
-        // operation (SQL reader and forms reads only; the five writers commit one atomic
+        // operation (SQL reader and forms reads only; the six writers commit one atomic
         // unit each)
         ("operation", "operation.frontier"),
         ("operation", "operation.check"),
         ("operation", "operation.resolve"),
+        ("operation", "operation.export_records"),
         // Registered rollback-mode map reads: no domain or maintenance writes.
         ("code", "code.deps"),
         ("code", "code.list"),

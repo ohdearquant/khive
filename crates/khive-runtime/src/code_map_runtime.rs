@@ -23,7 +23,7 @@ pub type FileIdentity = khive_db::file_identity::DatabaseFileIdentity;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity;
 
-fn opened_file_identity(file: &File) -> Result<FileIdentity, String> {
+pub(crate) fn opened_file_identity(file: &File) -> Result<FileIdentity, String> {
     #[cfg(any(unix, windows))]
     {
         khive_db::file_identity::database_file_identity_from_file(file)
@@ -36,7 +36,7 @@ fn opened_file_identity(file: &File) -> Result<FileIdentity, String> {
     }
 }
 
-fn opened_file_link_count(file: &File) -> Result<u64, String> {
+pub(crate) fn opened_file_link_count(file: &File) -> Result<u64, String> {
     #[cfg(any(unix, windows))]
     {
         khive_db::file_identity::file_link_count(file)
@@ -279,38 +279,47 @@ impl CodeMapRegistry {
         config: &RuntimeConfig,
         runtime_db_path: Option<PathBuf>,
     ) -> Self {
-        let mut production_databases = config.code_map_protected_database_paths.clone();
-        if let Some(path) = crate::config::resolve_db_anchor(None) {
-            production_databases.push(path);
-        }
-        if let Some(path) = &config.db_path {
-            production_databases.push(path.clone());
-        }
-        if config.db_path.is_none() {
-            if let Ok(path) = std::env::var("KHIVE_DB") {
-                if !path.is_empty() {
-                    production_databases.push(PathBuf::from(path));
-                }
-            }
-        }
-        if let Some(path) = runtime_db_path {
-            production_databases.push(path);
-        }
-        production_databases.sort();
-        production_databases.dedup();
-
-        let mut protected_databases = Vec::with_capacity(production_databases.len() * 2);
-        for path in production_databases {
-            protected_databases.push(crate::events_split::events_db_path_beside(&path));
-            protected_databases.push(path);
-        }
-
         Self::load(
             config.code_map_root.as_deref(),
             &config.code_maps,
-            &protected_databases,
+            &protected_database_paths(config, runtime_db_path),
         )
     }
+}
+
+/// The production database paths a registered file must not be, each with
+/// the events database beside it: the configured protected paths, the
+/// resolved anchor, the configured or `KHIVE_DB` path and the runtime's own.
+pub(crate) fn protected_database_paths(
+    config: &RuntimeConfig,
+    runtime_db_path: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut production_databases = config.code_map_protected_database_paths.clone();
+    if let Some(path) = crate::config::resolve_db_anchor(None) {
+        production_databases.push(path);
+    }
+    if let Some(path) = &config.db_path {
+        production_databases.push(path.clone());
+    }
+    if config.db_path.is_none() {
+        if let Ok(path) = std::env::var("KHIVE_DB") {
+            if !path.is_empty() {
+                production_databases.push(PathBuf::from(path));
+            }
+        }
+    }
+    if let Some(path) = runtime_db_path {
+        production_databases.push(path);
+    }
+    production_databases.sort();
+    production_databases.dedup();
+
+    let mut protected_databases = Vec::with_capacity(production_databases.len() * 2);
+    for path in production_databases {
+        protected_databases.push(crate::events_split::events_db_path_beside(&path));
+        protected_databases.push(path);
+    }
+    protected_databases
 }
 
 fn canonical_root(root: Option<&str>) -> Result<PathBuf, String> {
@@ -467,7 +476,9 @@ impl RegisteredCodeMap {
     }
 }
 
-fn collect_protected_identities(paths: &[PathBuf]) -> Result<HashSet<FileIdentity>, String> {
+pub(crate) fn collect_protected_identities(
+    paths: &[PathBuf],
+) -> Result<HashSet<FileIdentity>, String> {
     let mut identities = HashSet::new();
     for path in paths {
         match path_identity(path) {
@@ -503,7 +514,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-fn has_uri_syntax(value: &str) -> bool {
+pub(crate) fn has_uri_syntax(value: &str) -> bool {
     let Some((scheme, _)) = value.split_once(':') else {
         return false;
     };
@@ -528,7 +539,7 @@ fn has_uri_syntax(value: &str) -> bool {
     true
 }
 
-fn open_identity_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_identity_file(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -552,7 +563,7 @@ fn open_identity_file(path: &Path) -> std::io::Result<File> {
     }
 }
 
-fn next_registration_generation() -> Option<RegistrationGeneration> {
+pub(crate) fn next_registration_generation() -> Option<RegistrationGeneration> {
     static BOOT_ID: OnceLock<Uuid> = OnceLock::new();
     static NEXT_COUNTER: AtomicU64 = AtomicU64::new(1);
     let counter = NEXT_COUNTER

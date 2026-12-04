@@ -64,7 +64,7 @@ const BASIS: ParamDef = param(
     "observed (default): records whose observed time is at or before as_of, in observed order; recorded: records stored at or before as_of, in stored order.",
 );
 
-pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
+pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     HandlerDef {
         name: "operation.define",
         description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
@@ -167,6 +167,28 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
             param("reason", "string", true, "Why, in a sentence a later reader can check."),
         ],
     },
+    HandlerDef {
+        name: "operation.export_records",
+        description: "Export operations and their records as one records document, format khive.operation.records.v1, which operation.import_records loads into another store. ids names operations, each in a namespace the call reads; type names an operation type id, every version, and exports the operations of the namespace the call writes that pin it; with neither, every operation of that namespace; ids and type are not given together. An id that names no operation the call reads is refused as not_found, naming only the id. Given type, or neither, in a namespace that publishes operation definitions, the call is refused as instance_in_type_namespace: a namespace that publishes types holds no operations, so name the operations by ids from the namespace they are opened in. The document gives each operation, ordered by open time and then id, with operation_id, definition ({namespace, id, version, digest} of the pinned type, or null for an operation opened with no type), parent_operation_id, opened_by, opened_at_us and recorded_at_us (null for an operation opened before the store kept that time), and its records by sequence, each {sequence, kind, caller_key, payload, payload_digest, observed_at_us, recorded_at_us, supersedes_sequence, recorded_by}, payload being the record as stored and recorded_by null for a record written before the pack kept it. Slot decisions are not in the document. A document over 10000 operations, 10000 records or 4194304 bytes of payload is refused as export_too_large, naming the counts; name fewer operations. Writes nothing.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[
+            param("ids", "array of string", false, "Operation ids to export, each in a namespace the call reads; give this or type, or neither for every operation of the namespace the call writes."),
+            param("type", "string", false, "Operation type id: the operations of the namespace the call writes that pin any version of it."),
+        ],
+    },
+    HandlerDef {
+        name: "operation.import_records",
+        description: "Write a records document that operation.export_records returned into the namespace the call writes, in one unit, and return the ids of the operations written in document order, with the count of records. Records are not checked again against the pinned type, and nothing is stamped again: the operations and records keep the document's opened_by, recorded_by and times, so a read as of any time gives the answer it gave in the store the document came from. The call's audit event names the importing actor. Each refusal writes nothing: an unknown format, a key the format does not have, or an operation given twice (invalid_document); an operation id the store holds (operation_present); a pinned type that no namespace the call reads publishes as an operation type (definition_missing), or publishes under another digest (definition_mismatch); a pinned type published in the namespace the call writes (instance_in_type_namespace); a parent that is neither earlier in the document nor an operation of the namespace written (unknown_parent); a record whose sequences do not run 1, 2, 3 and so on, whose caller key an earlier record of its operation holds, whose kind is not its payload's, whose supersedes_sequence is not lower than its own, whose payload_digest is not one operation.record computes from its payload, or whose payload_digest is the one over no stated observed time while its observed_at_us is not its recorded_at_us (record_integrity, naming the operation and record). operation.record digests an item as submitted, with the observed time the item states or with none, and stores the time of the call when it states none; so the digest is accepted over the observed time the record carries or over none, and over the payload without its steps when the payload carries placed, an act given by act type keeping the steps it was placed on beside the digest of the item as submitted. A document over 10000 operations, 10000 records or 4194304 bytes of payload is refused as import_too_large: operations and records are counted before any record is read, and payload as records are read, before the digest of each. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set), where it finds the pinned types.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Commissive,
+        params: &[param(
+            "document",
+            "object",
+            true,
+            "A records document, {format: \"khive.operation.records.v1\", operations: [...]}, as operation.export_records returns it.",
+        )],
+    },
 ];
 
 /// Operation graphs: published operation types, operations recorded against them, and the
@@ -188,12 +210,17 @@ impl Pack for OperationPack {
     /// resolve reads a form's subjects there. The working type graph is written as kg nodes
     /// and edges that link to the forms pack's fields.
     const REQUIRES: &'static [&'static str] = &["kg", "forms"];
-    /// Called with a namespace named, open and record write that namespace and read the
-    /// caller's default read set beside it (ADR-007, declared verbs): an operation opened in one
-    /// namespace pins a type published in another. Neither dispatches a verb with no namespace
-    /// of its own; record reads a document type in the namespace that publishes the operation's
-    /// type, naming it.
-    const DEFAULT_READ_VERBS: &'static [&'static str] = &["operation.open", "operation.record"];
+    /// Called with a namespace named, open, record and import_records write that namespace and
+    /// read the caller's default read set beside it (ADR-007, declared verbs): an operation opened
+    /// or imported in one namespace pins a type published in another. None dispatches a verb with
+    /// no namespace of its own; record reads a document type in the namespace that publishes the
+    /// operation's type, naming it. import_records copies no field it reads into the namespace it
+    /// writes: every value it writes is the document's.
+    const DEFAULT_READ_VERBS: &'static [&'static str] = &[
+        "operation.import_records",
+        "operation.open",
+        "operation.record",
+    ];
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: Self::NAME,
         statements: crate::schema::OPERATION_SCHEMA_STATEMENTS,
@@ -243,6 +270,8 @@ impl PackRuntime for OperationPack {
             "operation.check" => self.check(params, token).await,
             "operation.resolve" => self.resolve(params, registry, token).await,
             "operation.decide" => self.decide(params, registry, token).await,
+            "operation.export_records" => self.export_records(params, token).await,
+            "operation.import_records" => self.import_records(params, token).await,
             _ => Err(RuntimeError::InvalidInput(format!(
                 "operation pack does not handle verb {verb:?}"
             ))),
@@ -655,6 +684,9 @@ use store_rows::{
 
 #[path = "pack_resolve.rs"]
 mod resolving;
+
+#[path = "pack_records.rs"]
+mod records;
 
 impl OperationPack {
     async fn define(

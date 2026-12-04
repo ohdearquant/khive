@@ -2402,26 +2402,32 @@ type, and a bundle built from that export defines only where the step type is al
 This replaces section 13's last paragraph.
 
 `operation.export_records(ids?, type?)`, assertive. `ids` names operations; `type` names an
-operation type id, every version; with neither, every operation in the caller's namespace. An
-operation id that names nothing is refused with `not_found`. It returns one document:
+operation type id, every version; with neither, every operation in the caller's namespace. `ids`
+and `type` given together are refused as invalid parameters. An operation id that names nothing is
+refused with `not_found`. It returns one document:
 
 - `format`: `khive.operation.records.v1`.
 - `operations`: one entry per operation, ordered by open time and then id, with `operation_id`,
   `definition` (`namespace`, `id`, `version` and `digest` of the pinned type, or null for an untyped
-  operation), `parent_operation_id`, `opened_by` and `opened_at_us`, and its `records` by
+  operation), `parent_operation_id`, `opened_by`, `opened_at_us`, `recorded_at_us` (when the store
+  wrote the operation, null for one written before that column existed), and its `records` by
   sequence. A record carries `sequence`, `kind`, `caller_key`, `payload`, `payload_digest`,
-  `observed_at_us`, `recorded_at_us` and `supersedes_sequence`. `payload` is the stored payload,
-  written with the field names `record` takes for an item of that kind, so a record becomes an item
-  again by adding its `kind`, its `caller_key` as `key`, and its observed time as `observed_at`
-  (A10.6). A value given by reference is stored as its reference and digest only, so that is what is
-  exported. No verb writes `supersedes_sequence` today; it is carried so that a later item that
-  writes it needs no change to the format.
+  `observed_at_us`, `recorded_at_us`, `supersedes_sequence` and `recorded_by` (A11.2). `payload` is
+  the stored payload, written with the field names `record` takes for an item of that kind, so a
+  record becomes an item again by adding its `kind` and its `caller_key` as `key`, and its observed
+  time as `observed_at` only when the item stated one (below; A10.6). An act given by act type is
+  stored with `placed`, its act type and who did it, and the `steps` it was placed on; as an item,
+  the keys of `placed` go to the top and `steps` is left out. A value given by reference is stored
+  as its reference and digest only, so that is what is exported. No verb writes
+  `supersedes_sequence` today; it is carried so that a later item that writes it needs no change to
+  the format.
 
 Slot decisions are not in the document. They are kept beside the type and travel in the bundle
 (A10.2).
 
 The call is refused with `export_too_large`, naming the counts, when the document would hold more
-than 10,000 records or more than 4 MiB of payload, and the caller narrows `ids` or `type`.
+than 10,000 operations, more than 10,000 records or more than 4 MiB of payload, and the caller
+narrows `ids` or `type`. The totals stop at the first operation that takes them over a bound.
 
 `operation.import_records(document)`, commissive. Writes the document into the caller's namespace
 in one unit, returns the ids of the operations it wrote, and writes nothing when it refuses:
@@ -2431,10 +2437,29 @@ in one unit, returns the ids of the operations it wrote, and writes nothing when
 - an operation already present (`operation_present`, naming it), which is section 13's rule;
 - a pinned type the store does not publish (`definition_missing`), or publishes under another
   digest (`definition_mismatch`);
-- a parent that is neither earlier in the document nor present in the store (`unknown_parent`);
-- a record whose `payload_digest` is not the digest `record` computes from that payload and its
-  `observed_at_us`, sequences that are not 1, 2, 3 and so on, or a `supersedes_sequence` not lower
-  than its own (`record_integrity`, naming the operation and sequence).
+- a parent that is neither earlier in the document nor an operation of the namespace the call writes
+  (`unknown_parent`);
+- a document of more than 10,000 operations, more than 10,000 records or more than 4 MiB of
+  payload (`import_too_large`, naming the counts; operations and records are counted before any
+  record is read, and payload as records are read, before the digest of each), or an operation
+  given twice in it (`invalid_document`);
+- a record whose `payload_digest` is neither digest `record` could have computed for it (below),
+  a payload that is not an item of its `kind`, a `caller_key` given twice in one operation,
+  sequences that are not 1, 2, 3 and so on, or a `supersedes_sequence` not lower than its own
+  (`record_integrity`, naming the operation and sequence).
+
+`record` digests an item over its payload and its stated observed time, or over its payload and
+null when the item stated none, and the row keeps the stated time or, with none, the time of the
+call. The document carries no flag for which. `record_integrity` therefore accepts either
+envelope: the payload with the record's `observed_at_us`, or the payload with null. The envelope
+that matches is the flag: a record becomes an item again with `observed_at` only when its digest
+is the stated-time envelope. A record whose digest is the null envelope was stored with the time
+of the call as both times, so its `observed_at_us` must equal its `recorded_at_us`, and one that
+differs is refused with `record_integrity`. A payload carrying `placed` is an act given by act
+type, and its digest is over the payload with `steps` removed, the item as submitted, because
+placement adds the steps after the digest is taken; an act given by `step` is digested as stored.
+The digest therefore does not cover the `steps` of an act given by act type, and a changed `steps`
+there imports.
 
 Import does not run `record`'s checks against the pinned type again. A record was admitted when it
 was written, and the forms pack those checks read may have changed since. Times are written as
@@ -2456,6 +2481,11 @@ An import is attributed to the actor that makes it. The call leaves the audit ev
 leaves (`khive_gate::AuditEvent`, whose `actor` is the importing actor), and that event is the record
 of who imported. `opened_by` and every time in the written rows are the document's and are not
 stamped again.
+
+Open question, not decided here: import checks each digest against its own record, not that the
+document's `opened_by`, `recorded_by` and times are authentic, so a document whose digests were
+computed again over changed actors or times imports, and its rows read as written by those actors
+at those times.
 
 Importing a document into a store that publishes the same definitions and decisions (a bundle that
 `export` wrote, then `define`) and holds none of its operations, then exporting the same
@@ -2521,7 +2551,7 @@ table. The format keeps its name while keys are only added; import refuses a key
 `VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS` and ADR-103 Amendment 3's list.
 `operation.import_records` writes and joins neither. `define` gains `bundle`, and the new table
 `operation_definition_files` is outside every digest, so no digest moves. The published verb totals
-grow by three.
+count the default packs, and the operation pack is not one, so they do not move.
 
 It lands as three pull requests, after item 5 and after the text of Amendments 6 to 9, and the build
 order moves item 12 ahead of items 6 to 11:
@@ -2580,6 +2610,19 @@ order moves item 12 ahead of items 6 to 11:
     on the record path while the import path passes it.
   - A control on a copy of one fixture with one expected frontier changed fails its case, and a
     copy missing `cases.json` fails as incomplete.
+
+12b landed first, with step 2 of A15.12, ahead of 12a and 12c, and `export_records` joined both
+lists then. With no bundle yet, its round trip defines the same type with `document` in the second
+store in place of the exported bundle, and its operations are a permit type's rather than the #6893
+fixture's; the slot decision arm and `export` wait for 12a. The round trip's records hold the five
+shapes the digest treats differently: a record with a stated time, one without, an act given by act
+type, an act given by `step`, and a record carrying `change`.
+
+`import_records` is declared under ADR-007. Called with a namespace named, it writes that namespace
+alone and reads the caller's default read set beside it, where it finds the types its operations
+pin; it dispatches no verb and copies no field it reads into the namespace it writes. The control of
+the type-namespace arm imports into the office namespace of a second store, and the import into a
+second office namespace is the declared call's arms (iii) and (vii).
 
 ## Amendment 11 (2026-11-30): who recorded a record, and a document met through its issuer
 
@@ -3492,6 +3535,11 @@ The namespace refusal of #7238 and the ADR-007 declaration for `open` and `recor
 step 1. `propose` is declared in step 4's pull request and `approve` in step 5's (A15.6, A15.7).
 Neither step merges before ADR-007's qualification is accepted, so no verb that writes one
 namespace and reads another reaches a release without it.
+
+Step 2 landed as five changes, in this order: `record` on an untyped operation with the `change`
+key, documents with their form, A3.6's act form for typed operations, `resolve` on an untyped
+operation, and `export_records` with `import_records`, item 12's 12b (A10.8), ahead of 12a and
+12c.
 
 ## Amendment 16 (2026-12-04): a variant's selector does not read a variant's step
 
