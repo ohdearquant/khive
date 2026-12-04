@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-04
+
 ### Added
 
 - A pack can declare a rebuild of its own tables for a changed `CHECK` constraint
