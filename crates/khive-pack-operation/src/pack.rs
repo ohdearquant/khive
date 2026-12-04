@@ -18,9 +18,9 @@ use khive_types::{
 };
 
 use crate::definition::{
-    canonical_json, compile_document, declared_subjects, digest, fold, named_fields,
-    step_type_refs, write_canonical_field_names, Available, Compiled, Document, FactField,
-    OperationType, Refusal, SourceOrder, StepType, Stored,
+    compile_document, declared_subjects, digest, fold, named_fields, step_type_refs,
+    write_canonical_field_names, Available, Compiled, Document, FactField, OperationType, Refusal,
+    SourceOrder, StepType, Stored,
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, missing_sought,
@@ -79,13 +79,13 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.open",
-        description: "Open an operation of a published type in the caller's namespace, pinned to one type version, with any slot bindings known now. The type must be visible to the caller and published in another namespace.",
+        description: "Open an operation of a published type in the caller's namespace, pinned to one type version, with any slot bindings known now. The type must be published in another namespace, one the call reads. A call that names namespace reads that one namespace alone, so across two namespaces publish the type with its namespace named and open with none named, as an actor whose visible namespaces include the type's namespace. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and no namespace, from an actor whose visible namespaces include filing-types, opens it in that actor's default namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
             param("type", "string", true, "Operation type id."),
             param("version", "integer", false, "Type version; default the latest published."),
-            param("type_namespace", "string", false, "Namespace holding the type, when more than one visible namespace publishes the id."),
+            param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. It must be one the call reads (type_namespace_not_visible otherwise); naming it narrows the search and does not widen what the call reads."),
             param("bindings", "object", false, "Slot name to an identity {kind, key, label?, entity_id?}, or to a list of them for a repeating slot."),
             param("parent", "string", false, "An operation in the caller's namespace this one is part of."),
         ],
@@ -145,7 +145,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
         params: &[
             param("type", "string", true, "Operation type id."),
             param("version", "integer", false, "Type version; default the latest published."),
-            param("type_namespace", "string", false, "Namespace holding the type, when more than one visible namespace publishes the id."),
+            param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. It must be one the call reads (type_namespace_not_visible otherwise); a type found in none of them is refused as type_not_found."),
             param("form", "string", true, "A form_id, or form_id@revision."),
             param("revision", "string", false, "Form revision; default the one loaded last."),
         ],
@@ -430,6 +430,55 @@ fn visible_namespaces_json(token: &NamespaceToken) -> String {
     json!(token.visible_namespace_strs()).to_string()
 }
 
+/// What a call that names a namespace reads, and the way across two namespaces (ADR-222 section
+/// 10). Both refusals of an operation type lookup end with it.
+const ACROSS_NAMESPACES: &str = "A call that names a namespace reads that namespace alone, so publish the type with its namespace named and open its operations with no namespace named, as an actor whose visible namespaces include the type's namespace.";
+
+/// Refuses a `type_namespace` the call does not read before anything is read, so the reply says
+/// nothing about what that namespace holds.
+fn check_type_namespace_readable(
+    params: &Params,
+    token: &NamespaceToken,
+    type_namespace: Option<&str>,
+) -> Result<(), RuntimeError> {
+    let Some(type_namespace) = type_namespace else {
+        return Ok(());
+    };
+    let visible = token.visible_namespace_strs();
+    if visible.contains(&type_namespace) {
+        return Ok(());
+    }
+    Err(params.refused(Refusal::new(
+        "type_namespace_not_visible",
+        format!(
+            "{type_namespace} is not a namespace this call reads ({}), so no type is looked up there. {ACROSS_NAMESPACES}",
+            visible.join(", ")
+        ),
+    )))
+}
+
+/// An operation type found in none of the namespaces searched. It names only those namespaces,
+/// all of which the call reads.
+fn type_not_found(
+    params: &Params,
+    token: &NamespaceToken,
+    type_id: &str,
+    version: Option<i64>,
+    type_namespace: Option<&str>,
+) -> RuntimeError {
+    let searched = match type_namespace {
+        Some(type_namespace) => type_namespace.to_owned(),
+        None => token.visible_namespace_strs().join(", "),
+    };
+    let version = version.map(|v| format!(" version {v}")).unwrap_or_default();
+    params.refused(Refusal::new(
+        "type_not_found",
+        format!(
+            "no operation type {type_id}{version} is published in {searched}; a type in a namespace this call does not read is not found either. {ACROSS_NAMESPACES}"
+        ),
+    ))
+}
+
 fn parse_identity(params: &Params, what: &str, value: &Value) -> Result<Identity, RuntimeError> {
     let identity: Identity = serde_json::from_value(value.clone()).map_err(|e| {
         params.invalid(format!(
@@ -480,330 +529,9 @@ impl Loaded {
     }
 }
 
-struct Prepared {
-    key: String,
-    payload: Payload,
-    digest: String,
-    bytes: Vec<u8>,
-    observed_at_us: Option<i64>,
-}
-
-const ITEM_FIELDS_BINDING: &[&str] = &["kind", "key", "observed_at", "slot", "identity"];
-const ITEM_FIELDS_FACT: &[&str] = &["kind", "key", "observed_at", "field", "value", "identity"];
-const ITEM_FIELDS_ACT: &[&str] = &["kind", "key", "observed_at", "step", "identity"];
-const ITEM_FIELDS_OBSERVATION: &[&str] = &[
-    "kind",
-    "key",
-    "observed_at",
-    "word",
-    "producer",
-    "identity",
-    "check",
-    "text",
-];
-const ITEM_FIELDS_DOCUMENT: &[&str] = &[
-    "kind",
-    "key",
-    "observed_at",
-    "document_type",
-    "reference",
-    "digest",
-    "issued_by",
-    "issued_on",
-];
-const LATER_KINDS: &[&str] = &["variant", "typing"];
-
-fn prepare(
-    params: &Params,
-    payload: Payload,
-    key: String,
-    observed_at_us: Option<i64>,
-) -> Result<Prepared, RuntimeError> {
-    let encode_error = |error| params.invalid(format!("could not encode record: {error}"));
-    let payload_value = serde_json::to_value(&payload).map_err(encode_error)?;
-    let bytes = canonical_json(&payload_value)
-        .map_err(encode_error)?
-        .into_bytes();
-    let envelope = Value::Object(Map::from_iter([
-        ("payload".to_owned(), payload_value),
-        (
-            "observed_at_us".to_owned(),
-            observed_at_us.map_or(Value::Null, Value::from),
-        ),
-    ]));
-    let digest = digest(canonical_json(&envelope).map_err(encode_error)?.as_bytes());
-    Ok(Prepared {
-        key,
-        payload,
-        digest,
-        bytes,
-        observed_at_us,
-    })
-}
-
-/// Items one `operation.record` call takes. Every item is parsed and checked against the pinned
-/// type before the write unit opens, so this bounds the work and the unit of one call.
-pub(crate) const MAX_RECORD_ITEMS: usize = 1000;
-
-/// Bytes a fact's value may hold, measured as its compact JSON. A fact is stored whole and read
-/// back by every frontier of its operation.
-pub(crate) const MAX_FACT_VALUE_BYTES: usize = 8192;
-
-fn parse_item(params: &Params, index: usize, value: &Value) -> Result<Prepared, RuntimeError> {
-    let Some(object) = value.as_object() else {
-        return Err(params.invalid(format!("items[{index}] must be an object")));
-    };
-    let kind = object
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| params.invalid(format!("items[{index}].kind must be a string")))?;
-    let allowed = match kind {
-        "binding" => ITEM_FIELDS_BINDING,
-        "fact" => ITEM_FIELDS_FACT,
-        "act" => ITEM_FIELDS_ACT,
-        "observation" => ITEM_FIELDS_OBSERVATION,
-        "document" => ITEM_FIELDS_DOCUMENT,
-        later if LATER_KINDS.contains(&later) => {
-            return Err(params.refused(Refusal::new(
-                "kind_not_available",
-                format!("items[{index}]: {later} records are not taken yet"),
-            )))
-        }
-        other => {
-            return Err(params.invalid(format!(
-                "items[{index}].kind must be binding, fact, act, observation or document, got {other:?}"
-            )))
-        }
-    };
-    if let Some(name) = object.keys().find(|name| !allowed.contains(&name.as_str())) {
-        return Err(params.invalid(format!("items[{index}]: {kind} takes no field {name:?}")));
-    }
-    let key = match object.get("key") {
-        Some(Value::String(key)) if !key.trim().is_empty() => key.clone(),
-        _ => return Err(params.invalid(format!("items[{index}].key must be a non-empty string"))),
-    };
-    let observed_at_us = match object.get("observed_at") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(raw)) => Some(
-            parse_time(raw)
-                .map_err(|m| params.invalid(format!("items[{index}].observed_at: {m}")))?,
-        ),
-        Some(_) => {
-            return Err(params.invalid(format!("items[{index}].observed_at must be a string")))
-        }
-    };
-    let identity = match object.get("identity") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(parse_identity(params, &format!("items[{index}]"), value)?),
-    };
-    let name = |field: &str| -> Result<String, RuntimeError> {
-        match object.get(field) {
-            Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.clone()),
-            _ => Err(params.invalid(format!("items[{index}].{field} must be a non-empty string"))),
-        }
-    };
-    let payload = match kind {
-        "binding" => Payload::Binding {
-            slot: name("slot")?,
-            identity: identity.ok_or_else(|| {
-                params.invalid(format!("items[{index}]: a binding needs an identity"))
-            })?,
-        },
-        "fact" => {
-            let field = name("field")?;
-            let value = object
-                .get("value")
-                .cloned()
-                .ok_or_else(|| params.invalid(format!("items[{index}]: a fact needs a value")))?;
-            let bytes = serde_json::to_vec(&value)
-                .map_err(|e| params.invalid(format!("items[{index}].value: {e}")))?
-                .len();
-            if bytes > MAX_FACT_VALUE_BYTES {
-                return Err(params.refused(Refusal::new(
-                    "fact_value_too_large",
-                    format!(
-                        "items[{index}].value is {bytes} bytes as JSON; a fact value holds at most {MAX_FACT_VALUE_BYTES}"
-                    ),
-                )));
-            }
-            Payload::Fact {
-                field,
-                value,
-                identity,
-            }
-        }
-        "observation" => {
-            if observed_at_us.is_none() {
-                return Err(
-                    params.invalid(format!("items[{index}]: an observation needs observed_at"))
-                );
-            }
-            let check = match object.get("check") {
-                None | Some(Value::Null) => None,
-                Some(_) => Some(name("check")?),
-            };
-            let text = match object.get("text") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(text)) => Some(text.clone()),
-                Some(_) => {
-                    return Err(params.invalid(format!("items[{index}].text must be a string")))
-                }
-            };
-            Payload::Observation {
-                word: name("word")?,
-                producer: name("producer")?,
-                identity,
-                check,
-                text,
-            }
-        }
-        "document" => {
-            let issued_by = match object.get("issued_by") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(parse_identity(
-                    params,
-                    &format!("items[{index}].issued_by"),
-                    value,
-                )?),
-            };
-            let issued_on = match object.get("issued_on") {
-                None | Some(Value::Null) => None,
-                Some(_) => Some(name("issued_on")?),
-            };
-            Payload::Document {
-                document_type: name("document_type")?,
-                reference: name("reference")?,
-                digest: name("digest")?,
-                issued_by,
-                issued_on,
-            }
-        }
-        _ => Payload::Act {
-            step: name("step")?,
-            identity,
-        },
-    };
-    prepare(params, payload, key, observed_at_us)
-}
-
-/// Checks an item against the pinned type before the unit opens.
-fn check_item(params: &Params, loaded: &Loaded, item: &Prepared) -> Result<(), RuntimeError> {
-    match &item.payload {
-        Payload::Binding { slot, .. } => {
-            if loaded.definition.slot(slot).is_none() {
-                return Err(params.refused(Refusal::new(
-                    "unknown_slot",
-                    format!(
-                        "{}: {} declares no slot {slot}",
-                        item.key, loaded.definition.id
-                    ),
-                )));
-            }
-        }
-        Payload::Fact {
-            field,
-            value,
-            identity,
-        } => {
-            // A type that declares its facts takes a fact only about a declared field and
-            // subject, with a value of the declared JSON type (ADR-222 A4.2). A fact about an
-            // identity is matched to its slot inside the unit, against the bindings read there.
-            if let Some(facts) = &loaded.definition.facts {
-                let id = &loaded.definition.id;
-                if !facts.iter().any(|fact| fact.field == *field) {
-                    // `define` writes a declared field in its canonical spelling, so a field
-                    // given in another case or spacing is told the spelling the type holds.
-                    let reason = match facts.iter().find(|fact| fold(&fact.field) == fold(field)) {
-                        Some(declared) => format!(
-                            "{}: {id} declares no fact {field}; the declared field is {}",
-                            item.key, declared.field
-                        ),
-                        None => format!("{}: {id} declares no fact {field}", item.key),
-                    };
-                    return Err(params.refused(Refusal::new("unknown_fact_field", reason)));
-                }
-                if identity.is_none() {
-                    let Some(fact) = facts
-                        .iter()
-                        .find(|fact| fact.field == *field && fact.slot.is_none())
-                    else {
-                        return Err(params.refused(Refusal::new(
-                            "unknown_fact_field",
-                            format!(
-                                "{}: {id} declares {field} only about {}, so the fact names the identity it is about",
-                                item.key,
-                                declared_subjects(facts, field)
-                            ),
-                        )));
-                    };
-                    fact.check_value(&item.key, value)
-                        .map_err(|refusal| params.refused(refusal))?;
-                }
-            }
-        }
-        Payload::Observation { word, check, .. } => {
-            let definition = &loaded.definition;
-            if !definition.status_words.iter().any(|held| held == word) {
-                return Err(params.refused(Refusal::new(
-                    "unknown_status_word",
-                    format!(
-                        "{}: {} declares no status word {word:?}",
-                        item.key, definition.id
-                    ),
-                )));
-            }
-            if let Some(check) = check {
-                let Some(declared) = definition.check(check) else {
-                    return Err(params.refused(Refusal::new(
-                        "unknown_check",
-                        format!(
-                            "{}: {} declares no check {check:?}",
-                            item.key, definition.id
-                        ),
-                    )));
-                };
-                if !declared.results.iter().any(|result| result == word) {
-                    return Err(params.refused(Refusal::new(
-                        "unknown_check_result",
-                        format!(
-                            "{}: {word:?} is not a result of check {check:?}, whose results are {}",
-                            item.key,
-                            declared.results.join(", ")
-                        ),
-                    )));
-                }
-            }
-        }
-        Payload::Act { step, identity } => {
-            let Some(step_type) = loaded.step_types.get(step) else {
-                return Err(params.refused(Refusal::new(
-                    "unknown_step",
-                    format!(
-                        "{}: {} declares no step {step}",
-                        item.key, loaded.definition.id
-                    ),
-                )));
-            };
-            let repeats = loaded
-                .definition
-                .slot(&step_type.by)
-                .is_some_and(|slot| slot.repeats);
-            if repeats && identity.is_none() {
-                return Err(params.refused(Refusal::new(
-                    "act_identity_required",
-                    format!(
-                        "{}: step {step} is asked of each identity in {}, so its act names which",
-                        item.key, step_type.by
-                    ),
-                )));
-            }
-        }
-        // Whether the forms pack has loaded the document's type is read in `record`, before
-        // the unit opens (A8.2).
-        Payload::Document { .. } => {}
-    }
-    Ok(())
-}
+#[path = "pack_record_items.rs"]
+mod record_items;
+use record_items::{check_item, parse_item, prepare, Prepared, MAX_RECORD_ITEMS};
 
 impl OperationPack {
     async fn define(
@@ -944,6 +672,7 @@ impl OperationPack {
             return Err(params.invalid("version must be 1 or more"));
         }
         let type_namespace = params.opt_str("type_namespace")?;
+        check_type_namespace_readable(&params, token, type_namespace.as_deref())?;
         let parent = params.opt_str("parent")?;
         let namespace = token.namespace().as_str().to_owned();
         let mut reader = self.runtime.sql().reader().await?;
@@ -959,7 +688,13 @@ impl OperationPack {
             ))
             .await?;
         let Some(row) = rows.first() else {
-            return Err(RuntimeError::NotFound(format!("operation type {type_id}")));
+            return Err(type_not_found(
+                &params,
+                token,
+                &type_id,
+                version,
+                type_namespace.as_deref(),
+            ));
         };
         let namespaces: BTreeSet<String> = rows
             .iter()
@@ -2096,6 +1831,7 @@ impl OperationPack {
             return Err(params.invalid("version must be 1 or more"));
         }
         let type_namespace = params.opt_str("type_namespace")?;
+        check_type_namespace_readable(&params, token, type_namespace.as_deref())?;
         let form = params.str("form")?;
         let revision = params.opt_str("revision")?;
         let mut reader = self.runtime.sql().reader().await?;
@@ -2112,7 +1848,13 @@ impl OperationPack {
             .await?;
         drop(reader);
         let Some(row) = rows.first() else {
-            return Err(RuntimeError::NotFound(format!("operation type {type_id}")));
+            return Err(type_not_found(
+                &params,
+                token,
+                &type_id,
+                version,
+                type_namespace.as_deref(),
+            ));
         };
         let namespaces: BTreeSet<String> = rows
             .iter()

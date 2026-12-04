@@ -162,6 +162,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("gtd.counts", OperationAccess::Read),
     ("gtd.next", OperationAccess::Read),
     ("gtd.repair", OperationAccess::Write),
+    ("gtd.revisit", OperationAccess::Write),
     ("gtd.tasks", OperationAccess::Read),
     ("gtd.transition", OperationAccess::Write),
     ("kg.proposal_cleanup", OperationAccess::Write),

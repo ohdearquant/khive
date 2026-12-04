@@ -215,10 +215,17 @@ kkernel kg fetch upstream --url https://github.com/org/kg-data.git --ref main \
 **Do not confuse `kg fetch`/`kg sync` with the top-level `kkernel sync`.** They share a name
 fragment but are different commands: `kkernel sync --repo . --db <path> [--namespace local]`
 rebuilds a **local** SQLite DB from the repo's own tracked `.khive/kg/*.ndjson` (no remote, no
-pin), atomically, via a `.tmp` file and rename, checkpointing the WAL first so no committed rows
-are left behind by the rename (`khive-vcs/src/sync.rs:822-882`). It writes no vectors: the report's
-`entities_without_vectors` counts the entities vector search cannot find yet, and stderr names
-`kkernel reindex --stale-only` for them. `--embed` runs that reindex (entities and notes, no
+pin), atomically: it builds the new database in a unique sibling staging directory and renames it
+over the target, checkpointing the WAL first so no committed rows are left behind by the rename.
+The derived `<db>.ann` directory is moved aside before the rename, put back if the rename fails,
+and removed once it succeeds (`run_sync_with_engines` in `khive-vcs/src/sync.rs`). It runs no inference: for the
+engines the config selects (`--config`, `KHIVE_CONFIG`, then config discovery anchored at the
+`--db` path) it carries an entity's vector from the previous target only when the namespace, model and
+prepared-input fingerprint still match the imported entity. The report's `vectors_carried` and
+`vectors_missing` count entity and model pairs carried and still due, and `previous_target` says
+whether the old target was absent, readable or unavailable (unavailable carries nothing and gives
+the reason). `entities_without_vectors` counts the entities vector search cannot find yet, and
+stderr names `kkernel reindex --stale-only` for them. `--embed` runs that reindex (entities and notes, no
 knowledge pass) on the rebuilt database after the rename and prints its report as a second JSON
 line. `kg fetch`/`kg sync` instead
 populate a **remote cache directory** with pin verification; it does not touch any SQLite file by
@@ -654,6 +661,20 @@ with the consumer name; they hold one row per consumer, namespace and model.
 The applied report gives the store's page counts before and after and the pages freed. Freed pages
 go on SQLite's free list and are reused by later writes; the file itself shrinks only after
 `VACUUM`. Files outside the database, such as an ANN snapshot on disk, are not touched.
+
+#### Recovering from a reduced-width index binding refusal
+
+An existing reduced-width vector table needs both the configured width and its active model
+identity in the database registry. For example, a previously registered custom provider may have
+created `vec_embeddinggemma_2_256` without an active registry entry for `embeddinggemma-2@256`.
+Startup preserves the table and returns an error.
+
+Remove the reduced peer from `[[engines]]` to resume serving through the remaining configured
+engines. Use `kkernel engine status embeddinggemma-2@256 --db <path>` to inspect the recorded
+identity. To recover that peer, restore a verified database backup containing the matching table
+and active model entry, or configure the peer in a separate writable database and explicitly
+re-embed the records there. Keep the original database for recovery. An index's width alone
+cannot identify the model and key version that produced it, so there is no automatic adoption.
 
 ### `kkernel vector`: capabilities and orphan cleanup
 

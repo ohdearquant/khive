@@ -226,12 +226,42 @@ async fn real_feedback_and_task_writers_page_exact_stored_fields_and_count_popul
             )
         })
         .collect();
-    assert!(
-        task_rows.len() >= 3,
-        "real transition, completion and legacy row"
-    );
     assert!(actual_by_id.contains_key(&historical_id));
-    for row in task_rows {
+    // The task writer stores one task_transitioned row per committed transition and
+    // completion, carrying the task and both statuses. The page returns it as stored.
+    let mut evidence: Vec<(String, String, String)> = Vec::new();
+    for row in task_rows
+        .iter()
+        .filter(|row| row["kind"] == "task_transitioned")
+    {
+        assert_eq!(row["target_id"], task_id, "{row}");
+        let write = &row["payload"]["gtd_write"];
+        assert_eq!(write["task_id"], task_id, "{row}");
+        evidence.push((
+            row["verb"].as_str().unwrap().to_owned(),
+            write["from_status"].as_str().unwrap().to_owned(),
+            write["to_status"].as_str().unwrap().to_owned(),
+        ));
+    }
+    evidence.sort();
+    assert_eq!(
+        evidence,
+        vec![
+            ("gtd.complete".into(), "active".into(), "done".into()),
+            ("gtd.transition".into(), "next".into(), "active".into()),
+        ]
+    );
+    // Every other row under these verbs is an audit row, the legacy one included, and the
+    // page infers no task identity or status onto it.
+    let audit_rows: Vec<_> = task_rows
+        .iter()
+        .filter(|row| row["kind"] != "task_transitioned")
+        .collect();
+    assert!(
+        audit_rows.iter().any(|row| row["id"] == historical_id),
+        "the legacy row is among the audit rows"
+    );
+    for row in audit_rows {
         assert_eq!(row["kind"], "audit");
         assert!(row["target_id"].is_null());
         for field in ["task_id", "prior_status", "new_status", "from", "to"] {

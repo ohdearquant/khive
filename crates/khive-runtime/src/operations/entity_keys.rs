@@ -261,13 +261,34 @@ pub fn entity_key_conflict(key: &str, existing_id: Option<Uuid>) -> RuntimeError
     .into()
 }
 
+pub(super) fn entity_key_contention_error() -> RuntimeError {
+    KhiveError::unavailable("entity key was claimed and released during every attempt")
+        .with_details(khive_types::Details::new_owned([(
+            "reason",
+            "entity_key_contention".to_owned(),
+        )]))
+        .into()
+}
+
+pub(super) fn exhausted_entity_restore(
+    id: Uuid,
+    taken: &[EntityKeyHolder],
+    disclose: &(dyn Fn(&str) -> bool + Sync),
+) -> RuntimeError {
+    if taken.is_empty() {
+        entity_key_contention_error()
+    } else {
+        restore_entity_key_conflict(id, taken, disclose, None)
+    }
+}
+
 /// `restore_key_conflict` naming every key another live entity took while
 /// entity `id` was deleted. The entity stays deleted.
 ///
 /// A holder's id is named, in the message and in `taken_keys`, only for a
 /// kind `disclose` admits, as `key_conflict` names `existing_id` only where
 /// the caller may list the holder. The kind and key are always named.
-fn restore_entity_key_conflict(
+pub(super) fn restore_entity_key_conflict(
     id: Uuid,
     taken: &[EntityKeyHolder],
     disclose: &(dyn Fn(&str) -> bool + Sync),
@@ -415,10 +436,7 @@ impl KhiveRuntime {
             Some(holder) => Ok(KeyedEntityCreate::Conflict {
                 existing_id: holder.id,
             }),
-            None => Err(RuntimeError::Internal(format!(
-                "keyed entity create: key {key:?} was claimed and released again during \
-                 {KEYED_CREATE_ATTEMPTS} claims"
-            ))),
+            None => Err(entity_key_contention_error()),
         }
     }
 
@@ -553,23 +571,6 @@ impl KhiveRuntime {
             .entities(token)?
             .get_entity_by_key(token.namespace().as_str(), kind, key)
             .await?)
-    }
-
-    /// Refuse a restore of entity `id` while another live entity holds any
-    /// key `id` released. `disclose` says, per kind, whether the refusal may
-    /// name the holder's id.
-    pub(super) async fn refuse_restore_over_taken_keys(
-        &self,
-        token: &NamespaceToken,
-        id: Uuid,
-        disclose: &(dyn Fn(&str) -> bool + Sync),
-    ) -> RuntimeResult<()> {
-        let taken = self.entities(token)?.taken_entity_keys(id).await?;
-        if taken.is_empty() {
-            Ok(())
-        } else {
-            Err(restore_entity_key_conflict(id, &taken, disclose, None))
-        }
     }
 }
 

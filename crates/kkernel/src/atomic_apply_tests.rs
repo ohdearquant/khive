@@ -851,6 +851,94 @@ async fn atomic_transition_then_stale_noop_rolls_back_whole_unit() {
 }
 
 #[tokio::test]
+async fn atomic_parked_transition_commits_the_date_and_preserves_the_noop_assertion() {
+    let runtime = scratch_runtime();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let task_id = seed_task(&runtime, &token, "inbox").await;
+    let registry = full_registry(&runtime);
+    let date = "2026-01-02T14:00:00.123456789+05:30";
+    let (park, _) = prepare_one(
+        &runtime,
+        &token,
+        &registry,
+        "gtd.transition",
+        &json!({"id":task_id.to_string(),"status":"someday","revisit_at":date}),
+    )
+    .await
+    .unwrap();
+    let (assert_inbox, _) = prepare_one(
+        &runtime,
+        &token,
+        &registry,
+        "gtd.transition",
+        &json!({"id":task_id.to_string(),"status":"inbox"}),
+    )
+    .await
+    .unwrap();
+    let outcome = khive_runtime::atomic_runner::run_atomic_unit(
+        runtime.sql().as_ref(),
+        vec![park, assert_inbox],
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            AtomicRunOutcome::RolledBack {
+                failed_op_index: 1,
+                failure: AtomicOpFailure::GuardFailed { observed: 0, .. }
+            }
+        ),
+        "{outcome:?}"
+    );
+    let store = runtime.notes(&token).unwrap();
+    let before = store.get_note(task_id).await.unwrap().unwrap();
+    assert_eq!(task_properties(&before)["status"], "inbox");
+    assert!(task_properties(&before).get("revisit_at").is_none());
+
+    let (park, _) = prepare_one(
+        &runtime,
+        &token,
+        &registry,
+        "gtd.transition",
+        &json!({"id":task_id.to_string(),"status":"someday","revisit_at":date}),
+    )
+    .await
+    .unwrap();
+    let outcome = khive_runtime::atomic_runner::run_atomic_unit(runtime.sql().as_ref(), vec![park])
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, AtomicRunOutcome::Committed { .. }),
+        "{outcome:?}"
+    );
+    let after = store.get_note(task_id).await.unwrap().unwrap();
+    assert_eq!(task_properties(&after)["status"], "someday");
+    assert_eq!(
+        task_properties(&after)["revisit_at"],
+        "2026-01-02T08:30:00.123456789Z"
+    );
+    assert!(prepare_one(
+        &runtime,
+        &token,
+        &registry,
+        "gtd.transition",
+        &json!({"id":task_id.to_string(),"status":"someday","revisit_at":null}),
+    )
+    .await
+    .is_err());
+    assert!(prepare_one(
+        &runtime,
+        &token,
+        &registry,
+        "gtd.revisit",
+        &json!({"id":task_id.to_string(),"expected_status":"someday","revisit_at":null}),
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
 async fn atomic_version_only_change_then_stale_noop_rolls_back_whole_unit() {
     let runtime = scratch_runtime();
     let token = runtime
@@ -1788,3 +1876,210 @@ async fn atomic_delete_runs_the_owning_pack_note_delete_hook() {
 
 include!("atomic_project_origin_tests.rs");
 include!("atomic_apply/parameter_alias_tests.rs");
+
+#[tokio::test]
+async fn atomic_gtd_evidence_links_committed_members_and_omits_rolled_back_units() {
+    if crate::test_process::run_in_child() {
+        return;
+    }
+    use khive_storage::{Event, EventFilter, PageRequest};
+    use khive_types::EventKind;
+
+    let runtime = scratch_runtime();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let mut config = runtime.config().clone();
+    config.packs = vec!["kg".into(), "gtd".into()];
+    config.actor_id = Some("atomic-auditor".into());
+    let first = seed_task(&runtime, &token, "inbox").await;
+    let second = seed_task(&runtime, &token, "next").await;
+    let op = |verb: &str, id: Uuid, status: &str| OpsFileEntry {
+        tool: verb.into(),
+        args: json!({"id": id, "status": status}),
+    };
+    let run = execute_atomic_ops_file(
+        vec![
+            op("gtd.transition", first, "next"),
+            op("gtd.complete", second, "done"),
+        ],
+        config.clone(),
+        &KhiveConfig::default(),
+        20,
+    )
+    .await
+    .expect("both tasks committed");
+    assert_eq!(run["summary"]["succeeded"], 2);
+
+    let load = async || -> Vec<Event> {
+        runtime
+            .backend()
+            .events_for_namespace("local")
+            .unwrap()
+            .query_events(
+                EventFilter::default(),
+                PageRequest {
+                    limit: 30,
+                    offset: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|row| row.verb == "atomic.batch" || row.kind == EventKind::TaskTransitioned)
+            .collect()
+    };
+    let before = load().await;
+    assert_eq!(before.len(), 3);
+    let anchor = before
+        .iter()
+        .find(|row| row.verb == "atomic.batch")
+        .unwrap();
+    assert_eq!(anchor.payload, json!({"kind": "gtd_atomic_batch"}));
+    assert!(anchor.op_index.is_none());
+    for (index, (id, from, to)) in [(first, "inbox", "next"), (second, "next", "done")]
+        .into_iter()
+        .enumerate()
+    {
+        let row = before.iter().find(|row| row.target_id == Some(id)).unwrap();
+        assert_eq!(row.op_index, Some(index as u32));
+        let facts = &row.payload["gtd_write"];
+        assert_eq!(facts["batch_event_id"], json!(anchor.id));
+        assert_eq!(facts["op_index"], index);
+        assert_eq!(facts["task_id"], json!(id));
+        assert_eq!(facts["actor"], "actor:atomic-auditor");
+        assert_eq!(facts["from_status"], from);
+        assert_eq!(facts["to_status"], to);
+    }
+
+    let doomed = seed_task(&runtime, &token, "inbox").await;
+    let rolled_back = execute_atomic_ops_file(
+        vec![
+            op("gtd.transition", doomed, "next"),
+            op("gtd.transition", doomed, "inbox"), // stale guarded assertion
+        ],
+        config,
+        &KhiveConfig::default(),
+        20,
+    )
+    .await
+    .expect("rollback receipt");
+    assert_eq!(rolled_back["summary"]["succeeded"], 0);
+    assert_eq!(load().await, before);
+    let task = runtime
+        .notes(&token)
+        .unwrap()
+        .get_note(doomed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task_properties(&task)["status"], "inbox");
+}
+
+#[tokio::test]
+async fn atomic_parked_transition_records_one_event_and_same_status_assertion_records_none() {
+    if crate::test_process::run_in_child() {
+        return;
+    }
+    use khive_storage::{EventFilter, PageRequest};
+    use khive_types::EventKind;
+
+    let runtime = scratch_runtime();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let mut config = runtime.config().clone();
+    config.packs = vec!["kg".into(), "gtd".into()];
+    config.actor_id = Some("atomic-auditor".into());
+    let task_id = seed_task(&runtime, &token, "inbox").await;
+    let transition = async |args| {
+        execute_atomic_ops_file(
+            vec![OpsFileEntry {
+                tool: "gtd.transition".into(),
+                args,
+            }],
+            config.clone(),
+            &KhiveConfig::default(),
+            20,
+        )
+        .await
+        .unwrap()
+    };
+    let load_events = async || {
+        let rows = runtime
+            .backend()
+            .events_for_namespace("local")
+            .unwrap()
+            .query_events(
+                EventFilter::default(),
+                PageRequest {
+                    limit: 30,
+                    offset: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .items;
+        let request_audits = rows
+            .iter()
+            .filter(|row| row.verb == "gtd.transition" && row.kind == EventKind::Audit)
+            .count();
+        let evidence = rows
+            .into_iter()
+            .filter(|row| {
+                row.verb == "atomic.batch"
+                    || row.kind == EventKind::TaskTransitioned
+                    || row.payload.get("gtd_write").is_some()
+            })
+            .collect::<Vec<_>>();
+        (evidence, request_audits)
+    };
+
+    let parked = transition(json!({
+        "id": task_id, "status": "someday", "revisit_at": "2026-01-02T14:00:00.123456789+05:30",
+    }))
+    .await;
+    assert_eq!(parked["summary"]["succeeded"], 1);
+    assert_eq!(parked["results"][0]["result"]["transitioned"], true);
+    let store = runtime.notes(&token).unwrap();
+    let before_assertion = store.get_note(task_id).await.unwrap().unwrap();
+    assert_eq!(task_properties(&before_assertion)["status"], "someday");
+    assert_eq!(
+        task_properties(&before_assertion)["revisit_at"],
+        "2026-01-02T08:30:00.123456789Z"
+    );
+
+    let (committed_evidence, request_audits) = load_events().await;
+    assert_eq!(request_audits, 0, "atomic CLI has no dispatch audit row");
+    assert_eq!(committed_evidence.len(), 2, "{committed_evidence:?}");
+    let anchor = committed_evidence
+        .iter()
+        .find(|row| row.verb == "atomic.batch")
+        .expect("one batch anchor");
+    assert_eq!(anchor.payload, json!({"kind": "gtd_atomic_batch"}));
+    assert!(anchor.op_index.is_none());
+    let member = committed_evidence
+        .iter()
+        .find(|row| row.kind == EventKind::TaskTransitioned)
+        .expect("one typed transition");
+    assert_eq!(member.verb, "gtd.transition");
+    assert_eq!(member.target_id, Some(task_id));
+    assert_eq!(member.op_index, Some(0));
+    assert_eq!(
+        member.payload["gtd_write"],
+        json!({
+            "kind": "transition", "task_id": task_id, "actor": "actor:atomic-auditor",
+            "from_status": "inbox", "to_status": "someday",
+            "batch_event_id": anchor.id, "op_index": 0,
+        })
+    );
+
+    let assertion = transition(json!({"id": task_id, "status": "someday"})).await;
+    assert_eq!(assertion["summary"]["succeeded"], 1);
+    assert_eq!(assertion["results"][0]["result"]["transitioned"], false);
+    assert_eq!(assertion["results"][0]["result"]["note_recorded"], false);
+    let after_assertion = store.get_note(task_id).await.unwrap().unwrap();
+    assert_eq!(after_assertion.properties, before_assertion.properties);
+    assert_eq!(after_assertion.version, before_assertion.version);
+    assert_eq!(after_assertion.updated_at, before_assertion.updated_at);
+    let (after_evidence, request_audits) = load_events().await;
+    assert_eq!(request_audits, 0, "atomic CLI has no dispatch audit row");
+    assert_eq!(after_evidence, committed_evidence);
+}

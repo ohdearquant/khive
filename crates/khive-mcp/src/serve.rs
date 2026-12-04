@@ -399,8 +399,18 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
                 &default_runtime,
                 declared_backend_db_paths.clone(),
                 diagnostic_backends.clone(),
-            ),
+            )?,
         );
+    }
+
+    let gtd_event_coverage_gap = per_pack_runtimes_local
+        .get("brain")
+        .zip(per_pack_runtimes_local.get("gtd"))
+        .is_some_and(|(brain, gtd)| !std::ptr::eq(brain.backend(), gtd.backend()));
+    if gtd_event_coverage_gap {
+        if let Some(brain) = per_pack_runtimes_local.get_mut("brain") {
+            brain.mark_gtd_event_coverage_gap();
+        }
     }
 
     // ADR-160 D3: resolve the config-selected `BlobStore` once, pair it with

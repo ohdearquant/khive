@@ -1094,7 +1094,9 @@ impl BrainPack {
                 profile_resolution = "serve_ledger";
                 serve_attribution = ServeAttribution::Profile;
                 forced_zero_weight = false;
-            } else if ledger_attribution != Some(ServeAttribution::Unspecified) {
+            } else if ledger_attribution
+                != Some(crate::serve_ledger::LedgerServeAttribution::Unspecified)
+            {
                 // ADR-081 §4 fail-safe: only a row stamped `unspecified`
                 // permits legacy binding/default fallback. A null accounting
                 // profile otherwise records the implicit event at zero weight.
@@ -1406,14 +1408,18 @@ impl BrainPack {
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
+        use crate::serve_ledger::LedgerServeAttribution;
+
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct RecordServeParams {
             consumer_kind: String,
             served_by_profile_id: Option<String>,
             #[serde(default)]
-            serve_attribution: Option<ServeAttribution>,
+            serve_attribution: Option<LedgerServeAttribution>,
             target_ids: Vec<String>,
+            #[serde(default)]
+            ordered_targets: bool,
             query_raw: String,
             served_at: Option<i64>,
         }
@@ -1429,17 +1435,37 @@ impl BrainPack {
             }));
         }
 
+        // A caller that names no attribution and no profile has shown nothing
+        // about which profile served, so its rows keep a null marker and
+        // feedback reads them at zero weight.
+        let attribution = p.serve_attribution.or_else(|| {
+            p.served_by_profile_id
+                .is_some()
+                .then_some(LedgerServeAttribution::Profile)
+        });
+        if attribution == Some(LedgerServeAttribution::ConfiguredDefaults)
+            && p.served_by_profile_id.is_some()
+        {
+            return Err(RuntimeError::InvalidInput(
+                "configured_defaults cannot carry a served_by_profile_id".into(),
+            ));
+        }
         let namespace = token.namespace().as_str().to_string();
         let query_class = crate::serve_ledger::compute_query_class(&p.query_raw);
         let served_at = p.served_at.unwrap_or_else(|| Utc::now().timestamp_micros());
         let sql = self.runtime.sql();
 
+        let actor = token.actor();
+        let served_to_actor =
+            (!actor.is_anonymous()).then(|| format!("{}:{}", actor.kind, actor.id));
         let rows = p
             .target_ids
-            .iter()
-            .map(|target_id| crate::serve_ledger::ServeLedgerInsert {
+            .into_iter()
+            .enumerate()
+            .map(|(rank, target_id)| crate::serve_ledger::ServeLedgerInsert {
                 id: uuid::Uuid::new_v4().to_string(),
-                target_id: target_id.clone(),
+                target_id,
+                rank: p.ordered_targets.then_some(rank as i64),
             })
             .collect::<Vec<_>>();
         let summary = match crate::serve_ledger::record_serves(
@@ -1453,7 +1479,8 @@ impl BrainPack {
             &query_class,
             &p.query_raw,
             served_at,
-            p.serve_attribution.map(ServeAttribution::as_str),
+            attribution.map(LedgerServeAttribution::as_str),
+            served_to_actor.as_deref(),
         )
         .await
         {

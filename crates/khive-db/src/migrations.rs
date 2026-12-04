@@ -439,6 +439,7 @@ const V68_UP: &str = include_str!("../sql/068-entity-aliases.sql");
 pub const ENTITY_ALIASES_DDL: &str = V68_UP;
 
 const V69_UP: &str = include_str!("../sql/069-entity-key-kind-guard.sql");
+const V70_UP: &str = include_str!("../sql/070-brain-serve-ledger-observation.sql");
 
 /// DDL for the trigger on `entities` that refuses a kind change of a live
 /// entity holding keys, and a restore under a kind other than the one its keys
@@ -509,6 +510,30 @@ fn migrate_proposal_archive(tx: &rusqlite::Transaction<'_>) -> Result<(), Sqlite
         Some(_) => Err(SqliteError::migration_message(
             58,
             "incompatible proposals_open.archived_at: expected an ordinary nullable INTEGER column without a default or primary key",
+        )),
+    }
+}
+
+// Ledger-tail replay may retain both V70 columns; a replay then re-creates only the index.
+fn migrate_brain_serve_ledger_observation(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), SqliteError> {
+    let rank = schema_column_exists(tx, "brain_serve_ledger", "rank")?;
+    let actor = schema_column_exists(tx, "brain_serve_ledger", "served_to_actor")?;
+    match (rank, actor) {
+        (false, false) => tx
+            .execute_batch(V70_UP)
+            .map_err(|error| SqliteError::migration(70, error)),
+        (true, true) => {
+            let (_, index) = V70_UP.split_once("CREATE INDEX").ok_or_else(|| {
+                SqliteError::migration_message(70, "V70 carries no index statement")
+            })?;
+            tx.execute_batch(&format!("CREATE INDEX{index}"))
+                .map_err(|error| SqliteError::migration(70, error))
+        }
+        _ => Err(SqliteError::migration_message(
+            70,
+            "brain_serve_ledger carries only one of rank and served_to_actor",
         )),
     }
 }
@@ -938,6 +963,11 @@ pub const MIGRATIONS: &[VersionedMigration] = &[
         version: 69,
         name: "entity_key_kind_guard",
         up: V69_UP,
+    },
+    VersionedMigration {
+        version: 70,
+        name: "brain_serve_ledger_observation",
+        up: V70_UP,
     },
 ];
 
@@ -2243,6 +2273,8 @@ fn apply_versioned_migration(
     } else if migration.version == 66 {
         migrate_undelivered_due_index(&tx)
             .map_err(|error| SqliteError::migration(migration.version, error))?;
+    } else if migration.version == 70 {
+        migrate_brain_serve_ledger_observation(&tx)?;
     } else if migration.name == SESSION_IDENTITY_MIGRATION_NAME {
         tx.execute_batch(migration.up)
             .map_err(|error| SqliteError::migration(migration.version, error))?;

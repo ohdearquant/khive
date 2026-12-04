@@ -82,6 +82,7 @@ impl PackRuntime for GtdPack {
             "gtd.census" => self.handle_census(token, params).await,
             "gtd.counts" => self.handle_counts(token, params).await,
             "gtd.repair" => self.handle_repair(token, params).await,
+            "gtd.revisit" => self.handle_revisit(token, params).await,
             "gtd.next" => self.handle_next(token, params).await,
             "gtd.complete" => self.handle_complete(token, params).await,
             "gtd.tasks" => self.handle_tasks(token, params).await,

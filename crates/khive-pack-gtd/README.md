@@ -1,27 +1,27 @@
 # khive-pack-gtd
 
 The GTD (Getting Things Done) verb pack for khive. Adds the `task` note kind
-and five task-management verbs (`assign`, `next`, `complete`, `tasks`, `transition`)
-over the notes substrate, the read-only `gtd.census` timestamp census, and explicit
-`gtd.repair` for caller-specified historical corrections.
+and nine verbs for task management, scoped task reads, and explicit historical
+repair over the notes substrate.
 
 ## Verbs
 
-| Verb             | What it does                                                                          |
-| ---------------- | ------------------------------------------------------------------------------------- |
-| `gtd.census`     | Count task timestamp values by raw numeric magnitude without repair or unit inference |
-| `gtd.counts`     | Per-assignee task counts by status, plus open rows of one tag; no task bodies         |
-| `gtd.assign`     | Create a task (note with `kind=task`); defaults `status=inbox`, `priority=p2`         |
-| `gtd.next`       | List actionable tasks; optionally include blocked/broken dependency states            |
+| Verb             | What it does                                                                                 |
+| ---------------- | -------------------------------------------------------------------------------------------- |
+| `gtd.census`     | Count task timestamp values by raw numeric magnitude without repair or unit inference        |
+| `gtd.counts`     | Per-assignee task counts by status, plus open rows of one tag; no task bodies                |
+| `gtd.assign`     | Create a task (note with `kind=task`); defaults `status=inbox`, `priority=p2`                |
+| `gtd.next`       | List actionable tasks; optionally include blocked/broken dependency states                   |
 | `gtd.repair`     | Preview or apply explicit timestamp and legacy-status corrections with observed-value checks |
-| `gtd.complete`   | Mark a task `done` (or `cancelled`) with an optional result note                      |
-| `gtd.tasks`      | Filtered task listing by status, assignee, priority                                   |
-| `gtd.transition` | Explicit lifecycle change, validated against the state machine below                  |
+| `gtd.complete`   | Mark a task `done` (or `cancelled`) with an optional result note                             |
+| `gtd.tasks`      | Filtered task listing by status, assignee, priority                                          |
+| `gtd.transition` | Explicit lifecycle change, validated against the state machine below                         |
+| `gtd.revisit`    | Set or clear the revisit date of a waiting or someday task                                   |
 
-All eight verbs are declared in `GTD_HANDLERS` (`src/vocab.rs`) and dispatched
+All nine verbs are declared in `GTD_HANDLERS` (`src/vocab.rs`) and dispatched
 by `GtdPack::dispatch` (`src/pack.rs`).
 
-`gtd.complete` and `gtd.transition` are by-ID operations: a full UUID or a
+`gtd.complete`, `gtd.transition` and `gtd.revisit` are by-ID operations: a full UUID or a
 unique 8+ character hexadecimal prefix resolves without a namespace filter,
 as required by ADR-007. The task keeps its original namespace attribution;
 authorization remains the Gate's responsibility.
@@ -73,6 +73,13 @@ transitions are permitted from either. Common aliases are accepted on write:
 `todo=inbox`, `in_progress=active`, `blocked=waiting`, `later=someday`,
 `finished=done`.
 
+Waiting and someday tasks can carry a `revisit_at` instant separate from their
+deadline. Set it on assignment or when moving into a parked status. Use
+`gtd.revisit(id, revisit_at, expected_status)` to edit or clear it while the task
+stays parked. Find elapsed dates with `gtd.tasks(revisit_due=true)` and see
+per-status date coverage with `gtd.counts(include_revisit=true)`. See the
+[revisit date contract](docs/api/task-query.md#parked-task-revisit-dates).
+
 The pack also extends the base `depends_on` edge endpoint contract
 ([ADR-002](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-002-edge-ontology.md))
 to allow `task`→`task` edges (`GTD_EDGE_RULES`), so task blockers are
@@ -81,6 +88,10 @@ entity→entity. Dependency writes reject direct and transitive cycles. Task que
 results include `dependency_state`, `actionable`, and structural `blocked_by`
 diagnostics; `gtd.next(include_blocked=true)` includes blocked or broken candidates
 after ready work for triage.
+
+`gtd.tasks` and `gtd.next` accept `paged=true` for a stable envelope with
+`items`, `has_more` and `next_offset`. Pass `include_total=true` with it to
+count every eligible match. See [task pages](docs/api/task-query.md#opt-in-page-envelopes).
 
 ## Usage
 

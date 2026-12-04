@@ -304,6 +304,7 @@ fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
     for pair in [
         ("get", "id"),
         ("knowledge.search", "query"),
+        ("memory.recall", "include_result_status"),
         ("schedule.remind", "at"),
         ("comm.thread", "id"),
     ] {
@@ -335,6 +336,41 @@ fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
         errors.is_empty(),
         "ADR-084 metadata conformance:\n{}",
         errors.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn default_registry_exposes_nine_gtd_and_183_public_verbs() {
+    let names = RuntimeConfig::built_in_packs();
+    assert_eq!(names.len(), 14);
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        brain_profile: None,
+        packs: names.clone(),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    PackRegistry::register_packs(&names, runtime, &mut builder).unwrap();
+    let registry = builder.build().unwrap();
+    let all = registry
+        .dispatch("verbs", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(all["total"], 183);
+    let gtd = registry
+        .dispatch("verbs", serde_json::json!({"pack":"gtd"}))
+        .await
+        .unwrap();
+    assert_eq!(gtd["total"], 9);
+    assert_eq!(
+        gtd["verbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["verb"] == "gtd.revisit")
+            .count(),
+        1
     );
 }
 

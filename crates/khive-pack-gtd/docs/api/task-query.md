@@ -108,6 +108,56 @@ The same filters, order, dependency checks and page shapes apply with or without
 uses `$prev.tasks[0].full_id`. The chain receives only the selected fields.
 Requested nulls, timestamps and full UUIDs survive presentation and formatting.
 
+## Parked task revisit dates
+
+Set `revisit_at` on `gtd.assign` with status `waiting` or `someday`, or
+put it in `properties` when creating a task through KG. The date must have a
+timezone-bearing RFC 3339 timestamp, such as `2026-11-29T14:00:00-05:00`.
+It lives under `properties.revisit_at` in a full task receipt and is
+independent of `due`. Assignment replay compares its instant in UTC as well
+as the existing content.
+
+A real `gtd.transition` into a parked status can set a date or clear it
+with null. Leaving either parked state for an unparked state clears the date,
+including on completion or cancellation. Between parked states, omission
+preserves the date.
+
+Use `gtd.revisit(id, revisit_at, expected_status)` to edit only the date.
+`expected_status` is the parked status you observed. The writer compares it
+and the resolved task revision. Pass null to clear the date. An equal instant
+succeeds without a write. The receipt contains `id`, `full_id`, `status`,
+`revisit_at` and `changed`.
+
+`gtd.tasks(revisit_due=true)` selects live waiting and someday tasks with a
+valid date at or before the UTC instant captured for that request. Its
+visibility, other filters, order, limit and continuation rules still apply.
+`gtd.counts(assignee=..., include_revisit=true)` adds a `revisit` object with
+`waiting` and `someday` entries, each containing `with_date` and
+`without_date`. Each pair sums to its status count from the same snapshot.
+Missing, null and malformed stored dates count as undated. An elapsed date
+leaves the task parked until a caller acts.
+
+## Opt-in page envelopes
+
+Pass `paged=true` to `gtd.tasks` or `gtd.next` to receive an object with
+`items`, `has_more` and `next_offset`. A terminal page carries
+`has_more: false` and `next_offset: null`. Empty pages still carry
+`items: []`. Continue with the returned offset and the same filters.
+Changes between calls can shift a task into or out of a page.
+
+`gtd.next` pages after filtering dependencies and applying its priority order.
+It accepts `offset` only with `paged=true` and keeps its 20,000-candidate cap.
+`gtd.tasks` applies its ordinary visibility and other filters before paging.
+Applicable limit clamps and default-filter notes remain on the envelope.
+
+Add `include_total=true` to count eligible rows before offset and limit from
+the same selection. It requires `paged=true`. Counting can require visiting
+all matches. The ordinary paged response checks one additional eligible row
+and leaves out `total`.
+
+Combine `revisit_due=true` and `paged=true` on `gtd.tasks` to page through
+elapsed revisit dates. An explicit total counts the due matches before paging.
+
 ## Compact task pages
 
 Pass `gtd.tasks(compact=true)` to request `id`, `title`, `status`, `priority`,

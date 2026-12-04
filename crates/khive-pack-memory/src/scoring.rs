@@ -597,6 +597,10 @@ pub fn normalize_min_score(score: f64) -> Result<f32, crate::config::MinScoreErr
         })
 }
 
+/// Most distinct characters a word may have and still count as repeated-character
+/// gibberish in [`is_meaningful_recall_query`].
+const MAX_REPEATED_WORD_DISTINCT_CHARS: usize = 3;
+
 /// Returns `true` if the query has enough semantic content for meaningful recall.
 pub fn is_meaningful_recall_query(query: &str) -> bool {
     let trimmed = query.trim();
@@ -617,6 +621,9 @@ pub fn is_meaningful_recall_query(query: &str) -> bool {
     }
 
     // Detect repeated-character patterns: "aaaa", "aaa bbb ccc" (gibberish).
+    // A word counts as repeated only when it is built from a handful of
+    // characters: a low diversity ratio alone also matches real words
+    // ("Mississippi", 4 of 11) and identifiers ("deadbeefdeadbeef", 5 of 16).
     let words: Vec<&str> = trimmed
         .split_whitespace()
         .filter(|w| w.chars().any(is_alpha_or_cjk))
@@ -631,7 +638,8 @@ pub fn is_meaningful_recall_query(query: &str) -> bool {
                 .iter()
                 .map(|c| c.to_lowercase().next().unwrap_or(*c))
                 .collect();
-            (unique.len() as f32) / (chars.len() as f32) < 0.4
+            unique.len() <= MAX_REPEATED_WORD_DISTINCT_CHARS
+                && (unique.len() as f32) / (chars.len() as f32) < 0.4
         });
         if all_repeated {
             return false;

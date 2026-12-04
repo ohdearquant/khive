@@ -503,6 +503,10 @@ impl<P: khive_runtime::pack::PackRuntime> khive_runtime::pack::PackRuntime for B
         self.0.requires()
     }
 
+    fn default_read_verbs(&self) -> &'static [&'static str] {
+        self.0.default_read_verbs()
+    }
+
     fn note_kind_specs(&self) -> &'static [khive_runtime::NoteKindSpec] {
         self.0.note_kind_specs()
     }

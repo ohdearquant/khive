@@ -493,6 +493,10 @@ async fn assign_refuses_a_parameter_field_or_a_reserved_key_inside_properties() 
             "properties.depends_on is a gtd.assign parameter; pass it as depends_on",
         ),
         (
+            json!({"revisit_at": "2026-12-10"}),
+            "properties.revisit_at is a gtd.assign parameter; pass it as revisit_at",
+        ),
+        (
             json!({"khive:secret_gate": "exempted:x"}),
             "khive:secret_gate",
         ),

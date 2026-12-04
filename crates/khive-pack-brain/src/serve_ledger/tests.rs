@@ -122,6 +122,7 @@ async fn record_serves_empty_input_does_not_acquire_writer() {
         "raw query",
         7,
         None,
+        None,
     )
     .await
     .expect("empty batch must succeed");
@@ -139,14 +140,17 @@ async fn record_serves_uses_one_ordered_batch_and_affected_count() {
         ServeLedgerInsert {
             id: "row-a".into(),
             target_id: "target-a".into(),
+            rank: Some(0),
         },
         ServeLedgerInsert {
             id: "row-b".into(),
             target_id: "target-b".into(),
+            rank: Some(1),
         },
         ServeLedgerInsert {
             id: "row-c".into(),
             target_id: "target-c".into(),
+            rank: Some(2),
         },
     ];
 
@@ -162,6 +166,7 @@ async fn record_serves_uses_one_ordered_batch_and_affected_count() {
         "Literal Raw Query",
         456,
         Some("profile"),
+        Some("actor:ledger-fixture"),
     )
     .await
     .expect("captured batch must succeed");
@@ -209,6 +214,11 @@ async fn record_serves_uses_one_ordered_batch_and_affected_count() {
             Some(SqlValue::Integer(456))
         ));
         assert_eq!(text_param(statement, 10), "profile");
+        assert!(matches!(
+            statement.params.get(11),
+            Some(SqlValue::Integer(rank)) if Some(*rank) == row.rank
+        ));
+        assert_eq!(text_param(statement, 12), "actor:ledger-fixture");
     }
 }
 
@@ -248,10 +258,12 @@ async fn record_serves_rolls_back_earlier_rows_on_late_id_collision() {
         ServeLedgerInsert {
             id: "must-roll-back".into(),
             target_id: "fresh-target".into(),
+            rank: None,
         },
         ServeLedgerInsert {
             id: "colliding-id".into(),
             target_id: "different-target".into(),
+            rank: None,
         },
     ];
     record_serves(
@@ -265,6 +277,7 @@ async fn record_serves_rolls_back_earlier_rows_on_late_id_collision() {
         "batch-class",
         "batch query",
         2,
+        None,
         None,
     )
     .await

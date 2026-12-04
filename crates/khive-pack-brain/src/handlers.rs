@@ -96,9 +96,18 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
         description: "Windowed event counts grouped by kind, actor, and verb over the event \
             plane. Optional group_by=[\"verb\",\"actor\"] emits a nested counts_by_verb_and_actor \
             map over the same events; when truncated it is named counts_by_verb_and_actor_page_scoped. \
-            Only that ordered pair is supported; omission/null adds no cross. Grouping reuses the \
-            existing actor scope and event-row caps, with no distinct-cell budget. Use kind=\"audit\" \
+            Optional group_by=[\"from_status\",\"to_status\",\"actor\"] instead aggregates committed \
+            GTD lifecycle evidence. It reports assignments with an absent prior status; repairs and \
+            no-lifecycle diagnostics do not contribute. The missing_transition_evidence object gives \
+            an unknown commit/transition count for the observed untyped historical rows. Unknown \
+            writer settlement and confirmed withheld events have separate counts. All GTD grouping \
+            keys use the _page_scoped suffix when truncated. Omission or null adds no grouping. Grouping \
+            applies the existing actor scope and row caps. Use kind=\"audit\" \
             for a dispatch-audit census and exhaustive=true when the complete window is needed. \
+            Pass verb (one name or an array of at most 64 names) to restrict every count, window_event_total \
+            and counts_by_error_class to those verbs' rows, so one verb's failure classes take one \
+            call; a name no row carries counts zero rather than being refused, and the result \
+            echoes verb as it echoes kind. \
             Non-success audit rows additionally split by their known payload.error_class in \
             counts_by_error_class; missing, malformed or unknown classes contribute only to \
             unclassified_error_count. Both keys are absent when no failed audit row was read, \
@@ -124,7 +133,7 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
             each is renamed to an explicitly incomplete key (total_page_scoped, \
             total_cost_unit_page_scoped) instead of being returned under its normal name. \
             window_event_total always carries the true count regardless. \
-            `kind`/`actor` filters are applied in SQL before the internal window cap \
+            `kind`/`actor`/`verb` filters are applied in SQL before the internal window cap \
             — `window_event_total` reflects the filtered total as counted at its own read \
             instant (an independent read from the returned rows) even when \
             truncated=true. For a per-actor count of a specific low-frequency kind, pass \
@@ -139,7 +148,7 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
             the live event plane: rows appended while the call paginates may be excluded; \
             bound `until` in the past for a closed population. Exhaustive windows matching more than \
             2,000,000 events are rejected rather than returned as partial aggregates; narrow \
-            since/until or add actor/kind filters. Scope defaults to the caller; named foreign \
+            since/until or add actor/kind/verb filters. Scope defaults to the caller; named foreign \
             actors must be visible, and all_actors=true requires the serving brain.fleet_readers \
             allowlist. The window covers exactly one namespace: the caller's own, or the one named \
             by an explicit `namespace=` argument. The result's `scope` states which namespace the \
@@ -194,10 +203,28 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {
+                name: "verb",
+                param_type: "string | array<string>",
+                required: false,
+                description: "Filter to one verb name (e.g. \"search\") or a non-empty array of at most 64 names (repeats count toward the limit and match once), matched exactly against each row's stored verb in the query before the window cap. A longer array is refused as invalid input. A name no row carries counts zero rather than being refused. Omit for all verbs.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            khive_types::ParamDef {
                 name: "group_by",
                 param_type: "array",
                 required: false,
-                description: "Optional ordered pair [\"verb\", \"actor\"] only. Returns a nested verb→actor count map over the same authorized event window; uses the _page_scoped key when truncated. Omission or null emits no cross. Reversed, repeated, unknown, or other dimensions are rejected.",
+                description: "Optional [\"verb\",\"actor\"] or [\"from_status\",\"to_status\",\"actor\"] \
+                    in that order. Returns verb and actor counts or committed GTD lifecycle groups \
+                    over the authorized event window. Grouped keys gain a _page_scoped suffix when \
+                    truncated. Omission or null emits no grouping. Reversed, repeated, unknown, or \
+                    other dimensions, wrong lengths, and non-array values are rejected.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            khive_types::ParamDef {
+                name: "include_serve_ledger",
+                param_type: "boolean",
+                required: false,
+                description: "Default false. Include exact committed recall-target counts by UTC day, resolved actor, recorded accounting profile and serve attribution. Uses the same namespace, actor and window applied to served_at. Kind must be omitted or recall_executed; verb filtering is unsupported. Grouping and exhaustive apply only to the event aggregates. A window over 50,000 matching committed recall-target rows is refused; narrow since/until or select one actor. Returned-hit coverage is unknown.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {
@@ -495,10 +522,24 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {
+                name: "serve_attribution",
+                param_type: "string",
+                required: false,
+                description: "Accepts profile, unattributed, unspecified, or configured_defaults. When omitted, defaults to profile with a served_by_profile_id; without one the rows carry no marker, and feedback reads them at zero weight.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            khive_types::ParamDef {
                 name: "target_ids",
                 param_type: "array",
                 required: true,
                 description: "Note/entity ids that were served; one ledger row per id.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            khive_types::ParamDef {
+                name: "ordered_targets",
+                param_type: "boolean",
+                required: false,
+                description: "True when target_ids follow final returned order. Otherwise the ledger rank is null.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             khive_types::ParamDef {

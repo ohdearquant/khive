@@ -256,9 +256,13 @@ pub enum VerbPresentationPolicy {
     /// Preserve `created_at` and `updated_at` strings on immediate `results`
     /// array members in Agent mode.
     StreamBatchReceipts,
+    /// Preserve required root fields of an opted-in GTD page in Agent mode.
+    GtdTaskPage,
     /// Preserve the root agenda continuation and empty event array in Agent mode.
     /// Event rows retain the ordinary metadata transform.
     AgendaContinuation,
+    /// Keep the root sessions array on an empty session list in Agent mode.
+    SessionList,
     /// Compact direct recall rows in Agent presentation while retaining the
     /// full canonical response for chains and Verbose/Human presentation.
     RecallCompact,
@@ -290,7 +294,9 @@ impl HandlerDef {
             | "schema" => VerbPresentationPolicy::AlwaysVerbose,
             "stream.append" => VerbPresentationPolicy::StreamAppendReceipt,
             "stream.batch" => VerbPresentationPolicy::StreamBatchReceipts,
+            "gtd.tasks" | "gtd.next" => VerbPresentationPolicy::GtdTaskPage,
             "schedule.agenda" => VerbPresentationPolicy::AgendaContinuation,
+            "session.list" => VerbPresentationPolicy::SessionList,
             "memory.recall" => VerbPresentationPolicy::RecallCompact,
             _ => VerbPresentationPolicy::Standard,
         }
@@ -540,6 +546,13 @@ pub trait Pack {
     /// loaded pack set before any pack is registered. Defaults to empty
     /// so existing packs compile without changes.
     const REQUIRES: &'static [&'static str] = &[];
+
+    /// Public verbs of this pack that keep the caller's default read set when called with
+    /// an explicit `namespace` (ADR-007, declared verbs). Such a call writes the named
+    /// namespace and reads the default set plus that namespace. Every name is one of this
+    /// pack's own `Visibility::Verb` handlers, listed once; registration refuses any other
+    /// list. Defaults to empty, so an explicit namespace reads that namespace alone.
+    const DEFAULT_READ_VERBS: &'static [&'static str] = &[];
 
     /// Lifecycle and schema specs for note kinds this pack owns.
     ///

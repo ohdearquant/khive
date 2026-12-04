@@ -314,7 +314,9 @@ async fn event_count_group_by_refusals_remain_masked_and_valid_grouping_works() 
                 "brain.event_counts",
                 params,
                 &raw,
-                format!("unknown variant `{shown}`, expected `verb` or `actor`"),
+                format!(
+                    "unknown variant `{shown}`, expected one of `verb`, `actor`, `from_status`, `to_status`"
+                ),
             )
             .await;
         }

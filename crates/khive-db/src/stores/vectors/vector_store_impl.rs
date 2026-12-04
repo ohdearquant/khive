@@ -370,8 +370,10 @@ impl VectorStore for SqliteVecStore {
                 let field = row.get(1)?;
                 let live_embedding: Vec<u8> = row.get(2)?;
                 let stored_digest: Option<String> = row.get(3)?;
-                let live_digest = blake3::hash(&live_embedding).to_hex().to_string();
-                if stored_digest.as_deref() != Some(live_digest.as_str()) {
+                if !super::provenance::matches_embedding_digest(
+                    &live_embedding,
+                    stored_digest.as_deref(),
+                ) {
                     return Ok(VectorProvenance {
                         embedding_model,
                         field,

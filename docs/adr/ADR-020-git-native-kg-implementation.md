@@ -1033,3 +1033,85 @@ sugar for `skip`.
   relation is refused with and without `--force`.
 - `--dry-run` reports the same per-outcome counts and skipped edges the real run produces, and
   writes nothing.
+
+## Amendment (2026-11-28): preserving verified entity vectors across sync
+
+**Status:** Proposed.
+
+[Issue #6702](https://github.com/ohdearquant/khive/issues/6702) asks for a count of vectorless rows after
+JSONL sync and a reindex that embeds only missing or changed records. Sync builds a fresh SQLite file from
+the committed entity and edge records. Reusing the old target's eligible vectors preserves work on an
+unchanged resync. The repository snapshot remains the authority for imported graph data.
+
+### Preserve verified vectors in the replacement
+
+Under sync's existing offline ownership and sibling lock, open an existing target for a consistent
+read-only snapshot before constructing the replacement. The existing refusal for target WAL/SHM
+sidecars and the requirement for other clients to close still apply. Failure to read an otherwise eligible
+old target disables vector reuse for this sync. Report that outcome and carry zero vectors. An ownership
+or input validation refusal remains a failed sync.
+
+For each imported live entity with embeddable text, resolve the same eligible, configured model bindings
+as entity reindex, without loading weights or making inference calls. This amendment adds model config
+selection to sync: explicit `--config`, then `KHIVE_CONFIG`, then config-file discovery, as in reindex. This config
+does not select a different input snapshot or target. Derive the exact document input as the runtime does,
+including canonical entity rendering, input-byte limit and model-specific prefix. Use
+the attested BLAKE3 fingerprint in [ADR-044](ADR-044-vector-store-extensions.md). Reuse only when subject,
+namespace, physical model key/field and prepared-input fingerprint match the prior live vector's
+BLOB-bound provenance. Preserve the bytes, original evidence timestamp and provenance together. Other source
+rows, retired models and on-disk ANN snapshots are never imported as authoritative records.
+
+A missing vector, a changed input or absent/unverifiable provenance is due for embedding in that model.
+An untrusted fingerprint cannot authorize carry-forward. A provider without an attested input remains
+unverifiable on later runs. Rebuilding such a vector may repeat inference. Classify and report that cost.
+A store-read error after carry begins discards the partial carry and continues with zero carried vectors.
+An error discarding the partial carry fails sync before publication.
+
+Store verified vectors in the new sibling before checkpoint, close and rename. All previously committed
+graph data survive a pre-rename failure. A post-rename verification failure reports that the replacement
+may be visible. Publish or invalidate derived ANN state against the replacement generation before serving
+it, retaining existing epoch and recovery guarantees. Bind all lookup and writes to the imported namespace.
+
+### Reindex and report
+
+`kkernel reindex --stale-only` re-embeds the entity vectors sync leaves due. Compare the
+current vector and its provenance before inference. Skip a verified match. For a missing, changed or unknown
+entry, embed the current document and publish its vector and new provenance together. In the writer,
+revalidate the source revision, liveness, namespace and observed vector state. Discard a superseded result
+after a competing edit, deletion or new vector publication. A failed computation leaves the prior vector and
+its evidence intact and keeps that input due. Preserve current FTS maintenance independently. The existing
+full rebuild, `--keep-existing` and single-record `--id` repair retain their contracts; conflicting mode
+requests refuse explicitly.
+
+Keep the existing `SyncReport` fields. Add counts for carried vectors, vectors actually embedded during sync
+and eligible vectors still missing after publication, using (entity, namespace, model key/field) as the unit.
+Also count distinct imported embeddable entities left without **any** vector so one row is counted once
+across models. Plain sync runs without inference and therefore reports zero embedded. If the configured
+model set is empty, no model/entity pairs are due, but an imported embeddable entity without vectors still
+counts in the distinct row total. Explain whether the old target was absent, readable or unavailable.
+Adding four public fields to `SyncReport` is a Rust source break in this minor release, and `SyncReport` is
+also marked `#[non_exhaustive]`, which prohibits external struct literals and requires `..` in external struct patterns.
+The later stale-only reindex reports verified skips, actual embeddings, failures and superseded results
+from its own run. A record merely queued or still missing never counts as re-embedded.
+
+Sync imports no note rows. Existing note-kind reindex uses each note's selected model policy. The knowledge
+atom path uses its default-model renderer and the section pass fills missing inline section embeddings.
+Those paths and bulk-create embedding in [#6595](https://github.com/ohdearquant/khive/issues/6595) keep
+their present contracts. Explicit options requesting these other substrates together with entity-only
+stale mode get a scope diagnostic.
+
+### Acceptance
+
+1. On first sync, check the exact missing row and model counts. Populate vectors, then repeat the same sync
+   and stale-only reindex. Match vector bytes, provenance and original write times. Record zero inference for
+   unchanged, verified entities. Query the reopened replacement and verify correct retrieval.
+2. Change one rendered input and add one entity. Carry the unaffected vectors, report the precise pending
+   counts, then re-embed only the changed and new model/entity pairs. A metadata-only update preserving the
+   exact prepared input remains a skip. Cover a second model, namespace mismatch, missing or mismatched
+   fingerprints, and an unverified custom provider.
+3. An unreadable prior target under otherwise valid offline ownership carries zero and reports the reason.
+   A pre-publication failure leaves the previous target intact. A late verification failure reports its
+   publication state. Old derived snapshots and rows absent from the import cannot introduce stale hits.
+4. Interleave inference with a source edit, deletion, namespace move and a competing current vector.
+   Assert that stale values never replace the winning state. Replay repairs work still due, and another
+   run skips newly verified matches. The counters reconcile with the actually published rows.

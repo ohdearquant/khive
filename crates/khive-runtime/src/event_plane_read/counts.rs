@@ -8,6 +8,7 @@ use crate::{micros_to_iso, KhiveRuntime, NamespaceToken, RuntimeError};
 use super::grouping::EventCountsAccumulator;
 use super::parsing::{
     event_actor_read_scope, parse_event_kind, parse_handler_params, parse_rfc3339_micros,
+    parse_verb_filter,
 };
 
 // ── brain.event_counts ──────────────────────────────────────────────────
@@ -119,6 +120,9 @@ impl KhiveRuntime {
             actor: Option<String>,
             all_actors: Option<bool>,
             kind: Option<String>,
+            // One verb name or a non-empty array of them, applied in the query
+            // beside `kind` and `actor` so every count describes those verbs alone.
+            verb: Option<Value>,
             group_by: Option<super::grouping::EventCountGroupBy>,
             // `Option`, not a required `String`: a bare-missing `since` must go through
             // the same named-field-plus-example-format error as a malformed one, not
@@ -132,6 +136,7 @@ impl KhiveRuntime {
             // best-effort live view, not a snapshot (see the walk's docs). Default false — the
             // bounded page is cheaper and sufficient for most callers.
             exhaustive: Option<bool>,
+            include_serve_ledger: Option<bool>,
         }
         let p: EventCountsParams =
             parse_handler_params(params).map_err(RuntimeError::InvalidInput)?;
@@ -158,6 +163,34 @@ impl KhiveRuntime {
         };
 
         let kind_filter = p.kind.as_deref().map(parse_event_kind).transpose()?;
+        let verb_filter = parse_verb_filter(p.verb.as_ref())?;
+        let serve_ledger = if p.include_serve_ledger.unwrap_or(false) {
+            if kind_filter.is_some_and(|kind| kind != khive_types::EventKind::RecallExecuted) {
+                return Err(RuntimeError::InvalidInput(
+                    "include_serve_ledger supports an omitted kind or kind=\"recall_executed\""
+                        .into(),
+                ));
+            }
+            // The serve ledger counts recall targets, not events, and is not filtered by verb.
+            if !verb_filter.is_empty() {
+                return Err(RuntimeError::InvalidInput(
+                    "include_serve_ledger supports an omitted verb; the serve ledger is not filtered by verb"
+                        .into(),
+                ));
+            }
+            Some(
+                super::serve_ledger::serve_ledger_summary(
+                    self,
+                    token,
+                    &actor_scope.actors,
+                    since_us,
+                    until_us,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
 
         // The event plane is read through a store scoped to exactly one
         // namespace (`Runtime::events` opens `token.namespace()` and the SQL
@@ -179,6 +212,7 @@ impl KhiveRuntime {
         let base_filter = EventFilter {
             actors: actor_scope.actors,
             kinds: kind_filter.into_iter().collect(),
+            verbs: verb_filter,
             // Half-open window [since, until): `EventFilter.after` is a strict
             // `created_at > after`, so subtracting one microsecond from `since`
             // makes the boundary itself inclusive; `before` is already a strict
@@ -219,6 +253,7 @@ impl KhiveRuntime {
             "until": micros_to_iso(until_us),
             "actor": p.actor,
             "kind": p.kind,
+            "verb": p.verb,
             "truncated": truncated,
             "window_event_total": window_event_total,
             "exhaustive": exhaustive,
@@ -233,8 +268,14 @@ impl KhiveRuntime {
                 "other_namespaces": scope_other,
             },
         });
+        if self.gtd_event_coverage_gap {
+            result["scope"]["gtd_write_coverage"] = json!(crate::gtd_audit::GTD_COVERAGE_GAP);
+        }
         result[truncatable_total_key("total", truncated)] = json!(total);
         counts.add_to_result(&mut result, truncated);
+        if let Some(serve_ledger) = serve_ledger {
+            result["serve_ledger"] = serve_ledger;
+        }
         Ok(result)
     }
 }

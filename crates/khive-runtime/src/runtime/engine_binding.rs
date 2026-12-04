@@ -3,6 +3,34 @@
 use super::*;
 
 impl KhiveRuntime {
+    /// Inspect registered document preparation without initializing its provider.
+    #[doc(hidden)]
+    pub fn audited_document_model(
+        &self,
+        name: &str,
+    ) -> RuntimeResult<Option<crate::retrieval::AuditedDocumentModel>> {
+        let Some(model) = parse_embedding_model_alias(name) else {
+            return Ok(None);
+        };
+        let registry = self
+            .embedder_registry
+            .read()
+            .map_err(|_| RuntimeError::Internal("embedder registry lock poisoned".into()))?;
+        Ok(registry
+            .get_entry(&model.to_string())
+            .filter(|entry| entry.has_audited_document_preparation())
+            .map(|_| crate::retrieval::AuditedDocumentModel { model }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn embedder_has_cached_service(&self, name: &str) -> bool {
+        self.embedder_registry
+            .read()
+            .unwrap()
+            .get_entry(name)
+            .is_some_and(|entry| entry.cached_service().is_some())
+    }
+
     /// Return the name of the default embedding model (empty string if none configured).
     pub fn default_embedder_name(&self) -> &str {
         self.default_embedder_name.as_ref()
@@ -10,25 +38,21 @@ impl KhiveRuntime {
 
     /// Resolve a model name (or `None` for the default) to an `EmbeddingModel`.
     ///
-    /// This compatibility API only represents built-in lattice models.
-    /// Use named embedding APIs for custom providers.
+    /// This compatibility API only represents the base built-in lattice model.
+    /// Use named embedding APIs for custom providers and effective dimensions.
     /// Returns `UnknownModel` if the name is not in the registry, or
     /// `Unconfigured` if `None` is passed and no default model is set.
     pub fn resolve_embedding_model(&self, name: Option<&str>) -> RuntimeResult<EmbeddingModel> {
-        let model = match name {
-            Some(raw) => parse_embedding_model_alias(raw)
-                .ok_or_else(|| crate::RuntimeError::UnknownModel(raw.to_string()))?,
-            None => self
-                .config
-                .embedding_model
-                .ok_or_else(|| crate::RuntimeError::Unconfigured("embedding_model".into()))?,
-        };
-        let key = model.to_string();
+        let raw = name.unwrap_or_else(|| self.default_embedder_name());
+        let model = parse_embedding_model_alias(raw)
+            .or_else(|| crate::engine_config::width_qualified_model(raw))
+            .ok_or_else(|| match name {
+                Some(raw) => RuntimeError::UnknownModel(raw.to_owned()),
+                None => RuntimeError::Unconfigured("embedding_model".into()),
+            })?;
+        let key = crate::engine_config::canonical_engine_name(raw);
         if request_excludes_embedder(&key) {
-            return Err(crate::RuntimeError::UnknownModel(
-                name.unwrap_or_else(|| self.default_embedder_name())
-                    .to_string(),
-            ));
+            return Err(RuntimeError::UnknownModel(raw.to_owned()));
         }
         let contains = self
             .embedder_registry
@@ -38,10 +62,7 @@ impl KhiveRuntime {
         if contains {
             Ok(model)
         } else {
-            Err(crate::RuntimeError::UnknownModel(
-                name.unwrap_or_else(|| self.default_embedder_name())
-                    .to_string(),
-            ))
+            Err(RuntimeError::UnknownModel(raw.to_owned()))
         }
     }
 
@@ -164,9 +185,9 @@ impl KhiveRuntime {
         }
         if let Some(engine) = self
             .config
-            .engines
-            .as_ref()
-            .and_then(|engines| engines.iter().find(|engine| engine.name == provider.name()))
+            .configured_engines()
+            .into_iter()
+            .find(|engine| engine.name == provider.name())
         {
             engine
                 .check_dimensions(provider.dimensions())

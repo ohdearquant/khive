@@ -11,6 +11,7 @@
 //! duplicating them. The file is reviewed against this invariant at each significant
 //! change; see docs/design.md for the GTD lifecycle contract.
 
+use std::any::Any;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
@@ -19,7 +20,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use khive_runtime::note_write::NoteWriteOptions;
+use khive_runtime::gtd_audit::{
+    gtd_writer_failure, note_gtd_no_change, prepare_gtd_write, GtdNoChange, GtdWrite,
+};
+use khive_runtime::note_write::GtdAssignment;
 use khive_runtime::presentation::{project_row_fields, validate_projection_fields};
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 use khive_runtime::time_anchor::anchor_date_to_earliest_instant;
@@ -66,10 +70,16 @@ const TASK_PROPERTY_ALIASES: &[&str] = &[
     "duplicate_of",
 ];
 
-fn idempotency_conflict(key: &str, existing_id: Uuid) -> RuntimeError {
+fn idempotency_conflict(key: &str, existing_id: Uuid, content_matches: bool) -> RuntimeError {
+    note_gtd_no_change(GtdNoChange::RefusedAfterHandler);
     let key = mask_for_redaction_surface(RedactionSurface::GateProbe, key);
+    let field = if content_matches {
+        "revisit date"
+    } else {
+        "content"
+    };
     KhiveError::conflict(format!(
-        "idempotency_key_conflict: key {key:?} already exists; stored content differs (existing task {existing_id})"
+        "idempotency_key_conflict: key {key:?} already exists; stored {field} differs (existing task {existing_id})"
     ))
     .with_details(Details::new_owned([
         ("reason", "idempotency_key_conflict".into()),
@@ -240,6 +250,8 @@ struct AssignParams {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    revisit_at: Option<String>,
+    #[serde(default)]
     due: Option<String>,
     /// IANA zone the date-only `due` anchors in; absent means the configured
     /// display timezone. Both task entry points read it, or the two would
@@ -268,6 +280,7 @@ const ASSIGN_PARAMETER_FIELDS: &[&str] = &[
     "priority",
     "status",
     "due",
+    "revisit_at",
     "timezone",
     "start",
     "end",
@@ -324,6 +337,12 @@ struct NextParams {
     assignee: Option<String>,
     #[serde(default)]
     include_blocked: Option<bool>,
+    #[serde(default)]
+    paged: bool,
+    #[serde(default)]
+    include_total: bool,
+    #[serde(default)]
+    offset: Option<u32>,
 }
 
 /// `handle_complete`'s deserialization target. `pub` with private fields:
@@ -369,6 +388,8 @@ struct TasksParams {
     #[serde(default)]
     compact: bool,
     #[serde(default)]
+    revisit_due: bool,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     assignee: Option<String>,
@@ -386,6 +407,10 @@ struct TasksParams {
     offset: Option<u32>,
     #[serde(default)]
     duplicate_of: Option<String>,
+    #[serde(default)]
+    paged: bool,
+    #[serde(default)]
+    include_total: bool,
 }
 
 /// ADR-099 B3: `pub` for the same reason as `CompleteParams` above —
@@ -397,6 +422,8 @@ pub struct TransitionParams {
     status: String,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default, deserialize_with = "crate::revisit::supplied_date")]
+    revisit_at: Option<Value>,
     #[serde(default)]
     ignore_dependencies: bool,
     #[serde(default)]
@@ -431,7 +458,35 @@ fn insert_limit_report(response: &mut Value, requested: u32, effective: u32) {
     }
 }
 
-fn short_id(uuid: Uuid) -> String {
+fn check_page_options(paged: bool, include_total: bool) -> Result<(), RuntimeError> {
+    if include_total && !paged {
+        return Err(RuntimeError::InvalidInput(
+            "include_total=true requires paged=true".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn task_page(
+    items: Vec<Value>,
+    offset: u32,
+    has_more: bool,
+    total: Option<u64>,
+    requested_limit: u32,
+    limit: u32,
+) -> Value {
+    let next_offset = has_more.then(|| u64::from(offset) + items.len() as u64);
+    let mut response = json!({"items": items, "has_more": has_more, "next_offset": next_offset});
+    if let Some(total) = total {
+        response["total"] = json!(total);
+    }
+    if requested_limit > limit {
+        insert_limit_report(&mut response, requested_limit, limit);
+    }
+    response
+}
+
+pub(crate) fn short_id(uuid: Uuid) -> String {
     uuid.as_hyphenated().to_string().chars().take(8).collect()
 }
 
@@ -575,7 +630,7 @@ fn task_status(props: Option<&Value>) -> String {
 /// note snapshot used to make the transition decision. `updated_at` is the
 /// optimistic-concurrency revision for task notes, so equality would let two
 /// independently prepared writes appear to share one revision.
-fn next_lifecycle_updated_at(snapshot_updated_at: i64) -> Result<i64, RuntimeError> {
+pub(crate) fn next_lifecycle_updated_at(snapshot_updated_at: i64) -> Result<i64, RuntimeError> {
     let minimum = snapshot_updated_at.checked_add(1).ok_or_else(|| {
         RuntimeError::Internal(
             "task updated_at is already at i64::MAX and cannot advance".to_string(),
@@ -821,7 +876,7 @@ async fn fetch_all_matching_tasks(
 /// Load a task note by global ID and verify it is actually `kind = "task"`.
 /// Used by `complete` and `transition`; the task's stored namespace is
 /// attribution and therefore does not gate these by-ID lifecycle operations.
-async fn load_task(
+pub(crate) async fn load_task(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
     raw_id: &str,
@@ -858,54 +913,66 @@ async fn load_task(
 
 // ── atomic GTD transition ───────────────────────────────────────────────────
 
-/// Perform an atomic conditional UPDATE on a task's properties, transitioning it
-/// from `expected_current` to `target` status.
+/// Apply a lifecycle mutation and its event on one guarded SQLite writer.
 ///
-/// Relies on SQLite's atomic single-statement UPDATE plus a conditional WHERE
-/// predicate over the exact decision snapshot's revision, deletion marker,
-/// and semantic GTD status. This prevents a lifecycle write from replacing a
-/// property document changed by a generic task update, even when that update
-/// left `properties.status` unchanged. Only one write wins; the other gets 0
-/// rows affected and must report an error.
-///
-/// Returns the number of rows updated (1 = success, 0 = lost race / already moved).
+/// The conditional UPDATE checks the decision snapshot's exact revision,
+/// deletion marker, and semantic GTD status. This prevents the lifecycle write
+/// from replacing a property document changed by a generic task update even
+/// when that update left `properties.status` unchanged. If another writer
+/// changes the revision or semantic status or soft-deletes the row, the UPDATE
+/// affects zero rows. The caller reports the lost race separately from the
+/// errors in `load_task`, and the writer appends no lifecycle event.
 async fn atomic_gtd_transition(
     runtime: &KhiveRuntime,
+    token: &NamespaceToken,
     snapshot: &khive_storage::note::Note,
-    expected_current: &str,
-    target: &str,
+    write: GtdWrite,
     new_props: &serde_json::Value,
     updated_at: i64,
     duplicate_of: Option<Uuid>,
 ) -> Result<u64, RuntimeError> {
-    // The conditional UPDATE runs as a single SQLite statement, which is atomic
-    // on its own — no explicit transaction is needed because the decision
-    // snapshot's revision/deletion/status checks and the write are one DML
-    // statement. The GTD status predicate uses the properties column rather
-    // than the row-visibility `status` column (which is always "active").
-    //
-    // Concurrency: if another writer has advanced the note revision, changed
-    // semantic status, or soft-deleted the row by the time the predicate is
-    // evaluated, it fails with rows_affected = 0. The caller distinguishes
-    // that loser path from the pre-load errors returned by `load_task`.
-    let statement = duplicate::transition_statement(
-        snapshot,
-        expected_current,
-        target,
-        new_props,
-        updated_at,
-        duplicate_of,
-    )?;
-    let sql = runtime.sql();
-    let mut writer = sql
-        .writer()
+    let (from, to) = match &write {
+        GtdWrite::Transition {
+            from_status,
+            to_status,
+        }
+        | GtdWrite::Completion {
+            from_status,
+            to_status,
+        } => (from_status, to_status),
+        _ => {
+            return Err(RuntimeError::Internal(
+                "expected a GTD lifecycle change".into(),
+            ))
+        }
+    };
+    let statement =
+        duplicate::transition_statement(snapshot, from, to, new_props, updated_at, duplicate_of)?;
+    let event = prepare_gtd_write(token, &snapshot.namespace, snapshot.id, write, None)?;
+    let receipt = event.receipt();
+    let result = runtime
+        .sql()
+        .atomic_unit(Box::new(move |writer| {
+            Box::pin(async move {
+                let affected = writer.execute(statement).await?;
+                // The exact-snapshot UPDATE can only touch this primary key.
+                // A lost guard must leave no domain event in the writer.
+                if affected == 1 {
+                    event.append_on_writer(writer).await?;
+                }
+                Ok(Box::new(affected) as Box<dyn Any + Send>)
+            })
+        }))
         .await
-        .map_err(|e| RuntimeError::Internal(format!("sql writer: {e}")))?;
-    let affected = writer
-        .execute(statement)
-        .await
-        .map_err(|e| RuntimeError::Internal(format!("atomic transition update: {e}")))?;
-
+        .map_err(gtd_writer_failure)?;
+    let affected = *result
+        .downcast::<u64>()
+        .map_err(|_| RuntimeError::Internal("invalid GTD transition writer outcome".into()))?;
+    if affected == 1 {
+        receipt.committed();
+    } else {
+        note_gtd_no_change(GtdNoChange::RefusedAfterHandler);
+    }
     Ok(affected)
 }
 
@@ -1024,6 +1091,12 @@ pub struct DependencyOptions {
     pub ignore_dependencies: bool,
 }
 
+#[derive(Default)]
+pub struct TransitionEdit<'a> {
+    pub note: Option<&'a str>,
+    pub revisit_at: Option<&'a Value>,
+}
+
 /// Decide step of `gtd.transition` (ADR-099 B3 r6 second pass): normalizes
 /// and validates the target status, secret-gates the caller-supplied
 /// transition note, loads the task, and either returns the idempotent no-op
@@ -1036,7 +1109,7 @@ pub async fn prepare_transition(
     token: &NamespaceToken,
     raw_id: &str,
     raw_status: &str,
-    note_arg: Option<&str>,
+    edit: TransitionEdit<'_>,
     options: DependencyOptions,
 ) -> Result<TransitionDecision, RuntimeError> {
     let target = normalize_status(raw_status);
@@ -1047,6 +1120,13 @@ pub async fn prepare_transition(
             mask_for_redaction_surface(RedactionSurface::GateProbe, raw_status)
         )));
     }
+    let note_arg = edit.note;
+    let revisit_at = if let Some(value) = edit.revisit_at {
+        crate::revisit::require_parked(target)?;
+        Some(crate::revisit::parse_change(value)?)
+    } else {
+        None
+    };
     if let Some(n) = note_arg {
         khive_runtime::secret_gate::check_at(n, "task", "note")?;
     }
@@ -1054,6 +1134,12 @@ pub async fn prepare_transition(
     let (note, current) = load_task(runtime, token, raw_id).await?;
 
     if current == target {
+        if revisit_at.is_some() {
+            return Err(RuntimeError::InvalidInput(
+                "same-status transition is a read assertion; use gtd.revisit to edit revisit_at"
+                    .into(),
+            ));
+        }
         // A same-status transition is a read assertion: ADR-099's mutation-free
         // amendment says it never advances a version, appends an audit row, or
         // records a transition note. A caller that supplies a note is therefore
@@ -1118,6 +1204,11 @@ pub async fn prepare_transition(
         RuntimeError::InvalidInput("task properties must be a JSON object".to_string())
     })?;
     obj.insert("status".into(), json!(target.to_string()));
+    if let Some(date) = revisit_at {
+        crate::revisit::set_date(obj, date);
+    } else if !crate::revisit::is_parked(&current) || !crate::revisit::is_parked(target) {
+        obj.remove(crate::revisit::PROPERTY);
+    }
     if let Some(n) = note_arg {
         obj.insert("transition_note".into(), json!(n));
     }
@@ -1233,6 +1324,7 @@ pub async fn prepare_complete(
         RuntimeError::InvalidInput("task properties must be a JSON object".to_string())
     })?;
     obj.insert("status".into(), json!(target));
+    obj.remove(crate::revisit::PROPERTY);
     obj.insert("completed_at".into(), json!(completed_at));
     if let Some(result) = result_arg {
         obj.insert("result".into(), json!(result));
@@ -1272,6 +1364,7 @@ impl GtdPack {
             assignee: p.assignee,
             priority: p.priority,
             status: p.status,
+            revisit_at: p.revisit_at,
             due: p.due,
             timezone: p.timezone,
             start: p.start,
@@ -1281,8 +1374,9 @@ impl GtdPack {
             tags: p.tags.map(|tags| json!(tags)),
             properties: supplied_properties.clone(),
         };
-        let prepared =
-            crate::task_create::prepare_task_create(self.runtime(), token, input).await?;
+        let prepared = crate::task_create::prepare_task_create(self.runtime(), token, input)
+            .await
+            .inspect_err(|_| note_gtd_no_change(GtdNoChange::RefusedAfterHandler))?;
 
         let mut embedding_truncation =
             khive_runtime::retrieval::EmbeddingTruncationReport::default();
@@ -1296,30 +1390,29 @@ impl GtdPack {
                 .into_iter()
                 .next();
             if let Some(existing) = existing {
-                if existing.content == prepared.content
+                if prepared.matches_replay(&existing)
                     && holds_supplied_properties(existing.properties.as_ref(), &supplied_properties)
                 {
                     (existing, true)
                 } else {
-                    return Err(idempotency_conflict(key, existing.id));
+                    return Err(idempotency_conflict(
+                        key,
+                        existing.id,
+                        existing.content == prepared.content && !prepared.matches_replay(&existing),
+                    ));
                 }
             } else {
                 match self
                     .runtime()
-                    .create_note_with_options(
+                    .create_gtd_assignment(
                         token,
-                        "task",
-                        Some(prepared.title.as_str()),
-                        &prepared.content,
-                        None,
-                        Some(prepared.salience),
-                        None,
-                        Some(prepared.properties.clone()),
-                        prepared.annotates.clone(),
-                        None,
-                        NoteWriteOptions {
-                            key: Some(key.to_owned()),
-                            ..Default::default()
+                        GtdAssignment {
+                            title: &prepared.title,
+                            content: &prepared.content,
+                            salience: prepared.salience,
+                            properties: prepared.properties.clone(),
+                            annotates: prepared.annotates.clone(),
+                            key: Some(key),
                         },
                     )
                     .await
@@ -1338,7 +1431,7 @@ impl GtdPack {
                             .next();
                         match raced {
                             Some(existing)
-                                if existing.content == prepared.content
+                                if prepared.matches_replay(&existing)
                                     && holds_supplied_properties(
                                         existing.properties.as_ref(),
                                         &supplied_properties,
@@ -1347,7 +1440,12 @@ impl GtdPack {
                                 (existing, true)
                             }
                             Some(existing) => {
-                                return Err(idempotency_conflict(key, existing.id));
+                                return Err(idempotency_conflict(
+                                    key,
+                                    existing.id,
+                                    existing.content == prepared.content
+                                        && !prepared.matches_replay(&existing),
+                                ));
                             }
                             None => return Err(error),
                         }
@@ -1360,15 +1458,16 @@ impl GtdPack {
             // skip the `depends_on` edges recorded below.
             let (note, truncation) = self
                 .runtime()
-                .create_note_with_embedding_content_and_report(
+                .create_gtd_assignment(
                     token,
-                    "task",
-                    Some(prepared.title.as_str()),
-                    &prepared.content,
-                    None,
-                    Some(prepared.salience),
-                    Some(prepared.properties.clone()),
-                    prepared.annotates.clone(),
+                    GtdAssignment {
+                        title: &prepared.title,
+                        content: &prepared.content,
+                        salience: prepared.salience,
+                        properties: prepared.properties.clone(),
+                        annotates: prepared.annotates.clone(),
+                        key: None,
+                    },
                 )
                 .await?;
             embedding_truncation = truncation;
@@ -1382,7 +1481,15 @@ impl GtdPack {
         // mislead the caller with `ok: false` for a task that's already on disk.
         // The property captures the same dependency information for queries that
         // bypass the graph.
-        if !replayed {
+        if replayed {
+            let key = p
+                .idempotency_key
+                .as_deref()
+                .ok_or_else(|| RuntimeError::Internal("GTD assignment replay has no key".into()))?;
+            self.runtime()
+                .record_gtd_assignment_replay(token, &note, key)
+                .await?;
+        } else {
             crate::task_create::link_depends_on_edges(
                 self.runtime(),
                 token,
@@ -1419,8 +1526,16 @@ impl GtdPack {
         token: &NamespaceToken,
         params: Value,
     ) -> Result<Value, RuntimeError> {
+        let supplied_offset = params.get("offset").is_some();
         let p: NextParams = deser(params)?;
         validate_projection_fields("gtd.next", p.fields.as_deref(), TASK_PROJECTION_FIELDS)?;
+        check_page_options(p.paged, p.include_total)?;
+        if supplied_offset && !p.paged {
+            return Err(RuntimeError::InvalidInput(
+                "gtd.next offset requires paged=true".into(),
+            ));
+        }
+        let offset = p.offset.unwrap_or(0);
         // #744 → #2679: the response shape is a bare JSON array (`Value::Array`),
         // consumed directly via `.as_array()` by every caller in this crate and
         // beyond (kkernel, li surfaces) since long before `limit` existed as a
@@ -1486,10 +1601,11 @@ impl GtdPack {
                 .then(b.created_at.cmp(&a.created_at))
                 .then(a.id.cmp(&b.id))
         });
-        actionable.truncate(limit as usize);
-
+        let total = actionable.len();
         let result: Vec<Value> = actionable
-            .iter()
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
             .map(|(note, diagnostic)| {
                 project_row_fields(
                     diagnostic.render(note),
@@ -1498,7 +1614,16 @@ impl GtdPack {
                 )
             })
             .collect();
-        if requested_limit > limit {
+        if p.paged {
+            Ok(task_page(
+                result,
+                offset,
+                total.saturating_sub(offset as usize) > limit as usize,
+                p.include_total.then_some(total as u64),
+                requested_limit,
+                limit,
+            ))
+        } else if requested_limit > limit {
             let mut response = json!({ "tasks": result });
             insert_limit_report(&mut response, requested_limit, limit);
             Ok(response)
@@ -1531,7 +1656,8 @@ impl GtdPack {
             },
             p.duplicate_of.as_deref(),
         )
-        .await?;
+        .await
+        .inspect_err(|_| note_gtd_no_change(GtdNoChange::RefusedAfterHandler))?;
         let CompleteDecision {
             note,
             current,
@@ -1548,9 +1674,12 @@ impl GtdPack {
         // that write and can break the task-body mirror invariant.
         let rows_affected = atomic_gtd_transition(
             self.runtime(),
+            token,
             &note,
-            &current,
-            target,
+            GtdWrite::Completion {
+                from_status: current.clone(),
+                to_status: target.to_owned(),
+            },
             &props,
             updated_at,
             duplicate_of,
@@ -1602,6 +1731,8 @@ impl GtdPack {
     ) -> Result<Value, RuntimeError> {
         let p: TasksParams = deser(params)?;
         validate_projection_fields("gtd.tasks", p.fields.as_deref(), TASK_PROJECTION_FIELDS)?;
+        check_page_options(p.paged, p.include_total)?;
+        let revisit_due_at = p.revisit_due.then(Utc::now);
         let requested_limit = p.limit.unwrap_or(50);
         let limit = requested_limit.clamp(1, 200);
         let limit_clamped = requested_limit > limit;
@@ -1729,6 +1860,22 @@ impl GtdPack {
                 value: SqlValue::Text(want),
             });
         }
+        if let Some(instant) = revisit_due_at {
+            property_filters.push(PropertyFilter {
+                json_path: "$.status".to_string(),
+                op: FilterOp::In(
+                    crate::revisit::PARKED_STATUSES
+                        .iter()
+                        .map(|status| SqlValue::Text((*status).into()))
+                        .collect(),
+                ),
+                value: SqlValue::Null,
+            });
+            property_filters.push(crate::revisit::date_filter(
+                FilterOp::StrictRfc3339Lte,
+                SqlValue::Timestamp(instant),
+            ));
+        }
 
         let namespaces = if token.visible_namespaces().len() > 1 {
             token
@@ -1748,19 +1895,29 @@ impl GtdPack {
             ..Default::default()
         }
         .with_default_note_status(khive_storage::note::NoteStatusSelector::Active);
-        let mut page = self
-            .runtime()
-            .notes(token)?
-            .query_notes_filtered_count_free(
-                token.namespace().as_str(),
-                &filter,
-                PageRequest {
-                    limit: limit + 1,
-                    offset: offset.into(),
-                },
-            )
-            .await
-            .map_err(|e| RuntimeError::Internal(format!("query_notes_filtered: {e}")))?;
+        let store = self.runtime().notes(token)?;
+        let namespace = token.namespace().as_str();
+        let request = PageRequest {
+            limit: limit + 1,
+            offset: offset.into(),
+        };
+        let mut page = if p.include_total {
+            store
+                .query_notes_filtered(namespace, &filter, request)
+                .await
+        } else {
+            store
+                .query_notes_filtered_count_free(namespace, &filter, request)
+                .await
+        }
+        .map_err(|e| RuntimeError::Internal(format!("query_notes_filtered: {e}")))?;
+        let total = if p.include_total {
+            Some(page.total.ok_or_else(|| {
+                RuntimeError::Internal("query_notes_filtered returned no requested total".into())
+            })?)
+        } else {
+            None
+        };
 
         let has_more = page.items.len() > limit as usize;
         // The lookahead only witnesses continuation; it is not part of the
@@ -1790,7 +1947,7 @@ impl GtdPack {
         // an excluded task with the same namespace/assignee/priority/tag/context filters
         // before changing the response shape; other empty results keep the
         // established bare array.
-        if result.is_empty() && status_filter.is_none() {
+        if result.is_empty() && status_filter.is_none() && !p.revisit_due {
             let mut terminal_filter = filter.clone();
             terminal_filter.property_filters[0] = PropertyFilter {
                 json_path: "$.status".to_string(),
@@ -1817,21 +1974,35 @@ impl GtdPack {
                 .map_err(|e| RuntimeError::Internal(format!("query_notes_filtered: {e}")))?;
 
             if !terminal_page.items.is_empty() {
-                let mut response = json!({
-                    "tasks": result,
-                    "filter_excluded": ["done", "cancelled", "unrecognized_status"],
-                    "hint": "no tasks matched, but the default filter excludes terminal and \
+                let mut response = if p.paged {
+                    task_page(result, offset, has_more, total, requested_limit, limit)
+                } else {
+                    let mut legacy = json!({"tasks": result});
+                    if limit_clamped {
+                        insert_limit_report(&mut legacy, requested_limit, limit);
+                    }
+                    legacy
+                };
+                response["filter_excluded"] = json!(["done", "cancelled", "unrecognized_status"]);
+                response["hint"] = json!(
+                    "no tasks matched, but the default filter excludes terminal and \
                               unrecognized stored statuses; pass status=\"done\" or \
                               status=\"cancelled\" for terminal tasks, or use list(kind=\"task\") \
-                              to inspect legacy records before explicit gtd.repair",
-                });
-                if limit_clamped {
-                    insert_limit_report(&mut response, requested_limit, limit);
-                }
+                              to inspect legacy records before explicit gtd.repair"
+                );
                 return Ok(response);
             }
         }
-        if limit_clamped || has_more {
+        if p.paged {
+            Ok(task_page(
+                result,
+                offset,
+                has_more,
+                total,
+                requested_limit,
+                limit,
+            ))
+        } else if limit_clamped || has_more {
             let mut response = json!({ "tasks": result });
             if has_more {
                 response["has_more"] = json!(true);
@@ -1863,14 +2034,18 @@ impl GtdPack {
             token,
             &p.id,
             &p.status,
-            p.note.as_deref(),
+            TransitionEdit {
+                note: p.note.as_deref(),
+                revisit_at: p.revisit_at.as_ref(),
+            },
             DependencyOptions {
                 ignore_dependencies: p.ignore_dependencies,
             },
             p.duplicate_of.as_deref(),
             p.expected_version,
         )
-        .await?;
+        .await
+        .inspect_err(|_| note_gtd_no_change(GtdNoChange::RefusedAfterHandler))?;
 
         let (note, current, target, audit_persisted) = match decision {
             TransitionDecision::NoOp {
@@ -1879,6 +2054,7 @@ impl GtdPack {
                 target,
             } => {
                 duplicate::assert_noop(self.runtime(), &note, &current, duplicate_of).await?;
+                note_gtd_no_change(GtdNoChange::SameStatusNoop);
                 // Same-status is a read assertion, not a lifecycle event, so
                 // nothing is persisted. The explanation is returned under
                 // `reason`: it is not the caller's note, and returning it under
@@ -1912,9 +2088,12 @@ impl GtdPack {
                 // lifecycle properties.
                 let rows_affected = atomic_gtd_transition(
                     self.runtime(),
+                    token,
                     &note,
-                    &current,
-                    &target,
+                    GtdWrite::Transition {
+                        from_status: current.clone(),
+                        to_status: target.clone(),
+                    },
                     &props,
                     updated_at,
                     duplicate_of,

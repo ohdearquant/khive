@@ -10,6 +10,8 @@ use super::{
 mod admission;
 #[path = "migrations_tests/atom_weights.rs"]
 mod atom_weights;
+#[path = "migrations_tests/brain_serve_ledger.rs"]
+mod brain_serve_ledger;
 #[path = "migrations_tests/comm_legacy_quarantine.rs"]
 mod comm_legacy_quarantine;
 #[path = "migrations_tests/edge_governance_invalidation_tests.rs"]
