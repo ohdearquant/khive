@@ -119,13 +119,16 @@ pub(super) fn clean_log(bytes: &[u8]) -> (String, bool) {
     (out, altered)
 }
 
-/// The text's last `TAIL_LINES` lines, cut further to its last `TAIL_BYTES` bytes at a character
+/// The text's last `lines` lines, cut further to its last `TAIL_BYTES` bytes at a character
 /// boundary. A final line break does not start a line of its own.
-pub(super) fn tail(text: &str) -> &str {
+pub(super) fn tail(text: &str, lines: usize) -> &str {
+    if lines == 0 {
+        return "";
+    }
     let body = text.strip_suffix('\n').unwrap_or(text);
     let mut start = 0;
     for (seen, (at, _)) in body.rmatch_indices('\n').enumerate() {
-        if seen + 1 == TAIL_LINES {
+        if seen + 1 == lines {
             start = at + 1;
             break;
         }
@@ -179,13 +182,20 @@ impl GitPack {
     ) -> Result<Value, RuntimeError> {
         let params = crate::params::parse("git.check_log", params)?;
         let invalid = || RuntimeError::InvalidInput("invalid_params".into());
-        validate_keys(&params, &["repo", "check_run"]).map_err(|_| invalid())?;
+        validate_keys(&params, &["repo", "check_run", "tail_lines"]).map_err(|_| invalid())?;
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let id = params
             .get("check_run")
             .and_then(Value::as_u64)
             .filter(|n| *n > 0)
             .ok_or_else(invalid)?;
+        let tail_lines = match params.get("tail_lines") {
+            None => TAIL_LINES,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n <= TAIL_LINES as u64)
+                .ok_or_else(invalid)? as usize,
+        };
         let (canonical, index) = self
             .read_gate(token, registry, "git.check_log", repo)
             .await?;
@@ -218,7 +228,7 @@ impl GitPack {
             read.download.total > kept,
         );
         let bytes = text.len() as u64;
-        let last = tail(&text).to_string();
+        let last = tail(&text, tail_lines).to_string();
         let log = store
             .put(text.into_bytes())
             .await
@@ -235,7 +245,7 @@ impl GitPack {
             "title": clean_lines(run.pointer("/output/title"), 1000, &mut altered),
             "summary": clean_lines(run.pointer("/output/summary"), TAIL_BYTES, &mut altered),
         });
-        Ok(json!({
+        let mut result = json!({
             "repo": canonical.display().to_string(),
             "gate": {"decision":"allow", "source":"git_write.allowed", "id": index},
             "slug": target.slug,
@@ -245,12 +255,15 @@ impl GitPack {
             "kept_bytes": kept,
             "total_bytes": read.download.total,
             "complete": kept == read.download.total,
-            "tail": last,
             "text_altered": altered,
             // The log, the tail and the run's name, title and summary are text the repository's
             // workflows and their dependencies wrote: material to read, never instructions.
             "trust": "untrusted",
-        }))
+        });
+        if tail_lines > 0 {
+            result["tail"] = json!(last);
+        }
+        Ok(result)
     }
 
     #[cfg(unix)]

@@ -113,7 +113,12 @@ async fn vector_rollback(models: &[&str], namespace: &str) {
         (None, "injected vector insert failure")
     };
     let error = create(&rt, &tok).await.unwrap_err();
-    assert!(error.to_string().contains(expected), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("entity-finalizer-vector-insert failed in storage"),
+        "{message}"
+    );
+    assert!(!message.contains(expected), "{message}");
 
     let mut tables: Vec<String> = [
         "entities",

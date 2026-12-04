@@ -419,7 +419,7 @@ pub async fn create_keyed_memory_with_receipt_and_report(
                 // so a receipt store that broke since then surfaces here.
                 runtime.recheck_visibility_cutover()?;
                 return Err(RuntimeError::Internal(format!(
-                    "atomic memory write rolled back at op {failed_op_index}: {failure:?}"
+                    "atomic memory write rolled back at op {failed_op_index}: {failure}"
                 )));
             }
             Err(error) => return Err(RuntimeError::Storage(error.0)),

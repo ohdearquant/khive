@@ -143,10 +143,7 @@ async fn remote_issue_list_omits_pull_requests_and_preserves_null_author() {
     let receipts_before = state_receipt_count(&f, &f.actor).await;
     let calls_before = state_calls(&f).len();
 
-    let result = f
-        .call(&f.actor, "git.issue_list", json!({}))
-        .await
-        .unwrap();
+    let result = f.call(&f.actor, "git.issue_list", json!({})).await.unwrap();
 
     assert_eq!(result["state"], "open");
     assert_eq!(
@@ -187,6 +184,124 @@ async fn remote_issue_list_omits_pull_requests_and_preserves_null_author() {
 }
 
 #[tokio::test]
+async fn remote_lists_refuse_invalid_limits_before_reading() {
+    let f = Fixture::new(true, None).await;
+    for verb in ["git.pr_list", "git.issue_list"] {
+        for limit in [
+            Value::Null,
+            json!(0),
+            json!(-1),
+            json!(1001),
+            json!(u64::MAX),
+            json!(100.5),
+            json!("100"),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            let error = f
+                .call(&f.actor, verb, json!({"limit":limit}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("invalid_params"),
+                "{verb} limit {limit}: {error}"
+            );
+        }
+    }
+    assert!(state_calls(&f).is_empty());
+    assert!(!f.dir.path().join("reads").exists());
+}
+
+#[tokio::test]
+async fn remote_lists_default_to_one_hundred_and_probe_exact_boundaries() {
+    let f = Fixture::new(true, None).await;
+    for (verb, resource, key) in [
+        ("git.pr_list", "pulls", "pull_requests"),
+        ("git.issue_list", "issues", "issues"),
+    ] {
+        f.policy(&f.actor, verb, "allow").await;
+        for total in [99, 100, 101] {
+            let rows: Vec<_> = (1..=total)
+                .map(|number| {
+                    if verb == "git.pr_list" {
+                        listed_pull_request(number, "Pull request")
+                    } else {
+                        listed_issue(number, "Issue", Some("author"), false)
+                    }
+                })
+                .collect();
+            {
+                let mut state = f.remote.state.lock().unwrap();
+                if verb == "git.pr_list" {
+                    state.pull_request_list_reply = Some(json!(rows));
+                } else {
+                    state.issue_list_reply = Some(json!(rows));
+                }
+            }
+            // Canonical dispatch normalizes exact whole-number floats before the handler.
+            for params in [json!({}), json!({"limit":100}), json!({"limit":100.0})] {
+                let calls_before = state_calls(&f).len();
+                let result = f.call(&f.actor, verb, params).await.unwrap();
+                assert_eq!(result[key].as_array().unwrap().len() as u64, total.min(100));
+                assert_eq!(result["truncated"], total > 100);
+                let calls = state_calls(&f)[calls_before..].to_vec();
+                assert_eq!(calls.len(), if total < 100 { 2 } else { 3 });
+                assert_eq!(calls[1]["path"], list_path(resource, "open", 100, 1));
+                if total >= 100 {
+                    assert_eq!(calls[2]["path"], list_path(resource, "open", 1, 101));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_lists_honor_limits_between_page_boundaries() {
+    let f = Fixture::new(true, None).await;
+    for (verb, key) in [
+        ("git.pr_list", "pull_requests"),
+        ("git.issue_list", "issues"),
+    ] {
+        f.policy(&f.actor, verb, "allow").await;
+        for limit in [1, 99, 101, 150, 1000] {
+            for total in [limit - 1, limit, limit + 1] {
+                let rows: Vec<_> = (1..=total)
+                    .map(|number| {
+                        if verb == "git.pr_list" {
+                            listed_pull_request(number, "Pull request")
+                        } else {
+                            listed_issue(number, "Issue", Some("author"), false)
+                        }
+                    })
+                    .collect();
+                {
+                    let mut state = f.remote.state.lock().unwrap();
+                    if verb == "git.pr_list" {
+                        state.pull_request_list_reply = Some(json!(rows));
+                    } else {
+                        state.issue_list_reply = Some(json!(rows));
+                    }
+                }
+                let result = f
+                    .call(&f.actor, verb, json!({"limit":limit}))
+                    .await
+                    .unwrap();
+                let numbers: Vec<_> = result[key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["number"].as_u64().unwrap())
+                    .collect();
+                assert_eq!(numbers, (1..=total.min(limit)).collect::<Vec<_>>());
+                assert_eq!(result["truncated"], total > limit);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn remote_lists_read_every_page_up_to_ten() {
     let f = Fixture::new(true, None).await;
     {
@@ -204,7 +319,10 @@ async fn remote_lists_read_every_page_up_to_ten() {
     f.policy(&f.actor, "git.issue_list", "allow").await;
 
     let calls_before = state_calls(&f).len();
-    let pull_requests = f.call(&f.actor, "git.pr_list", json!({})).await.unwrap();
+    let pull_requests = f
+        .call(&f.actor, "git.pr_list", json!({"limit":1000}))
+        .await
+        .unwrap();
     let rows = pull_requests["pull_requests"].as_array().unwrap();
     assert_eq!(rows.len(), 250);
     assert_eq!(rows[0]["number"], 250);
@@ -216,7 +334,10 @@ async fn remote_lists_read_every_page_up_to_ten() {
 
     // Exactly ten full pages: the request for the next single row finds none.
     let calls_before = state_calls(&f).len();
-    let issues = f.call(&f.actor, "git.issue_list", json!({})).await.unwrap();
+    let issues = f
+        .call(&f.actor, "git.issue_list", json!({"limit":1000}))
+        .await
+        .unwrap();
     assert_eq!(issues["issues"].as_array().unwrap().len(), 1000);
     assert_eq!(issues["truncated"], false);
     let calls = state_calls(&f)[calls_before..].to_vec();
@@ -241,7 +362,10 @@ async fn remote_lists_mark_a_listing_past_ten_pages_as_truncated() {
     f.policy(&f.actor, "git.issue_list", "allow").await;
 
     let calls_before = state_calls(&f).len();
-    let pull_requests = f.call(&f.actor, "git.pr_list", json!({})).await.unwrap();
+    let pull_requests = f
+        .call(&f.actor, "git.pr_list", json!({"limit":1000}))
+        .await
+        .unwrap();
     let rows = pull_requests["pull_requests"].as_array().unwrap();
     assert_eq!(rows.len(), 1000);
     assert_eq!(rows[999]["number"], 1000);
@@ -249,7 +373,10 @@ async fn remote_lists_mark_a_listing_past_ten_pages_as_truncated() {
     assert_eq!(state_calls(&f).len() - calls_before, 12);
 
     // Pull request entries count toward the ten pages before they are omitted.
-    let issues = f.call(&f.actor, "git.issue_list", json!({})).await.unwrap();
+    let issues = f
+        .call(&f.actor, "git.issue_list", json!({"limit":1000}))
+        .await
+        .unwrap();
     assert_eq!(issues["issues"].as_array().unwrap().len(), 500);
     assert_eq!(issues["pull_requests_omitted"], 500);
     assert_eq!(issues["truncated"], true);
@@ -263,7 +390,12 @@ async fn remote_lists_remove_hidden_characters_and_say_so() {
         let mut pull_request = listed_pull_request(8, "Fix\u{202e}txt.exe");
         pull_request["head"]["ref"] = json!("feature\u{2066}-8");
         state.pull_request_list_reply = Some(json!([pull_request]));
-        let mut issue = listed_issue(4, "Caf\u{e9} \u{6587}\u{6863}\u{feff}", Some("author"), false);
+        let mut issue = listed_issue(
+            4,
+            "Caf\u{e9} \u{6587}\u{6863}\u{feff}",
+            Some("author"),
+            false,
+        );
         issue["labels"] = json!([{"name":"bug\u{2067}"}]);
         state.issue_list_reply = Some(json!([issue]));
     }
@@ -341,6 +473,125 @@ async fn remote_lists_refuse_malformed_platform_answers() {
 }
 
 #[tokio::test]
+async fn remote_lists_refuse_invalid_states_and_times_without_cleaning_them_into_values() {
+    let f = Fixture::new(true, None).await;
+    for verb in ["git.pr_list", "git.issue_list"] {
+        f.policy(&f.actor, verb, "allow").await;
+        for (field, value) in [
+            ("state", json!("merged")),
+            ("state", json!("open\u{202e}")),
+            ("created_at", json!("2026-11-20")),
+            ("created_at", json!("2026-02-30T10:00:00Z")),
+            ("updated_at", json!("2026-11-21T11:00:00Z\u{2066}")),
+            ("updated_at", Value::Null),
+        ] {
+            let mut row = if verb == "git.pr_list" {
+                listed_pull_request(8, "Pull request")
+            } else {
+                listed_issue(8, "Issue", Some("author"), false)
+            };
+            row[field] = value;
+            {
+                let mut state = f.remote.state.lock().unwrap();
+                if verb == "git.pr_list" {
+                    state.pull_request_list_reply = Some(json!([row]));
+                } else {
+                    state.issue_list_reply = Some(json!([row]));
+                }
+            }
+            let error = f
+                .call(&f.actor, verb, json!({}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("remote_response"), "{verb} {field}: {error}");
+        }
+
+        let mut row = if verb == "git.pr_list" {
+            listed_pull_request(8, "Pull request")
+        } else {
+            listed_issue(8, "Issue", Some("author"), false)
+        };
+        row["state"] = json!("closed");
+        row["created_at"] = json!("2026-11-20T10:00:00.125-05:00");
+        row["updated_at"] = json!("2026-11-21T11:00:00+09:00");
+        {
+            let mut state = f.remote.state.lock().unwrap();
+            if verb == "git.pr_list" {
+                state.pull_request_list_reply = Some(json!([row]));
+            } else {
+                state.issue_list_reply = Some(json!([row]));
+            }
+        }
+        let result = f
+            .call(&f.actor, verb, json!({"state":"all"}))
+            .await
+            .unwrap();
+        let key = if verb == "git.pr_list" {
+            "pull_requests"
+        } else {
+            "issues"
+        };
+        assert_eq!(result[key][0]["state"], "closed");
+        assert_eq!(
+            result[key][0]["created_at"],
+            "2026-11-20T10:00:00.125-05:00"
+        );
+        assert_eq!(result[key][0]["updated_at"], "2026-11-21T11:00:00+09:00");
+        assert_eq!(result["text_altered"], false);
+    }
+}
+
+#[tokio::test]
+async fn remote_lists_keep_the_first_row_when_page_boundaries_repeat_numbers() {
+    let f = Fixture::new(true, None).await;
+    for verb in ["git.pr_list", "git.issue_list"] {
+        f.policy(&f.actor, verb, "allow").await;
+        let row = |number, title: &str| {
+            if verb == "git.pr_list" {
+                listed_pull_request(number, title)
+            } else {
+                listed_issue(number, title, Some("author"), false)
+            }
+        };
+        let mut rows: Vec<_> = (1..=100)
+            .rev()
+            .map(|number| row(number, "First read"))
+            .collect();
+        rows.push(row(1, "Repeated on next page"));
+        rows.push(row(101, "New on next page"));
+        {
+            let mut state = f.remote.state.lock().unwrap();
+            if verb == "git.pr_list" {
+                state.pull_request_list_reply = Some(json!(rows));
+            } else {
+                state.issue_list_reply = Some(json!(rows));
+            }
+        }
+        let calls_before = state_calls(&f).len();
+        let result = f.call(&f.actor, verb, json!({"limit":1000})).await.unwrap();
+        let key = if verb == "git.pr_list" {
+            "pull_requests"
+        } else {
+            "issues"
+        };
+        let rows = result[key].as_array().unwrap();
+        assert_eq!(rows.len(), 101);
+        assert_eq!(rows[99]["number"], 1);
+        assert_eq!(rows[99]["title"], "First read");
+        assert_eq!(rows[100]["number"], 101);
+        assert_eq!(result["truncated"], false);
+        assert_eq!(state_calls(&f).len() - calls_before, 3);
+
+        // Repeats still count toward the platform-entry limit.
+        let result = f.call(&f.actor, verb, json!({"limit":101})).await.unwrap();
+        assert_eq!(result[key].as_array().unwrap().len(), 100);
+        assert_eq!(result[key][99]["title"], "First read");
+        assert_eq!(result["truncated"], true);
+    }
+}
+
+#[tokio::test]
 async fn remote_lists_refuse_a_repository_answering_under_another_name_after_one_request() {
     let f = Fixture::new(true, None).await;
     f.remote.state.lock().unwrap().mismatch = Some("slug");
@@ -353,7 +604,10 @@ async fn remote_lists_refuse_a_repository_answering_under_another_name_after_one
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("repository_identity_mismatch"), "{verb}: {error}");
+        assert!(
+            error.contains("repository_identity_mismatch"),
+            "{verb}: {error}"
+        );
         assert_eq!(state_calls(&f).len() - calls_before, 1);
     }
     // Control: the same calls read once the platform answers under the configured name.

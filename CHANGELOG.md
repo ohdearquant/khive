@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `git.pr_state` accepts a nonempty `conclusions` list to filter returned check runs. The reply names the
+  filter while counts, total and truncation still describe the unfiltered read.
+- `git.check_log` accepts `tail_lines` from 0 through 200, defaulting to 200. Zero omits the
+  inline tail and keeps the log reference and metadata; stored-log and inline byte caps stay unchanged.
+- Operation types accept variants selected from recorded facts and checks or pinned by a variant
+  record. Frontiers report the choice and missing selectors, ask common and selected steps, and
+  retain acts for later selections (#6894).
+- Operation step inputs and requirements accept gap codes with a responsible party; frontiers attach
+  matching codes and count uncoded gaps while preserving replies for types without codes (#6894).
 - `KhiveRuntime::vector_model_metadata` resolves a registered engine's canonical storage
   identity and effective vector width without opening its index or loading model weights (#6680).
 - `memory.recall` reports `limit_truncated` on successful object responses. Pass
@@ -211,6 +220,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `operation.open` and `operation.record` called with a namespace named write only that
+  namespace and read the caller's default read set beside it (ADR-007, declared verbs), and their
+  help says so with `reads_default_set`. An open that names the namespace to write in now finds a
+  type published in a namespace the caller reads by default, and pins its namespace, id, version
+  and digest in the operation. Before, such a call read the named namespace alone and refused the
+  type as not found. A type published under one id in two namespaces of that read set is refused
+  as `ambiguous_type`, naming both; name one as `type_namespace`.
+- `git.pr_list` and `git.issue_list` now default to 100 platform entries instead of up to 1,000.
+  Their optional `limit` accepts integers from 1 through 1,000; invalid values refuse
+  `invalid_params` before a platform request. `truncated` reports whether more platform entries
+  exist after that limit. Issue listings may return fewer rows because pull requests are omitted;
+  both listings may return fewer rows because repeated numbers are removed.
 - Connected comma-separated GQL MATCH queries now default to 8,192 visible binding
   tuples before grouping, `DISTINCT`, ordering or paging. Previously successful queries
   can now be refused with the cap and the observed lower bound. Operators can raise
@@ -283,6 +304,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `memory.recall` no longer refuses a query of real words as meaningless because a word repeats
+  its letters. A word counted as repeated when its distinct letters were under 40% of its letters,
+  which refused words such as Mississippi and hex identifiers; it now also needs three or fewer
+  distinct letters.
+- `git.pr_list` and `git.issue_list` refuse invalid states and timestamps from the platform and
+  return each number once when live page boundaries repeat rows. Their help explains that concurrent
+  changes can still omit rows.
+
+- Atomic write rollback errors from the graph and runtime use concise failure descriptions,
+  keeping raw storage messages and conflicting key-holder identifiers out of replies (#6996).
+- Forms loads keep one edge when a rule repeats a premise or conclusion, and warn when an item's
+  kind disagrees with its field or choice-value binding. Lint recognizes fields and values used
+  only by a printed rule. A required question and a `one_of` group on the same answer slot give
+  one missing finding; groups spanning different answer slots retain their own finding.
 - Lexical search matches canonically equivalent spellings. The text store writes each entity and
   note document's title and body in Unicode NFC and folds every query, short-token signal and
   `term_stats` term the same way, so the CJK compatibility ideograph U+F963 and its unified form

@@ -2175,3 +2175,132 @@ turns 169 red; dropping the userinfo rule turns 170 red; dropping the record fro
 161's receipt half red while its reply half stays green; reading the status from the wrong header
 line turns 161, 163, 166, 171 and 172 red; cutting by bytes instead of scalar values turns 165's Han
 case red.
+
+## Amendment 31 (2026-12-03): narrowing what the pull request, issue and check reads return
+
+**Status**: Proposed (2026-12-03). The ADR's Accepted status and every amendment above stand unchanged.
+
+Adopted from callers that run these reads on every pass. Under Amendment 23 a listing reads up to a
+thousand rows when the caller wants the newest few; under Amendment 18 a log read returns two
+hundred lines inline when the caller wants the last twenty, or only the reference; under
+Amendment 15 a state read returns every check run when the caller wants the failed ones. Each read
+gains one optional argument that narrows what comes back, and each keeps the counts that say what
+was left out.
+
+### A31.1 How many entries a listing reads
+
+1. **`git.pr_list(repo, state?, limit?)` and `git.issue_list(repo, state?, limit?)`.** `limit` is an
+   integer from 1 through 1,000, and 100 when omitted. Canonical dispatch keeps its existing
+   normalization of exact whole-number JSON floats, so `100.0` is read as 100. Null, zero, a
+   negative, a number past 1,000, a non-integral number, a string, a boolean, a list and an object
+   each refuse `invalid_params` before any platform request. The default changes: a call
+   naming no limit reads at most 100 entries, where Amendment 23 item 3 read up to 1,000.
+2. **Pages.** A limit up to 100 is read as one page of that size. A larger limit is read in pages
+   of one hundred from the first, the last page contributing only the entries the limit leaves.
+   Reading stops at a page shorter than its size. When the limit ends exactly at the end of a full
+   page, one more request for the single entry past the limit decides `truncated`, and an answer to
+   it holding more than one entry refuses `remote_response`; otherwise the last page decides it.
+   `truncated` is true exactly when the platform holds an entry past the limit. A call costs the
+   repository request, one request per page and at most one more: two or three at the default,
+   three for a limit of 150, and at most twelve at 1,000. This replaces Amendment 23 item 3's bound
+   and request count; its order and page-size refusal stand.
+3. **Entries, not rows.** The limit and `truncated` count entries as the platform returns them,
+   before item 4 below drops repeated numbers and before Amendment 23 item 4 omits pull requests
+   from an issue listing. A listing can therefore return fewer rows than its limit with `truncated`
+   false.
+4. **Each number once.** The pages are separate live reads, so an entry that moves between two
+   requests can appear on both. Each number is returned once, the first row read for it kept. An
+   entry that moves the other way between two requests is missed, and nothing in the reply says
+   so: a listing is a series of reads, never a snapshot, and the verbs' help says that.
+5. **Values the platform must not send.** A row whose `state` is not `open` or `closed`, or whose
+   `created_at` or `updated_at` is not an RFC 3339 time, refuses `remote_response`. Such a value is
+   never cleaned into one that would pass, and a valid time is returned as the platform sent it.
+
+### A31.2 How many log lines come back inline
+
+1. **`git.check_log(repo, check_run, tail_lines?)`.** `tail_lines` is an integer from 0 through
+   200, and 200 when omitted. Canonical dispatch keeps its existing normalization of exact
+   whole-number JSON floats, so `1.0` is read as 1. A negative, a number past 200, a non-integral
+   number, a string, null and a boolean each refuse `invalid_params` before the policy decision
+   and any platform request.
+2. **What changes.** A positive value returns at most that many last lines under `tail`, still
+   within 16 KiB cut at a character boundary, a final line break starting no line of its own, as
+   Amendment 18 item 1 has it. Zero leaves `tail` out of the reply.
+3. **What does not.** The log is read and stored as before, bounded by its end at the same byte
+   cap, and `log`, `bytes`, `kept_bytes`, `total_bytes`, `complete`, `text_altered` and the run's
+   own fields are returned for every value, zero included.
+
+### A31.3 Which check runs come back
+
+1. **`git.pr_state(repo, number, conclusions?)`.** `conclusions` is a nonempty list naming the
+   platform's check-run conclusions: `action_required`, `cancelled`, `failure`, `neutral`,
+   `success`, `skipped`, `stale` and `timed_out`, matched exactly and case sensitive. An empty list,
+   a value that is not a list, null, a member outside that set (a status such as `in_progress`
+   included) and a member that is not a string each refuse `invalid_params` before the policy
+   decision and any platform request. A name given twice is accepted.
+2. **Only the runs are filtered.** The filter applies to `checks.runs` after the read. A run that has
+   not completed has no conclusion and is left out whenever a filter is given. `checks.counts` and
+   `checks.total` describe every run read, so a filtered reply still says how many runs passed,
+   failed or are pending. `checks.truncated` is true when the platform's total exceeds the runs
+   read, never because the filter left runs out. In Amendment 15 item 4 both fields therefore
+   describe the runs read rather than the rows returned; the two are the same when no filter is
+   given, and that item's 500-run bound stands.
+   `checks.conclusions` is the list as given, or null when the argument was omitted. Commit
+   statuses and reviews are not filtered.
+
+### A31.4 What this does not do
+
+It adds no sort, search or cursor to the listings and does not read past the thousandth entry. It
+does not filter commit statuses or reviews, does not change what a log read stores or its byte
+caps, and writes no receipt for any of the four reads.
+
+### Acceptance
+
+173. **The default and its boundaries.** For each listing, with no `limit` and with `limit` 100 or
+     `100.0`: 99
+     entries return 99 rows after two requests, the repository and one page of 100, with
+     `truncated` false; 100 entries return 100 rows after three, the third a request for one entry
+     at position 101, with `truncated` false; 101 entries return the first 100 after three requests
+     with `truncated` true.
+174. **Limits between page boundaries.** For limits 1, 99, 101, 150 and 1,000, each listing of one
+     entry fewer than the limit, exactly as many and one more returns numbers 1 up to the smaller of
+     the count and the limit, in order, with `truncated` true for one more alone.
+175. **Invalid limits.** Null, 0, -1, 1,001, the largest unsigned integer, `100.5`, `"100"`, true,
+     a list and an object each refuse `invalid_params` for both verbs, with no platform request and
+     nothing written.
+176. **A repeated number.** A listing of 100 entries whose next page repeats number 1 and then adds
+     number 101, read with `limit` 1,000, returns 101 rows after three requests, number 1 once with
+     the first page's title, and `truncated` false. The same listing read with `limit` 101 returns
+     100 rows, the repeat counted toward the limit, with `truncated` true.
+177. **Values the platform must not send.** For each listing, a row with state `merged`, with state
+     `open` followed by U+202E, with a `created_at` of `2026-11-20` or `2026-02-30T10:00:00Z`, with
+     an `updated_at` followed by U+2066, or with a null `updated_at` refuses `remote_response`. A
+     closed row with times `2026-11-20T10:00:00.125-05:00` and `2026-11-21T11:00:00+09:00` comes
+     back with both times as sent and `text_altered` false (control).
+178. **Arm 117 under a named limit.** Arm 117's listings, read with `limit` 1,000, keep its request
+     counts, rows and `truncated` values.
+179. **The inline tail.** On a log of 220 lines, `tail_lines` 1, `1.0`, 3 and 200 return that many last
+     lines, and 0 returns no `tail`. Each call returns the same `log` reference, the same stored
+     bytes, the same `bytes`, `kept_bytes`, `total_bytes`, `complete` and `check_run` as the call
+     naming none, and asks the platform for the log under the same 8 MiB limit. The verb's published
+     schema gives `tail_lines` as an integer from 0 through 200, default 200.
+180. **Invalid tails.** -1, 201, 1.5, `"1"`, null and false each refuse `invalid_params`
+     before any platform request.
+181. **The conclusion filter.** With one completed run for each of the eight conclusions and one run
+     in progress, a call with no filter returns all nine runs and `conclusions` null. A call naming
+     each conclusion alone, and one naming `failure`, `timed_out`, `failure`, returns exactly the
+     runs with those conclusions in the unfiltered order, echoes the list as given, and returns the
+     unfiltered call's `counts` (with `in_progress` 1), `total` 9, `truncated` false, statuses and
+     reviews. The verb's published schema lists the eight names with `minItems` 1.
+182. **Invalid filters.** An empty list, `["unknown"]`, `["in_progress"]`, `["SUCCESS"]`, null, the
+     string `"failure"` and `["failure", null]` each refuse `invalid_params` before any platform
+     request.
+183. **A filter past the read bound.** Of 620 successful runs, a call naming `failure` returns no
+     runs, `total` 620, `counts` `{success: 500}` and `truncated` true.
+
+Mutation expectations, stated before running: dropping the repeated-number check turns 176 red;
+counting the limit after repeats are dropped turns 176's second half red; deciding `truncated` from
+the filtered runs turns 181 red; filtering before counting turns 181 and 183 red; returning an empty
+`tail` for zero instead of leaving it out turns 179 red; keeping the old thousand-entry default
+turns 173 red; refusing exact whole-number floats turns 173 and 179 red; accepting a non-integral
+number turns 175 and 180 red.

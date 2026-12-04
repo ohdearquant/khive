@@ -16,6 +16,9 @@ use super::lines::{
 use super::params::{self, Args};
 use super::views::{field_reply, nearest};
 use super::Ctx;
+
+#[path = "write_sections.rs"]
+mod sections;
 use crate::store::{
     aliases, document_type_entity_key, document_type_key, field_name_key, form_key,
     form_revision_entity_key, invalid, is_general, is_system, issuer_entity_key, known_as_of,
@@ -30,6 +33,7 @@ use crate::vocab::{
     FORM_SECTION, FORM_SUBJECT, FORM_TERM, ITEM_KINDS, LINE_RELATIONS, ORIGINS, TERM_LISTS,
     VALUE_TYPES,
 };
+use sections::stage_sections;
 
 /// The format tag of an export document, checked by replay.
 pub(crate) const FORMAT: &str = "khive.forms/1";
@@ -1044,48 +1048,6 @@ fn document_field(
     }
 }
 
-fn stage_sections(
-    writes: &mut Writes,
-    form_key: &str,
-    parent: Uuid,
-    list: &[Value],
-    sections: &mut HashMap<String, Uuid>,
-    counts: &mut Counts,
-) -> Result<(), RuntimeError> {
-    for section in list {
-        let section = params::entry(section, "section")?;
-        let label = params::text(section, "label")?;
-        let folded = normalize(&label);
-        if sections.contains_key(&folded) {
-            return Err(invalid(format!(
-                "the document lists section \"{label}\" twice"
-            )));
-        }
-        let id = writes.create_entity(
-            FORM_SECTION,
-            &label,
-            None,
-            map([
-                ("label", json!(label)),
-                ("order", params::number(section, "order")?),
-                ("form_key", json!(form_key)),
-            ]),
-        )?;
-        writes.link(parent, EdgeRelation::Contains, id);
-        counts.sections += 1;
-        sections.insert(folded, id);
-        stage_sections(
-            writes,
-            form_key,
-            id,
-            params::list(section, "sections")?,
-            sections,
-            counts,
-        )?;
-    }
-    Ok(())
-}
-
 fn already_loaded(form: &Entity, key: &str) -> Value {
     json!({
         "loaded": false,
@@ -1810,6 +1772,22 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         match (field_name, slot) {
             (Some(field_name), Some(slot)) => {
                 if let Some((field, values)) = slot {
+                    let value_type = value_types
+                        .get(&field)
+                        .cloned()
+                        .or_else(|| graph.get(field).and_then(|f| prop_text(f, "value_type")));
+                    if (spec.item_kind == "choice" && value_type.as_deref() != Some("choice"))
+                        || (spec.item_kind != "choice"
+                            && (value_type.as_deref() == Some("choice") || value_name.is_some()))
+                    {
+                        warnings.push(format!(
+                            "item \"{}\" has kind \"{}\" but binds {} of field \"{field_name}\" with value_type \"{}\"",
+                            spec.label,
+                            spec.item_kind,
+                            if value_name.is_some() { "a choice value" } else { "the value" },
+                            value_type.as_deref().unwrap_or("unknown")
+                        ));
+                    }
                     match value_name {
                         Some(value_name) => {
                             let value = values.get(&normalize(&value_name)).ok_or_else(|| {
@@ -1956,9 +1934,13 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         }
         let id = writes.create_entity(FORM_RULE, &text, None, rule_properties)?;
         counts.rules += 1;
+        let mut linked = HashSet::new();
         for target in premises {
-            writes.link(id, EdgeRelation::DependsOn, target);
+            if linked.insert(target) {
+                writes.link(id, EdgeRelation::DependsOn, target);
+            }
         }
+        linked.clear();
         for conclusion in params::list(obj, "enables")? {
             let conclusion = params::entry(conclusion, "conclusion")?;
             let target = if let Some(section) = params::opt_text(conclusion, "section")? {
@@ -1986,7 +1968,9 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                     "each conclusion of rule \"{text}\" names a section, an item, a subject or a form"
                 )));
             };
-            writes.link(id, EdgeRelation::Enables, target);
+            if linked.insert(target) {
+                writes.link(id, EdgeRelation::Enables, target);
+            }
         }
     }
 
@@ -2275,22 +2259,32 @@ fn settle_pending(
         }
         let text = prop_text(rule, "text").unwrap_or_else(|| rule.name.clone());
         let mut left = Vec::new();
+        let mut linked: HashSet<Uuid> = graph
+            .out(rule.id, EdgeRelation::DependsOn)
+            .into_iter()
+            .collect();
         for (name, value) in pending {
             if normalize(&name) != folded {
                 left.push(pending_premise(&name, value.as_deref()));
                 continue;
             }
-            match value {
-                None => writes.link(rule.id, EdgeRelation::DependsOn, field),
+            let target = match value {
+                None => Some(field),
                 Some(value_name) => match values.get(&normalize(&value_name)) {
-                    Some(value) => writes.link(rule.id, EdgeRelation::DependsOn, *value),
+                    Some(value) => Some(*value),
                     None => {
                         warnings.push(format!(
                             "rule \"{text}\" names value \"{value_name}\" of \"{name}\", which the field it now means does not list; the rule stays unchecked"
                         ));
                         left.push(pending_premise(&name, Some(&value_name)));
+                        None
                     }
                 },
+            };
+            if let Some(target) = target {
+                if linked.insert(target) {
+                    writes.link(rule.id, EdgeRelation::DependsOn, target);
+                }
             }
         }
         let mut rule_properties = props(rule);

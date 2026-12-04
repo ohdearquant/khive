@@ -79,7 +79,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.open",
-        description: "Open an operation of a published type in the caller's namespace, pinned to one type version, with any slot bindings known now. The type must be published in another namespace, one the call reads. A call that names namespace reads that one namespace alone, so across two namespaces publish the type with its namespace named and open with none named, as an actor whose visible namespaces include the type's namespace. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and no namespace, from an actor whose visible namespaces include filing-types, opens it in that actor's default namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
+        description: "Open an operation of a published type in the caller's namespace, pinned to one type version, with any slot bindings known now. The type must be published in another namespace, one the call reads. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -105,7 +105,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -185,6 +185,12 @@ impl Pack for OperationPack {
     /// resolve reads a form's subjects there. The working type graph is written as kg nodes
     /// and edges that link to the forms pack's fields.
     const REQUIRES: &'static [&'static str] = &["kg", "forms"];
+    /// Called with a namespace named, open and record write that namespace and read the
+    /// caller's default read set beside it (ADR-007, declared verbs): an operation opened in one
+    /// namespace pins a type published in another. Neither dispatches a verb with no namespace
+    /// of its own; record reads a document type in the namespace that publishes the operation's
+    /// type, naming it.
+    const DEFAULT_READ_VERBS: &'static [&'static str] = &["operation.open", "operation.record"];
     const SCHEMA_PLAN: Option<PackSchemaPlan> = Some(PackSchemaPlan {
         pack: Self::NAME,
         statements: crate::schema::OPERATION_SCHEMA_STATEMENTS,
@@ -431,8 +437,8 @@ fn visible_namespaces_json(token: &NamespaceToken) -> String {
 }
 
 /// What a call that names a namespace reads, and the way across two namespaces (ADR-222 section
-/// 10). Both refusals of an operation type lookup end with it.
-const ACROSS_NAMESPACES: &str = "A call that names a namespace reads that namespace alone, so publish the type with its namespace named and open its operations with no namespace named, as an actor whose visible namespaces include the type's namespace.";
+/// 10, ADR-007 declared verbs). Both refusals of an operation type lookup end with it.
+const ACROSS_NAMESPACES: &str = "operation.open reads the namespaces the caller reads with no namespace named, and with a namespace named that one too, writing only there; operation.resolve called with a namespace named reads that namespace alone. So publish the type with its namespace named, and open its operations as an actor whose visible namespaces include the type's namespace.";
 
 /// Refuses a `type_namespace` the call does not read before anything is read, so the reply says
 /// nothing about what that namespace holds.
@@ -1247,6 +1253,7 @@ impl OperationPack {
                             }
                         }
                         Payload::Fact { .. }
+                        | Payload::Variant { .. }
                         | Payload::Observation { .. }
                         | Payload::Document { .. } => {}
                     }

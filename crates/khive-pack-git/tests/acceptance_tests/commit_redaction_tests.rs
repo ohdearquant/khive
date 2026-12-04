@@ -376,10 +376,24 @@ async fn commit_redaction_and_plain_create_failures_stall_until_storage_recovers
                 "a storage failure is not a secret refusal"
             );
         }
-        assert!(report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("synthetic commit write failure")));
+        // The warning names the keyed note creation step that failed, never the storage
+        // message.
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("note-keyed-create failed in storage")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("synthetic commit write failure")),
+            "{:?}",
+            report.warnings
+        );
         let notes = registry
             .dispatch("list", json!({"kind": "commit", "limit": 10}))
             .await

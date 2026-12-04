@@ -249,6 +249,48 @@ fn record_conditional_insert_degradation(
     record_post_commit_degradation(degradations, "try_create_note", id, stage.label(), error);
 }
 
+/// The reply for a note-creation step whose writer request rolled back on a
+/// storage driver failure names the step, never the driver's message, which
+/// can carry row text; the message goes to the log. `note_removed` says
+/// whether the creation as a whole is gone. Every other error passes through,
+/// so guard and secret-gate refusals still reach the caller as written.
+fn note_creation_storage_failure(
+    note: &Note,
+    statement: &'static str,
+    note_removed: bool,
+    error: RuntimeError,
+) -> RuntimeError {
+    let rolled_back_driver_failure = match &error {
+        RuntimeError::Storage(storage) => match storage.without_sqlite_write_stage() {
+            khive_storage::StorageError::WriterTaskRequestFailed {
+                request_state: khive_storage::WriterTaskRequestState::TransactionRolledBack,
+                source,
+            } => matches!(
+                source.without_sqlite_write_stage(),
+                khive_storage::StorageError::Driver { .. }
+            ),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !rolled_back_driver_failure {
+        return error;
+    }
+    tracing::warn!(note_id = %note.id, statement, note_removed, error = ?error,
+        "note creation step failed in storage");
+    if note_removed {
+        RuntimeError::Internal(format!(
+            "note creation rolled back: {statement} failed in storage"
+        ))
+    } else {
+        RuntimeError::Internal(format!(
+            "note creation failed: {statement} failed in storage; note {} was not removed and \
+             remains for reconciliation",
+            note.id
+        ))
+    }
+}
+
 fn record_post_commit_degradation(
     degradations: &mut Vec<PostCommitDegradation>,
     operation: &'static str,
@@ -1234,7 +1276,16 @@ impl KhiveRuntime {
         } else {
             self.notes(token)?
         };
-        notes.upsert_note(note.clone()).await?;
+        // The upsert is its own writer request: when it rolls back, nothing of
+        // this note was written.
+        if let Err(error) = notes.upsert_note(note.clone()).await {
+            return Err(note_creation_storage_failure(
+                &note,
+                "note-upsert",
+                true,
+                error.into(),
+            ));
+        }
 
         // From here on, any error must compensate by removing the note row, its
         // FTS document, and any vector entries already inserted — the same
@@ -1275,8 +1326,13 @@ impl KhiveRuntime {
             };
 
             if let Err(e) = fts_result {
-                self.compensate_note_creation(&note).await;
-                return Err(e);
+                let removed = self.compensate_note_creation(&note).await;
+                return Err(note_creation_storage_failure(
+                    &note,
+                    "note-fts-index",
+                    removed,
+                    e,
+                ));
             }
         }
 
@@ -1356,8 +1412,13 @@ impl KhiveRuntime {
                 Err(e) => Err(e),
             };
             if let Err(e) = single_model_result {
-                self.compensate_note_creation(&note).await;
-                return Err(e);
+                let removed = self.compensate_note_creation(&note).await;
+                return Err(note_creation_storage_failure(
+                    &note,
+                    "note-vector-insert",
+                    removed,
+                    e,
+                ));
             }
         } else if !embed_model_names.is_empty() {
             // Multi-model path: embed with each model in parallel via spawned tasks,
@@ -1419,8 +1480,13 @@ impl KhiveRuntime {
                         .map(|_| ())
                 };
                 if let Err(e) = insert_result {
-                    self.compensate_note_creation(&note).await;
-                    return Err(e);
+                    let removed = self.compensate_note_creation(&note).await;
+                    return Err(note_creation_storage_failure(
+                        &note,
+                        "note-vector-insert",
+                        removed,
+                        e,
+                    ));
                 }
             }
         }
@@ -1501,7 +1567,14 @@ impl KhiveRuntime {
                         .collect::<Vec<_>>()
                         .join(", ");
                     match self.compensate_note_creation_with_edges(&note).await {
-                        Ok(true) => return Err(e),
+                        Ok(true) => {
+                            return Err(note_creation_storage_failure(
+                                &note,
+                                "note-annotates-edge",
+                                true,
+                                e,
+                            ))
+                        }
                         Ok(false) => {
                             return Err(RuntimeError::Internal(format!(
                                 "create_note: annotates link failed: {e}; note {} changed before \
@@ -1839,7 +1912,7 @@ impl KhiveRuntime {
                 )))
             }
             Ok(PreparedAtomicOutcome::RolledBack(NoteRestoreRefusal::Apply(failure))) => Err(
-                RuntimeError::Internal(format!("note restore rolled back: {failure:?}")),
+                RuntimeError::Internal(format!("note restore rolled back: {failure}")),
             ),
             Ok(PreparedAtomicOutcome::RolledBack(NoteRestoreRefusal::Supersede(error))) => {
                 Err(error)

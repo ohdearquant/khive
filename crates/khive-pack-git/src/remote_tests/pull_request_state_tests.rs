@@ -24,9 +24,13 @@ async fn remote_pr_state_reports_the_platform_rows_and_writes_nothing() {
     {
         let mut s = f.remote.state.lock().unwrap();
         // An approval at an older head, from a second account, must read as not at the head.
-        s.reviews.push(json!({"id":90,"commit_id":f.middle,"state":"APPROVED","user":{"login":"Third"}}));
+        s.reviews.push(
+            json!({"id":90,"commit_id":f.middle,"state":"APPROVED","user":{"login":"Third"}}),
+        );
         // A later comment by the reviewer does not replace the approval.
-        s.reviews.push(json!({"id":91,"commit_id":f.head,"state":"COMMENTED","user":{"login":"reviewer"}}));
+        s.reviews.push(
+            json!({"id":91,"commit_id":f.head,"state":"COMMENTED","user":{"login":"reviewer"}}),
+        );
         s.check_runs = vec![
             state_check_run("CI / 构建 (macos)", "completed", json!("success")),
             state_check_run("lint", "completed", json!("failure")),
@@ -97,7 +101,10 @@ async fn remote_pr_state_reports_the_platform_rows_and_writes_nothing() {
     assert_eq!(state["checks"]["runs"][2]["completed_at"], Value::Null);
     assert_eq!(state["statuses"]["state"], "success");
     assert_eq!(state["statuses"]["total"], 1);
-    assert_eq!(state["statuses"]["contexts"][0]["context"], "deploy/preview");
+    assert_eq!(
+        state["statuses"]["contexts"][0]["context"],
+        "deploy/preview"
+    );
     assert_eq!(
         state["reviews"],
         json!([
@@ -135,8 +142,9 @@ async fn remote_pr_state_reports_the_platform_rows_and_writes_nothing() {
         )
         .as_str()
     ));
-    assert!(paths
-        .contains(&format!("repos/{SLUG}/commits/{}/status?per_page=100", f.head).as_str()));
+    assert!(
+        paths.contains(&format!("repos/{SLUG}/commits/{}/status?per_page=100", f.head).as_str())
+    );
 }
 
 #[tokio::test]
@@ -157,6 +165,77 @@ async fn remote_pr_state_with_nothing_posted_says_so_in_counts_not_in_a_verdict(
     assert_eq!(state["reviews"], json!([]));
     assert_eq!(state["mergeable"], Value::Null);
     assert_eq!(state["mergeable_state"], Value::Null);
+}
+
+#[tokio::test]
+async fn remote_pr_state_conclusion_filter_keeps_unfiltered_counts() {
+    let f = Fixture::new(true, None).await;
+    let n = f.open().await;
+    f.policy(&f.actor, "git.pr_state", "allow").await;
+    let conclusions = [
+        "action_required",
+        "cancelled",
+        "failure",
+        "neutral",
+        "success",
+        "skipped",
+        "stale",
+        "timed_out",
+    ];
+    let help = f.registry.describe_verb("git.pr_state").unwrap();
+    assert_eq!(
+        help["input_schema"]["properties"]["conclusions"]["items"]["enum"],
+        json!(conclusions)
+    );
+    assert_eq!(
+        help["input_schema"]["properties"]["conclusions"]["minItems"],
+        1
+    );
+    {
+        let mut state = f.remote.state.lock().unwrap();
+        state.check_runs = conclusions
+            .iter()
+            .map(|name| state_check_run(name, "completed", json!(name)))
+            .collect();
+        state
+            .check_runs
+            .push(state_check_run("pending", "in_progress", Value::Null));
+    }
+    let all = f
+        .call(&f.actor, "git.pr_state", json!({"number":n}))
+        .await
+        .unwrap();
+    assert_eq!(all["checks"]["runs"].as_array().unwrap().len(), 9);
+    assert_eq!(all["checks"]["conclusions"], Value::Null);
+    for wanted in conclusions.iter().map(|name| json!([name])).chain([json!([
+        "failure",
+        "timed_out",
+        "failure"
+    ])]) {
+        let reply = f
+            .call(
+                &f.actor,
+                "git.pr_state",
+                json!({"number":n,"conclusions":wanted}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["checks"]["conclusions"], wanted);
+        assert_eq!(reply["checks"]["counts"], all["checks"]["counts"]);
+        assert_eq!(reply["checks"]["counts"]["in_progress"], 1);
+        assert_eq!(reply["checks"]["total"], 9);
+        assert_eq!(reply["checks"]["truncated"], false);
+        let expected: Vec<Value> = all["checks"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|run| wanted.as_array().unwrap().contains(&run["conclusion"]))
+            .cloned()
+            .collect();
+        assert_eq!(reply["checks"]["runs"], json!(expected));
+        assert_eq!(reply["statuses"], all["statuses"]);
+        assert_eq!(reply["reviews"], all["reviews"]);
+    }
 }
 
 #[tokio::test]
@@ -188,6 +267,41 @@ async fn remote_pr_state_refuses_before_any_platform_read() {
         ("zero", json!({"number":0}), "invalid_params"),
         ("text", json!({"number":"1"}), "invalid_params"),
         ("absent", json!({}), "invalid_params"),
+        (
+            "conclusion empty",
+            json!({"number":n,"conclusions":[]}),
+            "invalid_params",
+        ),
+        (
+            "conclusion unknown",
+            json!({"number":n,"conclusions":["unknown"]}),
+            "invalid_params",
+        ),
+        (
+            "conclusion status",
+            json!({"number":n,"conclusions":["in_progress"]}),
+            "invalid_params",
+        ),
+        (
+            "conclusion case",
+            json!({"number":n,"conclusions":["SUCCESS"]}),
+            "invalid_params",
+        ),
+        (
+            "conclusion null",
+            json!({"number":n,"conclusions":null}),
+            "invalid_params",
+        ),
+        (
+            "conclusion scalar",
+            json!({"number":n,"conclusions":"failure"}),
+            "invalid_params",
+        ),
+        (
+            "conclusion member",
+            json!({"number":n,"conclusions":["failure",null]}),
+            "invalid_params",
+        ),
         (
             "unknown",
             json!({"number":n,"expected_head":f.head}),
@@ -283,7 +397,8 @@ async fn remote_pr_state_removes_hidden_characters_and_says_it_did() {
             "completed",
             json!("success"),
         )];
-        s.prs.get_mut(&n).unwrap()["head"]["ref"] = json!(format!("work\u{2066}{}", "x".repeat(400)));
+        s.prs.get_mut(&n).unwrap()["head"]["ref"] =
+            json!(format!("work\u{2066}{}", "x".repeat(400)));
     }
     let state = f
         .call(&f.actor, "git.pr_state", json!({"number":n}))
@@ -344,6 +459,18 @@ async fn remote_pr_state_pages_check_runs_and_names_what_it_did_not_read() {
     assert_eq!(state["checks"]["total"], 620);
     assert_eq!(state["checks"]["runs"].as_array().unwrap().len(), 500);
     assert_eq!(state["checks"]["truncated"], true);
+    let filtered = f
+        .call(
+            &f.actor,
+            "git.pr_state",
+            json!({"number":n,"conclusions":["failure"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered["checks"]["runs"], json!([]));
+    assert_eq!(filtered["checks"]["total"], 620);
+    assert_eq!(filtered["checks"]["counts"], json!({"success":500}));
+    assert_eq!(filtered["checks"]["truncated"], true);
 }
 
 #[tokio::test]

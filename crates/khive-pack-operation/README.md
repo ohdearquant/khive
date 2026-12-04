@@ -30,6 +30,34 @@ supplier. A step every rule skips is bypassed, and the steps after it wait on wh
 An act on a step whose required slot nobody has bound is refused as `act_slot_unbound`; a
 binding earlier in the same call counts.
 
+An operation type may declare `variants: [{name, when, steps}]`. A selector's `when` is one
+conjunction; the first holding selector chooses the variant. A selector missing a field or check
+without a failing term stops selection with `variant_undecided`; all failing selectors give
+`variant_none`. The frontier
+asks the common steps and the selected variant's steps. While selection is unresolved, a common
+step after a variant step waits on the variant item. Once a variant is selected, predecessors
+excluded by that choice do not block later steps. Requirements apply under every variant.
+
+A `variant` record names `{variant: "name"}` alongside its `kind`, caller `key` and optional
+`observed_at`, and pins that choice until a later pin. An unknown name is refused with
+`unknown_variant`. Acts outside the selected variant are retained and count once a choice includes
+their step. The frontier's `variant` reports its `name`, selection `by`, `since` and cited
+`records`. Selector fields resolve through the Forms vocabulary, including named conditions, and
+missing fields list their known places. Types without variants preserve their definition digests
+and frontier shape.
+
+A step type, or an inline step, may name its missing-input codes with
+`gap_codes: [{code, field, slot?, party}]`. The field and optional slot select one of its
+`requires` entries. An operation type may code its requirement gaps with
+`gap_codes: [{code, requirement, state, party}]`, where state is `unknown`, `unmet` or `stale`.
+The party is a declared slot. A code may cover several selectors if every occurrence names the
+same party; two codes on one selector, or one code with two parties, are refused as
+`duplicate_gap_code`. A pinned step inherits its codes and cannot override them.
+When any code is declared, `input_missing`, `requirement_unknown`, `requirement_unmet` and
+`fact_stale` items carry `gap: {code, party}` when matched or `gap: null` otherwise, and
+`uncoded` counts unmatched items. Types with no codes keep their existing reply shape and
+stored definition digests.
+
 `operation.check` reads, as of a time, what is out of order in an operation's records. A facts
 entry may name `after: [step, ...]`, the steps of the type its fact is recorded after. A fact
 recorded before an act of such a step is a `fact_before_step` finding, which names the fact, the
@@ -119,13 +147,13 @@ subject. It keeps applying to later type versions and form revisions while its s
 slot exist. When its slot is gone, the subject is offered what the other rungs would offer and
 the decision is named as lapsed; when its subject is gone, the decision is listed under `lapsed`.
 
-| Verb | Writes |
-| --- | --- |
-| `operation.define` | operation types and their step types |
-| `operation.open` | an operation and the bindings known when it opens |
-| `operation.bind` | one binding |
-| `operation.record` | bindings, facts, acts and documents |
-| `operation.frontier` | nothing |
-| `operation.check` | nothing |
-| `operation.resolve` | nothing |
-| `operation.decide` | one decision |
+| Verb                 | Writes                                            |
+| -------------------- | ------------------------------------------------- |
+| `operation.define`   | operation types and their step types              |
+| `operation.open`     | an operation and the bindings known when it opens |
+| `operation.bind`     | one binding                                       |
+| `operation.record`   | bindings, facts, acts and documents               |
+| `operation.frontier` | nothing                                           |
+| `operation.check`    | nothing                                           |
+| `operation.resolve`  | nothing                                           |
+| `operation.decide`   | one decision                                      |

@@ -104,10 +104,10 @@ impl KhiveRuntime {
                 ..
             }) => Ok(false),
             Ok(AtomicRunOutcome::RolledBack {
-                failure: AtomicOpFailure::SqlError { message, .. },
+                failure: failure @ AtomicOpFailure::SqlError { .. },
                 ..
             }) => Err(RuntimeError::Internal(format!(
-                "hard delete + edge purge for {node_id} failed: {message}"
+                "hard delete + edge purge for {node_id} failed: {failure}"
             ))),
             // These failures only come from canonical change-set plans.
             Ok(AtomicRunOutcome::RolledBack {
@@ -117,7 +117,7 @@ impl KhiveRuntime {
                     | AtomicOpFailure::RestoreKeyConflict(_)),
                 ..
             }) => Err(RuntimeError::Internal(format!(
-                "hard delete + edge purge for {node_id}: unexpected canonical failure {failure:?}"
+                "hard delete + edge purge for {node_id}: unexpected canonical failure {failure}"
             ))),
             Err(e) => Err(RuntimeError::Internal(format!(
                 "hard delete + edge purge for {node_id}: atomic unit seam failure: {}",
@@ -225,7 +225,7 @@ impl KhiveRuntime {
                 }
                 PreparedAtomicOutcome::RolledBack(failure) => {
                     return Err(RuntimeError::Internal(format!(
-                        "entity restore rolled back: {failure:?}"
+                        "entity restore rolled back: {failure}"
                     )));
                 }
             }
@@ -438,7 +438,7 @@ impl KhiveRuntime {
                 ))
             }
             Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(RuntimeError::Internal(
-                format!("edge restore rolled back: {failure:?}"),
+                format!("edge restore rolled back: {failure}"),
             )),
             Err(error) => Err(RuntimeError::Storage(error.0)),
         }

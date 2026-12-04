@@ -1438,7 +1438,7 @@ impl KhiveRuntime {
                     ..
                 }) => Err(conflict.into_error().into()),
                 Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(RuntimeError::Internal(
-                    format!("note creation rolled back: {failure:?}"),
+                    format!("note creation rolled back: {failure}"),
                 )),
                 Err(error) if gtd_assignment => Err(crate::gtd_audit::gtd_writer_failure(error.0)),
                 Err(error) => Err(RuntimeError::Storage(error.0)),
@@ -1550,7 +1550,7 @@ impl KhiveRuntime {
                         ..
                     }) => Err(conflict.into_error().into()),
                     Ok(AtomicRunOutcome::RolledBack { failure, .. }) => Err(
-                        RuntimeError::Internal(format!("note creation rolled back: {failure:?}")),
+                        RuntimeError::Internal(format!("note creation rolled back: {failure}")),
                     ),
                     Err(error) if gtd_assignment => {
                         Err(crate::gtd_audit::gtd_writer_failure(error.0))

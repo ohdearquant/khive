@@ -449,7 +449,7 @@ impl KhiveRuntime {
                 match failure.note_supersede_refusal() {
                     Some(message) => Err(RuntimeError::InvalidInput(message.into())),
                     None => Err(RuntimeError::Internal(format!(
-                        "note update rolled back: {failure:?}"
+                        "note update rolled back: {failure}"
                     ))),
                 }
             }

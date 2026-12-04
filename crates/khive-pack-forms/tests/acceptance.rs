@@ -2080,6 +2080,147 @@ async fn lint_lists_fields_reached_only_through_values_and_items_bound_twice() {
     assert_eq!(lint["clean"], false, "{lint}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_rule_endpoints_write_one_edge_each() {
+    let store = Store::new();
+    let mut document = form_b();
+    let premise = document["rules"][0]["depends_on"][0].clone();
+    let conclusion = document["rules"][0]["enables"][0].clone();
+    document["rules"][0]["depends_on"] = json!([premise, premise]);
+    document["rules"][0]["enables"] = json!([conclusion, conclusion]);
+    let loaded = store
+        .call("forms.load", json!({"document": document}))
+        .await;
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    let exported = store.call("forms.export", json!({})).await;
+    let edges = exported["edges"].as_array().expect("edges");
+    for relation in ["depends_on", "enables"] {
+        assert_eq!(
+            edges
+                .iter()
+                .filter(|edge| edge["relation"] == relation)
+                .count(),
+            1,
+            "{exported}"
+        );
+    }
+    let checked = store
+        .call(
+            "forms.check",
+            json!({"forms": [B], "answers": {"transfer": "some assets"}}),
+        )
+        .await;
+    assert!(
+        checked["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|f| f["kind"] == "rule_unmet"),
+        "{checked}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_pending_premises_settle_to_one_edge() {
+    let store = Store::new();
+    store
+        .call("forms.load", json!({"document": form_a()}))
+        .await;
+    let mut document = form_e();
+    let premise = document["rules"][0]["depends_on"][0].clone();
+    document["rules"][0]["depends_on"]
+        .as_array_mut()
+        .expect("premises")
+        .push(premise);
+    let loaded = store
+        .call("forms.load", json!({"document": document}))
+        .await;
+    let item = loaded["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["label"] == "Number of shares")
+        .expect("pending item");
+    let decided = store.call("forms.same", json!({
+        "item": item["id"],
+        "new_field": {"name": "share count", "definition": "Number of shares on the certificate.", "value_type": "amount"}
+    })).await;
+    assert_eq!(decided["rules_settled"], json!([CERT_RULE]), "{decided}");
+    let exported = store.call("forms.export", json!({})).await;
+    assert_eq!(
+        exported["edges"]
+            .as_array()
+            .expect("edges")
+            .iter()
+            .filter(|edge| edge["relation"] == "depends_on")
+            .count(),
+        2,
+        "{exported}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_printed_rule_sources_its_unprinted_field_and_choice_value() {
+    let store = Store::new();
+    store.call("forms.load", json!({"document": {
+        "form_id": "RULE-FIELD", "revision": "1", "title": "A rule-only premise",
+        "source": {"url": "https://forms.example/rule-field.pdf", "sha256": "1".repeat(64)},
+        "fields": [
+            {"name": "trigger", "definition": "The condition named in the printed rule.", "value_type": "choice", "values": [{"name": "yes", "definition": "The condition holds."}]},
+            {"name": "direct trigger", "definition": "Another printed condition.", "value_type": "text"},
+            {"name": "result", "definition": "The requested detail.", "value_type": "text"},
+            {"name": "unused", "definition": "A field no printed item or rule references.", "value_type": "text"}
+        ],
+        "items": [item("Detail", 1, 1, "text", "result")],
+        "rules": [{"text": "If the condition holds, give the detail", "page": 1,
+            "depends_on": [{"field": "trigger", "value": "yes"}], "enables": [{"item": "Detail"}]},
+            {"text": "If the other condition is known, give the detail", "page": 1,
+            "depends_on": [{"field": "direct trigger"}], "enables": [{"item": "Detail"}]}]
+    }})).await;
+    let lint = store.call("forms.lint", json!({})).await;
+    for key in ["fields_without_items", "missing_source"] {
+        let rows = lint[key].as_array().expect("lint rows");
+        assert!(!rows.iter().any(|row| row["name"] == "trigger"), "{lint}");
+        assert!(
+            !rows.iter().any(|row| row["name"] == "direct trigger"),
+            "{lint}"
+        );
+        assert!(rows.iter().any(|row| row["name"] == "unused"), "{lint}");
+    }
+    assert_eq!(lint["values_without_options"], json!([]), "{lint}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_warns_when_item_kind_disagrees_with_its_binding() {
+    let store = Store::new();
+    let mut document = form_a();
+    document["items"][0]["item_kind"] = json!("choice");
+    document["items"][6]["item_kind"] = json!("text");
+    document["items"][6]["value"] = json!("sender");
+    let loaded = store
+        .call("forms.load", json!({"document": document}))
+        .await;
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    let warnings = loaded["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 2, "{loaded}");
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("Sender name") && w.contains("value_type \"text\""))),
+        "{loaded}"
+    );
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|w| w.contains("Fee paid by") && w.contains("a choice value"))),
+        "{loaded}"
+    );
+    let control = Store::new()
+        .call("forms.load", json!({"document": form_a()}))
+        .await;
+    assert_eq!(control["warnings"], json!([]), "{control}");
+}
+
 /// Two forms that word their fields their own way: one prints the recipient
 /// account number as "3 Recipient's account no.", the other prints the
 /// signature date as "(a) Date".

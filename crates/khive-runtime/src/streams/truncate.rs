@@ -121,9 +121,7 @@ impl KhiveRuntime {
                             return Err(PreparedAtomicError::Storage(source));
                         }
                         Err(PlanExecutionFailure::Operation(failure)) => {
-                            return Err(invalid_state(format!(
-                                "note deletion refused: {failure:?}"
-                            )));
+                            return Err(invalid_state(format!("note deletion refused: {failure}")));
                         }
                     }
                 }

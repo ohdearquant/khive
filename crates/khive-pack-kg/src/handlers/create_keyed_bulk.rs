@@ -559,7 +559,7 @@ impl KgPack {
                         .get(failed_op_index)
                         .copied()
                         .unwrap_or(failed_op_index);
-                    return Ok(Err((index, format!("{failure:?}"))));
+                    return Ok(Err((index, format!("{failure}"))));
                 }
                 Err(error) => return Err(KeyedBulkFailure::Seam(error.0.to_string())),
             }

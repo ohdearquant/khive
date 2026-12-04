@@ -1131,7 +1131,18 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
     }
     for (_, members, any) in &groups {
-        if !any {
+        let slot = &lines[members[0]].slot;
+        let already_required = members.iter().all(|i| &lines[*i].slot == slot)
+            && slots.iter().any(|(key, indices)| {
+                key == slot
+                    && indices.iter().any(|i| {
+                        matches!(
+                            lines[*i].necessity.as_deref(),
+                            Some("required" | "at_least_one_row")
+                        )
+                    })
+            });
+        if !any && !already_required {
             findings.push(missing(&graph, &lines, members, Need::Group));
         }
     }

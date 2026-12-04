@@ -136,15 +136,23 @@ arguments!(PrMerge {
     expected_head,
     session_id
 });
-arguments!(PrState { repo, number });
+arguments!(PrState {
+    repo,
+    number,
+    conclusions
+});
 arguments!(Issue {
     repo,
     number,
     comments_from
 });
-arguments!(PrList { repo, state });
-arguments!(IssueList { repo, state });
-arguments!(CheckLog { repo, check_run });
+arguments!(PrList { repo, state, limit });
+arguments!(IssueList { repo, state, limit });
+arguments!(CheckLog {
+    repo,
+    check_run,
+    tail_lines
+});
 arguments!(PrEdit {
     repo,
     number,

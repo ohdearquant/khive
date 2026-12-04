@@ -9383,9 +9383,15 @@ async fn lineage_warning_insert_failure_rolls_back_hard_delete_and_cascade() {
     drop(writer);
 
     let error = rt.delete_entity(&tok, doomed.id, true).await.unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("injected lineage warning failure"));
+    let message = error.to_string();
+    assert!(
+        message.contains("hard-delete-derived_from-warning failed in storage"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("injected lineage warning failure"),
+        "{message}"
+    );
     assert!(
         rt.entities(&tok)
             .unwrap()

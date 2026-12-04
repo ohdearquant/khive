@@ -458,7 +458,7 @@ impl ProposalApplyWorker {
                         failed_op_index,
                         failure,
                     } => Err(RuntimeError::Internal(format!(
-                        "atomic proposal apply rolled back at plan {failed_op_index}: {failure:?}"
+                        "atomic proposal apply rolled back at plan {failed_op_index}: {failure}"
                     ))),
                 }
             }

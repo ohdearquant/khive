@@ -104,6 +104,9 @@ pub(crate) enum Term {
     Check(CheckTerm),
 }
 
+mod gap_codes;
+pub(crate) use gap_codes::{InputGapCode, RequirementGapCode};
+
 mod conditions;
 pub(crate) use conditions::Condition;
 use conditions::{condition_leaves, parse_conditions, ConditionInput};
@@ -483,6 +486,8 @@ struct StepTypeInput {
     #[serde(default)]
     requires: Vec<Requirement>,
     #[serde(default)]
+    gap_codes: Vec<InputGapCode>,
+    #[serde(default)]
     produces: Vec<Product>,
     #[serde(default)]
     document_type: Option<String>,
@@ -511,6 +516,10 @@ struct TypeInput {
     requirements: Vec<RequirementInput>,
     #[serde(default)]
     conditions: Vec<ConditionInput>,
+    #[serde(default)]
+    variants: Vec<variants::VariantInput>,
+    #[serde(default)]
+    gap_codes: Vec<RequirementGapCode>,
     #[serde(default)]
     reopens: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -590,6 +599,8 @@ struct StepInput {
     #[serde(default)]
     requires: Vec<Requirement>,
     #[serde(default)]
+    gap_codes: Vec<InputGapCode>,
+    #[serde(default)]
     produces: Vec<Product>,
     #[serde(default)]
     supplies: Vec<Supply>,
@@ -648,6 +659,10 @@ pub(crate) struct OperationType {
     pub requirements: Vec<TypeRequirement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<variants::Variant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gap_codes: Vec<RequirementGapCode>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reopens: BTreeMap<String, Vec<String>>,
     /// The facts the type takes (ADR-222 A4.1). Absent when not given, and then `record`
@@ -729,6 +744,8 @@ pub(crate) struct StepType {
     pub quantifier: Option<Quantifier>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<Requirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gap_codes: Vec<InputGapCode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<Product>,
     /// The document type the step's act is done on, a forms pack document type id (ADR-222
@@ -984,6 +1001,7 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
     check_name("act", &act)?;
     check_known_as(&format!("step type {}", input.id), &input.known_as)?;
     check_values(&input.id, &name, &input.requires, &input.produces)?;
+    gap_codes::check_inputs(&input.id, &input.requires, &input.gap_codes)?;
     if let Some(document_type) = &input.document_type {
         check_document_type_name(&format!("step type {}", input.id), document_type)?;
     }
@@ -1005,6 +1023,7 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         by: input.by,
         quantifier: input.quantifier,
         requires: input.requires,
+        gap_codes: input.gap_codes,
         produces: input.produces,
         document_type: input.document_type,
         documents_required: input.documents_required,
@@ -1027,7 +1046,9 @@ fn check_document_type_name(owner: &str, document_type: &str) -> Result<(), Refu
     if document_type.trim().is_empty() || document_type.trim() != document_type {
         return Err(Refusal::new(
             "invalid_name",
-            format!("{owner}: document_type {document_type:?} must be non-empty with no surrounding space"),
+            format!(
+                "{owner}: document_type {document_type:?} must be non-empty with no surrounding space"
+            ),
         ));
     }
     Ok(())
@@ -1094,6 +1115,7 @@ struct StepSpec {
     unless: Vec<Vec<Term>>,
     outcome: bool,
     requires: Vec<Requirement>,
+    gap_codes: Vec<InputGapCode>,
     produces: Vec<Product>,
     supplies: Vec<Supply>,
     document_type: Option<String>,
@@ -1125,6 +1147,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
         unless: step.unless,
         outcome: step.outcome,
         requires: step.requires,
+        gap_codes: step.gap_codes,
         produces: step.produces,
         supplies: step.supplies,
         document_type: step.document_type,
@@ -1140,6 +1163,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                 || spec.act.is_some()
                 || spec.quantifier.is_some()
                 || !spec.requires.is_empty()
+                || !spec.gap_codes.is_empty()
                 || !spec.produces.is_empty()
                 || spec.document_type.is_some()
                 || spec.documents_required
@@ -1147,7 +1171,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                 return Err(Refusal::new(
                     "pinned_step_shape",
                     format!(
-                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, act, quantifier, requires, produces, document_type and documents_required",
+                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, act, quantifier, requires, gap_codes, produces, document_type and documents_required",
                         spec.name, pin.id, pin.version
                     ),
                 ));
@@ -1166,6 +1190,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
             spec.by = step_type.by.clone();
             spec.quantifier = step_type.quantifier;
             spec.requires = step_type.requires.clone();
+            spec.gap_codes = step_type.gap_codes.clone();
             spec.produces = step_type.produces.clone();
             spec.document_type = step_type.document_type.clone();
             spec.documents_required = step_type.documents_required;
@@ -1183,7 +1208,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                     "{type_id}: step {} names neither by nor step_type",
                     spec.name
                 ),
-            ))
+            ));
         }
     }
     if spec.documents_required && spec.document_type.is_none() {
@@ -1307,6 +1332,7 @@ struct Scope<'a> {
 #[derive(Clone, Copy)]
 enum Governing<'a> {
     Condition,
+    Variant { name: &'a str },
     Step { name: &'a str, by: &'a str },
     Requirement { name: &'a str, per: Option<&'a str> },
 }
@@ -1314,7 +1340,7 @@ enum Governing<'a> {
 impl<'a> Governing<'a> {
     fn asked_of(self) -> Option<&'a str> {
         match self {
-            Self::Condition => None,
+            Self::Condition | Self::Variant { .. } => None,
             Self::Step { by, .. } => Some(by),
             Self::Requirement { per, .. } => per,
         }
@@ -1347,6 +1373,10 @@ impl Scope<'_> {
         }
         let message = match governing {
             Governing::Condition => return Ok(()),
+            Governing::Variant { name } => format!(
+                "{}: variant {name} reads {what} of repeating slot {slot}, but a variant is selected once for the operation",
+                self.type_id
+            ),
             Governing::Step { name, by } => format!(
                 "{}: a rule on step {name} tests {} of repeating slot {slot}, but the step is asked of {by}; only the step's own repeating slot names one identity",
                 self.type_id,
@@ -1648,6 +1678,7 @@ fn each_field_name(document: &mut Value, visit: &mut dyn FnMut(&mut Value, bool)
     let mut visit_step = |step: &mut Value| {
         for (list, keys) in [
             ("requires", &["field"][..]),
+            ("gap_codes", &["field"][..]),
             ("produces", &["field"][..]),
             ("supplies", &["field", "as"][..]),
         ] {
@@ -1696,8 +1727,8 @@ fn each_field_name(document: &mut Value, visit: &mut dyn FnMut(&mut Value, bool)
         .into_iter()
         .flatten();
     for type_ in types {
-        // Only conditions reached from requirements participate in their Forms field lookup.
-        // An untyped operation may read other facts in a rule or unused condition.
+        // Only conditions reached from requirements or variants participate in their Forms
+        // field lookup. A rule or unused condition may read other facts.
         let required = conditions::required_condition_indices(type_);
         if let Some(conditions) = type_.get_mut("conditions").and_then(Value::as_array_mut) {
             for index in required {
@@ -1715,17 +1746,19 @@ fn each_field_name(document: &mut Value, visit: &mut dyn FnMut(&mut Value, bool)
                 }
             }
         }
-        let terms = type_
-            .get_mut("requirements")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-            .filter_map(|requirement| requirement.get_mut("holds"))
-            .filter_map(Value::as_array_mut)
-            .flatten();
-        for term in terms {
-            if let Some(name) = term.get_mut("fact").and_then(|fact| fact.get_mut("field")) {
-                visit(name, false);
+        for (list, conjunction) in [("requirements", "holds"), ("variants", "when")] {
+            let terms = type_
+                .get_mut(list)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.get_mut(conjunction))
+                .filter_map(Value::as_array_mut)
+                .flatten();
+            for term in terms {
+                if let Some(name) = term.get_mut("fact").and_then(|fact| fact.get_mut("field")) {
+                    visit(name, false);
+                }
             }
         }
     }
@@ -1823,7 +1856,9 @@ fn compile_requirement(
         let Some(slot) = scope.slots.get(per.as_str()) else {
             return Err(Refusal::new(
                 "unknown_slot",
-                format!("{type_id}: requirement {name} is asked per {per}, which the type does not declare"),
+                format!(
+                    "{type_id}: requirement {name} is asked per {per}, which the type does not declare"
+                ),
             ));
         };
         if !slot.repeats {
@@ -1838,7 +1873,9 @@ fn compile_requirement(
     let alternatives = || {
         Refusal::new(
             "invalid_term",
-            format!("{type_id}: requirement {name} holds one conjunction of terms; alternatives belong to rules"),
+            format!(
+                "{type_id}: requirement {name} holds one conjunction of terms; alternatives belong to rules"
+            ),
         )
     };
     let Value::Array(entries) = &input.holds else {
@@ -1884,7 +1921,9 @@ fn compile_requirement(
         let Some(read) = read else {
             return Err(Refusal::new(
                 "bad_max_age",
-                format!("{type_id}: requirement {name} gives a max_age for {field}, which it does not read as a fact"),
+                format!(
+                    "{type_id}: requirement {name} gives a max_age for {field}, which it does not read as a fact"
+                ),
             ));
         };
         parse_max_age(duration).map_err(|why| {
@@ -2264,6 +2303,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         }
     }
     scope.check_conditions(&conditions)?;
+    let variants = variants::compile_variants(&scope, &input.variants, input.facts.as_deref())?;
     for step in &specs {
         let Some(slot) = scope.slots.get(step.by.as_str()) else {
             return Err(Refusal::new(
@@ -2293,6 +2333,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             ));
         }
         check_values(&input.id, &step.name, &step.requires, &step.produces)?;
+        gap_codes::check_inputs(&input.id, &step.requires, &step.gap_codes)?;
         for about in step
             .requires
             .iter()
@@ -2340,7 +2381,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             return Err(Refusal::new(
                 "no_outcome",
                 format!("{}: no step is marked outcome", input.id),
-            ))
+            ));
         }
         1 => {}
         _ => {
@@ -2351,7 +2392,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                     input.id,
                     outcomes.join(", ")
                 ),
-            ))
+            ));
         }
     }
 
@@ -2437,7 +2478,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 return Err(Refusal::new(
                     "empty_premise",
                     format!("{}: a rule on step {} has no when", input.id, rule.step),
-                ))
+                ));
             }
         };
         scope.check_alternatives(governing, "unless", &rule.unless)?;
@@ -2469,12 +2510,22 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
             ));
         }
     }
+    gap_codes::check_type(
+        &input.id,
+        &input.gap_codes,
+        &specs,
+        &scope,
+        &requirement_names,
+    )?;
     for rule in &rules {
         if let Some(name) = &rule.requirement {
             if !requirement_names.contains(name.as_str()) {
                 return Err(Refusal::new(
                     "unknown_requirement",
-                    format!("{}: a require rule on step {} names requirement {name}, which the type does not declare", input.id, rule.step),
+                    format!(
+                        "{}: a require rule on step {} names requirement {name}, which the type does not declare",
+                        input.id, rule.step
+                    ),
                 ));
             }
         }
@@ -2606,6 +2657,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                     by: step.by.clone(),
                     quantifier: slot_repeats.then(|| step.quantifier.unwrap_or(Quantifier::AllOf)),
                     requires: step.requires.clone(),
+                    gap_codes: step.gap_codes.clone(),
                     produces: step.produces.clone(),
                     document_type: step.document_type.clone(),
                     documents_required: step.documents_required,
@@ -2655,6 +2707,8 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         steps: step_refs,
         rules,
         conditions,
+        variants,
+        gap_codes: input.gap_codes.clone(),
         status_words: input.status_words.clone(),
         checks: input.checks.clone(),
         requirements,
@@ -2673,3 +2727,5 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
 #[cfg(test)]
 #[path = "definition_tests.rs"]
 mod tests;
+
+mod variants;

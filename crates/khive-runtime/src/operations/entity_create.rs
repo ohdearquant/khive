@@ -242,7 +242,7 @@ impl KhiveRuntime {
                     ));
                 }
                 Err(RuntimeError::Internal(format!(
-                    "workspace atomic unit rolled back at op {index}: {failure:?}"
+                    "workspace atomic unit rolled back at op {index}: {failure}"
                 )))
             }
             Err(error) => {
@@ -326,7 +326,7 @@ impl KhiveRuntime {
                     }) => (false, false),
                     Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
                         return Err(RuntimeError::Internal(format!(
-                            "entity claim finalization rolled back: {failure:?}"
+                            "entity claim finalization rolled back: {failure}"
                         )));
                     }
                     Err(error) => return Err(RuntimeError::Storage(error.0)),
@@ -870,7 +870,7 @@ impl KhiveRuntime {
                     }
                     Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
                         return Err(RuntimeError::Internal(format!(
-                            "entity finalization rolled back: {failure:?}"
+                            "entity finalization rolled back: {failure}"
                         )));
                     }
                     Err(error) => return Err(RuntimeError::Storage(error.0)),
@@ -944,7 +944,7 @@ impl KhiveRuntime {
                 }
                 Ok(AtomicRunOutcome::RolledBack { failure, .. }) => {
                     return Err(RuntimeError::Internal(format!(
-                        "entity create rolled back: {failure:?}"
+                        "entity create rolled back: {failure}"
                     )));
                 }
                 Err(error) => return Err(RuntimeError::Storage(error.0)),

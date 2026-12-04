@@ -11,9 +11,8 @@ fn log_job(id: u64, run: u64) -> Value {
 }
 
 fn log_store(f: &Fixture) -> Arc<dyn khive_storage::BlobStore> {
-    let store: Arc<dyn khive_storage::BlobStore> = Arc::new(
-        khive_db::stores::blob::FsBlobStore::new(f.dir.path().join("blobs"), 0).unwrap(),
-    );
+    let store: Arc<dyn khive_storage::BlobStore> =
+        Arc::new(khive_db::stores::blob::FsBlobStore::new(f.dir.path().join("blobs"), 0).unwrap());
     f.rt.install_blob_store(store.clone()).unwrap();
     store
 }
@@ -70,7 +69,9 @@ async fn remote_check_log_stores_the_log_reports_its_end_and_writes_nothing_else
     for i in 0..300 {
         log.push_str(&format!("step {i}\r\n"));
     }
-    log.push_str(&format!("\u{1b}[31merror\u{1b}[0m: sent {SECRET} upstream\n"));
+    log.push_str(&format!(
+        "\u{1b}[31merror\u{1b}[0m: sent {SECRET} upstream\n"
+    ));
     log_ready(&f, log.as_bytes());
     f.policy(&f.actor, "git.check_log", "allow").await;
     let writes = f.remote.writes();
@@ -91,9 +92,7 @@ async fn remote_check_log_stores_the_log_reports_its_end_and_writes_nothing_else
             "completed_at":"2026-11-21T15:09:00Z","title":"1 test failed",
             "summary":"first line\nsecond line"})
     );
-    let expected = (0..300)
-        .map(|i| format!("step {i}\n"))
-        .collect::<String>()
+    let expected = (0..300).map(|i| format!("step {i}\n")).collect::<String>()
         + "error: sent [redacted] upstream\n";
     assert_eq!(log_stored(&store, &reply).await, expected);
     assert_eq!(reply["bytes"], expected.len());
@@ -169,7 +168,11 @@ async fn remote_check_log_keeps_the_end_of_a_long_log_and_says_it_is_partial() {
         .unwrap();
     assert_eq!(log_stored(&store, &reply).await, log);
     assert_eq!(
-        (&reply["kept_bytes"], &reply["total_bytes"], &reply["complete"]),
+        (
+            &reply["kept_bytes"],
+            &reply["total_bytes"],
+            &reply["complete"]
+        ),
         (&json!(log.len()), &json!(log.len()), &json!(true))
     );
     drop(_limit);
@@ -180,7 +183,11 @@ async fn remote_check_log_keeps_the_end_of_a_long_log_and_says_it_is_partial() {
         .unwrap();
     assert_eq!(log_stored(&store, &reply).await, &log[1..]);
     assert_eq!(
-        (&reply["kept_bytes"], &reply["total_bytes"], &reply["complete"]),
+        (
+            &reply["kept_bytes"],
+            &reply["total_bytes"],
+            &reply["complete"]
+        ),
         (&json!(log.len() - 1), &json!(log.len()), &json!(false))
     );
 
@@ -230,6 +237,36 @@ async fn remote_check_log_refuses_before_any_platform_read() {
         ("negative", json!({"check_run":-7}), "invalid_params"),
         ("absent", json!({}), "invalid_params"),
         (
+            "tail negative",
+            json!({"check_run":7,"tail_lines":-1}),
+            "invalid_params",
+        ),
+        (
+            "tail large",
+            json!({"check_run":7,"tail_lines":201}),
+            "invalid_params",
+        ),
+        (
+            "tail fractional",
+            json!({"check_run":7,"tail_lines":1.5}),
+            "invalid_params",
+        ),
+        (
+            "tail text",
+            json!({"check_run":7,"tail_lines":"1"}),
+            "invalid_params",
+        ),
+        (
+            "tail null",
+            json!({"check_run":7,"tail_lines":null}),
+            "invalid_params",
+        ),
+        (
+            "tail boolean",
+            json!({"check_run":7,"tail_lines":false}),
+            "invalid_params",
+        ),
+        (
             "unknown",
             json!({"check_run":7,"number":1}),
             "unknown field `number`",
@@ -268,6 +305,60 @@ async fn remote_check_log_refuses_before_any_platform_read() {
         .await
         .unwrap();
     assert_eq!(log_calls(&f).len(), 4);
+}
+
+#[tokio::test]
+async fn remote_check_log_requested_tail_keeps_the_same_blob_and_byte_caps() {
+    let f = Fixture::new(true, None).await;
+    let help = f.registry.describe_verb("git.check_log").unwrap();
+    assert_eq!(
+        help["input_schema"]["properties"]["tail_lines"],
+        json!({"type":"integer","minimum":0,"maximum":200,"default":200})
+    );
+    let store = log_store(&f);
+    let log = (0..220).map(|i| format!("line {i}\n")).collect::<String>();
+    log_ready(&f, log.as_bytes());
+    f.policy(&f.actor, "git.check_log", "allow").await;
+    let default = f
+        .call(&f.actor, "git.check_log", json!({"check_run":7}))
+        .await
+        .unwrap();
+    // Canonical dispatch accepts exact whole-number floats for integer parameters.
+    for (argument, lines) in [
+        (json!(0), 0usize),
+        (json!(1), 1),
+        (json!(1.0), 1),
+        (json!(3), 3),
+        (json!(200), 200),
+    ] {
+        let reply = f
+            .call(
+                &f.actor,
+                "git.check_log",
+                json!({"check_run":7,"tail_lines":argument}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["log"], default["log"]);
+        assert_eq!(log_stored(&store, &reply).await, log);
+        for field in [
+            "bytes",
+            "kept_bytes",
+            "total_bytes",
+            "complete",
+            "check_run",
+        ] {
+            assert_eq!(reply[field], default[field], "{field}");
+        }
+        if lines == 0 {
+            assert!(reply.get("tail").is_none(), "{reply}");
+        } else {
+            let tail = reply["tail"].as_str().unwrap();
+            assert_eq!(tail.lines().count(), lines);
+            assert!(log.ends_with(tail));
+        }
+        assert_eq!(log_calls(&f).last().unwrap()["limit"], 8 * 1024 * 1024);
+    }
 }
 
 #[tokio::test]
