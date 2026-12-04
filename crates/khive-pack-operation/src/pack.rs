@@ -24,8 +24,8 @@ use crate::definition::{
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, forms_named, missing_sought,
-    read_check_reply, reads_form, subjects_revision, Applied, FormCheck, Found, GroupBy, Identity,
-    Payload, Places, Requiring, RequiringLine,
+    place_act, read_check_reply, reads_form, subjects_revision, Applied, FormCheck, Found, GroupBy,
+    Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -107,7 +107,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
     },
     HandlerDef {
         name: "operation.record",
-        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. Acts there are refused as kind_not_available, and variants and checks as invalid input. A binding on a typed operation takes no role or qualifier, and an observation there no about.",
+        description: "Append bindings, facts, acts, observations and documents to an operation in the caller's namespace. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set); the operation must be in the namespace written (operation_not_in_write_namespace). Each item carries a caller key: the same key with the same item is recorded once, the same key with a different item is refused. Records are never changed or removed. One call takes at most 1000 items, and a fact's value at most 8192 bytes as JSON; a call over either limit is refused and records nothing. On a type that declares its facts, a fact about an undeclared field or subject is refused as unknown_fact_field and a value of another JSON type as fact_json_type_mismatch, and nothing of the call is written; a fact about an identity is matched to the slots it is bound to, earlier bindings of the same call included. A document names a document type loaded in the forms pack of the namespace the operation's type is published in; any other is refused as unknown_document_type and nothing of the call is written. Each entry of recorded names recorded_by: the caller for a new record, and for a replayed key the actor whose call first wrote it, or null for a record written before the pack kept it. No item gives it. A goal is read against the goal list of the namespace written (unknown_goal). On an operation opened with no type, read in the namespace written: a binding names the role of its identity, and role and identity kind must be terms its forms pack has loaded (unknown_role, unknown_kind); a slot holds any number of identities; an observation's word comes from its word list (unknown_word), and a word that means sent_back may name in about the act or document records of the operation it sends back (unknown_record); a fact is taken on any field; a document type is read in its forms pack. An act there gives act_type and one of by, a slot bound on the operation (act_slot_unbound), and role, a loaded role, and may name the document it was done on by document, the key of a document record of the operation (unknown_record), or by document_type, a loaded type; it is placed on no step, and step there is invalid input, as are variants and checks. A binding on a typed operation takes no role or qualifier, and an observation there no about. On a typed operation an act gives step, or act_type with one of by and role: it is placed on every step of the type, and of its resolved variant or of no variant while that is undecided, whose step type's act is act_type and whose by is that slot or a slot carrying that role, leaving out any step an active activate rule conditions; when every such step has one it is refused as act_ambiguous, when none fits as act_unplaced, and each placed step must take the act as an act naming it would be taken. The act's entry in recorded names the steps it was placed on; a replay names those of the first write and places nothing again. Items that carry change carry the same one in one call, and it is kept on each record.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -116,7 +116,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 8] = [
                 "items",
                 "array",
                 true,
-                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?}, where identity is required when the step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (record keys) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?, form?, revision?}, the document of that type the operation holds, with the identity that issued it, the day it was issued, and the form of its type it was made on with that form's revision, a revision given only with its form and both refused when the type holds no such form (form_not_in_type); goal {goal}, a term of the goal list.",
+                "Items, each {kind, key, observed_at?} with: binding {slot, identity, role?, qualifier?}, role required and qualifier optional on an operation opened with no type and both refused on a typed one; fact {field, value, identity?}; act {step, identity?} or {act_type, by | role, identity?, document?, document_type?}, the second placed on the fitting steps of a typed operation and naming its document only on an operation opened with no type, where identity is required when a step's slot repeats, and a named identity must be bound to that slot whenever the slot holds one; observation {word, producer, identity?, check?, text?, about?}, which needs observed_at, names one of the type's status words and, with check, one of that check's results, or on an operation opened with no type a word of the word list, with about (record keys) only for a word that means sent_back; document {document_type, reference, digest, issued_by?, issued_on?, form?, revision?}, the document of that type the operation holds, with the identity that issued it, the day it was issued, and the form of its type it was made on with that form's revision, a revision given only with its form and both refused when the type holds no such form (form_not_in_type); goal {goal}, a term of the goal list. Any item may carry change, a key naming the change it belongs to, the same in every item of the call that gives one.",
             ),
         ],
     },
@@ -899,6 +899,7 @@ impl OperationPack {
                     },
                     format!("open:{slot}:{index}"),
                     observed_at_us,
+                    None,
                 )
             });
         // A goal's key starts otherwise than a binding's, so no slot name can take it.
@@ -908,6 +909,7 @@ impl OperationPack {
                 Payload::Goal { goal: goal.clone() },
                 format!("open-goal:{index}"),
                 observed_at_us,
+                None,
             )
         });
         let records: Vec<Prepared> = bindings_prepared
@@ -1143,7 +1145,7 @@ impl OperationPack {
             role: None,
             qualifier: None,
         };
-        let mut item = prepare(&params, payload, String::new(), observed_at_us)?;
+        let mut item = prepare(&params, payload, String::new(), observed_at_us, None)?;
         item.key = match params.opt_str("key")? {
             Some(key) => key,
             None => format!("bind:{}", item.digest),
@@ -1183,11 +1185,20 @@ impl OperationPack {
                 ),
             )));
         }
-        let prepared = items
+        let mut prepared = items
             .iter()
             .enumerate()
             .map(|(index, value)| parse_item(&params, index, value))
             .collect::<Result<Vec<_>, _>>()?;
+        // The items of one call that carry a change key carry the same one (A15.3).
+        let mut changes = prepared.iter().filter_map(|item| item.change.as_deref());
+        if let Some(first) = changes.next() {
+            if let Some(other) = changes.find(|change| *change != first) {
+                return Err(params.invalid(format!(
+                    "every item of one call carries the same change key, and this call gives {first:?} and {other:?}"
+                )));
+            }
+        }
         let target = self.load_target(&operation_id, token).await?;
         // The forms pack and the lists are read in the caller's namespace, so the operation must
         // be written there before anything is read for it.
@@ -1197,6 +1208,9 @@ impl OperationPack {
                 Target::Typed(loaded) => check_item(&params, loaded, item)?,
                 Target::Untyped { .. } => check_untyped_item(&params, item)?,
             }
+        }
+        if let Target::Typed(loaded) = &target {
+            self.place_acts(&params, loaded, &mut prepared).await?;
         }
         if let Target::Untyped { namespace, .. } = &target {
             self.check_untyped(&params, namespace, &prepared, registry, token)
@@ -1218,6 +1232,93 @@ impl OperationPack {
         self.append(&params, &operation_id, prepared, token).await
     }
 
+    /// Place each act given by act type on the steps of a typed operation (ADR-222 A3.6), reading
+    /// the records written before this call. The act's bytes name the steps it was placed on,
+    /// and its digest stays that of the item as submitted, so a retry of the same item matches
+    /// it and replays the first placement. An act whose key the operation already holds is not
+    /// placed again: the write replays it or refuses it as a different item.
+    async fn place_acts(
+        &self,
+        params: &Params,
+        loaded: &Loaded,
+        prepared: &mut [Prepared],
+    ) -> Result<(), RuntimeError> {
+        if !prepared.iter().any(|item| {
+            matches!(
+                &item.payload,
+                Payload::Act {
+                    placed: Some(_),
+                    ..
+                }
+            )
+        }) {
+            return Ok(());
+        }
+        let applied = self.applied(loaded, None, false).await?;
+        for item in prepared.iter_mut() {
+            let Payload::Act {
+                placed: Some(placed),
+                ..
+            } = &item.payload
+            else {
+                continue;
+            };
+            if applied.iter().any(|record| record.key == item.key) {
+                continue;
+            }
+            let done_by = match (&placed.by, &placed.role) {
+                (Some(by), _) => format!("by slot {by}"),
+                (None, Some(role)) => format!("by role {role}"),
+                (None, None) => String::new(),
+            };
+            let placement = place_act(&loaded.definition, &loaded.step_types, &applied, placed)
+                .map_err(|message| {
+                    RuntimeError::Internal(format!("operation {}: {message}", loaded.operation_id))
+                })?;
+            let on = match placement {
+                Placement::On(on) => on,
+                Placement::Ambiguous(candidates) => {
+                    return Err(params.refused(Refusal::new(
+                        "act_ambiguous",
+                        format!(
+                            "{}: act type {} {done_by} fits steps {} of {}, and each is asked only when an activate rule fires; record the act by step",
+                            item.key,
+                            placed.act_type,
+                            candidates.join(", "),
+                            loaded.definition.id
+                        ),
+                    )))
+                }
+                Placement::Unplaced => {
+                    return Err(params.refused(Refusal::new(
+                        "act_unplaced",
+                        format!(
+                            "{}: no step of {} asked now has act type {} {done_by}",
+                            item.key, loaded.definition.id, placed.act_type
+                        ),
+                    )))
+                }
+            };
+            let mut payload = item.payload.clone();
+            if let Payload::Act { steps, .. } = &mut payload {
+                *steps = on;
+            }
+            let submitted = item.digest.clone();
+            let mut placed_item = prepare(
+                params,
+                payload,
+                item.key.clone(),
+                item.observed_at_us,
+                item.change.clone(),
+            )?;
+            placed_item.digest = submitted;
+            // Each placed step must take the act as an act naming it would be taken.
+            check_item(params, loaded, &placed_item)?;
+            *item = placed_item;
+        }
+        Ok(())
+    }
+
     /// Read the items of an operation opened with no type against the forms pack's roles and
     /// kinds and the word list of `namespace`, the namespace the operation is written in
     /// (ADR-222 A15.3). Each is read once.
@@ -1229,22 +1330,36 @@ impl OperationPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<(), RuntimeError> {
-        let bindings: Vec<(&str, &str, &str)> = items
+        // A binding names the role and kind of its identity; an act given by role names that
+        // role, and the kind of the identity it names.
+        let bindings: Vec<(&str, Option<&str>, Option<&str>)> = items
             .iter()
             .filter_map(|item| match &item.payload {
                 Payload::Binding {
                     identity,
                     role: Some(role),
                     ..
-                } => Some((item.key.as_str(), role.as_str(), identity.kind.as_str())),
+                } => Some((
+                    item.key.as_str(),
+                    Some(role.as_str()),
+                    Some(identity.kind.as_str()),
+                )),
+                Payload::Act {
+                    identity, placed, ..
+                } => Some((
+                    item.key.as_str(),
+                    placed.as_ref().and_then(|placed| placed.role.as_deref()),
+                    identity.as_ref().map(|identity| identity.kind.as_str()),
+                )),
                 _ => None,
             })
+            .filter(|(_, role, kind)| role.is_some() || kind.is_some())
             .collect();
         if !bindings.is_empty() {
             let terms =
                 Terms::from_reply(&forms_read(registry, token, "forms.terms", json!({})).await?);
             for (key, role, kind) in bindings {
-                if !terms.knows("role", role) {
+                if let Some(role) = role.filter(|role| !terms.knows("role", role)) {
                     return Err(params.refused(Refusal::new(
                         "unknown_role",
                         format!(
@@ -1252,7 +1367,7 @@ impl OperationPack {
                         ),
                     )));
                 }
-                if !terms.knows("kind", kind) {
+                if let Some(kind) = kind.filter(|kind| !terms.knows("kind", kind)) {
                     return Err(params.refused(Refusal::new(
                         "unknown_kind",
                         format!(
@@ -1326,6 +1441,17 @@ impl OperationPack {
         // The documents that name their form: (type, caller key, form, revision).
         let mut on_form: Vec<(&str, &str, &str, Option<&str>)> = Vec::new();
         for item in items {
+            // An act on an operation opened with no type may name the type of the document it
+            // was done on, read as a document record's type is (A15.3).
+            if let Payload::Act {
+                document_type: Some(document_type),
+                ..
+            } = &item.payload
+            {
+                named
+                    .entry(document_type.as_str())
+                    .or_insert(item.key.as_str());
+            }
             if let Payload::Document {
                 document_type,
                 form,
@@ -1605,13 +1731,31 @@ impl OperationPack {
                             ));
                         }
                         // A replay keeps the actor of the first write, null for a row written
-                        // before actors were kept (A11.1).
-                        recorded.push(json!({
+                        // before actors were kept (A11.1), and an act given by act type names
+                        // the steps it was placed on then (A3.6).
+                        let mut replay = json!({
                             "key": item.key,
                             "sequence": col_i64(&row, "sequence")?,
                             "replayed": true,
                             "recorded_by": col_opt_text(&row, "recorded_by")?,
-                        }));
+                        });
+                        if matches!(
+                            item.payload,
+                            Payload::Act {
+                                placed: Some(_),
+                                ..
+                            }
+                        ) {
+                            let first: Payload =
+                                serde_json::from_slice(&col_bytes(&row, "payload_bytes")?)
+                                    .map_err(|e| corrupt(format!("record payload: {e}")))?;
+                            if let Payload::Act { steps, .. } = first {
+                                if !steps.is_empty() {
+                                    replay["steps"] = json!(steps);
+                                }
+                            }
+                        }
+                        recorded.push(replay);
                         continue;
                     }
                     match &item.payload {
@@ -1641,33 +1785,96 @@ impl OperationPack {
                             }
                             held.push(reference);
                         }
-                        Payload::Act { step, identity } => {
-                            let by = act_slots.get(step).cloned().unwrap_or_default();
-                            let held = bound.get(&by).map_or(&[][..], Vec::as_slice);
-                            // A step asked of a required slot waits for that slot to be bound,
-                            // so its act waits too. A binding earlier in this call counts.
-                            if held.is_empty() && required.contains(&by) {
-                                return Err(refuse(
-                                    &unit_verb,
-                                    Refusal::new(
-                                        "act_slot_unbound",
-                                        format!("{}: step {step} is asked of slot {by}, which nobody is bound to yet", item.key),
-                                    ),
-                                ));
-                            }
-                            if let Some(identity) = identity {
-                                let reference = identity.reference();
-                                // A repeating slot is asked of each identity bound there; a slot of
-                                // one identity is asked of the identity bound there, once one is.
-                                let repeats = slots.get(&by).copied().unwrap_or(false);
-                                if (repeats || !held.is_empty()) && !held.contains(&reference) {
+                        Payload::Act {
+                            identity,
+                            placed,
+                            document,
+                            ..
+                        } if !typed => {
+                            // An act on an operation opened with no type is done by a slot bound
+                            // on it, by the identity it names when it names one, and on a
+                            // document record of it (A15.3).
+                            if let Some(Placed { by: Some(by), .. }) = placed {
+                                let held = bound.get(by).map_or(&[][..], Vec::as_slice);
+                                if held.is_empty() {
                                     return Err(refuse(
                                         &unit_verb,
                                         Refusal::new(
-                                            "act_identity_unbound",
-                                            format!("{reference} is not bound to slot {by}, which step {step} is asked of"),
+                                            "act_slot_unbound",
+                                            format!("{}: by names slot {by}, which nobody is bound to on operation {unit_id}", item.key),
                                         ),
                                     ));
+                                }
+                                if let Some(identity) = identity {
+                                    let reference = identity.reference();
+                                    if !held.contains(&reference) {
+                                        return Err(refuse(
+                                            &unit_verb,
+                                            Refusal::new(
+                                                "act_identity_unbound",
+                                                format!("{reference} is not bound to slot {by}, which the act of {} names", item.key),
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(document) = document {
+                                let kind = match writer
+                                    .query_row(stmt(
+                                        include_str!("../sql/record-by-key.sql"),
+                                        vec![text(&unit_id), text(document)],
+                                    ))
+                                    .await?
+                                {
+                                    Some(row) => Some(col_text(&row, "kind")?),
+                                    None => None,
+                                };
+                                if kind.as_deref() != Some("document") {
+                                    return Err(refuse(
+                                        &unit_verb,
+                                        Refusal::new(
+                                            "unknown_record",
+                                            format!(
+                                                "{}: document names {document}, which is no document record of operation {unit_id}",
+                                                item.key
+                                            ),
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        Payload::Act { identity, .. } => {
+                            // An act placed on several steps is checked against each (A3.6).
+                            for step in item.payload.act_steps() {
+                                let by = act_slots.get(step).cloned().unwrap_or_default();
+                                let held = bound.get(&by).map_or(&[][..], Vec::as_slice);
+                                // A step asked of a required slot waits for that slot to be
+                                // bound, so its act waits too. A binding earlier in this call
+                                // counts.
+                                if held.is_empty() && required.contains(&by) {
+                                    return Err(refuse(
+                                        &unit_verb,
+                                        Refusal::new(
+                                            "act_slot_unbound",
+                                            format!("{}: step {step} is asked of slot {by}, which nobody is bound to yet", item.key),
+                                        ),
+                                    ));
+                                }
+                                if let Some(identity) = identity {
+                                    let reference = identity.reference();
+                                    // A repeating slot is asked of each identity bound there; a
+                                    // slot of one identity is asked of the identity bound there,
+                                    // once one is.
+                                    let repeats = slots.get(&by).copied().unwrap_or(false);
+                                    if (repeats || !held.is_empty()) && !held.contains(&reference) {
+                                        return Err(refuse(
+                                            &unit_verb,
+                                            Refusal::new(
+                                                "act_identity_unbound",
+                                                format!("{reference} is not bound to slot {by}, which step {step} is asked of"),
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1754,12 +1961,24 @@ impl OperationPack {
                         &recorded_by,
                     )
                     .await?;
-                    recorded.push(json!({
+                    let mut entry = json!({
                         "key": item.key,
                         "sequence": next,
                         "replayed": false,
                         "recorded_by": recorded_by,
-                    }));
+                    });
+                    // An act given by act type names the steps it was placed on (A3.6).
+                    if let Payload::Act {
+                        placed: Some(_),
+                        steps,
+                        ..
+                    } = &item.payload
+                    {
+                        if !steps.is_empty() {
+                            entry["steps"] = json!(steps);
+                        }
+                    }
+                    recorded.push(entry);
                     next += 1;
                 }
                 Ok(boxed(

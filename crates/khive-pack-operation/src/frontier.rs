@@ -60,10 +60,23 @@ pub(crate) enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
     },
+    /// An act of a step, named by `step`; or an act given by act type (ADR-222 A3.6), kept as
+    /// submitted under `placed`, with `steps` the steps of a typed operation it was placed on.
+    /// An act on an operation opened with no type is placed on no step and may name the
+    /// document it was done on, by `document` (a caller key) or `document_type` (A15.3).
     Act {
-        step: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steps: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identity: Option<Identity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placed: Option<Placed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document_type: Option<String>,
     },
     Variant {
         variant: String,
@@ -110,7 +123,109 @@ pub(crate) enum Payload {
     },
 }
 
+/// An act item as submitted in A3.6's form: its act type and either the slot or the role it was
+/// done by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Placed {
+    pub act_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// The steps an act given by act type is placed on (ADR-222 A3.6), or why it is placed on none.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// Every fitting step with no activate rule.
+    On(Vec<String>),
+    /// Steps fit, and every one has an activate rule.
+    Ambiguous(Vec<String>),
+    /// No step fits.
+    Unplaced,
+}
+
+/// Place an act given by act type on the steps of a typed operation (ADR-222 A3.6), reading the
+/// records already written: the steps of the type and of its resolved variant, or of no variant
+/// while the variant is undecided, whose step type's act is `placed.act_type` and whose `by` is
+/// `placed.by` or a slot carrying `placed.role`. Of those, the steps with no active activate rule
+/// take the act; when every one has such a rule the act is ambiguous.
+pub(crate) fn place_act(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+    placed: &Placed,
+) -> Result<Placement, String> {
+    let state = State::apply(records, &definition.reopens);
+    let order = evaluation_order(definition)?;
+    let mut rules_by_step: HashMap<&str, Vec<(usize, &Rule)>> = HashMap::new();
+    for (index, rule) in definition.rules.iter().enumerate() {
+        if rule.status == RuleStatus::Active {
+            rules_by_step
+                .entry(&rule.step)
+                .or_default()
+                .push((index, rule));
+        }
+    }
+    let selection = variants::select(
+        definition,
+        step_types,
+        &state,
+        records,
+        &rules_by_step,
+        &order,
+    )?;
+    let fitting: Vec<&String> = order
+        .iter()
+        .filter(|name| selection.asks(name))
+        .filter(|name| {
+            step_types.get(name.as_str()).is_some_and(|step_type| {
+                step_type.act == placed.act_type
+                    && match (&placed.by, &placed.role) {
+                        (Some(by), _) => step_type.by == *by,
+                        (None, Some(role)) => definition
+                            .slot(&step_type.by)
+                            .is_some_and(|slot| slot.role.as_ref() == Some(role)),
+                        (None, None) => false,
+                    }
+            })
+        })
+        .collect();
+    if fitting.is_empty() {
+        return Ok(Placement::Unplaced);
+    }
+    let activated = |name: &str| {
+        rules_by_step.get(name).is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|(_, rule)| rule.action == Action::Activate)
+        })
+    };
+    let unconditioned: Vec<String> = fitting
+        .iter()
+        .filter(|name| !activated(name))
+        .map(|name| (*name).clone())
+        .collect();
+    if unconditioned.is_empty() {
+        return Ok(Placement::Ambiguous(fitting.into_iter().cloned().collect()));
+    }
+    Ok(Placement::On(unconditioned))
+}
+
 impl Payload {
+    /// The steps an act record is an act of: its `step`, or the steps it was placed on.
+    pub fn act_steps(&self) -> Vec<&str> {
+        match self {
+            Self::Act { step, steps, .. } => step
+                .iter()
+                .chain(steps.iter())
+                .map(String::as_str)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Binding { .. } => "binding",
@@ -400,12 +515,19 @@ impl State {
                         },
                     );
                 }
-                Payload::Act { step, identity } => {
-                    state.acts.entry(step.clone()).or_default().push(ActHeld {
-                        identity: identity.clone(),
-                        sequence: *sequence,
-                        voided_by: None,
-                    });
+                // An act placed on several steps is an act of each (A3.6).
+                Payload::Act { identity, .. } => {
+                    for step in record.act_steps() {
+                        state
+                            .acts
+                            .entry(step.to_owned())
+                            .or_default()
+                            .push(ActHeld {
+                                identity: identity.clone(),
+                                sequence: *sequence,
+                                voided_by: None,
+                            });
+                    }
                 }
                 Payload::Variant { .. } | Payload::Goal { .. } => {}
                 Payload::Observation {
