@@ -8,7 +8,6 @@ use khive_runtime::keyed_memory::{
 };
 use khive_runtime::secret_gate::{mask_for_redaction_surface, RedactionSurface};
 use khive_runtime::{micros_to_iso, Namespace, NamespaceToken, RuntimeError};
-use khive_storage::types::{Direction, NeighborQuery};
 use khive_storage::EdgeRelation;
 use khive_types::{Details, KhiveError};
 
@@ -467,33 +466,42 @@ impl MemoryPack {
         let edge_id = if let Some(id) = keyed_edge_id {
             Some(id.to_string())
         } else if replayed || annotates_target.is_some() {
-            let neighbors = self
+            // The note's own annotation edges, read by the edge's stored
+            // namespace. A neighbour read would screen the target by the
+            // write token's read scope, which is the write namespace alone,
+            // and so hide the edge this write just made to a target held in
+            // another namespace. A pruned replay holder simply has no edges.
+            let mut edges = self
                 .runtime
-                .neighbors_with_query(
-                    write_token,
-                    note.id,
-                    NeighborQuery {
-                        direction: Direction::Out,
-                        relations: Some(vec![EdgeRelation::Annotates]),
-                        limit: None,
-                        min_weight: None,
-                    },
-                )
-                .await;
-            let neighbors = match neighbors {
-                Ok(hits) => hits,
-                // Prune can remove a replayed holder after its key lookup.
-                Err(RuntimeError::NotFound(message))
-                    if replayed && message == format!("neighbor anchor {} not found", note.id) =>
-                {
-                    Vec::new()
+                .list_edges_from_sources(write_token, &[note.id], &[EdgeRelation::Annotates])
+                .await?;
+            // The order a neighbour read gives: weight descending, then target.
+            edges.sort_by(|a, b| {
+                b.weight
+                    .partial_cmp(&a.weight)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.target_id.cmp(&b.target_id))
+                    .then(a.id.0.cmp(&b.id.0))
+            });
+            let mut found = None;
+            for edge in edges {
+                if replayed {
+                    // A replay reports only an edge whose target is still live.
+                    if self
+                        .runtime
+                        .resolve_by_id(write_token, edge.target_id)
+                        .await?
+                        .is_some()
+                    {
+                        found = Some(edge.id.to_string());
+                        break;
+                    }
+                } else if annotates_target == Some(edge.target_id) {
+                    found = Some(edge.id.to_string());
+                    break;
                 }
-                Err(error) => return Err(error),
-            };
-            neighbors
-                .into_iter()
-                .find(|hit| replayed || annotates_target == Some(hit.node_id))
-                .map(|hit| hit.edge_id.to_string())
+            }
+            found
         } else {
             None
         };
