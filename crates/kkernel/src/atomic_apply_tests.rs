@@ -1879,6 +1879,9 @@ include!("atomic_apply/parameter_alias_tests.rs");
 
 #[tokio::test]
 async fn atomic_gtd_evidence_links_committed_members_and_omits_rolled_back_units() {
+    if crate::test_process::run_in_child() {
+        return;
+    }
     use khive_storage::{Event, EventFilter, PageRequest};
     use khive_types::EventKind;
 
@@ -1974,6 +1977,9 @@ async fn atomic_gtd_evidence_links_committed_members_and_omits_rolled_back_units
 
 #[tokio::test]
 async fn atomic_parked_transition_records_one_event_and_same_status_assertion_records_none() {
+    if crate::test_process::run_in_child() {
+        return;
+    }
     use khive_storage::{EventFilter, PageRequest};
     use khive_types::EventKind;
 
