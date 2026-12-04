@@ -15,6 +15,16 @@ use crate::{credentials, GitPack};
 
 /// Check runs read per call: five pages of one hundred.
 const CHECK_PAGES: u64 = 5;
+const CONCLUSIONS: [&str; 8] = [
+    "action_required",
+    "cancelled",
+    "failure",
+    "neutral",
+    "success",
+    "skipped",
+    "stale",
+    "timed_out",
+];
 /// Review pages read per call, the bound `git.pr_merge` uses for the same list.
 const REVIEW_PAGES: u64 = 10;
 
@@ -115,9 +125,26 @@ impl GitPack {
     ) -> Result<Value, RuntimeError> {
         let params = crate::params::parse("git.pr_state", params)?;
         let invalid = || RuntimeError::InvalidInput("invalid_params".into());
-        validate_keys(&params, &["repo", "number"]).map_err(|_| invalid())?;
+        validate_keys(&params, &["repo", "number", "conclusions"]).map_err(|_| invalid())?;
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let n = number(&params).map_err(|_| invalid())?;
+        let conclusions = match params.get("conclusions") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_array()
+                    .filter(|values| !values.is_empty())
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .filter(|value| CONCLUSIONS.contains(value))
+                            .ok_or_else(invalid)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+        };
         let (canonical, index) = self
             .read_gate(token, registry, "git.pr_state", repo)
             .await?;
@@ -134,7 +161,13 @@ impl GitPack {
             .await
             .map_err(|_| refuse(Failure::refused("actor_unmapped")))?;
         let state = self
-            .read_pr_state(secret.value(), &target.slug, &target.visibility, n)
+            .read_pr_state(
+                secret.value(),
+                &target.slug,
+                &target.visibility,
+                n,
+                conclusions.as_deref(),
+            )
             .await
             .map_err(refuse)?;
         let mut result = json!({
@@ -156,6 +189,7 @@ impl GitPack {
         slug: &str,
         visibility: &str,
         n: u64,
+        conclusions: Option<&[&str]>,
     ) -> Result<Value, Failure> {
         // A renamed or transferred repository answers under its new name with success, so
         // the name and the visibility are compared before anything is read from it.
@@ -176,6 +210,7 @@ impl GitPack {
 
         let mut runs = Vec::new();
         let mut counts = BTreeMap::<String, u64>::new();
+        let mut read = 0u64;
         let mut total = 0;
         for page in 1..=CHECK_PAGES {
             let reply = self
@@ -192,6 +227,7 @@ impl GitPack {
             total = count(&reply, "/total_count")?;
             let batch = rows(&reply, "/check_runs")?;
             for run in batch {
+                read += 1;
                 let status = observed_string(run, "/status")?;
                 let conclusion = run.get("conclusion").and_then(Value::as_str);
                 // A run that has not completed has no conclusion; it is counted under its
@@ -204,6 +240,11 @@ impl GitPack {
                 *counts
                     .entry(key.chars().filter(|c| !hidden(*c)).take(40).collect())
                     .or_default() += 1;
+                if conclusions
+                    .is_some_and(|wanted| conclusion.is_none_or(|value| !wanted.contains(&value)))
+                {
+                    continue;
+                }
                 runs.push(json!({
                     "id": run.get("id").and_then(Value::as_u64),
                     "name": clean(run.get("name"), 200, &mut altered),
@@ -306,7 +347,8 @@ impl GitPack {
                 "total": total,
                 "runs": runs,
                 "counts": counts,
-                "truncated": total > runs.len() as u64,
+                "conclusions": conclusions,
+                "truncated": total > read,
             },
             "statuses": {
                 "state": clean(combined.get("state"), 40, &mut altered),

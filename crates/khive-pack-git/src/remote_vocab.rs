@@ -34,6 +34,12 @@ const LIST_STATE: ParamDef = p(
     false,
     "open, closed, or all; defaults to open.",
 );
+const LIST_LIMIT: ParamDef = p(
+    "limit",
+    "integer",
+    false,
+    "Maximum platform entries before repeats and issue-list pull requests are removed; 1 through 1000, default 100. Invalid values refuse invalid_params before any platform request.",
+);
 const SESSION: ParamDef = crate::local_vocab::SESSION;
 
 pub(crate) const PUSH: HandlerDef = HandlerDef {
@@ -145,18 +151,18 @@ pub(crate) const PR_READY: HandlerDef = HandlerDef {
 
 pub(crate) const PR_STATE: HandlerDef = HandlerDef {
     name: "git.pr_state",
-    description: "Read what the platform says about one pull request: state, merged, draft, opener, head and base, the platform's own mergeable and mergeable_state, the check runs and commit statuses at the head, and each reviewer's latest decisive review with whether it is at the head. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. Writes no receipt and returns no verdict: a required-check ruling is the caller's read of the rows. Check runs are the platform's latest per name, at most 500, with total and truncated. A combined status with total 0 says pending and means no status was posted. Names are returned with control and format characters removed and bounded in length; text_altered says when that changed one.",
+    description: "Read what the platform says about one pull request: state, merged, draft, opener, head and base, the platform's own mergeable and mergeable_state, the check runs and commit statuses at the head, and each reviewer's latest decisive review with whether it is at the head. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. Writes no receipt and returns no verdict: a required-check ruling is the caller's read of the rows. Check runs are the platform's latest per name, at most 500, with total and truncated. Optional conclusions filters only checks.runs; checks.counts, total and truncated still describe all fetched runs. checks.conclusions reports the requested filter, null when omitted; an empty list refuses invalid_params before any platform request. A combined status with total 0 says pending and means no status was posted. Names are returned with control and format characters removed and bounded in length; text_altered says when that changed one.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
-    params: &[REPO, NUMBER],
+    params: &[REPO, NUMBER, p("conclusions", "array", false, "Filter returned check runs by these conclusions: action_required, cancelled, failure, neutral, success, skipped, stale, timed_out. Omitted returns every run; an empty list refuses invalid_params before any platform request. Counts still cover all fetched runs.")],
 };
 
 pub(crate) const PR_LIST: HandlerDef = HandlerDef {
     name: "git.pr_list",
-    description: "Read the configured repository's pull requests in the requested state, newest created first, one hundred to a page for at most ten pages, with their number, title, state, draft flag, author login when available, head ref and SHA, base ref, and timestamps. `truncated` is true when more than one thousand matched; it is decided by one more request after ten full pages. Terminal escape sequences and control and format characters are removed from titles and refs, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
+    description: "Read the configured repository's pull requests in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, draft flag, author login when available, head ref and SHA, base ref, and timestamps. `truncated` is true exactly when another platform entry exists after the limit, before repeated numbers are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and refs, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
-    params: &[REPO, LIST_STATE],
+    params: &[REPO, LIST_STATE, LIST_LIMIT],
 };
 
 pub(crate) const ISSUE: HandlerDef = HandlerDef {
@@ -178,19 +184,20 @@ pub(crate) const ISSUE: HandlerDef = HandlerDef {
 
 pub(crate) const ISSUE_LIST: HandlerDef = HandlerDef {
     name: "git.issue_list",
-    description: "Read the configured repository's issues in the requested state, newest created first, one hundred to a page for at most ten pages, with their number, title, state, author login when available, label names, comment count, and timestamps. The platform lists pull requests among issues; those entries are omitted and counted in `pull_requests_omitted`. `truncated` is true when more than one thousand entries matched before that omission; it is decided by one more request after ten full pages. Terminal escape sequences and control and format characters are removed from titles and labels, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
+    description: "Read the configured repository's issues in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, author login when available, label names, comment count, and timestamps. The platform lists pull requests among issues; distinct pull request numbers are omitted and counted in `pull_requests_omitted`. `truncated` is true exactly when another platform entry exists after the limit, before repeats and pull requests are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and labels, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
-    params: &[REPO, LIST_STATE],
+    params: &[REPO, LIST_STATE, LIST_LIMIT],
 };
 
 pub(crate) const CHECK_LOG: HandlerDef = HandlerDef {
     name: "git.check_log",
-    description: "Read the log of one completed check run of the platform's own runner, named by the id git.pr_state returns in checks.runs[].id. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. Four GET requests: the repository, the check run, the job (which must link back to the same check run) and the log. A run another app posted refuses check_log_unavailable and an unfinished run check_run_incomplete. The log is stored in the blob store, bounded by its end at KHIVE_GIT_CHECK_LOG_MAX_BYTES (8 MiB unless set): log is its content reference, tail its last lines inline (at most 200 lines and 16 KiB), and total_bytes, kept_bytes and complete say whether anything was dropped. bytes is the stored log's length after cleaning; it can differ from kept_bytes, which counts the bytes read from the platform. Terminal escape sequences and control and format characters are removed and text_altered says when that changed anything. Writes no receipt.",
+    description: "Read the log of one completed check run of the platform's own runner, named by the id git.pr_state returns in checks.runs[].id. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. Four GET requests: the repository, the check run, the job (which must link back to the same check run) and the log. A run another app posted refuses check_log_unavailable and an unfinished run check_run_incomplete. The log is stored in the blob store, bounded by its end at KHIVE_GIT_CHECK_LOG_MAX_BYTES (8 MiB unless set): log is its content reference, tail its last lines inline (tail_lines defaults to 200, accepts 0 through 200, and keeps the 16 KiB cap; 0 omits tail and keeps the log reference and metadata), and total_bytes, kept_bytes and complete say whether anything was dropped. bytes is the stored log's length after cleaning; it can differ from kept_bytes, which counts the bytes read from the platform. Terminal escape sequences and control and format characters are removed and text_altered says when that changed anything. Writes no receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
     params: &[
         REPO,
         p("check_run", "integer", true, "Positive check run id, as git.pr_state returns it."),
+        p("tail_lines", "integer", false, "Inline tail line count, 0 through 200; defaults to 200. Zero omits tail without changing the stored log or byte caps."),
     ],
 };

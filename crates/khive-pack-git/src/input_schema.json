@@ -662,6 +662,12 @@
       "check_run": {
         "type": "integer",
         "minimum": 1
+      },
+      "tail_lines": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 200,
+        "default": 200
       }
     },
     "required": [
@@ -680,6 +686,23 @@
       "number": {
         "type": "integer",
         "minimum": 1
+      },
+      "conclusions": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "action_required",
+            "cancelled",
+            "failure",
+            "neutral",
+            "success",
+            "skipped",
+            "stale",
+            "timed_out"
+          ]
+        },
+        "minItems": 1
       }
     },
     "required": [
@@ -703,6 +726,12 @@
           "all"
         ],
         "default": "open"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000,
+        "default": 100
       }
     },
     "required": [
@@ -747,6 +776,12 @@
           "all"
         ],
         "default": "open"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000,
+        "default": 100
       }
     },
     "required": [
