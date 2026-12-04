@@ -3508,9 +3508,37 @@ second hop names an issue step on that document type (A8.3, A14.1).
 
 ### A15.11 Places and superseded revisions
 
-`places` (A1.4) lists stating lines from the revision of each form loaded last, as A8.3 reads
-requiring lines. A superseded revision is not a place. This holds for the typed and the untyped
-frontier alike. It changes a published read: CHANGELOG and help.
+`places` (A1.4) lists stating lines only from the current revision of each form. The current
+revision of a form is the one with the greatest stored form creation time. Where two revisions of
+the form share that time, the one whose stored revision string is greater in byte-wise comparison
+is current, and a revision with no stored revision string ranks below one that has one. This is
+the revision `forms.subjects(form)` returns when no revision is named. It is not the greatest
+revision label or the newest revision among only the lines that state the field. An idempotent
+reload of an existing revision leaves its stored creation time, and so the current revision,
+unchanged.
+
+Apply the same filter to `stated_in_part`, at every broader-field depth. If the current revision
+omits a field or broader-field stating line, no older line substitutes for it. Other forms'
+current lines remain. Source-order ranking by document type, named-form restrictions, slot
+resolution, subject matching, narrowing order and supplier attribution keep their existing
+meaning. Record `as_of` and `basis` choose operation history; they do not select historical
+Forms revisions for current places. A document record's explicit historical form/revision
+remains stored and readable and does not pin the discovery of current places to that revision.
+
+This holds for the typed frontier and, when implemented under its own accepted contract, the
+untyped frontier. It does not make the untyped frontier available or change requiring-line
+traversal. Forms graph navigation and explicit historical revision reads retain their current
+history. No records, definitions, digests, source-order bytes or schema are rewritten.
+
+The existing `form_revisions` reply member lists the current revision consulted to decide a
+form's eligibility, including a current revision that contributes no place because it dropped
+the line. It never reports the excluded old revision as one consulted for current slot
+resolution. Existing Forms read failures propagate as errors; a failed or malformed current
+revision lookup is not permission to fall back to a historical line.
+
+This changes a published read. Update the operation help and CHANGELOG to say that places and
+partial places use only current form revisions and that a removed line can remove a place.
+No new parameter, output member or refusal code is introduced by this decision.
 
 ### A15.12 Build order
 
