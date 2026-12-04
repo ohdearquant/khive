@@ -206,10 +206,10 @@ and its operations are opened and recorded in another. Today that works only wit
 named, so the operations land in `local`.
 
 **Decision.** A verb may declare, on its definition, that it reads the caller's default read set
-while writing the named namespace. The declaration is a static field of the verb definition and is
-shown in the verb's help. It is never a call parameter. The pack's author sets it in the verb's
-definition, in the pull request that names the verb (below), and the registry reads it when the pack
-registers; no configuration and no caller can set or change it, and no call can turn it on for a
+while writing the named namespace. The declaration is static and is shown in the verb's help. It is
+never a call parameter. It is written in the pack's verb definitions, as a static list checked at
+registration. The pack's author sets it in the verb's definition, in the pull request that names the
+verb (below), and the registry reads it when the pack registers; no configuration and no caller can set or change it, and no call can turn it on for a
 verb that does not declare it.
 
 For a declared verb called with `namespace=X`:
@@ -237,8 +237,9 @@ declared verb, while it runs, dispatches another verb with no namespace of its o
 token: it writes `X` alone and reads the same set. That is the declared call's own read, made
 through another verb, and it gains nothing the outer call did not have. The dispatched call passes
 the Gate as its own request, and the declared verb receives a refusal there as it receives any
-refusal of a call it makes. The dispatched verb need not declare anything, and a caller that calls
-it directly gets Rule 3. A declared verb's pull request lists every verb it dispatches.
+refusal of a call it makes. That request says its read set is the declared one. The dispatched verb
+need not declare anything, and a caller that calls it directly gets Rule 3. A declared verb's pull
+request lists every verb it dispatches.
 
 What a declared verb writes into `X` may carry what it read from the default set; that is what the
 declaration is for, since an operation records the id, version and digest of the type it was opened

@@ -274,6 +274,10 @@ mod dep_tests;
 #[path = "pack/declaration_validation_tests.rs"]
 mod declaration_validation_tests;
 
+#[cfg(test)]
+#[path = "pack/declared_read_verbs_tests.rs"]
+mod declared_read_verbs_tests;
+
 // ── Note-update hook sequencing tests ───────────────────────────
 //
 // These tests exercise the DISPATCHER (`VerbRegistry::prepare_note_update_hook`),

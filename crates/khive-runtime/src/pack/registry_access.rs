@@ -442,6 +442,14 @@ impl VerbRegistry {
         &self.owned_namespaces
     }
 
+    /// Public verbs the loaded packs declare to keep the caller's default read set when a
+    /// call names a namespace (ADR-007, declared verbs), sorted.
+    pub fn default_read_verbs(&self) -> Vec<&'static str> {
+        let mut verbs: Vec<&'static str> = self.default_read_verbs.iter().copied().collect();
+        verbs.sort_unstable();
+        verbs
+    }
+
     /// This registry's configured audit `EventStore`, if any (ADR-094).
     ///
     /// Lets background tasks that hold a `VerbRegistry` but do not go through

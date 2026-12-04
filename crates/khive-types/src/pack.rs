@@ -547,6 +547,13 @@ pub trait Pack {
     /// so existing packs compile without changes.
     const REQUIRES: &'static [&'static str] = &[];
 
+    /// Public verbs of this pack that keep the caller's default read set when called with
+    /// an explicit `namespace` (ADR-007, declared verbs). Such a call writes the named
+    /// namespace and reads the default set plus that namespace. Every name is one of this
+    /// pack's own `Visibility::Verb` handlers, listed once; registration refuses any other
+    /// list. Defaults to empty, so an explicit namespace reads that namespace alone.
+    const DEFAULT_READ_VERBS: &'static [&'static str] = &[];
+
     /// Lifecycle and schema specs for note kinds this pack owns.
     ///
     /// Packs that introduce note kinds with explicit lifecycle semantics

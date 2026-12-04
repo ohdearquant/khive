@@ -161,6 +161,12 @@ pub trait PackRuntime: Send + Sync {
         &[]
     }
 
+    /// Verbs declared to keep the default read set under an explicit `namespace`; must
+    /// equal `<Self as Pack>::DEFAULT_READ_VERBS`. Defaults to empty.
+    fn default_read_verbs(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// NoteKindSpec declarations for note kinds this pack owns.
     ///
     /// Packs that introduce note kinds with explicit lifecycle semantics

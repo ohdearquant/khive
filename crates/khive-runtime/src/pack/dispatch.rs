@@ -122,6 +122,9 @@ impl VerbRegistry {
                             envelope["input_schema"] = schema;
                         }
                     }
+                    if self.default_read_verbs.contains(verb) {
+                        envelope["reads_default_set"] = Value::Bool(true);
+                    }
                     if verb == "link" {
                         envelope["endpoint_rules"] = Value::Array(edge_endpoint_table(&self.packs));
                     }
@@ -790,11 +793,21 @@ impl VerbRegistry {
         // Resolved once via the shared actor-identity policy and reused for
         // token minting below, so the gate's notion of "who is the caller"
         // and the storage token's notion can never drift apart.
-        let gate_req = self
+        let mut gate_req = self
             .gate_request_with_identity(verb, &params, identity.as_ref())
             .map_err(DispatchError::before_dispatch)?;
         let ns = gate_req.namespace.clone();
         let resolved_actor = gate_req.actor.clone();
+        // ADR-007 declared verbs: a call that names a namespace keeps the default read set
+        // beside it, and the Gate is told so before it decides. A call dispatched with no
+        // namespace of its own inside a declared call reads that call's set, and its own
+        // Gate request says so.
+        let declared_default_read = if explicit_namespace {
+            self.default_read_verbs.contains(verb)
+        } else {
+            scope.is_some_and(NamespaceToken::declared_default_read)
+        };
+        gate_req.context.declared_default_read = declared_default_read;
 
         // Consult the gate.
         //
@@ -987,12 +1000,18 @@ impl VerbRegistry {
             // Explicit escape: precise single-namespace scope, read+write. NOT widened.
             let default_visible = NamespaceToken::mint_with_visibility(
                 Namespace::local(),
-                default_extra,
+                default_extra.clone(),
                 resolved_actor.clone(),
             )
             .visible_namespaces()
             .to_vec();
-            NamespaceToken::mint_with_visibility(ns.clone(), vec![], resolved_actor)
+            // A declared verb writes `ns` and reads the default set beside it (ADR-007).
+            let read_extra = if declared_default_read {
+                default_extra
+            } else {
+                Vec::new()
+            };
+            NamespaceToken::mint_with_visibility(ns.clone(), read_extra, resolved_actor)
                 .with_default_visible(default_visible)
         } else if let Some(scope) = scope {
             // A nested dispatch with no namespace of its own keeps the outer
@@ -1008,6 +1027,7 @@ impl VerbRegistry {
             NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
         }
         .with_gate_namespace(ns.clone())
+        .with_declared_default_read(declared_default_read)
         .with_gate_explicit_namespace(
             params
                 .get("namespace")

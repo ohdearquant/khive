@@ -63,6 +63,9 @@ pub struct VerbRegistry {
     /// need to re-scan every pack's handlers on every miss.
     pub(super) available_verbs: Arc<Vec<&'static str>>,
     pub(super) disabled_verbs: Arc<HashSet<&'static str>>,
+    /// Public verbs a pack declared to keep the default read set under an explicit
+    /// `namespace` (ADR-007, declared verbs), validated at build time.
+    pub(super) default_read_verbs: Arc<HashSet<&'static str>>,
     /// Static handler metadata indexed once at build time. Duplicate internal
     /// subhandler names retain the first pack's declaration, as before.
     pub(super) handler_by_name: Arc<HashMap<&'static str, &'static HandlerDef>>,

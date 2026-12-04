@@ -77,6 +77,24 @@ pub(super) fn validate_declarations(packs: &[Box<dyn PackRuntime>]) -> Result<()
                 )));
             }
         }
+        let mut declared = HashSet::new();
+        for &verb in pack.default_read_verbs() {
+            let owned = pack.handlers().iter().any(|handler| {
+                handler.name == verb && matches!(handler.visibility, Visibility::Verb)
+            });
+            if !owned {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "pack {:?} declares default-read verb {verb:?}, which is not one of its own public verbs",
+                    pack.name()
+                )));
+            }
+            if !declared.insert(verb) {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "pack {:?} declares default-read verb {verb:?} more than once",
+                    pack.name()
+                )));
+            }
+        }
         for (substrate, kinds) in [("note", pack.note_kinds()), ("entity", pack.entity_kinds())] {
             for &kind in kinds {
                 if !is_kind_name(kind) {
