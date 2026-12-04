@@ -2206,6 +2206,81 @@ class CiPhaseListTests(unittest.TestCase):
         self.assertEqual(listed.group(1).split(), dispatched)
 
 
+class LockfilePhaseTests(unittest.TestCase):
+    """`ci.sh lockfile` holds every tracked Cargo.lock to its manifests, not only the workspace lock."""
+
+    TRACKED = ["bench/blake3-feature-compare/Cargo.lock", "crates/Cargo.lock", "crates/khive-merge/Cargo.lock"]
+
+    def run_lockfile(self, tracked, stale=None, git_exit=0):
+        with tempfile.TemporaryDirectory(prefix="lockfile-phase-") as directory:
+            root = pathlib.Path(directory)
+            calls = root / "calls"
+            calls.touch()
+            listing = root / "tracked"
+            listing.write_text("".join(f"{path}\n" for path in tracked))
+            git = root / "git"
+            git.write_text(
+                "#!/bin/sh\n"
+                'printf "git %s\\n" "$*" >> "$LOCKFILE_CALLS"\n'
+                'cat "$LOCKFILE_TRACKED"\n'
+                'exit "$LOCKFILE_GIT_EXIT"\n'
+            )
+            cargo = root / "cargo"
+            cargo.write_text(
+                "#!/bin/sh\n"
+                'printf "cargo %s\\n" "$*" >> "$LOCKFILE_CALLS"\n'
+                'case "$*" in *"/$LOCKFILE_STALE") echo "error: cannot update the lock file" >&2; exit 101;; esac\n'
+            )
+            for stub in (git, cargo):
+                stub.chmod(0o700)
+            env = {key: value for key, value in os.environ.items()
+                   if key not in {"BASH_ENV", "ENV", "TEST_SCOPE"} and not key.startswith("BASH_FUNC_")}
+            env.update(PATH=str(root) + os.pathsep + env.get("PATH", ""), LOCKFILE_CALLS=str(calls),
+                       LOCKFILE_TRACKED=str(listing), LOCKFILE_STALE=stale or "no/such/Cargo.toml",
+                       LOCKFILE_GIT_EXIT=str(git_exit))
+            result = subprocess.run(
+                ["sh", str(REPO_ROOT / "scripts" / "ci.sh"), "lockfile"],
+                cwd=REPO_ROOT, env=env, text=True, capture_output=True, timeout=30, check=False,
+            )
+            return result, calls.read_text().splitlines()
+
+    @staticmethod
+    def metadata_manifests(calls):
+        """The manifest each `cargo metadata` call named, relative to the repository root."""
+        return [line.split()[-1].split("/scripts/../", 1)[1] for line in calls if line.startswith("cargo metadata ")]
+
+    def test_every_tracked_lock_outside_the_workspace_is_checked_against_its_manifests(self):
+        result, calls = self.run_lockfile(self.TRACKED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cargo check --workspace --locked", calls)
+        self.assertTrue(any(line.startswith("git -C ") and " ls-files " in line for line in calls), calls)
+        self.assertEqual(self.metadata_manifests(calls),
+                         ["bench/blake3-feature-compare/Cargo.toml", "crates/khive-merge/Cargo.toml"])
+        for line in calls:
+            if line.startswith("cargo metadata "):
+                self.assertIn("--locked", line.split())
+
+    def test_a_stale_lock_outside_the_workspace_fails_the_phase_and_is_named(self):
+        result, calls = self.run_lockfile(self.TRACKED, stale="crates/khive-merge/Cargo.toml")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lockfile: crates/khive-merge/Cargo.lock does not match its manifests", result.stderr)
+        self.assertIn("cargo update --workspace --manifest-path crates/khive-merge/Cargo.toml", result.stderr)
+        # Control: the same list with nothing stale passes, so the failure is the stale lock.
+        control, _ = self.run_lockfile(self.TRACKED)
+        self.assertEqual(control.returncode, 0, control.stderr)
+
+    def test_a_broken_list_fails_before_any_lock_is_read(self):
+        for label, tracked, git_exit, message in (
+                ("no workspace lock", ["crates/khive-merge/Cargo.lock"], 0, "does not name crates/Cargo.lock"),
+                ("empty", [], 0, "does not name crates/Cargo.lock"),
+                ("git failed", self.TRACKED, 128, "cannot list the tracked Cargo.lock files")):
+            with self.subTest(label):
+                result, calls = self.run_lockfile(tracked, git_exit=git_exit)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.metadata_manifests(calls), [])
+
+
 class CoreOnlyFeatureWorkflowTests(unittest.TestCase):
     def run_feature_checks(self, failing_feature):
         job = indented_block(workflow_text("ci.yml"), "core-only", 2)
