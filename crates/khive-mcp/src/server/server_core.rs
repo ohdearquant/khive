@@ -90,6 +90,10 @@ pub struct KhiveMcpServer {
     /// deployments. `None` in single-backend mode — all dispatch goes through the
     /// `VerbRegistry` unchanged (zero-change invariant).
     pub(super) coordinator: Option<Arc<dyn CoordinatorService>>,
+    /// Registered projects (ADR-226). A request naming `project` or
+    /// `projects` on a graph verb is answered by these installs and never by
+    /// the main store. `None` when the config registers no project.
+    pub(super) projects: Option<Arc<super::project_selector::ProjectServing>>,
     /// The default-backend `KhiveRuntime` this server was built from, retained
     /// for non-wire background APIs that are genuinely default-backend scoped.
     /// Pack-routed owner operations must use their dedicated runtime handle

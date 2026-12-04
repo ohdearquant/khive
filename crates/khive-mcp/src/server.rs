@@ -89,6 +89,10 @@ use config_id::{canonical_fingerprint_path, encode_backend_topology, format_serv
 pub use config_id::{compute_config_id, compute_config_id_with_storage_mode};
 
 mod server_core;
+pub use project_selector::{
+    is_project_capable, ProjectInstall, ProjectServing, MAX_SEARCH_PROJECTS,
+    PROJECT_PROPOSAL_VERBS, PROJECT_READ_VERBS, PROJECT_WRITE_VERBS,
+};
 #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
 pub(crate) use server_core::ChannelLoopAdmission;
 pub use server_core::{builtin_pack_names, KhiveMcpServer, PackRegError, PackRegFailure};
@@ -115,6 +119,7 @@ mod computer_pipe_tests;
 mod computer_routing;
 mod dispatch_helpers;
 mod execution;
+mod project_selector;
 mod rendering;
 mod request_dispatch;
 
@@ -242,6 +247,7 @@ impl KhiveMcpServer {
             spawn_config: None,
             spawn_db: None,
             coordinator: None,
+            projects: None,
             pool: None,
             secondary_pools: Vec::new(),
             default_output_format: OutputFormat::Json,
@@ -361,6 +367,14 @@ impl KhiveMcpServer {
     /// through `VerbRegistry` unchanged).
     pub fn with_coordinator(mut self, coordinator: Arc<dyn CoordinatorService>) -> Self {
         self.coordinator = Some(coordinator);
+        self
+    }
+
+    /// Attach the registered projects (ADR-226). A server without them
+    /// refuses every request that names `project` on a graph verb as an
+    /// unknown project.
+    pub fn with_projects(mut self, projects: Arc<ProjectServing>) -> Self {
+        self.projects = Some(projects);
         self
     }
 
@@ -525,9 +539,36 @@ impl KhiveMcpServer {
     }
 
     /// File-backed backend pools beyond [`Self::pool`] (ADR-091 Amendment 3
-    /// fan-out). Empty for a single-backend server.
+    /// fan-out), followed by each writable, file-backed project store this
+    /// server serves (ADR-226). The WAL checkpoint task, the session sweep and
+    /// idle retirement read this list, so a project store is checkpointed
+    /// like any other. A pool is listed once per database. Empty for a
+    /// single-backend server without projects.
     pub fn secondary_pools(&self) -> Vec<Arc<ConnectionPool>> {
-        self.secondary_pools.clone()
+        use khive_storage::tx_registry::TxOrigin;
+        let mut pools = self.secondary_pools.clone();
+        let Some(projects) = &self.projects else {
+            return pools;
+        };
+        let mut seen: std::collections::HashSet<_> = self
+            .pool
+            .iter()
+            .chain(pools.iter())
+            .filter_map(|pool| match pool.origin() {
+                TxOrigin::Database(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        for pool in projects.checkpoint_pools() {
+            let fresh = match pool.origin() {
+                TxOrigin::Database(id) => seen.insert(id),
+                _ => true,
+            };
+            if fresh {
+                pools.push(pool);
+            }
+        }
+        pools
     }
 
     /// This server's configured audit `EventStore`, if any (ADR-094).
