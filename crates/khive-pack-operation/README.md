@@ -138,7 +138,9 @@ another slot is defined by; and a carrying relation to a subject that has a slot
 that subject's slot. A subject offered more than one slot, or reaching a slot that does not
 repeat beside another subject, is `undecided` with its candidates, and a subject nothing reaches
 is `no_slot`. The latest type version and the form revision loaded last are read unless others
-are named.
+are named. On an operation opened with no type, `operation` is given in place of `type`, and the
+slots are the operation's bindings: each distinct slot name, kind, role and qualifier among them,
+every one repeating, with nothing placed by relation and no decision read.
 
 `operation.decide` records, with a reason, that subjects of a form fill one slot or are not of
 the type. A decision is kept beside the type, in the namespace that publishes it, and is never

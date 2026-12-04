@@ -680,3 +680,124 @@ async fn a_source_order_names_loaded_document_types_and_its_version_holds_one_or
         .await;
     assert_eq!(next["source_order_published"]["version"], 2, "{next}");
 }
+
+/// ADR-222 A15.3: on an operation opened with no type, the slots are the operation's bindings.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_opened_with_no_type_resolves_against_its_bindings() {
+    let held = Store::with_a().await;
+    let store = &held;
+    let opened = |params: Value| async move {
+        store.call("operation.open", params).await["operation_id"]
+            .as_str()
+            .expect("operation id")
+            .to_owned()
+    };
+    let operation = opened(json!({})).await;
+    let person = |key: &str| json!({"kind": "person", "key": key});
+    let record = |items: Value| {
+        store.call(
+            "operation.record",
+            json!({"operation": operation, "items": items}),
+        )
+    };
+    record(json!([
+        {"kind": "binding", "key": "b1", "slot": "applicant", "identity": person("p1"), "role": "applicant"},
+        {"kind": "binding", "key": "b2", "slot": "applicant", "identity": person("p2"),
+            "role": "applicant", "qualifier": "additional"},
+        {"kind": "binding", "key": "b3", "slot": "lot", "identity": {"kind": "parcel", "key": "l1"}, "role": "parcel"},
+        {"kind": "binding", "key": "b4", "slot": "owner", "identity": person("o1"), "role": "owner"},
+    ]))
+    .await;
+    let resolve = || {
+        store.call(
+            "operation.resolve",
+            json!({"operation": operation, "form": A}),
+        )
+    };
+
+    let reply = resolve().await;
+    assert_eq!(reply["operation"]["id"], json!(operation), "{reply}");
+    assert_eq!(reply["operation"]["namespace"], NS, "{reply}");
+    assert_eq!(reply["form"]["revision"], "2026-01", "{reply}");
+    assert_eq!(reply["bindings_read"], 4, "{reply}");
+    assert_eq!(reply["decisions_read"], 0, "{reply}");
+    assert_eq!(reply["lapsed"], json!([]), "{reply}");
+    assert!(reply.get("type").is_none(), "{reply}");
+    for (subject, by, slot) in [
+        ("applicant", "role", json!("applicant")),
+        // The slot's second entry, with the qualifier; an untyped slot repeats, so two subjects
+        // take it.
+        ("additional applicant", "role", json!("applicant")),
+        ("parcel", "role", json!("lot")),
+        ("parcel owner", "role", json!("owner")),
+        ("mailing address", "carried", json!("applicant")),
+        ("permit being revoked", "no_slot", Value::Null),
+    ] {
+        assert_eq!(
+            found(&reply, subject),
+            (json!(by), slot),
+            "{subject}: {reply}"
+        );
+    }
+    assert_eq!(entry(&reply, "mailing address")["carried_by"], "applicant");
+
+    // A slot of another name with the owner slot's kind, role and qualifier: the subject is
+    // offered both, not the first bound.
+    record(json!([
+        {"kind": "binding", "key": "b5", "slot": "signer", "identity": person("s1"), "role": "owner"},
+    ]))
+    .await;
+    let reply = resolve().await;
+    assert_eq!(reply["bindings_read"], 5, "{reply}");
+    let owner = entry(&reply, "parcel owner");
+    assert_eq!(owner["resolved_by"], "undecided", "{reply}");
+    assert_eq!(owner["candidates"], json!(["owner", "signer"]), "{reply}");
+    assert_eq!(found(&reply, "parcel"), (json!("role"), json!("lot")));
+
+    let both = store
+        .refused(
+            "operation.resolve",
+            json!({"operation": operation, "type": TYPE, "form": A}),
+        )
+        .await;
+    assert!(
+        both.contains("operation and type are not given together"),
+        "{both}"
+    );
+    let neither = store.refused("operation.resolve", json!({"form": A})).await;
+    assert!(
+        neither.contains("type is required, or operation"),
+        "{neither}"
+    );
+    // A type's operations are opened outside the namespace that publishes it.
+    let office = RequestIdentity {
+        namespace: "permit-office".to_owned(),
+        actor_id: Some("permit-desk".to_owned()),
+        visible_namespaces: vec![NS.to_owned()],
+        ..Default::default()
+    };
+    let typed = store
+        .registry
+        .dispatch_with_identity(
+            "operation.open",
+            json!({"type": TYPE}),
+            Some(office.clone()),
+        )
+        .await
+        .expect("a typed open from the office")["operation_id"]
+        .clone();
+    let message = store
+        .registry
+        .dispatch_with_identity(
+            "operation.resolve",
+            json!({"operation": typed, "form": A}),
+            Some(office),
+        )
+        .await
+        .expect_err("an operation opened with a type")
+        .to_string();
+    assert!(
+        message.contains("operation_typed") && message.contains(TYPE),
+        "{message}"
+    );
+}

@@ -30,8 +30,7 @@ pub(crate) const OPERATION_SCHEMA_STATEMENTS: &[&str] = &[
 
 /// Nullable columns added to an existing store's tables before the statements run. An operation
 /// keeps the time the store wrote it in `recorded_at_us`, beside the `opened_at_us` the caller may
-/// state; an operation an earlier build opened holds null there, its `opened_at_us` being that
-/// time.
+/// state; an operation an earlier build opened holds null there.
 pub(crate) const OPERATION_COLUMN_ADDITIONS: &[khive_types::PackColumnAddition] =
     &[khive_types::PackColumnAddition {
         table: "operations",

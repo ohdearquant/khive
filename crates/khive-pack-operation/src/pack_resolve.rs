@@ -2,6 +2,30 @@
 //! operation.decide (ADR-222 Amendment 1, A1.3).
 
 use super::*;
+use crate::resolve::{resolve_bindings, BoundSlot};
+
+/// A form's `forms.subjects` reply (the revision loaded last unless one is named), the
+/// namespace's terms, and the subjects the reply declares, as operation.resolve reads them.
+async fn form_subjects(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    form: &str,
+    revision: Option<&str>,
+) -> Result<(Value, Terms, Vec<Subject>), RuntimeError> {
+    let mut args = json!({ "form": form });
+    if let Some(revision) = revision {
+        args["revision"] = json!(revision);
+    }
+    let declared = forms_read(registry, token, "forms.subjects", args).await?;
+    let terms = Terms::from_reply(&forms_read(registry, token, "forms.terms", json!({})).await?);
+    let subjects = declared["subjects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Subject::from_view)
+        .collect();
+    Ok((declared, terms, subjects))
+}
 
 impl OperationPack {
     /// The slot decisions kept beside a type for one form, oldest first.
@@ -289,7 +313,21 @@ impl OperationPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
-        let type_id = params.str("type")?;
+        if let Some(operation) = params.opt_str("operation")? {
+            for other in ["type", "version", "type_namespace"] {
+                if params.opt_value(other).is_some() {
+                    return Err(params.invalid(format!(
+                        "operation and {other} are not given together: operation names an operation opened with no type"
+                    )));
+                }
+            }
+            return self
+                .resolve_untyped(params, &operation, registry, token)
+                .await;
+        }
+        let type_id = params.opt_str("type")?.ok_or_else(|| {
+            params.invalid("type is required, or operation for an operation opened with no type")
+        })?;
         let version = params.opt_i64("version")?;
         if version.is_some_and(|v| v < 1) {
             return Err(params.invalid("version must be 1 or more"));
@@ -339,23 +377,12 @@ impl OperationPack {
         let definition: OperationType = serde_json::from_slice(&bytes)
             .map_err(|e| RuntimeError::Internal(format!("operation type {type_id}: {e}")))?;
 
-        let mut args = json!({ "form": form });
-        if let Some(revision) = &revision {
-            args["revision"] = json!(revision);
-        }
-        let declared = forms_read(registry, token, "forms.subjects", args).await?;
-        let terms =
-            Terms::from_reply(&forms_read(registry, token, "forms.terms", json!({})).await?);
+        let (declared, terms, subjects) =
+            form_subjects(registry, token, &form, revision.as_deref()).await?;
         let form_id = declared["form"]["form_id"]
             .as_str()
             .ok_or_else(|| RuntimeError::Internal("forms.subjects named no form_id".to_owned()))?
             .to_owned();
-        let subjects: Vec<Subject> = declared["subjects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Subject::from_view)
-            .collect();
 
         let decisions = self
             .decisions_for(&definition_namespace, &type_id, &form_id)
@@ -372,6 +399,74 @@ impl OperationPack {
             "subjects": resolution.subjects,
             "lapsed": resolution.lapsed,
             "decisions_read": decisions.len(),
+        }))
+    }
+
+    /// operation.resolve on an operation opened with no type: the rungs against the bindings
+    /// it holds now, in place of a type's slots (ADR-222 A15.3).
+    async fn resolve_untyped(
+        &self,
+        params: Params,
+        operation: &str,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
+        let form = params.str("form")?;
+        let revision = params.opt_str("revision")?;
+        let (operation_id, namespace) = match self.load_target(operation, token).await? {
+            Target::Untyped {
+                operation_id,
+                namespace,
+            } => (operation_id, namespace),
+            Target::Typed(loaded) => {
+                return Err(params.refused(Refusal::new(
+                    "operation_typed",
+                    format!(
+                        "operation {operation} was opened with type {} v{}, published in {}; resolve by that type, giving type, version and type_namespace",
+                        loaded.definition.id, loaded.definition.version, loaded.type_namespace
+                    ),
+                )));
+            }
+        };
+        let mut reader = self.runtime.sql().reader().await?;
+        let rows = reader
+            .query_all(stmt(
+                include_str!("../sql/bindings-for-append.sql"),
+                vec![text(&operation_id)],
+            ))
+            .await?;
+        drop(reader);
+        let mut bindings = Vec::new();
+        for row in rows {
+            let payload: Payload = serde_json::from_slice(&col_bytes(&row, "payload_bytes")?)
+                .map_err(|e| {
+                    RuntimeError::Internal(format!("operation {operation_id}: record payload: {e}"))
+                })?;
+            if let Payload::Binding {
+                slot,
+                identity,
+                role: Some(role),
+                qualifier,
+            } = payload
+            {
+                bindings.push(BoundSlot {
+                    slot,
+                    kind: identity.kind,
+                    role,
+                    qualifier,
+                });
+            }
+        }
+        let (declared, terms, subjects) =
+            form_subjects(registry, token, &form, revision.as_deref()).await?;
+        let resolution = resolve_bindings(&bindings, &terms, &subjects);
+        Ok(json!({
+            "operation": {"id": operation_id, "namespace": namespace},
+            "form": declared["form"],
+            "subjects": resolution.subjects,
+            "lapsed": resolution.lapsed,
+            "decisions_read": 0,
+            "bindings_read": bindings.len(),
         }))
     }
 
