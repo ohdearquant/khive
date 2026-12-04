@@ -59,6 +59,7 @@ impl EmbeddingService for FixtureProvider {
 }
 
 #[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn recall_candidates_and_fusion_keep_configured_widths_independent() {
     let runtime = receipt_credentials::with_receipt_credentials(
         KhiveRuntime::new(RuntimeConfig {
