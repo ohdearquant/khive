@@ -102,6 +102,84 @@ requirement. A rule can repeat a premise or conclusion without creating duplicat
 rule, even when no item asks for it. `forms.load` warns when a choice item binds a non-choice field,
 or when a non-choice item binds a choice field or value; it keeps the supplied item for inspection.
 
-The accepted necessities are `required`, `optional`, `one_of` and `at_least_one_row`.
-`not_stated` is not an accepted value. Omitting necessity defaults a written line to `required`
-when its form declares subjects; on a form with no subjects, it remains absent.
+The accepted necessities are `required`, `optional`, `one_of`, `at_least_one_row` and
+`not_stated`. Explicit `not_stated` preserves the source's silence about necessity: it creates
+no necessity-derived missing finding and owes no attached document. It remains answerable
+and subject to printed rule gates. A stating line still carries no necessity, and only
+`one_of` carries a group. Omitting necessity or passing null defaults a written line to
+`required` when its form declares subjects; on a form with no subjects, it remains absent.
+
+An export containing explicit `not_stated` uses `khive.forms/2`. Replay accepts that format,
+validates necessities and relation/group restrictions before writing, and refuses a version-1
+document carrying explicit `not_stated`. Legacy-only exports remain `khive.forms/1`.
+The Operation frontier counts otherwise-unmet non-owed requiring lines under
+`lines_not_owed.no_necessity`, preserving the precedence of disabled rules, optional unbound
+slots and documents already meeting the line. All serving Forms readers and the Operation
+consumer must support the stored extension before callers create it.
+
+Rules keep the existing `depends_on` conjunction and can instead use positive alternatives:
+
+```json
+{
+  "text": "Give supporting details",
+  "page": 1,
+  "when": {
+    "any": [
+      { "all": [{ "field": "Employment", "value": "Employed", "subject": "applicant" }] },
+      {
+        "all": [
+          { "field": "Income", "subject": "applicant" },
+          { "field": "Savings", "subject": "applicant" }
+        ]
+      }
+    ]
+  },
+  "enables": [{ "item": "Supporting details" }]
+}
+```
+
+Use one premise form per rule. `when` accepts 1–16 nonempty alternatives and at most 128 leaf
+occurrences in total, including duplicates. It accepts no nested operators, negation, row or
+state selector. Optional `subject` also works on a legacy `depends_on` leaf and must name a
+subject declared by that rule's own form revision. Subject-scoped conjunctions have the same
+128-leaf limit. Omitted/null subject keeps the existing unscoped meaning; unchanged legacy
+conjunctions keep their existing bounds and empty-list behavior.
+
+A scoped leaf reads any usable, accepted row/state answer for that subject on that revision.
+An answer for another subject or revision, an unplaced answer, and an answer removed by the
+rule-gating fixed point cannot satisfy it. Existing answer-placement rules still apply: a
+scoped premise does not create an asking line for a rule-only field. Any unresolved field or
+value anywhere keeps the entire rule in `rules_unchecked`, including when another alternative
+would hold. `forms.same` and `forms.split` preserve grouping and subject scope while resolving
+pending wording. Rule detail includes `when`; unchecked explanations include `pending_groups`,
+with one-based group numbers and the pending leaf's optional subject.
+
+`forms.check` validates grouped rules only on the requested form revisions. A malformed rule
+or missing premise target on another form does not prevent the check; selecting that form
+still refuses.
+
+Scoped/grouped rules export as `khive.forms/2`. Replay remaps targets to fresh local IDs and
+validates each leaf, its owning subject and exact agreement with premise edges before writing.
+A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.
+
+## Learned rule evidence
+
+Rules default to `origin:"printed"`, retaining their printed page, identity and checking behavior.
+A rule with `origin:"learned"` omits `page` and supplies `evidence`: 1–16 distinct nonempty
+strings, each at most 2048 UTF-8 bytes. These are opaque caller references, retained in order;
+loading them neither fetches nor verifies them. Learned text is unique after normalization
+within its form revision. Printed rules cannot carry learned evidence.
+
+Learned rules are advisory. `forms.check` lists them as
+`learned_rules: [{id, form, text, origin:"learned", evidence, checked:false}]` for the forms
+being checked. It does not evaluate their predicates, gate their conclusions, emit unmet-rule
+findings for them, or include them in `consistent`, even when their vocabulary is unresolved.
+The array is empty when no checked form owns a learned rule. A later explicit contract is
+required to give a learned rule authority.
+
+Rule and node views show learned evidence without a fabricated page. Lint requires learned
+evidence and an owning form, checking only their source shape. Semantic exports use
+`khive.forms/2`; replay preserves fresh local identities, provenance and advisory behavior,
+and refuses learned semantics under a version-1 marker. Legacy printed rows without origin
+remain printed without a backfill. Every binary serving that store must be upgraded before
+the first rule using these features is loaded.
