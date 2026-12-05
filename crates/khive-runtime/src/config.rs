@@ -266,8 +266,8 @@ impl NamespaceToken {
     /// argument. It equals [`Self::visible_namespaces`] except on the
     /// explicit-namespace dispatch path, which keeps it so a handler can tell an
     /// endpoint the request narrowed away from one the caller cannot read at all.
-    /// Nothing is read through it (ADR-048 section 9).
-    pub(crate) fn default_visible_namespaces(&self) -> &[Namespace] {
+    /// The GTD context reference also resolves within this set (ADR-019 Amendment 12).
+    pub fn default_visible_namespaces(&self) -> &[Namespace] {
         &self.default_visible
     }
 

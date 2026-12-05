@@ -961,7 +961,9 @@ impl VerbRegistry {
         // The default read set is computed on both paths. The explicit escape
         // reads only `ns` and keeps the default set beside it, so a handler can
         // tell a record the request narrowed away from one the caller cannot
-        // read at all. Nothing is read through it (ADR-048 section 9).
+        // read at all. Nothing is read through it (ADR-048 section 9), except
+        // context_entity_id on the gtd task writes, which resolves within this set
+        // (ADR-019 Amendment 12).
         let default_extra = {
             let mut extra_visible: Vec<Namespace> = match identity.as_ref() {
                 Some(id) => id
