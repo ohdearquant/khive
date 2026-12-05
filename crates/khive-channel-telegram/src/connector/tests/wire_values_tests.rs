@@ -1,3 +1,5 @@
+use super::*;
+
 #[test]
 fn api_url_embeds_token_and_method() {
     let connector = LiveTelegramConnector::new("123:ABC".to_string());
