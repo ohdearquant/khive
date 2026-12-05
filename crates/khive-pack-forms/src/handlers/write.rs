@@ -17,6 +17,8 @@ use super::params::{self, Args};
 use super::views::{field_reply, nearest};
 use super::Ctx;
 
+#[path = "write_item_selector.rs"]
+mod item_selectors;
 #[path = "write_proposed_field.rs"]
 mod proposed;
 #[path = "write_sections.rs"]
@@ -888,11 +890,7 @@ fn is_minted(document_type: &Entity) -> bool {
 }
 
 fn item_key(form_key: &str, spec: &ItemSpec) -> String {
-    format!(
-        "{form_key}/item:{}:{}",
-        scalar(&spec.order).unwrap_or_default(),
-        normalize(&spec.label)
-    )
+    item_selectors::key(form_key, &spec.order, &spec.label)
 }
 
 fn item_props(spec: &ItemSpec, form_key: &str) -> Map<String, Value> {
@@ -1686,7 +1684,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     // Each printed line that asks for a field: its folded subject, its field
     // and its folded state, for the constraints below.
     let mut printed: Vec<(Option<String>, Uuid, Option<String>)> = Vec::new();
-    let mut items_by_label: HashMap<String, Vec<Uuid>> = HashMap::new();
+    let mut items = item_selectors::Items::default();
     let mut pending_links = Vec::new();
     let mut item_replies = Vec::new();
     for item in params::list(doc, "items")? {
@@ -1821,23 +1819,11 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         if let Some(target) = params::opt_text(obj, "links_to")? {
             pending_links.push((id, spec.label.clone(), target));
         }
-        items_by_label
-            .entry(normalize(&spec.label))
-            .or_default()
-            .push(id);
+        items.insert(item_key(&key, &spec), &spec.label, id);
         item_replies.push(json!({"id": id.to_string(), "label": spec.label, "field": bound}));
     }
-    let unique_item = |label: &str| -> Result<Uuid, RuntimeError> {
-        match items_by_label.get(&normalize(label)).map(Vec::as_slice) {
-            Some([one]) => Ok(*one),
-            Some([_, _, ..]) => Err(invalid(format!(
-                "more than one item on {key} is labelled \"{label}\""
-            ))),
-            _ => Err(invalid(format!("no item on {key} is labelled \"{label}\""))),
-        }
-    };
     for (source, source_label, target) in pending_links {
-        let target = unique_item(&target).map_err(|e| {
+        let target = items.label(&key, &target).map_err(|e| {
             invalid(format!(
                 "item \"{source_label}\" links to a missing item: {e}"
             ))
@@ -1951,8 +1937,8 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                         "rule \"{text}\" names section \"{section}\", which the document does not list"
                     ))
                 })?
-            } else if let Some(item) = params::opt_text(conclusion, "item")? {
-                unique_item(&item)?
+            } else if let Some(item) = conclusion.get("item").filter(|value| !value.is_null()) {
+                items.select(&key, item)?
             } else if let Some(subject) = params::opt_text(conclusion, "subject")? {
                 *subject_ids.get(&normalize(&subject)).ok_or_else(|| {
                     invalid(format!(

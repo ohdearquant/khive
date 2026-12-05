@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `forms.add_item` keeps the complete validated field proposal as passive `proposed_field`
   evidence in its reply, item views and exports. Explicit binding/splitting preserves the original
   proposal, and replay validates it atomically without changing the Forms v1 export format.
+- Forms rule conclusions accept an item selector with `label` and `order`, resolving repeated
+  labels to exactly one printed item in the rule's own form revision. Existing unambiguous
+  string labels and export/replay identities remain compatible; malformed, ambiguous or missing
+  targets refuse the whole load. Object selectors refuse fractional orders while item loading
+  keeps accepting them; exact textual item-key matching is unchanged (#7239).
 
 ### Changed
 
