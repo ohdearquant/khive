@@ -15,12 +15,14 @@ use serde_json::{json, Value};
 
 mod forms;
 mod gap_codes;
+mod placement;
 use forms::{
     asked_requiring, document_holds, document_items, owed_suppliers, value_items, LeftOut,
 };
 pub(crate) use forms::{
     check_findings, document_types_sought, form_answers, read_check_reply, subjects_revision,
 };
+pub(crate) use placement::ActPlacement;
 
 use crate::definition::{
     parse_max_age, Action, Condition, FactField, OperationType, ProducedClass, Quantifier,
@@ -165,60 +167,7 @@ pub(crate) fn place_act(
     records: &[Applied],
     placed: &Placed,
 ) -> Result<Placement, String> {
-    let state = State::apply(records, &definition.reopens);
-    let order = evaluation_order(definition)?;
-    let mut rules_by_step: HashMap<&str, Vec<(usize, &Rule)>> = HashMap::new();
-    for (index, rule) in definition.rules.iter().enumerate() {
-        if rule.status == RuleStatus::Active {
-            rules_by_step
-                .entry(&rule.step)
-                .or_default()
-                .push((index, rule));
-        }
-    }
-    let selection = variants::select(
-        definition,
-        step_types,
-        &state,
-        records,
-        &rules_by_step,
-        &order,
-    )?;
-    let fitting: Vec<&String> = order
-        .iter()
-        .filter(|name| selection.asks(name))
-        .filter(|name| {
-            step_types.get(name.as_str()).is_some_and(|step_type| {
-                step_type.act == placed.act_type
-                    && match (&placed.by, &placed.role) {
-                        (Some(by), _) => step_type.by == *by,
-                        (None, Some(role)) => definition
-                            .slot(&step_type.by)
-                            .is_some_and(|slot| slot.role.as_ref() == Some(role)),
-                        (None, None) => false,
-                    }
-            })
-        })
-        .collect();
-    if fitting.is_empty() {
-        return Ok(Placement::Unplaced);
-    }
-    let activated = |name: &str| {
-        rules_by_step.get(name).is_some_and(|rules| {
-            rules
-                .iter()
-                .any(|(_, rule)| rule.action == Action::Activate)
-        })
-    };
-    let unconditioned: Vec<String> = fitting
-        .iter()
-        .filter(|name| !activated(name))
-        .map(|name| (*name).clone())
-        .collect();
-    if unconditioned.is_empty() {
-        return Ok(Placement::Ambiguous(fitting.into_iter().cloned().collect()));
-    }
-    Ok(Placement::On(unconditioned))
+    Ok(ActPlacement::new(definition, step_types, records)?.place(placed))
 }
 
 impl Payload {
@@ -490,6 +439,8 @@ impl State {
     /// them applied before it that is not void yet: all of them, or, when it names an
     /// identity, that identity's and those naming none.
     fn apply(records: &[Applied], reopens: &BTreeMap<String, Vec<String>>) -> Self {
+        #[cfg(test)]
+        crate::placement_work_tests::state_replay();
         let mut state = Self::default();
         for Applied {
             sequence,
