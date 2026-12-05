@@ -50,6 +50,21 @@ store. Namespace-scoped variants
 non-empty; the store itself remains namespace-agnostic — callers pass namespace on
 each query.
 
+For note acquisition on an async task, use `backend.notes_async().await` or
+`backend.notes_for_namespace_async(namespace).await`. Both return a ready store after the
+notes schema and sequence repair finish on a blocking thread. The backend's `NoteStore`
+capability methods use this path too. Existing `notes()` and `notes_for_namespace()` remain
+eager synchronous accessors, including for callers using them as schema barriers before
+direct SQL; they can block and should not be used for cold acquisition on an async worker.
+
+Lazy notes initialization shares one attempt plus one retry across handles and namespaces.
+An attempted failure retains its original error. After both attempts fail, later acquisition
+refuses without another writer checkout and reports the last failure. The explicit startup
+repair or reopening the backend permits recovery; this bound does not replace the serving
+schema barrier. Cancellation before admission performs no schema work and consumes no
+attempt. Once admitted, the unit finishes and retains its result even if its caller stops
+waiting. A successful sequence repair is still counted once per backend.
+
 ## Guarded note property patches
 
 `NoteStore::try_patch_note_properties` updates one live note only while its ID,
