@@ -1353,7 +1353,10 @@ void-history rows keep their shape and meaning. A step's existing void rows also
 declared `via`, with the same bound-identity omission. When an inferred unit's source act becomes
 void, no void-history row is synthesized for the unit, and the unit is read again from the rest
 of the history: it is inferred from the next eligible applying, non-void act in the same order
-when there is one, and otherwise it has no `basis` and is owed again (A3.3).
+when there is one, and otherwise it has no `basis` and is owed again (A3.3). A unit whose own
+act becomes void is read again the same way: its next applying, non-void act of its own makes it
+`recorded`, else it is inferred from the next eligible act as above, and otherwise it has no
+`basis` and is owed again (A3.3); the void act keeps its own void-history row.
 
 ### A3.6 Recording an act by act type
 
