@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::backend::{StorageBackend, StoreSchemaKind};
 use crate::error::SqliteError;
+use crate::test_hooks::TestHooks;
 
 fn backend(dir: &tempfile::TempDir, busy: Duration) -> Arc<StorageBackend> {
     Arc::new(
