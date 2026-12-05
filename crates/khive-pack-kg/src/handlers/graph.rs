@@ -184,8 +184,8 @@ impl KgPack {
             query.limit = None;
         }
         let admitted_target = query.limit;
-        let (mut hits, scan_incomplete, scan_after) = if !anchor_permitted {
-            (Vec::new(), false, None)
+        let (mut hits, scan_after) = if !anchor_permitted {
+            (Vec::new(), None)
         } else {
             let namespaces = if admitted_target.is_some() {
                 token
@@ -351,7 +351,7 @@ impl KgPack {
             merged.sort_by_key(|hit| (hit.node_id, hit.edge_id));
             merged.dedup_by_key(|hit| (hit.node_id, hit.edge_id));
             merged.sort_by(compare_neighbor_hits);
-            (merged, scan_incomplete, boundary)
+            (merged, boundary)
         };
         // entity_type is a cheap String field already fetched in the same
         // entity batch, so the clear happens handler-side rather than
@@ -495,7 +495,7 @@ impl KgPack {
                 "neighbors": responses,
                 "next_after": next_after,
             });
-            if scan_incomplete {
+            if !has_more && scan_after.is_some() {
                 response["scan_incomplete"] = serde_json::json!(true);
             }
             if let Some(hidden) = &hidden_incoming_edges {

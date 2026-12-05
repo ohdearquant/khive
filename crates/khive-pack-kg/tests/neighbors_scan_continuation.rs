@@ -296,7 +296,9 @@ async fn cross_namespace_continuation_retains_every_visible_row_in_order() {
     assert!(exhausted, "{pages:?}");
     assert_eq!(seen, vec![30, 20, 31, 32, 21, 33, 34, 22]);
     assert_eq!(pages.len(), 4);
+    assert_eq!(ids(&pages[0]), vec![30, 20]);
     assert!(pages[0]["next_after"].as_str().unwrap().starts_with('{'));
+    assert!(pages[0].get("scan_incomplete").is_none(), "{}", pages[0]);
     assert_eq!(pages[1]["scan_incomplete"], true);
     assert!(!pages[1]["next_after"].as_str().unwrap().starts_with('{'));
     // Local .79 is beyond the capped local .8 boundary, but before a later
@@ -337,4 +339,27 @@ async fn ordinary_visible_json_cursor_and_unlimited_shape_stay_compatible() {
         .unwrap()
         .iter()
         .all(|row| row["source_id"] == json!(Uuid::from_u128(ANCHOR))));
+}
+
+#[tokio::test]
+async fn malformed_non_json_after_uses_the_named_cursor_refusal() {
+    let f = Fixture::new(false).await;
+    for malformed in ["   ", "123"] {
+        let mut args = f.args();
+        args["after"] = json!(malformed);
+        assert_unavailable(f.call(args).await.unwrap_err());
+    }
+}
+
+#[tokio::test]
+async fn zero_page_limit_still_returns_an_empty_page() {
+    let f = Fixture::new(false).await;
+    f.entities("local", vec![(10, "local", 0.5)], true).await;
+    let mut args = f.args();
+    args["limit"] = json!(0);
+    let page = f.call(args).await.unwrap();
+    assert_eq!(page["neighbors"], json!([]));
+    assert!(page["next_after"].is_null());
+    assert!(page.get("scan_incomplete").is_none());
+    assert_eq!(ids(&f.call(f.args()).await.unwrap()), vec![10]);
 }
