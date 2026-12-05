@@ -1326,28 +1326,34 @@ any, and the sequence of the earliest applying, non-void act that infers it. The
 The shared unit view for A3.4 and A3.5 is `steps[].units`, beside the existing step summary.
 It lists the step's `by` units: one per bound identity for a repeating slot, or one unit for a
 slot that does not repeat, with its identity when bound. Identities appear in the order their
-first binding applies under section 9: observed time then sequence under `basis="observed"`,
-sequence under `basis="recorded"`, after the as-of cut. Repeated bindings of the same identity
-add no unit and do not move it. This is the read's binding order, not unconditional recording
-order. Each unit gives:
+first binding applies in section 9's order under the read's basis (the read's time basis, never
+a unit's `basis`): observed time then sequence under `basis="observed"`, sequence alone under
+`basis="recorded"`, after the as-of cut. The same order places every act below, and "earliest"
+in A3.5 means first in it. Repeated bindings of the same identity add no unit and do not move it.
+This is the read's binding order, not unconditional recording order. Each unit gives:
 
 - `identity`, when present, and `asked`, a boolean. A skipped or nonactivated unit has
   `asked: false` and no `basis`.
 - `basis: "recorded"` and `sequence` when its own applying, non-void act makes it done. Its own
-  act wins over inference, and the sequence is the act that section 9's read order applies first.
+  act wins over inference, and `sequence` is that of its first applying, non-void act in that
+  order.
 - `basis: "inferred"` and `inferred_from: {step, identity?, sequence}` when inference makes it
-  done. The source is the earliest applying, non-void act eligible under A3.5; `sequence` is
+  done. The source is the first applying, non-void act in that order that is eligible under
+  A3.3 and A3.5, so a recorded unit and an inferred unit are placed by one order. `sequence` is
   given only inside `inferred_from`, not as the unit's own sequence.
-- `via: {slot, identity?}` when the step type declares the A3.4 carrier, on recorded, inferred
-  and not-yet-done units alike. The carrier identity is omitted while its slot is unbound.
+- `via: {slot, identity?}` when the step type declares the A3.4 carrier, on every unit of the
+  step as A3.4 says: recorded, inferred, not yet done, and `asked: false` alike. The carrier
+  identity is omitted while its slot is unbound.
 
 An omitted `basis` means no applying done act for that unit; `sequence` and `inferred_from`
 are then absent. `inferred_from` is absent for a recorded basis and present only for an inferred
 basis. The top-level `acts: {recorded, inferred}` counts asked done units on each basis, in
 A3.5's scope; it does not count records or units a rule does not ask. Existing `not_asked` and
 void-history rows keep their shape and meaning. A step's existing void rows also carry its
-declared `via`, with the same bound-identity omission. No void-history row is synthesized for
-an inferred unit when its source becomes void.
+declared `via`, with the same bound-identity omission. When an inferred unit's source act becomes
+void, no void-history row is synthesized for the unit, and the unit is read again from the rest
+of the history: it is inferred from the next eligible applying, non-void act in the same order
+when there is one, and otherwise it has no `basis` and is owed again (A3.3).
 
 ### A3.6 Recording an act by act type
 
