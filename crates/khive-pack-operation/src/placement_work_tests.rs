@@ -182,7 +182,7 @@ fn act(index: usize) -> Value {
         value["by"] = json!("office");
     } else {
         value["act_type"] = json!("stamp");
-        if index % 3 == 0 {
+        if index.is_multiple_of(3) {
             value["by"] = json!("office");
         } else {
             value["role"] = json!("holder");
