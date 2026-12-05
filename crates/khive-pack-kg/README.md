@@ -273,3 +273,25 @@ also preserves each stream record exactly and keeps empty pages and terminal cur
 
 See [record attachments](docs/api/attachments.md) for base64 publication, selective
 hydration, role ownership and the canonical-main limitation.
+
+### Neighbor scan continuations
+
+A limited `neighbors` call whose page ends at its 10,000-row scan ceiling reports
+`scan_incomplete: true` and returns an encrypted `next_after` even when the screened
+page is empty. A full page with an ordinary visible JSON cursor omits the flag,
+even if a namespace reached its scan ceiling. Continue with that opaque string
+and the same query, limit, projection, mailbox selection and caller/read scope. Across visible namespaces, the cursor
+advances only through a common examined prefix, so later visible rows remain
+available on the next request.
+
+A continuation past screened rows is encrypted and lasts only for the issuing
+process and runtime/backend binding; it does not expose screened identifiers.
+The format starts with version 1. There are no durable keys. If it can no longer
+be opened, `neighbor_cursor_unavailable` says: "This neighbor cursor can expire
+when the process restarts or is replaced by a deploy. List again from the start
+without after." Retrying that cursor is not useful. Ordinary pages with more
+visible rows retain their visible JSON cursor, and existing such cursors remain
+accepted. An `after` value that is neither empty nor a JSON object, such as
+whitespace or a bare number, is read as an encrypted continuation and receives
+the same `neighbor_cursor_unavailable` refusal if it cannot be opened. Calls
+without an explicit limit retain their existing response shape.
