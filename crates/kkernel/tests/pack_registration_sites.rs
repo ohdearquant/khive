@@ -126,6 +126,21 @@ fn every_linked_pack_is_registered_at_every_site() {
         .expect("register every linked pack");
     let registry = builder.build_metadata().expect("complete handler metadata");
     let handlers = registry.all_handlers_with_names();
+    // A pack's verbs are read below by the handlers whose owner is its name;
+    // an owner spelled otherwise would leave that pack with nothing to check.
+    let unowned: Vec<String> = handlers
+        .iter()
+        .filter(|(owner, _)| !packs.iter().any(|pack| pack.as_str() == *owner))
+        .map(|(owner, handler)| format!("{owner} {}", handler.name))
+        .collect();
+    assert!(
+        unowned.is_empty(),
+        "handlers whose owner is no linked pack, so no check reads them: {unowned:?}"
+    );
+    assert!(
+        handlers.iter().any(|(owner, _)| *owner == "kg"),
+        "kg owns no handler, so the owner reader reads nothing"
+    );
 
     let mut missing = Vec::new();
     for pack in &packs {
