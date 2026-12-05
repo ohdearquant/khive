@@ -67,6 +67,15 @@ immediate implementation in third-party entity stores. `AttachmentStore`
 itself is a new required trait only for backends that advertise the
 `Attachments` capability.
 
+`SqlAccess::copy_database` is a separate optional capability for a file-backed
+copy to an absolute destination under a caller-supplied deadline. Its default
+returns `Unsupported` without acquiring a reader or writer. Supporting backends
+must provide the named WAL-holder lifetime, destination ownership and cleanup
+contract in ADR-100's accepted database-copy amendment; successful results carry
+the completed destination and size. The parameter-free `TopLevelMaintenance`
+variants are unchanged. Backup configuration still refuses governed code maps;
+this primitive supplies no scheduler, registry or retention policy.
+
 ## Where this sits
 
 Sits directly above `khive-types` and `khive-score` in the storage dependency
