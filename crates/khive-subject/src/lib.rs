@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod extract;
+mod goal_overlay;
 mod layout;
 mod lean;
 mod ontology;
@@ -18,6 +19,10 @@ use std::io::BufRead;
 use khive_types::{EdgeRelation, EntityKind};
 
 pub use extract::FormalExtractor;
+pub use goal_overlay::{
+    overlay_goals, GoalOverlayError, GoalPlacement, GoalReference, GoalReferenceStatus,
+    TerritoryAnchor,
+};
 pub use layout::{layout_taxonomy, TaxonomyLayout};
 pub use lean::LeanJsonlScanner;
 pub use ontology::{DeclaredKind, OntologySpec, RelationMappings, TaxonomyConfig};
