@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The audit row of a successful `update` carries `resource.record = {kind, text_bytes}`: the kind of the record updated and the UTF-8 byte length of its name, content and description after the update. It carries no id and no text, sits beside `resource.units` rather than inside it, and leaves the response's `usage` unchanged. A failed or refused update's row has no `resource.record`.
+- `forms.add_item` keeps the complete validated field proposal as passive `proposed_field`
+  evidence in its reply, item views and exports. Explicit binding/splitting preserves the original
+  proposal, and replay validates it atomically without changing the Forms v1 export format.
+- Forms rule conclusions accept an item selector with `label` and `order`, resolving repeated
+  labels to exactly one printed item in the rule's own form revision. Existing unambiguous
+  string labels and export/replay identities remain compatible; malformed, ambiguous or missing
+  targets refuse the whole load. Object selectors refuse fractional orders while item loading
+  keeps accepting them; exact textual item-key matching is unchanged (#7239).
+
+### Changed
+
+- Operation frontier places and partial places use only each form's current revision, selected
+  by stored creation time with revision-string tie-breaking. Removing a stating line can remove
+  its place without falling back to older revisions. `form_revisions` includes a current revision
+  consulted even when it dropped the line; `as_of` and `basis` still select operation history,
+  not historical Forms revisions. Explicit historical form reads remain available.
+
+### Fixed
+
+- `operation.open` with no type, and `operation.import_records` of an operation with no type, are
+  refused with `instance_in_type_namespace` and write nothing when the namespace written publishes
+  any operation definition, as a typed open and a typed import already were in the namespace holding
+  their type. Before, an operation with no type could be opened or imported there. The
+  `operation.export_records` description now states the rule the refusal enforces.
+- Forms writes (`forms.load`, `forms.add_item`, `forms.same`, `forms.split`, `forms.replay`)
+  decide what is already there from the namespace they write. A request that also reads another
+  namespace holding the same form revision now loads the form into its own namespace, where it
+  failed in storage before (`entity-key-add-live affected 0 row(s)`). Forms reads still see every
+  namespace the request reads.
+- `forms.same` with `new_field` now logs its decision on the new field, as its description says
+  and as binding to an existing field already did. Before, it wrote no decision note, so the
+  export's `log` had no entry for it.
+
 ## [0.26.0] - 2026-12-04
 
 ### Added

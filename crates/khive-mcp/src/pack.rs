@@ -43,6 +43,8 @@ pub use khive_pack_moodboard::MoodboardPack as _MoodboardPack;
 #[doc(hidden)]
 pub use khive_pack_operation::OperationPack as _OperationPack;
 #[doc(hidden)]
+pub use khive_pack_projects::ProjectsPack as _ProjectsPack;
+#[doc(hidden)]
 pub use khive_pack_schedule::SchedulePack as _SchedulePack;
 #[doc(hidden)]
 pub use khive_pack_session::SessionPack as _SessionPack;

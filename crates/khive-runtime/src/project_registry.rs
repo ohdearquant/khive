@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -317,6 +317,24 @@ fn absolute(value: &str, key: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// A `repo:` export path names a place inside the project's repository, so it
+/// is relative and never climbs out: an absolute path, a root or a prefix, or a
+/// `..` component is refused.
+fn repo_relative(value: &str) -> Result<String, String> {
+    let path = Path::new(value);
+    let inside = !path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    if !inside {
+        return Err(
+            "text_export repo: must be a relative path inside the repository, without .. components"
+                .to_string(),
+        );
+    }
+    Ok(value.to_owned())
+}
+
 fn validate_project(
     entry: &ProjectConfig,
     root: &Path,
@@ -363,7 +381,7 @@ fn validate_project(
                 if visibility == ProjectVisibility::Public {
                     return Err("text_export repo: is refused on a public project".to_string());
                 }
-                TextExport::Repo(path.to_owned())
+                TextExport::Repo(repo_relative(path)?)
             }
             _ => return Err("text_export must be none, local:<dir> or repo:<path>".to_string()),
         },

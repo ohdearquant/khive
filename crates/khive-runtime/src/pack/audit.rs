@@ -320,6 +320,36 @@ pub(super) fn enrich_search_success(
     }
 }
 
+/// ADR-103 Decision (b): a successful `update` row names the kind of the record
+/// it updated and the UTF-8 byte length of the record's text after the update,
+/// counting its `name`, `content` and `description` as the update returned
+/// them. The object sits in `resource` beside `units`, never inside it, so the
+/// response's `usage` is unchanged; it carries no id and no text. A failed or
+/// refused update has no result to read and gets no object.
+pub(super) fn enrich_update_record_success(
+    event: &mut Event,
+    gate_req: &GateRequest,
+    result: &Value,
+) {
+    if gate_req.verb != "update" || event.outcome != EventOutcome::Success {
+        return;
+    }
+    let Some(kind) = result.get("kind").and_then(Value::as_str) else {
+        return;
+    };
+    let text_bytes: usize = ["name", "content", "description"]
+        .iter()
+        .filter_map(|field| result.get(*field).and_then(Value::as_str))
+        .map(str::len)
+        .sum();
+    if let Some(Value::Object(resource)) = event.payload.get_mut("resource") {
+        resource.insert(
+            "record".into(),
+            serde_json::json!({"kind": kind, "text_bytes": text_bytes}),
+        );
+    }
+}
+
 /// Process-wide pure-observability audit appends whose errors were logged
 /// and swallowed — never an obligation-bearing row, which fails its dispatch
 /// instead and is counted separately by

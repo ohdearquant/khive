@@ -1012,6 +1012,50 @@ async fn a_wording_held_by_no_field_is_refused_at_once() {
     );
 }
 
+/// forms.same with a new field logs the decision on that field, as binding to
+/// an existing field does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_field_from_same_logs_its_decision_on_the_field() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let item = unbound_item(&ctx, "Gamma line", 2, "holder name").await;
+    let made = same(&ctx, json!({"item": item, "new_field": new_field("gamma")}))
+        .await
+        .expect("gamma is made");
+    assert_eq!(made["field"]["name"], "gamma", "{made}");
+    let exported = crate::handlers::read::export(&ctx, json!({}))
+        .await
+        .expect("export");
+    let decisions: Vec<&Value> = exported["log"]
+        .as_array()
+        .expect("log")
+        .iter()
+        .filter(|entry| entry["properties"]["field"] == "gamma")
+        .collect();
+    assert_eq!(decisions.len(), 1, "{exported}");
+    let decision = decisions[0];
+    assert_eq!(decision["properties"]["verb"], "forms.same", "{decision}");
+    assert_eq!(
+        decision["properties"]["wording"], "Gamma line",
+        "{decision}"
+    );
+    assert!(decision["properties"]["form"].is_string(), "{decision}");
+    assert_eq!(
+        decision["annotates"].as_array().map(Vec::len),
+        Some(1),
+        "{decision}"
+    );
+    assert!(
+        decision["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("means the new field \"gamma\""),
+        "{decision}"
+    );
+}
+
 /// The export of `document` loaded into a namespace of its own.
 async fn exported(document: Value) -> Value {
     let source = Harness::new();
@@ -1173,4 +1217,68 @@ async fn a_replay_of_two_fields_on_one_wording_writes_nothing() {
     );
     let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
     assert_eq!(latest.nodes().count(), 0);
+}
+
+fn namespace(name: &str) -> Namespace {
+    Namespace::parse(name).expect("namespace")
+}
+
+/// A write decides what is already there from the namespace it writes. A request that writes
+/// one namespace and reads another holding the same revision loads the form into its own
+/// namespace, and adds an item to that copy, leaving the other namespace's form as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revision_held_in_another_read_namespace_loads_into_the_write_namespace() {
+    let harness = Harness::new();
+    let held = harness
+        .runtime
+        .authorize(namespace("forms-held"))
+        .expect("namespace");
+    let held_ctx = harness.ctx(&held);
+    seeded(&held_ctx).await;
+
+    let office = harness
+        .runtime
+        .authorize_with_visibility(namespace("permit-office"), vec![namespace("forms-held")])
+        .expect("namespace");
+    let office_ctx = harness.ctx(&office);
+    let loaded = load(&office_ctx, json!({"document": document()}))
+        .await
+        .expect("the revision loads into the write namespace");
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    add_item(
+        &office_ctx,
+        json!({
+            "form": "RACE-1",
+            "item": {"label": "Office reference", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer"},
+            "field": new_field("office reference")
+        }),
+    )
+    .await
+    .expect("the item is added to the write namespace's form");
+
+    let written = Graph::load_written(office_ctx.runtime, office_ctx.token)
+        .await
+        .expect("graph");
+    assert_eq!(written.of_type(FORM).len(), 1);
+    assert_eq!(written.of_type(FORM_ITEM).len(), 2);
+    let original = Graph::load(held_ctx.runtime, held_ctx.token)
+        .await
+        .expect("graph");
+    assert_eq!(original.of_type(FORM).len(), 1);
+    assert_eq!(original.of_type(FORM_ITEM).len(), 1);
+    assert_ne!(
+        written.of_type(FORM)[0].id,
+        original.of_type(FORM)[0].id,
+        "the write namespace holds its own form"
+    );
+
+    // The same load from a namespace that reads only itself.
+    let alone = harness
+        .runtime
+        .authorize(namespace("permit-desk"))
+        .expect("namespace");
+    let alone_loaded = load(&harness.ctx(&alone), json!({"document": document()}))
+        .await
+        .expect("the revision loads");
+    assert_eq!(alone_loaded["loaded"], true, "{alone_loaded}");
 }

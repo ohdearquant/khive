@@ -51,6 +51,7 @@ members = [
     "khive-pack-workspace",
     "khive-pack-charter",
     "khive-pack-operation",
+    "khive-pack-projects",
     "khive-mcp",
     "khive-vcs",
     "khive-vcs-adapters",

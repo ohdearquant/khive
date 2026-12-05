@@ -331,6 +331,29 @@ impl Graph {
         Ok(Self::load_with_receipt(runtime, token).await?.0)
     }
 
+    /// [`Self::load`] cut to the nodes of the token's write namespace, and the edges between
+    /// them. A forms write decides what is already there from the namespace it writes, so a
+    /// form another namespace the request reads holds is never taken as one this write would
+    /// claim again: the entity-key lookups a write makes read that namespace alone too.
+    pub(crate) async fn load_written(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+    ) -> Result<Self, RuntimeError> {
+        let (graph, _) = Self::load_with_receipt(runtime, token).await?;
+        let written = token.namespace().as_str();
+        let nodes: HashMap<Uuid, Entity> = graph
+            .nodes
+            .into_iter()
+            .filter(|(_, entity)| entity.namespace == written)
+            .collect();
+        let edges = graph
+            .edges
+            .into_iter()
+            .filter(|(source, _, target)| nodes.contains_key(source) && nodes.contains_key(target))
+            .collect();
+        Ok(Self::from_parts(nodes, edges))
+    }
+
     /// [`Self::load`], with the number of edge rows the store returned.
     async fn load_with_receipt(
         runtime: &KhiveRuntime,

@@ -21,6 +21,9 @@ gains a check.
 **Proposed qualification**, not in force until accepted: 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
 lets a verb declare that it reads the caller's default read set while it writes the named namespace; every verb
 that does not declare keeps Rule 3 as written.
+**Proposed qualification**, not in force until accepted: 2026-12-04, [namespace bindings at the enrollment gate](#qualification-namespace-bindings-at-the-enrollment-gate)
+lets an operator name, per namespace, the actors that may read it and the actors that may write it. A namespace
+with no binding keeps every rule as written, and by-ID resolution keeps Rule 9 as written.
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -296,6 +299,227 @@ called with a namespace named starts finding records it refused before, and so d
 dispatches inside that call.
 
 **Refs.** #7238, #7239.
+
+---
+
+### Qualification: namespace bindings at the enrollment gate
+
+**Status**: proposed, dated 2026-12-04. It adds a policy to the static enrollment gate of
+[ADR-129](ADR-129-fail-closed-gate-default.md) and three fields to the gate request. A deployment
+that configures no binding sees no change in behaviour or in its configuration fingerprint.
+
+**What this is and what it is not.** A binding prevents accidental reads and writes. It is not a
+boundary. The actor id a caller presents is asserted by the caller (a command-line flag, the
+project configuration's `[actor] id`, or the `KHIVE_ACTOR` environment variable), and on a host
+where every caller runs as one operating-system user the store file is readable without the
+runtime. A binding stops an actor that names a bound namespace, or inherits it in its default read
+set, without being bound to it. It does not stop a caller that presents another actor's id or reads
+the file. Where the requirement is that a misbehaving caller cannot read a namespace, the boundary
+is a separate store (Rule 9 point 4). Before a host with more than one user relies on bindings, the
+actor id must be bound to the transport, so that a client cannot present an id the operator did not
+assign to it; that is outside this qualification.
+
+**Context.** The enrollment gate admits by actor and verb. Any enrolled actor reads a namespace by
+naming it (Rule 3) or by listing it in `visible_namespaces` (Rule 3b), and the gate cannot refuse
+either: the request it receives names the namespace the request is directed at (Rule 9 point 1),
+not the namespace the call writes, and the read set is minted after the check and never shown to
+it. A deployment that keeps one actor's private records in a namespace on a shared store has only
+convention between those records and every other enrolled actor.
+
+**Decision.**
+
+1. **Bindings are gate configuration.** The `[gate]` table gains `namespace_bindings`, a list of
+   rows, and `namespace_binding_mode`:
+
+   ```toml
+   [gate]
+   granted_actors = ["actor-a", "actor-a:console", "actor-b"]
+   namespace_binding_mode = "enforce" # or "observe"
+
+   [[gate.namespace_bindings]]
+   namespace = "private-a"
+   read = ["actor-a", "actor-a:console"]
+   write = ["actor-a", "actor-a:console"]
+   ```
+
+   Each row names one namespace exactly, with no pattern, and two lists of exact actor ids. `read`
+   and `write` are separate: an actor in `write` alone may write the namespace and may not read it.
+   The table stays closed: an unknown key fails startup. Startup also fails for a row naming
+   `local`, for two rows naming one namespace, for bindings with no mode, and for a mode with no
+   bindings. The unattributed caller never matches a binding, whatever `grant_unattributed` says,
+   as an entry named `local` never enrolls it. The rows and the mode join the gate's configuration
+   fingerprint; with no rows the fingerprint is the one the gate has today. These keys are live
+   static configuration like the other `[gate]` keys, and join the import epoch of
+   [ADR-143](ADR-143-store-held-caller-grants.md) section 5 when that ships. They are not records in
+   the store, so no verb an enrolled actor can call writes them.
+
+2. **The gate request says what the call reads and writes.** `GateRequest` gains three fields,
+   each defaulted when absent so that a policy written against the current fields keeps parsing:
+
+   - `write_namespace`: the namespace the call writes. It is the named namespace when the call names
+     one, and otherwise the namespace the default path writes: `local` (Rule 0), or the actor's id for
+     an episodic memory (Rev 6).
+   - `read_set`: the namespaces the call's token will read, computed before the check by the same
+     code that mints them: the named namespace alone (Rule 3); for a declared verb, the named
+     namespace and the default read set (the qualification above); with no namespace named, `local`,
+     the actor's own id and `visible_namespaces` (Rule 3b); for a nested dispatch, the outer token's
+     set.
+   - `declared_default_read`: whether the verb is declared under the qualification above.
+
+   The `namespace` field keeps its meaning (Rule 9 point 1). Computing `read_set` reads no record.
+
+   Some calls store rows somewhere other than a namespace this value names, or name a record of
+   another namespace without writing it:
+
+   - `comm.send` and `comm.reply` store the outbound and the inbound copy in the caller's token
+     namespace, the named one or `local`; the recipient is a property of the stored row, not its
+     namespace. The `write_namespace` of a send is therefore the sender's. Delivery to the actor
+     whose id is `N` is not a write of `N`, and a binding on `N` never refuses mail to that actor.
+     It follows that mail to that actor is stored in its senders' namespaces, outside `N`, and a
+     binding on `N` does not keep that mail from other readers of those namespaces.
+   - `brain.feedback` and `brain.auto_feedback` store their event in the caller's token namespace
+     and name the judged record by id. Feedback on a record of `N` is not a write of `N`.
+   - A scheduled action is checked when it is created, as a write of the namespace its event is
+     stored in, and again each time it fires: the action is dispatched as its creator with that
+     namespace injected as the named namespace, and a reminder is delivered on the default path
+     with `local` as its namespace. Each firing is a dispatched call with its own three fields, so
+     a binding added after the action was created refuses it when it fires.
+   - A write by id, for example an update, delete or restore of a record, an edge update or delete,
+     or an entity merge, resolves the record after the check and writes it in the record's stored
+     namespace. Its `write_namespace` is the named or default namespace, never the record's; point
+     5 says what follows.
+
+3. **What a binding refuses.** For a bound namespace `N`, a request is a read of `N` when `N` is in
+   its `read_set`, and a write of `N` when `N` is its `write_namespace`. A read by an actor not in
+   `N`'s `read` list, or a write by an actor not in its `write` list, is refused as
+   `namespace_not_bound`, naming the actor, `N` and the access (read or write). Nothing is read and
+   nothing is written, and the refusal is recorded as any gate denial is. A refused read is never
+   answered by dropping `N` from the read set: the call is refused whole.
+
+4. **Where it is checked.** Every gate check carries the three fields, so the binding applies on
+   every path that consults the gate: a dispatched call, each nested dispatch (which carries and
+   is checked against the set it will read), and a token minted programmatically, where the primary
+   namespace is checked as a write and a read and each extra visible namespace as a read. In addition,
+   startup refuses a configuration whose `[actor] visible_namespaces`, or whose actor id, puts a
+   bound namespace into the default read set of an actor not in that namespace's `read` list,
+   naming the actor, the namespace and the access. A read set that arrives with a request (a
+   daemon frame or an embedding host's identity) is checked per call.
+
+5. **By-ID resolution is unchanged.** Rule 9 stands as written, points 1, 3 and 6 included: an
+   id argument resolves with no namespace predicate and the request carries no resolved target. A
+   binding therefore does not cover two things, and point 6 measures both:
+
+   - Writes by id. An update, delete, restore or supersede of a record in `N`, named by its id with
+     no namespace named, is admitted for any enrolled actor, whatever `N`'s `write` list says. The
+     handler resolves the record and writes in its stored namespace after the check
+     (`operations/edge_query.rs` `update_edge` and `delete_edge`, `operations/delete_restore.rs`),
+     and the check sees only the call's `write_namespace`.
+   - Reads by id. A read through an id argument, `get` among them, is likewise admitted for any
+     enrolled actor, whatever `N`'s `read` list says.
+
+   Records a call returns without the caller naming them are a multi-record read, not a by-ID
+   one. `neighbors` and `traverse` return the edges and neighbour records in the caller's read
+   scope, as point 2 of the accepted qualification on `neighbors` and `traverse` decides, so an
+   actor outside `N`'s `read` list, whose read set cannot hold `N` (point 3), receives no record of
+   `N` from them. The implementation today returns more: a neighbour reached through an edge in
+   the read scope is returned whatever its own namespace, and a note neighbour outside the scope
+   carries its name and kind, and under `projection="full"` its content (#7285). `get` on an edge
+   also lists the notes that annotate it, and that list is a multi-record read as well: the
+   `annotates` edges of a record named by id are listed with no namespace predicate, and each note
+   is returned with its content whatever its namespace. That departs from Rule 3b (#7286). Until
+   both are fixed, the observe rows of point 6 show how often they happen.
+
+6. **Observe mode.** With `namespace_binding_mode = "observe"` the gate admits every request a
+   binding would refuse, and the dispatch audit row of that request carries `would_refuse` with the
+   actor, the namespace and the access. At startup a configuration point 4 would refuse is reported
+   in the boot disclosure and the daemon starts. In observe mode only, the dispatch audit row also
+   carries one `would_refuse_by_id` entry for each record in a bound namespace that the call wrote
+   by id while the actor is not in that namespace's `write` list (access write), and for each
+   record in a bound namespace that the call returned while the actor is not in its `read` list
+   (access read), whether the record was named by an id argument or reached by traversal. Each
+   entry names the actor, the namespace, the access and the record id, and the parameter when the
+   record was named by one. The namespaces are read from the handler's result after the call, and
+   none of these calls is refused, in either mode (point 5). An id can reach a caller with no prior read of its record, since an
+   edge is stamped `local` whatever its endpoints (Rule 3a), and these rows measure how often that
+   happens. `enforce` refuses as points 3 and 4 say. Observe mode exists so an operator can read
+   which actors reach a namespace before refusing any of them, and write the binding rows from
+   those audit rows.
+
+**Arms.** Each must-refuse arm has a control that passes on the same fixture.
+
+- (i) Named read. An actor outside `N`'s `read` list calls `list(namespace=N)`: refused
+  `namespace_not_bound`, naming the actor, `N` and read. Control: an actor in the list gets `N`'s rows.
+- (ii) Configured default set. A configuration whose `[actor] id` is outside `N`'s `read` list and
+  whose `visible_namespaces` lists `N` fails startup, naming the actor, `N` and read. Control: the
+  same list under an actor in `N`'s `read` list starts.
+- (iii) Default set from a request. A request identity outside the list that carries `N` in its
+  visible set is refused per call. Controls: the same request under an actor in the list passes, and
+  the same identity without `N` passes and reads `local`.
+- (iv) Named write. An actor outside `N`'s `write` list calls `create(namespace=N)`: refused, and the
+  count of rows in `N` is the same before and after. Control: an actor in the list writes one row.
+- (v) Default write. With `N` equal to actor A's id and A outside `N`'s `write` list, A's episodic
+  `memory.remember` is refused naming `N` and write. Control: A's semantic `memory.remember`, which
+  writes `local`, passes.
+- (vi) Write without read. An actor in `write` and not in `read` writes `N` and is refused a read
+  of `N`.
+- (vii) Nested dispatch. A declared verb called with `namespace=X` by an actor outside `N`'s `read`
+  list, with `N` in its default set, is refused, and so is the nested dispatch it makes; the
+  nested request's `read_set` equals the outer token's set. Control: the same calls by an actor in
+  the list pass.
+- (viii) Programmatic mint. `authorize_with_visibility` with `N` as an extra visible namespace, for
+  an actor outside the list, refuses naming `N`. Control: an actor in the list mints the token.
+- (ix) By ID. An actor outside the list calls `get` with the id of a record in `N` and receives the
+  record. This arm pins point 5; it is not a refusal.
+- (x) No bindings. With no `namespace_bindings`, the fingerprint equals today's and every request of
+  arms (i) to (viii) is admitted for every actor.
+- (xi) Configuration. Startup fails for a row naming `local`, a duplicate row, an unknown key,
+  bindings without a mode, and a mode without bindings. The unattributed caller is refused a read
+  and a write of `N` when `grant_unattributed` admits it.
+- (xii) Observe. Under `observe`, the requests of arms (i), (iii), (iv) and (v) are admitted, and
+  each writes one audit row whose `would_refuse` names the actor, `N` and the access; the
+  configuration of arm (ii) starts and is named in the boot disclosure. Control: the same requests
+  by actors in the lists write no `would_refuse`, and under `enforce` the same requests are refused.
+- (xiii) Observe by ID. Under `observe`, an actor outside `N`'s `read` list calls `get` with the id
+  of a record in `N`, found through an edge in `local`: the record is returned and the audit row
+  carries `would_refuse_by_id` naming the actor, `N` and the parameter. Controls: the same call by
+  an actor in the list writes none, and under `enforce` the same call returns the record and writes
+  none.
+- (xiv) Mail to a bound actor. With `N` equal to actor B's id, an actor A outside `N`'s `write` and
+  `read` lists sends to B under `enforce`: the send succeeds, both copies are stored in A's token
+  namespace and none in `N`, and B's `comm.inbox` lists the message. Control: an actor in `N`'s
+  `write` list sends the same message with the same outcome.
+- (xv) Write by id. An actor outside `N`'s `write` list updates a record in `N` by its id with no
+  namespace named: the update is applied under `enforce` and under `observe`, and under `observe`
+  the audit row carries `would_refuse_by_id` naming the actor, `N`, write and the parameter.
+  Controls: the same call by an actor in the list writes none, and under `enforce` writes none.
+- (xvi) Returned by traversal. A note and an entity in `N` are each joined by an edge in `local` to
+  a record in `local`. An actor outside `N`'s `read` list calls `neighbors` on the `local` record
+  in each projection: neither record of `N` is among the hits, under `enforce` and under
+  `observe`. Controls: a `local` neighbour of the same record is among the hits, and the same
+  call by an actor in `N`'s `read` list returns both records of `N`. This arm fails today (#7285)
+  and passes when that fix lands.
+- (xvii) Scheduled action. An actor outside `N`'s `write` list schedules an action with
+  `namespace=N`: refused when it is created. An action scheduled in `N` by an actor in the list
+  before a binding leaving that actor out is configured is refused when it fires. Control: an
+  action scheduled and fired by an actor in the list runs.
+
+**Alternatives considered.**
+
+- Bindings as records in the store. Rejected: an enrolled actor could write itself a binding through
+  the store it is bound out of, and the store-held grants of ADR-143 are where such records belong
+  when they ship.
+- Filter a bound namespace out of a read set instead of refusing. Rejected: the caller gets an
+  answer shaped like an empty namespace and cannot tell it was refused.
+- Resolve every id argument before the check and carry its namespace on the request. Rejected for
+  this qualification: it amends Rule 9 points 1, 3 and 6 to close a reach that a binding which is
+  not a boundary does not need to close.
+
+**Consequences.** An operator can keep enrolled actors from naming or inheriting a namespace by
+accident, and can measure who does before refusing anyone. The three request fields become part of
+the gate's policy-input contract and are documented with it. `docs/configuration.md`'s statement
+that no `[gate]` key names a namespace changes with the code that implements this.
+
+**Refs.** ADR-018, ADR-129, ADR-143.
 
 ---
 
@@ -604,7 +828,11 @@ input. It never silently becomes the storage namespace and never gates by-ID acc
 Config-layer realization: the `[actor] id` config key is attribution only and does not set
 `default_namespace`. `runtime_config_from_khive_config` preserves whatever the caller resolved
 into the base config (an explicit `--namespace` / `KHIVE_NAMESPACE`, else `local`), regardless
-of which actor is configured. Threading actor identity onto write records is deferred to
+of which actor is configured. That resolved value becomes the registry's `default_namespace`,
+which reaches the gate as policy context only: a write that names no namespace still stores in
+`local`, as the dispatch boundary paragraph under Rule 3 states, so a deployment configured with
+another namespace writes there only through an explicit `namespace=` parameter. Threading actor
+identity onto write records is deferred to
 ADR-053; until that lands, `[actor] id` is inert at the storage layer. This is the
 distinction Rule 0 turns on: a caller may target a named namespace per request, but the actor a
 deployment is configured as must not route storage on its own.

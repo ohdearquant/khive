@@ -392,10 +392,12 @@ impl KgPack {
     /// Annotating notes for an edge (#803): the `annotates` convention only
     /// writes a note→edge graph edge — `get(edge_id)` previously returned the
     /// bare edge without hydrating the annotating notes' bodies in its
-    /// response. Discovery follows the namespace-agnostic
-    /// by-ID contract rather than the visible-set neighbor contract, then
-    /// hydrates the full note bodies, since a neighbor hit alone carries only
-    /// a name/kind summary, not the annotation content.
+    /// response. The edge is the record the caller named; the annotating notes
+    /// are records it did not name, so they are a multi-record read and only
+    /// notes in the caller's read scope are listed (ADR-007 Rule 3b), as
+    /// message annotations are filtered by the mailbox view. The full note
+    /// bodies are hydrated, since a neighbor hit alone carries only a name/kind
+    /// summary, not the annotation content.
     async fn fetch_edge_annotations(
         &self,
         token: &NamespaceToken,
@@ -430,11 +432,15 @@ impl KgPack {
             }
         }
 
+        let visible = token.visible_namespaces();
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
             let Some(note) = note_map.get(&hit.node_id) else {
                 continue;
             };
+            if !visible.iter().any(|ns| ns.as_str() == note.namespace) {
+                continue;
+            }
             if !mailbox.permits_message_note(token, note) {
                 continue;
             }
@@ -856,3 +862,7 @@ fn event_column_error(row: &SqlRow, name: &str) -> RuntimeError {
 #[cfg(test)]
 #[path = "get_column_tests.rs"]
 mod column_tests;
+
+#[cfg(test)]
+#[path = "get_annotation_scope_tests.rs"]
+mod annotation_scope_tests;

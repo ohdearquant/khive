@@ -17,6 +17,10 @@ use super::params::{self, Args};
 use super::views::{field_reply, nearest};
 use super::Ctx;
 
+#[path = "write_item_selector.rs"]
+mod item_selectors;
+#[path = "write_proposed_field.rs"]
+mod proposed;
 #[path = "write_sections.rs"]
 mod sections;
 use crate::store::{
@@ -70,7 +74,7 @@ where
 {
     let mut last = String::new();
     for _ in 0..WRITE_ATTEMPTS {
-        let graph = Graph::load(ctx.runtime, ctx.token).await?;
+        let graph = Graph::load_written(ctx.runtime, ctx.token).await?;
         let result = attempt(graph).await;
         match result.as_ref().err().and_then(lost_on) {
             Some(what) => last = what,
@@ -886,11 +890,7 @@ fn is_minted(document_type: &Entity) -> bool {
 }
 
 fn item_key(form_key: &str, spec: &ItemSpec) -> String {
-    format!(
-        "{form_key}/item:{}:{}",
-        scalar(&spec.order).unwrap_or_default(),
-        normalize(&spec.label)
-    )
+    item_selectors::key(form_key, &spec.order, &spec.label)
 }
 
 fn item_props(spec: &ItemSpec, form_key: &str) -> Map<String, Value> {
@@ -1684,7 +1684,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     // Each printed line that asks for a field: its folded subject, its field
     // and its folded state, for the constraints below.
     let mut printed: Vec<(Option<String>, Uuid, Option<String>)> = Vec::new();
-    let mut items_by_label: HashMap<String, Vec<Uuid>> = HashMap::new();
+    let mut items = item_selectors::Items::default();
     let mut pending_links = Vec::new();
     let mut item_replies = Vec::new();
     for item in params::list(doc, "items")? {
@@ -1819,23 +1819,11 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         if let Some(target) = params::opt_text(obj, "links_to")? {
             pending_links.push((id, spec.label.clone(), target));
         }
-        items_by_label
-            .entry(normalize(&spec.label))
-            .or_default()
-            .push(id);
+        items.insert(item_key(&key, &spec), &spec.label, id);
         item_replies.push(json!({"id": id.to_string(), "label": spec.label, "field": bound}));
     }
-    let unique_item = |label: &str| -> Result<Uuid, RuntimeError> {
-        match items_by_label.get(&normalize(label)).map(Vec::as_slice) {
-            Some([one]) => Ok(*one),
-            Some([_, _, ..]) => Err(invalid(format!(
-                "more than one item on {key} is labelled \"{label}\""
-            ))),
-            _ => Err(invalid(format!("no item on {key} is labelled \"{label}\""))),
-        }
-    };
     for (source, source_label, target) in pending_links {
-        let target = unique_item(&target).map_err(|e| {
+        let target = items.label(&key, &target).map_err(|e| {
             invalid(format!(
                 "item \"{source_label}\" links to a missing item: {e}"
             ))
@@ -1949,8 +1937,8 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
                         "rule \"{text}\" names section \"{section}\", which the document does not list"
                     ))
                 })?
-            } else if let Some(item) = params::opt_text(conclusion, "item")? {
-                unique_item(&item)?
+            } else if let Some(item) = conclusion.get("item").filter(|value| !value.is_null()) {
+                items.select(&key, item)?
             } else if let Some(subject) = params::opt_text(conclusion, "subject")? {
                 *subject_ids.get(&normalize(&subject)).ok_or_else(|| {
                     invalid(format!(
@@ -2052,7 +2040,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     {
         Ok(committed) => committed,
         Err(failure) if failure.tracked_key_held => {
-            let latest = Graph::load(ctx.runtime, ctx.token).await?;
+            let latest = Graph::load_written(ctx.runtime, ctx.token).await?;
             if let Some(winner) = latest.form_by_key(&key).filter(|form| {
                 prop_text(form, "form_id").as_deref() == Some(form_id.as_str())
                     && prop_text(form, "revision").as_deref() == Some(revision.as_str())
@@ -2380,6 +2368,7 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
         refuse_known_as(&proposed)?;
         refuse_narrows(&proposed)?;
         refuse_roles(&proposed)?;
+        properties.insert("proposed_field".to_owned(), proposed::capture(&proposed));
         let owners = graph.owners(&proposed.name, None);
         if !owners.is_empty() {
             properties.insert("matched_field_wording".to_owned(), json!(proposed.name));
@@ -2424,6 +2413,7 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
         reply["field"] = json!({"id": field.id.to_string(), "name": field.name});
         reply["alias_added"] = json!(added);
     } else if let Some((mut proposed, owners)) = proposed_field {
+        reply["proposed_field"] = proposed::capture(&proposed);
         if !owners.is_empty() {
             reply["status"] = json!("match");
             reply["proposed"] = json!(proposed.name);
@@ -2555,6 +2545,20 @@ async fn same_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             id,
             &values,
             &mut warnings,
+        )?;
+        decision_note(
+            &mut writes,
+            &format!(
+                "The item \"{item_label}\" on {form} means the new field \"{}\".",
+                proposed.name
+            ),
+            map([
+                ("verb", json!("forms.same")),
+                ("field", json!(proposed.name)),
+                ("wording", json!(item_label)),
+                ("form", json!(form)),
+            ]),
+            id,
         )?;
         reply["field"] = json!({"id": id.to_string(), "name": proposed.name});
         reply["aliases"] = json!(alias_list(&proposed.name, &proposed.aliases));
@@ -2827,6 +2831,7 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
         let mut properties = params::object(node, "properties")?
             .cloned()
             .unwrap_or_default();
+        proposed::validate_replay(&entity_type, &properties)?;
         if entity_type == FORM {
             if let Some(pending) = properties.get("relations_pending") {
                 check_replay_pending(key.trim(), pending)?;

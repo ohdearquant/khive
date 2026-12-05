@@ -222,11 +222,13 @@ async fn test_hidden_incoming_edges_use_stored_edge_namespace() {
     ).await;
     let returned = hidden_incoming_neighbors(&registry, visible_edge_anchor, "in", None, true).await;
     let incoming = returned["neighbors"].as_array().expect("visible legacy edge anchor object");
-    assert_eq!(incoming.len(), 1, "visible_stored_edge_adjacency_baseline");
-    assert!(incoming[0].to_string().contains(&visible_edge.to_string()),
-        "visible stored legacy edge ID is returned");
-    assert!(incoming[0].to_string().contains(&hidden_source.to_string()),
-        "visible stored legacy edge source is already returned by the ordinary read");
+    // A neighbor outside the read scope is not returned, whatever the edge's
+    // namespace (ADR-007, neighbors qualification, point 2).
+    assert!(incoming.is_empty(), "hidden_source_is_screened_from_adjacency");
+    assert!(!returned.to_string().contains(&visible_edge.to_string()),
+        "edge to a hidden source is not returned");
+    assert!(!returned.to_string().contains(&hidden_source.to_string()),
+        "hidden source ID is not returned");
     assert_eq!(returned["hidden_incoming_edges"], json!({
         "total": 0, "by_relation": {"supersedes": 0, "supports": 0},
     }), "hidden_source_visible_stored_edge_has_zero_count");

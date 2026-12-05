@@ -360,6 +360,9 @@ pub struct KhiveRuntime {
     background_root: Option<crate::resource_admission::BackgroundRoot>,
     config: RuntimeConfig,
     pub(crate) code_map_registry: Arc<crate::CodeMapRegistry>,
+    /// The projects this server serves (ADR-226), set once at boot and shared
+    /// by every clone and view of the runtime.
+    project_serving: Arc<std::sync::OnceLock<Arc<crate::ProjectServing>>>,
     outbound_email_policy: std::sync::Arc<crate::OutboundEmailPolicy>,
     /// All SQLite backends declared by the host process, including those
     /// assigned to other packs. The code pack fences these from ingest.
@@ -513,6 +516,24 @@ impl KhiveRuntime {
     /// Return the code maps accepted from the configuration used to construct this runtime.
     pub fn code_map_registry(&self) -> &crate::CodeMapRegistry {
         self.code_map_registry.as_ref()
+    }
+
+    /// Record the projects this server serves (ADR-226). The server sets
+    /// them once at boot; a second call is refused and the first record
+    /// stays. Every clone and view of this runtime reads the same record.
+    pub fn set_project_serving(&self, serving: Arc<crate::ProjectServing>) -> RuntimeResult<()> {
+        self.project_serving.set(serving).map_err(|_| {
+            RuntimeError::Internal(
+                "the projects this server serves are already recorded on this runtime; they are \
+                 set once at boot"
+                    .into(),
+            )
+        })
+    }
+
+    /// The projects this server serves, once the server has recorded them.
+    pub fn project_serving(&self) -> Option<&Arc<crate::ProjectServing>> {
+        self.project_serving.get()
     }
 
     /// Create a new runtime with the given config.
@@ -908,6 +929,7 @@ impl KhiveRuntime {
             background_root: Some(background),
             config,
             code_map_registry,
+            project_serving: Default::default(),
             outbound_email_policy: Default::default(),
             declared_backend_db_paths: Vec::new().into(),
             diagnostic_backends: Vec::new().into(),
@@ -1018,6 +1040,14 @@ impl KhiveRuntime {
         self
     }
 
+    /// Share the main runtime's record of the projects this server serves,
+    /// so a pack bound to this runtime reads what the server records on the
+    /// main runtime, whenever it records it.
+    pub fn with_project_serving_from(mut self, main: &KhiveRuntime) -> Self {
+        self.project_serving = Arc::clone(&main.project_serving);
+        self
+    }
+
     /// Return a runtime handle bound to the main (shared-graph) backend.
     ///
     /// When `self` is already the main runtime (`core_backend` is `None`),
@@ -1103,6 +1133,7 @@ impl KhiveRuntime {
                     background_root: self.background_root.clone(),
                     config: core_config,
                     code_map_registry: self.code_map_registry.clone(),
+                    project_serving: self.project_serving.clone(),
                     outbound_email_policy: self.outbound_email_policy.clone(),
                     declared_backend_db_paths: self.declared_backend_db_paths.clone(),
                     diagnostic_backends: self.diagnostic_backends.clone(),

@@ -165,18 +165,47 @@ impl OperationPack {
             parents.insert(field.clone(), chain);
         }
 
-        // Which slot each subject of each form revision read fills.
-        let revisions: BTreeSet<(String, String)> = stated
+        // Consult the current revision of every candidate form, even when that revision
+        // dropped the sought line. Choosing the newest *stating* line would resurrect it.
+        // Reuse forms.subjects' stored-creation-time selector and its exact subject reply.
+        let forms: BTreeSet<String> = stated
             .values()
             .flatten()
-            .filter_map(|row| {
-                Some((
-                    row["form"].as_str()?.to_owned(),
-                    row["revision"].as_str()?.to_owned(),
-                ))
-            })
+            .filter_map(|row| row["form"].as_str().map(str::to_owned))
             .collect();
-        let terms = if revisions.is_empty() {
+        let mut current = BTreeMap::new();
+        for form in forms {
+            let declared = forms_read(
+                registry,
+                token,
+                "forms.subjects",
+                json!({ "form": form, "namespace": forms_namespace }),
+            )
+            .await?;
+            if declared["form"]["form_id"].as_str() != Some(form.as_str())
+                || !declared["form"]
+                    .get("revision")
+                    .is_some_and(|revision| revision.is_string() || revision.is_null())
+                || !declared["subjects"].is_array()
+            {
+                return Err(RuntimeError::Internal(format!(
+                    "forms.subjects returned a malformed current revision for {form} in {forms_namespace}"
+                )));
+            }
+            current.insert(form, declared);
+        }
+        for lines in stated.values_mut() {
+            lines.retain(|row| {
+                row["form"]
+                    .as_str()
+                    .and_then(|form| current.get(form))
+                    .is_some_and(|declared| row.get("revision") == declared["form"].get("revision"))
+            });
+        }
+
+        // Which slot each subject of each current form revision fills. Keep every lookup
+        // in form_revisions, including a current revision that contributes no place.
+        let terms = if current.is_empty() {
             Terms::default()
         } else {
             Terms::from_reply(
@@ -190,16 +219,8 @@ impl OperationPack {
             )
         };
         let mut decisions: HashMap<String, Vec<Decision>> = HashMap::new();
-        let mut slot_of: HashMap<(String, String), HashMap<String, Option<String>>> =
-            HashMap::new();
-        for (form, revision) in &revisions {
-            let declared = forms_read(
-                registry,
-                token,
-                "forms.subjects",
-                json!({ "form": form, "revision": revision, "namespace": forms_namespace }),
-            )
-            .await?;
+        let mut slot_of: HashMap<String, HashMap<String, Option<String>>> = HashMap::new();
+        for (form, declared) in &current {
             let subjects: Vec<Subject> = declared["subjects"]
                 .as_array()
                 .into_iter()
@@ -228,7 +249,7 @@ impl OperationPack {
                     ))
                 })
                 .collect();
-            slot_of.insert((form.clone(), revision.clone()), slots);
+            slot_of.insert(form.clone(), slots);
         }
 
         // A line answers a requirement about the operation whoever it is about, and a
@@ -237,15 +258,12 @@ impl OperationPack {
             let Some(slot) = slot else {
                 return true;
             };
-            let (Some(form), Some(revision), Some(subject)) = (
-                row["form"].as_str(),
-                row["revision"].as_str(),
-                row["subject"].as_str(),
-            ) else {
+            let (Some(form), Some(subject)) = (row["form"].as_str(), row["subject"].as_str())
+            else {
                 return false;
             };
             slot_of
-                .get(&(form.to_owned(), revision.to_owned()))
+                .get(form)
                 .and_then(|slots| slots.get(&fold(subject)))
                 .is_some_and(|filled| filled.as_deref() == Some(slot.as_str()))
         };
@@ -310,9 +328,9 @@ impl OperationPack {
                 },
             );
         }
-        let read = revisions
+        let read = current
             .into_iter()
-            .map(|(form, revision)| json!({"form": form, "revision": revision}))
+            .map(|(form, declared)| json!({"form": form, "revision": declared["form"]["revision"]}))
             .collect();
         Ok((places, order_view, read))
     }
