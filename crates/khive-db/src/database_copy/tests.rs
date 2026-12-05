@@ -14,7 +14,7 @@ use super::destination::sidecar;
 use super::HOLDER_LABEL;
 
 type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
-type ConnectionHook = Arc<dyn Fn(&Connection) + Send + Sync>;
+type ConnectionHook = Arc<dyn Fn(&mut Connection) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(super) struct Hooks {
@@ -31,7 +31,7 @@ impl Hooks {
             hook(path);
         }
     }
-    pub(super) fn after_open(&self, conn: &Connection) {
+    pub(super) fn after_open(&self, conn: &mut Connection) {
         if let Some(hook) = &self.after_open {
             hook(conn);
         }

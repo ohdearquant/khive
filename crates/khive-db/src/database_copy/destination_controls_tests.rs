@@ -112,10 +112,19 @@ async fn destination_parameters_preserve_native_non_utf8_bytes() {
         .directory
         .path()
         .join(std::ffi::OsString::from_vec(b"copy-\xff.db".to_vec()));
-    let result = fixture
-        .copy(output.clone(), Hooks::default())
-        .await
-        .unwrap();
+    // Production copy connections have no authorizer. Test builds register a delegating
+    // authorizer on every opened connection, and rusqlite panics when SQLite passes it the
+    // non-UTF-8 `VACUUM INTO` target, so clear it to exercise the production path.
+    let hooks = Hooks {
+        after_open: Some(Arc::new(|conn: &mut Connection| {
+            conn.authorizer(
+                None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+            )
+            .unwrap();
+        })),
+        ..Default::default()
+    };
+    let result = fixture.copy(output.clone(), hooks).await.unwrap();
     assert_eq!(result.destination, output.canonicalize().unwrap());
     assert_valid_copy(&output);
 }

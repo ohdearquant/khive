@@ -72,7 +72,7 @@ pub(super) fn copy(
             conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(driver)?;
             #[cfg(test)]
-            hooks.after_open(&conn);
+            hooks.after_open(&mut conn);
             let synchronous: i64 = conn
                 .pragma_query_value(None, "synchronous", |row| row.get(0))
                 .map_err(driver)?;
