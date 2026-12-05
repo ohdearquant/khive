@@ -2535,8 +2535,9 @@ is its own change (#7296), covering `git.pr_open`, `git.pr_edit`, `git.issue_ope
 One POST goes to the configured repository's issues endpoint. The reply is `{repo, slug, number,
 url, state: "open", receipt_id}`, and the receipt keeps the same identity. Success is verified: a
 positive number, a URL bound to the configured repository and that number, the open state, a
-returned title and body equal to those sent, the verified author account and no pull request
-marker. A normalized or unrelated object is not accepted as success.
+returned title and body equal to those sent (the platform answers an empty body as null, read as
+empty, as for `git.pr_edit`), the verified author account and no pull request marker. A normalized
+or unrelated object is not accepted as success.
 
 A definite platform rejection is `not_committed` under the existing remote refusal classes. A
 timeout, a lost response or an invalid one after a POST that may have taken effect is `unknown`.
@@ -2567,9 +2568,10 @@ alone. Omitting it gives the old reply exactly. A given selector is non-empty, a
 bytes and free of NUL, and the reply echoes it in a member of the same name. A null, a wrong type
 or the other verb's selector refuses `invalid_params` before the network. `label` is one literal
 label; a comma refuses, because the platform reads a comma as several labels. `head` is one branch
-name in the configured repository, checked by the existing branch name validator; an owner or URL
-form from the caller refuses. The platform's head filter is built from the verified repository
-owner and that branch, each percent-encoded.
+name in the configured repository, checked by the existing branch name validator, whose ASCII
+character set and 255-byte limit are the tighter bounds for `head`; an owner or URL form from the
+caller refuses. The platform's head filter is built from the verified repository owner and that
+branch, each percent-encoded.
 
 The selector is applied at the platform, before the existing pagination, newest created first.
 Amendment 31's `limit` (1 to 1000, default 100), its bounds on raw entries read and peeked, and
@@ -2613,9 +2615,10 @@ rate-limit reporting stand.
 
 ### Acceptance
 
-202. A literal branch with Unicode and a slash, and an encoded label, select the right rows. A
-     comma, and an owner put into `head`, refuse. Matches beyond one page, issue pages mixed with
-     pull requests, and Amendment 31's exact bound and peek controls hold.
+202. A literal branch with a slash, and an encoded label with Unicode, select the right rows. A
+     comma, an owner put into `head`, and a `head` the branch name validator refuses (one with a
+     non-ASCII character, one of 256 bytes) refuse. Matches beyond one page, issue pages mixed
+     with pull requests, and Amendment 31's exact bound and peek controls hold.
 203. An issue target is accepted and a pull request target refused for both writes. The opener may
      close, another actor is refused, and the `others` policy row admits it. An issue already
      closed is not written.
