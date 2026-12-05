@@ -79,7 +79,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     },
     HandlerDef {
         name: "operation.open",
-        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings here (kind_not_available): operation.record binds them, each naming its role. bind, frontier and check refuse such an operation until they read operations with no type. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The reply gives opened_at, that time or else the time of the call, and recorded_at, the time the store wrote the operation. The type must be published in another namespace, one the call reads, and an operation with no type is not opened in a namespace that publishes any operation definition; either is refused as instance_in_type_namespace and nothing is written. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
+        description: "Open an operation in the caller's namespace: of a published type, pinned to one type version, with any slot bindings known now, or with no type. An operation opened with no type takes no bindings here (kind_not_available): operation.record binds them, each naming its role. bind, frontier and check refuse such an operation until they read operations with no type. goals names terms of the goal list of the namespace the operation is written in (operation.define, goal_list), each recorded on the operation as a goal; a term not in that list, or any goal where that namespace publishes no goal list, is refused as unknown_goal and nothing is written. observed_at states when the operation was opened and applies to every binding and goal given with it. The reply gives opened_at, that time or else the time of the call, and recorded_at, the time the store wrote the operation. The type must be published in another namespace, one the call reads, and no operation, typed or not, is opened in a namespace that publishes any operation definition; either is refused as instance_in_type_namespace and nothing is written. The call reads the namespaces the caller reads with no namespace named (reads_default_set), and a call that names a namespace reads that one beside them and writes only there. Example: operation.define with namespace filing-types publishes joint-filing; operation.open with type joint-filing and namespace office-2, from an actor whose visible namespaces include filing-types, opens it in office-2, and with no namespace named in that actor's default namespace. A type published under the id in more than one namespace the call reads is refused as ambiguous_type, naming them; name one as type_namespace. A type_namespace the call does not read is refused as type_namespace_not_visible, and a type found in none of the namespaces the call reads as type_not_found, naming the namespaces searched.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -179,7 +179,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     },
     HandlerDef {
         name: "operation.import_records",
-        description: "Write a records document that operation.export_records returned into the namespace the call writes, in one unit, and return the ids of the operations written in document order, with the count of records. Records are not checked again against the pinned type, and nothing is stamped again: the operations and records keep the document's opened_by, recorded_by and times, so a read as of any time gives the answer it gave in the store the document came from. The call's audit event names the importing actor. Each refusal writes nothing: an unknown format, a key the format does not have, or an operation given twice (invalid_document); an operation id the store holds (operation_present); a pinned type that no namespace the call reads publishes as an operation type (definition_missing), or publishes under another digest (definition_mismatch); a pinned type published in the namespace the call writes, or an operation with no type while that namespace publishes any operation definition (instance_in_type_namespace); a parent that is neither earlier in the document nor an operation of the namespace written (unknown_parent); a record whose sequences do not run 1, 2, 3 and so on, whose caller key an earlier record of its operation holds, whose kind is not its payload's, whose supersedes_sequence is not lower than its own, whose payload_digest is not one operation.record computes from its payload, or whose payload_digest is the one over no stated observed time while its observed_at_us is not its recorded_at_us (record_integrity, naming the operation and record). operation.record digests an item as submitted, with the observed time the item states or with none, and stores the time of the call when it states none; so the digest is accepted over the observed time the record carries or over none, and over the payload without its steps when the payload carries placed, an act given by act type keeping the steps it was placed on beside the digest of the item as submitted. A document over 10000 operations, 10000 records or 4194304 bytes of payload is refused as import_too_large: operations and records are counted before any record is read, and payload as records are read, before the digest of each. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set), where it finds the pinned types.",
+        description: "Write a records document that operation.export_records returned into the namespace the call writes, in one unit, and return the ids of the operations written in document order, with the count of records. Records are not checked again against the pinned type, and nothing is stamped again: the operations and records keep the document's opened_by, recorded_by and times, so a read as of any time gives the answer it gave in the store the document came from. The call's audit event names the importing actor. Each refusal writes nothing: an unknown format, a key the format does not have, or an operation given twice (invalid_document); an operation id the store holds (operation_present); a pinned type that no namespace the call reads publishes as an operation type (definition_missing), or publishes under another digest (definition_mismatch); a pinned type published in the namespace the call writes, or any operation, typed or not, while that namespace publishes any operation definition (instance_in_type_namespace); a parent that is neither earlier in the document nor an operation of the namespace written (unknown_parent); a record whose sequences do not run 1, 2, 3 and so on, whose caller key an earlier record of its operation holds, whose kind is not its payload's, whose supersedes_sequence is not lower than its own, whose payload_digest is not one operation.record computes from its payload, or whose payload_digest is the one over no stated observed time while its observed_at_us is not its recorded_at_us (record_integrity, naming the operation and record). operation.record digests an item as submitted, with the observed time the item states or with none, and stores the time of the call when it states none; so the digest is accepted over the observed time the record carries or over none, and over the payload without its steps when the payload carries placed, an act given by act type keeping the steps it was placed on beside the digest of the item as submitted. A document over 10000 operations, 10000 records or 4194304 bytes of payload is refused as import_too_large: operations and records are counted before any record is read, and payload as records are read, before the digest of each. A call that names a namespace writes only there and reads the namespaces the caller reads with no namespace named beside it (reads_default_set), where it finds the pinned types.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
@@ -876,23 +876,27 @@ impl OperationPack {
             None => None,
         };
         let mut reader = self.runtime.sql().reader().await?;
-        // A typed open in the namespace holding its type is refused in pin_type; an open with
-        // no type is refused in any namespace that publishes a definition (ADR-222 A15.1).
-        if pinned.is_none()
-            && reader
-                .query_row(stmt(
-                    include_str!("../sql/definition-any.sql"),
-                    vec![text(&namespace)],
-                ))
-                .await?
-                .is_some()
+        // A typed open in the namespace holding its type is refused in pin_type. Any other open
+        // is refused in a namespace that publishes a definition, typed or not: a namespace that
+        // publishes types holds no operation (ADR-222 A15.1, Amendment 17).
+        if reader
+            .query_row(stmt(
+                include_str!("../sql/definition-any.sql"),
+                vec![text(&namespace)],
+            ))
+            .await?
+            .is_some()
         {
-            return Err(params.refused(Refusal::new(
-                "instance_in_type_namespace",
-                format!(
+            let message = match &pinned {
+                None => format!(
                     "{namespace} publishes operation definitions; open an operation with no type in another namespace"
                 ),
-            )));
+                Some(pinned) => format!(
+                    "{namespace} publishes operation definitions, and a namespace that publishes types holds no operation; open this operation of {} from {} in a namespace that publishes no types",
+                    pinned.id, pinned.namespace
+                ),
+            };
+            return Err(params.refused(Refusal::new("instance_in_type_namespace", message)));
         }
         if let Some(parent) = &parent {
             let held = reader
