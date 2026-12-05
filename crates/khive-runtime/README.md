@@ -126,6 +126,23 @@ let result = registry
     .await?;
 ```
 
+## Refusal audit provenance
+
+Failed handler dispatches retain their existing `error_class`. When the typed error
+establishes the refusing policy, the same audit payload also carries `policy.name`:
+`secret_gate`, `remote_namespace_read_only`, `compound_write_budget`,
+`storage_capacity_floor`, or `stream_member_immutable`. These identifiers survive
+the runtime's error-evidence and storage-write wrappers; they contain no rejected
+value, masked excerpt, namespace, volume path, or denial sentence. No `policy.rule`
+is emitted: the current public secret-match detector field accepts arbitrary text
+and does not establish a validated rule identifier.
+
+Generic handler permission errors, unauthorized errors and refusal receipts do not
+identify their policy issuer, so they keep their existing class without a `policy`
+field. Registry gate refusals and successful dispatches also have no such field.
+This provenance does not change authorization, error replies, write disposition or
+the audit persistence rules.
+
 ## Architecture
 
 ```text
