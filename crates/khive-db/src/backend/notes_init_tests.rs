@@ -96,7 +96,7 @@ async fn cold_note_read_keeps_heartbeat_running_behind_external_sqlite_lock() {
 async fn failed_repairs_have_one_retry_then_no_more_writer_work() {
     let dir = tempfile::tempdir().unwrap();
     let backend = backend(&dir, Duration::from_millis(50));
-    legacy_note(&backend);
+    let id = legacy_note(&backend);
     let inserts = Arc::new(AtomicUsize::new(0));
     {
         let writer = backend.pool.try_writer().unwrap();
@@ -104,16 +104,15 @@ async fn failed_repairs_have_one_retry_then_no_more_writer_work() {
         writer.conn().test_authorizer(Some(move |context: AuthContext<'_>| {
             if matches!(context.action, AuthAction::Insert { table_name } if table_name == "notes_seq") {
                 inserts.fetch_add(1, Ordering::Relaxed);
+                return Authorization::Deny;
             }
             Authorization::Allow
         })).unwrap();
     }
-    let outside = rusqlite::Connection::open(dir.path().join("notes.db")).unwrap();
-    outside.execute_batch("BEGIN IMMEDIATE").unwrap();
     for _ in 0..2 {
         let error = backend.notes_async().await.map(|_| ()).unwrap_err();
         assert!(
-            matches!(error, SqliteError::Rusqlite(ref inner) if inner.sqlite_error().is_some_and(|code| code.code == rusqlite::ErrorCode::DatabaseBusy)),
+            matches!(error, SqliteError::Rusqlite(ref inner) if inner.sqlite_error().is_some_and(|code| code.code == rusqlite::ErrorCode::AuthorizationForStatementDenied)),
             "{error}"
         );
     }
@@ -124,6 +123,9 @@ async fn failed_repairs_have_one_retry_then_no_more_writer_work() {
             error.to_string().contains("exhausted its 2 attempts"),
             "{error}"
         );
+        assert!(error
+            .to_string()
+            .contains("reopen the backend before retrying"));
     }
     assert_eq!(backend.pool.writer_acquisition_snapshot(), after_attempts);
     assert_eq!(
@@ -133,12 +135,87 @@ async fn failed_repairs_have_one_retry_then_no_more_writer_work() {
     );
     assert_eq!(backend.notes_init_attempts.lock().started, 2);
     assert_eq!(backend.notes_seq_repair_run_count(), 0);
+    // Reopening clears the failed backend's budget and connection-owned refusal.
+    drop(backend);
+    let reopened = StorageBackend::sqlite_for_test_with_journal_mode_in(
+        dir.path().join("notes.db"),
+        true,
+        Duration::from_millis(50),
+        dir.path().join("locks"),
+    )
+    .unwrap();
+    let notes = reopened.notes_async().await.unwrap();
+    assert!(notes.note_sequence(id).await.unwrap().is_some());
+    assert_eq!(reopened.notes_seq_repair_run_count(), 1);
+    assert_eq!(reopened.notes_init_attempts.lock().started, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_sqlite_contention_does_not_exhaust_the_notes_repair_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = backend(&dir, Duration::from_millis(50));
+    let id = legacy_note(&backend);
+    let outside = rusqlite::Connection::open(dir.path().join("notes.db")).unwrap();
+    outside.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for _ in 0..2 {
+        let error = backend.notes_async().await.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(error, SqliteError::Rusqlite(ref inner) if crate::timeout_sink::is_busy_or_locked(inner)),
+            "{error}"
+        );
+        assert_eq!(backend.notes_seq_repair_run_count(), 0);
+        let attempts = backend.notes_init_attempts.lock();
+        assert_eq!(attempts.started, 0);
+        assert!(attempts.last_failure.is_none());
+    }
     outside.execute_batch("ROLLBACK").unwrap();
-    // The explicit boot barrier remains the recovery path; no implicit third try.
-    assert_eq!(backend.repair_notes_seq_once().unwrap(), Some(1));
-    backend.notes_async().await.unwrap();
+    let notes = backend.notes_async().await.unwrap();
+    assert!(notes.note_sequence(id).await.unwrap().is_some());
     assert_eq!(backend.notes_seq_repair_run_count(), 1);
-    assert_eq!(backend.notes_init_attempts.lock().started, 2);
+    assert_eq!(backend.notes_init_attempts.lock().started, 1);
+}
+
+#[test]
+fn synchronous_pool_timeouts_do_not_exhaust_the_notes_repair_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let timeout = Duration::from_millis(20);
+    let backend = StorageBackend::sqlite_with_pool_config(
+        dir.path().join("notes.db"),
+        crate::pool::PoolConfig {
+            checkout_timeout: timeout,
+            volume_lock_dir: Some(dir.path().join("locks")),
+            ..crate::pool::PoolConfig::for_test()
+        },
+        Some(0),
+    )
+    .unwrap();
+    legacy_note(&backend);
+    // With no reader pool, a reader holds the shared writer mutex without
+    // acquiring a volume lease. This isolates the actual pool checkout timeout.
+    let held = backend.pool.reader().unwrap();
+    let before = backend.pool.writer_acquisition_snapshot();
+    for _ in 0..2 {
+        let error = backend
+            .notes_for_namespace("local")
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(error, SqliteError::WriterPoolCheckoutTimeout { timeout: actual } if actual == timeout),
+            "{error}"
+        );
+        assert_eq!(backend.notes_seq_repair_run_count(), 0);
+        let attempts = backend.notes_init_attempts.lock();
+        assert_eq!(attempts.started, 0);
+        assert!(attempts.last_failure.is_none());
+    }
+    assert_eq!(
+        backend.pool.writer_acquisition_snapshot().timeouts,
+        before.timeouts + 2
+    );
+    drop(held);
+    backend.notes_for_namespace("local").unwrap();
+    assert_eq!(backend.notes_seq_repair_run_count(), 1);
+    assert_eq!(backend.notes_init_attempts.lock().started, 1);
 }
 
 #[tokio::test]
@@ -157,7 +234,7 @@ async fn a_failed_first_attempt_can_recover_once_and_stays_warm_across_handles()
     backend.notes_for_namespace("local").unwrap();
     assert_eq!(backend.pool.writer_acquisition_snapshot(), before);
     assert_eq!(backend.notes_seq_repair_run_count(), 1);
-    assert_eq!(backend.notes_init_attempts.lock().started, 2);
+    assert_eq!(backend.notes_init_attempts.lock().started, 1);
     let note = Note::new("other", "observation", "after repair");
     let id = note.id;
     other.upsert_note(note).await.unwrap();

@@ -125,7 +125,7 @@ impl NotesInit {
         let needs_repair = self.successes.load(Ordering::Acquire) == 0;
         if needs_repair && attempts.started == MAX_ATTEMPTS {
             return Err(SqliteError::InvalidData(format!(
-                "notes initialization exhausted its {MAX_ATTEMPTS} attempts; run the explicit startup repair or reopen the backend before retrying; last failure: {}",
+                "notes initialization exhausted its {MAX_ATTEMPTS} attempts; reopen the backend before retrying; last failure: {}",
                 attempts.last_failure.as_deref().unwrap_or("unavailable")
             )));
         }
@@ -158,7 +158,19 @@ impl NotesInit {
         })();
         if needs_repair {
             match &result {
-                Err(SqliteError::RequestReadStopped(_)) => attempts.started -= 1,
+                Err(
+                    SqliteError::RequestReadStopped(_)
+                    | SqliteError::WriterPoolCheckoutTimeout { .. }
+                    | SqliteError::CapacityUnavailable {
+                        phase: khive_storage::CapacityUnavailablePhase::LockContended,
+                        ..
+                    },
+                ) => attempts.started -= 1,
+                Err(SqliteError::Rusqlite(error))
+                    if crate::timeout_sink::is_busy_or_locked(error) =>
+                {
+                    attempts.started -= 1;
+                }
                 Err(error) => attempts.last_failure = Some(error.to_string()),
                 Ok(()) => attempts.last_failure = None,
             }
