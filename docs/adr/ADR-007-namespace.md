@@ -828,7 +828,11 @@ input. It never silently becomes the storage namespace and never gates by-ID acc
 Config-layer realization: the `[actor] id` config key is attribution only and does not set
 `default_namespace`. `runtime_config_from_khive_config` preserves whatever the caller resolved
 into the base config (an explicit `--namespace` / `KHIVE_NAMESPACE`, else `local`), regardless
-of which actor is configured. Threading actor identity onto write records is deferred to
+of which actor is configured. That resolved value becomes the registry's `default_namespace`,
+which reaches the gate as policy context only: a write that names no namespace still stores in
+`local`, as the dispatch boundary paragraph under Rule 3 states, so a deployment configured with
+another namespace writes there only through an explicit `namespace=` parameter. Threading actor
+identity onto write records is deferred to
 ADR-053; until that lands, `[actor] id` is inert at the storage layer. This is the
 distinction Rule 0 turns on: a caller may target a named namespace per request, but the actor a
 deployment is configured as must not route storage on its own.
