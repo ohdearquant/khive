@@ -163,6 +163,73 @@ fn supersede_target_namespace_rule_uses_carrier_and_redacts_unreadable_names() {
     );
 }
 
+#[tokio::test]
+async fn unavailable_supersede_targets_have_the_same_public_refusal() {
+    let runtime = KhiveRuntime::memory().unwrap();
+    let caller = runtime.authorize(Namespace::local()).unwrap();
+    let other = runtime
+        .authorize(Namespace::parse("other").unwrap())
+        .unwrap();
+    let store = runtime.notes(&caller).unwrap();
+    let source = Note::new("local", "memory", "source memory");
+    let target = Note::new("other", "memory", "private memory");
+    let (source_id, target_id) = (source.id, target.id);
+    store.upsert_note(source).await.unwrap();
+    let patch = NotePatch::new(
+        None,
+        None,
+        None,
+        None,
+        Some(json!({"supersedes": target_id})),
+    );
+
+    let before = store.get_note(source_id).await.unwrap().unwrap();
+    let missing_property = runtime
+        .update_note(&caller, source_id, patch.clone())
+        .await
+        .expect_err("an unavailable property target is refused");
+    let missing_link = runtime
+        .link(
+            &caller,
+            source_id,
+            target_id,
+            khive_storage::EdgeRelation::Supersedes,
+            1.0,
+            None,
+        )
+        .await
+        .expect_err("an unavailable link target is refused");
+
+    runtime
+        .notes(&other)
+        .unwrap()
+        .upsert_note(target)
+        .await
+        .unwrap();
+    let hidden_property = runtime
+        .update_note(&caller, source_id, patch)
+        .await
+        .expect_err("an out-of-scope property target is refused");
+    let hidden_link = runtime
+        .link(
+            &caller,
+            source_id,
+            target_id,
+            khive_storage::EdgeRelation::Supersedes,
+            1.0,
+            None,
+        )
+        .await
+        .expect_err("an out-of-scope link target is refused");
+    assert!(matches!(&hidden_property, RuntimeError::InvalidInput(_)));
+    assert!(matches!(&hidden_link, RuntimeError::NotFound(_)));
+    assert_eq!(missing_property.to_string(), hidden_property.to_string());
+    assert_eq!(missing_link.to_string(), hidden_link.to_string());
+    let after = store.get_note(source_id).await.unwrap().unwrap();
+    assert_eq!(before.version, after.version);
+    assert_eq!(before.properties, after.properties);
+}
+
 #[test]
 fn note_fence_explicit_absence_and_alias_serialize_canonically() {
     use crate::note_write::NoteFences;

@@ -1812,29 +1812,30 @@ pub(super) mod memory_edge_namespace_restore_tests {
                 .await
                 .unwrap();
         }
-        runtime
-            .notes(&other_token)
-            .unwrap()
-            .upsert_note(foreign_target)
+        let own = runtime
+            .link(
+                &local_token,
+                source_id,
+                own_target_id,
+                EdgeRelation::Supports,
+                1.0,
+                None,
+            )
             .await
             .unwrap();
-        let mut supports_edges = Vec::new();
-        for target_id in [own_target_id, foreign_target_id] {
-            let edge = runtime
-                .link(
-                    &local_token,
-                    source_id,
-                    target_id,
-                    EdgeRelation::Supports,
-                    1.0,
-                    None,
-                )
-                .await
-                .unwrap();
-            assert_eq!(edge.namespace, "local");
-            supports_edges.push(Uuid::from(edge.id));
-        }
-        let (own_edge, foreign_edge) = (supports_edges[0], supports_edges[1]);
+        assert_eq!(own.namespace, "local");
+        // A stored edge with an absent target reaches endpoint validation rather
+        // than the earlier missing-edge refusal. Reuse that UUID below.
+        let mut foreign = own.clone();
+        foreign.id = Uuid::new_v4().into();
+        foreign.target_id = foreign_target_id;
+        runtime
+            .graph(&local_token)
+            .unwrap()
+            .upsert_edge(foreign.clone())
+            .await
+            .unwrap();
+        let (own_edge, foreign_edge) = (Uuid::from(own.id), Uuid::from(foreign.id));
         let to_supersedes = || crate::curation::EdgePatch {
             relation: Some(EdgeRelation::Supersedes),
             ..Default::default()
@@ -1847,23 +1848,26 @@ pub(super) mod memory_edge_namespace_restore_tests {
             .expect("a relation edit onto an own-namespace memory should apply");
         assert_eq!(updated.relation, EdgeRelation::Supersedes);
 
-        // The check runs under a token for the edge's stored namespace, whose visible set is
-        // that namespace alone, so the refusal does not name `other` even for this caller.
-        match runtime
+        let missing = runtime
             .update_edge(&local_token, foreign_edge, to_supersedes())
             .await
-        {
-            Err(RuntimeError::InvalidInput(message)) => assert_eq!(
-                message,
-                "link: the memory row a supersedes edge names is in a namespace the caller cannot \
-                 read; a \
-                 supersede may name only a memory row in the write namespace local, in the \
-                 shared namespace local, or in a namespace the caller owns, as memory.apply_batch \
-                 requires"
-            ),
-            Ok(_) => panic!("update_edge_supersedes_foreign_target_admitted"),
-            Err(error) => panic!("fixture did not reach the supersede target refusal: {error:?}"),
-        }
+            .expect_err("a missing target refuses the relation edit");
+        assert!(matches!(&missing, RuntimeError::NotFound(_)), "{missing}");
+        runtime
+            .notes(&other_token)
+            .unwrap()
+            .upsert_note(foreign_target)
+            .await
+            .unwrap();
+
+        // Validation narrows to the stored edge namespace, so the now-existing
+        // foreign memory must be indistinguishable from the same absent UUID.
+        let hidden = runtime
+            .update_edge(&local_token, foreign_edge, to_supersedes())
+            .await
+            .expect_err("update_edge_supersedes_foreign_target_admitted");
+        assert!(matches!(&hidden, RuntimeError::NotFound(_)), "{hidden}");
+        assert_eq!(hidden.to_string(), missing.to_string());
         let after_refusal = runtime
             .get_edge(&local_token, foreign_edge)
             .await
