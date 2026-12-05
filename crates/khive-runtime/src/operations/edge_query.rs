@@ -43,7 +43,7 @@ impl KhiveRuntime {
     ///
     /// The query is compiled to SQL with namespace and own-mailbox scopes applied.
     /// GQL syntax: `MATCH (a:concept)-[e:extends]->(b) RETURN a, b LIMIT 10`
-    /// SPARQL syntax: `SELECT ?a WHERE { ?a :kind "concept" . }`
+    /// SPARQL syntax: `SELECT ?a WHERE { ?a a :concept . ?a :extends ?b . }`
     pub async fn query(&self, token: &NamespaceToken, query: &str) -> RuntimeResult<Vec<SqlRow>> {
         Ok(self
             .query_with_metadata(token, query, khive_query::CompileOptions::default())
