@@ -3905,11 +3905,24 @@ built to it.
 
 ### A21.1 The parts
 
-A version has one part per requirement, named by the requirement's `name` (A3.2); one part per slot
-that performs at least one step, named by the slot; and one part named `outcome`. This replaces
-section 11's single requirements part, so one approval covers one requirement and a change to one
-requirement asks again for that requirement alone. The roles that may approve a part, in the type
-and in a version 1 proposal's `approvers` (A15.6), are declared per part under these names.
+A version has one part per requirement (A3.2), one part per slot that performs at least one step,
+and one outcome part. This replaces section 11's single requirements part, so one approval covers
+one requirement and a change to one requirement asks again for that requirement alone. A part is
+named by its kind and then its own name: `requirement:<name>`, `slot:<name>` and `outcome`. The
+text before the first colon is the kind, so a requirement and a slot that share a name are two
+parts, and neither collides with the outcome part. `contract`, `approve`'s `part` and every approver
+declaration use these names. `approve` writes one row for one part, so approving a version takes
+one call per requirement, one per slot that performs a step, and one for the outcome.
+
+The roles that may approve each part are declared in the type and, for a version 1, in the
+proposal's `approvers` (A15.6), under these names. `define` and `propose` refuse, writing nothing,
+a declaration that leaves a part of the version with no allowed role (`approver_part_missing`,
+naming every such part, since nobody could ever approve that part) and one that names a part the
+version does not have (`approver_part_unknown`, naming it), which includes a declaration for a
+single requirements part. No published type is broken: `define` refuses members it does not know,
+so no type published before this amendment declares approvers. Such a type has no allowed role
+for any part; `contract` reads every part of it as unapprovable, and it is approved only once a
+version that declares approvers is published.
 
 ### A21.2 What a part's digest covers
 
@@ -3949,7 +3962,12 @@ part's `approvals` is non-empty. For a proposed version 1 the allowed roles are 
 ### A21.4 Acceptance
 
 - A version has one part per requirement, one per slot that performs a step, and `outcome`; a slot
-  that performs no step has no part.
+  that performs no step has no part. A requirement and a slot both named `review` give the parts
+  `requirement:review` and `slot:review`, each approved by its own call.
+- `define` and `propose` refuse a declaration that gives one part no allowed role
+  (`approver_part_missing`, naming it) and one that names a part the version lacks, a single
+  requirements part included (`approver_part_unknown`); nothing is written. A type published before
+  this amendment reads every part as unapprovable.
 - A new version that changes one requirement's `holds` changes that part's digest alone; every other
   part keeps its digest and its approvals.
 - A version-only republish keeps every part digest. A step type republished with the same content
