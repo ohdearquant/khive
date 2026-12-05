@@ -503,7 +503,7 @@ async fn run_async_with_snapshot(
     .map_err(|_| LocalGitError::new("git_failed", "git object worker did not complete"))?
 }
 
-fn validate_oid(value: &str, field: &str) -> Result<()> {
+pub(crate) fn validate_oid(value: &str, field: &str) -> Result<()> {
     if !crate::object_id::is_40_hex(value.as_bytes()) {
         return Err(LocalGitError::new(
             "invalid_params",

@@ -1133,3 +1133,7 @@ async fn detached_head_commit_failure_emits_error_audit() {
     assert_eq!(audit.payload["decision"], "deny");
     assert!(audit.payload.get("branch").is_none());
 }
+
+#[cfg(unix)]
+#[path = "commit_readback_tests.rs"]
+mod commit_readback_tests;
