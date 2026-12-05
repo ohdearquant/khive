@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evidence in its reply, item views and exports. Explicit binding/splitting preserves the original
   proposal, and replay validates it atomically without changing the Forms v1 export format.
 
+### Fixed
+
+- `forms.same` with `new_field` now logs its decision on the new field, as its description says
+  and as binding to an existing field already did. Before, it wrote no decision note, so the
+  export's `log` had no entry for it.
+
 ## [0.26.0] - 2026-12-04
 
 ### Added

@@ -242,8 +242,8 @@ async fn explicit_existing_and_new_field_resolution_preserve_the_original_propos
     );
     assert_eq!(
         exported["log"].as_array().unwrap().len(),
-        1,
-        "only the existing-field resolution writes a decision note"
+        2,
+        "the existing-field and the new-field resolution each write a decision note"
     );
     assert_eq!(
         store.detail(&first["item"]["id"]).await["proposed_field"],
