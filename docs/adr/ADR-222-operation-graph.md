@@ -3889,3 +3889,32 @@ format, not the SQL schema.
   refused.
 - A type with no `facts.after` still gives the placeholder finding. Existing fact-before-step
   findings remain, and running the check leaves instance and graph data unchanged.
+
+## Amendment 19 (2026-12-05): a namespace that publishes types holds no operation
+
+**Status**: Accepted 2026-12-05 (#7322). It does not change the status of the base ADR.
+
+The Acceptance reading of #6892 section 4.7 point 1, A10.5 and A15.1 refuse an operation with no
+type in a namespace that publishes any operation definition, and a typed operation only in the
+namespace holding its own type. A namespace that publishes one type could therefore open or import
+an operation of a type published elsewhere, and a type-only token for that namespace reads it. The
+pack enforces one rule instead: a namespace that publishes any operation definition holds no
+operation.
+
+`open` and `import_records` are refused with `instance_in_type_namespace`, writing nothing, when
+the namespace written publishes any operation definition, whatever type the operation pins and
+whether it pins one. The refusals the base ADR, A10.5 and A15.1 name keep their messages; an
+operation pinning a type published in another namespace is refused naming that type and its
+namespace. `record` writes only into the namespace of the operation it names
+(`operation_not_in_write_namespace` otherwise), so it adds no check of its own. `define` is not
+refused in a namespace that already holds operations: those opened there before it published a
+definition keep taking records, and this amendment neither moves nor refuses them.
+
+This supersedes the narrower rule where the Acceptance reading of section 4.7 point 1, A10.5 and
+A15.1 state it.
+
+Acceptance arms: in a store where the office publishes a type of its own, a typed `open` of a type
+published in another namespace, and an `import_records` of a document whose operations pin such a
+type, are each refused with `instance_in_type_namespace` naming the type's namespace, and nothing
+is written; in a store where the office publishes nothing, the same open and the same import are
+accepted (controls).

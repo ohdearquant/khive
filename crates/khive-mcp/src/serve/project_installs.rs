@@ -6,7 +6,9 @@
 //! the registry recorded at load, and every pool acquisition checks that
 //! identity again, so a file swapped in under the path is refused rather than
 //! served. A project whose install fails is logged and left unserved, as a
-//! rejected registry entry is; the server still boots.
+//! rejected registry entry is; the server still boots. Writing the project's
+//! own entity, below, is not part of the install: a failure there is logged
+//! and the project is served.
 //!
 //! Each served project's store holds one `project` entity in the curated
 //! layer, and the main store holds one `project` entity per registered
@@ -19,7 +21,10 @@
 //! Nor does the server bring one back. An anchor a maintainer deleted stays
 //! deleted: the boot finds the deleted row under the id it derives, leaves
 //! it as it is, and serves the project. Restoring the entity brings it back;
-//! an anchor purged outright is created again at the next boot.
+//! an anchor purged outright is created again at the next boot. Two live
+//! `project` entities whose names match this project's, ignoring case, are
+//! left as they are: the boot neither picks one nor writes a third, and
+//! serves the project.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -73,15 +78,20 @@ pub(crate) async fn project_serving_for(
     let mut installs = Vec::with_capacity(registry.len());
     let mut unserved = Vec::new();
     for project in registry.iter() {
-        let installed = match project_install_staged(project.clone(), main) {
-            Ok(install) => anchor_in_project(&install)
-                .await
-                .map(|()| install)
-                .map_err(|error| ("anchor", error)),
-            Err(failure) => Err(failure),
-        };
-        match installed {
-            Ok(install) => installs.push(install),
+        match project_install_staged(project.clone(), main) {
+            Ok(install) => {
+                // The anchor is a record about the project, not a condition
+                // of serving it: a store the boot cannot anchor, such as one
+                // holding two project entities of this name, is still served.
+                if let Err(error) = anchor_in_project(&install).await {
+                    tracing::warn!(
+                        project = project.name(),
+                        error = %format!("{error:#}"),
+                        "the project store's own entity for this project was not written; the project is still served"
+                    );
+                }
+                installs.push(install);
+            }
             Err((stage, error)) => {
                 tracing::warn!(
                     project = project.name(),
@@ -134,13 +144,17 @@ pub(crate) async fn find_or_create_project_entity(
 ) -> anyhow::Result<()> {
     let token = runtime.authorize(runtime.config().default_namespace.clone())?;
     let namespace = token.namespace().as_str().to_string();
-    let found = runtime
+    // `names_ci` answers one row per name, so it never shows a second entity
+    // of the same name. A name prefix lists every row the name begins,
+    // ASCII-case-insensitively, with the exact matches first, so two
+    // entities of this name are both on a page of two.
+    let found: Vec<_> = runtime
         .entities(&token)?
         .query_entities_count_free(
             &namespace,
             EntityFilter {
                 kinds: vec![PROJECT_KIND.into()],
-                names_ci: vec![name.into()],
+                name_prefix: Some(name.into()),
                 namespaces: vec![namespace.clone()],
                 ..EntityFilter::default()
             },
@@ -150,11 +164,20 @@ pub(crate) async fn find_or_create_project_entity(
             },
         )
         .await?
-        .items;
-    match found.len() {
-        0 => {}
-        1 => return Ok(()),
-        _ => anyhow::bail!("two live {PROJECT_KIND} entities are named {name:?} in {namespace:?}"),
+        .items
+        .into_iter()
+        .filter(|entity| entity.name.eq_ignore_ascii_case(name))
+        .collect();
+    match found.as_slice() {
+        [] => {}
+        [_] => return Ok(()),
+        [first, second, ..] => anyhow::bail!(
+            "two live {PROJECT_KIND} entities are named {name:?} in {namespace:?}: {} {:?} and {} {:?}",
+            first.id,
+            first.name,
+            second.id,
+            second.name
+        ),
     }
     if runtime.is_read_only() {
         return Ok(());
