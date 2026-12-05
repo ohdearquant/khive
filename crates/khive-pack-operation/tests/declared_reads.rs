@@ -706,3 +706,52 @@ async fn namespace_gate_refuses_record_but_allows_the_authorized_actor() {
 async fn namespace_gate_refuses_import_but_allows_the_authorized_actor() {
     namespace_refusal_case("operation.import_records").await;
 }
+
+#[tokio::test]
+async fn defining_in_an_existing_operations_namespace_preserves_earlier_operations() {
+    let store = Store::new();
+    let opened = store.call(&office(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    assert_eq!(opened["namespace"], OFFICE);
+    let before = store.rows().await;
+
+    // ADR-222 A19 admits this definition even though the namespace already has an operation.
+    store.define(OFFICE).await;
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("definitions".to_owned(), OFFICE.to_owned())]
+    );
+    let after_define = store.rows().await;
+    let refusal = store.refused(&office(), "operation.open", json!({})).await;
+    assert!(refusal.contains("instance_in_type_namespace"), "{refusal}");
+    assert_eq!(store.rows().await, after_define);
+
+    let recorded = store
+        .call(
+            &office(),
+            "operation.record",
+            json!({
+                "operation": operation,
+                "items": [{"kind":"fact","key":"already-open","field":"note","value":"observed"}]
+            }),
+        )
+        .await;
+    assert_eq!(recorded["recorded"][0]["key"], "already-open");
+    assert_eq!(
+        changed(&after_define, &store.rows().await),
+        vec![("records".to_owned(), OFFICE.to_owned())]
+    );
+
+    let exported = store
+        .call(
+            &author(OFFICE),
+            "operation.export_records",
+            json!({"ids": [operation]}),
+        )
+        .await;
+    assert_eq!(exported["operations"][0]["operation_id"], operation);
+    assert_eq!(
+        exported["operations"][0]["records"][0]["caller_key"],
+        "already-open"
+    );
+}
