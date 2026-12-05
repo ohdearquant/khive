@@ -467,7 +467,7 @@ mod automatic_embedding {
         let raw = prepared
             .server
             .dispatch_request_local(khive_mcp::tools::request::RequestParams {
-                ops: "create(kind='observation', content='coordinator automatic fixture')".into(),
+                ops: r#"create(kind="observation", content="coordinator automatic fixture")"#.into(),
                 presentation: Some("verbose".into()),
                 format: Some("json".into()),
                 ..khive_mcp::tools::request::RequestParams::default()

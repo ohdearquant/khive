@@ -134,7 +134,7 @@ async fn actual_exec_forward_and_fallback_share_the_serving_policy() {
     // This is the real local construction and dispatch path, not a successful
     // mock reply. A stale resolver tries to build the unknown provider first.
     run_exec_inline_with_forward(
-        "create(kind='observation', content='automatic fallback fixture')".into(),
+        r#"create(kind="observation", content="automatic fallback fixture")"#.into(),
         config,
         None,
         None,
