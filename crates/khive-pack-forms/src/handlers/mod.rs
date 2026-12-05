@@ -1,6 +1,7 @@
 //! The forms verbs.
 
 mod check;
+mod document_format;
 mod lines;
 mod params;
 mod premises;

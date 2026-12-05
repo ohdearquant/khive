@@ -3,12 +3,13 @@
 use khive_runtime::RuntimeError;
 use std::collections::{HashMap, HashSet};
 
-use super::{params, premises};
+use super::{document_format, params, premises};
 use crate::store::invalid;
 use crate::text::normalize;
 use crate::vocab::{FIELD, FIELD_VALUE, FORM, FORM_RULE, FORM_SUBJECT};
 
 pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
+    let format = params::text(doc, "format")?;
     let nodes = params::list(doc, "nodes")?;
     let edges = params::list(doc, "edges")?;
     let mut by_key = HashMap::new();
@@ -20,26 +21,16 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
         }
     }
     for node in nodes {
+        document_format::check_node(&format, node)?;
         let node = params::entry(node, "node")?;
         let Some(properties) = params::object(node, "properties")? else {
             continue;
         };
-        if params::text(doc, "format")? == "khive.forms/1"
-            && params::text(node, "type")? == FORM_RULE
-            && properties.contains_key("when")
-        {
-            return Err(invalid("rule when requires document format khive.forms/2"));
-        }
         let Some(groups) = properties.get("premise_groups") else {
             continue;
         };
         if params::text(node, "type")? != FORM_RULE {
             return Err(invalid("premise_groups belongs only to a form rule"));
-        }
-        if params::text(doc, "format")? != "khive.forms/2" {
-            return Err(invalid(
-                "grouped or scoped premises require document format khive.forms/2",
-            ));
         }
         let groups = premises::parse(groups)?;
         let rule_key = params::text(node, "key")?;
