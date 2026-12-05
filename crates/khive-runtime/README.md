@@ -77,6 +77,13 @@ single-column `create_entity_with_content_ref` seam is removed. Packs assigned
 to a secondary database must call `runtime.core().attachments()` because only
 the canonical main database participates in blob GC liveness.
 
+For an already resolved KG origin, a pack can use
+`VerbRegistry::neighbors_for_resolved_kg_read_with_entity_kinds` to obtain a window
+whose destinations have also been screened on the other configured backends. The
+caller verifies the origin and its record-kind scope first; the registry retains
+the original token and does not repeat that lookup for every namespace or page
+window. The returned scan count includes rows dropped by the destination screen.
+
 Packs are composed through the builder, not `KhiveRuntime` directly:
 
 ```rust
