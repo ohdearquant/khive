@@ -280,8 +280,16 @@ async fn rerank_provider_failure_propagates_instead_of_returning_an_unreranked_p
         .fan_out_search(&request, &Namespace::local())
         .await
         .unwrap_err();
+    let mut chain = vec![error.to_string()];
+    let mut cause = std::error::Error::source(&error);
+    while let Some(source) = cause {
+        chain.push(source.to_string());
+        cause = source.source();
+    }
     assert!(
-        error.to_string().contains("coordinator rerank failure"),
-        "{error}"
+        chain
+            .iter()
+            .any(|message| message.contains("coordinator rerank failure")),
+        "{chain:#?}"
     );
 }
