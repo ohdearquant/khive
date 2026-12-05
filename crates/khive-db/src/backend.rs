@@ -1094,14 +1094,17 @@ impl StorageBackend {
             ));
         }
         self.ensure_vector_tables(&[(model_key, dimensions)])?;
-        Ok(Arc::new(vectors::SqliteVecStore::new(
-            Arc::clone(&self.pool),
-            self.is_file_backed,
-            model_key.to_string(),
-            embedding_model.to_string(),
-            dimensions,
-            namespace.trim().to_string(),
-        )?))
+        Ok(Arc::new(
+            vectors::SqliteVecStore::new(
+                Arc::clone(&self.pool),
+                self.is_file_backed,
+                model_key.to_string(),
+                embedding_model.to_string(),
+                dimensions,
+                namespace.trim().to_string(),
+            )?
+            .bind_entity_source(),
+        ))
     }
 
     /// Validate a reduced-width peer's active binding and vector table declaration.

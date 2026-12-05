@@ -159,6 +159,29 @@ alphanumeric/underscore. Tables predating the `field`/`embedding_model` columns
 (pre-v0.2.8) are rejected with an explicit error rather than silently dropped —
 vector data is a cache, so callers re-embed after recreating the table.
 
+The backend advertises `supports_entity_filter` separately from generic
+`supports_filter`, which remains false. An Entity search can restrict canonical
+entity kinds and exact non-null entity types through either metadata-filter
+carrier; the carriers combine conjunctively. Namespace-only and Entity-only
+filters also require a live entity in the same backend. An unfiltered search
+retains its existing population, including orphan vectors.
+
+Backend-created vector handles bind to that backend's authoritative entity
+source without initializing another store's schema. Serving schema preparation
+or the ordinary entity accessor establishes that schema. A direct standalone
+`SqliteVecStore` has no authority binding and refuses activated entity filters;
+a bound backend with an absent entity schema returns the actual read error. No
+entity table is created by acquiring or searching an unfiltered vector handle.
+
+Filtered eligibility, native KNN, tie retries and scalar fallback share one read
+snapshot. A single JSON ID restriction intersects live entities with IDs present
+in the selected physical vector table, without one SQL placeholder per ID. Each
+returned query independently applies its vector namespace, model, substrate and
+field predicates. Batch searches retain one shared reader and transaction, even
+when all slots contain preparation errors. The `entity_filter` trace target
+reports population sizes, dimensions, attempts, fallback reason and elapsed
+eligibility/search/total time; these measurements impose no latency threshold.
+
 ## Where this sits
 
 `khive-db` implements the `khive-storage` capability traits
