@@ -76,6 +76,23 @@ impl VerbRegistry {
             .await
     }
 
+    /// Expand an already resolved live KG origin, including the cross-backend
+    /// destination screen, without resolving the origin again for each window.
+    ///
+    /// The caller must verify the origin's existence and apply any record-kind
+    /// read scope first. The original token still governs adjacency, enrichment
+    /// and destination visibility; an optional namespace may only narrow it.
+    pub async fn neighbors_for_resolved_kg_read_with_entity_kinds(
+        &self,
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        node_id: Uuid,
+        options: KgNeighborRead,
+    ) -> Result<KgNeighborWindow, RuntimeError> {
+        self.screened_kg_neighbor_window(runtime, token, node_id, options, true)
+            .await
+    }
+
     async fn neighbors_for_kg_read_inner(
         &self,
         runtime: &KhiveRuntime,
@@ -95,6 +112,18 @@ impl VerbRegistry {
                 "neighbor anchor {node_id} not found"
             )));
         }
+        self.screened_kg_neighbor_window(runtime, token, node_id, options, with_entity_kinds)
+            .await
+    }
+
+    async fn screened_kg_neighbor_window(
+        &self,
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        node_id: Uuid,
+        options: KgNeighborRead,
+        with_entity_kinds: bool,
+    ) -> Result<KgNeighborWindow, RuntimeError> {
         let mut window = runtime
             .neighbors_for_resolved_kg_window(token, node_id, options, with_entity_kinds)
             .await?;

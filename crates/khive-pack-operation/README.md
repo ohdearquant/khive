@@ -163,7 +163,15 @@ of the caller's namespace, or those named by `ids`, or those of one `type`. `ope
 writes such a document into another store in one transaction, keeping every time and actor the
 document gives, after checking each record's digest against its payload and that the store
 publishes each pinned type under the same digest. A record whose item stated no observed time is
-told apart by its digest, so it becomes an item again without one.
+told apart by its digest, so it becomes an item again without one. Exports are bounded to 10,000
+operations, 10,000 records and 4 MiB of payload; namespace and type selection stop reading
+operation rows at the first overflow witness and refuse instead of returning a partial document.
+
+Import refuses unknown members of each record payload, while preserving known optional fields,
+`change` and the opaque JSON inside a fact's value. It does not run current record admission
+again. An existing operation id in a namespace the caller reads is refused as `operation_present`;
+a collision outside that read scope receives `not_found`, naming only the supplied id. Operation
+ids remain globally unique, and import never replaces a held operation.
 
 | Verb                       | Writes                                            |
 | -------------------------- | ------------------------------------------------- |

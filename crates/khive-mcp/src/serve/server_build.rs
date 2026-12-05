@@ -432,14 +432,10 @@ pub(super) async fn build_server_from_prepared(
         } else {
             None
         };
-        let projects = super::project_serving_for(&khive_cfg, &runtime).await?;
+        super::prepare_projects_for_server(&khive_cfg, &runtime).await?;
         let server = KhiveMcpServer::new_with_mounts_and_config(runtime, Some(&khive_cfg))
             .await
             .map(|s| {
-                let s = match projects {
-                    Some(projects) => s.with_projects(projects),
-                    None => s,
-                };
                 s.with_default_output_format(fmt)
                     .with_catalog_verbosity(args.catalog_verbosity)
                     .with_bridge_read_only(bridge_read_only)
@@ -1032,7 +1028,6 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
     let secondary_pools = secondary_file_backed_pools(&multi);
     let fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
     let default_runtime = multi.default_runtime.clone();
-    let projects = multi.projects;
 
     let server = KhiveMcpServer::from_registry_with_meta(
         multi.registry,
@@ -1042,7 +1037,8 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
     .with_default_output_format(fmt)
     .with_catalog_verbosity(catalog_verbosity)
     .with_secondary_pools(secondary_pools)
-    .with_runtime(default_runtime);
+    .with_runtime(default_runtime)
+    .with_project_configuration(khive_cfg);
 
     #[cfg(unix)]
     let server =
@@ -1054,10 +1050,6 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
 
     let server = match coordinator {
         Some(c) => server.with_coordinator(c),
-        None => server,
-    };
-    let server = match projects {
-        Some(projects) => server.with_projects(projects),
         None => server,
     };
 
@@ -1611,3 +1603,7 @@ mod catalog_tests {
 #[cfg(test)]
 #[path = "bridge_read_only_startup_tests.rs"]
 mod bridge_read_only_startup_tests;
+
+#[cfg(all(test, any(unix, windows)))]
+#[path = "project_boot_tests.rs"]
+mod project_boot_tests;
