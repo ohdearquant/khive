@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Forms rule conclusions accept an item selector with `label` and `order`, resolving repeated
+  labels to exactly one printed item in the rule's own form revision. Existing unambiguous
+  string labels and export/replay identities remain compatible; malformed, ambiguous or missing
+  targets refuse the whole load. Object selectors refuse fractional orders while item loading
+  keeps accepting them; exact textual item-key matching is unchanged (#7239).
+
 ## [0.26.0] - 2026-12-04
 
 ### Added
@@ -50,7 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `act_placement_stale` and writes nothing. On a type that declares variants, such an act rides in
   a call with no other new record but goals, since a record of the same call could select the
   variant it is placed by (`act_placement_mixed`). In a 0.25.0 binary, frontier and check refuse an
-  operation holding such an act, naming it (`record payload: missing field `step``), and read
+  operation holding such an act, naming it (`record payload: missing field`step``), and read
   every other operation; its record and bind still append to it.
 - An act on an operation opened with no type names its `act_type` and `by` (a bound slot,
   `act_slot_unbound`, holding the identity it names, `act_identity_unbound`) or `role`, and may
