@@ -106,7 +106,7 @@ fn conditions<'a>(
 fn declarations<'a>(
     definition: &'a OperationType,
     terms: impl IntoIterator<Item = &'a Term>,
-) -> Vec<&'a FactField> {
+) -> Vec<FactField> {
     let fields: BTreeSet<_> = terms
         .into_iter()
         .flat_map(|term| definition.condition_leaves(std::slice::from_ref(term)))
@@ -120,6 +120,13 @@ fn declarations<'a>(
         .iter()
         .flatten()
         .filter(|fact| fields.contains(&(fact.field.as_str(), fact.slot.as_deref())))
+        .cloned()
+        .map(|mut fact| {
+            if let Some(after) = &mut fact.after {
+                after.sort();
+            }
+            fact
+        })
         .collect();
     declarations.sort_by(|left, right| (&left.field, &left.slot).cmp(&(&right.field, &right.slot)));
     declarations
@@ -278,6 +285,8 @@ pub(crate) fn project(
             let rules = rules
                 .into_iter()
                 .map(|rule| {
+                    // Serialize the rule itself, not its position in the type's rules.
+                    // A reference index changes when an unrelated step gains a rule.
                     let mut rule = value(rule)?;
                     rule.as_object_mut()
                         .ok_or_else(|| invalid("rule is not an object"))?

@@ -631,3 +631,151 @@ fn requirement_slots_include_per_and_nested_fact_observation_check_subjects_once
     definition.slots.reverse();
     assert_eq!(parts(&definition, &step_types), before);
 }
+
+#[test]
+fn every_unordered_carried_array_has_a_stable_complete_preimage() {
+    let (mut definition, step_types) = dependency_fixture();
+    definition.variants[0].steps.push("D".into());
+    definition.variants[1].steps.push("D".into());
+    let w = definition
+        .steps
+        .iter_mut()
+        .find(|step| step.name == "W")
+        .unwrap();
+    w.after = vec!["V".into(), "D".into()];
+    w.derived_after = vec!["V".into(), "issue".into()];
+    w.supplies = serde_json::from_value(json!([
+        {"from":"V","field":"z","as":"b"},
+        {"from":"V","field":"a","as":"z"},
+        {"from":"D","field":"z","as":"a"},
+        {"from":"V","field":"z","as":"a"}
+    ]))
+    .unwrap();
+    definition.facts.as_mut().unwrap()[2].after = Some(vec!["V".into(), "D".into()]);
+    definition.rules = serde_json::from_value(json!([
+        {"step":"W","action":"activate","status":"active","unless":[],
+         "when":[[{"fact":{"field":"parcel","slot":"observer","present":true}},
+                  {"fact":{"field":"parcel","present":true}}]]}
+    ]))
+    .unwrap();
+    let before = parts(&definition, &step_types);
+    let w = projected_step(&before, "clerk", "W");
+    assert_eq!(w["after"], json!(["D", "V"]));
+    assert_eq!(w["derived_after"], json!(["V", "issue"]));
+    assert_eq!(
+        w["supplies"],
+        json!([
+            {"from":"D","field":"z","as":"a"},
+            {"from":"V","field":"a","as":"z"},
+            {"from":"V","field":"z","as":"a"},
+            {"from":"V","field":"z","as":"b"}
+        ])
+    );
+    assert_eq!(w["variants"][0]["steps"], json!(["D", "W"]));
+    assert_eq!(
+        w["variant_predecessors"],
+        json!([
+            {"step":"D","variants":["A","B","Later"]},
+            {"step":"V","variants":["A"]}
+        ])
+    );
+    assert_eq!(
+        w["facts"],
+        json!([
+            {"field":"parcel","json_type":"string"},
+            {"field":"parcel","slot":"observer","json_type":"string"},
+            {"field":"ready","json_type":"boolean","after":["D","V"]}
+        ])
+    );
+    for change in [
+        "facts",
+        "fact_after",
+        "steps",
+        "after",
+        "derived_after",
+        "supplies",
+        "variant_steps",
+        "conditions",
+    ] {
+        let mut reordered = definition.clone();
+        match change {
+            "facts" => reordered.facts.as_mut().unwrap().reverse(),
+            "fact_after" => reordered.facts.as_mut().unwrap()[2]
+                .after
+                .as_mut()
+                .unwrap()
+                .reverse(),
+            "steps" => reordered.steps.reverse(),
+            "after" => reordered
+                .steps
+                .iter_mut()
+                .find(|step| step.name == "W")
+                .unwrap()
+                .after
+                .reverse(),
+            "derived_after" => reordered
+                .steps
+                .iter_mut()
+                .find(|step| step.name == "W")
+                .unwrap()
+                .derived_after
+                .reverse(),
+            "supplies" => reordered
+                .steps
+                .iter_mut()
+                .find(|step| step.name == "W")
+                .unwrap()
+                .supplies
+                .reverse(),
+            "variant_steps" => {
+                for variant in &mut reordered.variants {
+                    variant.steps.reverse();
+                }
+            }
+            "conditions" => reordered.conditions.reverse(),
+            _ => unreachable!(),
+        }
+        assert_eq!(parts(&reordered, &step_types), before, "{change}");
+    }
+    // Normalization must not reorder or mutate the published definition itself.
+    assert_eq!(
+        definition.facts.as_ref().unwrap()[2].after,
+        Some(vec!["V".into(), "D".into()])
+    );
+}
+
+#[test]
+fn global_rule_indices_are_not_content_but_each_steps_rule_order_is() {
+    let (mut definition, step_types) = dependency_fixture();
+    definition.rules = serde_json::from_value(json!([
+        {"step":"W","action":"activate","status":"active","unless":[],
+         "when":[[{"fact":{"field":"ready","present":true}}]]},
+        {"step":"C","action":"skip","status":"active","unless":[],
+         "when":[[{"fact":{"field":"parcel","present":false}}]]},
+        {"step":"W","action":"skip","status":"active","unless":[],
+         "when":[[{"fact":{"field":"ready","present":false}}]]}
+    ]))
+    .unwrap();
+    let before = parts(&definition, &step_types);
+    assert!(projected_step(&before, "clerk", "W")["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|rule| rule.get("index").is_none()));
+    let mut interleaved = definition.clone();
+    interleaved.rules.swap(0, 1);
+    assert_eq!(parts(&interleaved, &step_types), before);
+    let mut inserted = definition.clone();
+    let mut other = inserted.rules[1].clone();
+    other.step = "D".into();
+    inserted.rules.insert(0, other);
+    assert_eq!(
+        changed_parts(&before, &parts(&inserted, &step_types)),
+        ["slot:other"]
+    );
+    definition.rules.swap(0, 2);
+    assert_eq!(
+        changed_parts(&before, &parts(&definition, &step_types)),
+        ["slot:clerk"]
+    );
+}
