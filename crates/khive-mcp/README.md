@@ -94,3 +94,7 @@ Governed by [ADR-016](https://github.com/ohdearquant/khive/blob/main/docs/adr/AD
 ## License
 
 Apache-2.0.
+
+The selected configuration can disable built-in automatic embedding during MCP serving;
+see [automatic embedding](docs/api/automatic-embedding.md) for serving and maintenance
+resolver behavior.

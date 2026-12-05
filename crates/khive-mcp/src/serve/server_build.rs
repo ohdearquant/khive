@@ -20,7 +20,7 @@ use super::{
     build_registry_for_multi_backend_with_db_anchor_and_max_readers_and_claims,
     build_single_backend_runtime_with_max_readers, config_discovery_db_anchor,
     enable_events_forwarding_for_daemon, reject_conflicting_db_override_with_source,
-    resolve_runtime_config_with_db_anchor, resolved_database_disclosure,
+    resolve_serving_runtime_config_with_db_anchor, resolved_database_disclosure,
     resolved_volume_lock_disclosure, resolved_wal_ceiling_disclosure, writable_schedule_runtime,
     MultiBackendRegistry, RuntimeConfigInputs,
 };
@@ -267,7 +267,7 @@ pub(super) fn prepare_server_boot(
     actor_explicit: bool,
 ) -> anyhow::Result<PreparedServerBoot> {
     args.resolve_bridge_read_only(false)?;
-    let (config, db_anchor) = resolve_runtime_config_with_db_anchor(RuntimeConfigInputs {
+    let (config, db_anchor) = resolve_serving_runtime_config_with_db_anchor(RuntimeConfigInputs {
         db: args.db.as_deref(),
         config: args.config.as_deref(),
         namespace,

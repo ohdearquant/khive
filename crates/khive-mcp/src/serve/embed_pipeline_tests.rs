@@ -295,3 +295,6 @@ async fn actual_server_boot_reloads_config_without_multiplying_legacy_warning() 
         drop(server);
     }
 }
+
+#[path = "auto_embed_tests.rs"]
+mod automatic;
