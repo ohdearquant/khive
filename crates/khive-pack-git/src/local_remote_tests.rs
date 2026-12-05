@@ -891,6 +891,7 @@ async fn local_push_reconcile_requires_marker_and_exact_remote_without_credentia
 }
 
 include!("local_remote_fetch_tests.rs");
+include!("local_remote_fetch_diagnostic_tests.rs");
 
 #[tokio::test]
 async fn local_file_url_rejects_decoded_controls_slashes_and_invalid_encoding() {
