@@ -88,9 +88,7 @@ fn fence_classification_preserves_noncommit_and_unknown_wrapper_boundaries() {
         sqlite(writer(fence(), TransactionRolledBack), true),
         writer(sqlite(fence(), true), TransactionRolledBack),
         writer(sqlite(fence(), false), SideEffectsUnknown),
-        StorageError::WriterTaskTerminated {
-            request_state: TransactionRolledBack,
-        },
+        StorageError::writer_task_terminated(TransactionRolledBack),
     ] {
         assert!(!owner_insert_was_fenced(&error), "{error:?}");
     }
