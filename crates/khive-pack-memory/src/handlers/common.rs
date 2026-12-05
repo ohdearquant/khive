@@ -534,6 +534,9 @@ pub(super) struct RecallParams {
     /// recall everything except its own writes.
     #[serde(default)]
     pub(super) exclude_tags: Option<Vec<String>>,
+    /// Exact full UUIDs removed before fusion and candidate-window widening.
+    #[serde(default)]
+    pub(super) exclude_ids: Option<Vec<String>>,
     /// Rank memories whose stored tags include any of these values ahead of
     /// the rest. Unlike `tags` it drops nothing: other matches fill the
     /// remaining slots, and each group keeps its score order.
@@ -624,6 +627,21 @@ pub(super) fn parse_recall_bound(field: &str, raw: &str) -> Result<i64, RuntimeE
 }
 
 impl RecallParams {
+    pub(super) fn excluded_ids(&self) -> Result<HashSet<Uuid>, RuntimeError> {
+        self.exclude_ids
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, raw)| {
+                Uuid::parse_str(raw).map_err(|_| {
+                    RuntimeError::InvalidInput(format!(
+                        "memory.recall: exclude_ids[{index}] must be a full UUID; prefixes and names are not accepted"
+                    ))
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn effective_config(&self, base: RecallConfig) -> RecallConfig {
         let mut cfg = self.config.clone().unwrap_or(base);
         if let Some(ms) = self.min_score {
