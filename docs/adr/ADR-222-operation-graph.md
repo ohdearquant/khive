@@ -3596,3 +3596,92 @@ done, one reading a variant step not done, and one reaching a variant step throu
 condition are each refused with `selector_reads_variant_step` naming the variant, the term and the
 step, with nothing published; a `when` reading a common step done is accepted (control), and the
 frontier selects that variant once the common step's act is recorded.
+
+## Amendment 17 (2026-12-04): a recorded choice outside the form's values
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+`operation.check` reports when an effective fact answers a choice field with a value the field
+does not list. This is a check of recorded data. It changes neither which facts `record` accepts
+nor the frontier, and adds no check of the domains of non-choice fields.
+
+### A17.1 The facts and forms checked
+
+Read the operation's records under the requested `as_of` and `basis`, using section 9's cut and
+order. For each identity and field, check its effective fact, the latest one under that read,
+not every fact ever recorded. For this check, the checked population is every document type
+named by a step of the pinned operation type, its current Forms revisions and the existing
+broader places of the typed projection, regardless of whether a unit is currently asked or
+done. Project the facts as A12.2 projects answers, preserving subject, identity, row and
+current-state placement; existing broader-place relationships and traversal stay unchanged.
+This choice-domain check applies only to typed operations; A15.3's checks of untyped
+operations are unchanged.
+
+Read the current revision of each checked form by A15.11's creation-time and revision tie rule.
+The record cut does not select an old Forms revision. A checked form which no longer prints a
+field supplies no historical line in its place. If none of the checked forms prints the field,
+that fact gives no finding under this amendment.
+
+Use the forms pack's choice-value matching, including its accepted answer shapes and name
+normalization. A choice-domain finding is independent of whether the form currently asks a
+line printing the field: a rule-disabled or optional line does not turn an invalid recorded
+choice into a valid one. Its line citations say which checked lines print the field and whether
+each is asked. The operation pack does not reimplement the form's rules or invent another
+choice domain. Forms read or check failures propagate as errors, never as an empty finding list
+or permission to use an older revision.
+
+### A17.2 The finding
+
+Each member rejected by the Forms choice-domain check gives one operation finding:
+
+```text
+{kind: "value_outside_domain", field, identity?,
+ fact: {key, sequence, observed_at, recorded_by},
+ value, position, allowed,
+ lines: [{form, revision, line, item, asked}]}
+```
+
+`field` is the Forms field's canonical name. `identity`, when present, is the fact's identity.
+`fact` is the existing operation fact citation (A7.3, A11.1), including a null `recorded_by`
+for a record written before the store kept it. `value` is the rejected scalar or array member
+as recorded. `position` is null for a scalar fact value, or the member's zero-based position
+in the original array. Equal rejected members at different positions give different findings;
+valid members give none. `allowed` lists the field's allowed value names as Forms returns them.
+
+`lines` lists the checked-form lines printing that field, with their form and revision, the
+line's id in `line`, its printed label in `item`, and the Forms decision in boolean `asked`.
+It is a citation list, not a claim that each line is required. Reaching the same line through
+several steps does not duplicate it, and several printed lines do not multiply a finding for
+one rejected member. No finding is emitted with an empty citation list.
+
+A later valid fact for the same identity and field removes the finding from reads whose cut
+and order make it effective. A read before that correction still cites the earlier bad fact.
+Recording the correction does not delete or rewrite that fact.
+
+### A17.3 Independence and acceptance
+
+These findings are part of `operation.check` even when the type declares no `facts.after`.
+The absence of a `fact_before_step` check does not disable this check.
+`fact_before_step` keeps its existing findings and citations; the frontier does not read either
+kind of finding (A7.4). No instance record or graph node is written by the check.
+
+Draft #6894 row 16 covers these arms; its allocation is subject to acceptance:
+
+- A choice field printed by a checked form has a bad effective scalar fact: one finding with
+  the canonical field, the exact fact citation, null position, allowed names and line citations.
+  The same fact on a non-choice field gives none under this amendment.
+- A choice array with valid and invalid members gives one finding per invalid member with its
+  original position; two equal bad members remain two findings.
+- The field is printed on both an asked and a rule-disabled line: both lines are cited with
+  their own `asked` value, and the rejected member gives one finding. Disabling every such line
+  does not hide that finding. No checked form printing the field is the negative control.
+- A later valid fact clears the finding after its cut, while a read before it still returns the
+  old finding. Out-of-recording-order times and an equal-time sequence tie follow the selected
+  basis. Facts for two bound identities remain separate and cite the right identity.
+- Loading a current revision without that line removes its citation without falling back to
+  the old revision. An idempotent reload of the old revision does not resurrect it. A Forms
+  read failure fails the call.
+- Completing the step which names the form, or leaving its unit unasked, does not remove a
+  choice finding from that form. A type with no `facts.after` still gives the finding. Adding
+  a fact-before-step case preserves that finding as well, and frontier replies before and
+  after this check are equal.
