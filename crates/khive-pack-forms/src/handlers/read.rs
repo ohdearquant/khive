@@ -8,10 +8,10 @@ use khive_types::EdgeRelation;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::params;
 use super::views::{field_reply, usage};
-use super::write::{DECISION, FORMAT, LOG_KEYS};
+use super::write::{replay_necessity, DECISION, LOG_KEYS};
 use super::Ctx;
+use super::{params, premises, rule_origin};
 use crate::store::{
     aliases, definition, invalid, is_general, is_stating, is_system, label, line_relation, prop,
     prop_text, props, scalar, strings, type_of, wordings, Graph, FORM_KEY_SEPARATOR,
@@ -51,10 +51,14 @@ fn source(node: &Entity) -> Value {
         }),
         FORM_SECTION => json!({"form": prop_text(node, "form_key")}),
         FORM_ITEM => json!({"form": prop_text(node, "form_key"), "page": prop(node, "page")}),
-        FORM_RULE => json!({
-            "form": prop_text(node, "form_key"),
-            "page": prop(node, "source_page"),
-        }),
+        FORM_RULE => {
+            let mut view = json!({
+                "form": prop_text(node, "form_key"),
+                "page": prop(node, "source_page"),
+            });
+            rule_origin::decorate(node, &mut view);
+            view
+        }
         FORM_SUBJECT => json!({"form": prop_text(node, "form_key")}),
         _ => Value::Null,
     }
@@ -319,19 +323,28 @@ pub(super) fn names(graph: &Graph, ids: &[Uuid]) -> Vec<String> {
         .collect()
 }
 
-fn rules_of(graph: &Graph, form_key: &str) -> Vec<Value> {
+fn rules_of(graph: &Graph, form_key: &str) -> Result<Vec<Value>, RuntimeError> {
     graph
         .of_type(FORM_RULE)
         .into_iter()
-        .filter(|r| prop_text(r, "form_key").as_deref() == Some(form_key))
+        .filter(|rule| prop_text(rule, "form_key").as_deref() == Some(form_key))
         .map(|rule| {
-            json!({
-                "id": rule.id.to_string(),
-                "text": prop_text(rule, "text"),
+            let mut view = json!({
+                "id": rule.id.to_string(), "text": prop_text(rule, "text"),
                 "page": prop(rule, "source_page"),
                 "premises": names(graph, &graph.out(rule.id, EdgeRelation::DependsOn)),
                 "conclusions": names(graph, &graph.out(rule.id, EdgeRelation::Enables)),
-            })
+            });
+            if let Some(groups) = premises::of(rule)? {
+                view["when"] = premises::view(graph, &groups)?;
+            }
+            rule_origin::decorate(rule, &mut view);
+            if rule_origin::learned(rule) {
+                if let Some(pending) = prop(rule, "premises_pending") {
+                    view["premises_pending"] = pending.clone();
+                }
+            }
+            Ok(view)
         })
         .collect()
 }
@@ -413,6 +426,11 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
         "edges": edges.iter().map(|(s, r, t)| json!({"source": s, "relation": r, "target": t})).collect::<Vec<_>>(),
     });
     match type_of(root) {
+        FORM_RULE => {
+            if let Some(groups) = premises::of(root)? {
+                reply["when"] = premises::view(&graph, &groups)?;
+            }
+        }
         FORM => {
             let key = graph.key(root.id).unwrap_or_default();
             reply["outline"] = outline(&graph, root)?;
@@ -424,7 +442,7 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             reply["relations_pending"] = prop(root, "relations_pending")
                 .cloned()
                 .unwrap_or(json!([]));
-            reply["rules"] = json!(rules_of(&graph, &key));
+            reply["rules"] = json!(rules_of(&graph, &key)?);
             reply["related"] = json!({
                 "competes_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::CompetesWith)),
                 "composed_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::ComposedWith)),
@@ -766,15 +784,26 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
     for entity_type in ALL_TYPES {
         for node in graph.of_type(entity_type) {
             // A stating line has nobody who fills it in, and a system has no origin.
-            let missing: Vec<&str> = vocab::required_properties(entity_type)
+            let mut missing: Vec<&str> = vocab::required_properties(entity_type)
                 .iter()
                 .copied()
                 .filter(|key| !(*key == "filled_by" && is_stating(node)))
                 .filter(|key| {
                     !(*key == "origin" && entity_type == DOCUMENT_TYPE && is_system(node))
                 })
+                .filter(|key| {
+                    !(*key == "source_page"
+                        && entity_type == FORM_RULE
+                        && rule_origin::learned(node))
+                })
                 .filter(|key| !present(node, key))
                 .collect();
+            if entity_type == FORM_RULE
+                && rule_origin::learned(node)
+                && !rule_origin::valid_evidence(node)
+            {
+                missing.push("evidence");
+            }
             if !missing.is_empty() {
                 let mut entry = brief_of(node);
                 entry["missing"] = json!(missing);
@@ -782,9 +811,8 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
             }
             let sourced = match entity_type {
                 FORM => present(node, "source_url") && present(node, "source_sha256"),
-                FORM_SECTION | FORM_ITEM | FORM_RULE | FORM_SUBJECT => {
-                    graph.form_of(node).is_some()
-                }
+                FORM_RULE => graph.form_of(node).is_some() && rule_origin::valid_source(node),
+                FORM_SECTION | FORM_ITEM | FORM_SUBJECT => graph.form_of(node).is_some(),
                 FIELD => {
                     is_general(node)
                         || rule_fields.contains(&node.id)
@@ -889,7 +917,7 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
 
     let nodes: Vec<Value> = by_key
         .iter()
-        .map(|(key, node)| {
+        .map(|(key, node)| -> Result<Value, RuntimeError> {
             let mut properties = props(node);
             if let Some(means) = properties.get("means") {
                 let mapped: Vec<String> = strings(Some(means))
@@ -899,15 +927,26 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
                     .collect();
                 properties.insert("means".to_owned(), json!(mapped));
             }
-            json!({
+            if let Some(groups) = properties.get("premise_groups") {
+                let mapped = premises::map_targets(groups, |id| {
+                    Uuid::parse_str(id)
+                        .ok()
+                        .and_then(|id| keys.get(&id).cloned())
+                        .ok_or_else(|| {
+                            invalid("a grouped premise target cannot be exported without loss")
+                        })
+                })?;
+                properties.insert("premise_groups".to_owned(), mapped);
+            }
+            Ok(json!({
                 "key": key,
                 "type": type_of(node),
                 "name": node.name,
                 "description": node.description,
                 "properties": properties,
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let mut edges: Vec<(String, &'static str, String)> = graph
         .edges()
         .iter()
@@ -996,7 +1035,7 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
     log.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
     Ok(json!({
-        "format": FORMAT,
+        "format": replay_necessity::export_format(&nodes),
         "nodes": nodes,
         "edges": edges.iter().map(|(s, r, t)| json!({"source": s, "relation": r, "target": t})).collect::<Vec<_>>(),
         "log": log.into_iter().map(|(annotates, content, _, properties)| json!({
