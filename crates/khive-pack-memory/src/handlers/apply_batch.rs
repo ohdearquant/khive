@@ -404,15 +404,19 @@ impl MemoryPack {
         let mut old_namespace: Option<String> = None;
         let mut old_in_shared = false;
         if let Some(id) = old_id {
+            // Check the caller's read scope before reflecting the row's kind or
+            // namespace. Shared, caller and declared-owned rows can be targets.
+            let may_disclose = |namespace: &str| {
+                namespace == Namespace::LOCAL
+                    || namespace == write_token.namespace().as_str()
+                    || write_token.owns(namespace)
+                    || token
+                        .visible_namespaces()
+                        .iter()
+                        .any(|visible| visible.as_str() == namespace)
+            };
             match self.runtime.resolve_by_id(token, id).await? {
-                None => {
-                    return refused(
-                        echo,
-                        None,
-                        refusal("old-unresolved", format!("no row resolves from id {id}")),
-                    )
-                }
-                Some(Resolved::Note(note)) => {
+                Some(Resolved::Note(note)) if may_disclose(&note.namespace) => {
                     if note.kind != "memory" {
                         return refused(
                             echo,
@@ -442,11 +446,18 @@ impl MemoryPack {
                     }
                     old_namespace = Some(note.namespace);
                 }
-                Some(_) => {
+                Some(Resolved::Entity(entity)) if may_disclose(&entity.namespace) => {
                     return refused(
                         echo,
                         None,
                         refusal("old-not-memory", "old row is not a memory note"),
+                    )
+                }
+                _ => {
+                    return refused(
+                        echo,
+                        None,
+                        refusal("old-unresolved", format!("no row resolves from id {id}")),
                     )
                 }
             }
