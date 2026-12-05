@@ -340,12 +340,30 @@ impl KhiveRuntime {
         query.direction =
             normalize_symmetric_direction(query.direction, query.relations.as_deref());
         let mut hits = Vec::new();
+        let mut scan_boundary: Option<NeighborCursor> = None;
         for ns in namespaces {
             let temp = NamespaceToken::for_namespace(ns.clone());
             let mut ns_hits = self
                 .graph(&temp)?
                 .neighbors_page(node_id, query.clone(), after, neighbor_kinds.clone())
                 .await?;
+            if query
+                .limit
+                .is_some_and(|limit| ns_hits.len() >= limit as usize)
+            {
+                if let Some(last) = ns_hits.last() {
+                    let candidate = NeighborCursor {
+                        weight: last.weight,
+                        node_id: last.node_id,
+                        edge_id: last.edge_id,
+                    };
+                    if scan_boundary.as_ref().is_none_or(|current| {
+                        crate::neighbor_cursor::compare_cursors(&candidate, current).is_lt()
+                    }) {
+                        scan_boundary = Some(candidate);
+                    }
+                }
+            }
             hits.append(&mut ns_hits);
         }
         hits.sort_by_key(|h| (h.node_id, h.edge_id));
@@ -394,6 +412,7 @@ impl KhiveRuntime {
             hits,
             entity_kinds: screen.entity_kinds,
             scanned,
+            scan_boundary,
             unresolved,
         })
     }

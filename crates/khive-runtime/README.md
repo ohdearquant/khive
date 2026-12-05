@@ -84,6 +84,30 @@ caller verifies the origin and its record-kind scope first; the registry retains
 the original token and does not repeat that lookup for every namespace or page
 window. The returned scan count includes rows dropped by the destination screen.
 
+`neighbor_scan_for_kg_read` and `neighbor_scan_for_resolved_kg_read` retain screened
+rows in `KgNeighborScan`. Callers may inspect its window immutably, then use
+`into_prefix` to restrict those fetched rows to a common scan boundary. Arbitrary
+caller-supplied rows cannot be compared with a private boundary. A
+`NeighborCursorScope` binds the effective page/query parameters, projection,
+mailbox view, caller, read namespaces, anchor and runtime/backend instance. Its
+scan watermark includes rows dropped by the destination screen; among
+unexhausted namespace windows it is the earliest boundary, so a consumer can
+avoid skipping another namespace's unseen rows. The consumer still applies the
+current mailbox policy before returning hits.
+
+Encrypted continuations last only for the life of the issuing process and its
+runtime/backend binding. The format starts with version 1, followed by an
+XChaCha20-Poly1305 nonce, encrypted boundary and authentication tag, encoded as
+unpadded base64url. No durable key or per-cursor state is stored. A restart,
+deploy, changed scope or replaced runtime can invalidate a cursor. The named
+`neighbor_cursor_unavailable` refusal tells the client: "This neighbor cursor can
+expire when the process restarts or is replaced by a deploy. List again from the
+start without after." It is not an instruction to retry the same cursor.
+Existing finite visible JSON cursors keep their separate legacy path; encrypted
+cursor failures never fall back to interpreting their contents as plaintext.
+These Runtime APIs are a prerequisite for the KG consumer; existing `neighbors`
+responses do not yet emit the encrypted format.
+
 Packs are composed through the builder, not `KhiveRuntime` directly:
 
 ```rust
