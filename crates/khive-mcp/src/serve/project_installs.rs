@@ -214,7 +214,8 @@ pub(crate) async fn find_or_create_project_entity(
 /// Build one project's install: its runtime, its kg registry, and its store at
 /// the current schema. The runtime takes `main`'s configuration except for the
 /// backend, the pack set and, for an entry that states `embed = false`, the
-/// embedding models.
+/// embedding models. Enabled installs share the main runtime's model instances;
+/// their vector stores and core-routed graph remain in the project backend.
 pub fn project_install(
     project: RegisteredProject,
     main: &KhiveRuntime,
@@ -255,9 +256,13 @@ fn project_install_staged(
     // (ADR-073) land in it, never in the main store. Attachment rows would be
     // invisible to the main store's blob sweep, so the selector refuses
     // attachment arguments under `project`.
-    let runtime = KhiveRuntime::try_from_backend(Arc::clone(&backend), config)
-        .map_err(at("runtime"))?
-        .with_core_backend(backend);
+    let runtime = if project.embed() {
+        KhiveRuntime::try_from_backend_with_shared_embedders(Arc::clone(&backend), config, main)
+    } else {
+        KhiveRuntime::try_from_backend(Arc::clone(&backend), config)
+    }
+    .map_err(at("runtime"))?
+    .with_core_backend(backend);
     let registry = kg_registry_over(&runtime).map_err(at("kg registry"))?;
     Ok(ProjectInstall::new(project, Arc::new(runtime), registry))
 }
