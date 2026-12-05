@@ -179,6 +179,8 @@ impl KhiveMcpServer {
         use rmcp::transport::{async_rw::AsyncRwTransport, stdio};
 
         self.ensure_projects_ready()?;
+        crate::daemon::ensure_stdio_pack_compatibility(&self.config_id, &self.default_namespace)
+            .await?;
         let _ = bridge_instance_id();
         self.stdio_bridge = true;
         self.bridge_executable = crate::daemon::executable::BridgeExecutable::current()
