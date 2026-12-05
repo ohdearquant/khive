@@ -76,6 +76,20 @@ The Phase-4b boot APIs are async source changes:
 `build_registry_for_multi_backend{,_with_db_anchor}`, and
 `build_server_multi_backend{,_with_db_anchor}` must now be awaited.
 
+## Uncertain email delivery
+
+When an SMTP body attempt has no established final outcome, the outbox records a
+`delivery_unknown` hold on the original outbound message. It preserves the current
+message and prior attempt history, removes its retry deadline and continues with
+other eligible messages. Once that hold is stored, ordinary outbox passes skip it;
+the hold does not claim delivery, rejection or a recipient receipt.
+
+The sender can inspect the hold's reason and time on the message. Generic updates,
+including JSON-null patches, cannot clear the transport-owned hold fields. This
+does not add an operator release command or eliminate repeats when the process
+stops before storing the hold, the write fails, or another worker is already sending.
+See [ADR-122 Amendment 5](../../docs/adr/ADR-122-email-outbound-delivery.md#amendment-5-2026-11-15-hold-email-with-unknown-smtp-delivery).
+
 ## Where this sits
 
 `khive-mcp` depends on `khive-db`, `khive-runtime`, `khive-storage`, `khive-request`, and

@@ -579,6 +579,10 @@ mod poll_timing_tests;
 #[path = "serve_outbox_claim_tests.rs"]
 mod outbox_claim_tests;
 
+#[cfg(all(test, feature = "channel-email"))]
+#[path = "serve_delivery_unknown_tests.rs"]
+mod delivery_unknown_tests;
+
 #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
 #[path = "serve_outbox.rs"]
 mod outbox;
