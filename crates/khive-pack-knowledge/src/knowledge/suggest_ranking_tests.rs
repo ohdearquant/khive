@@ -408,6 +408,13 @@ const COMPOSE_COHORT_QUERY: &str =
     "zxqalpha zxqbravo zxqcharlie zxqdelta zxqecho zxqfoxtrot zxqgolf zxqhotel zxqindia zxqjuliet";
 const COMPOSE_COHORT_DOMAINS: usize = 41;
 const COMPOSE_COHORT_MARKER: &str = "COHORT_DOMAIN_";
+const COMPOSE_COLLISION_MARKER: &str = "WORD_SENSE_DOMAIN_";
+const COLLISION_QUERY: &str =
+    "Lattice tune inference optional dependency default features serve download and local model loading constructor compatibility";
+const CONTEXT_QUERY: &str =
+    "tune inference optional dependency default features serve download and local model loading constructor compatibility";
+const RUST_QUERY: &str =
+    "Rust cargo features and optional dependency flags for constructor compatibility and model packaging";
 
 tokio::task_local! {
     static COHORT_RERANK_TEXTS: Arc<std::sync::Mutex<Vec<String>>>;
@@ -415,6 +422,20 @@ tokio::task_local! {
 
 fn cohort_vector(text: &str) -> Vec<f32> {
     let dimensions = EmbeddingModel::AllMiniLmL6V2.dimensions();
+    if let Some((_, sense)) = text.split_once(COMPOSE_COLLISION_MARKER) {
+        let mut vector = vec![0.0; dimensions];
+        let axis = if sense.starts_with("software") { 0 } else { 1 };
+        vector[axis] = 1.0;
+        return vector;
+    }
+    if [COLLISION_QUERY, CONTEXT_QUERY, RUST_QUERY]
+        .into_iter()
+        .any(|query| text.contains(query))
+    {
+        let mut vector = vec![0.0; dimensions];
+        vector[0] = 1.0;
+        return vector;
+    }
     // These nonce terms occur in no fixture name/content. The semantic query
     // remains nonzero even if the provider adds a role prefix to the text.
     if text.contains(COMPOSE_COHORT_QUERY) {
@@ -458,7 +479,10 @@ impl EmbeddingService for CohortEmbedService {
             capture.lock().expect("domain embedding log").extend(
                 texts
                     .iter()
-                    .filter(|text| text.contains(COMPOSE_COHORT_MARKER))
+                    .filter(|text| {
+                        text.contains(COMPOSE_COHORT_MARKER)
+                            || text.contains(COMPOSE_COLLISION_MARKER)
+                    })
                     .cloned(),
             );
         });
@@ -723,5 +747,120 @@ async fn compose_presentation_limit_preserves_rerank_cohort_and_selected_prefix(
         assert!(response["data"]["count"]
             .as_u64()
             .is_some_and(|count| count > 0));
+    }
+}
+
+#[tokio::test]
+async fn compose_uses_software_context_across_all_five_auto_selected_domains() {
+    use khive_storage::types::SqlValue;
+
+    let corpus = tempfile::TempDir::new().expect("word-sense tempdir");
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: Some(corpus.path().join("word-sense.db")),
+        default_namespace: Namespace::local(),
+        embedding_model: Some(EmbeddingModel::AllMiniLmL6V2),
+        gate: Arc::new(AllowAllGate),
+        packs: vec!["kg".to_owned(), "knowledge".to_owned()],
+        ..RuntimeConfig::no_embeddings()
+    })
+    .expect("word-sense runtime");
+    runtime
+        .try_register_embedder(CohortEmbedProvider)
+        .expect("install the controlled sense encoder");
+    let seed = build_registry(&runtime);
+    for (sense, title, description) in [
+        (
+            "physics",
+            "Lattice QCD Spectrum",
+            "Gauge ensembles, Monte Carlo sampling, Euclidean correlators and hadron masses.",
+        ),
+        (
+            "software",
+            "Adapter Registry Packaging",
+            "Deferred plug-in activation, artifact distribution and backward-compatible initialization.",
+        ),
+    ] {
+        for index in 0..5 {
+            let slug = format!("{sense}-domain-{index}");
+            let member = format!("{sense}-member-{index}");
+            let member_id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, member.as_bytes());
+            cohort_statement(
+                &runtime,
+                "INSERT INTO knowledge_atoms(id,namespace,slug,name,content,tags,status,finalized,created_at,updated_at,deleted_at) VALUES(?1,'local',?2,?2,?3,'[]','reviewed',1,0,0,NULL)",
+                vec![
+                    SqlValue::Text(member_id.to_string()),
+                    SqlValue::Text(member.clone()),
+                    SqlValue::Text(description.into()),
+                ],
+            )
+            .await;
+            seed.dispatch(
+                "knowledge.upsert_domains",
+                json!({"domains":[{
+                    "slug": slug,
+                    "name": format!("{title} {index}"),
+                    "description": format!("{COMPOSE_COLLISION_MARKER}{sense}_{index} {description}"),
+                }]}),
+            )
+            .await
+            .expect("publish word-sense domain");
+            cohort_statement(
+                &runtime,
+                "UPDATE knowledge_domains SET members=?1 WHERE namespace='local' AND slug=?2",
+                vec![
+                    SqlValue::Text(serde_json::to_string(&[member]).unwrap()),
+                    SqlValue::Text(slug),
+                ],
+            )
+            .await;
+        }
+    }
+    seed.dispatch("knowledge.index", json!({"rebuild_ann": true}))
+        .await
+        .expect("index both sets of fixture domains");
+    drop(seed);
+
+    let (registry, ann) = build_cohort_registry(&runtime);
+    let model = runtime.default_embedder_name().to_owned();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let key = vamana::AnnKey::new("local", &model);
+    let _ = vamana::ensure_ann_for_model(&runtime, &token, &ann, &model).await;
+    assert!(vamana::wait_ready(&ann, &key, 0, 1).await);
+    vamana::simulate_warming_in_flight(&ann, key);
+
+    for query in [COLLISION_QUERY, CONTEXT_QUERY, RUST_QUERY] {
+        let (response, cohort) = dispatch_cohort_compose(
+            &registry,
+            json!({"query": query, "auto_limit": 5, "max_tokens": 1200, "blend_kg": false}),
+        )
+        .await;
+        let domains = response["data"]["domains"].as_array().unwrap();
+        assert_eq!(domains.len(), 5, "{response}");
+        assert!(
+            domains.iter().all(|entry| {
+                entry["slug"]
+                    .as_str()
+                    .is_some_and(|slug| slug.starts_with("software-domain-"))
+            }),
+            "{response}"
+        );
+        assert!(response["data"]["count"]
+            .as_u64()
+            .is_some_and(|count| count > 0));
+        assert_eq!(
+            cohort
+                .iter()
+                .filter(|text| text.contains("WORD_SENSE_DOMAIN_software"))
+                .count(),
+            5,
+            "all five eligible software domains must reach fresh reranking"
+        );
+        if query == COLLISION_QUERY {
+            assert_eq!(
+                cohort.iter().filter(|text| text.contains("WORD_SENSE_DOMAIN_physics")).count(),
+                5,
+                "the literal word must send all five off-topic candidates into the same reranking cohort"
+            );
+        }
     }
 }
