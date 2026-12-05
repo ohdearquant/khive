@@ -4161,19 +4161,24 @@ version published by `define`, the actor whose call published it, which `define`
 version (`published_by`, added in A15.12 step 5). So no actor approves a version it wrote, and one
 actor cannot propose and publish alone, since the approval that completes a version 1 proposal
 publishes it (A15.7). Where the author is the only actor holding a role a part allows, that part
-waits for another actor with the role. The check is made when `approve` writes its row. A type
-published before this amendment stores no author, and it declares no approvers (A21.1), so no
-actor may approve it. Whether a stored approval counts is read against the version being read: an
-approval row matching a part's digest counts only when that version allows the row's role for that
-part. A new version that changes only who may approve keeps
-every part digest, and of the approvals that match, those whose role it still allows count and the
-others do not. `contract` gives, per part, its digest, `approvals` (the rows matching the digest
-whose role the version allows) and `approvals_not_allowed` (the rows matching the digest whose role
-it does not, each with actor, role and the version approved). A version is approved when every
-part's `approvals` is non-empty. For a proposed version 1 the allowed roles are the proposal's
-`approvers`. Leaving a role out is not a revocation: a later version that allows that role again
-counts its matching approvals again, and `contract` gives each approval with the version it was
-made under. Withdrawing one approval is not part of this amendment.
+waits for another actor with the role. Author and approver are compared as the actor ids the calls'
+tokens carry. Because an approval row counts for every later version whose part keeps its digest,
+the read checks the author again: a stored approval counts for a version only when its actor is not
+that version's author, so an actor that approved a part and then publishes a version keeping it
+does not approve its own version by that row. A type published before this amendment stores no
+author, and it declares no approvers (A21.1), so no actor may approve it. Whether a stored approval
+counts is read against the version being read: an approval row matching a part's digest counts
+only when that version allows the row's role for that part and the row's actor is not the version's
+author. A new version that changes only who may approve keeps every part digest, and of the
+approvals that match, those whose role it still allows count and the others do not. `contract`
+gives, per part, its digest, `approvals` (the rows matching the digest that count) and
+`approvals_not_allowed` (the rows matching the digest that do not, each with actor, role, the
+version approved and `reason`: `role` when the version does not allow the row's role, `author` when
+the row's actor is the version's author). A version is approved when every part's `approvals` is
+non-empty. For a proposed version 1 the allowed roles are the proposal's `approvers`, and its author
+is the proposer. Leaving a role out is not a revocation: a later version that allows that role
+again counts its matching approvals again, and `contract` gives each approval with the version it
+was made under. Withdrawing one approval is not part of this amendment.
 
 ### A21.4 Acceptance
 
@@ -4199,12 +4204,15 @@ made under. Withdrawing one approval is not part of this amendment.
   unless a derived edge of that later step changes.
 - A named condition whose body changes changes every part that reads it.
 - A new version that changes only the approving roles keeps every digest: an approval by a role no
-  longer allowed is listed under `approvals_not_allowed`, the part reads unapproved when no other
-  approval counts, and `approve` refuses that role for the new version.
+  longer allowed is listed under `approvals_not_allowed` with `reason` `role`, the part reads
+  unapproved when no other approval counts, and `approve` refuses that role for the new version.
 - A later version that allows again a role an earlier version left out counts that role's approvals
   whose digest still matches, each given with the version it was made under.
 - `approve` by the version's author is refused with `approver_is_author`, whatever its role: the
   proposer through its proposal, of any version, and the actor that published a version by
   `define`; another actor whose role is allowed is accepted.
+- An actor that approved a part of version N and then publishes version N+1 by `define`, keeping
+  that part's digest, has that row listed for N+1 under `approvals_not_allowed` with `reason`
+  `author`; the row still counts for version N.
 - A variant whose `when` changes changes the slot part of every step it names, and a change to the
   declaration of a field a requirement reads changes that requirement's part.
