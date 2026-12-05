@@ -3939,8 +3939,9 @@ of the steps or counts the act once per step.
 A15.4 orders an element after an earlier one when a requiring line of the later element's document
 type names the earlier document type or a field that type states. A line of the later document
 type's forms that asks a value for a field is a need of that field, and an earlier element whose
-document type states that field meets it. A line that takes an attached document remains a need of
-that document type. Both kinds are read exactly as A15.10 reads requiring lines (as A8.3 reads a
+document type is a different type that states that field meets it. A document type's own lines never
+order two elements of that same document type. A line that takes an attached document remains a need
+of that document type. Both kinds are read exactly as A15.10 reads requiring lines (as A8.3 reads a
 line under a step), and the walk continues through the met document type's own lines, with a
 visited guard. This reads lines the forms pack already stores; no Forms record, reply or stored
 line changes.
@@ -3956,9 +3957,12 @@ one is written. `trace` writes no node and does not say that the node exists; th
 
 ### A20.6 Refusals and acceptance
 
-`traces` reads each operation it groups as `trace` does. A refusal for one of them refuses the whole
-read with the same code, naming that operation, and returns no partial groups or counts. Both codes
-are new, and neither changes a reply that succeeds.
+`trace` on one operation refuses as A20.2 and A20.3 say. `traces` groups every operation it can
+read as `trace` reads it, and returns beside the groups `refused`: one row per matched operation
+that `trace` would refuse, giving the operation and the refusal code, ordered by operation id. N
+counts every operation the filter matched, and the group counts and the refused rows add up to N.
+No operation is left out or grouped under an element it does not resolve to. Both codes are new,
+and a `traces` read with no refused operation gives `refused` empty.
 
 Acceptance arms:
 
@@ -3975,8 +3979,9 @@ Acceptance arms:
   different document types it makes `trace` refuse with `trace_document_type_ambiguous`.
 - A document type whose form asks a field that an earlier element's document type states comes
   after that element; with the asking line removed from the current revision the pair is unordered
-  (control). An attachment requiring line orders as before.
+  (control). An attachment requiring line orders as before. Two documents of one type whose form
+  asks and states the same field are unordered.
 - Each element carries `operation/act_type/<canonical name>` and `forms/document_type/<id>`, and
   the working graph holds the same nodes before and after the read.
-- `traces` over a filter that matches one refusing operation refuses whole, naming it; with that
-  operation outside the filter it groups the rest.
+- A `traces` filter matching one refusing operation and two readable ones returns the two grouped,
+  one `refused` row naming the operation and its code, and N = 3.
