@@ -1074,7 +1074,7 @@ pub(crate) async fn terms(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtim
     Ok(json!({ "terms": lists }))
 }
 
-/// forms.subjects: the subjects one form revision declares, the revision loaded last unless
+/// forms.subjects: the subjects one form revision declares, the current revision unless
 /// one is named.
 pub(crate) async fn subjects(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
