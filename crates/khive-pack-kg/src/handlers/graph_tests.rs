@@ -762,3 +762,250 @@ async fn neighbors_full_projection_carries_note_content_as_get_returns_it() {
     }
     assert_eq!(seen.len(), 3, "every neighbor arrives once by cursor");
 }
+
+/// A neighbor or path record outside the caller's read scope is not returned,
+/// even when the edge reaching it is in scope (ADR-007, neighbors and
+/// traverse qualification, point 2). Controls: an in-scope neighbor on the
+/// same anchor is returned, and a caller whose read scope holds the other
+/// namespace receives its records.
+#[tokio::test]
+async fn neighbors_omit_records_outside_the_read_scope() {
+    let rt = KhiveRuntime::memory().expect("in-memory runtime must succeed");
+    let local = rt.authorize(Namespace::local()).expect("authorize local");
+    let private_ns = Namespace::parse("private-n").expect("valid namespace");
+    let private = rt.authorize(private_ns.clone()).expect("authorize private");
+    let reader = rt
+        .authorize_with_visibility(Namespace::local(), vec![private_ns])
+        .expect("authorize reader");
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    let registry = builder.build().expect("registry build");
+    let pack = KgPack::new(rt);
+    let call = |token: &'static str, verb: &'static str, params: serde_json::Value| {
+        let (pack, registry) = (&pack, &registry);
+        let token = match token {
+            "local" => &local,
+            "reader" => &reader,
+            _ => &private,
+        };
+        async move {
+            pack.dispatch(verb, params, registry, token)
+                .await
+                .unwrap_or_else(|error| panic!("{verb}: {error}"))
+        }
+    };
+
+    let anchor = call(
+        "local",
+        "create",
+        json!({"kind": "entity", "name": "ScopeAnchor", "entity_kind": "concept"}),
+    )
+    .await;
+    let anchor_id = anchor["id"].clone();
+    let in_scope = call(
+        "local",
+        "create",
+        json!({"kind": "entity", "name": "InScope", "entity_kind": "concept"}),
+    )
+    .await;
+    let private_note = call(
+        "private",
+        "create",
+        json!({"kind": "note", "note_kind": "observation", "name": "PrivateNote",
+            "content": "private body"}),
+    )
+    .await;
+    let private_entity = call(
+        "private",
+        "create",
+        json!({"kind": "entity", "name": "PrivateEntity", "entity_kind": "concept"}),
+    )
+    .await;
+    for target in [&in_scope["id"], &private_entity["id"]] {
+        call(
+            "local",
+            "link",
+            json!({"source_id": anchor_id, "target_id": target, "relation": "supports", "weight": 1.0}),
+        )
+        .await;
+    }
+    call(
+        "local",
+        "link",
+        json!({"source_id": private_note["id"], "target_id": anchor_id, "relation": "annotates", "weight": 1.0}),
+    )
+    .await;
+
+    let listed = call("local", "list", json!({"kind": "note"})).await;
+    assert!(
+        !listed.to_string().contains("PrivateNote"),
+        "precondition: the note is outside the caller's read scope: {listed}"
+    );
+
+    let private_ids = [private_note["id"].clone(), private_entity["id"].clone()];
+    let mut returned = Vec::new();
+    // `id` names the neighbor in the record projections; the edge
+    // projection names it as an endpoint.
+    let endpoints = |hit: &serde_json::Value| {
+        [&hit["id"], &hit["source_id"], &hit["target_id"]]
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for projection in ["record", "summary", "full", "edge"] {
+        for (caller, expect_private) in [("local", false), ("reader", true)] {
+            let page = call(
+                caller,
+                "neighbors",
+                json!({"id": anchor_id, "limit": 10, "projection": projection}),
+            )
+            .await;
+            let hits = page["neighbors"].as_array().expect("page");
+            let named: Vec<serde_json::Value> = hits.iter().flat_map(endpoints).collect();
+            assert!(
+                named.contains(&in_scope["id"]),
+                "control, {caller} {projection}: {page}"
+            );
+            for id in &private_ids {
+                if named.contains(id) != expect_private {
+                    returned.push(format!("{caller} {projection}: {page}"));
+                }
+            }
+        }
+    }
+    // The context verb reads the same adjacency.
+    for (caller, expect_private) in [("local", false), ("reader", true)] {
+        let context = call(
+            caller,
+            "context",
+            json!({"entity_ids": [anchor_id], "hops": 1, "direction": "both"}),
+        )
+        .await;
+        let text = context.to_string();
+        assert!(
+            text.contains(in_scope["id"].as_str().expect("id")),
+            "control, {caller} context: {context}"
+        );
+        for id in &private_ids {
+            if text.contains(id.as_str().expect("id")) != expect_private {
+                returned.push(format!("{caller} context: {context}"));
+            }
+        }
+    }
+    for (caller, expect_private) in [("local", false), ("reader", true)] {
+        let paths = call(
+            caller,
+            "traverse",
+            json!({"roots": [anchor_id], "max_depth": 1, "direction": "both"}),
+        )
+        .await;
+        let nodes: Vec<serde_json::Value> = paths
+            .as_array()
+            .expect("paths")
+            .iter()
+            .flat_map(|path| path["nodes"].as_array().expect("nodes").clone())
+            .map(|node| node["id"].clone())
+            .collect();
+        assert!(
+            nodes.contains(&in_scope["id"]),
+            "control, {caller} traverse: {paths}"
+        );
+        for id in &private_ids {
+            if nodes.contains(id) != expect_private {
+                returned.push(format!("{caller} traverse: {paths}"));
+            }
+        }
+    }
+    assert!(
+        returned.is_empty(),
+        "read scope not applied (local must not see private-n, reader must):\n{}",
+        returned.join("\n")
+    );
+}
+
+/// A neighbors page that drops records ranked ahead of the caller's
+/// neighbors (outside the read scope, or deleted) still fills to its limit
+/// and hands a cursor while more rows remain, so a caller walking pages
+/// reaches every neighbor it may read.
+#[tokio::test]
+async fn neighbors_pages_fill_past_dropped_records() {
+    let rt = KhiveRuntime::memory().expect("in-memory runtime must succeed");
+    let local = rt.authorize(Namespace::local()).expect("authorize local");
+    let private = rt
+        .authorize(Namespace::parse("private-n").expect("valid namespace"))
+        .expect("authorize private");
+    let mut builder = VerbRegistryBuilder::new();
+    builder.register(KgPack::new(rt.clone()));
+    let registry = builder.build().expect("registry build");
+    let pack = KgPack::new(rt);
+    let call = |private_caller: bool, verb: &'static str, params: serde_json::Value| {
+        let (pack, registry) = (&pack, &registry);
+        let token = if private_caller { &private } else { &local };
+        async move {
+            pack.dispatch(verb, params, registry, token)
+                .await
+                .unwrap_or_else(|error| panic!("{verb}: {error}"))
+        }
+    };
+    let entity = |private_caller: bool, name: String| {
+        let call = &call;
+        async move {
+            call(
+                private_caller,
+                "create",
+                json!({"kind": "entity", "name": name, "entity_kind": "concept"}),
+            )
+            .await["id"]
+                .clone()
+        }
+    };
+
+    for case in ["outside the read scope", "deleted"] {
+        let anchor = entity(false, format!("PageAnchor {case}")).await;
+        let mut dropped = Vec::new();
+        for index in 0..3 {
+            dropped.push(entity(case != "deleted", format!("Dropped {case} {index}")).await);
+        }
+        let mut readable = Vec::new();
+        for index in 0..3 {
+            readable.push(entity(false, format!("Readable {case} {index}")).await);
+        }
+        for (targets, weight) in [(&dropped, 0.9), (&readable, 0.5)] {
+            for target in targets {
+                call(
+                    false,
+                    "link",
+                    json!({"source_id": anchor, "target_id": target, "relation": "supports", "weight": weight}),
+                )
+                .await;
+            }
+        }
+        if case == "deleted" {
+            for target in &dropped {
+                call(false, "delete", json!({"id": target})).await;
+            }
+        }
+
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        let mut page_sizes = Vec::new();
+        for _ in 0..4 {
+            let mut params = json!({"id": anchor, "limit": 2, "projection": "summary"});
+            if let Some(cursor) = &after {
+                params["after"] = json!(cursor);
+            }
+            let page = call(false, "neighbors", params).await;
+            let hits = page["neighbors"].as_array().expect("page");
+            page_sizes.push(hits.len());
+            seen.extend(hits.iter().map(|hit| hit["id"].clone()));
+            match page["next_after"].as_str() {
+                Some(cursor) => after = Some(cursor.to_string()),
+                None => break,
+            }
+        }
+        assert_eq!(page_sizes, vec![2, 1], "{case}: page sizes");
+        seen.sort_by_key(|id| id.to_string());
+        readable.sort_by_key(|id| id.to_string());
+        assert_eq!(seen, readable, "{case}: every readable neighbor once");
+    }
+}

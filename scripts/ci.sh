@@ -63,6 +63,32 @@ phase_lockfile() {
     else
         cargo check --workspace --locked
     fi
+    # Every other committed lock has to match its manifests as well. khive-merge
+    # keeps its own lock beside path dependencies on workspace crates, so a
+    # workspace version bump leaves that lock stale until it is refreshed, and
+    # the forward-deployed phase that builds it runs only when khive-merge is in
+    # scope. The list comes from git, so a lock added later is covered without
+    # editing this phase; a list that does not name crates/Cargo.lock is a
+    # broken read and fails the phase.
+    repo_root="$SCRIPT_DIR/.."
+    locks=$(git -C "$repo_root" ls-files -- ':(glob)**/Cargo.lock') || {
+        echo "lockfile: cannot list the tracked Cargo.lock files" >&2
+        return 1
+    }
+    printf '%s\n' "$locks" | grep -qxF crates/Cargo.lock || {
+        echo "lockfile: the tracked list does not name crates/Cargo.lock: $locks" >&2
+        return 1
+    }
+    for lock in $locks; do
+        [ "$lock" = crates/Cargo.lock ] && continue
+        manifest="${lock%Cargo.lock}Cargo.toml"
+        echo "lockfile: $lock"
+        cargo metadata --format-version 1 --locked --manifest-path "$repo_root/$manifest" > /dev/null || {
+            echo "lockfile: $lock does not match its manifests; from the repository root run" \
+                "cargo update --workspace --manifest-path $manifest and commit the lock" >&2
+            return 1
+        }
+    done
 }
 
 phase_forward_deployed() {

@@ -164,6 +164,10 @@ Row identity fields already present and reused: `actor`, `verb`, `namespace`, `o
 measure and must be populated at this stage (the persisted audit row currently defaults
 it to 0).
 
+An update dispatch's success row carries resource.record = {kind, text_bytes}: the kind of the
+record updated and the UTF-8 byte length of its stored text after the update; it carries no id
+and no text, and it is not part of units or the response usage.
+
 ### (c) Phase-span `EventKind` variants, extending ADR-094's additive mechanism
 
 Background work that is not itself a verb dispatch (an ANN warm pass, a reindex, a
@@ -929,7 +933,7 @@ the per-dispatch audit row for a verb on `VerbRegistry::ADMISSION_DEGRADE_SAFE_V
 dropped best-effort instead of failing the dispatch. The caller still receives the read's
 successful result. The set is the constant `VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS`
 (`crates/khive-runtime/src/pack/registry_access.rs`), and the list below is that constant grouped by
-owning pack. Its count is taken from the code: at this revision the constant holds 81 entries. A
+owning pack. Its count is taken from the code: at this revision the constant holds 83 entries. A
 test fails when this list or this count differs from the constant, so an entry added on one side
 only cannot pass unnoticed.
 
@@ -952,6 +956,7 @@ only cannot pass unnoticed.
   `knowledge.topic`;
 - moodboard: `moodboard.model`, `moodboard.search`, `moodboard.preference`;
 - operation: `operation.frontier`, `operation.check`, `operation.resolve`, `operation.export_records`;
+- projects: `projects.list`, `projects.describe`;
 - schedule: `schedule.agenda`;
 - session: `session.list`, `session.resume`, `session.export`, `session.search`, `session.stats`;
 - tool: `tool.suggest`, `tool.describe`, `tool.list`, `tool.requests`, `tool.policies`.

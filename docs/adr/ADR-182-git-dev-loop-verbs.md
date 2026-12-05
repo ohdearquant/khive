@@ -1712,7 +1712,7 @@ existing actor-row parse test red; accepting `app` as an alias turned 134 red.
 
 ## Amendment 26 (2026-11-28): reporting a refused push
 
-**Status**: Proposed (2026-11-28, #6834). The ADR's Accepted status and every amendment above stand unchanged.
+**Status**: Accepted 2026-12-04 (#6834). The ADR's Accepted status and every amendment above stand unchanged.
 
 After the exact preflight in Amendment 6 item 1 passes, `git.push` reads the porcelain status for
 the requested destination ref. Two flags establish that this call did not move the ref. Both return
@@ -2048,7 +2048,7 @@ Acceptance arms added:
 
 ## Amendment 30 (2026-12-03): what a refused platform request said
 
-**Status**: Proposed (2026-12-03). The ADR's Accepted status and every amendment above stand unchanged.
+**Status**: Accepted 2026-12-04 (#7207), ahead of its implementation. The ADR's Accepted status and every amendment above stand unchanged.
 
 ### The gap
 
@@ -2178,7 +2178,7 @@ case red.
 
 ## Amendment 31 (2026-12-03): narrowing what the pull request, issue and check reads return
 
-**Status**: Proposed (2026-12-03). The ADR's Accepted status and every amendment above stand unchanged.
+**Status**: Accepted 2026-12-04 (#6900, #7062, #7063). The ADR's Accepted status and every amendment above stand unchanged.
 
 Adopted from callers that run these reads on every pass. Under Amendment 23 a listing reads up to a
 thousand rows when the caller wants the newest few; under Amendment 18 a log read returns two

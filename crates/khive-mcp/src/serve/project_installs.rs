@@ -7,34 +7,60 @@
 //! identity again, so a file swapped in under the path is refused rather than
 //! served. A project whose install fails is logged and left unserved, as a
 //! rejected registry entry is; the server still boots.
+//!
+//! Each served project's store holds one `project` entity in the curated
+//! layer, and the main store holds one `project` entity per registered
+//! project, carrying its name and repository slug and nothing read from the
+//! project store. Both are found by kind and name, or created at boot. The
+//! server never deletes either: an entry removed from the configuration
+//! leaves its main-store entity as it was, and the entry added back finds it
+//! again.
+//!
+//! Nor does the server bring one back. An anchor a maintainer deleted stays
+//! deleted: the boot finds the deleted row under the id it derives, leaves
+//! it as it is, and serves the project. Restoring the entity brings it back;
+//! an anchor purged outright is created again at the next boot.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use khive_db::StorageBackend;
+use khive_runtime::operations::EntityClaimSpec;
 use khive_runtime::{
-    BackendId, KhiveConfig, KhiveRuntime, PackRegistry, ProjectRegistry, RegisteredProject,
-    RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+    BackendId, KhiveConfig, KhiveRuntime, PackRegistry, ProjectInstall, ProjectRegistry,
+    ProjectServing, RegisteredProject, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
 };
-
-use crate::server::{ProjectInstall, ProjectServing};
+use khive_storage::types::PageRequest;
+use khive_storage::EntityFilter;
+use serde_json::{json, Value};
+use uuid::Uuid;
 
 /// The packs a project install serves. The code verbs under `project` read the
 /// entry's code map through the main registry, so no code pack is installed
 /// over a project store.
 const PROJECT_PACKS: &[&str] = &["kg"];
 
-/// Load `khive_cfg`'s project registry against `main` and build one install
-/// per registered project. `None` when the config registers no project.
-pub(crate) fn project_serving_for(
+/// The entity kind that stands for a project in a store.
+const PROJECT_KIND: &str = "project";
+/// The tag on a project entity the server created.
+const ANCHOR_TAG: &str = "project-anchor";
+
+/// Load `khive_cfg`'s project registry against `main`, build one install per
+/// registered project, and record them on `main` once, where the server and
+/// the projects pack read them. `None` when the config registers no project.
+///
+/// Each caller fills the runtime it has just built, and a new runtime starts
+/// with an empty record, so a rebuilt server or another server in the same
+/// process fills its own.
+pub(crate) async fn project_serving_for(
     khive_cfg: &KhiveConfig,
     main: &KhiveRuntime,
-) -> Option<Arc<ProjectServing>> {
+) -> anyhow::Result<Option<Arc<ProjectServing>>> {
     // Loading creates absent store files and installing opens each store as
     // a writer: work for the process that owns the stores, never for a client
     // that forwards to it.
     if super::is_forwarding_client() {
-        return None;
+        return Ok(None);
     }
     let registry = ProjectRegistry::load_for_runtime(
         main,
@@ -42,12 +68,19 @@ pub(crate) fn project_serving_for(
         &khive_cfg.projects,
     );
     if registry.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut installs = Vec::with_capacity(registry.len());
     let mut unserved = Vec::new();
     for project in registry.iter() {
-        match project_install_staged(project.clone(), main) {
+        let installed = match project_install_staged(project.clone(), main) {
+            Ok(install) => anchor_in_project(&install)
+                .await
+                .map(|()| install)
+                .map_err(|error| ("anchor", error)),
+            Err(failure) => Err(failure),
+        };
+        match installed {
             Ok(install) => installs.push(install),
             Err((stage, error)) => {
                 tracing::warn!(
@@ -56,13 +89,103 @@ pub(crate) fn project_serving_for(
                     error = %format!("{error:#}"),
                     "project is registered but its install failed; it is not served"
                 );
-                unserved.push((project.name().to_string(), stage));
+                unserved.push((project.clone(), stage));
             }
         }
+        if let Err(error) = anchor_in_main(main, project).await {
+            tracing::warn!(
+                project = project.name(),
+                error = %format!("{error:#}"),
+                "the main store's entity for this project was not written"
+            );
+        }
     }
-    Some(Arc::new(
-        ProjectServing::new(installs).with_unserved(unserved),
-    ))
+    let serving = Arc::new(ProjectServing::new(installs).with_unserved(unserved));
+    main.set_project_serving(Arc::clone(&serving))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(Some(serving))
+}
+
+/// The project's own entity, in its store's curated layer.
+async fn anchor_in_project(install: &ProjectInstall) -> anyhow::Result<()> {
+    let project = install.project();
+    find_or_create_project_entity(
+        install.runtime(),
+        project.name(),
+        json!({"layer": "curated", "repo": project.repo()}),
+    )
+    .await
+}
+
+/// The main store's entity for a registered project: its name and
+/// repository slug, nothing read from the project store.
+async fn anchor_in_main(main: &KhiveRuntime, project: &RegisteredProject) -> anyhow::Result<()> {
+    find_or_create_project_entity(main, project.name(), json!({"repo": project.repo()})).await
+}
+
+/// Find the live `project` entity named `name` in `runtime`'s default
+/// namespace, or create it with `properties`. A read-only store is only
+/// read. Two live entities of that kind and name are refused rather than
+/// one picked.
+pub(crate) async fn find_or_create_project_entity(
+    runtime: &KhiveRuntime,
+    name: &str,
+    properties: Value,
+) -> anyhow::Result<()> {
+    let token = runtime.authorize(runtime.config().default_namespace.clone())?;
+    let namespace = token.namespace().as_str().to_string();
+    let found = runtime
+        .entities(&token)?
+        .query_entities_count_free(
+            &namespace,
+            EntityFilter {
+                kinds: vec![PROJECT_KIND.into()],
+                names_ci: vec![name.into()],
+                namespaces: vec![namespace.clone()],
+                ..EntityFilter::default()
+            },
+            PageRequest {
+                offset: 0,
+                limit: 2,
+            },
+        )
+        .await?
+        .items;
+    match found.len() {
+        0 => {}
+        1 => return Ok(()),
+        _ => anyhow::bail!("two live {PROJECT_KIND} entities are named {name:?} in {namespace:?}"),
+    }
+    if runtime.is_read_only() {
+        return Ok(());
+    }
+    let seed = Uuid::new_v5(&Uuid::NAMESPACE_URL, b"khive:project-anchor:v1");
+    let id = Uuid::new_v5(&seed, format!("{namespace}\u{0}{name}").as_bytes());
+    // A deleted anchor stays deleted: the claim would refuse it, and the
+    // project is served without it.
+    if runtime
+        .get_entity_including_deleted(&token, id)
+        .await?
+        .is_some_and(|entity| entity.deleted_at.is_some())
+    {
+        return Ok(());
+    }
+    runtime
+        .claim_entity_if_absent(
+            &token,
+            EntityClaimSpec {
+                id,
+                kind: PROJECT_KIND.into(),
+                entity_type: None,
+                name: name.into(),
+                description: None,
+                properties: Some(properties),
+                tags: vec![ANCHOR_TAG.into()],
+                identity_tag: ANCHOR_TAG.into(),
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 /// Build one project's install: its runtime, its kg registry, and its store at

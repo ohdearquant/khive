@@ -38,6 +38,8 @@ mod project_registry;
 pub use project_registry::{
     ProjectConfig, ProjectRegistry, ProjectVisibility, RegisteredProject, TextExport,
 };
+mod project_serving;
+pub use project_serving::{ProjectInstall, ProjectServing};
 pub mod config;
 pub mod config_ledger;
 pub mod context;
@@ -227,7 +229,7 @@ pub use event_plane_read::test_support_exports as event_plane_read_test_support;
 pub use event_store_guard::EventAttribution;
 pub use fusion::FusionStrategy;
 pub use graph_traversal::PathNode;
-pub use kg_read::KgNeighborRead;
+pub use kg_read::{KgNeighborRead, KgNeighborWindow};
 pub use khive_db::env::{env_flag, env_parse_or};
 pub use khive_db::{
     checkpoint_once, run_checkpoint_task, run_migrations, stores::event::event_insert_statements,

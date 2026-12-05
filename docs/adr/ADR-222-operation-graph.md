@@ -542,7 +542,8 @@ in the pull request the build order above names, with these readings:
 - #6892 section 4.7 point 1 says "no instance row may be written into a namespace that a type-only
   token can read". Which tokens can read a namespace is set per token by configuration, which the
   pack does not see, so the pack enforces the part it can check: `open` and `record` refuse when the
-  write namespace is the one holding the pinned definition.
+  write namespace is the one holding the pinned definition, and `open` with no type refuses when the
+  write namespace publishes any operation definition (A15.1).
 - "As of" (#6892 section 4.5, row 12) and replay's "in time order" (#6893 section 3.1) read the
   observed time of each record (section 9).
 
@@ -2470,7 +2471,8 @@ A type-only token (#6892 section 4.7 point 1 and section 4.9 row 13) reaches no 
 through either verb. The pack enforces the part it can see, as it does for `open` and `record`
 (Acceptance, the reading of section 4.7 point 1). `import_records` is refused with
 `instance_in_type_namespace`, writing nothing, when an operation in the document pins a definition
-published in the caller's write namespace. `export_records` is refused with
+published in the caller's write namespace, or pins none while that namespace publishes any
+definition. `export_records` is refused with
 `instance_in_type_namespace` when `type` names a type published in the caller's write namespace, and
 when neither `ids` nor `type` is given and the caller's write namespace publishes any definition; a
 namespace that publishes types exports them with `export` and names its operations, if it holds any,
@@ -3269,6 +3271,10 @@ columns are null (section 9), and `version` and `type_namespace` are refused bes
 applies to the operation and to every binding given with it. Without it, the recorded time is used,
 as for every record. The operation also keeps `recorded_at`, the time the store wrote it, which
 `open` and `frontier` return; an operation an earlier build opened reads null there.
+
+An open with no type is refused with `instance_in_type_namespace`, writing nothing, when the
+namespace it writes publishes any operation definition, as a typed open is refused in the namespace
+holding its type (Acceptance, the reading of #6892 section 4.7 point 1).
 
 `open` takes `goals`, a list of terms from the goal list of the namespace the operation is written
 in (A15.2). A goal not in that list is refused with `unknown_goal`, naming the goal, and a namespace

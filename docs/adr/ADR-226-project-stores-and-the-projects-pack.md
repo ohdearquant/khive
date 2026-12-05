@@ -172,8 +172,8 @@ there are no edges across files. `lint` reports a reference whose target is gone
 
 ### 3. The verb surface: a `project` selector on the graph verbs
 
-The projects pack holds one kg install per registered project, built by the same `factory.create_install(runtime)`
-that builds the main kg install, over the project's runtime. A request carrying `project="<name>"` on a project-capable
+The server builds one kg install per registered project at boot, by the same `factory.create_install(runtime)`
+that builds the main kg install, over the project's runtime, and the projects pack reads them. A request carrying `project="<name>"` on a project-capable
 verb is dispatched to that install before any handler runs. The handler code is the code that serves the main store,
 so a project read returns the fields a main-store read returns.
 

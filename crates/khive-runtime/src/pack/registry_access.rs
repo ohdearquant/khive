@@ -96,6 +96,11 @@ impl VerbRegistry {
         )
     }
 
+    /// The KG read inventory across configured backends, when one is set.
+    pub(crate) fn kg_read_resolver(&self) -> Option<&crate::kg_read::KgReadResolver> {
+        self.kg_read_resolver.as_deref()
+    }
+
     /// Select the owning pack's backend for a note-kind KG read. The caller
     /// keeps its already-authorized token; this only selects storage.
     pub fn kg_note_read_runtime_for_kind<'a>(
@@ -656,6 +661,10 @@ impl VerbRegistry {
         ("operation", "operation.check"),
         ("operation", "operation.resolve"),
         ("operation", "operation.export_records"),
+        // projects (reads of the server's project directory and counts over
+        // each project store; no writes)
+        ("projects", "projects.list"),
+        ("projects", "projects.describe"),
         // Registered rollback-mode map reads: no domain or maintenance writes.
         ("code", "code.deps"),
         ("code", "code.list"),

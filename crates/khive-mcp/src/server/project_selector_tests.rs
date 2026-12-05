@@ -686,7 +686,12 @@ async fn unstampable_creates_paged_fusion_and_unserved_projects_are_refused() {
         .filter(|project| project.name() != "beta")
         .map(|project| crate::serve::project_install(project.clone(), &fixture.main).unwrap())
         .collect();
-    let serving = ProjectServing::new(installs).with_unserved([("beta".to_string(), "store open")]);
+    let beta = registered
+        .iter()
+        .find(|project| project.name() == "beta")
+        .unwrap()
+        .clone();
+    let serving = ProjectServing::new(installs).with_unserved([(beta, "store open")]);
     let server = server(&fixture, Arc::new(serving));
 
     let unstampable = request(
@@ -733,3 +738,6 @@ async fn unstampable_creates_paged_fusion_and_unserved_projects_are_refused() {
         "{unknown}"
     );
 }
+
+#[path = "projects_pack_tests.rs"]
+mod projects_pack;
