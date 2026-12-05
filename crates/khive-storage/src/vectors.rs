@@ -80,6 +80,10 @@ pub trait VectorStore: Send + Sync + 'static {
     /// Return the total number of vector entries in this store.
     async fn count(&self) -> StorageResult<u64>;
     /// Run approximate nearest-neighbor search and return ranked hits.
+    ///
+    /// Honor every nonempty supported `request.filter` or return typed
+    /// [`StorageError::Unsupported`]; a backend must not silently ignore it.
+    /// `None` and an all-default filter carry no predicates.
     async fn search(&self, request: VectorSearchRequest) -> StorageResult<Vec<VectorSearchHit>>;
     /// Return index metadata and health statistics for this backend.
     async fn info(&self) -> StorageResult<VectorStoreInfo>;
@@ -125,6 +129,7 @@ pub trait VectorStore: Send + Sync + 'static {
         static BASELINE: OnceLock<VectorStoreCapabilities> = OnceLock::new();
         BASELINE.get_or_init(|| VectorStoreCapabilities {
             supports_filter: false,
+            supports_entity_filter: false,
             supports_batch_search: false,
             supports_quantization: false,
             supports_update: false,
@@ -141,47 +146,57 @@ pub trait VectorStore: Send + Sync + 'static {
 
     /// Search with metadata pre-filter.
     ///
-    /// Default: delegates to [`Self::search`] when the filter carries no predicates;
-    /// returns [`StorageError::Unsupported`] otherwise. Backends with native filter
-    /// pushdown should override this method and set `supports_filter = true` in their
-    /// [`VectorStoreCapabilities`].
+    /// Default: delegates to [`Self::search`] only when both `request.filter`
+    /// and the explicit filter carry no predicates; otherwise returns typed
+    /// [`StorageError::Unsupported`]. Overrides combine both sources conjunctively
+    /// and validate each original source before intersecting restrictions.
     ///
-    /// Callers must check `capabilities().supports_filter` before calling; the
-    /// runtime layer is responsible for post-filtering when native pushdown is absent.
+    /// Generic callers check `supports_filter`; authoritative entity-eligibility
+    /// callers require `supports_entity_filter`, even for namespace-only or
+    /// substrate-only predicates. Neither flag implies the other. Unsupported
+    /// filtering must not become global top-K followed by filtering.
     ///
-    /// A backend that claims `supports_filter = true` but does not override this
-    /// method will trigger a `debug_assert` at runtime.
+    /// Advertising either flag requires an override. The inherited method's
+    /// `debug_assert` detects that contract violation on a filtered call.
     async fn search_with_filter(
         &self,
         request: &VectorSearchRequest,
         filter: &VectorMetadataFilter,
     ) -> StorageResult<Vec<VectorSearchHit>> {
-        if filter.is_empty() {
+        if filter.is_empty()
+            && request
+                .filter
+                .as_ref()
+                .is_none_or(VectorMetadataFilter::is_empty)
+        {
             return self.search(request.clone()).await;
         }
         debug_assert!(
-            !self.capabilities().supports_filter,
-            "backend claims supports_filter=true but did not override search_with_filter"
+            !self.capabilities().supports_filter && !self.capabilities().supports_entity_filter,
+            "backend advertises filtering but did not override search_with_filter"
         );
         Err(StorageError::Unsupported {
             capability: StorageCapability::Vectors,
             operation: "search_with_filter".into(),
-            message: "filter pushdown not supported; set supports_filter=true only when overriding this method".into(),
+            message: "filter pushdown not supported; advertise filtering only when overriding this method".into(),
         })
     }
 
     /// Search with N query vectors in one round-trip (HyDE fan-out, multi-query).
     ///
-    /// Default: sequential calls to [`Self::search`], isolating per-query errors so one
-    /// bad request does not abort the batch. Backends that support native batch
-    /// search should override this and set `supports_batch_search = true`.
+    /// Default: sequential calls to [`Self::search_with_filter`] with an empty
+    /// explicit filter, retaining each request's predicates. Results keep input
+    /// order and isolate per-query errors inside the successful outer result.
+    /// This default is nontransactional. Backends with native batch search should
+    /// override this and set `supports_batch_search = true`.
     async fn search_batch(
         &self,
         requests: &[VectorSearchRequest],
     ) -> StorageResult<Vec<StorageResult<Vec<VectorSearchHit>>>> {
+        let empty = VectorMetadataFilter::default();
         let mut out = Vec::with_capacity(requests.len());
         for req in requests {
-            out.push(self.search(req.clone()).await);
+            out.push(self.search_with_filter(req, &empty).await);
         }
         Ok(out)
     }

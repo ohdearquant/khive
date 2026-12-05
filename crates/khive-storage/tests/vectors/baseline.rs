@@ -140,6 +140,7 @@ async fn capabilities_default_is_neutral() {
     let store = TestVectorStore::new();
     let caps = store.capabilities();
     assert!(!caps.supports_filter);
+    assert!(!caps.supports_entity_filter);
     assert!(!caps.supports_batch_search);
     assert!(!caps.supports_quantization);
     assert!(!caps.supports_update);
