@@ -340,7 +340,7 @@ fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
 }
 
 #[tokio::test]
-async fn default_registry_exposes_nine_gtd_and_184_public_verbs() {
+async fn default_registry_exposes_nine_gtd_and_185_public_verbs() {
     let names = RuntimeConfig::built_in_packs();
     assert_eq!(names.len(), 14);
     let runtime = KhiveRuntime::new(RuntimeConfig {
@@ -357,7 +357,7 @@ async fn default_registry_exposes_nine_gtd_and_184_public_verbs() {
         .dispatch("verbs", serde_json::json!({}))
         .await
         .unwrap();
-    assert_eq!(all["total"], 184);
+    assert_eq!(all["total"], 185);
     let gtd = registry
         .dispatch("verbs", serde_json::json!({"pack":"gtd"}))
         .await

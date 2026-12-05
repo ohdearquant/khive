@@ -194,6 +194,8 @@ pub(crate) struct DiffResult {
     pub head: String,
     pub diff: String,
     pub summary: DiffSummary,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<crate::remote_handlers::inline_diff::InlineDiff>,
 }
 
 /// The environment and config every git invocation runs under, with no repository selected yet.
@@ -1435,6 +1437,7 @@ pub(crate) async fn diff(
     input_kind: &str,
     base: &str,
     head: &str,
+    inline: bool,
 ) -> Result<DiffResult> {
     let program = rt.config().git_write.git_program();
     let scratch;
@@ -1520,12 +1523,14 @@ pub(crate) async fn diff(
     )
     .await?;
     let summary = parse_numstat(&numstat)?;
+    let inline = inline.then(|| crate::remote_handlers::inline_diff::render(&bytes));
     let content_ref = tree::blob_store(rt)?.put(bytes).await?;
     Ok(DiffResult {
         base: base.to_string(),
         head: head.to_string(),
         diff: content_ref.as_str().to_string(),
         summary,
+        inline,
     })
 }
 

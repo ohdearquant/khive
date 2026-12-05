@@ -146,6 +146,12 @@ arguments!(Issue {
     number,
     comments_from
 });
+arguments!(IssueOpen {
+    repo,
+    title,
+    body,
+    session_id
+});
 arguments!(PrList { repo, state, limit });
 arguments!(IssueList { repo, state, limit });
 arguments!(CheckLog {
@@ -195,6 +201,7 @@ arguments!(Diff {
     input_kind,
     base,
     head,
+    inline,
     session_id
 });
 arguments!(Reconcile { receipt });
@@ -251,6 +258,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.pr_state" => decode::<PrState>(verb, params),
         "git.pr_list" => decode::<PrList>(verb, params),
         "git.issue" => decode::<Issue>(verb, params),
+        "git.issue_open" => decode::<IssueOpen>(verb, params),
         "git.issue_list" => decode::<IssueList>(verb, params),
         "git.check_log" => decode::<CheckLog>(verb, params),
         "git.pr_edit" => decode::<PrEdit>(verb, params),

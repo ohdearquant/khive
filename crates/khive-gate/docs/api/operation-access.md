@@ -189,7 +189,10 @@ Revision `domain-effects-v46` classifies the two verbs of the projects pack as
 schema version, and `projects.describe` counts one project store's records,
 proposals and inbox notes; neither writes.
 
-Revision `domain-effects-v47` classifies `git.is_ancestor` as `Read`. It compares
+Revision `domain-effects-v47` classifies `git.issue_open` as `Write`: it creates
+an issue on the configured remote and records the durable outcome.
+
+Revision `domain-effects-v48` classifies `git.is_ancestor` as `Read`. It compares
 two resolved commits without changing a repository or writing an operation receipt.
 Like `git.log`, it still requires the existing `tool.check` policy decision write,
 so its dispatch audit is not eligible for admission degradation.
@@ -315,6 +318,7 @@ so its dispatch audit is not eligible for admission degradation.
 | `git.is_ancestor`                 | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                         |
 | `git.issue`                       | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                       |
 | `git.issue_list`                  | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                       |
+| `git.issue_open`                  | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                       |
 | `git.init`                        | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs#L96)                     |
 | `git.log`                         | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs#L83)                     |
 | `git.merge`                       | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                         |

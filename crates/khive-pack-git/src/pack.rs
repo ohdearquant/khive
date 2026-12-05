@@ -128,7 +128,7 @@ impl PackRuntime for GitPack {
             }
             "git.branch_delete" => self.handle_branch_delete(token, registry, params).await,
             "git.push" | "git.fetch" | "git.pr_open" | "git.pr_review" | "git.pr_merge"
-            | "git.pr_edit" | "git.pr_close" | "git.pr_ready" => {
+            | "git.pr_edit" | "git.pr_close" | "git.pr_ready" | "git.issue_open" => {
                 self.handle_remote(token, registry, verb, params).await
             }
             "git.init" | "git.checkout" | "git.diff" | "git.reconcile" => {

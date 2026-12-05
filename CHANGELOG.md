@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compares two resolved commits under the repository
   read allowlist and its own policy, with explicit refusals for missing objects and process failures
   (#7005).
+- `git.diff(inline=true)` adds a cleaned diff preview of at most 16 KiB, with complete byte
+  counts and alteration/truncation flags, beside its unchanged full diff blob (#7004).
+- Git can open an issue with verified identity, an exact response check and a durable receipt, without retrying an uncertain result (#7060).
 - The audit row of a successful `update` carries `resource.record = {kind, text_bytes}`: the kind of the record updated and the UTF-8 byte length of its name, content and description after the update. It carries no id and no text, sits beside `resource.units` rather than inside it, and leaves the response's `usage` unchanged. A failed or refused update's row has no `resource.record`.
 - `forms.add_item` keeps the complete validated field proposal as passive `proposed_field`
   evidence in its reply, item views and exports. Explicit binding/splitting preserves the original
@@ -23,6 +26,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   string labels and export/replay identities remain compatible; malformed, ambiguous or missing
   targets refuse the whole load. Object selectors refuse fractional orders while item loading
   keeps accepting them; exact textual item-key matching is unchanged (#7239).
+- Forms accepts explicit `necessity:"not_stated"` on asking and requiring lines, preserving
+  existing omission/null defaults. Such lines create no necessity-derived missing requirement;
+  the Operation frontier counts unmet requiring lines under `no_necessity`. Exports with this
+  semantic extension use `khive.forms/2`, and replay refuses a version-1 payload carrying it
+  (#7239).
+- Forms rules accept subject-scoped premises and bounded positive alternatives through
+  `when: {any: [{all: [...]}]}`. Scope stays within the rule's own form revision, unresolved
+  vocabulary keeps the entire rule unchecked, and export/replay preserves grouping and scope
+  using `khive.forms/2` (#7239). Existing unscoped conjunctions and answer placement keep
+  their behavior. Every binary serving that store must be upgraded before the first rule using
+  these features is loaded.
+- Forms rules can retain learned provenance and bounded evidence without acquiring printed-rule
+  authority. `forms.check` lists them in `learned_rules` with `checked:false`; they never gate
+  lines or change consistency. Learned identities and evidence survive `khive.forms/2` replay,
+  and a version-1 marker cannot bypass the semantic guard (#7239).
 
 ### Changed
 
@@ -34,11 +52,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `forms.check` validates grouped premises only for the requested form revisions. A malformed
+  rule or deleted premise target belonging to another form no longer refuses an unrelated check;
+  selecting the affected form still refuses.
 - `operation.open` with no type, and `operation.import_records` of an operation with no type, are
   refused with `instance_in_type_namespace` and write nothing when the namespace written publishes
   any operation definition, as a typed open and a typed import already were in the namespace holding
   their type. Before, an operation with no type could be opened or imported there. The
   `operation.export_records` description now states the rule the refusal enforces.
+- `operation.open` and `operation.import_records` of a typed operation are refused with
+  `instance_in_type_namespace` and write nothing when the namespace written publishes any
+  operation definition, as an operation with no type already was. Before, a namespace that
+  published one type could open or import an operation of a type published in another namespace
+  (#7289).
 - Forms writes (`forms.load`, `forms.add_item`, `forms.same`, `forms.split`, `forms.replay`)
   decide what is already there from the namespace they write. A request that also reads another
   namespace holding the same form revision now loads the form into its own namespace, where it
@@ -47,6 +73,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `forms.same` with `new_field` now logs its decision on the new field, as its description says
   and as binding to an existing field already did. Before, it wrote no decision note, so the
   export's `log` had no entry for it.
+- A registered project is served even when its store cannot be given its own `project` entity at
+  boot; the failure is logged. Two live `project` entities whose names match the project's,
+  ignoring case, are now seen and refused with both ids and names. Before, the lookup saw one of
+  them and used it silently (#7309).
 
 ## [0.26.0] - 2026-12-04
 

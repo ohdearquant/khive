@@ -214,6 +214,7 @@ fn every_git_verb_is_classified_for_repository_access() {
         ("git.is_ancestor", Some(Read)),
         ("git.issue", Some(Read)),
         ("git.issue_list", Some(Read)),
+        ("git.issue_open", Some(Write)),
         ("git.log", Some(Read)),
         ("git.merge", Some(Write)),
         ("git.pr_close", Some(Write)),

@@ -81,6 +81,7 @@ fn quote(p: &Path) -> String {
 
 struct Recording {
     bare: PathBuf,
+    receipt_runtime: KhiveRuntime,
     state: Mutex<State>,
 }
 struct State {
@@ -115,6 +116,8 @@ struct State {
     open_pulls_reply: Option<Value>,
     pull_request_list_reply: Option<Value>,
     issue_list_reply: Option<Value>,
+    issue_open_reply: Option<Value>,
+    issue_open_error: Option<RemoteError>,
     /// The draft state an open reports in place of the one asked for.
     open_draft_reply: Option<bool>,
     /// A reply to the ready mutation in place of the platform's own.
@@ -266,6 +269,40 @@ impl RemoteTransport for Recording {
         crate::remote_transport::fetch_native(Path::new("git"), None, request, true).await
     }
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError> {
+        if request.method == "POST" && request.path == format!("repos/{SLUG}/issues") {
+            // Independent SQL read before the stand-in effects the write: the intent must
+            // already be durable, not inferred later from the successful reply.
+            let rows = receipts::list_owned(
+                &self.receipt_runtime,
+                "local",
+                self.receipt_runtime
+                    .config()
+                    .git_write
+                    .actors
+                    .iter()
+                    .find(|(_, row)| row.platform_identity == Self::login(token))
+                    .expect("fixture actor")
+                    .0,
+                None,
+                None,
+                500,
+                0,
+            )
+            .await
+            .unwrap();
+            assert!(rows
+                .receipts
+                .iter()
+                .any(|receipt| receipt.verb == "git.issue_open"
+                    && receipt.disposition == Disposition::Unknown
+                    && receipt.result["intent"] == "open_issue"
+                    && receipt.result["slug"] == SLUG
+                    && request
+                        .body
+                        .as_ref()
+                        .is_some_and(|body| receipt.inputs["title"] == body["title"]
+                            && receipt.inputs["body"] == body["body"])));
+        }
         let mut s = self.state.lock().unwrap();
         s.calls.push(json!({"method":request.method,"path":request.path,"body":request.body,"token_hash":blake3::hash(token.as_bytes()).to_hex().to_string()}));
         if s.api_failure {
@@ -314,6 +351,22 @@ impl RemoteTransport for Recording {
             return Ok(
                 json!({"full_name":if s.mismatch==Some("slug"){"wrong/repo"}else{SLUG},"visibility":if s.mismatch==Some("visibility"){"public"}else{"private"}}),
             );
+        }
+        if path == format!("repos/{SLUG}/issues") && request.method == "POST" {
+            if let Some(error) = s.issue_open_error.take() {
+                return Err(error);
+            }
+            let n = s.issues.len() as u64 + 1;
+            let body = request.body.as_ref().unwrap();
+            let issue = json!({"number":n, "html_url":format!("https://github.com/{SLUG}/issues/{n}"),
+                "state":"open", "title":body["title"], "body":body["body"],
+                "user":{"login":Self::login(token)}});
+            s.issues.insert(n, issue.clone());
+            s.writes += 1;
+            if s.lost_ack {
+                return Err(RemoteError::Unknown);
+            }
+            return Ok(s.issue_open_reply.take().unwrap_or(issue));
         }
         if let Some(query) = path.strip_prefix(&format!("repos/{SLUG}/issues?")) {
             if is_listing_query(query) {
@@ -600,6 +653,16 @@ impl Fixture {
         merge_refusals: &[&str],
         program: impl FnOnce() -> Option<PathBuf>,
     ) -> Self {
+        Self::with_config(allowed, fault, merge_refusals, program, |_| {}).await
+    }
+
+    async fn with_config(
+        allowed: bool,
+        fault: Option<&str>,
+        merge_refusals: &[&str],
+        program: impl FnOnce() -> Option<PathBuf>,
+        configure: impl FnOnce(&mut RuntimeConfig),
+    ) -> Self {
         assert!(
             !FIXTURE_ALIVE.with(std::cell::Cell::get),
             "a second Fixture would wait forever for the environment lock the first one holds; \
@@ -685,7 +748,7 @@ impl Fixture {
                 },
             );
         }
-        let rt = KhiveRuntime::new(RuntimeConfig {
+        let mut config = RuntimeConfig {
             db_path: None,
             git_write: GitWriteSectionConfig {
                 program,
@@ -714,10 +777,12 @@ impl Fixture {
                 fault: fault.map(str::to_string),
             },
             ..RuntimeConfig::no_embeddings()
-        })
-        .unwrap();
+        };
+        configure(&mut config);
+        let rt = KhiveRuntime::new(config).unwrap();
         let remote = Arc::new(Recording {
             bare,
+            receipt_runtime: rt.clone(),
             state: Mutex::new(State {
                 head: head.clone(),
                 author: "author".into(),
@@ -748,6 +813,8 @@ impl Fixture {
                 open_pulls_reply: None,
                 pull_request_list_reply: None,
                 issue_list_reply: None,
+                issue_open_reply: None,
+                issue_open_error: None,
                 open_draft_reply: None,
                 graphql_reply: None,
             }),
@@ -785,6 +852,7 @@ impl Fixture {
             for verb in [
                 "git.push",
                 "git.pr_open",
+                "git.issue_open",
                 "git.pr_review",
                 "git.pr_merge",
                 "git.pr_edit",
@@ -933,3 +1001,5 @@ include!("remote_tests/check_log_tests.rs");
 include!("remote_tests/identity_proof_tests.rs");
 
 include!("remote_tests/branch_delete_tests.rs");
+
+include!("remote_tests/issue_open_tests.rs");

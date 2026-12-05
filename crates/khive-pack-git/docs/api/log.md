@@ -25,7 +25,7 @@ commit resolver, then compares those captured ids. Its reply is exactly:
   "repo": "/configured/repository",
   "gate": { "decision": "allow", "source": "git_write.allowed", "id": 0 },
   "base": "0123456789abcdef0123456789abcdef01234567",
-  "head": "abcdef0123456789abcdef0123456789abcdef0123",
+  "head": "abcdef0123456789abcdef0123456789abcdef01",
   "is_ancestor": true
 }
 ```
