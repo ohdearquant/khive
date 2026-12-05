@@ -4,10 +4,12 @@
 `counts_by_verb_and_actor`, a nested `{verb: {actor: count}}` map in that
 dimension order. Omission or null emits no grouping, and an empty window
 for the verb-and-actor view emits `{}`. The supported ordered arrays are
-`["verb","actor"]` and `["from_status","to_status","actor"]`. Reversed, repeated,
+`["verb","actor"]`, `["verb","error_class"]`, and
+`["from_status","to_status","actor"]`. Reversed, repeated,
 unknown, or other dimensions, wrong lengths, and non-array values are invalid.
 
-The outer key is the event verb. Inner actor keys follow `counts_by_actor`:
+For the verb-and-actor view, the outer key is the event verb and inner actor
+keys follow `counts_by_actor`:
 default caller scope coalesces its permitted historical aliases, while explicit
 actor and aggregate reads preserve raw stored labels. Dots and colons remain
 ordinary characters in separate keys; there is no delimiter encoding.
@@ -104,3 +106,28 @@ window is truncated, only `counts_by_error_class_page_scoped` and
 `unclassified_error_count_page_scoped` are emitted. They cover the same fetched
 rows and retain the same namespace, actor, kind, time, and request-budget scope
 as the other aggregates; `window_event_total` is not a failed-audit total.
+
+### Failed classes by verb
+
+`brain.event_counts(group_by=["verb","error_class"], since=..., until=...)`
+adds `counts_by_verb_and_error_class`, a nested `{verb: {error_class: count}}`
+map. Only non-success audit rows contribute, including denied rows. Known
+class tokens are the same closed vocabulary as `counts_by_error_class`.
+Missing, malformed and unknown classes use the inner key `unclassified`;
+their stored payloads remain unchanged. Success and non-audit rows do not
+contribute, even when they carry a class token.
+
+For each known class, summing its cells across verbs equals the existing
+`counts_by_error_class` marginal. The sum of `unclassified` cells equals
+`unclassified_error_count`. The requested map is `{}` when the selection
+contains no failed audits, including an empty selection; this does not change
+the existing omission of the flat error fields in that case. Omission or null
+`group_by` adds no cross. Existing flat keys and the other grouping modes are
+unchanged.
+
+A truncated read emits `counts_by_verb_and_error_class_page_scoped` instead
+of the unsuffixed key. The cross and error marginals use the same fetched rows,
+including under verb, kind, actor, namespace and time filters. Grouping adds
+no separate cell cap or authorization path and does not change exhaustive
+walks, row limits or read budgets. Only the exact ordered pair is accepted;
+reversed, repeated or unknown dimensions remain invalid.
