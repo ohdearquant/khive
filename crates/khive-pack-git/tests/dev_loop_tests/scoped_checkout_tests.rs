@@ -81,6 +81,12 @@ async fn amendment24_arm122_a_checkout_of_named_paths_holds_exactly_their_entrie
         .call("git.checkout", json!({"repo":f.repo,"ref":head}))
         .await;
     assert!(whole.get("paths").is_none(), "{whole}");
+    assert_eq!(result["git_tree"], whole["git_tree"]);
+    assert_eq!(
+        whole["git_tree"],
+        f.git_text(&["rev-parse", &format!("{head}^{{tree}}")])
+    );
+    f.success_receipt(&whole).await;
     let (all, whole_scope) = tree_entries(&f, &whole["tree"]).await;
     assert!(whole_scope.is_null(), "a whole checkout has no scope");
     for entry in &entries {
