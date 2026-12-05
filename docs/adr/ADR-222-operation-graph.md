@@ -4202,10 +4202,13 @@ its proposer. Published and approved are two states. A proposed later version is
 approval that completes it under those roles, and is approved, as every published version is,
 when its own `approvers` count an approval for every part. So a version whose `approvers` no
 longer allows a role that approved one of its parts is published and reads unapproved until an
-allowed role approves that part, and A15.9 types no operation to it until then. Leaving a role
-out is not a revocation: a later version that allows that role again counts its matching
-approvals again, and `contract` gives each approval with the version it was made under.
-Withdrawing one approval is not part of this amendment. The author check keeps one actor from
+allowed role approves that part, and A15.9 types no operation to it until then. Its `approvers`
+still give the roles for the next proposal from its publication on, as the latest published
+version (A21.1): the roles before it approved its publication, and with it who approves next, so
+the handover waits for no approval by the roles it names. Leaving a role out is not a revocation:
+a later version that allows that role again counts its matching approvals again, and `contract`
+gives each approval with the version it was made under. Withdrawing one approval is not part of
+this amendment. The author check keeps one actor from
 approving its own version; two actors that approve each other's versions both pass it, and so
 does one principal holding two actor ids, one to write a version and one to approve it. Nothing
 in this amendment detects either. A `define` of a later version is not gated by the previous
@@ -4251,6 +4254,7 @@ version's roles, so it may name the roles that approve it; this amendment leaves
   through the proposal by R and not by S, as version N allows, and the `approve` call after which
   every part counts publishes N+1. N+1 then reads R's approvals under `approvals_not_allowed` with
   `reason` `role`, is unapproved, and has no operation typed to it until S approves those parts.
+  A proposal for N+2 is then approved by S and not by R, whether or not N+1 reads approved.
 - A proposal for version N+1 that adds requirement `r` is approved for `requirement:r` by the
   roles its own `approvers` allows for it, and for every other part by the roles version N allows;
   its proposer is refused for every part with `approver_is_author`. A `propose` for N+1 whose
