@@ -152,6 +152,13 @@ compatibility; start Phase-4b serving after exact-current topology validation.
 
 ## Admin inspection
 
+Use `inspect_database` only from an external admin process with no SQLite connection
+to the target database or its sidecars, including through an alias. This caller
+precondition is not detected at runtime. Header and sidecar probes open and close
+ordinary file handles; on POSIX, a close can release the calling process's SQLite
+locks on the same inode. A daemon must not inspect its own open store through this
+API. A writer in a separate process can remain open during inspection.
+
 `inspect_database(path, include_integrity)` reads an existing database without
 migrations or checkpoints. A live WAL database with an existing readable,
 metadata-writable shared-memory index uses ordinary SQLite read-only access.

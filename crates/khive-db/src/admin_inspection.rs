@@ -64,6 +64,15 @@ pub struct AdminInspection {
 
 /// Inspect an existing database without migrations, checkpoints, or database/WAL writes.
 ///
+/// # Process boundary
+///
+/// Run this path-based inspector in an external admin process that holds no SQLite connection
+/// to the database or its sidecars, including through another path alias. This is a required
+/// caller precondition, not a condition this function detects. The header and sidecar probes
+/// open and close ordinary file handles; on POSIX, closing one can release that process's
+/// SQLite locks on the same inode. Do not call this API from a daemon on its own open store.
+/// A separate process may keep a writer open while the admin process inspects it.
+///
 /// A WAL file with an existing readable, writable shared-memory index uses SQLite's ordinary
 /// read-only flags, never immutable mode. SQLite may update shared-memory reader slots; unlike
 /// the existing snapshot inspectors, this API does not promise unchanged live SHM bytes.
