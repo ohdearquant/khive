@@ -1,0 +1,142 @@
+//! Read-only candidate compilation and the internal A15.12 step-4 measure.
+
+use super::*;
+
+impl OperationPack {
+    /// Measure one visible operation against an unpublished candidate in the caller's namespace.
+    ///
+    /// `document` has the existing `operation.define` grammar and exactly one operation type.
+    /// The ordinary definition checks and pinned step-type digest checks run without publishing
+    /// definitions, changing a working graph, or appending records. `as_of_us` cuts observed
+    /// history; ties retain sequence order. The JSON result is an internal measure, not a
+    /// registered MCP verb or the future proposal/published-type selector interface.
+    pub async fn measure_conformance(
+        &self,
+        operation: &str,
+        document: &Value,
+        as_of_us: i64,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
+        // Authorize the record read before inspecting a candidate or its referenced fields.
+        let target = self.load_target(operation, token).await?;
+        let params = Params::new("operation.measure_conformance", json!({}))?;
+        let (document, held) = self
+            .compile_for_read(&params, document.clone(), registry, token)
+            .await?;
+        if document.operation_types.len() != 1 {
+            return Err(params.invalid("a measure requires exactly one operation type"));
+        }
+        let compiled = &document.operation_types[0];
+        let mut step_types = HashMap::new();
+        for step in &compiled.definition.steps {
+            let pin = &step.step_type;
+            let local = compiled
+                .step_types
+                .iter()
+                .chain(&document.step_types)
+                .find(|stored| stored.id == pin.id && stored.version == pin.version);
+            let step_type = if let Some(stored) = local {
+                if stored.digest != pin.digest || digest(&stored.bytes) != pin.digest {
+                    return Err(RuntimeError::Internal(
+                        "candidate step type digest does not match its pin".into(),
+                    ));
+                }
+                serde_json::from_slice::<StepType>(&stored.bytes).map_err(|error| {
+                    RuntimeError::Internal(format!("candidate step type: {error}"))
+                })?
+            } else {
+                let (step_type, _) = held
+                    .get(&(pin.id.clone(), pin.version))
+                    .filter(|(_, digest)| *digest == pin.digest)
+                    .ok_or_else(|| {
+                        RuntimeError::Internal("candidate pinned step type is missing".into())
+                    })?;
+                step_type.clone()
+            };
+            step_types.insert(step.name.clone(), step_type);
+        }
+        let applied = self
+            .measure_records(target.operation_id(), as_of_us, &params)
+            .await?;
+        crate::frontier::check_work(&compiled.definition, &applied)
+            .map_err(|message| params.invalid(message))?;
+        crate::frontier::measure(&compiled.definition, &step_types, &applied)
+            .map_err(RuntimeError::Internal)
+    }
+
+    /// Bounded observed-cut reader for this staged measure only. Ordinary frontier/check reads
+    /// keep their existing loader and limits. The extra row detects overflow without truncation.
+    async fn measure_records(
+        &self,
+        operation_id: &str,
+        as_of_us: i64,
+        params: &Params,
+    ) -> Result<Vec<Applied>, RuntimeError> {
+        const MAX_RECORDS: usize = 4096;
+        let mut reader = self.runtime.sql().reader().await?;
+        let rows = reader
+            .query_all(stmt(
+                include_str!("../sql/conformance-records.sql"),
+                vec![
+                    text(operation_id),
+                    SqlValue::Integer(as_of_us),
+                    SqlValue::Integer((MAX_RECORDS + 1) as i64),
+                ],
+            ))
+            .await?;
+        if rows.len() > MAX_RECORDS {
+            return Err(
+                params.invalid("conformance record limit exceeded: at most 4096 applying records")
+            );
+        }
+        rows.iter()
+            .map(|row| {
+                let payload =
+                    serde_json::from_slice(&col_bytes(row, "payload_bytes")?).map_err(|error| {
+                        RuntimeError::Internal(format!(
+                            "operation {operation_id}: record payload: {error}"
+                        ))
+                    })?;
+                Ok(Applied {
+                    sequence: col_i64(row, "sequence")?,
+                    observed_us: col_i64(row, "observed_at_us")?,
+                    key: col_text(row, "caller_key")?,
+                    recorded_by: col_opt_text(row, "recorded_by")?,
+                    payload,
+                })
+            })
+            .collect()
+    }
+
+    /// The exact pre-publication checks shared with `define`. All external operations here are
+    /// reads: Forms field/term/place/type lookup, held step-type lookup and graph name lookup.
+    /// Publication and graph writes remain solely in `define` after this helper returns.
+    pub(super) async fn compile_for_read(
+        &self,
+        params: &Params,
+        mut source: Value,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<(Document, Available), RuntimeError> {
+        let fields = read_fields(params, &named_fields(&source), registry, token).await?;
+        let canonical: BTreeMap<String, String> = fields
+            .iter()
+            .map(|(folded, (name, _))| (folded.clone(), name.clone()))
+            .collect();
+        write_canonical_field_names(&mut source, &canonical);
+        let held = self
+            .published_step_types(token.namespace().as_str(), &step_type_refs(&source))
+            .await?;
+        let document =
+            compile_document(&source, &held).map_err(|refusal| params.refused(refusal))?;
+        check_terms(params, &document.operation_types, registry, token).await?;
+        check_value_types(params, &document, &fields)?;
+        check_places(params, &document, registry, token).await?;
+        check_document_types(params, &document, registry, token).await?;
+        crate::graph_write::check_document(&self.runtime, token, &document)
+            .await?
+            .map_err(|refusal| params.refused(refusal))?;
+        Ok((document, held))
+    }
+}

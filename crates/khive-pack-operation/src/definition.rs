@@ -529,6 +529,8 @@ struct StepTypeInput {
     act: Option<String>,
     by: String,
     #[serde(default)]
+    via: Option<String>,
+    #[serde(default)]
     quantifier: Option<Quantifier>,
     #[serde(default)]
     requires: Vec<Requirement>,
@@ -631,6 +633,8 @@ struct StepInput {
     act: Option<String>,
     #[serde(default)]
     by: Option<String>,
+    #[serde(default)]
+    via: Option<String>,
     #[serde(default)]
     step_type: Option<PinInput>,
     #[serde(default)]
@@ -787,6 +791,10 @@ pub(crate) struct StepType {
     pub name: String,
     pub act: String,
     pub by: String,
+    /// The non-repeating slot whose system carries the act (ADR-222 A3.4).
+    /// Omission preserves the canonical bytes of step types published before `via`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantifier: Option<Quantifier>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1140,6 +1148,9 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
     let name = input.name.unwrap_or_else(|| input.id.clone());
     check_name("step", &name)?;
     check_name("slot", &input.by)?;
+    if let Some(via) = &input.via {
+        check_name("via slot", via)?;
+    }
     let act = input.act.unwrap_or_else(|| name.clone());
     check_name("act", &act)?;
     check_known_as(&format!("step type {}", input.id), &input.known_as)?;
@@ -1164,6 +1175,7 @@ fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
         name,
         act,
         by: input.by,
+        via: input.via,
         quantifier: input.quantifier,
         requires: input.requires,
         gap_codes: input.gap_codes,
@@ -1252,6 +1264,7 @@ struct StepSpec {
     name: String,
     act: Option<String>,
     by: String,
+    via: Option<String>,
     after: Vec<String>,
     quantifier: Option<Quantifier>,
     activated_by: Vec<Vec<Term>>,
@@ -1284,6 +1297,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
         name: step.name,
         act: step.act,
         by: String::new(),
+        via: step.via,
         after: step.after,
         quantifier: step.quantifier,
         activated_by: step.activated_by,
@@ -1303,6 +1317,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
     match (step.step_type, step.by) {
         (Some(pin), by) => {
             if by.is_some()
+                || spec.via.is_some()
                 || spec.act.is_some()
                 || spec.quantifier.is_some()
                 || !spec.requires.is_empty()
@@ -1314,7 +1329,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
                 return Err(Refusal::new(
                     "pinned_step_shape",
                     format!(
-                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, act, quantifier, requires, gap_codes, produces, document_type and documents_required",
+                        "{type_id}: step {} pins step type {} v{}, which says who acts, what it requires and produces and the document type it acts on; drop by, via, act, quantifier, requires, gap_codes, produces, document_type and documents_required",
                         spec.name, pin.id, pin.version
                     ),
                 ));
@@ -1331,6 +1346,7 @@ fn step_spec(type_id: &str, step: StepInput, available: &Available) -> Result<St
             };
             spec.act = Some(step_type.act.clone());
             spec.by = step_type.by.clone();
+            spec.via = step_type.via.clone();
             spec.quantifier = step_type.quantifier;
             spec.requires = step_type.requires.clone();
             spec.gap_codes = step_type.gap_codes.clone();
@@ -2457,6 +2473,26 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                 ),
             ));
         };
+        if let Some(via) = &step.via {
+            let Some(carrier) = scope.slots.get(via.as_str()) else {
+                return Err(Refusal::new(
+                    "unknown_slot",
+                    format!(
+                        "{}: step {} is via {via}, which the type does not declare",
+                        input.id, step.name
+                    ),
+                ));
+            };
+            if carrier.repeats {
+                return Err(Refusal::new(
+                    "via_repeats",
+                    format!(
+                        "{}: step {} is via {via}, which must hold one identity",
+                        input.id, step.name
+                    ),
+                ));
+            }
+        }
         if step.quantifier.is_some() && !slot.repeats {
             return Err(Refusal::new(
                 "quantifier_without_repeat",
@@ -2798,6 +2834,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
                     name: step.name.clone(),
                     act: step.act.clone().unwrap_or_else(|| step.name.clone()),
                     by: step.by.clone(),
+                    via: step.via.clone(),
                     quantifier: slot_repeats.then(|| step.quantifier.unwrap_or(Quantifier::AllOf)),
                     requires: step.requires.clone(),
                     gap_codes: step.gap_codes.clone(),
@@ -2872,3 +2909,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
 mod tests;
 
 mod variants;
+
+#[cfg(test)]
+#[path = "definition/via_tests.rs"]
+mod via_tests;
