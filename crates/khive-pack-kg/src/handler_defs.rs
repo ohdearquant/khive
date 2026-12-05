@@ -1217,7 +1217,7 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                 name: "after",
                 param_type: "string",
                 required: false,
-                description: "Opaque cursor from a prior limited response. Pass an empty string to start a cursor walk; requires an explicit limit. Results continue in weight-descending, neighbor-id-ascending, edge-id-ascending order.",
+                description: "Opaque cursor from a prior limited response. Pass an empty string to start a cursor walk; requires an explicit limit. Results continue in weight-descending, neighbor-id-ascending, edge-id-ascending order. A capped scan can return an encrypted continuation even with no visible neighbors. Reuse the same query, limit, projection and caller/read scope. Encrypted cursors last only for the issuing process and runtime binding; neighbor_cursor_unavailable after a restart or deploy means list again from the start without after. Visible JSON cursors remain accepted.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
