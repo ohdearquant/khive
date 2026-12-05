@@ -18,7 +18,27 @@ pub struct KgNeighborRead {
     pub namespace: Option<Namespace>,
 }
 
-/// One window of a KG neighbor read, screened on the graph's own backend.
+/// One window of a KG neighbor read, screened across the configured backend inventory.
+///
+/// Unresolved storage ids are not part of the public window:
+///
+/// ```compile_fail
+/// use khive_runtime::KgNeighborWindow;
+/// fn unresolved(window: &KgNeighborWindow) {
+///     let _ = &window.unresolved;
+/// }
+/// ```
+///
+/// A runtime cannot return an unscreened window through the former public entrypoint:
+///
+/// ```compile_fail
+/// use khive_runtime::{KgNeighborRead, KhiveRuntime, NamespaceToken};
+/// async fn raw_window(runtime: &KhiveRuntime, token: &NamespaceToken, options: KgNeighborRead) {
+///     let _ = runtime.neighbors_for_resolved_kg_read_with_entity_kinds(
+///         token, uuid::Uuid::nil(), options,
+///     ).await;
+/// }
+/// ```
 pub struct KgNeighborWindow {
     /// Live hits, without records outside the caller's read scope.
     pub hits: Vec<NeighborHit>,
@@ -28,10 +48,18 @@ pub struct KgNeighborWindow {
     /// read scope were dropped. A windowed caller compares this with its
     /// window to decide whether storage is exhausted.
     pub scanned: usize,
-    /// Hit ids the graph's backend holds no record for. Another backend may
-    /// hold them, so they are screened there.
-    pub unresolved: HashSet<Uuid>,
 }
+
+pub(crate) struct RawKgNeighborWindow {
+    pub(crate) hits: Vec<NeighborHit>,
+    pub(crate) entity_kinds: HashMap<Uuid, String>,
+    pub(crate) scanned: usize,
+    pub(crate) unresolved: HashSet<Uuid>,
+}
+
+#[cfg(test)]
+#[path = "kg_read/window_tests.rs"]
+mod window_tests;
 
 pub(crate) fn neighbor_read_namespaces<'a>(
     token: &'a NamespaceToken,
@@ -136,7 +164,11 @@ impl VerbRegistry {
         if !outside.is_empty() {
             window.hits.retain(|h| !outside.contains(&h.node_id));
         }
-        Ok(window)
+        Ok(KgNeighborWindow {
+            hits: window.hits,
+            entity_kinds: window.entity_kinds,
+            scanned: window.scanned,
+        })
     }
 
     /// The directed form of [`Self::neighbors_for_kg_read`], retaining stored

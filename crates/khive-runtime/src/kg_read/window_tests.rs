@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use chrono::Utc;
-use khive_runtime::{
+use crate::{
     BackendId, KgNeighborRead, KhiveRuntime, Namespace, PackRegistry, RuntimeConfig, RuntimeError,
     VerbRegistry, VerbRegistryBuilder,
 };
+use chrono::Utc;
 use khive_storage::types::{Direction, LinkId, NeighborCursor, NeighborQuery};
 use khive_storage::{Edge, EdgeRelation, Entity};
 use uuid::Uuid;
@@ -109,7 +109,7 @@ async fn resolved_window_shares_kind_hint_reads_without_another_anchor_lookup() 
         .is_some());
     let before = reads(&main);
     let direct = main
-        .neighbors_for_resolved_kg_read_with_entity_kinds(&token, anchor.id, options(None, None))
+        .neighbors_for_resolved_kg_window(&token, anchor.id, options(None, None), true)
         .await
         .unwrap();
     let direct_reads = reads(&main) - before;
@@ -134,7 +134,6 @@ async fn resolved_window_shares_kind_hint_reads_without_another_anchor_lookup() 
     );
     assert_eq!(screened.entity_kinds, direct.entity_kinds);
     assert_eq!(screened.scanned, 2);
-    assert!(screened.unresolved.is_empty());
     assert_eq!(screened.hits.len(), 1);
     assert_eq!(screened.hits[0].node_id, visible.id);
     assert!(screened.hits[0].name.is_none() && screened.hits[0].kind.is_none());
@@ -180,10 +179,11 @@ async fn resolved_window_screens_remote_destinations_and_preserves_namespace_and
         .is_some());
 
     let raw = main
-        .neighbors_for_resolved_kg_read_with_entity_kinds(
+        .neighbors_for_resolved_kg_window(
             &token,
             anchor.id,
             options(Some(Namespace::local()), None),
+            true,
         )
         .await
         .unwrap();
@@ -210,10 +210,11 @@ async fn resolved_window_screens_remote_destinations_and_preserves_namespace_and
 
     let before = (reads(&main), reads(&other));
     let baseline = main
-        .neighbors_for_resolved_kg_read_with_entity_kinds(
+        .neighbors_for_resolved_kg_window(
             &token,
             anchor.id,
             options(Some(Namespace::local()), None),
+            true,
         )
         .await
         .unwrap();
@@ -245,7 +246,6 @@ async fn resolved_window_screens_remote_destinations_and_preserves_namespace_and
         serde_json::to_value(expected).unwrap()
     );
     assert_eq!(screened.scanned, 2);
-    assert!(screened.unresolved.is_empty());
     assert!(screened.entity_kinds.is_empty());
 
     let cursor = NeighborCursor {
@@ -266,7 +266,7 @@ async fn resolved_window_screens_remote_destinations_and_preserves_namespace_and
         remaining.scanned, 1,
         "the hidden row still occupies its storage position"
     );
-    assert!(remaining.hits.is_empty() && remaining.unresolved.is_empty());
+    assert!(remaining.hits.is_empty());
     let project_window = registry
         .neighbors_for_resolved_kg_read_with_entity_kinds(
             &main,
