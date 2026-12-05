@@ -97,6 +97,11 @@ const FAILS_LAST: PackTableReplacement = replacement(rebuild_script!(
 const LOSES_A_ROW: PackTableReplacement =
     replacement(rebuild_script!("WHERE id <> 2", "'a', 'b', 'c'", ""));
 const KEEPS_THE_OLD_CHECK: PackTableReplacement = replacement(rebuild_script!("", "'a', 'b'", ""));
+const CHANGES_A_VALUE: PackTableReplacement = replacement(rebuild_script!(
+    "",
+    "'a', 'b', 'c'",
+    " UPDATE items SET body = x'00fe' WHERE id = 1;"
+));
 
 const SEED_ROWS: &[&str] = &[
     "INSERT INTO items (id, kind, body) VALUES (1, 'a', x'00ff'), (2, 'b', NULL), (3, 'a', x'')",
@@ -361,6 +366,29 @@ fn a_script_that_loses_a_row_is_refused_and_rolled_back() {
 
     assert!(
         error.contains("items held 3 rows before the script and 2 after"),
+        "{error}"
+    );
+    assert_old_shape_kept(&backend, &stored, &before, &objects);
+}
+
+#[test]
+fn a_script_that_changes_a_value_without_changing_the_count_rolls_back() {
+    let backend = old_store();
+    let (stored, before, objects) = (
+        stored_items(&backend),
+        rows(&backend),
+        schema_objects(&backend),
+    );
+
+    let error = backend
+        .apply_pack_schema(NEW_PLAN, &[], &[CHANGES_A_VALUE])
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains(
+            "items held 3 rows before the script and 3 after; every row must be identical"
+        ),
         "{error}"
     );
     assert_old_shape_kept(&backend, &stored, &before, &objects);

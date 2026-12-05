@@ -18,10 +18,11 @@ fn project(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
     records: &[Applied],
+    order: &[String],
+    activated: &HashSet<&str>,
     asks: impl Fn(&str) -> bool,
-) -> Result<Vec<Applied>, String> {
-    let order = evaluation_order(definition)?;
-    Ok(records
+) -> Vec<Applied> {
+    records
         .iter()
         .map(|record| {
             let mut payload = record.payload.clone();
@@ -36,8 +37,14 @@ fn project(
                     // Persisted placement belongs to the original type. Recompute the entire
                     // list against this candidate, including the active-activate exclusion.
                     *step = None;
-                    *steps = match placement::fit_act(definition, step_types, &order, &asks, placed)
-                    {
+                    *steps = match placement::fit_act(
+                        definition,
+                        step_types,
+                        order,
+                        &asks,
+                        |name| activated.contains(name),
+                        placed,
+                    ) {
                         Placement::On(names) => names,
                         Placement::Ambiguous(_) | Placement::Unplaced => Vec::new(),
                     };
@@ -53,7 +60,7 @@ fn project(
             }
             copy_record(record, payload)
         })
-        .collect())
+        .collect()
 }
 
 /// `about` is already a stored A15.3 reference, not a guess from a candidate's status words.
@@ -256,9 +263,21 @@ pub(crate) fn measure(
         .iter()
         .flat_map(|variant| variant.steps.iter().map(String::as_str))
         .collect();
-    let common = project(definition, step_types, records, |name| {
-        !variant_steps.contains(name)
-    })?;
+    let order = evaluation_order(definition)?;
+    let activated: HashSet<&str> = definition
+        .rules
+        .iter()
+        .filter(|rule| rule.status == RuleStatus::Active && rule.action == Action::Activate)
+        .map(|rule| rule.step.as_str())
+        .collect();
+    let common = project(
+        definition,
+        step_types,
+        records,
+        &order,
+        &activated,
+        |name| !variant_steps.contains(name),
+    );
     let common_excluded = common_exclusions(definition, step_types, &common)?;
     let selected = evaluate_steps_with_selection(
         definition,
@@ -269,7 +288,14 @@ pub(crate) fn measure(
         Some(&common_excluded),
     )?
     .selection;
-    let projected = project(definition, step_types, records, |name| selected.asks(name))?;
+    let projected = project(
+        definition,
+        step_types,
+        records,
+        &order,
+        &activated,
+        |name| selected.asks(name),
+    );
     let mut excluded = inference::Excluded::new();
     let mut departures = Vec::new();
     for (position, record) in projected.iter().enumerate() {

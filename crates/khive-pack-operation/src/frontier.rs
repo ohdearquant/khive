@@ -28,6 +28,7 @@ use forms::{
 pub(crate) use forms::{
     check_findings, document_types_sought, form_answers, read_check_reply, subjects_revision,
 };
+pub(crate) use placement::ActPlacement;
 
 use crate::definition::{
     parse_max_age, Action, Condition, FactField, OperationType, ProducedClass, Quantifier,
@@ -172,32 +173,7 @@ pub(crate) fn place_act(
     records: &[Applied],
     placed: &Placed,
 ) -> Result<Placement, String> {
-    let state = State::apply(records, &definition.reopens);
-    let order = evaluation_order(definition)?;
-    let mut rules_by_step: HashMap<&str, Vec<(usize, &Rule)>> = HashMap::new();
-    for (index, rule) in definition.rules.iter().enumerate() {
-        if rule.status == RuleStatus::Active {
-            rules_by_step
-                .entry(&rule.step)
-                .or_default()
-                .push((index, rule));
-        }
-    }
-    let selection = variants::select(
-        definition,
-        step_types,
-        &state,
-        records,
-        &rules_by_step,
-        &order,
-    )?;
-    Ok(placement::fit_act(
-        definition,
-        step_types,
-        &order,
-        |name| selection.asks(name),
-        placed,
-    ))
+    Ok(ActPlacement::new(definition, step_types, records)?.place(placed))
 }
 
 impl Payload {
@@ -470,6 +446,8 @@ impl State {
     /// them applied before it that is not void yet: all of them, or, when it names an
     /// identity, that identity's and those naming none.
     fn apply(records: &[Applied], reopens: &BTreeMap<String, Vec<String>>) -> Self {
+        #[cfg(test)]
+        crate::placement_work_tests::state_replay();
         let mut state = Self::default();
         for Applied {
             sequence,
