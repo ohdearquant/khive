@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -24,8 +24,8 @@ use crate::definition::{
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, forms_named, missing_sought,
-    place_act, read_check_reply, reads_form, subjects_revision, Applied, FormCheck, Found, GroupBy,
-    Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
+    place_act, read_check_reply, reads_form, subjects_revision, ActPlacement, Applied, FormCheck,
+    Found, GroupBy, Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -67,7 +67,7 @@ const BASIS: ParamDef = param(
 pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A step type may give via, the non-repeating slot whose system carries its act; a pinned step gives no via of its own (pinned_step_shape). An undeclared via slot is refused as unknown_slot and a repeating carrier as via_repeats. Frontier step items report that carrier, including its identity when bound. A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A goal list or word list holds at most 1024 entries and 262144 bytes of JSON, measured in both its submitted and compiled forms; over-limit lists are refused before publication. A step type may give via, the non-repeating slot whose system carries its act; a pinned step gives no via of its own (pinned_step_shape). An undeclared via slot is refused as unknown_slot and a repeating carrier as via_repeats. Frontier step items report that carrier, including its identity when bound. A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
@@ -122,7 +122,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     },
     HandlerDef {
         name: "operation.frontier",
-        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part; both lists use only each form's current revision, selected by stored creation time with revision-string tie-breaking, and removing a line can remove a place without falling back to an older revision; as_of and basis do not select historical Forms revisions), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the form revision loaded last whose necessity is required, at_least_one_row, or one_of with no member of its group met, a one_of group being one item whose line carries group and members, the group's asked lines in printed order, each {item, document_type, supplier}, and whose document_type, line item and supplier are the first member's, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step on every item of that type and supplier, in place of its own item, on the member's entry for a group; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a group's item under each member's supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them, or, for a unit no activate rule fires for, why: each active activate rule of its step with each alternative of its when and the fact terms of that alternative that do not hold because no fact is held for the unit (rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}], an alternative missing no fact kept with absent empty). A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}, a one_of group whose every asked member waits being counted once, under its first printed member; an asked requiring line that owes no document, optional or with no necessity, gives no item and, while no document record meets it, is counted in lines_not_owed {optional, no_necessity}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type whose every document record names a form is read through the forms those records name alone. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Gives the operation's opened_at and recorded_at, the time the store wrote it, null for an operation opened before the store kept that time. Each step also gives units in the first-applying-binding order of the selected time basis, with identity when bound and asked for each unit. An asked unit with its own applying non-void act gives basis recorded and sequence. An own live act always wins. Otherwise a later live act can infer it: basis inferred and inferred_from {step, identity?, sequence}, with no own sequence member. Inference follows after and derived_after through skipped or nonactivated intermediates, which stay not asked. A singleton source reaches all earlier asked units; a repeating source reaches its own identity in the same repeating slot and singleton predecessors. The earliest eligible source in the selected read basis supplies evidence. Void sources give none; a reopened target requires later evidence. Units with no completion carry no basis or evidence members; inference writes no act and adds no synthetic void-history row. A declared carrier appears on every unit and existing void row as via {slot, identity?}. The top-level acts counts asked done units by recorded and inferred basis, not records or units that are not asked. Writes nothing.",
+        description: "What an operation owes as of a time: each act owed now and who supplies it, each act blocked and the steps it waits on, or, on a step that gives documents_required, the requiring lines of its document type that give document_missing (documents_unmet, each {document_type, line, supplier}; such a hold refuses no act), each input a step requires that no record holds (input_missing, with the places that state it in the namespace's source order and then by name, and the places that state its parent field as stated_in_part; both lists use only each form's current revision, selected by greatest stored creation time with ties broken by the greater revision string in byte order, and removing a line can remove a place without falling back to an older revision; as_of and basis do not select historical Forms revisions), each required slot nobody has bound, each requirement unmet (with the records it cites) or unknown (with what it looks for), each fact older than its requirement's max_age (fact_stale, with the steps that read it again), and each document a form requires that no document record meets (document_missing: a requiring line of the current form revision (greatest stored creation time, with ties broken by the greater revision string in byte order) whose necessity is required, at_least_one_row, or one_of with no member of its group met, a one_of group being one item whose line carries group and members, the group's asked lines in printed order, each {item, document_type, supplier}, and whose document_type, line item and supplier are the first member's, the steps that act on that form's document type and lead to it, and the supplier, the slot whose issuer_classes hold the required type's issuer class, else that class; an owed act of a step that issues the missing type, owed by the same supplier, is carried as issued_by_step on every item of that type and supplier, in place of its own item, on the member's entry for a group; when a slot holds the type's issuer class, only a record whose issued_by is bound to that slot meets the line, none while it is unbound, and the records of the type that do not are listed as unattested, each {sequence, issued_by, recorded_by}, a field absent when there is none), and each value a form line asks that no fact gives (value_missing: a line required, at_least_one_row or one_of on a revision of those forms, checked once with forms.check against the operation's latest facts, a fact answering the subject whose slot holds its identity at that identity's row; {field, line {form, revision, items, necessity, row?, group?, state?}, subject, slot, identity?, steps, supplier}, the supplier being the slot the line's known_to subject fills or, for a line with no known_to, its filled_by subject's, {subject} naming that subject when it fills no slot, and null for a line with neither, with fact_declared false when the type's facts do not take that field for that slot), grouped by supplier, a group's item under each member's supplier, a blocked act under the suppliers of the steps it waits on and of its documents_unmet; each step's status, blocked when every asked unit without an act is held back by documents_unmet, with the acts a status word voided; and the steps not asked with the rule that skipped them, or, for a unit no activate rule fires for, why: each active activate rule of its step with each alternative of its when and the fact terms of that alternative that do not hold because no fact is held for the unit (rules: [{rule, alternatives: [{index, absent: [{field, slot?}]}]}], an alternative missing no fact kept with absent empty). A form line the form's rules do not ask, or whose subject's slot is unbound or unresolved, gives neither value_missing nor document_missing and is counted once in lines_not_asked {rule, optional_slot_unbound} or lines_waiting {slot_unbound, subject_unresolved, line_without_field, row_unbound}, a one_of group whose every asked member waits being counted once, under its first printed member; an asked requiring line that owes no document, optional or with no necessity, gives no item and, while no document record meets it, is counted in lines_not_owed {optional, no_necessity}; a required slot left unbound that such a line waits on gives one slot_unbound item holding the steps that lead to the form. Names the source order version and the form revisions it read. A document type whose every document record names a form is read through the forms those records name alone. A document type it must read that the forms pack does not return where the type is published is refused (unknown_document_type). Gives the operation's opened_at and recorded_at, the time the store wrote it, null for an operation opened before the store kept that time. Each step also gives units in the first-applying-binding order of the selected time basis, with identity when bound and asked for each unit. An asked unit with its own applying non-void act gives basis recorded and sequence. An own live act always wins. Otherwise a later live act can infer it: basis inferred and inferred_from {step, identity?, sequence}, with no own sequence member. Inference follows after and derived_after through skipped or nonactivated intermediates, which stay not asked. A singleton source reaches all earlier asked units; a repeating source reaches its own identity in the same repeating slot and singleton predecessors. The earliest eligible source in the selected read basis supplies evidence. Void sources give none; a reopened target requires later evidence. Units with no completion carry no basis or evidence members; inference writes no act and adds no synthetic void-history row. A declared carrier appears on every unit and existing void row as via {slot, identity?}. The top-level acts counts asked done units by recorded and inferred basis, not records or units that are not asked. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -141,7 +141,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     },
     HandlerDef {
         name: "operation.resolve",
-        description: "Say which slot of a published operation type each subject of a loaded form fills, and how it was found: by a recorded decision (decision), by the subject's kind, role and qualifier (role), by a relation to a subject that fills the slot another slot is defined by (relation), or by a carrying relation to a subject that has a slot (carried, with the slot of that subject). A subject offered more than one slot, or reaching a slot that does not repeat along with another subject, is undecided with its candidates; a subject nothing reaches is no_slot. A decision whose slot the type version no longer has, or whose subject the form revision no longer declares, is named as lapsed. Reads the type (the latest version unless one is given), the form's subjects (the revision loaded last unless one is given), the namespace's terms and the decisions kept beside the type. Given operation in place of type, for an operation opened with no type, the slots are that operation's bindings as it holds them now: each distinct slot name, identity kind, role and qualifier among them is a slot, every slot takes any number of subjects, the relation rung places nothing since no binding defines its slot by a relation, and no decision is read (decisions_read is 0); a subject whose kind, role and qualifier equal those of slots of different names is undecided between them. An operation opened with a type is refused as operation_typed. Writes nothing.",
+        description: "Say which slot of a published operation type each subject of a loaded form fills, and how it was found: by a recorded decision (decision), by the subject's kind, role and qualifier (role), by a relation to a subject that fills the slot another slot is defined by (relation), or by a carrying relation to a subject that has a slot (carried, with the slot of that subject). A subject offered more than one slot, or reaching a slot that does not repeat along with another subject, is undecided with its candidates; a subject nothing reaches is no_slot. A decision whose slot the type version no longer has, or whose subject the form revision no longer declares, is named as lapsed. Reads the type (the latest version unless one is given), the form's subjects (the current revision unless one is given: greatest stored creation time, with ties broken by the greater revision string in byte order), the namespace's terms and the decisions kept beside the type. Given operation in place of type, for an operation opened with no type, the slots are that operation's bindings as it holds them now: each distinct slot name, identity kind, role and qualifier among them is a slot, every slot takes any number of subjects, the relation rung places nothing since no binding defines its slot by a relation, and no decision is read (decisions_read is 0); a subject whose kind, role and qualifier equal those of slots of different names is undecided between them. An operation opened with a type is refused as operation_typed. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
@@ -150,12 +150,12 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
             param("version", "integer", false, "Type version; default the latest published."),
             param("type_namespace", "string", false, "Namespace holding the type, when more than one namespace the call reads publishes the id. It must be one the call reads (type_namespace_not_visible otherwise); a type found in none of them is refused as type_not_found."),
             param("form", "string", true, "A form_id, or form_id@revision."),
-            param("revision", "string", false, "Form revision; default the one loaded last."),
+            param("revision", "string", false, "Form revision; default the current one: greatest stored creation time, with ties broken by the greater revision string in byte order."),
         ],
     },
     HandlerDef {
         name: "operation.decide",
-        description: "Record that subjects of a form fill one slot of an operation type, or that they are not of this type, with the reason. The type must be published in the caller's namespace, and the decision is kept beside it. A subject the form's revision loaded last does not declare, or a slot the type's latest version does not have, is refused with nothing written. For each subject it names, a decision supersedes the earlier decisions naming that subject for this type and form; it keeps applying to later type versions and form revisions while its subject and its slot still exist. Decisions are never changed or removed.",
+        description: "Record that subjects of a form fill one slot of an operation type, or that they are not of this type, with the reason. The type must be published in the caller's namespace, and the decision is kept beside it. A subject the form's current revision (greatest stored creation time, with ties broken by the greater revision string in byte order) does not declare, or a slot the type's latest version does not have, is refused with nothing written. For each subject it names, a decision supersedes the earlier decisions naming that subject for this type and form; it keeps applying to later type versions and form revisions while its subject and its slot still exist. Decisions are never changed or removed.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -1332,6 +1332,7 @@ impl OperationPack {
         // what was written before this call, the replay check below matches keys, and the
         // write's stale check counts sequences, none of which a read time cuts.
         let applied = self.applied(loaded, i64::MAX, false).await?;
+        let held_keys: HashSet<&str> = applied.iter().map(|record| record.key.as_str()).collect();
         // On a type that declares variants, placement reads the variant the operation's records
         // select, and the records of this call are not among them: a pin, a fact, a check
         // result, a binding or an act of the same call could select another. A type with no
@@ -1339,7 +1340,7 @@ impl OperationPack {
         if !loaded.definition.variants.is_empty() {
             let fresh: Vec<&Prepared> = prepared
                 .iter()
-                .filter(|item| !applied.iter().any(|record| record.key == item.key))
+                .filter(|item| !held_keys.contains(item.key.as_str()))
                 .collect();
             let act = fresh.iter().find(|item| {
                 matches!(
@@ -1367,6 +1368,35 @@ impl OperationPack {
                 }
             }
         }
+        // Keep the one-act entry point shared with other readers. A batch builds the same
+        // placement snapshot once instead of replaying the complete history for every act.
+        let fresh_acts = prepared
+            .iter()
+            .filter(|item| {
+                !held_keys.contains(item.key.as_str())
+                    && matches!(
+                        &item.payload,
+                        Payload::Act {
+                            placed: Some(_),
+                            ..
+                        }
+                    )
+            })
+            .count();
+        let placement = if fresh_acts > 1 {
+            Some(
+                ActPlacement::new(&loaded.definition, &loaded.step_types, &applied).map_err(
+                    |message| {
+                        RuntimeError::Internal(format!(
+                            "operation {}: {message}",
+                            loaded.operation_id
+                        ))
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
         let mut placed_any = false;
         for item in prepared.iter_mut() {
             let Payload::Act {
@@ -1376,7 +1406,7 @@ impl OperationPack {
             else {
                 continue;
             };
-            if applied.iter().any(|record| record.key == item.key) {
+            if held_keys.contains(item.key.as_str()) {
                 continue;
             }
             let done_by = match (&placed.by, &placed.role) {
@@ -1384,11 +1414,17 @@ impl OperationPack {
                 (None, Some(role)) => format!("by role {role}"),
                 (None, None) => String::new(),
             };
-            let placement = place_act(&loaded.definition, &loaded.step_types, &applied, placed)
-                .map_err(|message| {
-                    RuntimeError::Internal(format!("operation {}: {message}", loaded.operation_id))
-                })?;
-            let on = match placement {
+            let on = match &placement {
+                Some(placement) => placement.place(placed),
+                None => place_act(&loaded.definition, &loaded.step_types, &applied, placed)
+                    .map_err(|message| {
+                        RuntimeError::Internal(format!(
+                            "operation {}: {message}",
+                            loaded.operation_id
+                        ))
+                    })?,
+            };
+            let on = match on {
                 Placement::On(on) => on,
                 Placement::Ambiguous(candidates) => {
                     return Err(params.refused(Refusal::new(
@@ -2271,6 +2307,8 @@ impl OperationPack {
     ) -> Result<Vec<Applied>, RuntimeError> {
         let operation_id = &loaded.operation_id;
         let mut reader = self.runtime.sql().reader().await?;
+        #[cfg(test)]
+        crate::placement_work_tests::record_list_read();
         let rows = reader
             .query_all(stmt(
                 include_str!("../sql/records-for-operation.sql"),
@@ -2312,7 +2350,7 @@ impl OperationPack {
     }
 
     /// One `forms.check` per form of the document types the frontier reads (ADR-222 A12.1): the
-    /// revision of each form loaded last, checked alone with the answers of A12.2, in the
+    /// current revision of each form, checked alone with the answers of A12.2, in the
     /// namespace that publishes the type. Returns what the frontier reads of each reply, with
     /// the slot each subject of the revision resolves to by A1.3 and its printed items, and the
     /// revisions checked.

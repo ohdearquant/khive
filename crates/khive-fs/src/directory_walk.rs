@@ -27,7 +27,9 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::fd_relative::{c_name, open_dir_at, stat_at};
+use crate::fd_relative::{
+    c_name, open_dir_at, open_search_cwd, open_search_dir_at, open_search_root, stat_at,
+};
 
 /// A link the walk met, as shown to a [`LinkPolicy`].
 pub struct LinkContext<'a> {
@@ -91,8 +93,14 @@ pub fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
 }
 
 /// Open `/` (absolute) or `.` (relative) as the starting descriptor of a walk.
-fn open_anchor(absolute: bool) -> io::Result<File> {
-    open_dir_nofollow(Path::new(if absolute { "/" } else { "." })).map(File::from)
+fn open_anchor(absolute: bool, final_dir: bool) -> io::Result<File> {
+    if final_dir {
+        open_dir_nofollow(Path::new(if absolute { "/" } else { "." })).map(File::from)
+    } else if absolute {
+        open_search_root()
+    } else {
+        open_search_cwd()
+    }
 }
 
 /// Read a symlink target relative to a held directory, preserving its bytes.
@@ -194,8 +202,9 @@ fn names(path: &Path) -> Vec<OsString> {
 ///
 /// An absolute path starts at `/` and a relative one at the current directory; that starting
 /// handle is the first element of the result, so the result is never empty. Each component is
-/// opened with `O_DIRECTORY | O_NOFOLLOW` relative to the handle before it. When the kernel
-/// refuses a component with `ELOOP` or `ENOTDIR` and the entry really is a symlink, the walk
+/// opened with `O_DIRECTORY | O_NOFOLLOW` relative to the handle before it. Intermediate
+/// directories use search handles where supported. The final handle can read the directory.
+/// When the kernel refuses a component with `ELOOP` or `ENOTDIR` and the entry really is a symlink, the walk
 /// offers it to `policy` through [`LinkPolicy::before_follow`], spends one unit of `budget`,
 /// reads the target and offers it again through [`LinkPolicy::after_read`]. The target is then
 /// spliced in front of the components still to be opened: a relative target resolves from the
@@ -210,11 +219,16 @@ pub fn walk_to_directory<P: LinkPolicy>(
     policy: &mut P,
     mut budget: u32,
 ) -> io::Result<Vec<File>> {
-    let mut current = open_anchor(path.is_absolute())?;
-    let mut pinned = Vec::new();
     let mut remaining: VecDeque<OsString> = names(path).into();
+    let mut current = open_anchor(path.is_absolute(), remaining.is_empty())?;
+    let mut pinned = Vec::new();
     while let Some(name) = remaining.pop_front() {
-        let open_error = match open_dir_at(&current, &name) {
+        let next = if remaining.is_empty() {
+            open_dir_at(&current, &name)
+        } else {
+            open_search_dir_at(&current, &name)
+        };
+        let open_error = match next {
             Ok(next) => {
                 pinned.push(std::mem::replace(&mut current, next));
                 continue;
@@ -243,11 +257,17 @@ pub fn walk_to_directory<P: LinkPolicy>(
         let link_target = read_link_at(&current, &name)?;
         policy.after_read(&context)?;
         let target = link_target.as_path();
+        let target_names = names(target);
+        let at_destination = target_names.is_empty() && remaining.is_empty();
         if target.is_absolute() {
-            let anchor = open_anchor(true)?;
+            let anchor = open_anchor(true, at_destination)?;
             pinned.push(std::mem::replace(&mut current, anchor));
+        } else if at_destination {
+            // A permitted terminal link to "." leaves us at the pinned parent.
+            // Open its read handle through that same descriptor.
+            current = open_dir_at(&current, OsStr::new("."))?;
         }
-        for name in names(target).into_iter().rev() {
+        for name in target_names.into_iter().rev() {
             remaining.push_front(name);
         }
     }

@@ -13,7 +13,8 @@ use crate::local_handlers::{
 };
 use crate::receipts::{self, Disposition, Receipt};
 use crate::remote_transport::{
-    ApiRequest, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest, RemoteError,
+    ApiRequest, FetchFailure, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest,
+    RemoteError,
 };
 use crate::sql::sql;
 use crate::write_argv::{reject_force, validate_ref_name, validate_repo_path};
@@ -61,6 +62,26 @@ fn push_refusal(receipt: &mut Receipt, refusal: PushRefusal) -> Failure {
     let mut failure = Failure::refused("remote_refused");
     failure.detail = Some(detail.to_string());
     failure
+}
+
+fn fetch_failure(receipt: &mut Receipt, failure: FetchFailure) -> Failure {
+    match failure {
+        FetchFailure::Remote(error) => error.into(),
+        FetchFailure::Transport(diagnostic) => {
+            let class = diagnostic.class().as_str();
+            let mut transport = json!({"class":class});
+            if let Some(status) = diagnostic.http_status() {
+                transport["http_status"] = json!(status);
+            }
+            receipt.result["transport"] = transport;
+            let mut failure = Failure::refused("remote_unavailable");
+            failure.detail = Some(match diagnostic.http_status() {
+                Some(status) => format!("transport_class={class} http_status={status}"),
+                None => format!("transport_class={class}"),
+            });
+            failure
+        }
+    }
 }
 
 fn keys(verb: &str) -> &'static [&'static str] {
@@ -883,7 +904,7 @@ impl GitPack {
         receipts::persist(self.runtime(), receipt).await?;
         let fetched = self
             .remote_transport()
-            .fetch(
+            .fetch_reported(
                 secret,
                 FetchRequest {
                     repo: repo.clone(),
@@ -893,7 +914,8 @@ impl GitPack {
                     expected: expected.clone(),
                 },
             )
-            .await?;
+            .await
+            .map_err(|failure| fetch_failure(receipt, failure))?;
         let sha = match fetched {
             Fetched::Commit(sha) => sha,
             Fetched::Mismatch(sha) => {
