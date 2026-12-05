@@ -287,17 +287,25 @@ async fn notes_repair_daemon_child() {
         .await
         .unwrap();
     let legacy = Uuid::new_v4();
-    {
-        let writer = backend.pool().try_writer().unwrap();
-        writer.conn().execute("INSERT INTO notes(id,namespace,kind,content,created_at,updated_at) VALUES (?1,'test','observation','legacy',1,1)", [legacy.to_string()]).unwrap();
-        writer
-            .conn()
-            .execute(
+    backend
+        .pool()
+        .try_writer()
+        .unwrap()
+        .autocommit_sqlite(|conn| {
+            conn.execute(
+                concat!(
+                    "INSERT INTO notes(id,namespace,kind,content,created_at,updated_at) ",
+                    "VALUES (?1,'test','observation','legacy',1,1)"
+                ),
+                [legacy.to_string()],
+            )?;
+            conn.execute(
                 "DELETE FROM notes_seq WHERE note_id=?1",
                 [legacy.to_string()],
-            )
-            .unwrap();
-    }
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let server = crate::server::KhiveMcpServer::new(runtime.clone()).unwrap();
     assert_eq!(
         backend.notes_seq_repair_run_count(),
@@ -323,13 +331,26 @@ async fn notes_repair_daemon_child() {
     {
         let messages = messages.clone();
         let entered = entered.clone();
-        backend.pool().try_writer().unwrap().conn().test_authorizer(Some(move |context: AuthContext<'_>| {
-            if matches!(context.action, AuthAction::Insert { table_name } if table_name == "notes_seq") && !once.swap(true, Ordering::AcqRel) {
-                messages.send(json!({"phase":"repair_entered"})).unwrap();
-                entered.notify_one();
-            }
-            Authorization::Allow
-        })).unwrap();
+        backend
+            .pool()
+            .try_writer()
+            .unwrap()
+            .autocommit_sqlite(|conn| {
+                conn.test_authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(
+                        context.action,
+                        AuthAction::Insert {
+                            table_name: "notes_seq"
+                        }
+                    ) && !once.swap(true, Ordering::AcqRel)
+                    {
+                        messages.send(json!({"phase":"repair_entered"})).unwrap();
+                        entered.notify_one();
+                    }
+                    Authorization::Allow
+                }))
+            })
+            .unwrap();
     }
     let timer_messages = messages.clone();
     let timer = tokio::spawn(async move {
