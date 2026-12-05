@@ -171,6 +171,24 @@ pub(crate) fn project(
     )?;
     let mut parts = Vec::new();
     for requirement in &definition.requirements {
+        let named_slots: BTreeSet<_> = std::iter::once(requirement.resolved_by.as_str())
+            .chain(requirement.per.as_deref())
+            .chain(
+                definition
+                    .condition_leaves(&requirement.holds)
+                    .filter_map(Term::subject_slot),
+            )
+            .collect();
+        let slots: Vec<_> = named_slots
+            .into_iter()
+            .filter(|name| !performing.contains(name))
+            .map(|name| {
+                let slot = definition
+                    .slot(name)
+                    .ok_or_else(|| invalid(format!("unknown requirement slot {name}")))?;
+                Ok(json!({"name":name,"definition":slot_content(slot)}))
+            })
+            .collect::<Result<_, Refusal>>()?;
         let mut declared = value(requirement)?;
         declared
             .as_object_mut()
@@ -181,6 +199,7 @@ pub(crate) fn project(
             format!("requirement:{}", requirement.name),
             json!({
                 "requirement": declared,
+                "slots": slots,
                 "facts": declarations(definition, &requirement.holds),
                 "conditions": conditions(definition, &requirement.holds)?
             }),

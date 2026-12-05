@@ -72,7 +72,7 @@ impl Term {
         }
     }
 
-    fn subject_slot(&self) -> Option<&str> {
+    pub(super) fn subject_slot(&self) -> Option<&str> {
         match self {
             Self::Fact(term) => term.slot.as_deref(),
             Self::Check(term) => term.slot.as_deref(),

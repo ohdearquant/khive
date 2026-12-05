@@ -505,3 +505,129 @@ fn rules_and_carried_variants_include_the_field_declarations_their_conditions_re
         ["requirement:copy", "requirement:review"]
     );
 }
+
+#[test]
+fn a_nonperforming_resolvers_own_fields_are_covered_only_by_its_requirement() {
+    let (mut definition, step_types) = fixture();
+    definition.requirements[0].resolved_by = "observer".into();
+    let before = parts(&definition, &step_types);
+    assert!(!before.contains_key("slot:observer"));
+    assert_eq!(
+        before["requirement:review"]["content"]["slots"],
+        json!([{
+            "name":"observer", "definition":{
+                "role":null,"qualifier":null,"kind":null,"repeats":false,"required":false,
+                "defined_by":null,"issuer_classes":null
+            }
+        }])
+    );
+    assert_eq!(before["requirement:copy"]["content"]["slots"], json!([]));
+    for member in [
+        "role",
+        "qualifier",
+        "kind",
+        "repeats",
+        "required",
+        "defined_by",
+        "issuer_classes",
+    ] {
+        let mut changed = definition.clone();
+        let slot = changed
+            .slots
+            .iter_mut()
+            .find(|slot| slot.name == "observer")
+            .unwrap();
+        match member {
+            "role" => slot.role = Some("reviewer".into()),
+            "qualifier" => slot.qualifier = Some("independent".into()),
+            "kind" => slot.kind = Some("party".into()),
+            "repeats" => slot.repeats = true,
+            "required" => slot.required = true,
+            "defined_by" => {
+                slot.defined_by = Some(
+                    serde_json::from_value(json!({"relation":"owns","slot":"office"})).unwrap(),
+                )
+            }
+            "issuer_classes" => slot.issuer_classes = Some(vec!["public".into()]),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            changed_parts(&before, &parts(&changed, &step_types)),
+            ["requirement:review"],
+            "{member}"
+        );
+    }
+    // A performing slot has its own part and is never embedded into the requirement.
+    definition.slots[0].required = false;
+    assert_eq!(
+        changed_parts(&before, &parts(&definition, &step_types)),
+        ["slot:office"]
+    );
+}
+
+#[test]
+fn requirement_slots_include_per_and_nested_fact_observation_check_subjects_once_by_name() {
+    let (mut definition, step_types) = fixture();
+    definition.status_words = vec!["received".into(), "yes".into()];
+    definition.checks =
+        serde_json::from_value(json!([{"name":"valid","results":["yes"]}])).unwrap();
+    for name in ["z-per", "b-observed", "a-checked"] {
+        definition.slots.push(
+            serde_json::from_value(json!({
+                "name":name,"required":false,"repeats":name == "z-per"
+            }))
+            .unwrap(),
+        );
+    }
+    definition.requirements[0].per = Some("z-per".into());
+    definition.requirements[0].holds = serde_json::from_value(json!([
+        {"condition":{"name":"subjects"}}
+    ]))
+    .unwrap();
+    definition.conditions.push(
+        serde_json::from_value(json!({
+            "name":"subjects","holds":[
+                {"condition":{"name":"nested-subjects"}},
+                {"observation":{"word":"received","slot":"b-observed"}},
+                {"check":{"name":"valid","slot":"a-checked","result":"yes"}}
+            ]
+        }))
+        .unwrap(),
+    );
+    definition.conditions.push(
+        serde_json::from_value(json!({
+            "name":"nested-subjects","holds":[
+                {"fact":{"field":"parcel","slot":"observer","present":true}},
+                {"fact":{"field":"parcel","slot":"observer","present":false}}
+            ]
+        }))
+        .unwrap(),
+    );
+    let before = parts(&definition, &step_types);
+    let slots = before["requirement:review"]["content"]["slots"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        slots
+            .iter()
+            .map(|slot| slot["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a-checked", "b-observed", "observer", "z-per"]
+    );
+    for name in ["z-per", "b-observed", "a-checked", "observer"] {
+        let mut changed = definition.clone();
+        changed
+            .slots
+            .iter_mut()
+            .find(|slot| slot.name == name)
+            .unwrap()
+            .required = true;
+        assert_eq!(
+            changed_parts(&before, &parts(&changed, &step_types)),
+            ["requirement:review"],
+            "{name}"
+        );
+    }
+    definition.slots.reverse();
+    assert_eq!(parts(&definition, &step_types), before);
+}
