@@ -283,7 +283,10 @@ async fn tombstoned_and_merged_contexts_do_not_disclose_a_merge_target() {
     let merged = f.entity("context-visible").await;
     let kept = f.entity("context-visible").await;
     f.registry
-        .dispatch("merge", json!({"into_id":kept,"from_id":merged}))
+        .dispatch(
+            "merge",
+            json!({"into_id":kept,"from_id":merged,"namespace":"context-visible"}),
+        )
         .await
         .unwrap();
     for verb in ["gtd.assign", "create"] {
