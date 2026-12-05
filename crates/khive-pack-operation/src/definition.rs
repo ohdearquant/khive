@@ -1041,6 +1041,9 @@ fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal
     Ok((stored, order))
 }
 
+const MAX_NAMESPACE_LIST_ENTRIES: usize = 1024;
+const MAX_NAMESPACE_LIST_BYTES: usize = 256 * 1024;
+
 /// The checks a goal list and a word list share: an integer version of 1 or more, at least one
 /// entry, and each name non-empty with no surrounding space and named once, two names that
 /// fold to one being the same name.
@@ -1061,6 +1064,15 @@ fn check_namespace_list<'a>(
         return Err(Refusal::new(
             "invalid_document",
             format!("{list} lists no {entry}"),
+        ));
+    }
+    if names.len() > MAX_NAMESPACE_LIST_ENTRIES {
+        return Err(Refusal::new(
+            "namespace_list_too_many_entries",
+            format!(
+                "{list} has {} entries; the limit is {MAX_NAMESPACE_LIST_ENTRIES}",
+                names.len()
+            ),
         ));
     }
     let mut seen = BTreeSet::new();
@@ -1098,7 +1110,7 @@ fn compile_goal_list(source: &Value) -> Result<(Stored, GoalList), Refusal> {
     }
     let value =
         serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
-    let stored = store("goal_list", "goal_list", list.version, &value, source)?;
+    let stored = store_namespace_list("goal_list", list.version, &value, source)?;
     Ok((stored, list))
 }
 
@@ -1117,8 +1129,25 @@ fn compile_word_list(source: &Value) -> Result<(Stored, WordList), Refusal> {
     )?;
     let value =
         serde_json::to_value(&list).map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
-    let stored = store("word_list", "word_list", list.version, &value, source)?;
+    let stored = store_namespace_list("word_list", list.version, &value, source)?;
     Ok((stored, list))
+}
+
+fn store_namespace_list(
+    kind: &'static str,
+    version: i64,
+    value: &Value,
+    source: &Value,
+) -> Result<Stored, Refusal> {
+    let stored = store(kind, kind, version, value, source)?;
+    let bytes = stored.bytes.len().max(stored.source.len());
+    if bytes > MAX_NAMESPACE_LIST_BYTES {
+        return Err(Refusal::new(
+            "namespace_list_too_large",
+            format!("{kind} has {bytes} JSON bytes; the limit is {MAX_NAMESPACE_LIST_BYTES} bytes"),
+        ));
+    }
+    Ok(stored)
 }
 
 /// A step type published on its own. Its `by` and the slots its values are about are slot
