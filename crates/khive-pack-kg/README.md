@@ -273,3 +273,6 @@ also preserves each stream record exactly and keeps empty pages and terminal cur
 
 See [record attachments](docs/api/attachments.md) for base64 publication, selective
 hydration, role ownership and the canonical-main limitation.
+
+Optional entity search reranking is described in
+[cosine reranking](docs/api/cosine-rerank.md).
