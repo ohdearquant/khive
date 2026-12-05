@@ -101,6 +101,11 @@ struct PreparedRevisit {
     changed: bool,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static REVISIT_PREPARED: std::sync::Arc<tokio::sync::Barrier>;
+}
+
 async fn apply_revisit(
     writer: &mut dyn SqlWriter,
     prepared: PreparedRevisit,
@@ -132,11 +137,6 @@ fn prepare_revisit(
             &properties,
             next_lifecycle_updated_at(note.updated_at)?,
         )?;
-        let version_parameter = statement.params.len() + 1;
-        statement
-            .sql
-            .push_str(&format!(" AND version = ?{version_parameter}"));
-        statement.params.push(SqlValue::Integer(note.version));
         statement.label = Some("gtd_revisit".into());
         statement
     } else {
@@ -169,6 +169,10 @@ impl GtdPack {
             )));
         }
         let prepared = prepare_revisit(&note, expected, date)?;
+        #[cfg(test)]
+        if let Ok(barrier) = REVISIT_PREPARED.try_with(std::sync::Arc::clone) {
+            barrier.wait().await;
+        }
         let changed = prepared.changed;
         let event = changed
             .then(|| prepare_gtd_write(token, &note.namespace, note.id, GtdWrite::Revisit, None))
@@ -210,7 +214,133 @@ impl GtdPack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use khive_runtime::{KhiveRuntime, Namespace};
+    use khive_runtime::{KhiveRuntime, Namespace, VerbRegistryBuilder};
+    use khive_storage::{EventFilter, PageRequest};
+
+    #[tokio::test]
+    async fn revisit_update_binds_snapshot_version_and_refuses_a_version_only_change() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        let pack = GtdPack::new(runtime.clone());
+        let task = pack
+            .handle_assign(&token, json!({"title":"parked task", "status":"waiting"}))
+            .await
+            .unwrap();
+        let id = task["full_id"].as_str().unwrap();
+        let (note, _) = load_task(&runtime, &token, id).await.unwrap();
+        let date = Some(parse_date("2026-09-01T00:00:00Z").unwrap());
+        let stale = prepare_revisit(&note, "waiting", date).unwrap();
+        assert!(stale.statement.sql.trim_end().ends_with("AND version = ?7"));
+        assert!(matches!(
+            stale.statement.params.as_slice(),
+            [_, _, _, _, _, _, SqlValue::Integer(version)] if *version == note.version
+        ));
+        {
+            let mut writer = runtime.sql().writer().await.unwrap();
+            assert_eq!(
+                writer
+                    .execute(SqlStatement {
+                        sql: "UPDATE notes SET version = version + 1 WHERE id = ?1".into(),
+                        params: vec![SqlValue::Text(id.into())],
+                        label: None,
+                    })
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert!(!apply_revisit(&mut *writer, stale).await.unwrap());
+        }
+        let (new_snapshot, status) = load_task(&runtime, &token, id).await.unwrap();
+        assert_eq!(new_snapshot.updated_at, note.updated_at);
+        assert_eq!(new_snapshot.version, note.version + 1);
+        assert!(new_snapshot
+            .properties
+            .as_ref()
+            .unwrap()
+            .get(PROPERTY)
+            .is_none());
+        let fresh = prepare_revisit(&new_snapshot, &status, date).unwrap();
+        let mut writer = runtime.sql().writer().await.unwrap();
+        assert!(apply_revisit(&mut *writer, fresh).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_losing_revisit_records_a_refusal_and_no_lifecycle_event() {
+        let runtime = KhiveRuntime::memory().unwrap();
+        let mut registry = VerbRegistryBuilder::new();
+        registry.register(GtdPack::new(runtime.clone()));
+        registry.with_default_namespace("local");
+        registry.with_actor_id(Some("revisit-race".into()));
+        registry.with_runtime_event_store(&runtime).unwrap();
+        let registry = registry.build().unwrap();
+        let task = registry
+            .dispatch(
+                "gtd.assign",
+                json!({"title":"parked task", "status":"waiting"}),
+            )
+            .await
+            .unwrap();
+        let id = task["full_id"].as_str().unwrap();
+        let call = |date| {
+            registry.dispatch(
+                "gtd.revisit",
+                json!({"id":id, "expected_status":"waiting", "revisit_at":date}),
+            )
+        };
+        // Both real dispatches must read the original version before either
+        // is allowed to queue its write.
+        let (left, right) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            REVISIT_PREPARED.scope(std::sync::Arc::new(tokio::sync::Barrier::new(2)), async {
+                tokio::join!(call("2026-09-01T00:00:00Z"), call("2026-09-02T00:00:00Z"))
+            }),
+        )
+        .await
+        .expect("both dispatches prepare and settle");
+        let (winner, refusal) = match (left, right) {
+            (Ok(winner), Err(refusal)) | (Err(refusal), Ok(winner)) => (winner, refusal),
+            pair => panic!("expected one commit and one refusal, got {pair:?}"),
+        };
+        assert_eq!(winner["changed"], true);
+        assert!(refusal
+            .to_string()
+            .contains("changed after it was resolved"));
+
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        let (note, _) = load_task(&runtime, &token, id).await.unwrap();
+        assert_eq!(note.properties.unwrap()[PROPERTY], winner[PROPERTY]);
+        let events = runtime
+            .backend()
+            .events_for_namespace("local")
+            .unwrap()
+            .query_events(
+                EventFilter::default(),
+                PageRequest {
+                    limit: 50,
+                    offset: 0,
+                },
+            )
+            .await
+            .unwrap()
+            .items;
+        let committed: Vec<_> = events
+            .iter()
+            .filter(|event| event.payload["gtd_write"]["kind"] == "revisit")
+            .collect();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].target_id, Some(note.id));
+        let diagnostics: Vec<_> = events
+            .iter()
+            .filter(|event| event.verb == "gtd.revisit")
+            .filter_map(|event| event.payload.get("gtd_write_diagnostic"))
+            .collect();
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics.contains(&&json!({"kind":"linked", "event_ids":[committed[0].id]})));
+        assert!(diagnostics.contains(&&json!({
+            "kind":"no_lifecycle_change",
+            "reason":"refused_after_handler"
+        })));
+    }
 
     #[tokio::test]
     async fn an_intervening_transition_invalidates_revisit_writes_and_equal_date_assertions() {
