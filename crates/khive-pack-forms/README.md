@@ -154,6 +154,10 @@ would hold. `forms.same` and `forms.split` preserve grouping and subject scope w
 pending wording. Rule detail includes `when`; unchecked explanations include `pending_groups`,
 with one-based group numbers and the pending leaf's optional subject.
 
+`forms.check` validates grouped rules only on the requested form revisions. A malformed rule
+or missing premise target on another form does not prevent the check; selecting that form
+still refuses.
+
 Scoped/grouped rules export as `khive.forms/2`. Replay remaps targets to fresh local IDs and
 validates each leaf, its owning subject and exact agreement with premise edges before writing.
 A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.

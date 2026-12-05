@@ -796,12 +796,6 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     }
     let answers = answers(&args)?;
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
-    for rule in graph.of_type(FORM_RULE) {
-        if let Some(groups) = premises::of(rule)? {
-            premises::view(&graph, &groups)?;
-        }
-    }
-
     let mut set: Vec<&Entity> = Vec::new();
     for spec in &specs {
         let form = graph.find_form(spec)?;
@@ -810,6 +804,14 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
     }
     let in_set: HashSet<Uuid> = set.iter().map(|f| f.id).collect();
+    for rule in graph.of_type(FORM_RULE) {
+        if !graph.form_of(rule).is_some_and(|f| in_set.contains(&f.id)) {
+            continue;
+        }
+        if let Some(groups) = premises::of(rule)? {
+            premises::view(&graph, &groups)?;
+        }
+    }
     let mut findings = Vec::new();
 
     for (i, first) in set.iter().enumerate() {

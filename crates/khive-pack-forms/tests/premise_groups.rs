@@ -131,6 +131,60 @@ fn rule_node_mut(doc: &mut Value) -> &mut Value {
         .unwrap()
 }
 
+async fn independently_checked_forms() -> (Store, Value, Value) {
+    let store = Store::new();
+    let mut first = document(false);
+    first["rules"] = json!([rule(any(vec![vec![leaf("B", None)]]))]);
+    store.load(first).await;
+    let mut second = document(false);
+    second["form_id"] = json!("G");
+    second["rules"] = json!([rule(any(vec![vec![json!({"field":"A","value":"yes"})]]))]);
+    store.load(second).await;
+    let view = store.call("forms.neighbourhood", json!({"node":"G"})).await;
+    let id = view["rules"][0]["id"].clone();
+    assert!(id.is_string(), "{view}");
+    let stored = store.call("get", json!({"id":id})).await;
+    (store, id, stored["properties"].clone())
+}
+
+#[tokio::test]
+async fn an_unselected_forms_malformed_group_does_not_refuse_the_requested_check() {
+    let (store, id, mut properties) = independently_checked_forms().await;
+    let answers = json!([{"field":"B","value":"provided"}]);
+    let before = store.check(json!(["F"]), answers.clone()).await;
+    assert!(applies(&before), "{before}");
+    properties["premise_groups"] = json!([]);
+    store
+        .call("update", json!({"id":id,"properties":properties}))
+        .await;
+
+    assert_eq!(store.check(json!(["F"]), answers).await, before);
+    for forms in [json!(["G"]), json!(["F", "G"])] {
+        let error = store.refused("forms.check", json!({"forms":forms})).await;
+        assert!(error.contains("premise_groups needs"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn an_unselected_forms_deleted_premise_target_does_not_refuse_the_requested_check() {
+    let (store, _, properties) = independently_checked_forms().await;
+    let answers = json!([{"field":"B","value":"provided"}]);
+    let before = store.check(json!(["F"]), answers.clone()).await;
+    assert!(applies(&before), "{before}");
+    let target = &properties["premise_groups"][0][0]["target"];
+    assert!(target.is_string(), "{properties}");
+    store.call("delete", json!({"id":target})).await;
+
+    assert_eq!(store.check(json!(["F"]), answers).await, before);
+    for forms in [json!(["G"]), json!(["F", "G"])] {
+        let error = store.refused("forms.check", json!({"forms":forms})).await;
+        assert!(
+            error.contains("a grouped premise target is missing"),
+            "{error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_scoped_premise_reads_only_its_own_subject_and_omission_keeps_global_behavior() {
     for subject in [Some(json!(" Applicant ")), None, Some(Value::Null)] {

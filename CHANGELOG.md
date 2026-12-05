@@ -44,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `forms.check` validates grouped premises only for the requested form revisions. A malformed
+  rule or deleted premise target belonging to another form no longer refuses an unrelated check;
+  selecting the affected form still refuses.
 - `operation.open` with no type, and `operation.import_records` of an operation with no type, are
   refused with `instance_in_type_namespace` and write nothing when the namespace written publishes
   any operation definition, as a typed open and a typed import already were in the namespace holding
