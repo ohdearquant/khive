@@ -4053,10 +4053,11 @@ Acceptance arms:
   `by` slot holds no binding up to the end of its change group.
 - A typed act on one step gives the step type's act, its slot's role and the step type's document
   type, and a step whose slot is given by a relation gives a null role. An act placed on two steps
-  of one document type gives one element; placed on two steps of different document types, or on
-  one step naming a document type and one naming none, it makes `trace` refuse with
-  `trace_document_type_ambiguous`. An imported act on a step whose slot is given by a relation and
-  on a step whose slot has a role refuses with `trace_role_ambiguous`. A typed act given by `role`
+  of one document type, with the same act type and role, gives one element; placed on two steps of
+  different document types, or on one step naming a document type and one naming none, it makes
+  `trace` refuse with `trace_document_type_ambiguous`. An imported act on a step whose slot is given
+  by a relation and on a step whose slot has a role, both of one document type, refuses with
+  `trace_role_ambiguous`. A typed act given by `role`
   reads its step's slot role, and a binding on a typed operation reads its slot's role. An imported
   act on two steps whose step types give different acts refuses with `trace_act_type_ambiguous`,
   and an imported act naming a step the pinned version does not give refuses with
