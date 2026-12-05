@@ -189,3 +189,7 @@ evidence and an owning form, checking only their source shape. Semantic exports 
 and refuses learned semantics under a version-1 marker. Legacy printed rows without origin
 remain printed without a backfill. Every binary serving that store must be upgraded before
 the first rule using these features is loaded.
+
+The optional [printed-form replay measurement](docs/replay-measurement.md) records validation
+and complete fresh-store replay timings before any performance changes. It is ignored by the
+ordinary test run and requires an explicit owner run; no benchmark result is bundled.

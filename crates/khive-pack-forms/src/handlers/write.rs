@@ -2990,3 +2990,7 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
 #[cfg(test)]
 #[path = "write_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "replay_measurement_tests.rs"]
+mod replay_measurement_tests;
