@@ -9,6 +9,7 @@ use khive_runtime::{
     AllowAllGate, Gate, GateDecision, GateError, GateRequest, KhiveRuntime, PackRegistry,
     RequestIdentity, RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
 };
+use khive_storage::{SqlStatement, SqlValue};
 use khive_types::Pack;
 use serde_json::{json, Map, Value};
 
@@ -865,16 +866,30 @@ async fn import_collisions_respect_read_scope_without_replacing_global_ids() {
             "private-office",
             "owner",
             "operation.import_records",
-            json!({"document": document}),
+            json!({"namespace": "private-office", "document": document}),
         )
         .await
         .expect("first import into another namespace");
+    // Identity supplies gate context; only the explicit parameter routes this write.
+    // Check storage directly so a default-local fixture cannot impersonate a hidden row.
+    {
+        let mut reader = store._runtime.sql().reader().await.expect("sql reader");
+        let row = reader
+            .query_row(SqlStatement::new(
+                "SELECT namespace FROM operations WHERE operation_id = ?1",
+                vec![SqlValue::Text(id.clone())],
+            ))
+            .await
+            .expect("stored namespace query")
+            .expect("imported operation");
+        assert_eq!(row.text("namespace").expect("namespace"), "private-office");
+    }
     let foreign_before = store
         .as_actor(
             "private-office",
             "owner",
             "operation.export_records",
-            json!({}),
+            json!({"namespace": "private-office"}),
         )
         .await
         .unwrap();
@@ -933,7 +948,7 @@ async fn import_collisions_respect_read_scope_without_replacing_global_ids() {
                 "private-office",
                 "owner",
                 "operation.export_records",
-                json!({})
+                json!({"namespace": "private-office"})
             )
             .await
             .unwrap(),
