@@ -12,6 +12,10 @@
 //! and releases the lease. The process keeps running: the host decides whether
 //! to exit.
 
+/// Read-only admin inspection of frozen files and live WAL databases.
+pub mod admin_inspection;
+#[cfg(test)]
+mod admin_inspection_tests;
 /// Transaction-scoped persistence for shared authority records.
 pub mod authority;
 /// Concrete storage backend providing capability-trait factories.
@@ -106,6 +110,10 @@ mod test_process;
 #[cfg(test)]
 mod lease_latency_tests;
 
+pub use admin_inspection::{
+    inspect_database, AdminInspection, AdminInspectionAccess, AdminInspectionError,
+    AdminRecoveryReason,
+};
 pub use backend::StorageBackend;
 pub use checkpoint::{
     checkpoint_once, run_checkpoint_task, CheckpointConfig, CheckpointLifecycleOwner,
