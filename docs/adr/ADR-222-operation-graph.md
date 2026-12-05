@@ -4093,6 +4093,13 @@ digests. This amendment says what each part is, what its digest covers, and how 
 when the roles allowed to approve change. `contract` part digests and `approve` (A15.12 step 5) are
 built to it.
 
+Section 11 states what the parts serve: "A new version whose part keeps its digest therefore keeps
+that part's approvals with nothing copied, and only changed parts are asked again." Both halves
+bind. A part's digest stays when nothing it covers changes, and it moves when anything its approver
+relied on changes. A digest that misses such a thing carries an approval over to a meaning nobody
+approved, and one that moves on a change of no meaning asks again for an approval nothing required.
+A21.2 says what each part covers and, for each thing it covers, which approval that protects.
+
 ### A21.1 The parts
 
 A version has one part per requirement (A3.2), one part per slot that performs at least one step,
@@ -4153,15 +4160,63 @@ bytes. The content is:
 
 - a requirement part: the requirement as declared (`level`, `resolved_by`, `per`, `holds`,
   `max_age`), with the slots, steps, checks and fields its terms read named, the declarations of
-  those fields (A4.1), and the bodies of the named conditions they read (A5.1);
-- a slot part: the slot (its role, qualifier, kind, whether it repeats, and its `issuer_classes`),
-  and each step it performs: the step's name, the compiled content of its step type with the step
-  type's own id, version and pin digest left out, its `after` and the edges A2.3 derives for it as
-  the names of the steps they point to, the rules that skip, activate, hold or require it with the
-  bodies of the named conditions they read, and each variant that names it: its name, its place in
-  the type's variant order and its `when`, with the bodies of the named conditions that reads;
+  those fields (A4.1), the bodies of the named conditions they read (A5.1), and, for each slot it
+  names, `resolved_by` included, that performs no step and so is no part (A21.1), that slot's own
+  fields as a slot part gives them;
+- a slot part: the slot (its role, qualifier, kind, whether it repeats, whether it is `required`,
+  its `defined_by` and its `issuer_classes`), and each step it performs: the step's name, the
+  compiled content of its step type with the step type's own id, version and pin digest left out,
+  its `after`, its `supplies` and the edges A2.3 derives for it as the names of the steps they
+  point to, the rules that skip, activate, hold or require it with the bodies of the named
+  conditions they read, the variants that decide whether it is asked (below), and the declarations
+  (A4.1) of the fields those rules and variants read;
 - the outcome part: the outcome as the type states it, with the steps and status words it reads
   named.
+
+The variants that decide whether a step is asked follow from A5.2: the variants are read in
+declared order and the first whose `when` holds is selected, a missing term stops selection
+undecided, a step outside the selected variant is not asked, and a common step ordered after a
+variant's step is blocked while selection is undecided or none is selected. So for a step that a
+variant names, the part carries every variant up to and including the last one that names it. For
+a step no variant names whose `after` or derived edges name a step a variant names, the part
+carries every variant of the type. Each variant carried gives its name, its place in the type's
+variant order, its `when`, the names of the steps it names, and the bodies of the named conditions
+its `when` reads. A step that no variant names, and that comes after no step a variant names,
+carries no variant.
+
+What each of these protects:
+
+- An earlier variant's `when` decides whether a later variant is selected at all, and its steps
+  decide whether a step it shares is asked, so carrying the earlier variants protects the approval
+  of a step's slot part from a change that stops the step being asked. Carrying every variant
+  protects the slot part of a common step that waits on a variant's step.
+- The declarations of the fields a step's rules and variants read decide whether those terms can
+  hold, as they do for a requirement's terms, so they protect the slot part's approval of when the
+  step is asked.
+- A slot a requirement names that performs no step, its resolving slot included, decides who
+  resolves the requirement and which identity its terms read. Carrying it protects the requirement
+  part's approval; without it, that slot's definition is covered by no approval.
+- A slot's `required` decides whether an unbound slot is asked for (`slot_unbound`), and its
+  `defined_by` decides which identity fills it (A1.2), so both protect the slot part's approval of
+  who performs its steps. A step's `supplies` decides which earlier step's field it reads and under
+  which name (A2.3), so it protects the approval of what the step reads.
+
+An array a part carries keeps the order the type declares where that order changes what is read,
+and is sorted before hashing where it does not, so that a reorder that changes nothing keeps every
+digest and its approvals:
+
+- Kept as declared: the variants (A5.2 reads them in order); the alternatives of a `when` or
+  `unless` and the terms of a conjunction (section 4 reports the first holding alternative, and
+  A5.2 the first failing term); and the rules on one step, in the type's rule order (section 4
+  cites the first firing rule, and A14.2 lists the rules in that order). A rule's index in the
+  type's rules is a reference and is not in the part, so a rule added on another step moves no
+  digest.
+- Sorted: the field declarations a part carries, by field and then slot, a declaration with no
+  slot first (A4.1 allows one declaration per field and subject, so their order means nothing);
+  the steps of a slot part, by name (`after` and A2.3 order them, and section 11's listing order is
+  not part content); the names in `after`, in the derived edges and in a variant's steps; a step's
+  `supplies`, by `from`, then field, then `as`; the slots a requirement part carries, by name; and
+  the named condition bodies, by name.
 
 A part's digest never holds the content of another part (a step before it is in it by name only),
 the type's id or version, the roles that may approve it (A21.3), sources (section 8), or anything
@@ -4269,3 +4324,15 @@ left out included; this amendment leaves that open.
   `approver_part_missing` naming every such part, writing nothing.
 - A variant whose `when` changes changes the slot part of every step it names, and a change to the
   declaration of a field a requirement reads changes that requirement's part.
+- Changing the `when` of a variant declared before variant V changes the slot part of each step V
+  names; changing a variant declared after the last variant that names step S leaves S's slot part
+  unchanged. A step no variant names whose `after` names a step a variant names has its slot part
+  changed by a change to any variant's `when`.
+- Changing the `json_type` of a declared field that a rule or a variant on step S reads changes the
+  slot part of S.
+- Changing the role, qualifier, kind, `repeats`, `required`, `defined_by` or `issuer_classes` of a
+  slot that resolves requirement `r` and performs no step changes `requirement:r` and no slot part.
+- Changing a slot's `required` or `defined_by`, or a step's `supplies`, changes that slot part.
+- Reordering the type's `facts`, its steps, a step's `after` or `supplies`, or a variant's steps
+  keeps every digest. Swapping two rules on one step changes that step's slot part; swapping two
+  rules on different steps changes no part.
