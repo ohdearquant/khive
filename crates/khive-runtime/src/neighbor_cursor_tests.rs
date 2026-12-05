@@ -554,3 +554,96 @@ async fn compacted_scan_keeps_only_first_permitted_rows_and_the_raw_watermark() 
         before.cursor
     );
 }
+
+#[tokio::test]
+async fn resume_refuses_non_finite_weights_before_reading_a_none_weight_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = KhiveRuntime::new_for_test(RuntimeConfig {
+        db_path: Some(directory.path().join("neighbors.db")),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let mut anchor = Entity::new("local", "concept", "anchor");
+    anchor.id = Uuid::from_u128(1);
+    runtime
+        .entities(&token)
+        .unwrap()
+        .upsert_entity(anchor)
+        .await
+        .unwrap();
+    seed(&runtime, 2, "local", 0.9).await;
+    seed(&runtime, 3, "local", 0.8).await;
+    let registry = VerbRegistryBuilder::new().build().unwrap();
+    let selection = NeighborQuery {
+        limit: Some(1),
+        ..query()
+    };
+    let scope = scope(&runtime, &token, &selection);
+    let scan = registry
+        .neighbor_scan_for_resolved_kg_read(
+            &runtime,
+            &token,
+            Uuid::from_u128(1),
+            options(selection.clone()),
+        )
+        .await
+        .unwrap();
+    let boundary = scope.scan_boundary(&scan).unwrap().unwrap();
+    let reopened = scope.open(&scope.seal(&boundary).unwrap()).unwrap();
+    let before = runtime
+        .backend()
+        .pool()
+        .reader_acquisition_snapshot()
+        .pooled_checkouts;
+    for weight in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let changed = options(NeighborQuery {
+            min_weight: Some(weight),
+            ..selection.clone()
+        });
+        let error = registry
+            .neighbors_for_resolved_kg_read_continuation(
+                &runtime,
+                &token,
+                Uuid::from_u128(1),
+                changed,
+                &scope,
+                &reopened,
+            )
+            .await
+            .err()
+            .expect("non-finite resume must refuse");
+        assert!(
+            matches!(error, RuntimeError::InvalidInput(ref message)
+            if message == "neighbors min_weight must be finite"),
+            "{error:?}"
+        );
+    }
+    assert_eq!(
+        runtime
+            .backend()
+            .pool()
+            .reader_acquisition_snapshot()
+            .pooled_checkouts,
+        before
+    );
+    let next = registry
+        .neighbors_for_resolved_kg_read_continuation(
+            &runtime,
+            &token,
+            Uuid::from_u128(1),
+            options(selection),
+            &scope,
+            &reopened,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        next.window()
+            .hits
+            .iter()
+            .map(|hit| hit.node_id)
+            .collect::<Vec<_>>(),
+        vec![Uuid::from_u128(3)]
+    );
+}
