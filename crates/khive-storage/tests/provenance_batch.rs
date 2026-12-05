@@ -17,7 +17,7 @@ fn id(value: u128) -> Uuid {
     Uuid::from_u128(value)
 }
 
-fn refusal(operation: &str) -> StorageError {
+fn refusal(operation: &'static str) -> StorageError {
     StorageError::Unsupported {
         capability: StorageCapability::Vectors,
         operation: operation.into(),

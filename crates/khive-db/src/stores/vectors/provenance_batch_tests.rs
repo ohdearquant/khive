@@ -83,7 +83,8 @@ impl Fixture {
                     conn.execute("INSERT INTO vector_provenance(model_key,subject_id,namespace,embedding_digest,text_fingerprint,updated_at) VALUES(?1,?2,?3,?4,?5,'2026-01-01T00:00:00Z')",rusqlite::params![MODEL,id,namespace,blake3::hash(&original).to_hex().to_string(),fingerprint])?;
                 }
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(())
         }).unwrap();
     }
 
