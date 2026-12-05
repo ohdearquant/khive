@@ -428,6 +428,11 @@ impl ConnectionPool {
         self.writer_task_join_stored.load(Ordering::SeqCst)
     }
 
+    /// Whether resolving the next writer handle can open its lifetime connection.
+    pub(crate) fn writer_task_needs_initialization(&self) -> bool {
+        self.config.write_queue_enabled.unwrap_or(false) && self.writer_task.get().is_none()
+    }
+
     /// Return the pool-wide ADR-067 Component A writer task, spawning it
     /// lazily on first access if `PoolConfig::write_queue_enabled` is set.
     /// Exactly one writer task exists per `ConnectionPool` (per DB file); see
