@@ -124,7 +124,7 @@ async fn actual_mcp_boot_applies_auto_false_without_the_no_embed_flag() {
     assert!(schedule.is_none());
     let note = dispatch(
         &server,
-        "create(kind='observation', content='automatic policy fixture')",
+        r#"create(kind="observation", content="automatic policy fixture")"#,
     )
     .await;
     let read = dispatch(
@@ -201,7 +201,7 @@ async fn disabled_serving_writes_no_vector_and_retains_custom_provider_behavior(
     let server = KhiveMcpServer::new(runtime.clone()).unwrap();
     dispatch(
         &server,
-        "create(kind='observation', content='before custom provider')",
+        r#"create(kind="observation", content="before custom provider")"#,
     )
     .await;
     assert_eq!(vectors.count().await.unwrap(), 0);
@@ -212,7 +212,7 @@ async fn disabled_serving_writes_no_vector_and_retains_custom_provider_behavior(
         .unwrap();
     dispatch(
         &server,
-        "create(kind='observation', content='after custom provider')",
+        r#"create(kind="observation", content="after custom provider")"#,
     )
     .await;
     assert!(calls.load(Ordering::SeqCst) > 0);
