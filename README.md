@@ -21,6 +21,12 @@ https://khive.ai/?utm_source=github&utm_campaign=khive-readme
 
 ## Install
 
+Download the `kkernel` archive and matching SHA-256 file from [GitHub Releases](https://github.com/ohdearquant/khive/releases).
+Choose macOS arm64 (`kkernel-aarch64-apple-darwin.tar.gz`) or Linux x86-64
+(`kkernel-x86_64-unknown-linux-gnu.tar.gz`, built on Ubuntu 24.04). In the download
+directory, run `shasum -a 256 -c <archive>.sha256`, extract the archive, and put
+`kkernel` on your PATH.
+
 With a Rust toolchain ([rustup](https://rustup.rs)), install the `kkernel` binary from crates.io:
 
 ```bash
