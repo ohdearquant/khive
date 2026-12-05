@@ -169,3 +169,6 @@ Governed by [ADR-016](https://github.com/ohdearquant/khive/blob/main/docs/adr/AD
 ## License
 
 Apache-2.0.
+
+See [automatic embedding](docs/automatic-embedding.md) for serving policy across
+MCP, exec, and explicit reindexing.

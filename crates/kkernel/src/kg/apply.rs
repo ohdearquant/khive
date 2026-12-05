@@ -77,12 +77,12 @@ fn require_tier_one(
 async fn submit_delta(args: &ApplyArgs, delta: &str) -> Result<String> {
     use khive_mcp::serve::{
         config_discovery_db_anchor, enforce_strict_actor_mode,
-        normalize_redundant_db_override_with_source, resolve_runtime_config_with_db_anchor,
+        normalize_redundant_db_override_with_source, resolve_serving_runtime_config_with_db_anchor,
         validate_declared_backend_access_modes, validate_wal_ceiling_topology, RuntimeConfigInputs,
     };
     use khive_runtime::{DaemonRequestFrame, KhiveConfig, Namespace};
 
-    let (mut config, _) = resolve_runtime_config_with_db_anchor(RuntimeConfigInputs {
+    let (mut config, _) = resolve_serving_runtime_config_with_db_anchor(RuntimeConfigInputs {
         db: args.db.as_deref(),
         config: args.config.as_deref(),
         namespace: Namespace::parse(&args.namespace).context("invalid namespace")?,
@@ -297,3 +297,7 @@ mod tests {
         assert!(successful_apply_result("{truncated").is_err());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "apply_auto_embed_tests.rs"]
+mod auto_embed_tests;
