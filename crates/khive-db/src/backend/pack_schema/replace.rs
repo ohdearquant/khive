@@ -5,7 +5,9 @@
 //! store as it was.
 
 use khive_types::PackTableReplacement;
-use rusqlite::{types::Value, Connection, OptionalExtension};
+#[cfg(test)]
+use rusqlite::types::Value;
+use rusqlite::{types::ValueRef, Connection, OptionalExtension, Statement};
 
 use super::{table_exists, validate_identifier};
 use crate::SqliteError;
@@ -67,8 +69,10 @@ fn column_names(conn: &Connection, table: &str) -> Result<Vec<String>, SqliteErr
     Ok(names)
 }
 
-/// Every row of `table` as its stored values in column order, sorted by every column.
-pub(super) fn table_rows(conn: &Connection, table: &str) -> Result<Vec<Vec<Value>>, SqliteError> {
+fn ordered_rows<'conn>(
+    conn: &'conn Connection,
+    table: &str,
+) -> Result<Statement<'conn>, SqliteError> {
     let names = column_names(conn, table)?;
     if names.is_empty() {
         return Err(SqliteError::InvalidData(format!(
@@ -87,15 +91,70 @@ pub(super) fn table_rows(conn: &Connection, table: &str) -> Result<Vec<Vec<Value
         selected.join(", "),
         order.join(", "),
     );
-    let mut statement = conn.prepare(&sql)?;
+    Ok(conn.prepare(&sql)?)
+}
+
+#[cfg(test)]
+pub(super) fn table_rows(conn: &Connection, table: &str) -> Result<Vec<Vec<Value>>, SqliteError> {
+    let mut statement = ordered_rows(conn, table)?;
+    let column_count = statement.column_count();
     let rows = statement
         .query_map([], |row| {
-            (0..selected.len())
+            (0..column_count)
                 .map(|index| row.get::<_, Value>(index))
                 .collect::<Result<Vec<_>, _>>()
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+#[derive(PartialEq, Eq)]
+struct TableFingerprint {
+    count: u64,
+    digest: blake3::Hash,
+}
+
+fn table_fingerprint(conn: &Connection, table: &str) -> Result<TableFingerprint, SqliteError> {
+    let mut statement = ordered_rows(conn, table)?;
+    let column_count = statement.column_count();
+    let mut rows = statement.query([])?;
+    let mut digest = blake3::Hasher::new();
+    let mut count = 0;
+    // Frame each row and value so storage classes, lengths, and duplicate rows affect the digest.
+    while let Some(row) = rows.next()? {
+        digest.update(&(column_count as u64).to_le_bytes());
+        for index in 0..column_count {
+            match row.get_ref(index)? {
+                ValueRef::Null => {
+                    digest.update(&[0]);
+                }
+                ValueRef::Integer(value) => {
+                    digest.update(&[1]);
+                    digest.update(&value.to_le_bytes());
+                }
+                ValueRef::Real(value) => {
+                    digest.update(&[2]);
+                    let bits = if value == 0.0 { 0 } else { value.to_bits() };
+                    digest.update(&bits.to_le_bytes());
+                }
+                value @ (ValueRef::Text(bytes) | ValueRef::Blob(bytes)) => {
+                    let tag = if matches!(value, ValueRef::Text(_)) {
+                        3
+                    } else {
+                        4
+                    };
+                    digest.update(&[tag]);
+                    digest.update(&(bytes.len() as u64).to_le_bytes());
+                    digest.update(bytes);
+                }
+            }
+        }
+        count += 1;
+    }
+    Ok(TableFingerprint {
+        count,
+        digest: digest.finalize(),
+    })
 }
 
 fn check_columns(conn: &Connection, replacement: &PackTableReplacement) -> Result<(), SqliteError> {
@@ -147,7 +206,7 @@ pub(in crate::backend) fn replace_tables(
                     format!("{table} does not exist before the script"),
                 ));
             }
-            before.push(table_rows(conn, table)?);
+            before.push(table_fingerprint(conn, table)?);
         }
         conn.execute_batch(replacement.script)
             .map_err(|error| refusal(replacement, format!("the script failed: {error}")))?;
@@ -158,15 +217,14 @@ pub(in crate::backend) fn replace_tables(
                     format!("the script did not leave {table}"),
                 ));
             }
-            let after = table_rows(conn, table)?;
+            let after = table_fingerprint(conn, table)?;
             if after != before {
                 return Err(refusal(
                     replacement,
                     format!(
                         "{table} held {} rows before the script and {} after; \
                          every row must be identical",
-                        before.len(),
-                        after.len(),
+                        before.count, after.count,
                     ),
                 ));
             }
