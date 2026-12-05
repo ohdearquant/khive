@@ -1174,3 +1174,67 @@ async fn a_replay_of_two_fields_on_one_wording_writes_nothing() {
     let latest = Graph::load(ctx.runtime, ctx.token).await.expect("graph");
     assert_eq!(latest.nodes().count(), 0);
 }
+
+fn namespace(name: &str) -> Namespace {
+    Namespace::parse(name).expect("namespace")
+}
+
+/// A write decides what is already there from the namespace it writes. A request that writes
+/// one namespace and reads another holding the same revision loads the form into its own
+/// namespace, and adds an item to that copy, leaving the other namespace's form as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revision_held_in_another_read_namespace_loads_into_the_write_namespace() {
+    let harness = Harness::new();
+    let held = harness
+        .runtime
+        .authorize(namespace("forms-held"))
+        .expect("namespace");
+    let held_ctx = harness.ctx(&held);
+    seeded(&held_ctx).await;
+
+    let office = harness
+        .runtime
+        .authorize_with_visibility(namespace("permit-office"), vec![namespace("forms-held")])
+        .expect("namespace");
+    let office_ctx = harness.ctx(&office);
+    let loaded = load(&office_ctx, json!({"document": document()}))
+        .await
+        .expect("the revision loads into the write namespace");
+    assert_eq!(loaded["loaded"], true, "{loaded}");
+    add_item(
+        &office_ctx,
+        json!({
+            "form": "RACE-1",
+            "item": {"label": "Office reference", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer"},
+            "field": new_field("office reference")
+        }),
+    )
+    .await
+    .expect("the item is added to the write namespace's form");
+
+    let written = Graph::load_written(office_ctx.runtime, office_ctx.token)
+        .await
+        .expect("graph");
+    assert_eq!(written.of_type(FORM).len(), 1);
+    assert_eq!(written.of_type(FORM_ITEM).len(), 2);
+    let original = Graph::load(held_ctx.runtime, held_ctx.token)
+        .await
+        .expect("graph");
+    assert_eq!(original.of_type(FORM).len(), 1);
+    assert_eq!(original.of_type(FORM_ITEM).len(), 1);
+    assert_ne!(
+        written.of_type(FORM)[0].id,
+        original.of_type(FORM)[0].id,
+        "the write namespace holds its own form"
+    );
+
+    // The same load from a namespace that reads only itself.
+    let alone = harness
+        .runtime
+        .authorize(namespace("permit-desk"))
+        .expect("namespace");
+    let alone_loaded = load(&harness.ctx(&alone), json!({"document": document()}))
+        .await
+        .expect("the revision loads");
+    assert_eq!(alone_loaded["loaded"], true, "{alone_loaded}");
+}
