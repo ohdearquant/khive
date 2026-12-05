@@ -38,6 +38,9 @@ mod launch;
 mod liveness;
 mod recovery;
 mod self_heal;
+mod startup_pack;
+
+pub(crate) use startup_pack::ensure_stdio_pack_compatibility;
 
 use recovery::*;
 
@@ -179,6 +182,9 @@ mod anonymous_client_cwd_tests;
 
 #[cfg(all(test, unix))]
 mod config_mismatch_recovery_tests;
+
+#[cfg(all(test, unix))]
+mod startup_pack_tests;
 
 #[cfg(all(test, unix))]
 mod daemon_slow_tests;
