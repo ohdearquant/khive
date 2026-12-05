@@ -43,11 +43,21 @@ fn fixture(
 fn legacy_note(backend: &StorageBackend) -> Uuid {
     backend.prepare_serving_store_schemas().unwrap();
     let id = Uuid::new_v4();
-    let writer = backend.pool().try_writer().unwrap();
-    writer.conn().execute("INSERT INTO notes(id,namespace,kind,content,properties,created_at,updated_at) VALUES (?1,'local','observation','legacy','{}',1,1)", [id.to_string()]).unwrap();
-    writer
-        .conn()
-        .execute("DELETE FROM notes_seq WHERE note_id=?1", [id.to_string()])
+    backend
+        .pool()
+        .try_writer()
+        .unwrap()
+        .autocommit_sqlite(|conn| {
+            conn.execute(
+                concat!(
+                    "INSERT INTO notes(id,namespace,kind,content,properties,created_at,updated_at) ",
+                    "VALUES (?1,'local','observation','legacy','{}',1,1)"
+                ),
+                [id.to_string()],
+            )?;
+            conn.execute("DELETE FROM notes_seq WHERE note_id=?1", [id.to_string()])?;
+            Ok(())
+        })
         .unwrap();
     assert_eq!(backend.notes_seq_repair_run_count(), 0);
     id
@@ -56,12 +66,24 @@ fn legacy_note(backend: &StorageBackend) -> Uuid {
 fn observe_repairs(backend: &StorageBackend) -> Arc<AtomicUsize> {
     let inserts = Arc::new(AtomicUsize::new(0));
     let observed = inserts.clone();
-    backend.pool().try_writer().unwrap().conn().test_authorizer(Some(move |context: AuthContext<'_>| {
-        if matches!(context.action, AuthAction::Insert { table_name } if table_name == "notes_seq") {
-            observed.fetch_add(1, Ordering::Release);
-        }
-        Authorization::Allow
-    })).unwrap();
+    backend
+        .pool()
+        .try_writer()
+        .unwrap()
+        .autocommit_sqlite(|conn| {
+            conn.test_authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Insert {
+                        table_name: "notes_seq"
+                    }
+                ) {
+                    observed.fetch_add(1, Ordering::Release);
+                }
+                Authorization::Allow
+            }))
+        })
+        .unwrap();
     inserts
 }
 
@@ -240,7 +262,7 @@ async fn cold_outbound_summary_and_eager_accessor_establish_schema_before_direct
             .query_scalar(SqlStatement::new("SELECT count(*) FROM notes", vec![]))
             .await
             .unwrap();
-        assert_eq!(count, Some(SqlValue::Integer(0)));
+        assert!(matches!(count, Some(SqlValue::Integer(0))));
         assert_eq!(backend.notes_seq_repair_run_count(), 1);
     }
 }
