@@ -73,7 +73,15 @@ revocation.
 `tool.register` to correct a stored definition. Retired registry names still
 require a new name; registration does not restore a deleted row.
 `tool.restore`, admitted only by a grant on that verb, gives a retired row
-back its identity and ends the unpinned grants on its name.
+back its identity and ends the unpinned grants on its name. Its restore timestamp
+advances past every prior decision pinned to that registration, including grants
+in another namespace, even after a backward clock step. The write unit rechecks
+that cutoff before committing; a changed bound refuses the entire restore with a
+retry conflict. Newly approved pinned grants advance past the restored timestamp
+so a backward clock does not invalidate the new approval. Timestamp exhaustion
+refuses without changing the registration or grant.
+A partial `(registry_id, decided_at)` index keeps the cross-namespace cutoff lookup
+on that registration's pinned decisions; schema installation adds it idempotently.
 Public generic deletion refuses registry rows in both soft and hard modes,
 including atomic preparation. Direct Rust and store maintenance APIs remain
 within the embedder's trust boundary.
