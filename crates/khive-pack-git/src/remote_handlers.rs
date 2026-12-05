@@ -65,6 +65,7 @@ fn push_refusal(receipt: &mut Receipt, refusal: PushRefusal) -> Failure {
 
 fn keys(verb: &str) -> &'static [&'static str] {
     match verb {
+        "git.issue_open" => &["repo", "title", "body", "session_id"],
         "git.push" => &[
             "repo",
             "branch",
@@ -182,6 +183,8 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
                 ))
             }
         }
+    } else if verb == "git.issue_open" {
+        issue_open::validate(params)?;
     } else if matches!(verb, "git.pr_edit" | "git.pr_close" | "git.pr_ready") {
         oid(required(params, "expected_head")?)?;
         pr_edit::validate(verb, params)?;
@@ -595,6 +598,11 @@ impl GitPack {
             || observed_string(&remote, "/visibility")? != target.visibility
         {
             return Err(Failure::refused("repository_identity_mismatch"));
+        }
+        if verb == "git.issue_open" {
+            return self
+                .open_issue(secret, &target, login, params, receipt)
+                .await;
         }
         if verb == "git.pr_open" {
             return self.open_pr(secret, &target, params, receipt).await;
@@ -1283,6 +1291,8 @@ mod issue;
 #[path = "listing.rs"]
 mod listing;
 
+#[path = "issue_open.rs"]
+mod issue_open;
 #[path = "pr_edit.rs"]
 mod pr_edit;
 

@@ -325,9 +325,9 @@ def main():
         # operations require an installed backend.
         # The kg pack also carries its one documented sub-namespace,
         # stream.append / stream.batch / stream.read / stream.stat / stream.truncate (ADR-174
-        # §2); git grew from four verbs to twenty-eight with the dev-loop surface
+        # §2); git grew from four verbs to twenty-nine with the dev-loop surface
         # (checkout, diff, gates, receipts, reconcile, status, log, init,
-        # pr_open, pr_review, pr_merge, pr_state, pr_edit, pr_close, pr_ready, pr_list, issue, issue_list,
+        # pr_open, pr_review, pr_merge, pr_state, pr_edit, pr_close, pr_ready, pr_list, issue, issue_list, issue_open,
         # check_log, branch_delete, fetch, update_ref, merge;
         # ADR-182) plus git.ingest_cursor
         # (ADR-088 Amendment 1, the persisted ingest cursor read);
@@ -348,8 +348,8 @@ def main():
         # (ADR-040, forum topics amendment).
         # Update this number when the pack set or verb surface changes; a
         # silent drift here is the bug this assertion exists to catch.
-        assert verbs_result["total"] == 183, (
-            f"expected 183 user-facing verbs from the 14 default packs "
+        assert verbs_result["total"] == 184, (
+            f"expected 184 user-facing verbs from the 14 default packs "
             f"(session contributes 4 T1 verbs promoted to Visibility::Verb per "
             f"ADR-083 plus dependency-gated transcript search, stats and vacuum; "
             f"context is the 17th kg-substrate bare verb per ADR-089; "
