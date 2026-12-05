@@ -1237,6 +1237,18 @@ fn requirement_items(
         Some(per) => bindings.get(per).into_iter().flatten().map(Some).collect(),
         None => vec![None],
     };
+    requirement_items_for_units(context, requirement, as_of_us, units)
+}
+
+/// The same requirement judgments for caller-selected identities. Conformance supplies the
+/// actual acting identity when its binding did not yet exist at that historical prefix.
+fn requirement_items_for_units(
+    context: &Context<'_>,
+    requirement: &TypeRequirement,
+    as_of_us: i64,
+    units: Vec<Option<&Identity>>,
+) -> Vec<Value> {
+    let bindings = &context.state.bindings;
     let resolver_repeats = context
         .definition
         .slot(&requirement.resolved_by)
@@ -1366,7 +1378,7 @@ fn evaluate_steps<'a>(
     step_types: &HashMap<String, StepType>,
     records: &[Applied],
 ) -> Result<Evaluated<'a>, String> {
-    evaluate_steps_with_selection(definition, step_types, records, None, false)
+    evaluate_steps_with_selection(definition, step_types, records, None, false, None)
 }
 
 fn evaluate_steps_with_selection<'a>(
@@ -1375,6 +1387,7 @@ fn evaluate_steps_with_selection<'a>(
     records: &[Applied],
     selected: Option<&variants::Selection>,
     sent_back_keys: bool,
+    excluded: Option<&inference::Excluded>,
 ) -> Result<Evaluated<'a>, String> {
     let mut state = State::apply(records, &definition.reopens);
     if sent_back_keys {
@@ -1393,16 +1406,20 @@ fn evaluate_steps_with_selection<'a>(
     let mut evals: HashMap<String, StepEval> = HashMap::new();
     let selection = match selected {
         Some(selection) => selection.clone(),
-        None => variants::select(
+        None => variants::select_with_exclusions(
             definition,
             step_types,
             &state,
             records,
             &rules_by_step,
             &order,
+            excluded,
         )?,
     };
-    let inference = inference::Index::new(definition, step_types, &state, records, &selection)?;
+    let mut inference = inference::Index::new(definition, step_types, &state, records, &selection)?;
+    if let Some(excluded) = excluded {
+        inference.exclude(excluded);
+    }
     for name in &order {
         if selection.asks(name) {
             steps::evaluate_step(

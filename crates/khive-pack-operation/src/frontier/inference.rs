@@ -4,7 +4,10 @@
 //! still decide whether a target unit is asked; only that evaluator may use an inferred act.
 
 use super::{variants, ActHeld, Applied, Identity, OperationType, Payload, State, StepType};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Conformance-only roots that were not asked when their actual act occurred.
+pub(super) type Excluded = BTreeMap<String, BTreeSet<i64>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Evidence {
@@ -164,6 +167,16 @@ impl Index {
             reopens,
             voids,
         })
+    }
+
+    /// Remove terminal evidence only. Keep the ancestor graph intact so inference still
+    /// traverses skipped intermediate steps. Live frontier reads never call this method.
+    pub fn exclude(&mut self, excluded: &Excluded) {
+        self.candidates.retain(|candidate| {
+            !excluded
+                .get(&candidate.evidence.step)
+                .is_some_and(|sequences| sequences.contains(&candidate.evidence.sequence))
+        });
     }
 
     /// Earliest applying evidence, after every reopening that reaches this unit. The caller

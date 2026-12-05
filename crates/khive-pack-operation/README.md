@@ -221,8 +221,9 @@ A document hold does not produce a departure.
 
 The staged measure refuses more than 4096 applying records or more than 1,000,000 estimated
 replay work units, including checked-arithmetic overflow, before returning any report. It never
-truncates a history. Work counts two full reads plus each act's strict prefix, weighted by steps,
-rules, requirements and expanded condition leaves. These are internal implementation limits,
+truncates a history. Work counts two full reads plus each act's strict prefix, with a second
+common-history prefix pass when selecting among variants, weighted by steps, rules, requirements
+and expanded condition leaves. These are internal implementation limits,
 with no configurable verb parameters.
 
 This is the internal Rust component for a proposal's measure. It registers no MCP verb and

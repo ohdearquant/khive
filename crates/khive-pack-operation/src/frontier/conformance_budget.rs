@@ -15,7 +15,8 @@ fn bounded(work: Option<usize>) -> Result<(), String> {
 }
 
 /// Two full evaluations (common selection and final completion), then one strict prefix per
-/// real act. Weight by steps, rules, requirements and expanded condition leaves. Checked
+/// real act, plus a common-history prefix pass when variants need selection. Weight by steps,
+/// rules, requirements and expanded condition leaves. Checked
 /// arithmetic and a preflight refusal ensure no partial report or silent history truncation.
 pub(crate) fn check_work(definition: &OperationType, records: &[Applied]) -> Result<(), String> {
     let leaves = definition
@@ -49,7 +50,8 @@ pub(crate) fn check_work(definition: &OperationType, records: &[Applied]) -> Res
         .enumerate()
         .filter(|(_, record)| matches!(record.payload, Payload::Act { .. }))
         .fold(records.len().checked_mul(2), |total, (position, _)| {
-            total.and_then(|total| total.checked_add(position))
+            let passes = if definition.variants.is_empty() { 1 } else { 2 };
+            total.and_then(|total| total.checked_add(position.checked_mul(passes)?))
         });
     bounded(visits.and_then(|visits| visits.checked_mul(weight?)))
 }

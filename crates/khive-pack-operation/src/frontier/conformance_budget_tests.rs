@@ -56,3 +56,34 @@ fn real_prefixes_cross_the_bound_and_definition_complexity_counts() {
     definition.steps.push(other);
     assert!(check_work(&definition, &acts(998)).is_err());
 }
+
+#[test]
+fn variant_selection_charges_its_additional_common_history_prefix_pass() {
+    let mut definition = compile_document(
+        &json!({"operation_types":[{
+            "id":"variant-budget","version":1,"slots":[{"name":"actor"}],
+            "steps":[
+                {"name":"done","by":"actor","outcome":true},
+                {"name":"town","by":"actor"},
+                {"name":"county","by":"actor"}
+            ],
+            "variants":[
+                {"name":"town","when":[],"steps":["town"]},
+                {"name":"county","when":[],"steps":["county"]}
+            ]
+        }]}),
+        &Available::new(),
+    )
+    .unwrap()
+    .operation_types
+    .remove(0)
+    .definition;
+    // Weight 4: (2*n + 2*(0 + ... + n-1))*4 is 998000 at n=499,
+    // and 1002000 at n=500. Neither path evaluates or truncates a partial history.
+    assert!(check_work(&definition, &acts(499)).is_ok());
+    assert!(check_work(&definition, &acts(500))
+        .unwrap_err()
+        .contains("work limit exceeded"));
+    definition.variants.clear();
+    assert!(check_work(&definition, &acts(500)).is_ok());
+}
