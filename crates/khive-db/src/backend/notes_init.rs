@@ -150,7 +150,11 @@ impl NotesInit {
                 .ensure(writer.conn(), note::ensure_notes_schema)?;
             // The explicit boot barrier shares this counter and the pool writer.
             // It may have repaired the ledger while this caller waited.
-            if self.successes.load(Ordering::Acquire) == 0 {
+            static SKIP_FIRST_REPAIR: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if self.successes.load(Ordering::Acquire) == 0
+                && SKIP_FIRST_REPAIR.swap(true, Ordering::AcqRel)
+            {
                 note::repair_notes_seq(writer.conn())?;
                 self.successes.fetch_add(1, Ordering::Release);
             }
