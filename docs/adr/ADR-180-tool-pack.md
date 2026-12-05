@@ -2286,3 +2286,64 @@ Each arm names its must-fail control, stated before the run.
     policy before the grant in `decide`; the first arm goes red.
 
 Refs: #6606, #6683, ADR-180 Amendments 1, 2, 6, 7, 8 and 9, ADR-091.
+
+## Amendment 15 (2026-12-05): provenance of registration corrections
+
+**Status: Proposed; requires hash sign-off before dependent implementation merges.** Refs #6656,
+#6616 and #6597. Amendment 10 records changed grant-definition digests, but description, tag and
+capability corrections need durable attribution too. The generic post-commit `EntityUpdated` event
+does not guarantee that record. This amendment adds correction evidence without changing who may
+correct a registration or rewriting its creation provenance.
+
+1. **Record actual changes.** An admitted `tool.register` correction of an existing row appends
+   `tool_registration_corrected`, verb `tool.register`, substrate `event`, targeting that row's UUID
+   in its namespace. Its typed payload is `{actor, id, changed_fields, capability_id?}`. `actor` uses
+   the same canonical token-derived event attribution as Amendment 10, independent of the optional
+   actor used to ask a policy question; no new identity prerequisite is introduced. `id` is the
+   registry UUID. `changed_fields` is a sorted, unique array drawn from `description`,
+   `tags`, `side_effect`, `trust`, `schema` and `capabilities`, containing only actual changes.
+   Omitted/null/equal inputs, an existing capability link and index repair are not changes. The
+   event envelope supplies its stable ID and runtime-recorded timestamp. No field values are copied.
+   Initial registration emits no correction event, and same-actor corrections are recorded too.
+
+2. **Commit evidence with its mutation.** A row correction appends one event for its changed row
+   fields in the same guarded writer transaction as the replacement. Each newly added capability
+   link on an existing registration appends one event with `changed_fields:["capabilities"]` and
+   that capability's UUID as `capability_id`, in the link's transaction. A failed append rolls back
+   the mutation it describes. Earlier committed units of the call remain committed; this does not
+   introduce whole-call atomicity. The events persist in the `events` table of the backend holding
+   the registration and its links, through the required-event writer path, not a later audit append,
+   tracing fallback or operator sink. `tool.describe` reads that same store. Their ADR-168 retention
+   class is `pinned_while_referenced`, referring to the registry row with deletion as its terminal
+   condition. Event type/storage support must land before the pack starts these writes.
+
+3. **Keep Amendment 10 intact.** `tool_registration_changed` retains its exact trigger, payload,
+   digest and atomicity. A digest-changing row correction emits both events in its guarded unit;
+   a metadata-only correction emits only the new event. Capability-only calls still leave the
+   entity revision/timestamps unchanged and return `unchanged:true`. Creation identity, name
+   reservation, secret/credential checks, stale-snapshot refusal, conservative correction rules,
+   and the Gate's namespace authorization remain unchanged. Refused mutations emit no correction
+   event. `tool.ingest`, `tool.correct_source` and `tool.restore` retain their existing contracts.
+
+4. **Read the evidence through `tool.describe`.** Its existing tool object gains `corrections`,
+   an array of `{event_id, actor, changed_fields, recorded_at, capability_id?}` from these events;
+   `recorded_at` is their timestamp rendered as UTC RFC 3339 with microseconds. Return the newest
+   100 in descending `(timestamp, event_id)` order and `corrections_next`, null when exhausted or
+   the last returned event ID when another row exists. Optional `corrections_before` resumes
+   strictly before that event. It must name a correction of this resolved registration in its
+   namespace; otherwise refuse without disclosing another row. Apply existing tool-read visibility
+   before reading history; the optional policy `actor` does not select or relabel its authors.
+   An empty array means no recorded correction evidence, not proof that a legacy row never changed.
+   Existing fields stay unchanged; no new verb or retrospective actor inference is introduced.
+
+### Acceptance for Amendment 15
+
+- Registrar A creates; authorized B changes description/tags, then schema, then adds a capability.
+  `tool.describe` reports the actual fields, B and event times, while original creation attribution
+  remains A. Assert the exact old digest-event counts and unchanged capability-only row revision.
+  Controls: omit the metadata event or attribute B's change to A; each must fail.
+- Same-actor correction records evidence; exact retries and denied, stale or retired-name corrections
+  add none. Inject event insertion failure separately into row and link units: neither mutation may
+  survive its failed append. Control: append after commit; the rollback assertions must fail.
+- Read 101 corrections across two pages without loss or repetition; isolate another namespace and
+  reject its cursor. A pre-amendment row reads an empty history without fabricated authors.
