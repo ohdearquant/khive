@@ -27,8 +27,8 @@ thread_local! {
 /// worker boundary. The installed read progress handler is left untouched.
 pub(super) struct AfterSlotGate {
     entered: AtomicBool,
-    in_transaction: AtomicBool,
-    reached: Notify,
+    pub(super) in_transaction: AtomicBool,
+    pub(super) reached: Notify,
     released: Mutex<bool>,
     resume: Condvar,
 }
@@ -48,7 +48,7 @@ impl AfterSlotGate {
         assert!(*released, "batch after-slot gate was not released");
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         *self.released.lock().unwrap() = true;
         self.resume.notify_all();
     }
@@ -58,10 +58,10 @@ pub(super) fn current_after_slot_gate() -> Option<Arc<AfterSlotGate>> {
     AFTER_SLOT.with(|gate| gate.borrow().clone())
 }
 
-struct GateRegistration(Arc<AfterSlotGate>);
+pub(super) struct GateRegistration(pub(super) Arc<AfterSlotGate>);
 
 impl GateRegistration {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let gate = Arc::new(AfterSlotGate {
             entered: AtomicBool::new(false),
             in_transaction: AtomicBool::new(false),
@@ -270,7 +270,10 @@ fn assert_slot_error(error: StorageError, expected: &str) {
         ) => {
             assert_eq!(capability, StorageCapability::Vectors);
             assert_eq!(operation, "vec_search");
-            assert_eq!(message, "use search_with_filter for filtered queries");
+            assert_eq!(
+                message,
+                "entity filtering requires an Entity search request"
+            );
         }
         (
             "arity",
