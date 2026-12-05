@@ -337,6 +337,11 @@ impl KhiveRuntime {
             namespace,
         } = options;
         let namespaces = crate::kg_read::neighbor_read_namespaces(token, namespace.as_ref())?;
+        if query.limit == Some(0) {
+            return Err(RuntimeError::InvalidInput(
+                "neighbor scan limit must be positive".into(),
+            ));
+        }
         query.direction =
             normalize_symmetric_direction(query.direction, query.relations.as_deref());
         let mut hits = Vec::new();

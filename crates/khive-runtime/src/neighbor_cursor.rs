@@ -224,8 +224,11 @@ impl NeighborCursorScope {
         })
     }
 
-    /// Capture a private scan watermark. None means every selected namespace
-    /// was exhausted. Callers still page any remaining visible hits normally.
+    /// Capture a private scan watermark. The scope binds the token's whole
+    /// read set; a namespace option narrows only this scan. None means this
+    /// scan's selected namespaces were exhausted. Callers combining narrowed
+    /// scans must choose their earliest boundary; one scan does not cover the
+    /// other namespaces. Remaining visible hits are still paged normally.
     pub fn scan_boundary(
         &self,
         scan: &KgNeighborScan,
@@ -241,6 +244,8 @@ impl NeighborCursorScope {
 
     /// Seal a boundary for this request. Tokens last only for the issuing
     /// process and runtime binding; no durable keys or per-cursor state exist.
+    /// When combining narrowed scans within the token's whole read set, seal
+    /// their earliest boundary, not a boundary from just one selected namespace.
     pub fn seal(&self, cursor: &NeighborContinuation) -> Result<String, RuntimeError> {
         if cursor.fingerprint != self.fingerprint {
             return Err(cannot_open());
@@ -266,6 +271,15 @@ impl NeighborCursorScope {
         options: &mut KgNeighborRead,
         cursor: &NeighborContinuation,
     ) -> Result<(), RuntimeError> {
+        if options
+            .query
+            .min_weight
+            .is_some_and(|weight| !weight.is_finite())
+        {
+            return Err(RuntimeError::InvalidInput(
+                "neighbors min_weight must be finite".into(),
+            ));
+        }
         if cursor.fingerprint != self.fingerprint
             || self.selection
                 != selection(
