@@ -106,7 +106,7 @@ def parse_sink_lines(lines):
     Returns a list of segments: {startup, attempts, dropped, unparsed}. Rows before the first startup row form a
     segment with startup None, so nothing is silently discarded.
     """
-    segments = [{"startup": None, "attempts": [], "dropped": 0, "unparsed": 0, "heartbeat": None}]
+    segments = [{"startup": None, "attempts": [], "saturations": [], "dropped": 0, "unparsed": 0, "heartbeat": None}]
     for line in lines:
         if not line.strip():
             continue
@@ -117,16 +117,20 @@ def parse_sink_lines(lines):
             continue
         kind = row.get("kind")
         if kind == "startup":
-            segments.append({"startup": row, "attempts": [], "dropped": 0, "unparsed": 0, "heartbeat": None})
+            segments.append({"startup": row, "attempts": [], "saturations": [], "dropped": 0, "unparsed": 0,
+                             "heartbeat": None})
         elif kind == "heartbeat":
             segments[-1]["heartbeat"] = row.get("ts_utc")
         elif kind == ATTEMPT_KIND:
             segments[-1]["attempts"].append(row)
+        elif kind == "queue_saturation":
+            segments[-1]["saturations"].append(row)
         elif kind == "sink_error_summary":
             match = DROP_MESSAGE.match(row.get("error") or "")
             if match:
                 segments[-1]["dropped"] += int(match.group(1))
-    return [s for s in segments if s["startup"] is not None or s["attempts"] or s["dropped"] or s["unparsed"]]
+    return [s for s in segments
+            if s["startup"] is not None or s["attempts"] or s["saturations"] or s["dropped"] or s["unparsed"]]
 
 
 def segment_loss(segment):
@@ -153,6 +157,55 @@ def segment_loss(segment):
 
 def service_micros(row):
     return sum(int(row.get(key) or 0) for key in SERVICE_KEYS)
+
+
+def admission_deadline_evidence(arrivals, sink_lines_by_file, *, deadline_ms, dropped):
+    """Join actual capacity wait, never client roundtrip or admitted queue age."""
+    requested = {}
+    for arrival in arrivals:
+        request_id = arrival.get("request_id")
+        if type(request_id) is not int or request_id in requested:
+            raise ReportError("overload arrivals must carry unique integer request IDs")
+        requested[request_id] = arrival
+
+    measured, saturated, late, missing = set(), set(), set(), set()
+    incomplete_sink = dropped != 0
+    for lines in sink_lines_by_file.values():
+        for segment in parse_sink_lines(lines):
+            incomplete_sink |= segment["unparsed"] != 0
+            for row in segment["attempts"] + segment["saturations"]:
+                request_id = row.get("request_id")
+                if type(request_id) is not int or request_id not in requested:
+                    continue
+                if requested[request_id]["state"] == "refused":
+                    raise ReportError("a harness-refused arrival has a server admission record")
+                waited = row.get("admission_wait_micros")
+                if (type(waited) is not int or waited < 0
+                        or row.get("admission_timeout_micros") != deadline_ms * 1000):
+                    missing.add(request_id)
+                    continue
+                measured.add(request_id)
+                if row["kind"] == "queue_saturation":
+                    saturated.add(request_id)
+                if waited > deadline_ms * 1000:
+                    late.add(request_id)
+
+    for request_id, arrival in requested.items():
+        state = arrival["state"]
+        if state == "refused":
+            continue
+        if state == "outstanding" or request_id not in measured:
+            missing.add(request_id)
+        if arrival.get("error_code") == "writer_queue_saturated" and request_id not in saturated:
+            missing.add(request_id)
+    return {
+        "complete": not missing and not incomplete_sink and bool(measured),
+        "sink_incomplete": incomplete_sink,
+        "measured_requests": len(measured),
+        "missing_request_ids": sorted(missing),
+        "late_request_ids": sorted(late),
+        "late_by_class": dict(Counter(requested[request_id]["op"] for request_id in late)),
+    }
 
 
 def parse_utc(text):
@@ -326,7 +379,7 @@ def build_point_report(arrival_report, sink_lines_by_file, *, loss_limit=0.01, u
             segments.append(segment)
     for segment in segments:
         beat = segment["heartbeat"]
-        if segment["attempts"] and (beat is None or parse_utc(beat) <= window[1]):
+        if (segment["attempts"] or segment["saturations"]) and (beat is None or parse_utc(beat) <= window[1]):
             raise ReportError(f"sink segment in {segment['file']} has no heartbeat after the run window ends, so its "
                               "drop counter does not cover the run")
     losses = [dict(segment_loss(s), file=s["file"]) for s in segments]

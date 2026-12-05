@@ -16,6 +16,11 @@ The run order is fixed before the first run and written to plan.json in the outp
      whatever the refusals). The knee line names the smallest size with a burst that drained late, and names apart
      the sizes whose bursts missed only through refused arrivals. Bursts add arrivals to a run of fixed length, so a
      burst run offers fewer seconds than a sweep run at the same rate.
+  5. Optional overload arm: explicit worker count, total rate, measured baseline ceiling, queue capacity and
+     admission deadline. It runs in another scratch daemon with strict writer routing. Its report separates store
+     refusals from harness refusals and uncertain outcomes for every class. The supplied ceiling is not measured
+     by this script. Queue-capacity admission is not total request latency: missing admission evidence stays
+     UNVERIFIED even when all requests drained and typed store refusals were observed.
 
 Each run gets its own directory under --out with the harness report (harness.json), the harness log and the sink
 directory the daemon wrote (sink/), which is kept. Every attempt-log run prints the attempts expected, rows written,
@@ -33,7 +38,7 @@ state the heartbeat and settle the runs recorded.
 
 The script reports; it never asserts an envelope. Exit 0 when every point has a reading, 1 when a point is still
 VOID after its retries or no paired round was clean enough to pool, 2 when an input could not support a reading
-(BROKEN). A line before the cost line says how many paired rounds left both arms for failed or outstanding arrivals.
+(BROKEN). An overload arm with failed or incomplete acceptance also exits 1. A line before the cost line says how many paired rounds left both arms for failed or outstanding arrivals.
 """
 
 from __future__ import annotations
@@ -51,7 +56,7 @@ import writer_attempt_report as war  # noqa: E402
 HARNESS = pathlib.Path(__file__).parent / "bench_load_harness.py"
 
 
-def plan_runs(workers, *, aa, paired_workers, paired_rounds, burst_sizes=()):
+def plan_runs(workers, *, aa, paired_workers, paired_rounds, burst_sizes=(), overload=None):
     """The ordered list of runs: A/A pair at the first count, the sweep, the alternating paired arm, the bursts."""
     if not workers:
         raise ValueError("at least one process count is needed")
@@ -67,6 +72,8 @@ def plan_runs(workers, *, aa, paired_workers, paired_rounds, burst_sizes=()):
                          "attempt_log": log_on, "role": "pair", "round": r + 1})
     runs += [{"name": f"burst-{b}", "workers": paired_workers, "attempt_log": True, "role": "burst", "burst_size": b}
              for b in burst_sizes]
+    if overload is not None:
+        runs.append({**overload, "name": "overload", "attempt_log": True, "role": "overload"})
     return runs
 
 
@@ -74,10 +81,12 @@ def harness_argv(run, run_dir, args, python=sys.executable):
     workers = run["workers"]
     if workers % args.workers_per_tenant:
         raise ValueError(f"{workers} processes do not split into tenants of {args.workers_per_tenant}")
-    ops_per_worker = max(1, math.ceil(args.rate_per_worker * args.seconds))
+    rate = run["rate_per_s"] if run.get("role") == "overload" else workers * args.rate_per_worker
+    ops_per_worker = max(1, math.ceil(rate * args.seconds / workers)) if run.get("role") == "overload" else max(
+        1, math.ceil(args.rate_per_worker * args.seconds))
     argv = [python, str(HARNESS), "--mode", args.mode, "--workers", str(workers),
             "--tenants", str(workers // args.workers_per_tenant), "--ops-per-worker", str(ops_per_worker),
-            "--arrival-rate", repr(workers * args.rate_per_worker), "--mix", args.mix,
+            "--arrival-rate", repr(rate), "--mix", args.mix,
             "--worker-timeout", repr(args.worker_timeout),
             "--sink-dir", str(run_dir / "sink"), "--report", str(run_dir / "harness.json")]
     if args.packs:
@@ -86,7 +95,91 @@ def harness_argv(run, run_dir, args, python=sys.executable):
         argv.append("--writer-attempt-log")
     if run.get("burst_size"):
         argv += ["--burst-size", str(run["burst_size"]), "--burst-every", repr(args.burst_every)]
+    if run.get("role") == "overload":
+        argv += ["--write-routing", "strict", "--write-queue-capacity", str(run["queue_capacity"]),
+                 "--write-admission-deadline-ms", str(run["deadline_ms"])]
     return argv
+
+
+def overload_report(run, arrival, timing=None):
+    """Validate class accounting without confusing response duration with capacity-admission wait."""
+    expected = {"routing": "strict", "queue_capacity": run["queue_capacity"], "deadline_ms": run["deadline_ms"]}
+    admission = arrival.get("writer_admission")
+    if not isinstance(admission, dict) or any(type(admission.get(k)) is not type(v) or admission[k] != v
+                                               for k, v in expected.items()):
+        raise war.ReportError("overload writer admission settings do not match the explicit run plan")
+    if arrival.get("configured_rate_per_s") != run["rate_per_s"]:
+        raise war.ReportError("overload offered rate does not match the explicit run plan")
+    echoes = admission.get("saturation_deadline_echo_mismatches")
+    if not isinstance(echoes, list):
+        raise war.ReportError("overload report has no typed saturation deadline echo evidence")
+    classes = arrival.get("classes")
+    if not isinstance(classes, dict) or not classes:
+        raise war.ReportError("overload report has no per-class outcome accounting")
+    keys = ("submitted", "completed", "failed", "refused", "outstanding", "store_refused", "outcome_unknown",
+            "other_failed", "queue_saturated")
+    totals = dict.fromkeys(keys, 0)
+    details, observed_late, missing_late = {}, 0, False
+    records = arrival.get("records")
+    if not isinstance(records, list) or any(not isinstance(r, dict) or r.get("op") not in classes for r in records):
+        raise war.ReportError("overload arrival records do not match reported classes")
+    for op, row in classes.items():
+        if not isinstance(row, dict) or any(type(row.get(k)) is not int or row[k] < 0 for k in keys):
+            raise war.ReportError(f"overload {op}: missing or invalid outcome count")
+        if row["failed"] != row["store_refused"] + row["outcome_unknown"] + row["other_failed"]:
+            raise war.ReportError(f"overload {op}: failed outcomes do not match their typed partition")
+        if row["submitted"] != sum(row[k] for k in ("completed", "failed", "refused", "outstanding")):
+            raise war.ReportError(f"overload {op}: arrival outcomes do not conserve submitted requests")
+        if row["queue_saturated"] > row["store_refused"]:
+            raise war.ReportError(f"overload {op}: saturation count exceeds store refusals")
+        if "late_admission" not in row or (row["late_admission"] is not None and
+                (type(row["late_admission"]) is not int or not 0 <= row["late_admission"] <=
+                 row["submitted"] - row["refused"])):
+            raise war.ReportError(f"overload {op}: invalid or missing admission evidence")
+        late = row["late_admission"] if timing is None else (
+            timing["late_by_class"].get(op, 0) if timing["complete"] or op in timing["late_by_class"] else None
+        )
+        missing_late |= late is None
+        observed_late += late or 0
+        matched = [r for r in records if r["op"] == op]
+        if row["submitted"] != len(matched) or any(row[k] != sum(r.get("state") == k for r in matched)
+                                                  for k in ("completed", "failed", "refused", "outstanding")):
+            raise war.ReportError(f"overload {op}: class counts do not match arrival records")
+        roundtrip = row.get("saturation_reply_roundtrip_micros")
+        if row["queue_saturated"] and (type(roundtrip) not in (int, float) or
+                                       not math.isfinite(roundtrip) or roundtrip < 0):
+            raise war.ReportError(f"overload {op}: missing or invalid saturation roundtrip")
+        for key in keys:
+            totals[key] += row[key]
+        details[op] = {**{k: row[k] for k in keys}, "late_admission": late,
+                       "saturation_reply_roundtrip_micros": roundtrip}
+    counts = arrival.get("counts")
+    if not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] != totals[k]
+                                          for k in ("submitted", "completed", "failed", "refused", "outstanding")):
+        raise war.ReportError("overload class totals do not match the arrival totals")
+    if totals["submitted"] == 0:
+        raise war.ReportError("overload arm offered no requests")
+    failures = []
+    for key in ("refused", "outstanding", "other_failed"):
+        if totals[key]:
+            failures.append(f"{key}={totals[key]}")
+    if not totals["queue_saturated"]:
+        failures.append("no typed queue saturation observed; supplied load did not demonstrate saturation")
+    if echoes:
+        failures.append("typed saturation deadline does not match the configured bound")
+    totals["late_admission"] = None if missing_late else observed_late
+    timing_complete = timing is not None and timing["complete"]
+    deadline = "FAIL" if observed_late else ("PASS" if timing_complete else "UNVERIFIED")
+    return {"verdict": "FAIL" if failures or deadline == "FAIL" else ("PASS" if timing_complete else "INCOMPLETE"),
+            "load_acceptance": "FAIL" if failures else "PASS", "load_failures": failures,
+            "admission_deadline_acceptance": deadline,
+            "admission_timing": timing,
+            "admission_evidence_gap": None if timing_complete else "Complete per-request queue-capacity timing was "
+                                                                  "unavailable in the writer sink.",
+            "writer_admission": {**expected, "saturation_deadline_echo_mismatches": echoes},
+            "offered_rate_per_s": run["rate_per_s"],
+            "baseline_ceiling_per_s": run["ceiling_per_s"], "baseline_source": "caller-supplied measurement",
+            "classes": details, "totals": totals}
 
 
 def read_sink(sink_dir):
@@ -143,6 +236,12 @@ def read_run(run, run_dir, *, loss_limit, util_limit, queue_p99_limit_micros, ha
                                    queue_p99_limit_micros=queue_p99_limit_micros, burst_deadline_s=burst_deadline_s)
     if run.get("burst_size") and not point["burst_drain"]:
         raise war.ReportError(f"{run['name']}: a burst run whose arrival records carry no burst")
+    if run.get("role") == "overload":
+        timing = war.admission_deadline_evidence(arrival["records"], sink, deadline_ms=run["deadline_ms"],
+                                                 dropped=point["loss"]["dropped"])
+        overload = overload_report(run, arrival, timing)
+        return {"verdict": "VOID" if point["verdict"] == "VOID" else overload["verdict"],
+                "arrival": arrival, "point": point, "overload": overload}
     return {"verdict": point["verdict"], "arrival": arrival, "point": point}
 
 
@@ -159,6 +258,16 @@ def run_line(run, reading):
                 f"failed {counts.get('failed', 0)} outstanding {counts.get('outstanding', 0)}")
     point = reading["point"]
     loss = point["loss"]
+    if "overload" in reading:
+        report = reading["overload"]
+        counts = "; ".join(f"{op}: " + ", ".join(f"{k}={row[k]}" for k in
+                            ("completed", "store_refused", "queue_saturated", "outcome_unknown", "other_failed", "refused",
+                             "outstanding", "late_admission")) for op, row in report["classes"].items())
+        return (f"{head} overload verdict={reading['verdict']} load={report['load_acceptance']} "
+                f"admission_deadline_ms={report['writer_admission']['deadline_ms']} "
+                f"deadline_acceptance={report['admission_deadline_acceptance']} "
+                f"loss_upper={loss['loss_upper']:.4f}; {counts}"
+                + (f"; {report['admission_evidence_gap']}" if report["admission_evidence_gap"] else ""))
     return (f"{head} attempts expected={loss['expected']} written={loss['written']} gaps={loss['gaps']} "
             f"dropped={loss['dropped']} loss_upper={loss['loss_upper']:.4f} utilization={point['utilization']:.3f} "
             f"queue_wait_p99_us={point['queue_wait_micros'].get('p99')} verdict={point['verdict']}"
@@ -237,7 +346,10 @@ def run_once(run, name, out, args, spawn, deadline_s):
                            harness_rc=harness_rc)
     except war.ReportError as exc:
         return {**entry, "verdict": "BROKEN", "reason": str(exc)}, exc
-    return {**entry, "verdict": reading["verdict"], "point": reading.get("point")}, reading
+    entry.update(verdict=reading["verdict"], point=reading.get("point"))
+    if "overload" in reading:
+        entry["overload"] = reading["overload"]
+    return entry, reading
 
 
 def run_group(group, out, args, *, spawn, deadline_s, emit):
@@ -302,6 +414,9 @@ def execute(runs, out, args, *, spawn=subprocess.run, emit=print):
                 pool = dropped_pairs
             for run, reading in zip(group, readings):
                 pool["on" if run["attempt_log"] else "off"].append(reading["arrival"])
+        elif group[0]["role"] == "overload":
+            if readings[0]["overload"]["verdict"] != "PASS":
+                rc = max(rc, 1)
         elif group[0]["role"] == "burst":
             bursts.append((group[0]["burst_size"], readings[0]["point"]["burst_drain"]))
     sink = sorted({(r["arrival"].get("sink_heartbeat_ms"), r["arrival"].get("sink_settle_s")) for r in seen},
@@ -350,6 +465,11 @@ def parse_args(argv=None):
     ap.add_argument("--burst-sizes", default="", help="comma-separated burst sizes; empty runs no burst points")
     ap.add_argument("--burst-every", type=float, default=5.0, help="seconds between bursts")
     ap.add_argument("--burst-deadline-ms", type=float, default=None, help="drain deadline; required with bursts")
+    ap.add_argument("--overload-workers", type=int, help="workers in a separate strict-routing overload run")
+    ap.add_argument("--overload-rate", type=float, help="total offered requests/s for the overload run")
+    ap.add_argument("--overload-ceiling", type=float, help="caller-measured baseline ceiling in requests/s")
+    ap.add_argument("--overload-queue-capacity", type=int, help="explicit positive writer queue capacity")
+    ap.add_argument("--overload-admission-deadline-ms", type=int, help="queue admission deadline, 100..10000 ms")
     ap.add_argument("--loss-limit", type=float, default=0.01)
     ap.add_argument("--void-retries", type=int, default=2)
     ap.add_argument("--util-limit", type=float, default=0.70)
@@ -369,6 +489,25 @@ def parse_args(argv=None):
         ap.error("--rate-per-worker and --seconds must be positive")
     if args.paired_rounds < 0 or args.void_retries < 0:
         ap.error("--paired-rounds and --void-retries must be nonnegative")
+    supplied = (args.overload_workers, args.overload_rate, args.overload_ceiling, args.overload_queue_capacity,
+                args.overload_admission_deadline_ms)
+    args.overload = None
+    if any(value is not None for value in supplied):
+        if any(value is None for value in supplied):
+            ap.error("overload requires workers, rate, ceiling, queue capacity and admission deadline together")
+        if (args.overload_workers <= 0 or args.workers_per_tenant <= 0
+                or args.overload_workers % args.workers_per_tenant or args.overload_queue_capacity <= 0):
+            ap.error("overload workers and queue capacity must be positive; workers must divide into tenants")
+        if (not math.isfinite(args.overload_rate) or not math.isfinite(args.overload_ceiling)
+                or not 0 < args.overload_ceiling < args.overload_rate):
+            ap.error("overload rate must exceed a finite positive caller-measured ceiling")
+        if not 100 <= args.overload_admission_deadline_ms <= 10000:
+            ap.error("overload admission deadline must be in 100..10000 ms")
+        if not math.isfinite(args.seconds) or not math.isfinite(args.worker_timeout) or args.worker_timeout <= 0:
+            ap.error("overload duration and drain timeout must be finite and positive")
+        args.overload = {"workers": args.overload_workers, "rate_per_s": args.overload_rate,
+                         "ceiling_per_s": args.overload_ceiling, "queue_capacity": args.overload_queue_capacity,
+                         "deadline_ms": args.overload_admission_deadline_ms}
     return args
 
 
@@ -377,7 +516,7 @@ def main(argv=None):
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=False)
     runs = plan_runs(args.workers, aa=not args.no_aa, paired_workers=args.paired_workers,
-                     paired_rounds=args.paired_rounds, burst_sizes=args.burst_sizes)
+                     paired_rounds=args.paired_rounds, burst_sizes=args.burst_sizes, overload=args.overload)
     (out / "plan.json").write_text(json.dumps({"argv": sys.argv, "runs": runs}, indent=1))
     summary, rc = execute(runs, out, args)
     (out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))

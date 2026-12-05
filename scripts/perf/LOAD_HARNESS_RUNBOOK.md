@@ -109,6 +109,28 @@ run. It uses a fresh scratch DB under a temp directory; the live
 `~/.khive/khive.db` is never touched, and the scratch directory + daemon are
 torn down on exit unless `--keep` is passed.
 
+### F7 overload and durable read-back
+
+`f7_sweep.py` adds a scratch overload run when given `--overload-workers`,
+`--overload-rate`, `--overload-ceiling`, `--overload-queue-capacity`, and
+`--overload-admission-deadline-ms`. Use the ceiling measured for the same
+workload on the same host and an offered rate above it. The report separates
+typed store refusals, uncertain outcomes, completed writes, and client
+refusals by operation. It checks the configured bound against measured
+capacity wait in the writer sink. Client roundtrip includes routing and
+reply delivery. Missing timing, an undrained request, or loss in the sink
+leaves the deadline unverified.
+
+Add `--verify-acks` to an open-loop F7 harness run to read every acknowledged
+write after drain. Use `--mix f7` to exercise all five classes. Each update in
+this arm uses a one-shot fixture, so a later update cannot overwrite the
+expected description. The `arrival.readback` report gives per-class counts
+and the exact missing and unverified request IDs. The harness exits nonzero
+if that check is incomplete or finds a missing effect. To validate the
+oracle, repeat with `--readback-negative-control`. The harness confirms one
+acknowledged fixture update, reverts it in the scratch store, and requires
+the report to name exactly that request ID as missing.
+
 ## Reading the report
 
 The report prints as JSON to stdout (and optionally to `--report PATH`).
