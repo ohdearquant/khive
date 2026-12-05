@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `forms.add_item` keeps the complete validated field proposal as passive `proposed_field`
+  evidence in its reply, item views and exports. Explicit binding/splitting preserves the original
+  proposal, and replay validates it atomically without changing the Forms v1 export format.
+
 ## [0.26.0] - 2026-12-04
 
 ### Added
