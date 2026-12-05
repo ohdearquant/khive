@@ -401,6 +401,8 @@ Amendments to accepted records:
 - [ADR-019 Amendment 10](ADR-019-gtd-pack.md#amendment-10-2026-11-28-committed-gtd-transition-evidence-6698) (2026-11-28): proposed typed evidence and actor grouping for committed lifecycle changes (#6698).
 - [ADR-008 Amendment 4](ADR-008-query-layer-separation.md#amendment-4-bound-connected-match-tuples-2026-11-28)
   proposes a deployment cap on visible binding tuples in connected comma-separated GQL matches (#6715).
+- [ADR-008 Amendment 5](ADR-008-query-layer-separation.md#amendment-5-order-ordinary-traversal-results-by-their-metrics-2026-12-05)
+  proposes ordering ordinary variable-length GQL results by the existing depth and total weight metrics (#6877).
 - [ADR-020 incremental entity vectors][sv6702] (2026-11-28)
   proposes carrying verified vectors across sync and refreshing stale entity vectors.
 - [ADR-016 Amendment 4](ADR-016-request-dsl.md#amendment-4-2026-12-02-optional-pack-index-discovery-catalog) (2026-12-02): proposed opt-in `--catalog-verbosity index`, one row per pack with its verb count and a `verbs(pack=...)` pointer, so discovery text grows with packs rather than verbs; `full` stays the default and byte-identical (#7130).
