@@ -732,10 +732,10 @@ fn describe_failure(failure: &AtomicOpFailure) -> String {
             "guard failed on statement {statement_label:?}: expected {}..{:?} affected rows, observed {observed}",
             expected.expected_min, expected.expected_max
         ),
-        AtomicOpFailure::SqlError {
-            statement_label,
-            message,
-        } => format!("sql error on statement {statement_label:?}: {message}"),
+        // The runner logs the storage cause with the rolled-back operation.
+        AtomicOpFailure::SqlError { .. } => failure
+            .note_supersede_refusal()
+            .map_or_else(|| failure.to_string(), str::to_owned),
     }
 }
 
