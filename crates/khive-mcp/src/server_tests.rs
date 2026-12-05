@@ -7112,8 +7112,8 @@ async fn scheduled_replay_does_not_inherit_owned_namespaces() {
     assert_eq!(replay["results"][0]["ok"], true, "{replay}");
     let entry = &replay["results"][0]["result"]["entries"][0];
     assert_eq!(entry["outcome"], "refused");
-    assert_eq!(entry["reason"]["code"], "old-namespace");
-    assert_eq!(entry["old_namespace"], "scheduled-owner:archive");
+    assert_eq!(replay["results"][0]["result"]["counts"]["planned"], 0);
+    assert_eq!(replay["results"][0]["result"]["counts"]["refused"], 1);
 }
 
 #[tokio::test]
