@@ -3680,7 +3680,7 @@ frontier selects that variant once the common step's act is recorded.
 
 ## Amendment 17 (2026-12-04): a recorded choice outside the form's values
 
-**Status**: Accepted 2026-12-04. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-04 (#7304). It does not change the status of the base ADR.
 
 `operation.check` reports when an effective fact answers a choice field with a value the field
 does not list. This is a check of recorded data. It changes neither which facts `record` accepts
@@ -3769,7 +3769,7 @@ kind of finding (A7.4). No instance record or graph node is written by the check
 
 ## Amendment 18 (2026-12-04): a fact recorded as a placeholder
 
-**Status**: Accepted 2026-12-04. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-04 (#7304). It does not change the status of the base ADR.
 
 A caller may record a fact's value as a placeholder. The flag states what the caller knows
 about that value; it is not inferred from a spelling, an empty value, a sentinel, or a domain
