@@ -3889,3 +3889,94 @@ format, not the SQL schema.
   refused.
 - A type with no `facts.after` still gives the placeholder finding. Existing fact-before-step
   findings remain, and running the check leaves instance and graph data unchanged.
+
+## Amendment 20 (2026-12-05): what a trace element reads
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+A15.4 defines a trace element and the order between elements, and leaves five readings open: where
+before and after an element fall for its field names, which role a binding lookup gives when
+several fit, what the document type of an act on a typed operation is, what a requiring line that
+names a field is, and which key an act type carries while no node holds it. This amendment decides
+them. `trace` and `traces` (A15.12 step 3) take these readings, and neither verb is published
+before this amendment is accepted. No schema, record kind, payload, digest or stored definition
+changes.
+
+### A20.1 Field names before and after an element
+
+An element's change group is the records of one `record` call that carry the same `change` key
+(A15.3), or the element's own record alone when it carries none. The fields that had a value before
+an element are the fields of every fact read before the first record of its change group; the
+fields after it are those and the fields of the facts in the group. Records are read in section 9's
+order under the read's basis, and facts of every identity count. An act or a document changes no
+field, so an element whose group holds no fact has the same names before and after it. A field
+keeps its name once any fact gave it a value. No value enters the reply or the key.
+
+### A20.2 The role of a binding lookup
+
+An act that gives `role` has that role. Otherwise an act's role is the role of the bindings of the
+slot its `by` names, and a document's is the role of the bindings its `issued_by` identity fills.
+The bindings read are those recorded up to the end of the element's change group, in A20.1's order,
+and equal roles among them count once. One role is the element's role. A document whose `issued_by`
+identity fills no binding has a null role. Bindings that give more than one distinct role are not
+resolved by the order they were recorded in: `trace` refuses with `trace_role_ambiguous`, naming
+the operation, the record and the roles, and returns nothing else.
+
+### A20.3 An act on a typed operation
+
+An act on a typed operation names no `document` or `document_type`; its step gives the document
+type (A15.3, A3.6). Its element is read from the step type that the operation's pinned version
+gives the step it is placed on: the step type's act as the act type, the role its step's `by` slot
+carries, and the step type's document type, null when the step type names none. An act placed on
+several steps (A3.6) is one element when those steps give the same act type, role and document
+type. Where they give different document types, `trace` refuses with
+`trace_document_type_ambiguous`, naming the operation, the record and the document types; where
+they give different roles, it refuses with `trace_role_ambiguous` as in A20.2. Neither chooses one
+of the steps or counts the act once per step.
+
+### A20.4 A requiring line that names a field
+
+A15.4 orders an element after an earlier one when a requiring line of the later element's document
+type names the earlier document type or a field that type states. A line of the later document
+type's forms that asks a value for a field is a need of that field, and an earlier element whose
+document type states that field meets it. A line that takes an attached document remains a need of
+that document type. Both kinds are read exactly as A15.10 reads requiring lines (as A8.3 reads a
+line under a step), and the walk continues through the met document type's own lines, with a
+visited guard. This reads lines the forms pack already stores; no Forms record, reply or stored
+line changes.
+
+### A20.5 The graph keys of an element
+
+Each element's act type carries section 2's key for a node of that act type,
+`operation/act_type/<canonical name>`, and its document type carries the key the forms pack gives a
+document type node, `forms/document_type/<id>`. The act type key is the key such a node holds when
+one is written. `trace` writes no node and does not say that the node exists; the working graph
+(A2.10) writes no `act_type` node today, and writing them is a separate change. `trace` and
+`traces` stay read-only.
+
+### A20.6 Refusals and acceptance
+
+`traces` reads each operation it groups as `trace` does. A refusal for one of them refuses the whole
+read with the same code, naming that operation, and returns no partial groups or counts. Both codes
+are new, and neither changes a reply that succeeds.
+
+Acceptance arms:
+
+- A fact recorded in the same change as an act is among the act's after names and not its before
+  names; a fact recorded later in its own call is in neither; an element with no `change` key and
+  no fact has equal names before and after. No fact value appears in the reply.
+- An untyped act by a slot whose bindings give one role resolves to that role, the role given twice
+  included. A binding of that slot with a second role, recorded before the act's change group ends,
+  makes `trace` refuse with `trace_role_ambiguous`; the same binding recorded after it does not
+  (control). An act that gives `role` resolves to it beside such bindings. A document whose
+  `issued_by` identity fills no binding has a null role.
+- A typed act on one step gives the step type's act, its slot's role and the step type's document
+  type. An act placed on two steps of one document type gives one element; placed on two steps of
+  different document types it makes `trace` refuse with `trace_document_type_ambiguous`.
+- A document type whose form asks a field that an earlier element's document type states comes
+  after that element; with the asking line removed from the current revision the pair is unordered
+  (control). An attachment requiring line orders as before.
+- Each element carries `operation/act_type/<canonical name>` and `forms/document_type/<id>`, and
+  the working graph holds the same nodes before and after the read.
+- `traces` over a filter that matches one refusing operation refuses whole, naming it; with that
+  operation outside the filter it groups the rest.
