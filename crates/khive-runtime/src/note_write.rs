@@ -371,6 +371,13 @@ impl NoteSupersedeTarget {
             None => return Ok(Some(Self::INVALID_TARGET.into())),
             Some(_) => return Err(StorageError::Internal("invalid memory namespace".into())),
         };
+        if KhiveRuntime::supersede_target_is_hidden(
+            &self.scope,
+            &self.carrier_namespace,
+            &namespace,
+        ) {
+            return Ok(Some(Self::INVALID_TARGET.into()));
+        }
         Ok(KhiveRuntime::supersede_target_namespace_refusal(
             &self.scope,
             &self.carrier_namespace,

@@ -130,6 +130,19 @@ impl KhiveRuntime {
                 }
             };
             let tgt = match self.resolve_edge_endpoint(token, target_id).await? {
+                Some(Resolved::Note(note))
+                    if relation == EdgeRelation::Supersedes
+                        && note.kind == "memory"
+                        && Self::supersede_target_is_hidden(
+                            token,
+                            token.namespace().as_str(),
+                            &note.namespace,
+                        ) =>
+                {
+                    return Err(RuntimeError::NotFound(format!(
+                        "link target {target_id} not found"
+                    )));
+                }
                 Some(r) => r,
                 None => {
                     if self.get_edge(token, target_id).await?.is_some() {
@@ -496,6 +509,20 @@ impl KhiveRuntime {
         })
     }
 
+    /// An out-of-scope refusal gives no evidence that the target row exists.
+    pub(crate) fn supersede_target_is_hidden(
+        read_scope: &NamespaceToken,
+        write_namespace: &str,
+        target_namespace: &str,
+    ) -> bool {
+        !read_scope
+            .visible_namespaces()
+            .iter()
+            .any(|namespace| namespace.as_str() == target_namespace)
+            && !Self::supersede_allowed_target_namespaces(read_scope, write_namespace)
+                .any(|namespace| namespace == target_namespace)
+    }
+
     /// Public delegator for cross-backend link validation.
     ///
     /// Exposes `validate_edge_relation_endpoints` for the `SubstrateCoordinator`
@@ -756,9 +783,8 @@ impl KhiveRuntime {
     /// this path. Both endpoints must exist in the local namespace, so setting
     /// `target_backend = None` is the only valid choice.
     ///
-    /// Endpoint existence is a by-ID check and namespace-agnostic: a record
-    /// that exists in a different namespace than the caller still resolves,
-    /// exactly as `get()` would.
+    /// Endpoint resolution is by ID. A supersede to an unreadable memory row
+    /// outside the allowed target namespaces gets the same refusal as a missing row.
     pub async fn link(
         &self,
         token: &NamespaceToken,
