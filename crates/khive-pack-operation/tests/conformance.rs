@@ -14,6 +14,9 @@ use serde_json::{json, Value};
 use khive_pack_forms as _;
 use khive_pack_kg as _;
 
+#[path = "conformance/history_probes.rs"]
+mod history_probes;
+
 const TYPES: &str = "conformance-types";
 const D0: &str = "2001-01-01T00:00:00Z";
 const D1: &str = "2001-01-02T00:00:00Z";
@@ -645,7 +648,7 @@ async fn candidate_variant_uses_the_read_cut_but_preconditions_use_the_act_prefi
 }
 
 #[tokio::test]
-async fn skipped_nonactivated_and_optional_unbound_units_are_not_held_or_missing() {
+async fn only_actual_acts_on_skipped_or_nonactivated_steps_are_measured_against_holds() {
     let store = Store::new().await;
     let mut document = candidate(
         "eligibility",
@@ -666,7 +669,7 @@ async fn skipped_nonactivated_and_optional_unbound_units_are_not_held_or_missing
         {"step":"optional","action":"hold","owner":"reviewer","when":[[{"fact":{"field":"paused","present":false}}]]}
     ]);
     let operation = store.typed(&document).await;
-    store
+    let recorded = store
         .record(
             &operation,
             "recorder",
@@ -677,10 +680,20 @@ async fn skipped_nonactivated_and_optional_unbound_units_are_not_held_or_missing
         )
         .await;
     let reply = store.measure(&operation, &document, D2).await;
+    let missing = departures(&reply, "required_step_missing");
+    assert_eq!(missing.len(), 1, "{reply}");
     assert_eq!(
-        reply["departures"],
-        json!([{"kind":"required_step_missing","step":"issue","identity":person("clerk-1")}])
+        missing[0],
+        &json!({"kind":"required_step_missing","step":"issue","identity":person("clerk-1")})
     );
+    let held = departures(&reply, "done_while_held");
+    assert_eq!(held.len(), 2, "{reply}");
+    for (index, step) in ["skipped", "dormant"].into_iter().enumerate() {
+        let item = held.iter().find(|item| item["step"] == step).unwrap();
+        assert_eq!(item["sequence"], recorded["recorded"][index]["sequence"]);
+        assert_eq!(item["rule"]["owner"], "reviewer");
+    }
+    assert_eq!(reply["departures"].as_array().unwrap().len(), 3, "{reply}");
     store
         .record(
             &operation,
@@ -688,9 +701,12 @@ async fn skipped_nonactivated_and_optional_unbound_units_are_not_held_or_missing
             json!([{"kind":"act","key":"issue","step":"issue","observed_at":D3}]),
         )
         .await;
+    let completed = store.measure(&operation, &document, D4).await;
+    assert_eq!(departures(&completed, "done_while_held"), held);
     assert_eq!(
-        store.measure(&operation, &document, D4).await["departures"],
-        json!([])
+        completed["departures"].as_array().unwrap().len(),
+        2,
+        "{completed}"
     );
 }
 

@@ -124,6 +124,126 @@ fn matches_unit(unit: &Unit, identity: Option<&Identity>, repeats: bool) -> bool
     }
 }
 
+/// An actual act remains measurable when its repeating binding is later in observed order.
+/// Use its recorded identity without adding a binding to the historical state.
+fn acting_unit(
+    context: &Context<'_>,
+    rules: &[(usize, &Rule)],
+    step: &str,
+    step_type: &StepType,
+    identity: Option<&Identity>,
+    repeats: bool,
+) -> Unit {
+    let skipped = rules
+        .iter()
+        .filter(|(_, rule)| rule.action == Action::Skip)
+        .find_map(|(index, rule)| {
+            context
+                .firing_alternative(rule, &step_type.by, identity)
+                .map(|alternative| Asked::Skipped {
+                    rule: *index,
+                    alternative,
+                })
+        });
+    let asked = skipped.unwrap_or_else(|| {
+        let has_activate = rules
+            .iter()
+            .any(|(_, rule)| rule.action == Action::Activate);
+        if !has_activate
+            || rules
+                .iter()
+                .filter(|(_, rule)| rule.action == Action::Activate)
+                .any(|(_, rule)| {
+                    context
+                        .firing_alternative(rule, &step_type.by, identity)
+                        .is_some()
+                })
+        {
+            Asked::Yes
+        } else {
+            Asked::NotActivated
+        }
+    });
+    Unit {
+        identity: identity.cloned(),
+        asked,
+        act: context
+            .state
+            .unit_act(step, identity.map(Identity::reference).as_deref(), repeats)
+            .map(|act| act.sequence),
+        inferred: None,
+        activation: None,
+    }
+}
+
+/// Common-step completion may select a variant. Its inference roots must obey the same
+/// historical asked rule before that selection, without reading any variant's own acts.
+fn common_exclusions(
+    definition: &OperationType,
+    step_types: &HashMap<String, StepType>,
+    records: &[Applied],
+) -> Result<inference::Excluded, String> {
+    let mut excluded = inference::Excluded::new();
+    if definition.variants.is_empty() {
+        return Ok(excluded);
+    }
+    let common = variants::Selection::pending(definition);
+    for (position, record) in records.iter().enumerate() {
+        let Payload::Act { identity, .. } = &record.payload else {
+            continue;
+        };
+        let names = record.payload.act_steps();
+        if names.is_empty() {
+            continue;
+        }
+        let before = evaluate_steps_with_selection(
+            definition,
+            step_types,
+            &records[..position],
+            Some(&common),
+            true,
+            Some(&excluded),
+        )?;
+        let context = Context {
+            state: &before.state,
+            evals: &before.evals,
+            definition,
+            step_types,
+        };
+        for name in names {
+            let Some(step_type) = step_types.get(name) else {
+                continue;
+            };
+            let Some(eval) = before.evals.get(name) else {
+                continue;
+            };
+            let repeats = definition
+                .slot(&step_type.by)
+                .is_some_and(|slot| slot.repeats);
+            let rules = before
+                .rules_by_step
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let asked = eval
+                .units
+                .iter()
+                .find(|unit| matches_unit(unit, identity.as_ref(), repeats))
+                .map(|unit| unit.asked)
+                .unwrap_or_else(|| {
+                    acting_unit(&context, rules, name, step_type, identity.as_ref(), repeats).asked
+                });
+            if asked != Asked::Yes {
+                excluded
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(record.sequence);
+            }
+        }
+    }
+    Ok(excluded)
+}
+
 pub(crate) fn measure(
     definition: &OperationType,
     step_types: &HashMap<String, StepType>,
@@ -139,11 +259,18 @@ pub(crate) fn measure(
     let common = project(definition, step_types, records, |name| {
         !variant_steps.contains(name)
     })?;
-    let selected =
-        evaluate_steps_with_selection(definition, step_types, &common, None, true)?.selection;
+    let common_excluded = common_exclusions(definition, step_types, &common)?;
+    let selected = evaluate_steps_with_selection(
+        definition,
+        step_types,
+        &common,
+        None,
+        true,
+        Some(&common_excluded),
+    )?
+    .selection;
     let projected = project(definition, step_types, records, |name| selected.asks(name))?;
-    let final_read =
-        evaluate_steps_with_selection(definition, step_types, &projected, Some(&selected), true)?;
+    let mut excluded = inference::Excluded::new();
     let mut departures = Vec::new();
     for (position, record) in projected.iter().enumerate() {
         let Payload::Act { identity, .. } = &record.payload else {
@@ -160,6 +287,7 @@ pub(crate) fn measure(
             &projected[..position],
             Some(&selected),
             true,
+            Some(&excluded),
         )?;
         let context = Context {
             state: &before.state,
@@ -167,16 +295,6 @@ pub(crate) fn measure(
             definition,
             step_types,
         };
-        let requirements: Vec<_> = definition
-            .requirements
-            .iter()
-            .map(|requirement| {
-                (
-                    requirement,
-                    requirement_items(&context, requirement, record.observed_us),
-                )
-            })
-            .collect();
         for name in names {
             let Some(step) = definition.steps.iter().find(|step| step.name == name) else {
                 continue;
@@ -195,9 +313,26 @@ pub(crate) fn measure(
                 .get(name)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            for unit in eval.units.iter().filter(|unit| {
-                unit.asked == Asked::Yes && matches_unit(unit, identity.as_ref(), repeats)
-            }) {
+            let matching: Vec<_> = eval
+                .units
+                .iter()
+                .filter(|unit| matches_unit(unit, identity.as_ref(), repeats))
+                .collect();
+            let fallback;
+            let units = if matching.is_empty() {
+                fallback =
+                    acting_unit(&context, rules, name, step_type, identity.as_ref(), repeats);
+                vec![&fallback]
+            } else {
+                matching
+            };
+            for unit in units {
+                if unit.asked != Asked::Yes {
+                    excluded
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(record.sequence);
+                }
                 let after: Vec<&str> = eval
                     .effective_after
                     .iter()
@@ -225,19 +360,42 @@ pub(crate) fn measure(
                     item["inputs"] = json!(inputs);
                     departures.push(item);
                 }
-                // A6 holds/require rules affect an asked, bound unit with no earlier effective
-                // completion. The act still counts. Document requiring lines never enter here.
-                if unit.act.is_some() || !matches!(eval.status, Status::Owed | Status::Blocked) {
+                // Measure actual history even when the live unit is not asked or not yet
+                // bound. Keep the earlier-effective-completion rule; document holds stay out.
+                if unit.act.is_some() {
                     continue;
                 }
-                if let Some(UnitBlock::Hold(rule)) =
-                    rule_block(&context, rules, &[], &step_type.by, unit)
-                {
-                    let mut item =
-                        evidence("done_while_held", record, Some(name), identity.as_ref());
-                    item["rule"] = rule;
-                    departures.push(item);
+                for rule in rules.iter().filter(|(_, rule)| rule.action == Action::Hold) {
+                    if let Some(UnitBlock::Hold(evidence_rule)) = rule_block(
+                        &context,
+                        std::slice::from_ref(rule),
+                        &[],
+                        &step_type.by,
+                        unit,
+                    ) {
+                        let mut item =
+                            evidence("done_while_held", record, Some(name), identity.as_ref());
+                        item["rule"] = evidence_rule;
+                        departures.push(item);
+                    }
                 }
+                let requirements: Vec<_> = definition
+                    .requirements
+                    .iter()
+                    .map(|requirement| {
+                        let items = if requirement.per.as_deref() == Some(step_type.by.as_str()) {
+                            requirement_items_for_units(
+                                &context,
+                                requirement,
+                                record.observed_us,
+                                vec![unit.identity.as_ref()],
+                            )
+                        } else {
+                            requirement_items(&context, requirement, record.observed_us)
+                        };
+                        (requirement, items)
+                    })
+                    .collect();
                 // A frontier shows its first blocker. A history measure must not hide a
                 // requirement behind that hold, or hide later applicable require rules.
                 let mut reported_requirements = BTreeSet::new();
@@ -268,6 +426,14 @@ pub(crate) fn measure(
             }
         }
     }
+    let final_read = evaluate_steps_with_selection(
+        definition,
+        step_types,
+        &projected,
+        Some(&selected),
+        true,
+        Some(&excluded),
+    )?;
     for step in &definition.steps {
         let Some(eval) = final_read.evals.get(&step.name) else {
             continue;
