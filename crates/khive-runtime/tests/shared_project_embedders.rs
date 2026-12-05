@@ -186,11 +186,11 @@ async fn shared_models_keep_regular_and_named_vector_stores_in_each_backend() {
 #[test]
 fn shared_construction_refuses_different_prepared_embedding_configuration() {
     let (main, builds) = main_runtime();
-    for mismatch in ["disabled", "weight", "additional"] {
+    for mismatch in ["disabled", "primary", "additional"] {
         let mut config = main.config().clone();
         match mismatch {
             "disabled" => config.disable_embedding_models(),
-            "weight" => config.engines.as_mut().unwrap()[0].weight = 0.5,
+            "primary" => config.engines.as_mut().unwrap()[0].name = "embeddinggemma-2".into(),
             "additional" => config.engines.as_mut().unwrap().push(EngineConfig {
                 name: "embeddinggemma-2".into(),
                 weight: 1.0,
@@ -198,6 +198,9 @@ fn shared_construction_refuses_different_prepared_embedding_configuration() {
             }),
             _ => unreachable!(),
         }
+        config
+            .prepare_engines()
+            .expect("each mismatch is valid engine configuration");
         let error = KhiveRuntime::try_from_backend_with_shared_embedders(backend(), config, &main)
             .err()
             .expect("different configuration cannot borrow the source registry");
