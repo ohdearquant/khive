@@ -65,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `forms.same` with `new_field` now logs its decision on the new field, as its description says
   and as binding to an existing field already did. Before, it wrote no decision note, so the
   export's `log` had no entry for it.
+- A registered project is served even when its store cannot be given its own `project` entity at
+  boot; the failure is logged. Two live `project` entities whose names match the project's,
+  ignoring case, are now seen and refused with both ids and names. Before, the lookup saw one of
+  them and used it silently (#7309).
 
 ## [0.26.0] - 2026-12-04
 
