@@ -107,6 +107,8 @@ pub(crate) enum Term {
 mod gap_codes;
 pub(crate) use gap_codes::{InputGapCode, RequirementGapCode};
 
+pub(crate) mod contract_parts;
+
 mod conditions;
 pub(crate) use conditions::Condition;
 use conditions::{condition_leaves, parse_conditions, ConditionInput};
@@ -573,6 +575,8 @@ struct TypeInput {
     reopens: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     facts: Option<Vec<FactField>>,
+    #[serde(default, deserialize_with = "contract_parts::given_approvers")]
+    approvers: Option<contract_parts::Approvers>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -721,6 +725,12 @@ pub(crate) struct OperationType {
     /// before it keeps its digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<Vec<FactField>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "contract_parts::given_approvers"
+    )]
+    pub approvers: Option<contract_parts::Approvers>,
 }
 
 impl OperationType {
@@ -2817,6 +2827,13 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         ));
     }
 
+    contract_parts::validate_approvers(
+        input.approvers.as_ref(),
+        requirements
+            .iter()
+            .map(|requirement| requirement.name.as_str()),
+        specs.iter().map(|step| step.by.as_str()),
+    )?;
     let mut step_types = Vec::with_capacity(specs.len());
     let mut step_refs = Vec::with_capacity(specs.len());
     for step in &specs {
@@ -2894,6 +2911,7 @@ fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refus
         requirements,
         reopens: input.reopens.clone(),
         facts: input.facts.clone(),
+        approvers: input.approvers.clone(),
     };
     let value = serde_json::to_value(&definition)
         .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
