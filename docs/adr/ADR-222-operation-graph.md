@@ -4121,11 +4121,21 @@ today is accepted unchanged. No proposal or approval is stored before this amend
 this amendment, so no proposal names section 11's single requirements part and no approval of it
 exists to carry over.
 
-A proposal for a version after 1 is approved by the roles the type's latest published version
-allows for each part, which is what A15.7 means by the type. The `approvers` member the proposal
-compiles governs that version once it is published, read as A21.3 says. So a proposal that changes
-who may approve is approved by those who may approve now, and cannot name the roles that approve
-it.
+A proposal for a version after 1 is approved, for each part the type's latest published version
+has, by the roles that version allows for it, which is what A15.7 means by the type. A part that
+version does not have, such as an added requirement or a slot that performs a step for the first
+time, has no role there, so it is approved by the roles the proposal's own `approvers` member
+allows for it, as for a version 1. `propose` checks that member as `define` checks one, and refuses
+one that leaves an added part with no allowed role (`approver_part_missing`), since the proposal
+could never be approved. The `approve` call through a proposal after which every part counts an
+approval under these roles publishes the version in the same transaction, for a later version as
+for a version 1 (A15.7, section 12). A proposal whose parts all count approvals already, such as
+one that changes only who may approve, still publishes only on such a call. Once published, the
+version is governed by its own `approvers`, read as A21.3 says. So a proposal that changes who may
+approve a part the type already has is approved by those who may approve it now, and cannot name
+the roles that approve it; for a part it adds it names them, and its proposer still cannot approve
+that part (A21.3). A proposal against a version with no `approvers` member is never approved, as
+that version is not.
 
 ### A21.2 What a part's digest covers
 
@@ -4184,12 +4194,19 @@ gives, per part, its digest, `approvals` (the rows matching the digest that coun
 version approved and `reason`: `role` when the version does not allow the row's role, `author` when
 the row's actor is the version's author, and `author` when both hold). A version is approved when
 every part's `approvals` is non-empty. For a proposed version 1 the allowed roles are the
-proposal's `approvers`; for a proposed later version they are those of the type's latest published
-version (A21.1). The author of a proposed version is its proposer. Leaving a role out is not a
-revocation: a later version that allows that role again counts its matching approvals again, and
-`contract` gives each approval with the version it was made under. Withdrawing one approval is not
-part of this amendment. The author check keeps one actor from approving its own version; two actors
-that approve each other's versions both pass it, and nothing in this amendment detects that.
+proposal's `approvers`; for a proposed later version they are the latest published version's for
+a part it has and the proposal's for a part it adds (A21.1). The author of a proposed version is
+its proposer. Published and approved are two states. A proposed later version is published by the
+approval that completes it under those roles, and is approved, as every published version is,
+when its own `approvers` count an approval for every part. So a version whose `approvers` no
+longer allows a role that approved one of its parts is published and reads unapproved until an
+allowed role approves that part, and A15.9 types no operation to it until then. Leaving a role
+out is not a revocation: a later version that allows that role again counts its matching
+approvals again, and `contract` gives each approval with the version it was made under.
+Withdrawing one approval is not part of this amendment. The author check keeps one actor from
+approving its own version; two actors that approve each other's versions both pass it, and so
+does one principal holding two actor ids, one to write a version and one to approve it. Nothing
+in this amendment detects either.
 
 ### A21.4 Acceptance
 
@@ -4225,8 +4242,13 @@ that approve each other's versions both pass it, and nothing in this amendment d
 - An actor that approved a part of version N and then publishes version N+1 by `define`, keeping
   that part's digest, has that row listed for N+1 under `approvals_not_allowed` with `reason`
   `author`; the row still counts for version N.
-- A proposal for version N+1 whose `approvers` member drops role R and adds role S is approved by
-  R and not by S, as version N allows; once published, version N+1 reads R's approvals under
-  `approvals_not_allowed` with `reason` `role`, and S may approve it.
+- A proposal for version N+1 whose `approvers` member drops role R and adds role S is approved
+  through the proposal by R and not by S, as version N allows, and the `approve` call after which
+  every part counts publishes N+1. N+1 then reads R's approvals under `approvals_not_allowed` with
+  `reason` `role`, is unapproved, and has no operation typed to it until S approves those parts.
+- A proposal for version N+1 that adds requirement `r` is approved for `requirement:r` by the
+  roles its own `approvers` allows for it, and for every other part by the roles version N allows;
+  its proposer is refused for every part with `approver_is_author`. A `propose` whose `approvers`
+  gives an added part no allowed role is refused with `approver_part_missing`, writing nothing.
 - A variant whose `when` changes changes the slot part of every step it names, and a change to the
   declaration of a field a requirement reads changes that requirement's part.
