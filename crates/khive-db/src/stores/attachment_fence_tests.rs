@@ -75,6 +75,7 @@ async fn actual_attachment_insert_preserves_typed_fence_and_native_write_evidenc
     {
         let writer = backend.pool().writer().unwrap();
         writer
+            .conn()
             .execute(
                 "INSERT INTO blob_gc_claims(root_key, content_ref, claimed_at) VALUES (?1, ?2, ?3)",
                 rusqlite::params!["actual-attachment-fence", claimed.to_string(), 1i64],
