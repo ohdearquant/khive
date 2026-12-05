@@ -453,6 +453,11 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             json!({"repo":repo,"ref":"HEAD","limit":1}),
             "path",
         ),
+        (
+            "git.is_ancestor",
+            json!({"repo":repo,"base":head,"head":head}),
+            "head",
+        ),
     ];
     let covered: BTreeSet<_> = cases.iter().map(|(verb, _, _)| *verb).collect();
     let registered: BTreeSet<_> = <GitPack as Pack>::HANDLERS

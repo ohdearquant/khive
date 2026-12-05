@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `git.log` returns ordered parent ids and optional complete commit bodies, preserving Unicode,
+  newlines and NUL characters and marking replies with bodies as untrusted. `git.is_ancestor`
+  compares two resolved commits under the repository
+  read allowlist and its own policy, with explicit refusals for missing objects and process failures
+  (#7005).
 - `git.diff(inline=true)` adds a cleaned diff preview of at most 16 KiB, with complete byte
   counts and alteration/truncation flags, beside its unchanged full diff blob (#7004).
 - Git can open an issue with verified identity, an exact response check and a durable receipt, without retrying an uncertain result (#7060).

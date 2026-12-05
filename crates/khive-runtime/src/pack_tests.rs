@@ -100,6 +100,7 @@ const KNOWN_ADMISSION_UNSAFE_VERBS: &[&str] = &[
     "git.checkout",
     "git.diff",
     "git.gates",
+    "git.is_ancestor",
     "git.issue",
     "git.issue_list",
     "git.log",
@@ -693,11 +694,12 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         }
     }
     static TOOL_HANDLERS: [HandlerDef; 2] = [handler("tool.check"), handler("tool.describe")];
-    static GIT_HANDLERS: [HandlerDef; 9] = [
+    static GIT_HANDLERS: [HandlerDef; 10] = [
         handler("git.receipts"),
         handler("git.gates"),
         handler("git.status"),
         handler("git.log"),
+        handler("git.is_ancestor"),
         handler("git.pr_state"),
         handler("git.pr_list"),
         handler("git.issue"),
@@ -727,6 +729,7 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         "git.gates",
         "git.status",
         "git.log",
+        "git.is_ancestor",
         "git.pr_state",
         "git.pr_list",
         "git.issue",

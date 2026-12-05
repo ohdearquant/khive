@@ -40,6 +40,8 @@
 //! | `git.pr_ready` | `repo`, `number`, `expected_head` | Mark a draft pull request ready for review; its opener, or a caller `git.pr_ready.others` allows |
 //! | `git.branch_delete` | `repo`, `name`, `expected` | Delete one local branch at an expected tip when no worktree has it checked out and no open pull request has it as its head |
 //! | `git.check_log` | `repo`, `check_run`, `tail_lines?` | Read one completed runner job's log into the blob store, bounded by its end, with its last lines inline |
+//! | `git.log` | `repo`, `ref?`, `path?`, `limit?`, `body?` | Read commit history with ordered parent ids and opt-in complete bodies |
+//! | `git.is_ancestor` | `repo`, `base`, `head` | Compare captured commit ids for ancestry, without changing the repository |
 //!
 //! `kkernel git-ingest` remains the unbounded, all-kinds admin CLI path over
 //! the same shared `ingest::run_ingest` core.

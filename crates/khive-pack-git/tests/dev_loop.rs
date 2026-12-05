@@ -53,6 +53,7 @@ include!("dev_loop_tests/recovery_tests.rs");
 include!("dev_loop_tests/status_tests.rs");
 
 include!("dev_loop_tests/log_tests.rs");
+include!("dev_loop_tests/log_ancestry_tests.rs");
 
 include!("dev_loop_tests/repository_safety_tests.rs");
 
