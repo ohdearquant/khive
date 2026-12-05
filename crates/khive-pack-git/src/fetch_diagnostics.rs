@@ -47,7 +47,7 @@ impl FetchDiagnostic {
     }
 
     pub fn http(status: u16) -> Option<Self> {
-        (400..=599).contains(&status).then(|| Self {
+        (400..=599).contains(&status).then_some(Self {
             class: if status == 401 {
                 FetchTransportClass::Auth
             } else {
