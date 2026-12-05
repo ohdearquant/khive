@@ -4106,9 +4106,11 @@ version 1, in the proposal's `approvers` (A15.6), under these names. On `define`
 optional. A `define` with no `approvers` member is accepted, and every part of that version has no
 allowed role, so `contract` reads every part as unapprovable, `approve` refuses every actor for it,
 and that version is never approved. A later version that declares approvers is approved by
-approvals read against it (A21.3). A `define` with the member, and every `propose` for a version 1,
-where `approvers` stays required because A15.6 gives it no default, must name every part of the
-version and no other. `define` and `propose` refuse, writing nothing, a declaration that names a
+approvals read against it (A21.3). A `define` with the member must name every part of the version
+and no other. So must every `propose`, for any version, for the `approvers` of the version it would
+publish, which a proposal must carry: for a version 1 because A15.6 gives it no default, and for a
+later version so that the version it publishes can always be approved. `define` and `propose`
+refuse, writing nothing, a declaration that names a
 part the version does not have (`approver_part_unknown`, naming every such part), which includes a
 declaration for a single requirements part, and one that leaves a part of the version with no
 allowed role (`approver_part_missing`, naming every such part, since nobody could ever approve that
@@ -4125,17 +4127,17 @@ A proposal for a version after 1 is approved, for each part the type's latest pu
 has, by the roles that version allows for it, which is what A15.7 means by the type. A part that
 version does not have, such as an added requirement or a slot that performs a step for the first
 time, has no role there, so it is approved by the roles the proposal's own `approvers` member
-allows for it, as for a version 1. `propose` checks that member as `define` checks one, and refuses
-one that leaves an added part with no allowed role (`approver_part_missing`), since the proposal
-could never be approved. The `approve` call through a proposal after which every part counts an
-approval under these roles publishes the version in the same transaction, for a later version as
-for a version 1 (A15.7, section 12). A proposal whose parts all count approvals already, such as
-one that changes only who may approve, still publishes only on such a call. Once published, the
-version is governed by its own `approvers`, read as A21.3 says. So a proposal that changes who may
-approve a part the type already has is approved by those who may approve it now, and cannot name
-the roles that approve it; for a part it adds it names them, and its proposer still cannot approve
-that part (A21.3). A proposal against a version with no `approvers` member is never approved, as
-that version is not.
+allows for it, as for a version 1. `propose` refuses, as above, a member that leaves any part of
+that version with no allowed role, an added part or one the type already has
+(`approver_part_missing`, naming every such part), so a published version can always be approved.
+The `approve` call through a proposal after which every part counts an approval under these roles
+publishes the version in the same transaction, for a later version as for a version 1 (A15.7,
+section 12). A proposal whose parts all count approvals already, such as one that changes only who
+may approve, still publishes only on such a call. Once published, the version is governed by its
+own `approvers`, read as A21.3 says. So a proposal that changes who may approve a part the type
+already has is approved by those who may approve it now, and cannot name the roles that approve
+it; for a part it adds it names them, and its proposer still cannot approve that part (A21.3). A
+proposal against a version with no `approvers` member is never approved, as that version is not.
 
 ### A21.2 What a part's digest covers
 
@@ -4206,7 +4208,8 @@ approvals again, and `contract` gives each approval with the version it was made
 Withdrawing one approval is not part of this amendment. The author check keeps one actor from
 approving its own version; two actors that approve each other's versions both pass it, and so
 does one principal holding two actor ids, one to write a version and one to approve it. Nothing
-in this amendment detects either.
+in this amendment detects either. A `define` of a later version is not gated by the previous
+version's roles, so it may name the roles that approve it; this amendment leaves that open.
 
 ### A21.4 Acceptance
 
@@ -4215,11 +4218,13 @@ in this amendment detects either.
   `requirement:review` and `slot:review`, each approved by its own call.
 - Two requirements with the same terms and different names have different digests, and an approval
   of one does not count for the other.
-- `define` and `propose` refuse a declaration that names a part the version lacks, a single
-  requirements part included (`approver_part_unknown`), and one that gives a part no allowed role,
-  an empty list of roles included (`approver_part_missing`, naming every such part); nothing is
-  written. A declaration that does both is refused with `approver_part_unknown`. A `define` whose
-  `approvers` names every part but one is refused with `approver_part_missing` naming that one.
+- `define`, and `propose` for any version, refuse a declaration that names a part the version
+  lacks, a single requirements part included (`approver_part_unknown`), and one that gives a part
+  no allowed role, an empty list of roles included (`approver_part_missing`, naming every such
+  part); nothing is written. A declaration that does both is refused with `approver_part_unknown`.
+  A `define` whose `approvers` names every part but one is refused with `approver_part_missing`
+  naming that one, and a `propose` whose version would carry no `approvers` is refused with
+  `approver_part_missing` naming every part.
 - A `define` with no `approvers` member is accepted, and `contract` lists each part of the version
   with empty `approvals`; `approve` refuses every actor for it, and the version is never approved.
   A type published before this amendment reads the same way.
@@ -4248,7 +4253,8 @@ in this amendment detects either.
   `reason` `role`, is unapproved, and has no operation typed to it until S approves those parts.
 - A proposal for version N+1 that adds requirement `r` is approved for `requirement:r` by the
   roles its own `approvers` allows for it, and for every other part by the roles version N allows;
-  its proposer is refused for every part with `approver_is_author`. A `propose` whose `approvers`
-  gives an added part no allowed role is refused with `approver_part_missing`, writing nothing.
+  its proposer is refused for every part with `approver_is_author`. A `propose` for N+1 whose
+  `approvers` gives any part no allowed role, an added part or one version N has, is refused with
+  `approver_part_missing` naming every such part, writing nothing.
 - A variant whose `when` changes changes the slot part of every step it names, and a change to the
   declaration of a field a requirement reads changes that requirement's part.
