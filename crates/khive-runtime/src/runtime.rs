@@ -1548,10 +1548,13 @@ impl KhiveRuntime {
         &self,
         token: &NamespaceToken,
     ) -> RuntimeResult<Arc<dyn NoteStore>> {
-        Ok(self
-            .backend
-            .notes_for_namespace_async(token.namespace().as_str())
-            .await?)
+        // Every note read awaits this accessor. Keep its initialization future on
+        // the heap so callers' futures stay small enough for default thread stacks.
+        Ok(Box::pin(
+            self.backend
+                .notes_for_namespace_async(token.namespace().as_str()),
+        )
+        .await?)
     }
 
     /// Return the role-keyed attachment substrate on the canonical main backend.
