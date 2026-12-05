@@ -72,6 +72,7 @@ pub struct VectorSweepArgs {
 pub struct CapabilitiesReport {
     pub engine_name: String,
     pub supports_filter: bool,
+    pub supports_entity_filter: bool,
     pub supports_batch_search: bool,
     pub supports_quantization: bool,
     pub supports_update: bool,
@@ -124,6 +125,7 @@ fn cmd_vector_capabilities(args: VectorCapabilitiesArgs) -> Result<()> {
     if args.human {
         println!("engine:                {}", report.engine_name);
         println!("supports_filter:       {}", report.supports_filter);
+        println!("supports_entity_filter: {}", report.supports_entity_filter);
         println!("supports_batch_search: {}", report.supports_batch_search);
         println!("supports_quantization: {}", report.supports_quantization);
         println!("supports_update:       {}", report.supports_update);
@@ -149,6 +151,8 @@ fn sqlite_vec_capabilities(engine_name: String) -> CapabilitiesReport {
     CapabilitiesReport {
         engine_name,
         supports_filter: false,
+        // Static backend support; an individual handle still needs authority.
+        supports_entity_filter: true,
         supports_batch_search: true,
         supports_quantization: false,
         supports_update: false,
