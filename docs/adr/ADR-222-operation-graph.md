@@ -3918,3 +3918,161 @@ published in another namespace, and an `import_records` of a document whose oper
 type, are each refused with `instance_in_type_namespace` naming the type's namespace, and nothing
 is written; in a store where the office publishes nothing, the same open and the same import are
 accepted (controls).
+
+## Amendment 20 (2026-12-05): what a trace element reads
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+A15.4 defines a trace element and the order between elements, and leaves five readings open: where
+before and after an element fall for its field names, which role a binding lookup gives when
+several fit, what the document type of an act on a typed operation is, what a requiring line that
+names a field is, and which key an act type carries while no node holds it. This amendment decides
+them. `trace` and `traces` (A15.12 step 3) take these readings, and neither verb is published
+before this amendment is accepted. No schema, record kind, payload, digest or stored definition
+changes.
+
+### A20.1 Field names before and after an element
+
+An element's change group is the records of one `record` call that carry the same `change` key
+(A15.3), or the element's own record alone when it carries none. No call identity is stored, so the
+group is read from what is: the run of records of the operation, consecutive in sequence, that carry
+the element's `change` key and its `recorded_at_us`. One call writes its items as such a run, at one
+time: `record` writes all of a call's items in one transaction, and the store admits one write
+transaction at a time, so no record of another call, by the same caller or another, lies between
+them; `import_records` writes its document in one transaction the same way (A10.5). A later call
+that reuses the key starts a new group unless its first record follows the earlier call's last with
+nothing between and carries the same `recorded_at_us`. Such calls are read as one group, since
+nothing stored can tell them apart: an import can carry such times, and two live calls can take the
+same microsecond, because a call takes its time before its transaction is admitted. The fields that
+had a value before an element are the fields of every fact read before the first record of its
+change group; the fields after it are those and the fields of the facts in the group. Records are
+read in section 9's order under the read's basis, and facts of every identity count. An act or a
+document changes no field, so an element whose group holds no fact has the same names before and
+after it. A field keeps its name once any fact gave it a value. No value enters the reply or the
+key.
+
+### A20.2 The role of a binding lookup
+
+In every comparison this amendment makes, null is a value of its own: a null role differs from a
+role, and no document type differs from a document type.
+
+On a typed operation a binding carries no role of its own; its slot gives it (A15.3), and a slot
+given by a relation gives none, so the role is null. A typed act's role is read as A20.3 says, from
+the slot of the step it is placed on: the `role` or `by` it gave only chose that step (A3.6). The
+rest of this section reads the acts of an untyped operation and the documents of either.
+
+An act that gives `role` has that role. Otherwise an act's role is the role of the bindings of the
+slot its `by` names, and a document's is the role of the bindings its `issued_by` identity fills.
+The bindings read are those recorded up to the end of the element's change group, in A20.1's order,
+and equal roles among them count once. One role is the element's role. Where no binding is read the
+role is null: a document whose `issued_by` identity fills no binding, and an act whose `by` slot
+holds no binding up to the end of its change group. `record` refuses such an act
+(`act_slot_unbound`, A15.3), but `import_records` runs none of `record`'s checks again (A10.5), so
+an imported act can be one; it is read, not refused, since no binding gives a role to choose
+between. Bindings that give more than one distinct role are not resolved by the order they were
+recorded in: `trace` refuses with `trace_role_ambiguous`, naming the operation, the record and the
+roles, and returns nothing else.
+
+### A20.3 An act on a typed operation
+
+An act on a typed operation names no `document` or `document_type`; its step gives the document
+type (A15.3, A3.6). Its element is read from the step type that the operation's pinned version
+gives the step it is placed on: the step type's act as the act type, the role its step's `by` slot
+carries (null for a slot given by a relation, A1.2), and the step type's document type, null when
+the step type names none. Every stored step type names an act, since `act` defaults to the step's
+name (A2.1), so no element lacks an act type. An act whose record names a step the pinned version
+does not give has no step type to read, and `trace` refuses with `trace_step_unknown`, naming the
+operation, the record and the step. `record` refuses such an act (`unknown_step`), so only an
+imported record can carry one (A10.5).
+
+An act placed on several steps (A3.6) is one element when those steps give the same act type, role
+and document type. `record` places an act given by `act_type` only on steps whose step type has that
+act, but an imported record's steps are not checked again, and an act's digest does not cover the
+steps it was placed on. Where the steps give different act types, `trace` refuses with
+`trace_act_type_ambiguous`, naming the operation, the record and the act types; where they give
+different document types, with `trace_document_type_ambiguous`, naming the document types; where
+they give different roles, with `trace_role_ambiguous` as in A20.2. None of them chooses one of the
+steps or counts the act once per step.
+
+### A20.4 A requiring line that names a field
+
+A15.4 orders an element after an earlier one when a requiring line of the later element's document
+type names the earlier document type or a field that type states. A line of the later document
+type's forms that asks a value for a field is a need of that field, and an earlier element whose
+document type is a different type that states that field meets it. A document type's own lines never
+order two elements of that same document type, and the walk never meets the type it starts from:
+its visited guard holds that type from the start, so a type reached again through another type's
+lines adds no need. Two elements of one type are ordered only through an element of another type
+between them, by A15.4's transitivity. These needs add no cycle: A15.4 orders a pair only when the
+earlier element was observed earlier, so where two document types each need the other the observed
+times choose which comes first, and equal times leave the pair unordered. A line that takes an
+attached document remains a need of that document type. Both kinds are read exactly as A15.10 reads
+requiring lines (as A8.3 reads a line under a step), and the walk continues through the met document
+type's own lines, with a visited guard. This reads lines the forms pack already stores; no Forms
+record, reply or stored line changes.
+
+### A20.5 The graph keys of an element
+
+Each element's act type carries section 2's key for a node of that act type,
+`operation/act_type/<canonical name>`, and its document type carries the key the forms pack gives a
+document type node, `forms/document_type/<id>`. An element whose document type is null carries a
+null document type key; no `forms/document_type/` key is formed for it. The act type key is the key
+such a node holds when one is written. `trace` writes no node and does not say that the node
+exists; the working graph (A2.10) writes no `act_type` node today, and writing them is a separate
+change. `trace` and `traces` stay read-only.
+
+### A20.6 Refusals and acceptance
+
+`trace` on one operation refuses as A20.2 and A20.3 say; an operation the token reads gives it no
+other reason to refuse. When several records of the operation would refuse, the refusal names the
+first of them in section 9's order. When one record meets several refusals, it gives the first that
+applies of `trace_step_unknown`, `trace_act_type_ambiguous`, `trace_document_type_ambiguous` and
+`trace_role_ambiguous`, the order in which an element's step type, act type, document type and role
+are read, and names that one alone. `traces` groups every operation it can read as `trace` reads
+it, and returns beside the groups `refused`: one row per matched operation that `trace` would
+refuse, giving the operation and the refusal code, ordered by operation id. `traces` matches only
+operations the token reads (A15.4), so every matched operation is grouped or refused. N counts
+every operation the filter matched, and the group counts and the refused rows add up to N. No
+operation is left out or grouped under an element it does not resolve to. The four codes are new,
+and a `traces` read with no refused operation gives `refused` empty.
+
+Acceptance arms:
+
+- A fact recorded in the same change as an act is among the act's after names and not its before
+  names; a fact recorded in a later call, with a change key of its own, is in neither; an element
+  with no `change` key and no fact has equal names before and after. No fact value appears in the
+  reply.
+- A later call at a different time that reuses an act's `change` key for a fact starts its own
+  group: the fact is not among the act's after names. Two imported records with the same key and
+  the same `recorded_at_us`, consecutive in sequence, are one group.
+- An untyped act by a slot whose bindings give one role resolves to that role, the role given twice
+  included. A binding of that slot with a second role, recorded before the act's change group ends,
+  makes `trace` refuse with `trace_role_ambiguous`; the same binding recorded after it does not
+  (control). An act that gives `role` resolves to it beside such bindings. A document whose
+  `issued_by` identity fills no binding has a null role, and so has an imported untyped act whose
+  `by` slot holds no binding up to the end of its change group.
+- A typed act on one step gives the step type's act, its slot's role and the step type's document
+  type, and a step whose slot is given by a relation gives a null role. An act placed on two steps
+  of one document type gives one element; placed on two steps of different document types, or on
+  one step naming a document type and one naming none, it makes `trace` refuse with
+  `trace_document_type_ambiguous`. An imported act on a step whose slot is given by a relation and
+  on a step whose slot has a role refuses with `trace_role_ambiguous`. A typed act given by `role`
+  reads its step's slot role, and a binding on a typed operation reads its slot's role. An imported
+  act on two steps whose step types give different acts refuses with `trace_act_type_ambiguous`,
+  and an imported act naming a step the pinned version does not give refuses with
+  `trace_step_unknown`.
+- An imported act on two steps that give different document types and different roles refuses with
+  `trace_document_type_ambiguous` alone. With two refusing records, the refusal names the earlier
+  in sequence.
+- A document type whose form asks a field that an earlier element's document type states comes
+  after that element; with the asking line removed from the current revision the pair is unordered
+  (control). An attachment requiring line orders as before. Two documents of one type whose form
+  asks and states the same field are unordered. With type T2 asking a field T1 states and T1 asking
+  a field T2 states, an element of T2 is after an earlier T2 element only when a T1 element was
+  observed between them; with no T1 element the two are unordered (control). Two elements whose
+  types each need the other are ordered by observed time, and unordered at an equal time.
+- Each element carries `operation/act_type/<canonical name>` and `forms/document_type/<id>`, and
+  the working graph holds the same nodes before and after the read. An untyped act that names
+  neither `document` nor `document_type` carries a null document type and a null document type key.
+- A `traces` filter matching one refusing operation and two readable ones returns the two grouped,
+  one `refused` row naming the operation and its code, and N = 3.
