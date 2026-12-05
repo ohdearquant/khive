@@ -368,6 +368,7 @@ impl MemoryPack {
     ) -> Result<Value, RuntimeError> {
         let recall_start = Instant::now();
         let p: RecallParams = deser(params)?;
+        let excluded_ids = p.excluded_ids()?;
         validate_projection_fields(
             "memory.recall",
             p.fields.as_deref(),
@@ -647,14 +648,16 @@ impl MemoryPack {
         let hydrate_started = Instant::now();
         let (mut memory_ids, mut notes_by_id) =
             self.load_memory_candidate_notes(token, &candidates).await?;
+        memory_ids.retain(|id| !excluded_ids.contains(id));
         let hydrate_elapsed = hydrate_started.elapsed();
         recall_stage_timings.add_hydration(hydrate_elapsed);
 
+        // Excluded IDs never satisfy widening or occupy a fusion rank.
         // Widening must count only candidates the created_at window can keep:
         // the window predicate runs post-fusion, so counting raw candidates
         // would let strong out-of-window rows satisfy the break condition and
-        // starve eligible ones deeper in the corpus. With no window set this
-        // is exactly the candidate count.
+        // starve eligible ones deeper in the corpus. Without a window or ID
+        // exclusions this is exactly the candidate count.
         let in_window = |note: &khive_storage::note::Note| {
             created_after_us.is_none_or(|after| note.created_at >= after)
                 && created_before_us.is_none_or(|before| note.created_at < before)
@@ -685,7 +688,11 @@ impl MemoryPack {
             };
             notes
                 .iter()
-                .filter(|(id, n)| in_window(n) && kept.as_ref().is_none_or(|k| k.contains(id)))
+                .filter(|(id, n)| {
+                    !excluded_ids.contains(id)
+                        && in_window(n)
+                        && kept.as_ref().is_none_or(|k| k.contains(id))
+                })
                 .count()
         };
         let mut eligible_count = count_eligible(&candidates, &notes_by_id);
@@ -745,6 +752,7 @@ impl MemoryPack {
             let hydrate_started = Instant::now();
             (memory_ids, notes_by_id) =
                 self.load_memory_candidate_notes(token, &candidates).await?;
+            memory_ids.retain(|id| !excluded_ids.contains(id));
             let hydrate_elapsed = hydrate_started.elapsed();
             recall_stage_timings.add_hydration(hydrate_elapsed);
             eligible_count = count_eligible(&candidates, &notes_by_id);

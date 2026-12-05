@@ -103,6 +103,13 @@ Without `namespace`, both memory types are written to the caller's actor namespa
 
 Every `memory.recall` hit carries `namespace` (where the memory is stored), `tags` (`[]` when none) and `properties` (the stored object, including `memory_type` and `tags`; `{}` when none) beside the content.
 
+## Recalling the next memories
+
+Pass `exclude_ids` to `memory.recall` with full UUIDs from earlier results. Excluded
+memories do not consume fusion ranks or result slots. Retrieval widens within its
+existing bounds to find other candidates. See [recall exclusions](docs/api/recall-exclusions.md)
+for UUID validation and bounded refill behavior.
+
 ## Where this sits
 
 `khive-pack-memory` sits alongside `khive-pack-gtd`, `khive-pack-comm`, and
