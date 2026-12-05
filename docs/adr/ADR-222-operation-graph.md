@@ -4121,7 +4121,10 @@ every such type reads as a `define` with no `approvers` member, and every `defin
 today is accepted unchanged. No proposal or approval is stored before this amendment either:
 `propose` is built in A15.12 step 4, and `operation_approvals` and `approve` in step 5, all to
 this amendment, so no proposal names section 11's single requirements part and no approval of it
-exists to carry over.
+exists to carry over. Nor is any operation typed to such a type: A15.9 types an operation only to
+an approved version, and no approval could exist before `approve` (A15.12 step 5), so a type
+published before this amendment was never typeable and nothing it did changes. Such a type is
+approved only through a later version that carries approvers.
 
 A proposal for a version after 1 is approved, for each part the type's latest published version
 has, by the roles that version allows for it, which is what A15.7 means by the type. A part that
@@ -4212,7 +4215,8 @@ this amendment. The author check keeps one actor from
 approving its own version; two actors that approve each other's versions both pass it, and so
 does one principal holding two actor ids, one to write a version and one to approve it. Nothing
 in this amendment detects either. A `define` of a later version is not gated by the previous
-version's roles, so it may name the roles that approve it; this amendment leaves that open.
+version's roles, so it may name the roles that approve it, reinstating a role an earlier version
+left out included; this amendment leaves that open.
 
 ### A21.4 Acceptance
 
