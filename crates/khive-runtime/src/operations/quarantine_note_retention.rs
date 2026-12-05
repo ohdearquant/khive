@@ -160,7 +160,7 @@ impl KhiveRuntime {
         crate::secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())?;
         // Resolve the secondary note store before creating a main owner. No note
         // publication has been attempted if any setup or blob check fails.
-        let notes = self.raw_notes(token)?;
+        let notes = self.raw_notes_async(token).await?;
         let core = self.core();
         let owners = core.attachments()?;
         let blob = core.blob_store().ok_or_else(|| {
@@ -292,7 +292,8 @@ impl KhiveRuntime {
             updated_at,
         };
         Ok(self
-            .raw_notes(token)?
+            .raw_notes_async(token)
+            .await?
             .try_patch_note_properties(id, token.namespace().as_str(), "message", &patch)
             .await?)
     }

@@ -867,7 +867,7 @@ impl KhiveRuntime {
             .collect();
 
         let note_map: HashMap<Uuid, Note> = if !residual_ids.is_empty() {
-            if let Ok(store) = self.notes(token) {
+            if let Ok(store) = self.notes_async(token).await {
                 store
                     .get_notes_batch(&residual_ids)
                     .await
@@ -945,7 +945,7 @@ impl KhiveRuntime {
             .collect();
 
         let note_map: HashMap<Uuid, Note> = if !residual_ids.is_empty() {
-            if let Ok(store) = self.notes(token) {
+            if let Ok(store) = self.notes_async(token).await {
                 store
                     .get_notes_batch(&residual_ids)
                     .await

@@ -50,7 +50,8 @@ async fn resolve_holder(
     key: &str,
 ) -> RuntimeResult<Option<Note>> {
     let mut matches = runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .get_live_notes_by_key(token.namespace().as_str(), key, Some("memory"))
         .await?;
     match matches.len() {

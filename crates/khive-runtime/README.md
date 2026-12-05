@@ -51,6 +51,14 @@ let entities = runtime.entities(&token)?; // Arc<dyn khive_storage::EntityStore>
 let graph = runtime.graph(&token)?; // Arc<dyn khive_storage::GraphStore>
 ```
 
+Async callers acquire notes with `runtime.notes_async(&token).await?`. It returns
+the same policy-enforcing store as `notes(&token)`, after schema initialization
+and any required legacy insertion-sequence repair have finished off the async
+worker. A caller may then safely run direct SQL that reads the notes tables.
+Concurrent cold acquisitions share the DB initialization gate and its bounded
+retry policy. The synchronous accessor remains eager for existing synchronous
+callers; hosts still complete the ADR-154 serving schema barrier before readiness.
+
 `KhiveRuntime::new` is suitable for fresh, exact-current, and in-memory
 databases. It deliberately refuses a legacy V20 database that needs verified
 application-assisted migration, with `RuntimeError::AttachmentCutoverRequired`;
