@@ -162,6 +162,12 @@ Scoped/grouped rules export as `khive.forms/2`. Replay remaps targets to fresh l
 validates each leaf, its owning subject and exact agreement with premise edges before writing.
 A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.
 
+Export and replay use the same semantic-format guard. A rule carrying `premise_groups`,
+`when`, learned origin or `evidence`, or an item carrying `not_stated`, requires version 2.
+Property presence includes null or malformed values; the version marker never replaces the
+feature's own validation. Legacy-only documents and passive `proposed_field` evidence keep
+version 1.
+
 ## Learned rule evidence
 
 Rules default to `origin:"printed"`, retaining their printed page, identity and checking behavior.

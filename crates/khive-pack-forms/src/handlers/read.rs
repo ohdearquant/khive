@@ -8,8 +8,9 @@ use khive_types::EdgeRelation;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::document_format;
 use super::views::{field_reply, usage};
-use super::write::{replay_necessity, DECISION, LOG_KEYS};
+use super::write::{DECISION, LOG_KEYS};
 use super::Ctx;
 use super::{params, premises, rule_origin};
 use crate::store::{
@@ -1035,7 +1036,7 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
     log.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
     Ok(json!({
-        "format": replay_necessity::export_format(&nodes),
+        "format": document_format::export_format(&nodes),
         "nodes": nodes,
         "edges": edges.iter().map(|(s, r, t)| json!({"source": s, "relation": r, "target": t})).collect::<Vec<_>>(),
         "log": log.into_iter().map(|(annotates, content, _, properties)| json!({
