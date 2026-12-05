@@ -154,8 +154,12 @@ pub(crate) trait TelegramConnector: Send + Sync {
     ) -> Result<(), ChannelError>;
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>, ChannelError>;
     /// Create a forum topic named `name` in the chat and return its
-    /// `message_thread_id`.
-    async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i64, ChannelError>;
+    /// `message_thread_id`. Connectors without topic support refuse permanently.
+    async fn create_forum_topic(&self, _chat_id: i64, _name: &str) -> Result<i64, ChannelError> {
+        Err(ChannelError::PermanentTransport(
+            "createForumTopic is not supported by this connector".into(),
+        ))
+    }
 }
 
 /// A [`TelegramConnector`] implementation shared through an `Arc`, so tests

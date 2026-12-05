@@ -12,7 +12,7 @@ directly, without a Telegram SDK.
   authorized sender account id, routable maintainer slug, and inbound namespace.
 - `TelegramChannel` implements `Channel`, converts authenticated text updates to
   `ChannelEnvelope`, and owns the confirmed and pending `getUpdates` offsets.
-- The crate-private `TelegramConnector` trait isolates the two Bot API calls. The live
+- The crate-private `TelegramConnector` trait isolates the Bot API calls. The live
   `reqwest` implementation is replaced by deterministic mocks in unit tests.
 - `TelegramUpdate`, `TelegramMessage`, and `TelegramChat` model only the response fields the
   adapter consumes; other Telegram JSON fields are intentionally ignored.
@@ -56,6 +56,12 @@ inbox from anonymous readers. No filesystem configuration is read.
   the durable external-id deduplication boundary.
 - Production uses a 25-second Bot API long poll with a longer client timeout. Tests inject a
   connector or test-only base URL and do not make live Telegram calls.
+- Concurrent first sends to the same forum topic slug through one channel instance share
+  creation and binding. Other slugs proceed independently, and cancelling a send releases
+  its admission. A retry reuses a topic whose creation completed before a cancelled or
+  transiently failed binding. The durable store still decides which binding wins across
+  instances. A restart or cancellation before a creation response is received can still
+  leave an unbound Telegram topic; no topic is automatically deleted.
 - The daemon selects an in-flight poll against its shutdown token. Cancellation drops the
   request without acknowledging an offset, so the next poll requests the same uncommitted
   updates. Once a fetched batch enters ingestion, the daemon finishes that batch's existing
