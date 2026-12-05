@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::views::{field_reply, usage};
 use super::write::{replay_necessity, DECISION, LOG_KEYS};
 use super::Ctx;
-use super::{params, premises};
+use super::{params, premises, rule_origin};
 use crate::store::{
     aliases, definition, invalid, is_general, is_stating, is_system, label, line_relation, prop,
     prop_text, props, scalar, strings, type_of, wordings, Graph, FORM_KEY_SEPARATOR,
@@ -51,10 +51,14 @@ fn source(node: &Entity) -> Value {
         }),
         FORM_SECTION => json!({"form": prop_text(node, "form_key")}),
         FORM_ITEM => json!({"form": prop_text(node, "form_key"), "page": prop(node, "page")}),
-        FORM_RULE => json!({
-            "form": prop_text(node, "form_key"),
-            "page": prop(node, "source_page"),
-        }),
+        FORM_RULE => {
+            let mut view = json!({
+                "form": prop_text(node, "form_key"),
+                "page": prop(node, "source_page"),
+            });
+            rule_origin::decorate(node, &mut view);
+            view
+        }
         FORM_SUBJECT => json!({"form": prop_text(node, "form_key")}),
         _ => Value::Null,
     }
@@ -333,6 +337,12 @@ fn rules_of(graph: &Graph, form_key: &str) -> Result<Vec<Value>, RuntimeError> {
             });
             if let Some(groups) = premises::of(rule)? {
                 view["when"] = premises::view(graph, &groups)?;
+            }
+            rule_origin::decorate(rule, &mut view);
+            if rule_origin::learned(rule) {
+                if let Some(pending) = prop(rule, "premises_pending") {
+                    view["premises_pending"] = pending.clone();
+                }
             }
             Ok(view)
         })
@@ -774,15 +784,26 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
     for entity_type in ALL_TYPES {
         for node in graph.of_type(entity_type) {
             // A stating line has nobody who fills it in, and a system has no origin.
-            let missing: Vec<&str> = vocab::required_properties(entity_type)
+            let mut missing: Vec<&str> = vocab::required_properties(entity_type)
                 .iter()
                 .copied()
                 .filter(|key| !(*key == "filled_by" && is_stating(node)))
                 .filter(|key| {
                     !(*key == "origin" && entity_type == DOCUMENT_TYPE && is_system(node))
                 })
+                .filter(|key| {
+                    !(*key == "source_page"
+                        && entity_type == FORM_RULE
+                        && rule_origin::learned(node))
+                })
                 .filter(|key| !present(node, key))
                 .collect();
+            if entity_type == FORM_RULE
+                && rule_origin::learned(node)
+                && !rule_origin::valid_evidence(node)
+            {
+                missing.push("evidence");
+            }
             if !missing.is_empty() {
                 let mut entry = brief_of(node);
                 entry["missing"] = json!(missing);
@@ -790,9 +811,8 @@ pub(crate) async fn lint(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runtime
             }
             let sourced = match entity_type {
                 FORM => present(node, "source_url") && present(node, "source_sha256"),
-                FORM_SECTION | FORM_ITEM | FORM_RULE | FORM_SUBJECT => {
-                    graph.form_of(node).is_some()
-                }
+                FORM_RULE => graph.form_of(node).is_some() && rule_origin::valid_source(node),
+                FORM_SECTION | FORM_ITEM | FORM_SUBJECT => graph.form_of(node).is_some(),
                 FIELD => {
                     is_general(node)
                         || rule_fields.contains(&node.id)

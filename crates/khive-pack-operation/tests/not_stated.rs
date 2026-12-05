@@ -21,6 +21,7 @@ struct Scenario {
     owner_required: bool,
     owner_bound: bool,
     rule: bool,
+    learned: bool,
 }
 
 impl Default for Scenario {
@@ -31,6 +32,7 @@ impl Default for Scenario {
             owner_required: true,
             owner_bound: true,
             rule: false,
+            learned: false,
         }
     }
 }
@@ -114,6 +116,11 @@ fn application(scenario: &Scenario) -> Value {
             "depends_on": [{"field": "Needs support", "value": "yes"}],
             "enables": [{"section": "Supporting evidence"}]
         }]);
+        if scenario.learned {
+            form["rules"][0].as_object_mut().unwrap().remove("page");
+            form["rules"][0]["origin"] = json!("learned");
+            form["rules"][0]["evidence"] = json!(["operation-record:historical-support"]);
+        }
     }
     form
 }
@@ -353,6 +360,53 @@ async fn a_disabled_rule_precedes_optional_unbound_slot_and_unstated_counts() {
         json!({"optional": 0, "no_necessity": 0})
     );
     no_document_hold(&frontier);
+}
+
+#[tokio::test]
+async fn learned_forms_rules_add_no_operation_rule_counts_or_inactive_steps() {
+    let control = Store::new(Scenario::default()).await;
+    let baseline = control.frontier().await;
+    let learned = Store::new(Scenario {
+        rule: true,
+        learned: true,
+        ..Default::default()
+    })
+    .await;
+    for premise_holds in [false, true] {
+        if premise_holds {
+            learned
+                .call(
+                    "local",
+                    "operation.record",
+                    json!({"operation": learned.operation, "items": [{
+                        "kind": "fact", "key": "support-is-needed", "field": "Needs support",
+                        "value": "yes", "identity": party("applicant-1")
+                    }]}),
+                )
+                .await;
+        }
+        let frontier = learned.frontier().await;
+        assert_eq!(frontier["lines_not_asked"]["rule"], 0, "{frontier}");
+        assert_eq!(frontier["lines_not_asked"], baseline["lines_not_asked"]);
+        assert_eq!(frontier["lines_not_owed"], baseline["lines_not_owed"]);
+        assert_eq!(frontier["not_asked"]["count"], 0, "{frontier}");
+        assert!(!frontier["not_asked"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["reason"] == "not_activated"));
+        no_document_hold(&frontier);
+    }
+    // The same false printed rule really does suppress its conclusion and increment the
+    // Operation count. The learned assertions must not pass because no rule was consulted.
+    let printed = Store::new(Scenario {
+        rule: true,
+        ..Default::default()
+    })
+    .await;
+    let frontier = printed.frontier().await;
+    assert_eq!(frontier["lines_not_asked"]["rule"], 1, "{frontier}");
+    assert_eq!(frontier["lines_not_owed"]["no_necessity"], 0);
 }
 
 #[tokio::test]

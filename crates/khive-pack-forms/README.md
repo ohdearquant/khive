@@ -157,3 +157,25 @@ with one-based group numbers and the pending leaf's optional subject.
 Scoped/grouped rules export as `khive.forms/2`. Replay remaps targets to fresh local IDs and
 validates each leaf, its owning subject and exact agreement with premise edges before writing.
 A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.
+
+## Learned rule evidence
+
+Rules default to `origin:"printed"`, retaining their printed page, identity and checking behavior.
+A rule with `origin:"learned"` omits `page` and supplies `evidence`: 1–16 distinct nonempty
+strings, each at most 2048 UTF-8 bytes. These are opaque caller references, retained in order;
+loading them neither fetches nor verifies them. Learned text is unique after normalization
+within its form revision. Printed rules cannot carry learned evidence.
+
+Learned rules are advisory. `forms.check` lists them as
+`learned_rules: [{id, form, text, origin:"learned", evidence, checked:false}]` for the forms
+being checked. It does not evaluate their predicates, gate their conclusions, emit unmet-rule
+findings for them, or include them in `consistent`, even when their vocabulary is unresolved.
+The array is empty when no checked form owns a learned rule. A later explicit contract is
+required to give a learned rule authority.
+
+Rule and node views show learned evidence without a fabricated page. Lint requires learned
+evidence and an owning form, checking only their source shape. Semantic exports use
+`khive.forms/2`; replay preserves fresh local identities, provenance and advisory behavior,
+and refuses learned semantics under a version-1 marker. Legacy printed rows without origin
+remain printed without a backfill. Every binary serving that store must be upgraded before
+the first rule using these features is loaded.

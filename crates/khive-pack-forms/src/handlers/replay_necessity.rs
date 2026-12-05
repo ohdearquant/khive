@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::{params, FORMAT};
 use crate::store::invalid;
-use crate::vocab::{self, FORM_ITEM, LINE_RELATIONS, NECESSITIES};
+use crate::vocab::{self, FORM_ITEM, FORM_RULE, LINE_RELATIONS, NECESSITIES};
 
 const NECESSITY_FORMAT: &str = "khive.forms/2";
 
@@ -13,6 +13,7 @@ pub(crate) fn export_format(nodes: &[Value]) -> &'static str {
     if nodes.iter().any(|node| {
         (node["type"] == FORM_ITEM && node["properties"]["necessity"] == "not_stated")
             || node["properties"].get("premise_groups").is_some()
+            || (node["type"] == FORM_RULE && node["properties"]["origin"] == "learned")
     }) {
         NECESSITY_FORMAT
     } else {

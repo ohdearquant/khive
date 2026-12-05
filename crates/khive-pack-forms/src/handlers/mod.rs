@@ -7,6 +7,7 @@ mod premises;
 mod read;
 mod replay_premises;
 mod resolve;
+mod rule_origin;
 mod views;
 mod write;
 

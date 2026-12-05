@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   using `khive.forms/2` (#7239). Existing unscoped conjunctions and answer placement keep
   their behavior. Every binary serving that store must be upgraded before the first rule using
   these features is loaded.
+- Forms rules can retain learned provenance and bounded evidence without acquiring printed-rule
+  authority. `forms.check` lists them in `learned_rules` with `checked:false`; they never gate
+  lines or change consistency. Learned identities and evidence survive `khive.forms/2` replay,
+  and a version-1 marker cannot bypass the semantic guard (#7239).
 
 ### Changed
 

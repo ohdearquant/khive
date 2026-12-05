@@ -303,6 +303,11 @@ pub(crate) fn node_content_key<'a>(
             normalize(parent_field_name()?),
             normalize(name)
         ),
+        FORM_RULE if text("origin").as_deref() == Some("learned") => format!(
+            "{}/learned-rule:{}",
+            text("form_key")?,
+            normalize(&text("text").unwrap_or_else(|| name.to_owned()))
+        ),
         FORM_RULE => format!(
             "{}/rule:{}:{}",
             text("form_key")?,

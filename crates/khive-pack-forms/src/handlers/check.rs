@@ -13,7 +13,7 @@ use super::params::{self, Args};
 use super::premises;
 use super::read::{cite, form_name, names};
 use super::views::usage;
-use super::Ctx;
+use super::{rule_origin, Ctx};
 use crate::store::{
     invalid, is_general, is_stating, label, line_relation, pending_premises, prop, prop_text,
     quoted_names, scalar, strings, type_of, wordings, Graph,
@@ -696,7 +696,8 @@ fn premises_hold(graph: &Graph, rule: &Entity, given: &Given) -> bool {
 fn rule_gates(graph: &Graph, forms: &HashSet<Uuid>, given: &Given) -> HashMap<Uuid, bool> {
     let mut gates: HashMap<Uuid, bool> = HashMap::new();
     for rule in graph.of_type(FORM_RULE) {
-        if !graph.form_of(rule).is_some_and(|f| forms.contains(&f.id)) {
+        if rule_origin::learned(rule) || !graph.form_of(rule).is_some_and(|f| forms.contains(&f.id))
+        {
             continue;
         }
         let holds = pending_premises(rule).is_empty() && premises_hold(graph, rule, given);
@@ -1061,11 +1062,20 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     // Each node a rule of the set enables, and whether a rule enabling it holds.
     let gates = rule_gates(&graph, &in_set, &given);
     let mut unchecked = Vec::new();
+    let mut learned_rules = Vec::new();
     for rule in graph.of_type(FORM_RULE) {
         let Some(form) = graph.form_of(rule) else {
             continue;
         };
         if !in_set.contains(&form.id) {
+            continue;
+        }
+        if rule_origin::learned(rule) {
+            learned_rules.push(json!({
+                "id": rule.id.to_string(), "form": cite(form),
+                "text": prop_text(rule, "text").unwrap_or_else(|| rule.name.clone()),
+                "origin": "learned", "evidence": prop(rule, "evidence"), "checked": false,
+            }));
             continue;
         }
         let conclusions = graph.out(rule.id, EdgeRelation::Enables);
@@ -1407,6 +1417,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         "unplaced_answers": unplaced,
         "answers_not_asked": answers_not_asked,
         "rules_unchecked": unchecked,
+        "learned_rules": learned_rules,
         "constraints_unchecked": constraints_unchecked,
         "lines_not_asked": not_asked,
         "requiring": requiring,

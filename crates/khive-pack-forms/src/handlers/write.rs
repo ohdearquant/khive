@@ -15,7 +15,7 @@ use super::lines::{
 };
 use super::params::{self, Args};
 use super::views::{field_reply, nearest};
-use super::Ctx;
+use super::{rule_origin, Ctx};
 
 #[path = "write_item_selector.rs"]
 mod item_selectors;
@@ -1884,9 +1884,16 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         }
     }
 
+    let mut learned_names = HashSet::new();
     for rule in params::list(doc, "rules")? {
         let obj = params::entry(rule, "rule")?;
         let text = params::text(obj, "text")?;
+        let provenance = rule_origin::load(obj)?;
+        if provenance.get("origin").and_then(Value::as_str) == Some("learned")
+            && !learned_names.insert(normalize(&text))
+        {
+            return Err(invalid(format!("duplicate learned rule text: {text}")));
+        }
         let built = rule_premises::build(
             obj,
             &text,
@@ -1896,11 +1903,8 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             &declared,
             &mut warnings,
         )?;
-        let mut rule_properties = map([
-            ("text", json!(text)),
-            ("source_page", params::number(obj, "page")?),
-            ("form_key", json!(key)),
-        ]);
+        let mut rule_properties = map([("text", json!(text)), ("form_key", json!(key))]);
+        rule_properties.extend(provenance);
         if !built.pending.is_empty() {
             rule_properties.insert("premises_pending".to_owned(), json!(built.pending));
         }
@@ -2775,6 +2779,7 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     replay_necessity::check(doc)?;
     super::replay_premises::check(doc)?;
+    rule_origin::replay(doc)?;
     let nodes = params::list(doc, "nodes")?;
     let edges = params::list(doc, "edges")?;
     let log = params::list(doc, "log")?;

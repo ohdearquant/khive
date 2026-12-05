@@ -112,9 +112,11 @@ pub(super) fn build(
                     .get(&normalize(&field_name))
                     .cloned()
                     .unwrap_or(field_name);
-                warnings.push(format!(
-                    "rule {text:?} is not checked until {field:?} is decided"
-                ));
+                warnings.push(if obj.get("origin").and_then(Value::as_str) == Some("learned") {
+                    format!("learned rule {text:?} has unresolved wording {field:?} and remains advisory")
+                } else {
+                    format!("rule {text:?} is not checked until {field:?} is decided")
+                });
                 pending.push(pending_premise(&field, value_name.as_deref()));
                 Leaf {
                     target: None,
