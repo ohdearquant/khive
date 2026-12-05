@@ -30,6 +30,7 @@ impl Fixture {
         .unwrap();
         let token = runtime.authorize(Namespace::local()).unwrap();
         let mut builder = VerbRegistryBuilder::new();
+        builder.register(khive_pack_kg::KgPack::new(runtime.clone()));
         builder.register(CommPack::new(runtime.clone()));
         Self {
             runtime,
