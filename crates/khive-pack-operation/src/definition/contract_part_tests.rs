@@ -157,3 +157,103 @@ fn approver_shape_refuses_unknown_parts_before_missing_and_names_empty_parts() {
     assert_eq!(missing.code, "approver_part_missing");
     assert!(missing.message.contains("requirement:review"));
 }
+
+#[test]
+fn unordered_fact_step_and_predecessor_declarations_keep_every_part_digest() {
+    let (mut definition, mut step_types) = fixture();
+    definition.conditions[0].holds = serde_json::from_value(json!([
+        {"fact":{"field":"ready","present":true}},
+        {"fact":{"field":"parcel","slot":"observer","present":true}},
+        {"fact":{"field":"parcel","present":true}}
+    ]))
+    .unwrap();
+    definition.facts.as_mut().unwrap().reverse();
+    for name in ["stage", "review", "print", "gather"] {
+        let mut step = definition.steps[0].clone();
+        step.name = name.into();
+        step.step_type.id = name.into();
+        step.outcome = false;
+        definition.steps.push(step);
+        let mut body = step_types["issue"].clone();
+        body.id = name.into();
+        body.name = name.into();
+        step_types.insert(name.into(), body);
+    }
+    definition.steps[0].after = vec!["review".into(), "gather".into()];
+    definition.steps[0].derived_after = vec!["stage".into(), "print".into()];
+    let before = parts(&definition, &step_types);
+    for name in ["requirement:copy", "requirement:review"] {
+        assert_eq!(
+            before[name]["content"]["facts"],
+            json!([
+                {"field":"parcel","json_type":"string"},
+                {"field":"parcel","slot":"observer","json_type":"string"},
+                {"field":"ready","json_type":"boolean"}
+            ])
+        );
+    }
+    let steps = before["slot:office"]["content"]["steps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| step["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["gather", "issue", "print", "review", "stage"]
+    );
+    assert_eq!(steps[1]["after"], json!(["gather", "review"]));
+    assert_eq!(steps[1]["derived_after"], json!(["print", "stage"]));
+
+    for change in ["facts", "steps", "after", "derived_after"] {
+        let mut reordered = definition.clone();
+        match change {
+            "facts" => reordered.facts.as_mut().unwrap().reverse(),
+            "steps" => reordered.steps.reverse(),
+            "after" => reordered.steps[0].after.reverse(),
+            "derived_after" => reordered.steps[0].derived_after.reverse(),
+            _ => unreachable!(),
+        }
+        // Compare the complete part projection, including every digest and
+        // preimage, so sorting cannot discard a declaration or its contents.
+        assert_eq!(parts(&reordered, &step_types), before, "{change}");
+    }
+}
+
+#[test]
+fn rule_alternative_and_conjunction_order_remain_part_content() {
+    let (mut definition, step_types) = fixture();
+    definition.rules = serde_json::from_value(json!([
+        {"step":"issue","action":"activate","status":"active",
+         "when":[
+            [{"fact":{"field":"ready","present":true}},
+             {"fact":{"field":"parcel","present":true}}],
+            [{"condition":{"name":"has-parcel"}}]
+         ],
+         "unless":[
+            [{"fact":{"field":"ready","present":false}},
+             {"fact":{"field":"parcel","present":false}}],
+            [{"fact":{"field":"parcel","slot":"observer","present":false}}]
+         ]},
+        {"step":"issue","action":"skip","status":"active",
+         "when":[[{"fact":{"field":"ready","present":false}}]],"unless":[]}
+    ]))
+    .unwrap();
+    let before = parts(&definition, &step_types);
+    for change in ["rules", "when", "when_terms", "unless", "unless_terms"] {
+        let mut reordered = definition.clone();
+        match change {
+            "rules" => reordered.rules.swap(0, 1),
+            "when" => reordered.rules[0].when.reverse(),
+            "when_terms" => reordered.rules[0].when[0].reverse(),
+            "unless" => reordered.rules[0].unless.reverse(),
+            "unless_terms" => reordered.rules[0].unless[0].reverse(),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            changed_parts(&before, &parts(&reordered, &step_types)),
+            ["slot:office"],
+            "{change} must keep its semantic order"
+        );
+    }
+}

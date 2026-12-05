@@ -148,12 +148,14 @@ pub(crate) fn project(
                 _ => None,
             })
             .collect();
-        let declarations: Vec<_> = definition
+        let mut declarations: Vec<_> = definition
             .facts
             .iter()
             .flatten()
             .filter(|fact| fields.contains(&(fact.field.as_str(), fact.slot.as_deref())))
             .collect();
+        declarations
+            .sort_by(|left, right| (&left.field, &left.slot).cmp(&(&right.field, &right.slot)));
         let mut declared = value(requirement)?;
         declared
             .as_object_mut()
@@ -169,12 +171,16 @@ pub(crate) fn project(
             }),
         )?);
     }
+    // Declaration order carries no meaning for these names; rule and condition
+    // order below remains exactly as declared.
+    let mut ordered_steps: Vec<_> = definition.steps.iter().collect();
+    ordered_steps.sort_by(|left, right| left.name.cmp(&right.name));
     for slot in &definition.slots {
         if !performing.contains(slot.name.as_str()) {
             continue;
         }
         let mut steps = Vec::new();
-        for step in &definition.steps {
+        for step in &ordered_steps {
             let body = step_types
                 .get(&step.name)
                 .ok_or_else(|| invalid(format!("missing step {}", step.name)))?;
@@ -223,8 +229,12 @@ pub(crate) fn project(
                     }))
                 })
                 .collect::<Result<_, Refusal>>()?;
-            steps.push(json!({"name":step.name,"definition":content,"after":step.after,
-                "derived_after":step.derived_after,"rules":rules,"conditions":condition_bodies,"variants":variants}));
+            let mut after = step.after.clone();
+            after.sort();
+            let mut derived_after = step.derived_after.clone();
+            derived_after.sort();
+            steps.push(json!({"name":step.name,"definition":content,"after":after,
+                "derived_after":derived_after,"rules":rules,"conditions":condition_bodies,"variants":variants}));
         }
         // A21.2 enumerates this subset: required/defined_by and StepRef.supplies remain
         // visible in the full projection but are not independently added to this digest.
