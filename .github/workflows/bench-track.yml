@@ -75,7 +75,7 @@ jobs:
     # Pull requests from this repository's codex/ branches skip this job, and with it every
     # component job; the push of the merge train that carries them benchmarks their closure.
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') && github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The train step fetches a binary and ingests the workspace map; its own steps are bounded below it.
     timeout-minutes: 10
     permissions:
@@ -371,7 +371,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────
   e2e:
     name: E2E benches (pipeline + bench-1m synthetic)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # A train push runs the components only; the daily run carries the e2e suite.
     if: >-
       vars.BENCH_TRACK_DISABLED != 'true' && github.event_name != 'pull_request' &&

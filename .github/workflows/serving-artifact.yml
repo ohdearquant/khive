@@ -35,7 +35,7 @@ env:
 jobs:
   resolve:
     name: Resolve commit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.rev.outputs.sha }}
@@ -66,9 +66,9 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-26
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -110,7 +110,7 @@ jobs:
   prerelease:
     name: Attach to prerelease
     needs: [resolve, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
