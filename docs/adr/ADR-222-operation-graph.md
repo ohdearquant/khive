@@ -3889,3 +3889,75 @@ format, not the SQL schema.
   refused.
 - A type with no `facts.after` still gives the placeholder finding. Existing fact-before-step
   findings remain, and running the check leaves instance and graph data unchanged.
+
+## Amendment 21 (2026-12-05): what a contract part covers
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+Section 11 makes the requirements, the steps each slot performs and the outcome the parts of a
+contract, and matches approvals by part digest, so that a new version keeps the approvals of every
+part it does not change. It does not say what a part's digest is computed from, and that decides
+whether the promise holds: a digest that takes in the whole type, the parts before it, or the
+type's version changes with every new version and keeps no approval. A15.7 approves by these
+digests. This amendment says what each part is, what its digest covers, and how an approval is read
+when the roles allowed to approve change. `contract` part digests and `approve` (A15.12 step 5) are
+built to it.
+
+### A21.1 The parts
+
+A version has one part per requirement, named by the requirement's `name` (A3.2); one part per slot
+that performs at least one step, named by the slot; and one part named `outcome`. This replaces
+section 11's single requirements part, so one approval covers one requirement and a change to one
+requirement asks again for that requirement alone. The roles that may approve a part, in the type
+and in a version 1 proposal's `approvers` (A15.6), are declared per part under these names.
+
+### A21.2 What a part's digest covers
+
+A part's digest is the digest of the canonical form of that part's own content:
+
+- a requirement part: the requirement as declared (`level`, `resolved_by`, `per`, `holds`,
+  `max_age`), with the slots, steps, checks and fields its terms read named, and the bodies of the
+  named conditions they read (A5.1);
+- a slot part: the slot (its role, qualifier, kind, whether it repeats, and its `issuer_classes`),
+  and each step it performs: the step's name, the compiled content of its step type with the step
+  type's own id, version and pin digest left out, its `after` and the edges A2.3 derives for it as
+  the names of the steps they point to, the rules that skip, activate, hold or require it with the
+  bodies of the named conditions they read, and the names of the variants that name it;
+- the outcome part: the outcome as the type states it, with the steps and status words it reads
+  named.
+
+A part's digest never holds the content of another part (a step before it is in it by name only),
+the type's id or version, the roles that may approve it (A21.3), sources (section 8), or anything
+else of the type. A new version that changes nothing a part covers keeps that part's digest and its
+approvals, so a version-only republish keeps every approval and a change elsewhere in the type asks
+again for no part it does not touch. Renaming a step changes every part that names it. Section 11's
+digest of the whole is unchanged.
+
+### A21.3 Approving roles are read at the read
+
+The roles allowed to approve a part are not in its digest. `approve` still refuses an actor whose
+role the version does not allow for the part (A15.7). Whether a stored approval counts is read
+against the version being read: an approval row matching a part's digest counts only when that
+version allows the row's role for that part. A new version that changes only who may approve keeps
+every part digest, and of the approvals that match, those whose role it still allows count and the
+others do not. `contract` gives, per part, its digest, `approvals` (the rows matching the digest
+whose role the version allows) and `approvals_not_allowed` (the rows matching the digest whose role
+it does not, each with actor, role and the version approved). A version is approved when every
+part's `approvals` is non-empty. For a proposed version 1 the allowed roles are the proposal's
+`approvers`.
+
+### A21.4 Acceptance
+
+- A version has one part per requirement, one per slot that performs a step, and `outcome`; a slot
+  that performs no step has no part.
+- A new version that changes one requirement's `holds` changes that part's digest alone; every other
+  part keeps its digest and its approvals.
+- A version-only republish keeps every part digest. A step type republished with the same content
+  keeps the slot part's digest; one whose `produces` changes changes it, and where A2.3 then derives
+  a new edge, the slot part of the step the edge is derived for.
+- Changing the step type of a step changes its own slot part and not the part of a step after it,
+  unless a derived edge of that later step changes.
+- A named condition whose body changes changes every part that reads it.
+- A new version that changes only the approving roles keeps every digest: an approval by a role no
+  longer allowed is listed under `approvals_not_allowed`, the part reads unapproved when no other
+  approval counts, and `approve` refuses that role for the new version.
