@@ -25,9 +25,13 @@ use khive_runtime::{
     entity_fts_document, note_fts_document, secret_gate, EntityCandidateAdmission,
     EntityCandidateContext, EntityCandidateMutation, EntityCandidateOrigin,
     EntityCandidatePrepared, GateRef, IngestAuditStore, InterceptedDispatchResult, KhiveRuntime,
-    Namespace, NamespaceToken, PackRegistry, RuntimeError, VerbRegistry,
+    Namespace, NamespaceToken, NoteCandidateAdmission, NoteCandidateMutation,
+    NoteCandidatePrepared, PackRegistry, RuntimeError, VerbRegistry,
 };
-use khive_storage::{Entity, Note, NoteStore, SubstrateKind};
+use khive_storage::{Entity, Note, SubstrateKind};
+
+mod note_admission;
+use note_admission::prepare_ingest_note;
 
 /// Upper bound on how long the real ingest path waits for the pool's writer
 /// task to exit after the last write returned. Generous relative to any
@@ -242,10 +246,8 @@ where
     )
     .with_context(|| format!("{} failed validation", args.findings.display()))?;
 
-    // Prepare entity admission before opening a database, retaining each
-    // candidate's immutable manifest snapshot through its eventual write.
-    // Notes retain their ordinary blocking scanner on this direct path.
-    let entity_candidates = preflight_secret_gate(&batch)?;
+    // Retain every candidate's immutable admission snapshot before opening a database.
+    let candidates = preflight_secret_gate(&batch)?;
 
     if args.dry_run {
         return dry_run_report(cfg.db_path.as_deref(), &batch).await;
@@ -292,7 +294,7 @@ where
         let entities = runtime
             .entities(&token)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        for (entity, prepared) in batch.entities.iter().zip(entity_candidates) {
+        for (entity, prepared) in batch.entities.iter().zip(candidates.entities) {
             let existing = entities
                 .get_entity_including_deleted(entity.id)
                 .await
@@ -371,7 +373,7 @@ where
         }
 
         let notes = runtime.notes(&token).map_err(|e| anyhow::anyhow!("{e}"))?;
-        for note in &batch.notes {
+        for (note, prepared) in batch.notes.iter().zip(candidates.notes) {
             let existing = notes
                 .get_note_including_deleted(note.id)
                 .await
@@ -380,16 +382,25 @@ where
                 report.notes_skipped_existing += 1;
                 continue;
             }
+            let finalized = match persist_ingest_note(&runtime, &token, prepared).await? {
+                NoteCandidateAdmission::Conflict => {
+                    report.notes_skipped_existing += 1;
+                    continue;
+                }
+                NoteCandidateAdmission::Committed(_) => true,
+                NoteCandidateAdmission::Legacy(_) => false,
+            };
             report.notes_created += 1;
-            persist_ingest_note(notes.as_ref(), note).await?;
 
-            if let Ok(fts) = runtime.text_for_notes(&token) {
-                if let Err(e) = fts.upsert_document(note_fts_document(note)).await {
-                    tracing::warn!(
-                        note_id = %note.id,
-                        error = %e,
-                        "code-ingest: note FTS indexing failed (non-fatal)"
-                    );
+            if !finalized {
+                if let Ok(fts) = runtime.text_for_notes(&token) {
+                    if let Err(e) = fts.upsert_document(note_fts_document(note)).await {
+                        tracing::warn!(
+                            note_id = %note.id,
+                            error = %e,
+                            "code-ingest: note FTS indexing failed (non-fatal)"
+                        );
+                    }
                 }
             }
             for model_name in &embedding_model_names {
@@ -517,13 +528,26 @@ async fn persist_ingest_entity(
     Ok(admission)
 }
 
-async fn persist_ingest_note(store: &dyn NoteStore, note: &Note) -> Result<()> {
-    secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    store
-        .upsert_note(note.clone())
+async fn persist_ingest_note(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    prepared: NoteCandidatePrepared,
+) -> Result<NoteCandidateAdmission> {
+    let admission = runtime
+        .try_commit_manifest_note_candidate(token, prepared, NoteCandidateMutation::CreateIfAbsent)
         .await
-        .map_err(|e| anyhow::anyhow!("{e}"))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if let NoteCandidateAdmission::Legacy(note) = &admission {
+        secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        runtime
+            .notes(token)
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .upsert_note(note.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    Ok(admission)
 }
 
 /// Take the pool's writer-task JoinHandle for the drain, warning loudly when
@@ -624,25 +648,23 @@ fn prepare_ingest_entity(entity: &Entity, record: &str) -> Result<EntityCandidat
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+#[derive(Debug)]
+struct IngestCandidates {
+    entities: Vec<EntityCandidatePrepared>,
+    notes: Vec<NoteCandidatePrepared>,
+}
+
 /// Validate the complete batch before any storage construction or write.
-fn preflight_secret_gate(batch: &CodeIngestBatch) -> Result<Vec<EntityCandidatePrepared>> {
-    let mut prepared = Vec::with_capacity(batch.entities.len());
+fn preflight_secret_gate(batch: &CodeIngestBatch) -> Result<IngestCandidates> {
+    let mut entities = Vec::with_capacity(batch.entities.len());
     for (index, entity) in batch.entities.iter().enumerate() {
-        prepared.push(prepare_ingest_entity(entity, &format!("entity[{index}]"))?);
+        entities.push(prepare_ingest_entity(entity, &format!("entity[{index}]"))?);
     }
+    let mut notes = Vec::with_capacity(batch.notes.len());
     for (index, note) in batch.notes.iter().enumerate() {
-        let record = format!("note[{index}]");
-        secret_gate::check_note_fields_at(
-            &note.content,
-            note.name.as_deref(),
-            note.properties.as_ref(),
-            &record,
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        notes.push(prepare_ingest_note(note, &format!("note[{index}]"))?);
     }
-    Ok(prepared)
+    Ok(IngestCandidates { entities, notes })
 }
 
 /// Report what `code_ingest_batch` would create/skip without writing
@@ -818,6 +840,10 @@ mod entity_admission_tests;
 #[cfg(test)]
 #[path = "code_ingest/note_fields_tests.rs"]
 mod note_fields_tests;
+
+#[cfg(test)]
+#[path = "code_ingest/note_admission_tests.rs"]
+mod note_admission_tests;
 
 #[cfg(test)]
 #[path = "code_ingest/dry_run_collision_tests.rs"]
@@ -1593,9 +1619,32 @@ mod tests {
         assert_eq!(first.notes_skipped_existing, 0);
         assert_eq!(first.edges_skipped_existing, 0);
 
-        let second = code_ingest_batch(base_args(findings, db))
+        let note_id = mapped_batch(&findings).notes[0].id;
+        let stored = {
+            let backend = StorageBackend::sqlite_for_test(&db).unwrap();
+            backend
+                .notes()
+                .unwrap()
+                .get_note(note_id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert!(stored.key.is_none(), "finding identity is not an A6 key");
+        assert!(stored
+            .properties
+            .as_ref()
+            .unwrap()
+            .get("khive:secret_gate")
+            .is_none());
+        let second = code_ingest_batch(base_args(findings, db.clone()))
             .await
             .expect("re-ingesting the same sweep must succeed");
+        let backend = StorageBackend::sqlite_for_test(&db).unwrap();
+        assert_eq!(
+            backend.notes().unwrap().get_note(note_id).await.unwrap(),
+            Some(stored)
+        );
         assert_eq!(
             second.notes_created, 0,
             "content-derived ids must make a re-ingest a no-op, not a duplicate write"
@@ -2123,9 +2172,8 @@ mod tests {
             .as_object_mut()
             .expect("note properties object");
         note_properties.insert("khive:secret_gate".into(), serde_json::json!("forged"));
-        let note_error = persist_ingest_note(notes.as_ref(), &note)
-            .await
-            .expect_err("the note writer must reject the reserved key");
+        let note_error = prepare_ingest_note(&note, "note")
+            .expect_err("the note writer's preparation must reject the reserved key");
         assert!(note_error.to_string().contains("khive:secret_gate"));
         assert!(notes.get_note(note.id).await.unwrap().is_none());
         note.properties
@@ -2134,9 +2182,13 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("khive:secret_gate");
-        persist_ingest_note(notes.as_ref(), &note)
-            .await
-            .expect("the ordinary note candidate must persist");
+        persist_ingest_note(
+            &runtime,
+            &token,
+            prepare_ingest_note(&note, "note").unwrap(),
+        )
+        .await
+        .expect("the ordinary note candidate must persist");
         assert!(notes.get_note(note.id).await.unwrap().is_some());
     }
 

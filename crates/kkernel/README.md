@@ -72,6 +72,15 @@ owned by that attempt, reporting any cleanup failure alongside the original erro
 incumbent temporary is never removed. Callers must serialize exports sharing the same names;
 newly created ancestor directories are not recursively synced.
 
+### Finding-note ingestion
+
+`kkernel code-ingest` prepares finding notes before opening the database and carries
+that admission snapshot into the Runtime writer. Findings keep their deterministic,
+keyless IDs; existing live or deleted IDs are skipped. A manifest-admitted note commits
+its row, FTS entry, stamp and audit together. Ordinary clean notes retain the existing
+storage path, while embeddings and annotation edges remain separate ingestion effects.
+Whole-batch preflight, indexed field refusals and dry-run behavior are preserved.
+
 ### Updating a remote commit
 
 `kkernel kg update origin --ref v2 --repo .` resolves a remote Git ref to its full

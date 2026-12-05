@@ -33,5 +33,41 @@ fn ingest_preflight_scans_note_fields_before_reserved_key_with_indexed_location(
         "{error}"
     );
     batch.notes[1].properties = Some(json!({"nested": [null, true, 7, "docs/guide.md"]}));
-    assert!(preflight_secret_gate(&batch).unwrap().is_empty());
+    let prepared = preflight_secret_gate(&batch).unwrap();
+    assert!(prepared.entities.is_empty());
+    assert_eq!(prepared.notes.len(), 2);
+}
+
+#[test]
+fn admitted_note_preflight_keeps_exact_indexed_field_diagnostics() {
+    let secret = "AKIAFAKEKEY1234567890";
+    for reserved in [None, Some("khive:secret_gate"), Some("khive:web_receipt")] {
+        let mut properties = json!({"nested": [null, {"value": secret}]});
+        if let Some(key) = reserved {
+            properties[key] = json!(true);
+        }
+        let mut note = Note::new("local", "finding", secret)
+            .with_name(secret)
+            .with_properties(properties);
+        for field in ["content", "name", "properties"] {
+            let expected = khive_runtime::secret_gate::check_note_fields_at(
+                &note.content,
+                note.name.as_deref(),
+                note.properties.as_ref(),
+                "note[7]",
+            )
+            .unwrap_err()
+            .to_string();
+            let actual = super::prepare_ingest_note(&note, "note[7]")
+                .unwrap_err()
+                .to_string();
+            assert_eq!(actual, expected);
+            assert!(actual.contains(&format!("note[7].{field}")), "{actual}");
+            match field {
+                "content" => note.content = "ordinary evidence".into(),
+                "name" => note.name = None,
+                _ => {}
+            }
+        }
+    }
 }
