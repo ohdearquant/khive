@@ -48,11 +48,12 @@ fn evidence(args: &Args) -> Result<Vec<String>, RuntimeError> {
 /// The provenance properties only; the caller supplies text and owning form.
 pub(super) fn load(args: &Args) -> Result<Map<String, Value>, RuntimeError> {
     let kind = origin(args)?;
-    let mut properties = Map::from_iter([("origin".to_owned(), json!(kind))]);
+    let mut properties = Map::new();
     if kind == "learned" {
         if args.contains_key("page") {
             return Err(invalid("a learned rule must omit page"));
         }
+        properties.insert("origin".to_owned(), json!(kind));
         properties.insert("evidence".to_owned(), json!(evidence(args)?));
     } else {
         if args.contains_key("evidence") {
