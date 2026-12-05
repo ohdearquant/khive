@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `forms.same` with `new_field` now logs its decision on the new field, as its description says
   and as binding to an existing field already did. Before, it wrote no decision note, so the
   export's `log` had no entry for it.
+### Changed
+
+- Operation frontier places and partial places use only each form's current revision, selected
+  by stored creation time with revision-string tie-breaking. Removing a stating line can remove
+  its place without falling back to older revisions. `form_revisions` includes a current revision
+  consulted even when it dropped the line; `as_of` and `basis` still select operation history,
+  not historical Forms revisions. Explicit historical form reads remain available.
 
 ## [0.26.0] - 2026-12-04
 
