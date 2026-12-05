@@ -811,7 +811,7 @@ async fn routed_replay_repairs_only_an_original_in_the_shared_canonical_store() 
         let original = if published {
             fixture.original().await
         } else {
-            ContentRef::from_hex(&"e".repeat(64)).unwrap()
+            ContentRef::from_hex("e".repeat(64)).unwrap()
         };
         // A legacy retained reference whose owner is absent exercises the repair
         // branch without deleting a live owner or changing the replay identity.
@@ -845,9 +845,14 @@ async fn routed_replay_repairs_only_an_original_in_the_shared_canonical_store() 
             fixture.assert_bytes(&original).await;
             assert_eq!(fixture.owner_count().await, 1);
         } else {
+            // Ordinary external-id retries validate publication before the note
+            // insert can report a duplicate and enter the repair helper.
             assert!(
                 matches!(result, Err(RuntimeError::InvalidInput(ref message))
-                if message == "ingest: duplicate quarantine original is not published")
+                if message == &format!(
+                    "trusted ingest attachment refers to an unpublished blob: {original}"
+                )),
+                "unpublished original must refuse without repair: {result:?}"
             );
             assert!(fixture.owner(id).await.is_none());
             assert_eq!(fixture.owner_count().await, 0);
