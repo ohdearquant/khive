@@ -509,6 +509,32 @@ pub fn resolve_runtime_config(inputs: RuntimeConfigInputs<'_>) -> anyhow::Result
     Ok(config)
 }
 
+/// Resolve serving configuration, applying `embed.auto_embed` after engine validation.
+/// Explicit maintenance callers retain [`resolve_runtime_config`] so reindex can run.
+pub fn resolve_serving_runtime_config(
+    inputs: RuntimeConfigInputs<'_>,
+) -> anyhow::Result<RuntimeConfig> {
+    let (config, _) = resolve_serving_runtime_config_with_db_anchor(inputs)?;
+    Ok(config)
+}
+
+/// Resolve serving configuration while retaining its original database anchor.
+pub fn resolve_serving_runtime_config_with_db_anchor(
+    inputs: RuntimeConfigInputs<'_>,
+) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>)> {
+    let (mut config, db_anchor, ownership) =
+        resolve_serving_runtime_config_with_actor_ownership(inputs)?;
+    ownership.finalize(&mut config);
+    Ok((config, db_anchor))
+}
+
+/// Resolve serving configuration before final caller ownership is applied.
+pub fn resolve_serving_runtime_config_with_actor_ownership(
+    inputs: RuntimeConfigInputs<'_>,
+) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>, ConfiguredActorOwnership)> {
+    resolve_runtime_config_inner(inputs, true)
+}
+
 /// Ownership declared by the selected configuration, before actor overrides.
 #[must_use = "finalize configured ownership after selecting the final actor"]
 pub struct ConfiguredActorOwnership {
@@ -543,6 +569,13 @@ pub fn resolve_runtime_config_with_db_anchor(
 /// after any remaining actor override and expectation checks.
 pub fn resolve_runtime_config_with_actor_ownership(
     inputs: RuntimeConfigInputs<'_>,
+) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>, ConfiguredActorOwnership)> {
+    resolve_runtime_config_inner(inputs, false)
+}
+
+fn resolve_runtime_config_inner(
+    inputs: RuntimeConfigInputs<'_>,
+    serving: bool,
 ) -> anyhow::Result<(RuntimeConfig, Option<PathBuf>, ConfiguredActorOwnership)> {
     let db_anchor = khive_runtime::resolve_db_anchor(inputs.db);
     let db_path = db_anchor.clone();
@@ -590,6 +623,7 @@ pub fn resolve_runtime_config_with_actor_ownership(
             db_path_for_config.as_deref(),
             packs_overridden,
             inputs.db == Some(":memory:"),
+            serving,
         )?
     } else {
         let base_config = RuntimeConfig {
@@ -607,6 +641,7 @@ pub fn resolve_runtime_config_with_actor_ownership(
             db_path_for_config.as_deref(),
             packs_overridden,
             inputs.db == Some(":memory:"),
+            serving,
         )?
     };
 
@@ -804,6 +839,7 @@ fn resolve_config(
     db_path: Option<&std::path::Path>,
     packs_overridden: bool,
     force_memory: bool,
+    serving: bool,
 ) -> anyhow::Result<RuntimeConfig> {
     match gate_boot_disclosure::load(config_path, db_path)? {
         Some(khive_cfg) => {
@@ -820,8 +856,11 @@ fn resolve_config(
             }
 
             let mut resolved = runtime_config_from_khive_config(&khive_cfg, base);
-            emit_embed_compatibility_warning(&khive_cfg, &resolved);
+            emit_embed_compatibility_warning(&khive_cfg, &resolved, serving);
             resolve_runtime_wal_ceiling(&mut resolved, &khive_cfg.backends, force_memory)?;
+            if serving && !khive_cfg.embed.auto_embed {
+                resolved.disable_embedding_models();
+            }
             Ok(resolved)
         }
         None => {
@@ -919,12 +958,13 @@ fn resolve_actor_from_config(
     db_path: Option<&std::path::Path>,
     packs_overridden: bool,
     force_memory: bool,
+    serving: bool,
 ) -> anyhow::Result<RuntimeConfig> {
     match gate_boot_disclosure::load(config_path, db_path)? {
         Some(khive_cfg) => {
             let base = apply_config_pack_selection(&khive_cfg, base, packs_overridden);
             let mut resolved = runtime_config_from_khive_config(&khive_cfg, base);
-            emit_embed_compatibility_warning(&khive_cfg, &resolved);
+            emit_embed_compatibility_warning(&khive_cfg, &resolved, serving);
             resolve_runtime_wal_ceiling(&mut resolved, &khive_cfg.backends, force_memory)?;
             resolved.disable_embedding_models();
             Ok(resolved)
@@ -939,9 +979,14 @@ fn resolve_actor_from_config(
     }
 }
 
-fn emit_embed_compatibility_warning(config: &KhiveConfig, resolved: &RuntimeConfig) {
+fn emit_embed_compatibility_warning(config: &KhiveConfig, resolved: &RuntimeConfig, serving: bool) {
     let engines = resolved.configured_engines();
-    let reasons = config.embed.compatibility_reasons(engines.first());
+    let mut declarations = config.embed.clone();
+    if serving {
+        // This host applies auto_embed; remaining compatibility diagnostics still apply.
+        declarations.auto_embed = true;
+    }
+    let reasons = declarations.compatibility_reasons(engines.first());
     if !reasons.is_empty() {
         tracing::warn!(
             target: "khive.config.embed",

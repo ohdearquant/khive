@@ -332,6 +332,8 @@ fn same_diagnostic_database(a: &OpenedDiagnosticBackend, b: &OpenedDiagnosticBac
 /// for each storage capability, plus a lazily-loaded embedder.
 #[derive(Clone)]
 pub struct KhiveRuntime {
+    pub(crate) neighbor_cursor_domain: uuid::Uuid,
+    core_neighbor_cursor_domain: Option<uuid::Uuid>,
     pub(crate) visibility_receipts: Arc<crate::visibility_receipts::ReceiptCapability>,
     pub(crate) visibility_cutover: Arc<crate::visibility_receipts::ReceiptCutover>,
     core_visibility_cutover: Arc<crate::visibility_receipts::ReceiptCutover>,
@@ -935,6 +937,8 @@ impl KhiveRuntime {
             cutover_validated,
         ));
         Self {
+            neighbor_cursor_domain: uuid::Uuid::new_v4(),
+            core_neighbor_cursor_domain: None,
             visibility_receipts,
             core_visibility_cutover: visibility_cutover.clone(),
             visibility_cutover,
@@ -992,6 +996,13 @@ impl KhiveRuntime {
             "with_core_backend must not be called on the main runtime"
         );
         core.pool().main_pool_generation();
+        if !self
+            .core_backend
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &core))
+        {
+            self.core_neighbor_cursor_domain = Some(uuid::Uuid::new_v4());
+        }
         if !self
             .core_config_lock_ledger
             .as_ref()
@@ -1131,6 +1142,10 @@ impl KhiveRuntime {
                     ),
                 };
                 KhiveRuntime {
+                    neighbor_cursor_domain: self
+                        .core_neighbor_cursor_domain
+                        .expect("core binding has a cursor domain"),
+                    core_neighbor_cursor_domain: None,
                     visibility_receipts: self.visibility_receipts.clone(),
                     visibility_cutover: self.core_visibility_cutover.clone(),
                     core_visibility_cutover: self.core_visibility_cutover.clone(),
@@ -1504,6 +1519,16 @@ impl KhiveRuntime {
         ))
     }
 
+    /// Acquire the same policy-enforcing note store without running cold schema
+    /// initialization or legacy sequence repair on an async worker. Readiness is
+    /// complete before this returns, including for callers that next use SQL.
+    /// The synchronous [`Self::notes`] accessor retains its eager behavior.
+    pub async fn notes_async(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn NoteStore>> {
+        Ok(crate::note_store_guard::PolicyEnforcingNoteStore::wrap(
+            self.raw_notes_async(token).await?,
+        ))
+    }
+
     /// Get the unwrapped, policy-free NoteStore scoped to the token's namespace.
     ///
     /// Bypasses `note_store_guard::PolicyEnforcingNoteStore`. Callers
@@ -1517,6 +1542,19 @@ impl KhiveRuntime {
         Ok(self
             .backend
             .notes_for_namespace(token.namespace().as_str())?)
+    }
+
+    pub(crate) async fn raw_notes_async(
+        &self,
+        token: &NamespaceToken,
+    ) -> RuntimeResult<Arc<dyn NoteStore>> {
+        // Every note read awaits this accessor. Keep its initialization future on
+        // the heap so callers' futures stay small enough for default thread stacks.
+        Ok(Box::pin(
+            self.backend
+                .notes_for_namespace_async(token.namespace().as_str()),
+        )
+        .await?)
     }
 
     /// Return the role-keyed attachment substrate on the canonical main backend.

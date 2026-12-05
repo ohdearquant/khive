@@ -296,3 +296,35 @@ async fn resolved_window_screens_remote_destinations_and_preserves_namespace_and
         "namespace widening refuses before storage"
     );
 }
+
+#[tokio::test]
+async fn zero_limit_scan_refuses_instead_of_reporting_exhaustion() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime(&dir, "main");
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let anchor = entity(&runtime, 1, "local").await;
+    let target = entity(&runtime, 2, "local").await;
+    edge(&runtime, anchor.id, target.id, "local").await;
+    let mut zero = options(Some(Namespace::local()), None);
+    zero.query.limit = Some(0);
+    let before = reads(&runtime);
+    let error = runtime
+        .neighbors_for_resolved_kg_window(&token, anchor.id, zero, true)
+        .await
+        .err()
+        .expect("zero scan limit must refuse");
+    assert!(
+        matches!(error, RuntimeError::InvalidInput(ref message)
+        if message == "neighbor scan limit must be positive"),
+        "{error:?}"
+    );
+    assert_eq!(reads(&runtime), before);
+    let mut positive = options(Some(Namespace::local()), None);
+    positive.query.limit = Some(1);
+    let window = runtime
+        .neighbors_for_resolved_kg_window(&token, anchor.id, positive, true)
+        .await
+        .unwrap();
+    assert_eq!(window.scanned, 1);
+    assert_eq!(window.hits[0].node_id, target.id);
+}
