@@ -23,6 +23,21 @@ const DATABASE: &str = "KHIVE_NOTES_REPAIR_DATABASE";
 const STARTUP: Duration = Duration::from_secs(10);
 const RESPONSIVE: Duration = Duration::from_secs(2);
 
+struct DaemonEnvironment;
+
+impl Drop for DaemonEnvironment {
+    fn drop(&mut self) {
+        for name in [
+            "KHIVE_SOCKET",
+            "KHIVE_PID",
+            "KHIVE_LOCK",
+            "KHIVE_REQUEST_READ_TIMEOUT_SECS",
+        ] {
+            std::env::remove_var(name);
+        }
+    }
+}
+
 struct DaemonChild(Child);
 
 impl Drop for DaemonChild {
@@ -120,6 +135,7 @@ async fn separate_daemon_serves_reads_and_timers_during_cold_notes_repair() {
     std::env::set_var("KHIVE_PID", dir.path().join("p"));
     std::env::set_var("KHIVE_LOCK", dir.path().join("l"));
     std::env::set_var("KHIVE_REQUEST_READ_TIMEOUT_SECS", "2");
+    let environment = DaemonEnvironment;
     let mut child = DaemonChild(
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -226,6 +242,16 @@ async fn separate_daemon_serves_reads_and_timers_during_cold_notes_repair() {
     );
     blocker.execute_batch("ROLLBACK").unwrap();
     writer.write_all(b"released\n").await.unwrap();
+    let before_read = control_message(&mut reader, STARTUP).await;
+    assert_eq!(
+        before_read["phase"], "repair_before_notes_read",
+        "{before_read}"
+    );
+    assert_eq!(
+        before_read["repair_runs"], 1,
+        "the held-lock create must repair before the helper's notes_async: {before_read}"
+    );
+    eprintln!("NOTES_REPAIR_CREATE_PROVED runs=1");
     let completed = control_message(&mut reader, STARTUP).await;
     assert_eq!(completed["phase"], "repaired", "{completed}");
     assert_eq!(completed["repair_runs"], 1);
@@ -245,7 +271,7 @@ async fn separate_daemon_serves_reads_and_timers_during_cold_notes_repair() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    std::env::remove_var("KHIVE_REQUEST_READ_TIMEOUT_SECS");
+    drop(environment);
     super::test_harness::clear_daemon_env();
     reset_fallback_counters();
 }
@@ -326,7 +352,7 @@ async fn notes_repair_daemon_child() {
             writer.write_all(&bytes).await.unwrap();
         }
     });
-    let entered = Arc::new(tokio::sync::Notify::new());
+    let (entered, mut entry_times) = tokio::sync::mpsc::unbounded_channel::<Instant>();
     let once = Arc::new(AtomicBool::new(false));
     {
         let messages = messages.clone();
@@ -344,8 +370,9 @@ async fn notes_repair_daemon_child() {
                         }
                     ) && !once.swap(true, Ordering::AcqRel)
                     {
+                        let started = Instant::now();
                         messages.send(json!({"phase":"repair_entered"})).unwrap();
-                        entered.notify_one();
+                        entered.send(started).unwrap();
                     }
                     Authorization::Allow
                 }))
@@ -354,8 +381,10 @@ async fn notes_repair_daemon_child() {
     }
     let timer_messages = messages.clone();
     let timer = tokio::spawn(async move {
-        entered.notified().await;
-        let started = Instant::now();
+        let started = entry_times
+            .recv()
+            .await
+            .expect("authorizer entry timestamp");
         tokio::time::sleep(Duration::from_millis(20)).await;
         timer_messages.send(json!({"phase":"timer_after_repair", "elapsed_ms":started.elapsed().as_millis() as u64})).unwrap();
     });
@@ -390,6 +419,15 @@ async fn notes_repair_daemon_child() {
         .unwrap()
         .unwrap();
     assert_eq!(released.as_deref(), Some("released"));
+    // Lock release can precede the admitted worker's completion. Observe only
+    // its counter here; calling notes_async would repair the test's own evidence.
+    let _ = tokio::time::timeout(RESPONSIVE, async {
+        while backend.notes_seq_repair_run_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    messages.send(json!({"phase":"repair_before_notes_read", "repair_runs":backend.notes_seq_repair_run_count()})).unwrap();
     let notes = tokio::time::timeout(STARTUP, runtime.notes_async(&token))
         .await
         .unwrap()
