@@ -77,6 +77,13 @@ single-column `create_entity_with_content_ref` seam is removed. Packs assigned
 to a secondary database must call `runtime.core().attachments()` because only
 the canonical main database participates in blob GC liveness.
 
+For an already resolved KG origin, a pack can use
+`VerbRegistry::neighbors_for_resolved_kg_read_with_entity_kinds` to obtain a window
+whose destinations have also been screened on the other configured backends. The
+caller verifies the origin and its record-kind scope first; the registry retains
+the original token and does not repeat that lookup for every namespace or page
+window. The returned scan count includes rows dropped by the destination screen.
+
 Packs are composed through the builder, not `KhiveRuntime` directly:
 
 ```rust
@@ -152,3 +159,20 @@ and the authorization gate
 ## License
 
 Apache-2.0.
+
+## Shared embedding models
+
+Hosts can [share model instances between stores](docs/api/shared-embedding-models.md)
+without sharing vector rows or named-vector caches. Fresh construction validates
+the destination configuration and index bindings before reusing the source's
+provider registry.
+
+## Direct atomic write failures
+
+Stream-batch append and keyed-write plan failures, and note restores that check a
+stored supersedes reference, report the failed statement label without its
+storage error text. After the transaction owner confirms rollback, one warning
+retains the storage cause and failed member index. Expected sequence, version,
+fence and namespace refusals keep their existing replies and do not produce
+these storage-failure warnings. The ordinary atomic runner retains its existing
+logging; direct ledger writes and other typed storage-error paths are unchanged.
