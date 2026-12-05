@@ -652,10 +652,22 @@ async fn filter_stale(
         .prepared_document_fingerprints(model_name, &texts)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let ids: Vec<_> = staged.iter().map(|(id, _)| *id).collect();
+    let batch = match vectors.provenance_batch(&ids).await {
+        Ok(found) => Some(found),
+        // Preserve the old per-record fallback, including backends whose point
+        // support varies by ID. Never turn a hard batch error into unknown data.
+        Err(StorageError::Unsupported { .. }) => None,
+        Err(error) => return Err(anyhow::anyhow!("{error}")),
+    };
     let mut stale = HashSet::new();
     let mut counts = StaleSelectionReport::default();
     for (index, (id, _)) in staged.iter().enumerate() {
-        let provenance = match vectors.provenance(*id).await {
+        let result = match &batch {
+            Some(found) => Ok(found.get(id).cloned()),
+            None => vectors.provenance(*id).await,
+        };
+        let provenance = match result {
             Ok(provenance) => provenance,
             Err(StorageError::Unsupported { .. }) => {
                 counts.unknown += 1;

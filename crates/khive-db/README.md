@@ -209,6 +209,14 @@ alphanumeric/underscore. Tables predating the `field`/`embedding_model` columns
 (pre-v0.2.8) are rejected with an explicit error rather than silently dropped —
 vector data is a cache, so callers re-embed after recreating the table.
 
+`VectorStore::provenance_batch(ids)` reads unique subjects in the handle's existing
+model-table and namespace scope. It acquires one reader, probes for the provenance
+sidecar once, and reuses the same indexed point statement and digest validation as
+`provenance(id)`. Missing vectors are omitted; present vectors can retain unknown
+fingerprints. An empty batch needs no reader. Read and decode errors fail the
+batch without returning a partial map. The batch shares reader admission but does
+not promise a new cross-record snapshot.
+
 ## Where this sits
 
 `khive-db` implements the `khive-storage` capability traits
