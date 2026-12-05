@@ -46,6 +46,8 @@ include!("dev_loop_tests/receipt_paging_tests.rs");
 
 include!("dev_loop_tests/checkout_and_diff_tests.rs");
 
+include!("dev_loop_tests/inline_diff_tests.rs");
+
 include!("dev_loop_tests/recovery_tests.rs");
 
 include!("dev_loop_tests/status_tests.rs");

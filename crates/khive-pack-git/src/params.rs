@@ -195,6 +195,7 @@ arguments!(Diff {
     input_kind,
     base,
     head,
+    inline,
     session_id
 });
 arguments!(Reconcile { receipt });
