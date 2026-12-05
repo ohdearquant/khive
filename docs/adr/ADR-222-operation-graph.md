@@ -3680,7 +3680,7 @@ frontier selects that variant once the common step's act is recorded.
 
 ## Amendment 17 (2026-12-04): a recorded choice outside the form's values
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-04. It does not change the status of the base ADR.
 
 `operation.check` reports when an effective fact answers a choice field with a value the field
 does not list. This is a check of recorded data. It changes neither which facts `record` accepts
@@ -3746,7 +3746,7 @@ The absence of a `fact_before_step` check does not disable this check.
 `fact_before_step` keeps its existing findings and citations; the frontier does not read either
 kind of finding (A7.4). No instance record or graph node is written by the check.
 
-Draft #6894 row 16 covers these arms; its allocation is subject to acceptance:
+#6894 row 16 covers these arms:
 
 - A choice field printed by a checked form has a bad effective scalar fact: one finding with
   the canonical field, the exact fact citation, null position, allowed names and line citations.
@@ -3769,7 +3769,7 @@ Draft #6894 row 16 covers these arms; its allocation is subject to acceptance:
 
 ## Amendment 18 (2026-12-04): a fact recorded as a placeholder
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-04. It does not change the status of the base ADR.
 
 A caller may record a fact's value as a placeholder. The flag states what the caller knows
 about that value; it is not inferred from a spelling, an empty value, a sentinel, or a domain
@@ -3864,7 +3864,7 @@ format, not the SQL schema.
 
 ### A18.4 Acceptance
 
-Draft #6894 row 17 covers these arms; its allocation is subject to acceptance:
+#6894 row 17 covers these arms:
 
 - The same effective value on an asked required line, once unflagged and once explicitly
   flagged: only the flagged fact gives `placeholder_fact`, with its exact citation and line.
