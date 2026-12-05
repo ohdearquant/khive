@@ -422,3 +422,74 @@ mod backend_batch_witnesses {
         assert_ne!(hits[0].source, khive_runtime::SearchSource::Vector);
     }
 }
+
+mod automatic_embedding {
+    use super::*;
+
+    fn selected(path: &std::path::Path, automatic: bool) {
+        std::fs::write(
+            path,
+            format!(
+                "[runtime]\npacks=['kg','comm']\n[embed]\nauto_embed={automatic}\n\
+             [[engines]]\nname='unregistered-peer'\n\
+             [[backends]]\nname='main'\nkind='memory'\n\
+             [[backends]]\nname='secondary'\nkind='memory'\n\
+             [packs.comm]\nbackend='secondary'\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn actual_coordinator_boot_applies_the_serving_embedding_policy() {
+        if crate::test_process::run_in_child() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.toml");
+        selected(&path, false);
+        let args = <khive_mcp::args::Args as clap::Parser>::parse_from([
+            "mcp",
+            "--db",
+            ":memory:",
+            "--config",
+            path.to_str().unwrap(),
+            "--pack",
+            "kg",
+            "--pack",
+            "comm",
+        ]);
+        assert!(!args.no_embed);
+        let prepared = prepare_multi_backend_mcp_command(&args)
+            .await
+            .unwrap()
+            .expect("two declared backends use the actual coordinator boot arm");
+        let raw = prepared
+            .server
+            .dispatch_request_local(khive_mcp::tools::request::RequestParams {
+                ops: "create(kind='observation', content='coordinator automatic fixture')".into(),
+                presentation: Some("verbose".into()),
+                format: Some("json".into()),
+                ..khive_mcp::tools::request::RequestParams::default()
+            })
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["summary"]["succeeded"], 1, "{reply}");
+        assert!(reply["results"][0]["result"]["id"].is_string(), "{reply}");
+        prepared.server.shutdown_audit_batch().await.unwrap();
+        drop(prepared);
+
+        selected(&path, true);
+        let error = match prepare_multi_backend_mcp_command(&args).await {
+            Ok(_) => {
+                panic!("enabled coordinator boot must still construct its configured provider")
+            }
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("unregistered-peer"),
+            "{error:#}"
+        );
+    }
+}

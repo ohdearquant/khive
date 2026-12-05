@@ -743,10 +743,9 @@ async fn prepare_multi_backend_mcp_command(
     a: &khive_mcp::args::Args,
 ) -> Result<Option<PreparedMultiBackendMcpHost>> {
     a.resolve_bridge_read_only(false)?;
-    // Discover the topology with the same database anchor as resolve_runtime_config
-    // (ADR-028, ADR-029). An explicit --db or KHIVE_DB supplies that anchor.
-    // With neither override, pass None so discovery starts at the working directory.
-    // Using resolve_db_anchor's default home database here would skip a project-local
+    // Discover topology with the shared database anchor (ADR-028, ADR-029).
+    // Explicit --db/KHIVE_DB anchors it; otherwise discovery starts at cwd:
+    // using that default would skip a project-local
     // .khive/config.toml and misclassify a multi-backend project (#689).
     let db_path_hint = khive_mcp::serve::config_discovery_db_anchor(a.db.as_deref());
     // An explicit `--config`/`KHIVE_CONFIG` that fails to load — a
@@ -799,22 +798,23 @@ async fn prepare_multi_backend_mcp_command(
     let (cli_ns_explicit, cli_ns) =
         khive_mcp::args::resolve_cli_namespace(a).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let (base_cfg, mut db_anchor) = khive_mcp::serve::resolve_runtime_config_with_db_anchor(
-        khive_mcp::serve::RuntimeConfigInputs {
-            db: a.db.as_deref(),
-            config: a.config.as_deref(),
-            namespace: cli_ns,
-            namespace_explicit: cli_ns_explicit,
-            actor_explicit: cli_ns_explicit,
-            no_embed: a.no_embed,
-            packs: if a.pack.is_empty() {
-                None
-            } else {
-                Some(a.pack.clone())
+    let (base_cfg, mut db_anchor) =
+        khive_mcp::serve::resolve_serving_runtime_config_with_db_anchor(
+            khive_mcp::serve::RuntimeConfigInputs {
+                db: a.db.as_deref(),
+                config: a.config.as_deref(),
+                namespace: cli_ns,
+                namespace_explicit: cli_ns_explicit,
+                actor_explicit: cli_ns_explicit,
+                no_embed: a.no_embed,
+                packs: if a.pack.is_empty() {
+                    None
+                } else {
+                    Some(a.pack.clone())
+                },
+                brain_profile: a.brain_profile.clone(),
             },
-            brain_profile: a.brain_profile.clone(),
-        },
-    )?;
+        )?;
     // ADR-170: this arm is a resident daemon host when `--daemon`
     // is set — it supervises an events daemon at the derived
     // socket (`start_daemon_components_if_daemon`), so upgrade

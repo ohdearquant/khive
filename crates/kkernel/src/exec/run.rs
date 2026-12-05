@@ -124,8 +124,8 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
         }
     }
 
-    // Resolve through the SAME TOML-aware path `kkernel mcp` and `kkernel reindex`
-    // use (`resolve_runtime_config`), so `kkernel exec`'s config_id and actor
+    // Resolve through the same TOML-aware serving path as `kkernel mcp`,
+    // including automatic embedding policy, so exec's config_id and actor
     // identity agree with the daemon's. Previously this built `cfg` from
     // `RuntimeConfig::default()` (env-only) plus an env-only db override and
     // never called `KhiveConfig::load_with_home_fallback` at all, so a project's
@@ -1121,32 +1121,34 @@ fn resolve_exec_runtime_config(args: &ExecArgs) -> Result<(RuntimeConfig, Option
     let namespace =
         Namespace::parse(&args.namespace).map_err(|error| anyhow::anyhow!("{error}"))?;
     let (mut config, db_anchor, ownership) =
-        khive_mcp::serve::resolve_runtime_config_with_actor_ownership(RuntimeConfigInputs {
-            db: args.db.as_deref(),
-            config: args.config.as_deref(),
-            namespace,
-            // `--namespace` has a clap `default_value = "local"`, so it is always
-            // present: there is no way to distinguish "operator typed --namespace
-            // local" from "operator didn't pass --namespace at all". `true` is the
-            // conservative, behavior-preserving choice: it keeps exec's pre-existing
-            // semantics (the CLI/default value always becomes `default_namespace`,
-            // matching what `resolve_runtime_config`'s embed path already did
-            // unconditionally). It is also empirically inert for config_id parity:
-            // in the embed path (`no_embed: false`, exec's only mode), this flag
-            // gates only the actor_id fill-when-None guard in `resolve_runtime_config`
-            // and `compute_config_id` never reads identity fields (`actor_id` or
-            // `visible_namespaces`; namespace is carried separately per its own doc
-            // comment). See the
-            // `namespace_explicit_changes_actor_id_fill_but_not_config_id` and
-            // `exec_config_id_matches_serve_config_id_for_project_toml_actor` tests
-            // in `exec_tests/config_identity_tests.rs`, which construct both arms and
-            // assert this directly rather than assuming it.
-            namespace_explicit: true,
-            actor_explicit: false,
-            no_embed: false,
-            packs: None,
-            brain_profile: None,
-        })?;
+        khive_mcp::serve::resolve_serving_runtime_config_with_actor_ownership(
+            RuntimeConfigInputs {
+                db: args.db.as_deref(),
+                config: args.config.as_deref(),
+                namespace,
+                // `--namespace` has a clap `default_value = "local"`, so it is always
+                // present: there is no way to distinguish "operator typed --namespace
+                // local" from "operator didn't pass --namespace at all". `true` is the
+                // conservative, behavior-preserving choice: it keeps exec's pre-existing
+                // semantics (the CLI/default value always becomes `default_namespace`,
+                // matching what `resolve_runtime_config`'s embed path already did
+                // unconditionally). It is also empirically inert for config_id parity:
+                // in the embed path (`no_embed: false`, exec's only mode), this flag
+                // gates only the actor_id fill-when-None guard in `resolve_runtime_config`
+                // and `compute_config_id` never reads identity fields (`actor_id` or
+                // `visible_namespaces`; namespace is carried separately per its own doc
+                // comment). See the
+                // `namespace_explicit_changes_actor_id_fill_but_not_config_id` and
+                // `exec_config_id_matches_serve_config_id_for_project_toml_actor` tests
+                // in `exec_tests/config_identity_tests.rs`, which construct both arms and
+                // assert this directly rather than assuming it.
+                namespace_explicit: true,
+                actor_explicit: false,
+                no_embed: false,
+                packs: None,
+                brain_profile: None,
+            },
+        )?;
 
     // ADR-170 embedded mode: `kkernel exec`'s in-process fallback is a
     // one-shot: a socket forwarder would be reaped at process exit before
@@ -2422,3 +2424,7 @@ mod settle_exec_stages_tests {
 #[cfg(test)]
 #[path = "actor_pin_tests.rs"]
 mod actor_pin_tests;
+
+#[cfg(all(test, unix))]
+#[path = "auto_embed_tests.rs"]
+mod automatic_embedding;
