@@ -3892,7 +3892,7 @@ format, not the SQL schema.
 
 ## Amendment 19 (2026-12-05): a namespace that publishes types holds no operation
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-05 (#7322). It does not change the status of the base ADR.
 
 The Acceptance reading of #6892 section 4.7 point 1, A10.5 and A15.1 refuse an operation with no
 type in a namespace that publishes any operation definition, and a typed operation only in the
