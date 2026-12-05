@@ -195,6 +195,20 @@ impl AtomicOpFailure {
             _ => None,
         }
     }
+
+    /// Return the guard's fixed refusal when a build without the GTD pack
+    /// encounters a task dependency cycle at the SQLite schema guards.
+    pub fn schema_guard_refusal(&self) -> Option<&'static str> {
+        let Self::SqlError { message, .. } = self else {
+            return None;
+        };
+        [
+            "task properties.depends_on dependency cycle",
+            "task depends_on edge dependency cycle",
+        ]
+        .into_iter()
+        .find(|phrase| message.contains(*phrase))
+    }
 }
 
 /// A failure as a caller may read it: the variant, the record and the statement label.
