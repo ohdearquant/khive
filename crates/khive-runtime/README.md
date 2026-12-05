@@ -166,3 +166,13 @@ Hosts can [share model instances between stores](docs/api/shared-embedding-model
 without sharing vector rows or named-vector caches. Fresh construction validates
 the destination configuration and index bindings before reusing the source's
 provider registry.
+
+## Direct atomic write failures
+
+Stream-batch append and keyed-write plan failures, and note restores that check a
+stored supersedes reference, report the failed statement label without its
+storage error text. After the transaction owner confirms rollback, one warning
+retains the storage cause and failed member index. Expected sequence, version,
+fence and namespace refusals keep their existing replies and do not produce
+these storage-failure warnings. The ordinary atomic runner retains its existing
+logging; direct ledger writes and other typed storage-error paths are unchanged.
