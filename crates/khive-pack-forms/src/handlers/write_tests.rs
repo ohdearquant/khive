@@ -1012,6 +1012,50 @@ async fn a_wording_held_by_no_field_is_refused_at_once() {
     );
 }
 
+/// forms.same with a new field logs the decision on that field, as binding to
+/// an existing field does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_field_from_same_logs_its_decision_on_the_field() {
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    seeded(&ctx).await;
+    let item = unbound_item(&ctx, "Gamma line", 2, "holder name").await;
+    let made = same(&ctx, json!({"item": item, "new_field": new_field("gamma")}))
+        .await
+        .expect("gamma is made");
+    assert_eq!(made["field"]["name"], "gamma", "{made}");
+    let exported = crate::handlers::read::export(&ctx, json!({}))
+        .await
+        .expect("export");
+    let decisions: Vec<&Value> = exported["log"]
+        .as_array()
+        .expect("log")
+        .iter()
+        .filter(|entry| entry["properties"]["field"] == "gamma")
+        .collect();
+    assert_eq!(decisions.len(), 1, "{exported}");
+    let decision = decisions[0];
+    assert_eq!(decision["properties"]["verb"], "forms.same", "{decision}");
+    assert_eq!(
+        decision["properties"]["wording"], "Gamma line",
+        "{decision}"
+    );
+    assert!(decision["properties"]["form"].is_string(), "{decision}");
+    assert_eq!(
+        decision["annotates"].as_array().map(Vec::len),
+        Some(1),
+        "{decision}"
+    );
+    assert!(
+        decision["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("means the new field \"gamma\""),
+        "{decision}"
+    );
+}
+
 /// The export of `document` loaded into a namespace of its own.
 async fn exported(document: Value) -> Value {
     let source = Harness::new();

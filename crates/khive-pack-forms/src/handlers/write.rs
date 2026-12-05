@@ -2560,6 +2560,20 @@ async fn same_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
             &values,
             &mut warnings,
         )?;
+        decision_note(
+            &mut writes,
+            &format!(
+                "The item \"{item_label}\" on {form} means the new field \"{}\".",
+                proposed.name
+            ),
+            map([
+                ("verb", json!("forms.same")),
+                ("field", json!(proposed.name)),
+                ("wording", json!(item_label)),
+                ("form", json!(form)),
+            ]),
+            id,
+        )?;
         reply["field"] = json!({"id": id.to_string(), "name": proposed.name});
         reply["aliases"] = json!(alias_list(&proposed.name, &proposed.aliases));
     }
