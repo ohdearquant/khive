@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
 
@@ -103,6 +104,7 @@ async fn restored_empty_held_file_cannot_claim_a_completed_copy() {
     fixture.no_holder();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn destination_parameters_preserve_native_non_utf8_bytes() {
     let fixture = Fixture::new();
