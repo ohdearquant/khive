@@ -213,7 +213,7 @@ async fn exhausted_restore_stamp_refuses_a_new_grant_without_changing_its_reques
         .await
         .unwrap();
     f.write(
-        "UPDATE entities SET properties = json_set(properties, '$.restored_at', ?1) WHERE id = ?2",
+        "UPDATE entities SET properties = json_set(properties, '$.restored_at', ?1), version = version + 1 WHERE id = ?2",
         vec![
             SqlValue::Integer(i64::MAX),
             SqlValue::Text(target.to_string()),
@@ -236,7 +236,7 @@ async fn exhausted_restore_stamp_refuses_a_new_grant_without_changing_its_reques
     assert!(invalid_input(error).contains("registry restore timestamp is exhausted"));
     assert_eq!(f.state().await, before);
     f.write(
-        "UPDATE entities SET properties = json_set(properties, '$.restored_at', ?1) WHERE id = ?2",
+        "UPDATE entities SET properties = json_set(properties, '$.restored_at', ?1), version = version + 1 WHERE id = ?2",
         vec![
             SqlValue::Integer(FORWARD_DECISION + 1),
             SqlValue::Text(target.to_string()),
