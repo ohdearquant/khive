@@ -98,7 +98,7 @@ async fn registry_replay_uses_provenance_creator_exact_namespace_and_no_extra_vi
     assert_eq!(
         *probe.calls.lock().unwrap(),
         vec![json!({
-            "verb": "probe.capture", "args": {"namespace": "work"},
+            "verb": "probe.capture", "args": {},
             "namespace": "work", "actor_id": "lambda:creator", "visible": ["work"]
         })]
     );

@@ -855,42 +855,6 @@ async fn plant_reserved_property(rt: &KhiveRuntime, id: uuid::Uuid) -> (Value, S
 
 // ── ADR-106 missed-event policy ─────────────────────────────────────────
 
-// `run_pending_events`'s wrapper seam must not misread a default
-// namespace as an explicit actor override. These tests exercise the real
-// config-discovery path (process cwd / `HOME`); the helpers below mirror
-// `serve_tests.rs`'s own equivalents, kept local since they are test-only.
-
-struct SeatEnv {
-    original_cwd: std::path::PathBuf,
-    original_home: Option<std::ffi::OsString>,
-    _isolated_home: tempfile::TempDir,
-}
-
-impl SeatEnv {
-    fn enter(project_root: &std::path::Path) -> Self {
-        let original_cwd = std::env::current_dir().expect("read cwd");
-        let original_home = std::env::var_os("HOME");
-        let isolated_home = tempfile::tempdir().expect("isolated HOME tempdir");
-        std::env::set_current_dir(project_root).expect("chdir into seat project root");
-        std::env::set_var("HOME", isolated_home.path());
-        Self {
-            original_cwd,
-            original_home,
-            _isolated_home: isolated_home,
-        }
-    }
-}
-
-impl Drop for SeatEnv {
-    fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.original_cwd);
-        match &self.original_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
-    }
-}
-
 // ── scheduled-error-scan: falsifiability arms ───────────────────────────
 //
 // A handler failure whose message matches a real credential pattern must
