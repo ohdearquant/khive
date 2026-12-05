@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn fetch_process_spawn_timeout_and_io_are_actual_outcomes() {
+async fn fetch_process_spawn_timeout_and_oversized_stderr_are_actual_outcomes() {
     let dir = tempfile::tempdir().unwrap();
     let result = run_group(
         isolated(dir.path().join("absent-program")),
@@ -17,7 +17,9 @@ async fn fetch_process_spawn_timeout_and_io_are_actual_outcomes() {
     overflow.args(["-c", "while :; do printf '0123456789012345678901234567890123456789012345678901234567890123456789' >&2; done"]);
     assert_eq!(
         run_group(overflow, Duration::from_secs(5)).await,
-        Err(fetch_diagnostics::failure(FetchTransportClass::Io))
+        Err(fetch_diagnostics::failure(
+            FetchTransportClass::Unclassified
+        ))
     );
 
     let marker = dir.path().join("descendant-survived");
@@ -36,6 +38,26 @@ async fn fetch_process_spawn_timeout_and_io_are_actual_outcomes() {
     assert!(
         !marker.exists(),
         "a descendant escaped process-group termination"
+    );
+}
+
+#[tokio::test]
+async fn fetch_stderr_read_error_is_io() {
+    struct FailingPipe;
+
+    impl AsyncRead for FailingPipe {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("fixture read failure")))
+        }
+    }
+
+    assert_eq!(
+        bounded_fetch_stderr(FailingPipe).await,
+        Err(FetchTransportClass::Io)
     );
 }
 

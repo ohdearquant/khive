@@ -871,6 +871,15 @@ const FETCH_SETTINGS: &[&str] = &[
     "maintenance.auto=false",
 ];
 
+async fn bounded_fetch_stderr(
+    stderr: impl AsyncRead + Unpin,
+) -> Result<Vec<u8>, FetchTransportClass> {
+    read_to_end_bounded_async(stderr, 64 * 1024)
+        .await
+        .map_err(|_| FetchTransportClass::Io)?
+        .ok_or(FetchTransportClass::Unclassified)
+}
+
 /// Run `command` in its own process group, bounded by `limit`. On expiry the whole group is
 /// killed: a remote helper or `index-pack` left running would keep writing into the clone's object
 /// store after the call has answered. The group is signalled only while its leader is unreaped, so
@@ -895,29 +904,28 @@ async fn run_group(mut command: Command, limit: Duration) -> Result<(bool, Vec<u
         .take()
         .ok_or_else(|| fetch_diagnostics::failure(FetchTransportClass::Io))?;
     let completed = tokio::time::timeout(limit, async {
-        let (_stdout, stderr, status) = tokio::try_join!(
-            bounded(stdout, 64 * 1024),
-            bounded(stderr, 64 * 1024),
-            child.wait()
-        )?;
-        Ok::<_, std::io::Error>((status.success(), stderr))
+        let drain_stdout = async {
+            bounded(stdout, 64 * 1024)
+                .await
+                .map_err(|_| FetchTransportClass::Io)
+        };
+        let (_stdout, stderr) = tokio::try_join!(drain_stdout, bounded_fetch_stderr(stderr))?;
+        // A pipe failure still has an unreaped leader whose process group can be ended.
+        let status = child.wait().await.map_err(|_| FetchTransportClass::Io)?;
+        Ok((status.success(), stderr))
     })
     .await;
-    match completed {
-        Ok(Ok(result)) => Ok(result),
-        failed => {
-            #[cfg(unix)]
-            if let Some(group) = group {
-                let _ = khive_runtime::process_group::signal_process_group(group, libc::SIGKILL);
-            }
-            let _ = child.kill().await;
-            Err(fetch_diagnostics::failure(if failed.is_err() {
-                FetchTransportClass::Timeout
-            } else {
-                FetchTransportClass::Io
-            }))
-        }
+    let class = match completed {
+        Ok(Ok(result)) => return Ok(result),
+        Ok(Err(class)) => class,
+        Err(_) => FetchTransportClass::Timeout,
+    };
+    #[cfg(unix)]
+    if let Some(group) = group {
+        let _ = khive_runtime::process_group::signal_process_group(group, libc::SIGKILL);
     }
+    let _ = child.kill().await;
+    Err(fetch_diagnostics::failure(class))
 }
 
 /// Fetch one remote ref into the clone's object store from a scratch repository.
