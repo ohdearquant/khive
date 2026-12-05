@@ -8,6 +8,10 @@ operation type pins each one by digest.
 Versions, including step-type pins and the source order, take JSON integers, while rule conditions
 keep `1` and `1.0` distinct in the definition digest.
 
+`operation.define` accepts at most 1024 entries in each goal list and word list. Both the
+submitted list and its compiled form must fit in 262144 bytes as compact JSON. A list over
+either limit is refused and the call publishes nothing.
+
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
 each with the time it was observed and the time it was recorded. Records are never changed or
