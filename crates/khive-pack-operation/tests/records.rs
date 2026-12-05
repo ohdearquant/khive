@@ -702,6 +702,60 @@ async fn an_untyped_operation_is_not_written_where_types_are_published() {
     assert_eq!(b.held().await, document);
 }
 
+/// A namespace that publishes a type of its own opens and imports no operation, a typed one
+/// pinning another namespace's type included; the same open and import pass in a store where
+/// that namespace publishes nothing.
+#[tokio::test]
+async fn a_typed_operation_is_not_written_where_any_type_is_published() {
+    let (a, parent, child) = office_store().await;
+    let document = a
+        .call("operation.export_records", json!({"ids": [parent, child]}))
+        .await;
+
+    let b = Store::new();
+    b.define().await;
+    b.call(
+        "operation.define",
+        json!({"document": {"operation_types": [{
+            "id": "receipt", "version": 1,
+            "slots": [{"name": "office"}],
+            "steps": [{"name": "file", "by": "office", "act": "file", "outcome": true}]
+        }]}}),
+    )
+    .await;
+    let refused = b.refused("operation.open", json!({"type": "permit"})).await;
+    assert!(
+        refused.contains("instance_in_type_namespace")
+            && refused.contains("permit")
+            && refused.contains(TYPES),
+        "{refused}"
+    );
+    let refused = b
+        .import(&document)
+        .await
+        .expect_err("a typed import into a namespace that publishes a type")
+        .to_string();
+    assert!(
+        refused.contains("instance_in_type_namespace")
+            && refused.contains(&parent)
+            && refused.contains(TYPES),
+        "{refused}"
+    );
+    let held = b
+        .call("operation.export_records", json!({"type": "permit"}))
+        .await;
+    assert_eq!(held["operations"], json!([]), "nothing was written");
+
+    // The controls: where the office publishes nothing, the same open and import pass.
+    let c = Store::new();
+    c.define().await;
+    c.open(json!({"type": "permit"})).await;
+    let d = Store::new();
+    d.define().await;
+    let imported = d.import(&document).await.expect("the office imports it");
+    assert_eq!(imported["operations"], json!([parent, child]));
+}
+
 /// export_records takes ids or type, not both; an unknown id is not found; more ids than the
 /// operation bound are refused before any is read; a document over the payload bound is refused
 /// naming its counts, which stop at the operation that crosses it, and a smaller one passes.

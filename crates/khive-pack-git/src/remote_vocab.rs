@@ -70,6 +70,19 @@ pub(crate) const FETCH: HandlerDef = HandlerDef {
     ],
 };
 
+pub(crate) const ISSUE_OPEN: HandlerDef = HandlerDef {
+    name: "git.issue_open",
+    description: "Open one issue with the exact title and body after repository write admission, this verb's policy, actor account and HTTPS repository identity checks. No branch grant is required. Local mappings refuse remote_scheme before credential access. A durable intent precedes one POST. Success verifies the issue number, repository-bound URL, open state, text and author; a lost or invalid response stays unknown without retry or title-search reconciliation. Returns repo, slug, number, url, state and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[
+        REPO,
+        p("title", "string", true, "Nonempty title without surrounding whitespace or control characters."),
+        p("body", "string", true, "Exact body, which may be empty; NUL is invalid."),
+        SESSION,
+    ],
+};
+
 pub(crate) const PR_OPEN: HandlerDef = HandlerDef {
     name: "git.pr_open",
     description: "Open a pull request after checking configured slug, visibility and exact platform head. Local mappings refuse remote_scheme before resolving credentials; PR verbs require HTTPS. Uses the dispatching actor credential: [git_write] actors.<actor>.credential_ref is resolved through credential_resolver (by default the login keychain item with that service name), never stored, and an unmapped actor or a failed resolver refuses actor_unmapped before any network call. The resolved token must belong to the actor configured platform_identity or the act refuses platform_identity_mismatch. With draft true the pull request opens as a draft; the reply must report the draft state asked for, or the receipt stays unknown with remote_response. Returns number, url, head_sha, draft and receipt_id.",

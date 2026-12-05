@@ -95,10 +95,10 @@ pub(crate) const CHECKOUT: HandlerDef = HandlerDef {
 };
 pub(crate) const DIFF: HandlerDef = HandlerDef {
     name: "git.diff",
-    description: "Compare commits or khive tree manifests through diff-tree with external diff, text conversion, color and rename detection disabled. Tree entries support regular files (644/755) and symlinks (120000), whose blobs contain literal target bytes. Returns the diff blob, input pair, summary and receipt_id.",
+    description: "Compare commits or khive tree manifests through diff-tree with external diff, text conversion, color and rename detection disabled. Tree entries support regular files (644/755) and symlinks (120000), whose blobs contain literal target bytes. Returns the diff blob, input pair, summary and receipt_id. With inline=true, also returns a cleaned UTF-8 prefix of at most 16,384 bytes in text, text_bytes, the complete cleaned text_total_bytes, text_truncated, text_altered and trust=untrusted; the raw blob is unchanged.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
-    params: &[REPO, param("input_kind", true, "Either commits or trees."), param("base", true, "Base commit/ref or tree manifest, according to input_kind."), param("head", true, "Head commit/ref or tree manifest, according to input_kind."), SESSION],
+    params: &[REPO, param("input_kind", true, "Either commits or trees."), param("base", true, "Base commit/ref or tree manifest, according to input_kind."), param("head", true, "Head commit/ref or tree manifest, according to input_kind."), ParamDef { name: "inline", param_type: "boolean", required: false, description: "Default false. Include the leading 16 KiB of cleaned diff text with complete byte counts and alteration/truncation flags; omitted or false preserves the existing reply.", resolution_mode: IdResolutionMode::NotApplicable }, SESSION],
 };
 pub(crate) const RECEIPTS: HandlerDef = HandlerDef {
     name: "git.receipts",

@@ -644,17 +644,20 @@ impl OperationPack {
         let namespace = token.namespace().as_str().to_owned();
         let visible = token.visible_namespace_strs();
         let mut reader = self.runtime.sql().reader().await?;
-        if let Some(untyped) = operations
-            .iter()
-            .find(|operation| operation.definition.is_none())
-        {
-            let publishes = reader
-                .query_row(stmt(
-                    include_str!("../sql/definition-any.sql"),
-                    vec![text(&namespace)],
-                ))
-                .await?;
-            if publishes.is_some() {
+        // A namespace that publishes types holds no operation, typed or not (ADR-222 A10.5,
+        // Amendment 19).
+        let publishes = reader
+            .query_row(stmt(
+                include_str!("../sql/definition-any.sql"),
+                vec![text(&namespace)],
+            ))
+            .await?
+            .is_some();
+        if publishes {
+            if let Some(untyped) = operations
+                .iter()
+                .find(|operation| operation.definition.is_none())
+            {
                 return Err(instance_in_type_namespace(
                     &params,
                     format!("operation {} has no type, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", untyped.operation_id),
@@ -670,6 +673,12 @@ impl OperationPack {
                 return Err(instance_in_type_namespace(
                     &params,
                     format!("operation {} pins {name}, published in {namespace}, the namespace this call writes; import it into a namespace that publishes no types", operation.operation_id),
+                ));
+            }
+            if publishes {
+                return Err(instance_in_type_namespace(
+                    &params,
+                    format!("operation {} pins {name}, published in {}, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", operation.operation_id, pinned.namespace),
                 ));
             }
             let held = if visible.contains(&pinned.namespace.as_str()) {

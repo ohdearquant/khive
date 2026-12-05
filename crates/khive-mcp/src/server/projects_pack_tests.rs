@@ -343,3 +343,93 @@ async fn a_deleted_anchor_stays_deleted_and_the_boot_goes_on() {
         .unwrap();
     assert_eq!(project_entities(alpha).await.len(), 1);
 }
+
+#[tokio::test]
+async fn two_project_entities_of_one_name_in_a_project_store_leave_it_served() {
+    let fixture = fixture_with_packs(MAINTAINER, PACKS);
+    let root = fixture.root.to_str().unwrap().to_string();
+    // Before the boot, alpha's store holds two live project entities whose
+    // names differ only by case, and one whose name only begins with alpha.
+    {
+        let staged = ProjectRegistry::load_for_runtime(
+            &fixture.main,
+            Some(&root),
+            &[entry("alpha", &fixture.root)],
+        );
+        let project = staged.iter().next().expect("alpha registers").clone();
+        let install = crate::serve::project_install(project, &fixture.main).unwrap();
+        let alpha = install.runtime();
+        let first = claim_project(alpha, "alpha").await;
+        claim_project(alpha, "alphabet").await;
+        // Control: a name that only begins with the project's is not a
+        // second entity of that name.
+        crate::serve::find_or_create_project_entity(alpha, "alpha", json!({}))
+            .await
+            .unwrap();
+        let second = claim_project(alpha, "Alpha").await;
+        let refused = crate::serve::find_or_create_project_entity(alpha, "alpha", json!({}))
+            .await
+            .expect_err("two project entities of one name are refused");
+        let refusal = format!("{refused:#}");
+        for id in [first, second] {
+            assert!(refusal.contains(&id.to_string()), "{refusal}");
+        }
+        assert_eq!(project_entities(alpha).await.len(), 3);
+    }
+
+    let config = KhiveConfig {
+        project_root: Some(root),
+        projects: vec![entry("alpha", &fixture.root), entry("beta", &fixture.root)],
+        ..KhiveConfig::default()
+    };
+    let serving = crate::serve::project_serving_for(&config, &fixture.main)
+        .await
+        .unwrap()
+        .expect("two projects are registered");
+    assert_eq!(serving.names().collect::<Vec<_>>(), vec!["alpha", "beta"]);
+    // The two are left as they were, and no third is written beside them.
+    let alpha = serving.get("alpha").unwrap().runtime();
+    let anchors: Vec<String> = project_entities(alpha)
+        .await
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(anchors, vec!["Alpha", "alpha", "alphabet"]);
+    // Control: beta's store, with no duplicate, is anchored.
+    assert_eq!(
+        project_entities(serving.get("beta").unwrap().runtime())
+            .await
+            .len(),
+        1
+    );
+
+    let server = server(&fixture, Arc::clone(&serving));
+    let listed = request(&server, "projects.list()").await;
+    assert_eq!(names(&listed), vec!["alpha", "beta"], "{listed}");
+    assert_eq!(listed["result"]["projects"][0]["served"], true, "{listed}");
+    let described = request(&server, r#"projects.describe(project="alpha")"#).await;
+    assert_eq!(described["ok"], true, "{described}");
+}
+
+/// A live `project` entity named `name` in `runtime`'s store, written as
+/// any client could write one, not as the boot's anchor.
+async fn claim_project(runtime: &KhiveRuntime, name: &str) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    runtime
+        .claim_entity_if_absent(
+            &token(runtime),
+            khive_runtime::operations::EntityClaimSpec {
+                id,
+                kind: "project".into(),
+                entity_type: None,
+                name: name.into(),
+                description: None,
+                properties: None,
+                tags: vec!["fixture".into()],
+                identity_tag: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    id
+}
