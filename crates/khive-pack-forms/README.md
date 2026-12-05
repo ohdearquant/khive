@@ -102,6 +102,17 @@ requirement. A rule can repeat a premise or conclusion without creating duplicat
 rule, even when no item asks for it. `forms.load` warns when a choice item binds a non-choice field,
 or when a non-choice item binds a choice field or value; it keeps the supplied item for inspection.
 
-The accepted necessities are `required`, `optional`, `one_of` and `at_least_one_row`.
-`not_stated` is not an accepted value. Omitting necessity defaults a written line to `required`
-when its form declares subjects; on a form with no subjects, it remains absent.
+The accepted necessities are `required`, `optional`, `one_of`, `at_least_one_row` and
+`not_stated`. Explicit `not_stated` preserves the source's silence about necessity: it creates
+no necessity-derived missing finding and owes no attached document. It remains answerable
+and subject to printed rule gates. A stating line still carries no necessity, and only
+`one_of` carries a group. Omitting necessity or passing null defaults a written line to
+`required` when its form declares subjects; on a form with no subjects, it remains absent.
+
+An export containing explicit `not_stated` uses `khive.forms/2`. Replay accepts that format,
+validates necessities and relation/group restrictions before writing, and refuses a version-1
+document carrying explicit `not_stated`. Legacy-only exports remain `khive.forms/1`.
+The Operation frontier counts otherwise-unmet non-owed requiring lines under
+`lines_not_owed.no_necessity`, preserving the precedence of disabled rules, optional unbound
+slots and documents already meeting the line. All serving Forms readers and the Operation
+consumer must support the stored extension before callers create it.

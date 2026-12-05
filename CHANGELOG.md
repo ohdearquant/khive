@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   string labels and export/replay identities remain compatible; malformed, ambiguous or missing
   targets refuse the whole load. Object selectors refuse fractional orders while item loading
   keeps accepting them; exact textual item-key matching is unchanged (#7239).
+- Forms accepts explicit `necessity:"not_stated"` on asking and requiring lines, preserving
+  existing omission/null defaults. Such lines create no necessity-derived missing requirement;
+  the Operation frontier counts unmet requiring lines under `no_necessity`. Exports with this
+  semantic extension use `khive.forms/2`, and replay refuses a version-1 payload carrying it
+  (#7239).
 
 ### Changed
 

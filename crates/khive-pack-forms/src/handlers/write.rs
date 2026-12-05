@@ -21,6 +21,8 @@ use super::Ctx;
 mod item_selectors;
 #[path = "write_proposed_field.rs"]
 mod proposed;
+#[path = "replay_necessity.rs"]
+pub(super) mod replay_necessity;
 #[path = "write_sections.rs"]
 mod sections;
 use crate::store::{
@@ -2778,12 +2780,7 @@ pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtim
 async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
-    let format = params::text(doc, "format")?;
-    if format != FORMAT {
-        return Err(invalid(format!(
-            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\""
-        )));
-    }
+    replay_necessity::check(doc)?;
     let nodes = params::list(doc, "nodes")?;
     let edges = params::list(doc, "edges")?;
     let log = params::list(doc, "log")?;

@@ -628,7 +628,7 @@ pub(super) fn asked_requiring(
             let not_owed = match entry["necessity"].as_str() {
                 Some("required" | "at_least_one_row" | "one_of") => None,
                 Some("optional") => Some(LeftOutBy::Optional),
-                None => Some(LeftOutBy::NoNecessity),
+                None | Some("not_stated") => Some(LeftOutBy::NoNecessity),
                 Some(_) => continue,
             };
             let line = entry["line"].as_str().unwrap_or_default().to_owned();
