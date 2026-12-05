@@ -3905,7 +3905,12 @@ changes.
 ### A20.1 Field names before and after an element
 
 An element's change group is the records of one `record` call that carry the same `change` key
-(A15.3), or the element's own record alone when it carries none. The fields that had a value before
+(A15.3), or the element's own record alone when it carries none. No call identity is stored, so the
+group is read from what is: the run of records of the operation, consecutive in sequence, that carry
+the element's `change` key and its `recorded_at_us`. One call writes its items as such a run, at one
+time. A later call that reuses the key starts a new group, since its time differs or a record lies
+between; two calls with the same key and the same time that follow each other with nothing between
+(an import can carry such times) are read as one group, since nothing stored can tell them apart. The fields that had a value before
 an element are the fields of every fact read before the first record of its change group; the
 fields after it are those and the fields of the facts in the group. Records are read in section 9's
 order under the read's basis, and facts of every identity count. An act or a document changes no
@@ -3969,6 +3974,9 @@ Acceptance arms:
 - A fact recorded in the same change as an act is among the act's after names and not its before
   names; a fact recorded later in its own call is in neither; an element with no `change` key and
   no fact has equal names before and after. No fact value appears in the reply.
+- A later call that reuses an act's `change` key for a fact starts its own group: the fact is not
+  among the act's after names. Two imported records with the same key and the same
+  `recorded_at_us`, consecutive in sequence, are one group.
 - An untyped act by a slot whose bindings give one role resolves to that role, the role given twice
   included. A binding of that slot with a second role, recorded before the act's change group ends,
   makes `trace` refuse with `trace_role_ambiguous`; the same binding recorded after it does not
