@@ -10,9 +10,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::params::{self, Args};
+use super::premises;
 use super::read::{cite, form_name, names};
 use super::views::usage;
-use super::Ctx;
+use super::{rule_origin, Ctx};
 use crate::store::{
     invalid, is_general, is_stating, label, line_relation, pending_premises, prop, prop_text,
     quoted_names, scalar, strings, type_of, wordings, Graph,
@@ -638,6 +639,48 @@ fn given_of(placed: &[Placed], in_play: &[bool]) -> Given {
 /// Whether every premise of a rule is given: a value by an answer choosing
 /// it, a field by any answer for it.
 fn premises_hold(graph: &Graph, rule: &Entity, given: &Given) -> bool {
+    match premises::of(rule) {
+        Ok(Some(groups)) => {
+            if groups.iter().flatten().any(|leaf| leaf.pending.is_some()) {
+                return false;
+            }
+            let form = graph.form_of(rule).map(|form| form.id);
+            return groups.iter().any(|group| {
+                group.iter().all(|leaf| {
+                    let Some(target) = leaf.target.as_deref().and_then(|s| Uuid::parse_str(s).ok())
+                    else {
+                        return false;
+                    };
+                    match &leaf.subject {
+                        None => given.fields.contains(&target) || given.values.contains(&target),
+                        Some(subject) => {
+                            let Some(form) = form else {
+                                return false;
+                            };
+                            if graph.is(target, FIELD_VALUE) {
+                                given
+                                    .choices
+                                    .iter()
+                                    .any(|((owner, about, _, _), _, value)| {
+                                        *owner == Some(form)
+                                            && about.as_ref() == Some(subject)
+                                            && *value == target
+                                    })
+                            } else {
+                                given.rows.iter().any(|((owner, about, field, _), _)| {
+                                    *owner == Some(form)
+                                        && about.as_ref() == Some(subject)
+                                        && *field == target
+                                })
+                            }
+                        }
+                    }
+                })
+            });
+        }
+        Err(_) => return false,
+        Ok(None) => {}
+    }
     graph.out(rule.id, EdgeRelation::DependsOn).iter().all(|p| {
         if graph.is(*p, FIELD_VALUE) {
             given.values.contains(p)
@@ -653,7 +696,8 @@ fn premises_hold(graph: &Graph, rule: &Entity, given: &Given) -> bool {
 fn rule_gates(graph: &Graph, forms: &HashSet<Uuid>, given: &Given) -> HashMap<Uuid, bool> {
     let mut gates: HashMap<Uuid, bool> = HashMap::new();
     for rule in graph.of_type(FORM_RULE) {
-        if !graph.form_of(rule).is_some_and(|f| forms.contains(&f.id)) {
+        if rule_origin::learned(rule) || !graph.form_of(rule).is_some_and(|f| forms.contains(&f.id))
+        {
             continue;
         }
         let holds = pending_premises(rule).is_empty() && premises_hold(graph, rule, given);
@@ -752,7 +796,6 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     }
     let answers = answers(&args)?;
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
-
     let mut set: Vec<&Entity> = Vec::new();
     for spec in &specs {
         let form = graph.find_form(spec)?;
@@ -761,6 +804,14 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
     }
     let in_set: HashSet<Uuid> = set.iter().map(|f| f.id).collect();
+    for rule in graph.of_type(FORM_RULE) {
+        if !graph.form_of(rule).is_some_and(|f| in_set.contains(&f.id)) {
+            continue;
+        }
+        if let Some(groups) = premises::of(rule)? {
+            premises::view(&graph, &groups)?;
+        }
+    }
     let mut findings = Vec::new();
 
     for (i, first) in set.iter().enumerate() {
@@ -1013,11 +1064,20 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     // Each node a rule of the set enables, and whether a rule enabling it holds.
     let gates = rule_gates(&graph, &in_set, &given);
     let mut unchecked = Vec::new();
+    let mut learned_rules = Vec::new();
     for rule in graph.of_type(FORM_RULE) {
         let Some(form) = graph.form_of(rule) else {
             continue;
         };
         if !in_set.contains(&form.id) {
+            continue;
+        }
+        if rule_origin::learned(rule) {
+            learned_rules.push(json!({
+                "id": rule.id.to_string(), "form": cite(form),
+                "text": prop_text(rule, "text").unwrap_or_else(|| rule.name.clone()),
+                "origin": "learned", "evidence": prop(rule, "evidence"), "checked": false,
+            }));
             continue;
         }
         let conclusions = graph.out(rule.id, EdgeRelation::Enables);
@@ -1033,7 +1093,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 }
             }
             let text = prop_text(rule, "text").unwrap_or_else(|| rule.name.clone());
-            unchecked.push(json!({
+            let mut detail = json!({
                 "rule": text,
                 "form": cite(form),
                 "page": prop(rule, "source_page"),
@@ -1043,7 +1103,12 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                     form_name(form),
                     waiting.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", ")
                 ),
-            }));
+            });
+            if let Some(groups) = premises::of(rule)? {
+                detail["when"] = premises::view(&graph, &groups)?;
+                detail["pending_groups"] = json!(premises::pending_details(&groups));
+            }
+            unchecked.push(detail);
             continue;
         }
         let premises = graph.out(rule.id, EdgeRelation::DependsOn);
@@ -1062,7 +1127,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         let page = prop(rule, "source_page")
             .and_then(scalar)
             .unwrap_or_default();
-        findings.push(json!({
+        let mut detail = json!({
             "kind": "rule_unmet",
             "rule": text,
             "form": cite(form),
@@ -1073,7 +1138,11 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 form_name(form),
                 unmet.iter().map(|c| format!("\"{}\"", label(c))).collect::<Vec<_>>().join(", ")
             ),
-        }));
+        });
+        if let Some(groups) = premises::of(rule)? {
+            detail["when"] = premises::view(&graph, &groups)?;
+        }
+        findings.push(detail);
     }
 
     // The lines a necessity makes open, grouped by the slot one answer fills.
@@ -1350,6 +1419,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         "unplaced_answers": unplaced,
         "answers_not_asked": answers_not_asked,
         "rules_unchecked": unchecked,
+        "learned_rules": learned_rules,
         "constraints_unchecked": constraints_unchecked,
         "lines_not_asked": not_asked,
         "requiring": requiring,
