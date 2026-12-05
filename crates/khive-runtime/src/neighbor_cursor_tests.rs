@@ -439,3 +439,93 @@ async fn unequal_namespace_windows_use_the_earliest_unexhausted_boundary() {
         "exhausted project does not constrain the boundary"
     );
 }
+
+#[tokio::test]
+async fn compacted_scan_keeps_only_first_permitted_rows_and_the_raw_watermark() {
+    let runtime = KhiveRuntime::new_for_test(RuntimeConfig::no_embeddings()).unwrap();
+    let token = runtime.authorize(Namespace::local()).unwrap();
+    let mut anchor = Entity::new("local", "concept", "anchor");
+    anchor.id = Uuid::from_u128(1);
+    runtime
+        .entities(&token)
+        .unwrap()
+        .upsert_entity(anchor)
+        .await
+        .unwrap();
+    for target in 2..=7 {
+        seed(&runtime, target, "local", 1.0 - target as f64 / 10.0).await;
+    }
+    let registry = VerbRegistryBuilder::new().build().unwrap();
+    let selection = NeighborQuery {
+        limit: Some(6),
+        ..query()
+    };
+    let scope = scope(&runtime, &token, &selection);
+    let scan = registry
+        .neighbor_scan_for_resolved_kg_read(
+            &runtime,
+            &token,
+            Uuid::from_u128(1),
+            options(selection.clone()),
+        )
+        .await
+        .unwrap();
+    let before = scope.scan_boundary(&scan).unwrap().unwrap();
+    let compacted = scan.retain_hits(|hit| hit.node_id.as_u128() % 2 == 1, Some(2));
+    assert_eq!(compacted.window().scanned, 6);
+    assert_eq!(
+        compacted
+            .window()
+            .hits
+            .iter()
+            .map(|hit| hit.node_id.as_u128())
+            .collect::<Vec<_>>(),
+        vec![3, 5]
+    );
+    assert_eq!(compacted.window().entity_kinds.len(), 2);
+    assert!(compacted
+        .window()
+        .entity_kinds
+        .keys()
+        .all(|id| [3, 5].contains(&id.as_u128())));
+    assert_eq!(
+        scope.scan_boundary(&compacted).unwrap().unwrap().cursor,
+        before.cursor
+    );
+    // A common earlier prefix only removes a suffix of the retained top N;
+    // discarded later rows cannot have belonged to that earlier prefix.
+    let earlier = NeighborContinuation {
+        cursor: NeighborCursor {
+            weight: 0.6,
+            node_id: Uuid::from_u128(4),
+            edge_id: Uuid::from_u128(104),
+        },
+        fingerprint: scope.fingerprint,
+    };
+    let prefix = compacted.into_prefix(&scope, &earlier).unwrap();
+    assert_eq!(
+        prefix
+            .hits
+            .iter()
+            .map(|hit| hit.node_id.as_u128())
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert_eq!(prefix.entity_kinds.len(), 1);
+    let scan = registry
+        .neighbor_scan_for_resolved_kg_read(
+            &runtime,
+            &token,
+            Uuid::from_u128(1),
+            options(selection),
+        )
+        .await
+        .unwrap();
+    let empty = scan.retain_hits(|_| false, None);
+    assert!(empty.window().hits.is_empty());
+    assert!(empty.window().entity_kinds.is_empty());
+    assert_eq!(
+        scope.scan_boundary(&empty).unwrap().unwrap().cursor,
+        before.cursor
+    );
+}

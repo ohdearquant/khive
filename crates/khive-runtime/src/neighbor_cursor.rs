@@ -67,6 +67,30 @@ impl KgNeighborScan {
         &self.0
     }
 
+    /// Keep at most `maximum` fetched rows accepted by a consumer's current
+    /// view, preserving their order and the private raw scan watermark. Release
+    /// discarded hits and kind hints before retaining scans across namespaces.
+    /// The predicate can only inspect actual screened rows; it cannot add rows.
+    pub fn retain_hits(
+        mut self,
+        mut permitted: impl FnMut(&khive_storage::types::NeighborHit) -> bool,
+        maximum: Option<usize>,
+    ) -> Self {
+        let mut kept = 0;
+        self.0.hits.retain(|hit| {
+            if maximum.is_some_and(|maximum| kept >= maximum) || !permitted(hit) {
+                return false;
+            }
+            kept += 1;
+            true
+        });
+        self.0.hits.shrink_to_fit();
+        let ids: std::collections::HashSet<_> = self.0.hits.iter().map(|hit| hit.node_id).collect();
+        self.0.entity_kinds.retain(|id, _| ids.contains(id));
+        self.0.entity_kinds.shrink_to_fit();
+        self
+    }
+
     /// Return the fetched screened window without an additional prefix restriction.
     pub fn into_window(self) -> KgNeighborWindow {
         self.0
