@@ -1,0 +1,687 @@
+{
+  "agent.observe": [
+    ["id", "string", true]
+  ],
+  "blob.get": [
+    ["content_ref", "string", true],
+    ["range", "object", false]
+  ],
+  "blob.stat": [
+    ["content_ref", "string", true]
+  ],
+  "brain.bindings": [
+    ["actor", "string", false],
+    ["consumer_kind", "string", false],
+    ["namespace", "string", false],
+    ["profile_id", "string", false]
+  ],
+  "brain.config": [
+    ["parameter", "string", false]
+  ],
+  "brain.event_counts": [
+    ["actor", "string", false],
+    ["all_actors", "boolean", false],
+    ["exhaustive", "boolean", false],
+    ["group_by", "array", false],
+    ["include_serve_ledger", "boolean", false],
+    ["kind", "string", false],
+    ["since", "string", true],
+    ["until", "string", false],
+    ["verb", "string | array<string>", false]
+  ],
+  "brain.event_page": [
+    ["actor", "string", false],
+    ["after", "string", false],
+    ["all_actors", "boolean", false],
+    ["exclude_namespaces", "array", false],
+    ["kind", "string", false],
+    ["kinds", "array", false],
+    ["limit", "integer", false],
+    ["namespaces", "array", false],
+    ["since", "string", true],
+    ["until", "string", false]
+  ],
+  "brain.events": [
+    ["limit", "integer", false]
+  ],
+  "brain.profile": [
+    ["profile_id", "string", true]
+  ],
+  "brain.profiles": [
+    ["lifecycle", "string", false]
+  ],
+  "brain.resolve": [
+    ["actor", "string", false],
+    ["consumer_kind", "string", true],
+    ["namespace", "string", false]
+  ],
+  "brain.state": [],
+  "charter.compile": [
+    ["domain", "string", false],
+    ["source", "string", true]
+  ],
+  "charter.get": [
+    ["domain", "string", false],
+    ["evidence_limit", "integer", false],
+    ["run_id", "string", true]
+  ],
+  "charter.list": [
+    ["domain", "string", false]
+  ],
+  "charter.runs": [
+    ["charter", "string", false],
+    ["domain", "string", false],
+    ["limit", "integer", false],
+    ["state", "string", false],
+    ["subject_kind", "string", false],
+    ["subject_ref", "string", false]
+  ],
+  "charter.waiting": [
+    ["actor", "string", false],
+    ["changed_since", "string", false],
+    ["charter", "string", false],
+    ["domain", "string", false],
+    ["role", "string", false],
+    ["subject_kind", "string", false]
+  ],
+  "code.deps": [
+    ["direction", "string", false],
+    ["id", "string", true],
+    ["limit", "integer", false],
+    ["map", "string", true],
+    ["max_depth", "integer", false]
+  ],
+  "code.list": [
+    ["cursor", "string", false],
+    ["kind", "string", false],
+    ["limit", "integer", false],
+    ["map", "string", true],
+    ["project_id", "string", false]
+  ],
+  "code.search": [
+    ["cursor", "string", false],
+    ["kind", "string", false],
+    ["limit", "integer", false],
+    ["map", "string", true],
+    ["project_id", "string", false],
+    ["query", "string", true]
+  ],
+  "comm.cursor_get": [
+    ["channel_kind", "string", true],
+    ["channel_slug", "string", true]
+  ],
+  "comm.delivered": [
+    ["id", "uuid", true]
+  ],
+  "comm.health": [],
+  "comm.inbox": [
+    ["before", "string", false],
+    ["box", "string", false],
+    ["content_contains", "string", false],
+    ["exclude_from_actor", "string", false],
+    ["fields", "array of string", false],
+    ["from_actor", "string", false],
+    ["from_prefix", "string", false],
+    ["kind", "string", false],
+    ["limit", "integer", false],
+    ["mailbox_actor", "string", false],
+    ["offset", "integer", false],
+    ["since", "string", false],
+    ["status", "string", false],
+    ["subject_contains", "string", false],
+    ["tags", "array of string", false],
+    ["thread_id", "uuid", false],
+    ["to_actor", "string", false],
+    ["wait_ms", "integer", false]
+  ],
+  "comm.probe": [
+    ["actor", "string", true],
+    ["since_us", "integer", false],
+    ["stale_minutes", "integer", false]
+  ],
+  "comm.suppression_list": [
+    ["kind", "string", false],
+    ["limit", "integer", false],
+    ["offset", "integer", false],
+    ["scope", "string", false]
+  ],
+  "comm.thread": [
+    ["after", "string", false],
+    ["after_number", "integer", false],
+    ["fields", "array of string", false],
+    ["id", "string", true],
+    ["limit", "integer", false],
+    ["mailbox_actor", "string", false],
+    ["order", "string", false]
+  ],
+  "comm.transport_status": [
+    ["id", "uuid", true]
+  ],
+  "comm.unread": [],
+  "context": [
+    ["budget", "integer", false],
+    ["direction", "string", false],
+    ["entity_ids", "array of string", false],
+    ["fanout", "integer", false],
+    ["hops", "integer", false],
+    ["limit", "integer", false],
+    ["query", "string", false],
+    ["relations", "array of string", false]
+  ],
+  "count": [
+    ["actor", "string", false],
+    ["annotates", "uuid", false],
+    ["event_kind", "string", false],
+    ["event_kinds", "array of string", false],
+    ["group_by", "string", true],
+    ["kind", "string", true],
+    ["outcome", "string", false],
+    ["since", "integer", false],
+    ["substrate", "string", false],
+    ["until", "integer", false],
+    ["verb", "string", false],
+    ["verbs", "array of string", false]
+  ],
+  "db_diagnostics": [
+    ["backend", "string", false],
+    ["size_composition", "boolean", false]
+  ],
+  "exec.events": [
+    ["limit", "integer", false],
+    ["namespace", "string", false],
+    ["run_id", "string", false]
+  ],
+  "exec.identity": [],
+  "exec.receipt": [
+    ["changed_limit", "integer", false],
+    ["id", "string", true],
+    ["namespace", "string", false]
+  ],
+  "exec.runs": [
+    ["actor", "string", true],
+    ["changed_limit", "integer", false],
+    ["limit", "integer", false],
+    ["namespace", "string", false],
+    ["session_id", "string", false],
+    ["tool", "string", false]
+  ],
+  "exec.tree_diff": [
+    ["base", "string", true],
+    ["changed_limit", "integer", false],
+    ["head", "string", true],
+    ["namespace", "string", false]
+  ],
+  "exec.tree_get": [
+    ["namespace", "string", false],
+    ["tree", "string", true]
+  ],
+  "forms.check": [
+    ["answers", "object or array of object", false],
+    ["forms", "array of string", true]
+  ],
+  "forms.export": [],
+  "forms.lint": [],
+  "forms.neighbourhood": [
+    ["depth", "integer", false],
+    ["node", "string", true]
+  ],
+  "forms.resolve": [
+    ["form", "string", false],
+    ["limit", "integer", false],
+    ["min_rung", "string", false],
+    ["min_similarity", "number", false],
+    ["text", "string", true],
+    ["types", "array of string", false]
+  ],
+  "forms.subjects": [
+    ["form", "string", true],
+    ["revision", "string", false]
+  ],
+  "forms.terms": [],
+  "get": [
+    ["hydrate", "array of string", false],
+    ["id", "uuid", false],
+    ["include_deleted", "boolean", false],
+    ["key", "string", false],
+    ["kind", "string", false],
+    ["note_kind", "string", false],
+    ["parse_content", "boolean", false]
+  ],
+  "git.gates": [
+    ["repo", "string", true]
+  ],
+  "git.ingest_cursor": [
+    ["project", "uuid", true],
+    ["source_kind", "string", true]
+  ],
+  "git.issue": [
+    ["comments_from", "integer", false],
+    ["number", "integer", true],
+    ["repo", "string", true]
+  ],
+  "git.issue_list": [
+    ["limit", "integer", false],
+    ["repo", "string", true],
+    ["state", "string", false]
+  ],
+  "git.log": [
+    ["limit", "integer", false],
+    ["path", "string", false],
+    ["ref", "string", false],
+    ["repo", "string", true]
+  ],
+  "git.pr_list": [
+    ["limit", "integer", false],
+    ["repo", "string", true],
+    ["state", "string", false]
+  ],
+  "git.pr_state": [
+    ["conclusions", "array", false],
+    ["number", "integer", true],
+    ["repo", "string", true]
+  ],
+  "git.receipts": [
+    ["actor", "string", false],
+    ["limit", "integer", false],
+    ["offset", "integer", false],
+    ["repo", "string", false],
+    ["session_id", "string", false]
+  ],
+  "git.status": [
+    ["limit", "integer", false],
+    ["repo", "string", true],
+    ["untracked", "string", false]
+  ],
+  "gtd.census": [
+    ["cursor", "object", false],
+    ["include_candidates", "boolean", false],
+    ["limit", "integer", false]
+  ],
+  "gtd.counts": [
+    ["assignee", "string", true],
+    ["include_revisit", "boolean", false],
+    ["limit", "integer", false],
+    ["tag", "string", false]
+  ],
+  "gtd.next": [
+    ["assignee", "string", false],
+    ["fields", "array of string", false],
+    ["include_blocked", "boolean", false],
+    ["include_total", "boolean", false],
+    ["limit", "integer", false],
+    ["offset", "integer", false],
+    ["paged", "boolean", false]
+  ],
+  "gtd.tasks": [
+    ["assignee", "string", false],
+    ["compact", "boolean", false],
+    ["context_entity_id", "uuid", false],
+    ["duplicate_of", "uuid", false],
+    ["fields", "array of string", false],
+    ["include_total", "boolean", false],
+    ["limit", "integer", false],
+    ["offset", "integer", false],
+    ["paged", "boolean", false],
+    ["priority", "string", false],
+    ["revisit_due", "boolean", false],
+    ["status", "string", false],
+    ["tag_mode", "string", false],
+    ["tags", "array of string", false]
+  ],
+  "knowledge.compose": [
+    ["atom_ids", "array of string", false],
+    ["auto_limit", "integer", false],
+    ["blend_kg", "boolean", false],
+    ["domain_ids", "array of string", false],
+    ["explain", "boolean", false],
+    ["max_tokens", "integer", false],
+    ["namespace", "string", false],
+    ["query", "string", true]
+  ],
+  "knowledge.export": [
+    ["format", "string", false]
+  ],
+  "knowledge.fold": [
+    ["budget", "integer", true],
+    ["candidates", "array of object", true],
+    ["category_weights", "object", false],
+    ["diversity_bias", "number", false],
+    ["epistemic_weight", "number", false],
+    ["min_score", "number", false]
+  ],
+  "knowledge.get": [
+    ["id", "string", true],
+    ["include_sections", "boolean", false]
+  ],
+  "knowledge.list": [
+    ["after", "string", false],
+    ["exclude_status", "string", false],
+    ["fields", "array of string", false],
+    ["limit", "integer", false],
+    ["offset", "integer", false],
+    ["status", "string | array<string>", false],
+    ["type", "string", false]
+  ],
+  "knowledge.search": [
+    ["decompose", "boolean", false],
+    ["decompose_threshold", "integer", false],
+    ["exclude_status", "string", false],
+    ["include_drafts", "boolean", false],
+    ["intersection_bonus", "number", false],
+    ["limit", "integer", false],
+    ["min_score", "number", false],
+    ["query", "string", true],
+    ["rerank", "boolean", false],
+    ["rerank_alpha", "number", false],
+    ["role", "string", false],
+    ["status", "string", false],
+    ["type", "string", false],
+    ["weights", "object", false]
+  ],
+  "knowledge.stats": [],
+  "knowledge.suggest": [
+    ["limit", "integer", false],
+    ["query", "string", true],
+    ["role", "string", false]
+  ],
+  "knowledge.topic": [
+    ["domain", "string", false],
+    ["limit", "integer", false],
+    ["query", "string", false]
+  ],
+  "list": [
+    ["actor", "string", false],
+    ["after", "string", false],
+    ["after_key", "string", false],
+    ["created_after", "string", false],
+    ["created_by_actor", "string", false],
+    ["delivered", "boolean", false],
+    ["direction", "string", false],
+    ["entity_kind", "string", false],
+    ["entity_type", "string", false],
+    ["event_kind", "string", false],
+    ["event_kinds", "array of string", false],
+    ["exclude_superseded", "boolean", false],
+    ["from", "string", false],
+    ["key_prefix", "string", false],
+    ["kind", "string", true],
+    ["limit", "integer", false],
+    ["max_weight", "number", false],
+    ["min_weight", "number", false],
+    ["note_kind", "string", false],
+    ["note_status", "string", false],
+    ["observed", "array of uuid", false],
+    ["offset", "integer", false],
+    ["outcome", "string", false],
+    ["parse_content", "boolean", false],
+    ["proposer", "string", false],
+    ["read", "boolean", false],
+    ["relations", "array of string", false],
+    ["selected", "array of uuid", false],
+    ["session_id", "uuid", false],
+    ["since", "integer", false],
+    ["source_id", "uuid", false],
+    ["status", "string", false],
+    ["substrate", "string", false],
+    ["tag_mode", "string", false],
+    ["tags", "array of string", false],
+    ["target_id", "uuid", false],
+    ["thread_id", "string", false],
+    ["to", "string", false],
+    ["until", "integer", false],
+    ["updated_after", "string", false],
+    ["verb", "string", false],
+    ["verbs", "array of string", false]
+  ],
+  "memory.recall": [
+    ["consistency", "string", false],
+    ["created_after", "string", false],
+    ["created_before", "string", false],
+    ["embedding_model", "string", false],
+    ["entity_names", "array", false],
+    ["exclude_tags", "array", false],
+    ["fields", "array of string", false],
+    ["full_content", "boolean", false],
+    ["fusion_strategy", "string", false],
+    ["include_breakdown", "boolean", false],
+    ["include_result_status", "boolean", false],
+    ["include_source_id", "boolean", false],
+    ["include_timings", "boolean", false],
+    ["label", "string", false],
+    ["limit", "integer", false],
+    ["memory_type", "string", false],
+    ["min_salience", "number", false],
+    ["min_score", "number", false],
+    ["namespace", "string", false],
+    ["prefer_tags", "array", false],
+    ["profile_id", "string", false],
+    ["query", "string", true],
+    ["score_floor", "number", false],
+    ["tag_mode", "string", false],
+    ["tags", "array", false],
+    ["timeout_ms", "integer", false],
+    ["top_k", "integer", false],
+    ["visibility_token", "string", false]
+  ],
+  "memory.recall_candidates": [],
+  "memory.recall_embed": [
+    ["include_embeddings", "boolean", false]
+  ],
+  "memory.recall_fuse": [],
+  "memory.recall_rerank": [],
+  "memory.recall_score": [],
+  "moodboard.model": [],
+  "moodboard.preference": [
+    ["board_entity_id", "string", true],
+    ["board_id", "string", true],
+    ["descriptor", "object", true],
+    ["feature_schema_id", "string", true],
+    ["left", "object", true],
+    ["preference_model_id", "string", true],
+    ["right", "object", true],
+    ["source_report_sha256", "string", true]
+  ],
+  "moodboard.search": [
+    ["asset_id", "string", true],
+    ["descriptor_weight", "number", false],
+    ["rerank", "string", false],
+    ["rrf_k", "integer", false],
+    ["top_k", "integer", false]
+  ],
+  "neighbors": [
+    ["after", "string", false],
+    ["direction", "string", false],
+    ["id", "uuid", true],
+    ["include_entity_type", "boolean", false],
+    ["limit", "integer", false],
+    ["min_weight", "number", false],
+    ["neighbor_kinds", "array of string", false],
+    ["projection", "string", false],
+    ["relations", "array of string", false]
+  ],
+  "operation.check": [
+    ["as_of", "string", false],
+    ["basis", "string", false],
+    ["operation", "string", true]
+  ],
+  "operation.export_records": [
+    ["ids", "array of string", false],
+    ["type", "string", false]
+  ],
+  "operation.frontier": [
+    ["as_of", "string", false],
+    ["basis", "string", false],
+    ["group_by", "string", false],
+    ["operation", "string", true]
+  ],
+  "operation.resolve": [
+    ["form", "string", true],
+    ["operation", "string", false],
+    ["revision", "string", false],
+    ["type", "string", false],
+    ["type_namespace", "string", false],
+    ["version", "integer", false]
+  ],
+  "projects.describe": [
+    ["project", "string", true]
+  ],
+  "projects.list": [],
+  "query": [
+    ["limit", "integer", false],
+    ["page_size", "integer", false],
+    ["query", "string", true]
+  ],
+  "resolve": [
+    ["kind", "string", false],
+    ["limit", "integer", false],
+    ["refs", "array of string", true]
+  ],
+  "scan": [
+    ["content", "string", true],
+    ["name", "string", false],
+    ["properties", "object", false]
+  ],
+  "schedule.agenda": [
+    ["after", "string", false],
+    ["after_id", "string", false],
+    ["from", "string", false],
+    ["limit", "integer", false],
+    ["to", "string", false]
+  ],
+  "schema": [],
+  "search": [
+    ["created_after", "string", false],
+    ["created_before", "string", false],
+    ["entity_kind", "string", false],
+    ["entity_type", "string", false],
+    ["follow", "string", false],
+    ["include_superseded", "boolean", false],
+    ["kind", "string", true],
+    ["limit", "integer", false],
+    ["min_rank_score", "number", false],
+    ["min_score", "number", false],
+    ["note_kind", "string", false],
+    ["note_status", "string", false],
+    ["order_by", "string", false],
+    ["properties", "object", false],
+    ["query", "string", true],
+    ["source", "string", false],
+    ["tags", "array", false],
+    ["text_mode", "string", false]
+  ],
+  "session.export": [
+    ["format", "string", false],
+    ["id", "string", true]
+  ],
+  "session.list": [
+    ["agent_id", "string", false],
+    ["fields", "array of string", false],
+    ["limit", "integer", false],
+    ["offset", "integer", false],
+    ["provider", "string", false],
+    ["since", "string", false]
+  ],
+  "session.resume": [
+    ["id", "string", true]
+  ],
+  "session.search": [
+    ["cwd", "string", false],
+    ["limit", "integer", false],
+    ["query", "string", true],
+    ["since", "string", false],
+    ["source", "string", false]
+  ],
+  "session.stats": [],
+  "stats": [],
+  "stream.read": [
+    ["after", "integer", false],
+    ["limit", "integer", false],
+    ["namespace", "string", false],
+    ["stream", "string", true]
+  ],
+  "stream.stat": [
+    ["namespace", "string", false],
+    ["stream", "string", true]
+  ],
+  "telemetry.channels": [],
+  "telemetry.counts": [
+    ["actor", "string", false],
+    ["all_actors", "boolean", false],
+    ["group_by", "array", false],
+    ["kinds", "array", false],
+    ["stream", "string", true],
+    ["window", "object", true]
+  ],
+  "telemetry.read": [
+    ["actor", "string", false],
+    ["all_actors", "boolean", false],
+    ["kinds", "array", false],
+    ["limit", "integer", false],
+    ["since", "integer", false],
+    ["stream", "string", true]
+  ],
+  "tool.call": [
+    ["args", "object", false],
+    ["namespace", "string", false],
+    ["request_id", "string", false],
+    ["tool", "string", false]
+  ],
+  "tool.check": [
+    ["actor", "string", false],
+    ["args", "object", false],
+    ["namespace", "string", false],
+    ["tool", "string", true]
+  ],
+  "tool.describe": [
+    ["actor", "string", false],
+    ["namespace", "string", false],
+    ["tool", "string", true]
+  ],
+  "tool.list": [
+    ["actor", "string", false],
+    ["after", "string", false],
+    ["include_decision", "boolean", false],
+    ["kind", "string", false],
+    ["limit", "integer", false],
+    ["namespace", "string", false],
+    ["offset", "integer", false],
+    ["source", "string", false],
+    ["source_prefix", "string", false]
+  ],
+  "tool.policies": [
+    ["actor", "string", false],
+    ["after", "string", false],
+    ["limit", "integer", false],
+    ["namespace", "string", false],
+    ["policy_id", "string", false]
+  ],
+  "tool.requests": [
+    ["actor", "string", false],
+    ["limit", "integer", false],
+    ["namespace", "string", false],
+    ["status", "string", false],
+    ["tool", "string", false]
+  ],
+  "tool.suggest": [
+    ["actor", "string", false],
+    ["kind", "string", false],
+    ["limit", "integer", false],
+    ["namespace", "string", false],
+    ["query", "string", true]
+  ],
+  "traverse": [
+    ["direction", "string", false],
+    ["ids", "array of uuid", true],
+    ["include_properties", "boolean", false],
+    ["include_roots", "boolean", false],
+    ["limit", "integer", false],
+    ["max_depth", "integer", false],
+    ["min_weight", "number", false],
+    ["relations", "array of string", false]
+  ],
+  "verbs": [
+    ["category", "string", false],
+    ["pack", "string", false]
+  ],
+  "whoami": []
+}
