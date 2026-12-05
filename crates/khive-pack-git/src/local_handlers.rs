@@ -1032,6 +1032,7 @@ impl GitPack {
                 if matches!(
                     prior.verb.as_str(),
                     "git.pr_open"
+                        | "git.issue_open"
                         | "git.pr_review"
                         | "git.pr_edit"
                         | "git.pr_close"
@@ -1136,6 +1137,7 @@ impl GitPack {
                 | "git.push"
                 | "git.fetch"
                 | "git.pr_open"
+                | "git.issue_open"
                 | "git.pr_review"
                 | "git.pr_merge"
                 | "git.pr_edit"

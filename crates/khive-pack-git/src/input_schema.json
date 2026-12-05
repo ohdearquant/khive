@@ -883,5 +883,31 @@
       "source_kind"
     ],
     "additionalProperties": false
+  },
+  "git.issue_open": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1
+      },
+      "body": {
+        "type": "string"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "title",
+      "body"
+    ],
+    "additionalProperties": false
   }
 }
