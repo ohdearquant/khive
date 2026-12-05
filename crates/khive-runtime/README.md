@@ -159,3 +159,10 @@ and the authorization gate
 ## License
 
 Apache-2.0.
+
+## Shared embedding models
+
+Hosts can [share model instances between stores](docs/api/shared-embedding-models.md)
+without sharing vector rows or named-vector caches. Fresh construction validates
+the destination configuration and index bindings before reusing the source's
+provider registry.
