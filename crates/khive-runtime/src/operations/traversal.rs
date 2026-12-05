@@ -5,6 +5,19 @@ use super::{
     SqlValue, TraversalRequest, Uuid,
 };
 
+/// What one neighbor-node screen read found for a set of ids.
+#[derive(Default)]
+struct NodeScreen {
+    /// Ids with a soft-deleted entity or note.
+    deleted: std::collections::HashSet<Uuid>,
+    /// Ids whose live record is stored outside the screened read scope.
+    outside: std::collections::HashSet<Uuid>,
+    /// Ids with no entity or note row on this backend.
+    unresolved: std::collections::HashSet<Uuid>,
+    /// Visible live entity-kind hints.
+    entity_kinds: HashMap<Uuid, String>,
+}
+
 fn note_graph_name(note: &Note) -> String {
     note.name
         .as_deref()
@@ -294,38 +307,46 @@ impl KhiveRuntime {
     /// namespace selection and enrichment; an optional namespace may only
     /// narrow its visible set. Like the ordinary neighbor read, resolution and
     /// adjacency are separate reads rather than an atomic record snapshot.
+    ///
+    /// Neighbor records this backend holds outside the caller's read scope
+    /// are not returned; [`crate::VerbRegistry::neighbors_for_kg_read`] also
+    /// screens the records other backends hold.
     pub async fn neighbors_for_resolved_kg_read(
         &self,
         token: &NamespaceToken,
         node_id: Uuid,
         options: crate::KgNeighborRead,
     ) -> RuntimeResult<Vec<NeighborHit>> {
-        self.neighbors_for_resolved_kg_read_inner(token, node_id, options, false)
+        self.neighbors_for_resolved_kg_window(token, node_id, options, false)
             .await
-            .map(|(hits, _)| hits)
+            .map(|window| window.hits)
     }
 
     /// Expand a resolved origin and return visible live entity-kind hints for
     /// mailbox endpoint checks. Lightweight projections obtain these hints in
     /// the existing deletion-screen read, without enriching the returned hits.
     /// Missing hints still require the owning message-note backend's policy read.
+    ///
+    /// The window also reports how many hits were read before records
+    /// outside the read scope were dropped, and which hit ids this backend
+    /// holds no record for, so the caller can screen those on other backends.
     pub async fn neighbors_for_resolved_kg_read_with_entity_kinds(
         &self,
         token: &NamespaceToken,
         node_id: Uuid,
         options: crate::KgNeighborRead,
-    ) -> RuntimeResult<(Vec<NeighborHit>, HashMap<Uuid, String>)> {
-        self.neighbors_for_resolved_kg_read_inner(token, node_id, options, true)
+    ) -> RuntimeResult<crate::KgNeighborWindow> {
+        self.neighbors_for_resolved_kg_window(token, node_id, options, true)
             .await
     }
 
-    async fn neighbors_for_resolved_kg_read_inner(
+    pub(crate) async fn neighbors_for_resolved_kg_window(
         &self,
         token: &NamespaceToken,
         node_id: Uuid,
         options: crate::KgNeighborRead,
         with_entity_kinds: bool,
-    ) -> RuntimeResult<(Vec<NeighborHit>, HashMap<Uuid, String>)> {
+    ) -> RuntimeResult<crate::KgNeighborWindow> {
         let crate::KgNeighborRead {
             mut query,
             after,
@@ -347,19 +368,32 @@ impl KhiveRuntime {
         }
         hits.sort_by_key(|h| (h.node_id, h.edge_id));
         hits.dedup_by_key(|h| (h.node_id, h.edge_id));
-        if enrich {
-            self.enrich_neighbor_hits(token, &mut hits).await;
-        }
-        // Filter out soft-deleted entity nodes.
         let candidate_ids: Vec<Uuid> = hits.iter().map(|h| h.node_id).collect();
-        let (deleted, entity_kinds) = self
+        let screen = self
             .neighbor_node_screen(
                 candidate_ids,
                 (with_entity_kinds && !enrich).then_some(token),
+                Some(token.visible_namespaces()),
             )
             .await?;
-        if !deleted.is_empty() {
-            hits.retain(|h| !deleted.contains(&h.node_id));
+        // Counted before any screen, so a windowed caller sees a full window
+        // as full even when deleted or out-of-scope records fill part of it.
+        let scanned = hits.len();
+        // Filter out soft-deleted entity and note nodes.
+        if !screen.deleted.is_empty() {
+            hits.retain(|h| !screen.deleted.contains(&h.node_id));
+        }
+        // A neighbor record outside the read scope is not returned, whatever
+        // the edge's namespace (ADR-007, `neighbors` and `traverse`
+        // qualification, point 2). The anchor itself (a self-loop) was named
+        // by the caller and is kept.
+        if !screen.outside.is_empty() {
+            hits.retain(|h| h.node_id == node_id || !screen.outside.contains(&h.node_id));
+        }
+        let mut unresolved = screen.unresolved;
+        unresolved.remove(&node_id);
+        if enrich {
+            self.enrich_neighbor_hits(token, &mut hits).await;
         }
         // Restore the weight-descending, node_id-ascending order the storage
         // layer established (khive-db graph.rs `ORDER BY weight DESC, node_id
@@ -374,7 +408,12 @@ impl KhiveRuntime {
                 .then(a.node_id.cmp(&b.node_id))
                 .then(a.edge_id.cmp(&b.edge_id))
         });
-        Ok((hits, entity_kinds))
+        Ok(crate::KgNeighborWindow {
+            hits,
+            entity_kinds: screen.entity_kinds,
+            scanned,
+            unresolved,
+        })
     }
 
     /// Find live `annotates` edges targeting one record without applying a
@@ -461,15 +500,21 @@ impl KhiveRuntime {
 
         self.directed_neighbors_for_resolved_kg_read(token, node_id, query, None)
             .await
+            .map(|(hits, _)| hits)
     }
 
+    /// Also returns the hit ids this backend holds no record for; another
+    /// backend may hold them.
     pub(crate) async fn directed_neighbors_for_resolved_kg_read(
         &self,
         token: &NamespaceToken,
         node_id: Uuid,
         query: NeighborQuery,
         namespace: Option<&crate::Namespace>,
-    ) -> RuntimeResult<Vec<(NeighborHit, Direction)>> {
+    ) -> RuntimeResult<(
+        Vec<(NeighborHit, Direction)>,
+        std::collections::HashSet<Uuid>,
+    )> {
         let namespaces = crate::kg_read::neighbor_read_namespaces(token, namespace)?;
         let mut hits: Vec<DirectedNeighborHit> = Vec::new();
         for ns in namespaces {
@@ -497,18 +542,24 @@ impl KhiveRuntime {
                 direction_sort_rank(&h.direction),
             )
         });
+        // Filter out soft-deleted nodes and neighbor records outside the read
+        // scope (ADR-007, `neighbors` and `traverse` qualification, point 2).
+        // The anchor itself (a self-loop) was named by the caller and is kept.
+        let candidate_ids: Vec<Uuid> = hits.iter().map(|h| h.hit.node_id).collect();
+        let screen = self
+            .neighbor_node_screen(candidate_ids, None, Some(token.visible_namespaces()))
+            .await?;
+        hits.retain(|h| {
+            !screen.deleted.contains(&h.hit.node_id)
+                && (h.hit.node_id == node_id || !screen.outside.contains(&h.hit.node_id))
+        });
+        let mut unresolved = screen.unresolved;
+        unresolved.remove(&node_id);
 
         let mut plain_hits: Vec<NeighborHit> = hits.iter().map(|h| h.hit.clone()).collect();
         self.enrich_neighbor_hits(token, &mut plain_hits).await;
         for (dh, enriched) in hits.iter_mut().zip(plain_hits) {
             dh.hit = enriched;
-        }
-
-        // Filter out soft-deleted entity nodes.
-        let candidate_ids: Vec<Uuid> = hits.iter().map(|h| h.hit.node_id).collect();
-        let deleted = self.deleted_entity_ids(candidate_ids).await?;
-        if !deleted.is_empty() {
-            hits.retain(|h| !deleted.contains(&h.hit.node_id));
         }
         // Same global weight-descending/node_id-ascending restore as
         // `neighbors_with_query`: the (node_id, edge_id, direction) sort above
@@ -521,7 +572,10 @@ impl KhiveRuntime {
                 .then(a.hit.node_id.cmp(&b.hit.node_id))
                 .then(a.hit.edge_id.cmp(&b.hit.edge_id))
         });
-        Ok(hits.into_iter().map(|h| (h.hit, h.direction)).collect())
+        Ok((
+            hits.into_iter().map(|h| (h.hit, h.direction)).collect(),
+            unresolved,
+        ))
     }
 
     /// Traverse the graph from a set of root nodes.
@@ -564,21 +618,26 @@ impl KhiveRuntime {
         // is needed and what it enforces).
         let mut paths =
             merge_traversal_paths_by_root(paths, Some(request.options.effective_limit()));
-        self.enrich_path_nodes(token, &mut paths, request.include_properties)
-            .await;
-        // Filter out soft-deleted entity nodes from all path nodes.
+        // Filter out soft-deleted nodes, and path nodes outside the read scope
+        // (ADR-007, `neighbors` and `traverse` qualification, point 2); the
+        // roots were named by the caller and are kept.
         let all_node_ids: Vec<Uuid> = paths
             .iter()
             .flat_map(|p| p.nodes.iter().map(|n| n.node_id))
             .collect();
-        let deleted = self.deleted_entity_ids(all_node_ids).await?;
-        if !deleted.is_empty() {
-            for path in paths.iter_mut() {
-                path.nodes.retain(|n| !deleted.contains(&n.node_id));
-                recompute_total_weight(path);
-            }
-            paths.retain(|p| !p.nodes.is_empty());
-        }
+        let screen = self
+            .neighbor_node_screen(all_node_ids, None, Some(token.visible_namespaces()))
+            .await?;
+        let mut drop = screen.deleted;
+        drop.extend(
+            screen
+                .outside
+                .into_iter()
+                .filter(|id| !request.roots.contains(id)),
+        );
+        Self::drop_path_nodes(&mut paths, &drop);
+        self.enrich_path_nodes(token, &mut paths, request.include_properties)
+            .await;
         Ok(paths)
     }
 
@@ -601,26 +660,70 @@ impl KhiveRuntime {
     /// swallowing its failure would let soft-deleted nodes back into
     /// `neighbors`/`traverse` results instead of surfacing the retryable
     /// admission failure those callers otherwise promise.
+    #[cfg(test)]
     pub(super) async fn deleted_entity_ids(
         &self,
         ids: Vec<Uuid>,
     ) -> RuntimeResult<std::collections::HashSet<Uuid>> {
-        self.neighbor_node_screen(ids, None)
+        self.neighbor_node_screen(ids, None, None)
             .await
-            .map(|(deleted, _)| deleted)
+            .map(|screen| screen.deleted)
     }
 
-    /// Share the deletion-screen statement with optional live entity-kind
-    /// hints. Only the caller's visible entity namespaces supply hints; note
+    /// The subset of `ids` whose live entity or note on this backend is
+    /// stored in a namespace outside `scope`.
+    ///
+    /// Neighbor and traversal results are a multi-record read: an edge in the
+    /// caller's read scope may join a record that is not, and that record is
+    /// not returned (ADR-007, `neighbors` and `traverse` qualification,
+    /// point 2). An id with no live record on this backend is not in the
+    /// result: it is a dangling endpoint or a record another backend holds,
+    /// which the caller screens there.
+    pub async fn ids_outside_read_scope(
+        &self,
+        ids: Vec<Uuid>,
+        scope: &[crate::Namespace],
+    ) -> RuntimeResult<std::collections::HashSet<Uuid>> {
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        let ids: Vec<Uuid> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
+        self.neighbor_node_screen(ids, None, Some(scope))
+            .await
+            .map(|screen| screen.outside)
+    }
+
+    /// Remove the nodes named in `drop` from every path, recompute each
+    /// path's weight, and drop paths left with no node. Screens traversal
+    /// results for records outside the caller's read scope.
+    pub fn drop_path_nodes(paths: &mut Vec<GraphPath>, drop: &std::collections::HashSet<Uuid>) {
+        if drop.is_empty() {
+            return;
+        }
+        for path in paths.iter_mut() {
+            path.nodes.retain(|n| !drop.contains(&n.node_id));
+            recompute_total_weight(path);
+        }
+        paths.retain(|p| !p.nodes.is_empty());
+    }
+
+    /// Share one statement for the deletion screen, the read-scope screen and
+    /// optional live entity-kind hints.
+    ///
+    /// With neither `kind_token` nor `scope`, only deleted ids are read.
+    /// Otherwise every entity and note row for `ids` is read, and the screen
+    /// also names live ids stored outside `scope` and ids with no row on this
+    /// backend. Only the caller's visible entity namespaces supply hints; note
     /// kinds are not inferred from this backend when notes may route elsewhere.
     async fn neighbor_node_screen(
         &self,
         ids: Vec<Uuid>,
         kind_token: Option<&NamespaceToken>,
-    ) -> RuntimeResult<(std::collections::HashSet<Uuid>, HashMap<Uuid, String>)> {
+        scope: Option<&[crate::Namespace]>,
+    ) -> RuntimeResult<NodeScreen> {
+        let mut screen = NodeScreen::default();
         if ids.is_empty() {
-            return Ok((std::collections::HashSet::new(), HashMap::new()));
+            return Ok(screen);
         }
+        let wide = kind_token.is_some() || scope.is_some();
         let id_strs: Vec<String> = ids.iter().map(|u| u.to_string()).collect();
         let n = id_strs.len();
         // Each UNION half gets its OWN numbered-placeholder block (?1..?n for
@@ -636,13 +739,13 @@ impl KhiveRuntime {
             .map(|i| format!("?{}", n + i + 1))
             .collect::<Vec<_>>()
             .join(",");
-        let sql_str = if kind_token.is_some() {
+        let sql_str = if wide {
             format!(
                 "SELECT id, kind, namespace, deleted_at IS NOT NULL AS is_deleted \
                  FROM entities WHERE id IN ({entities_placeholders}) \
                  UNION ALL \
-                 SELECT id, NULL, NULL, 1 FROM notes \
-                 WHERE id IN ({notes_placeholders}) AND deleted_at IS NOT NULL"
+                 SELECT id, NULL, namespace, deleted_at IS NOT NULL AS is_deleted \
+                 FROM notes WHERE id IN ({notes_placeholders})"
             )
         } else {
             format!(
@@ -663,46 +766,52 @@ impl KhiveRuntime {
             params,
             label: Some("deleted_entity_ids".into()),
         };
-        let mut out = std::collections::HashSet::new();
-        let mut entity_kinds = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
         let sql = self.sql();
         let mut reader = sql.reader().await?;
         let rows = reader.query_all(stmt).await?;
         for row in rows {
-            if let Some(col) = row.columns.first() {
-                if let SqlValue::Text(s) = &col.value {
-                    if let Ok(u) = s.parse::<Uuid>() {
-                        if kind_token.is_none()
-                            || matches!(
-                                row.columns.get(3).map(|col| &col.value),
-                                Some(SqlValue::Integer(1))
-                            )
-                        {
-                            out.insert(u);
-                        } else if let (
-                            Some(token),
-                            Some(SqlValue::Text(kind)),
-                            Some(SqlValue::Text(namespace)),
-                            Some(SqlValue::Integer(0)),
-                        ) = (
-                            kind_token,
-                            row.columns.get(1).map(|col| &col.value),
-                            row.columns.get(2).map(|col| &col.value),
-                            row.columns.get(3).map(|col| &col.value),
-                        ) {
-                            if token
-                                .visible_namespaces()
-                                .iter()
-                                .any(|ns| ns.as_str() == namespace.as_str())
-                            {
-                                entity_kinds.insert(u, kind.clone());
-                            }
+            let Some(SqlValue::Text(s)) = row.columns.first().map(|col| &col.value) else {
+                continue;
+            };
+            let Ok(u) = s.parse::<Uuid>() else {
+                continue;
+            };
+            if !wide {
+                screen.deleted.insert(u);
+                continue;
+            }
+            seen.insert(u);
+            match row.columns.get(3).map(|col| &col.value) {
+                Some(SqlValue::Integer(1)) => {
+                    screen.deleted.insert(u);
+                }
+                Some(SqlValue::Integer(0)) => {
+                    let Some(SqlValue::Text(namespace)) = row.columns.get(2).map(|col| &col.value)
+                    else {
+                        continue;
+                    };
+                    let in_scope = |visible: &[crate::Namespace]| {
+                        visible.iter().any(|ns| ns.as_str() == namespace.as_str())
+                    };
+                    if scope.is_some_and(|scope| !in_scope(scope)) {
+                        screen.outside.insert(u);
+                    }
+                    if let (Some(token), Some(SqlValue::Text(kind))) =
+                        (kind_token, row.columns.get(1).map(|col| &col.value))
+                    {
+                        if in_scope(token.visible_namespaces()) {
+                            screen.entity_kinds.insert(u, kind.clone());
                         }
                     }
                 }
+                _ => {}
             }
         }
-        Ok((out, entity_kinds))
+        if wide {
+            screen.unresolved = ids.into_iter().filter(|id| !seen.contains(id)).collect();
+        }
+        Ok(screen)
     }
 
     /// Populate `name` and `kind` on each `NeighborHit` from the corresponding

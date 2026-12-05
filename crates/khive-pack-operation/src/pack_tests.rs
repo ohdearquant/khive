@@ -319,3 +319,26 @@ async fn a_name_that_reads_a_node_other_than_a_field_is_an_error() {
         "{message}"
     );
 }
+
+/// The bounds a records document is held to are written out in the descriptions of the two
+/// verbs that enforce them, so a change to a bound that leaves the text behind fails here.
+#[test]
+fn the_records_verbs_state_the_document_bounds_they_enforce() {
+    use super::records::{
+        MAX_DOCUMENT_OPERATIONS, MAX_DOCUMENT_PAYLOAD_BYTES, MAX_DOCUMENT_RECORDS,
+    };
+    let bound = format!(
+        "A document over {MAX_DOCUMENT_OPERATIONS} operations, {MAX_DOCUMENT_RECORDS} records or {MAX_DOCUMENT_PAYLOAD_BYTES} bytes of payload is refused"
+    );
+    for verb in ["operation.export_records", "operation.import_records"] {
+        let handler = super::OPERATION_HANDLERS
+            .iter()
+            .find(|handler| handler.name == verb)
+            .unwrap_or_else(|| panic!("{verb} is a handler of the pack"));
+        assert!(
+            handler.description.contains(&bound),
+            "{verb} states \"{bound}\": {}",
+            handler.description
+        );
+    }
+}

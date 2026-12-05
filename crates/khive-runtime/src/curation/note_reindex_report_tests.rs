@@ -994,3 +994,65 @@ async fn public_note_update_keeps_healthy_truncation_success_and_unfenced_noop()
         .unwrap();
     assert_eq!(events, 2);
 }
+
+#[tokio::test]
+async fn an_update_that_keeps_the_text_calls_no_embedder() {
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let (runtime, token, note, _, _) =
+        fixture_with_embed_calls(Fault::None, embed_calls.clone()).await;
+    // Index the note under both models first; later updates without an
+    // explicit `embed` re-embed it only because it already has vectors.
+    let (note, _) = runtime
+        .update_note_with_embedding_report(
+            &token,
+            note.id,
+            NotePatch {
+                content: Some("indexed note report text".into()),
+                write_options: crate::note_write::NoteWriteOptions {
+                    embed: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 2);
+
+    // Properties and salience change and the note gets a new version, but the
+    // indexed text (name and content) stays the same, so no model is asked.
+    let (updated, _) = runtime
+        .update_note_with_embedding_report(
+            &token,
+            note.id,
+            NotePatch {
+                properties: Some(serde_json::json!({"step": 1})),
+                salience: Some(Some(0.3)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.version, note.version + 1);
+    assert_eq!(updated.content, note.content);
+    assert_eq!(
+        embed_calls.load(Ordering::SeqCst),
+        2,
+        "an update that leaves name and content alone must not re-embed"
+    );
+
+    // Control: a content change on the same indexed note, also without an
+    // explicit `embed`, embeds once per model.
+    runtime
+        .update_note_with_embedding_report(
+            &token,
+            note.id,
+            NotePatch {
+                content: Some("changed note report text".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 4);
+}

@@ -328,6 +328,27 @@ fn each_field_rule_rejects_its_entry() {
             },
             "text_export must be none, local:<dir> or repo:<path>",
         ),
+        (
+            ProjectConfig {
+                text_export: Some("repo:/etc/khive".to_string()),
+                ..entry("store", &store)
+            },
+            "text_export repo: must be a relative path inside the repository",
+        ),
+        (
+            ProjectConfig {
+                text_export: Some("repo:../outside".to_string()),
+                ..entry("store", &store)
+            },
+            "text_export repo: must be a relative path inside the repository",
+        ),
+        (
+            ProjectConfig {
+                text_export: Some("repo:docs/../../outside".to_string()),
+                ..entry("store", &store)
+            },
+            "text_export repo: must be a relative path inside the repository",
+        ),
     ];
 
     for (config, check) in cases {

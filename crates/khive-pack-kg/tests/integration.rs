@@ -5958,11 +5958,11 @@ async fn get_edge_excludes_soft_deleted_annotating_note() {
     );
 }
 
-/// ADR-007 by-ID reads are namespace-agnostic. Fetching a foreign edge must
-/// therefore include annotations even when neither the edge nor its annotating
-/// note is visible to the caller's explicit namespace.
+/// The edge named by id is returned whatever its namespace (ADR-007 by-ID
+/// reads), but its annotating notes are records the caller did not name, so
+/// a note outside the caller's read scope is not listed.
 #[tokio::test]
-async fn get_edge_cross_namespace_includes_foreign_annotation() {
+async fn get_edge_cross_namespace_omits_annotation_outside_read_scope() {
     let pack = pack();
 
     let source = pack
@@ -6015,18 +6015,40 @@ async fn get_edge_cross_namespace_includes_foreign_annotation() {
         .await
         .expect("create annotating note in ns-a");
 
+    let owner_view = pack
+        .dispatch("get", json!({"id": edge_id, "namespace": "ns-a"}))
+        .await
+        .expect("get edge from ns-a");
+    let owner_annotations = owner_view["annotations"]
+        .as_array()
+        .expect("edge get must include annotations");
+    assert_eq!(
+        owner_annotations.len(),
+        1,
+        "the annotation is listed in its own namespace"
+    );
+    assert_eq!(owner_annotations[0]["id"], note["id"]);
+
     let fetched = pack
         .dispatch("get", json!({"id": edge_id, "namespace": "ns-b"}))
         .await
         .expect("get foreign edge from ns-b");
+    assert_eq!(
+        fetched["id"], edge["id"],
+        "the named edge is still returned"
+    );
     let annotations = fetched["annotations"]
         .as_array()
         .expect("edge get must include annotations");
-    assert_eq!(annotations.len(), 1, "foreign annotation must be returned");
-    assert_eq!(annotations[0]["id"], note["id"]);
-    assert_eq!(
-        annotations[0]["content"],
-        "cross-namespace edge annotation content"
+    assert!(
+        annotations.is_empty(),
+        "an annotation outside the read scope must not be listed; got {annotations:?}"
+    );
+    assert!(
+        !fetched
+            .to_string()
+            .contains("cross-namespace edge annotation content"),
+        "the out-of-scope annotation body must not appear"
     );
 }
 

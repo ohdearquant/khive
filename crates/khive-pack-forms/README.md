@@ -28,6 +28,16 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 
 ## Types and edges
 
+When `forms.add_item` receives `field`, the reply and item detail keep the complete validated
+proposal as `proposed_field`: name, definition, value type, aliases, choice values and their
+definitions, exclusive (default false), and comparison when supplied. Empty lists are kept as
+`[]`. This is historical evidence captured before alias conflicts are filtered; it survives
+`forms.same` and `forms.split` even when the item is bound to a different field. An unresolved
+proposal claims no field name or alias and does not create or bind a field implicitly. Requests
+using `same_as` and historical items without a proposal omit the property. Export/replay preserve
+it without UUID remapping and retain the `khive.forms/1` format for this passive extension;
+malformed proposal metadata refuses replay before any write.
+
 All ten types are `concept` entities: `form_issuer`, `document_type`, `form`, `form_section`, `form_item`, `field`, `field_value`, `form_rule`, `form_subject` and `form_term`. The pack adds typed endpoint rules for `contains`, `variant_of`, `links_to`, `competes_with`, `composed_with`, `precedes`, `depends_on` and `enables` between them; `depends_on`, `precedes` and `links_to` between concepts are open only for these pairs.
 
 A document may relate its form to other forms (`relations`: a relation and a form id, with an optional revision). A relation to a form that is loaded is written as an edge. One to a form not loaded yet is kept on the form as `relations_pending`, which `forms.neighbourhood` shows, and is written when that form loads; the load that writes it counts it as `relations_completed`. A pending relation that names no revision is written by the first revision of that form loaded, and later revisions leave it alone. A symmetric relation that both documents state is written once. A relation to the form itself, or to a form id that has several loaded revisions with none named, is not kept and comes back as a warning.
@@ -69,6 +79,19 @@ An item may say which subject already holds its value apart from the one who wri
 A form may hold two of its lines to match or to differ (`constraints`: `must` is `match` or `differ`, `lines` names two lines by subject, field and state, `text` is optional). Each field compares its answers one way (`comparison`): `exact`, `folded` (case and spacing ignored), `digits` (only the digits count, and a pair where an answer holds no digit is not compared), or `key`, where each answer carries a caller-supplied `key`. A field that states no comparison compares exactly. `forms.load` refuses a constraint whose lines are not printed on the form or compare differently, and a field reused with another comparison than the one it was loaded with, no comparison counting as `exact`, so a later form never changes what an earlier form's constraint means.
 
 `forms.check` takes answers keyed by subject, field, row and state, fills only the lines they belong to, and reports each line a necessity leaves open as a `missing` finding. An answer that names no subject fills only lines about none; where the checked forms ask for its field only of subjects, it comes back unplaced. A line whose subject, section or item is enabled by a rule whose premise does not hold is not asked, and counted apart. An answer that fills only lines that are not asked comes back under `answers_not_asked` and holds no premise, so it brings nothing else into play. This holds for forms loaded without subjects as well: an answer to a line that a printed rule brings into play, given while the rule's premise does not hold, makes the check inconsistent. A required line that is bound to no field yet is reported as `line_without_field`. A constraint whose two lines are answered and asked, and whose answers break it, is reported as `constraint_unmet` naming both lines; one that cannot be compared, such as a `key` comparison with an answer that gives no key, comes back under `constraints_unchecked`. A `missing` finding names who writes the line and who already holds it. Answers that fit no subject or line come back with the reason.
+
+A rule conclusion may select a printed item by an unambiguous label (`{"item":"Name"}`), or by
+label and order (`{"item":{"label":"Name","order":7}}`) when the label repeats. Both identify
+items only in the rule's own form revision. The object has exactly `label` and `order`, both
+required and non-null; labels use the existing case, punctuation and spacing normalization.
+Selector order uses the existing JSON-number or i64 integer-text parser, then refuses a JSON
+number with a fractional part. Zero and negative orders remain accepted, and matching keeps
+the exact item key: integer `7` does not match `7.0`. An item's own loaded order may still have
+a fractional part, such as `7.5`; this restriction applies only to the object selector.
+An unknown member, missing item or ambiguous string label refuses the whole load. The selected
+item remains the ordinary `enables` target, shown by its ID and key in neighbourhood edges and
+by its label and order in the form outline. Export/replay preserves the target key with fresh
+UUIDs and retains `khive.forms/1` for this selector alone. `links_to` keeps its string grammar.
 
 Two limits hold for now. A `one_of` group counts a choice line by its field, so the options of one choice cannot sit in different groups. A line repeats at most 100 times, because a check reports each unfilled row.
 

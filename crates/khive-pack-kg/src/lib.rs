@@ -16,6 +16,7 @@ mod verb_catalog;
 pub mod vocab;
 
 pub use entity_type_registry::{EntityTypeDef, EntityTypeRegistry, ResolvedType};
+pub use handlers::count_open_proposals;
 pub use khive_types::EntityKind;
 pub use pack::KgPack;
 pub use verb_catalog::native_verb_catalog;
