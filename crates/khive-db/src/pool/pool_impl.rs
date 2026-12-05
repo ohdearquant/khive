@@ -1013,7 +1013,24 @@ impl ConnectionPool {
         &self,
         purpose: StandaloneReaderPurpose,
     ) -> Result<Connection, SqliteError> {
-        let path = self.read_connection_path()?;
+        let path = if purpose == StandaloneReaderPurpose::DatabaseCopy {
+            if self.config.code_map_vfs.is_some() {
+                return Err(SqliteError::InvalidConfig(
+                    "governed code maps are excluded from database copies".into(),
+                ));
+            }
+            self.canonical_path().ok_or_else(|| {
+                SqliteError::InvalidConfig("database copy requires a file-backed source".into())
+            })?
+        } else {
+            self.read_connection_path()?
+        };
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        if purpose == StandaloneReaderPurpose::DatabaseCopy {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
 
         #[cfg(any(unix, windows))]
         if let Some(identity_path) = self.identity_path.as_deref() {
@@ -1023,9 +1040,7 @@ impl ConnectionPool {
         let conn = claimed_file_identity::open_connection(
             &self.config,
             path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
+            flags,
             self.identity_path.as_deref(),
         )?;
         #[cfg(any(unix, windows))]
