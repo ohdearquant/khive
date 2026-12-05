@@ -4116,9 +4116,10 @@ part). A part given an empty list of roles has no allowed role. A declaration th
 refused with `approver_part_unknown`. No published type and no existing call is broken: `define`
 refuses members it does not know, so no type published before this amendment declares approvers,
 every such type reads as a `define` with no `approvers` member, and every `define` call accepted
-today is accepted unchanged. No approval is stored before this amendment either:
-`operation_approvals` and `approve` are built in A15.12 step 5, to this amendment, so no approval
-of section 11's single requirements part exists to carry over.
+today is accepted unchanged. No proposal or approval is stored before this amendment either:
+`propose` is built in A15.12 step 4, and `operation_approvals` and `approve` in step 5, all to
+this amendment, so no proposal names section 11's single requirements part and no approval of it
+exists to carry over.
 
 ### A21.2 What a part's digest covers
 
@@ -4126,38 +4127,45 @@ A part's digest is the digest of the canonical form of the part's name (A21.1) a
 content:
 
 - a requirement part: the requirement as declared (`level`, `resolved_by`, `per`, `holds`,
-  `max_age`), with the slots, steps, checks and fields its terms read named, and the bodies of the
-  named conditions they read (A5.1);
+  `max_age`), with the slots, steps, checks and fields its terms read named, the declarations of
+  those fields (A4.1), and the bodies of the named conditions they read (A5.1);
 - a slot part: the slot (its role, qualifier, kind, whether it repeats, and its `issuer_classes`),
   and each step it performs: the step's name, the compiled content of its step type with the step
   type's own id, version and pin digest left out, its `after` and the edges A2.3 derives for it as
   the names of the steps they point to, the rules that skip, activate, hold or require it with the
-  bodies of the named conditions they read, and the names of the variants that name it;
+  bodies of the named conditions they read, and each variant that names it: its name, its place in
+  the type's variant order and its `when`, with the bodies of the named conditions that reads;
 - the outcome part: the outcome as the type states it, with the steps and status words it reads
   named.
 
 A part's digest never holds the content of another part (a step before it is in it by name only),
 the type's id or version, the roles that may approve it (A21.3), sources (section 8), or anything
 else of the type. A new version that changes nothing a part covers keeps that part's digest and its
-approvals, so a version-only republish keeps every approval and a change elsewhere in the type asks
-again for no part it does not touch. Because the name is in it, two parts with the same content,
-such as two requirements with the same terms, have different digests, and an approval of one never
-counts for the other. Renaming a part changes its digest, and renaming a step changes every part
-that names it. Section 11's digest of the whole is still computed and given by `contract`: it is
-the digest `frontier` and `check` report for an operation's version (section 11), and no approval
-is matched by it.
+approvals, so a version-only republish, one that changes the version and nothing else, `approvers`
+included, keeps every approval, and a change elsewhere in the type asks again for no part it does
+not touch. A requirement's approval covers its terms and the declarations of the fields they read;
+a change to a step a term names asks again for that step's slot part, not for the requirement.
+Because the name is in it, two parts with the same content, such as two requirements with the
+same terms, have different digests, and an approval of one never counts for the other. Renaming a
+part changes its digest, and renaming a step changes every part that names it. Section 11's digest
+of the whole is still computed and given by `contract`: it is the digest `frontier` and `check`
+report for an operation's version (section 11), and no approval is matched by it.
 
 ### A21.3 Approving roles are read at the read
 
 The roles allowed to approve a part are not in its digest. `approve` still refuses an actor whose
-role the version does not allow for the part (A15.7). Through a proposal, `approve` also refuses,
-writing nothing, the actor the proposal's kg change set records as its proposer, whatever its role
-(`approver_is_proposer`): a version 1 proposal names its own approvers and the approval that
-completes it publishes it (A15.7), so without this one actor could propose and publish alone. A
-version published by `define` is published by that call and not by its approvals, and any actor
-whose role it allows may approve its parts. Whether a stored approval counts is read against the
-version being read: an approval row matching a part's digest counts only when that
-version allows the row's role for that part. A new version that changes only who may approve keeps
+role the version does not allow for the part (A15.7). `approve` also refuses, writing nothing, the
+version's author, whatever its role (`approver_is_author`): for a version approved through a
+proposal, of any version, the actor the proposal's kg change set records as its proposer; for a
+version published by `define`, the actor whose call published it, which `define` stores with the
+version (`published_by`, added in A15.12 step 5). So no actor approves a version it wrote, and one
+actor cannot propose and publish alone, since the approval that completes a version 1 proposal
+publishes it (A15.7). Where the author is the only actor holding a role a part allows, that part
+waits for another actor with the role. The check is made when `approve` writes its row. A type
+published before this amendment stores no author, and it declares no approvers (A21.1), so no
+actor may approve it. Whether a stored approval counts is read against the version being read: an
+approval row matching a part's digest counts only when that version allows the row's role for that
+part. A new version that changes only who may approve keeps
 every part digest, and of the approvals that match, those whose role it still allows count and the
 others do not. `contract` gives, per part, its digest, `approvals` (the rows matching the digest
 whose role the version allows) and `approvals_not_allowed` (the rows matching the digest whose role
@@ -4195,5 +4203,8 @@ made under. Withdrawing one approval is not part of this amendment.
   approval counts, and `approve` refuses that role for the new version.
 - A later version that allows again a role an earlier version left out counts that role's approvals
   whose digest still matches, each given with the version it was made under.
-- `approve` through a proposal by the actor the proposal records as its proposer is refused with
-  `approver_is_proposer`, whatever its role; another actor whose role is allowed is accepted.
+- `approve` by the version's author is refused with `approver_is_author`, whatever its role: the
+  proposer through its proposal, of any version, and the actor that published a version by
+  `define`; another actor whose role is allowed is accepted.
+- A variant whose `when` changes changes the slot part of every step it names, and a change to the
+  declaration of a field a requirement reads changes that requirement's part.
