@@ -4129,8 +4129,9 @@ it.
 
 ### A21.2 What a part's digest covers
 
-A part's digest is the digest of the canonical form of the part's name (A21.1) and that part's own
-content:
+A part's digest is the digest of the canonical form (section 13) of one object with two members,
+the part's name (A21.1) and that part's own content, so no other name and content give the same
+bytes. The content is:
 
 - a requirement part: the requirement as declared (`level`, `resolved_by`, `per`, `holds`,
   `max_age`), with the slots, steps, checks and fields its terms read named, the declarations of
@@ -4147,15 +4148,16 @@ content:
 A part's digest never holds the content of another part (a step before it is in it by name only),
 the type's id or version, the roles that may approve it (A21.3), sources (section 8), or anything
 else of the type. A new version that changes nothing a part covers keeps that part's digest and its
-approvals, so a version-only republish, one that changes the version and nothing else, `approvers`
-included, keeps every approval, and a change elsewhere in the type asks again for no part it does
-not touch. A requirement's approval covers its terms and the declarations of the fields they read;
-a change to a step a term names asks again for that step's slot part, not for the requirement.
-Because the name is in it, two parts with the same content, such as two requirements with the
-same terms, have different digests, and an approval of one never counts for the other. Renaming a
-part changes its digest, and renaming a step changes every part that names it. Section 11's digest
-of the whole is still computed and given by `contract`: it is the digest `frontier` and `check`
-report for an operation's version (section 11), and no approval is matched by it.
+approvals, so a version-only republish, one that changes the version and leaves everything else
+unchanged, `approvers` included, keeps every approval, and a change elsewhere in the type asks
+again for no part it does not touch. A requirement's approval covers its terms and the declarations
+of the fields they read; a change to a step a term names asks again for that step's slot part, not
+for the requirement. Because the name is in it, two parts with the same content, such as two
+requirements with the same terms, have different digests, and an approval of one never counts for
+the other. Renaming a part changes its digest, and renaming a step changes every part that names
+it. Section 11's digest of the whole is still computed and given by `contract`: it is the digest
+`frontier` and `check` report for an operation's version (section 11), and no approval is matched
+by it.
 
 ### A21.3 Approving roles are read at the read
 
@@ -4180,12 +4182,14 @@ approvals that match, those whose role it still allows count and the others do n
 gives, per part, its digest, `approvals` (the rows matching the digest that count) and
 `approvals_not_allowed` (the rows matching the digest that do not, each with actor, role, the
 version approved and `reason`: `role` when the version does not allow the row's role, `author` when
-the row's actor is the version's author). A version is approved when every part's `approvals` is
-non-empty. For a proposed version 1 the allowed roles are the proposal's `approvers`; for a proposed
-later version they are those of the type's latest published version (A21.1). The author of a
-proposed version is its proposer. Leaving a role out is not a revocation: a later version that
-allows that role again counts its matching approvals again, and `contract` gives each approval
-with the version it was made under. Withdrawing one approval is not part of this amendment.
+the row's actor is the version's author, and `author` when both hold). A version is approved when
+every part's `approvals` is non-empty. For a proposed version 1 the allowed roles are the
+proposal's `approvers`; for a proposed later version they are those of the type's latest published
+version (A21.1). The author of a proposed version is its proposer. Leaving a role out is not a
+revocation: a later version that allows that role again counts its matching approvals again, and
+`contract` gives each approval with the version it was made under. Withdrawing one approval is not
+part of this amendment. The author check keeps one actor from approving its own version; two actors
+that approve each other's versions both pass it, and nothing in this amendment detects that.
 
 ### A21.4 Acceptance
 
