@@ -8,16 +8,20 @@
 #![forbid(unsafe_code)]
 
 mod extract;
+mod layout;
 mod lean;
 mod ontology;
+mod selection;
 
 use std::io::BufRead;
 
 use khive_types::{EdgeRelation, EntityKind};
 
 pub use extract::FormalExtractor;
+pub use layout::{layout_taxonomy, TaxonomyLayout};
 pub use lean::LeanJsonlScanner;
 pub use ontology::{DeclaredKind, OntologySpec, RelationMappings, TaxonomyConfig};
+pub use selection::{select_declarations, SelectedDeclaration, SelectionPolicy};
 
 /// A source-format-independent declaration, retaining exact source text.
 #[derive(Clone, Debug, PartialEq, Eq)]
