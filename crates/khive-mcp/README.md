@@ -27,6 +27,24 @@ lifetime.
 - **Cross-backend coordinator seam** — `CoordinatorService` is a trait khive-mcp defines
   and `kkernel` implements, avoiding a dependency cycle for multi-backend link/traverse
 
+## Project serving at boot
+
+Configured serving builders prepare project stores once, after the existing main-store
+boot work and admission checks. The runtime owns the prepared project serving; both
+single- and multi-backend servers attach it automatically. A second preparation on that
+runtime refuses before opening another project or writing another anchor.
+
+Registry-only constructors remain available without opening project files. A server
+constructed with project entries configured must complete project preparation before
+starting a transport; otherwise boot refuses instead of silently serving every selector
+as unknown. The same check guards direct MCP initialization and tool requests. Forwarding clients skip project preparation and this local-serving check.
+A project root without entries needs no installs. Rejected entries remain logged and
+omitted, and failed installs remain listed as unserved.
+
+An explicitly supplied `with_projects` selector is preserved when `with_runtime` later
+attaches a runtime. Ordinary serving builders use the runtime's prepared serving for both
+the graph selector and the projects pack.
+
 ## Usage
 
 ```rust

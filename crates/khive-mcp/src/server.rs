@@ -233,8 +233,9 @@ impl KhiveMcpServer {
 
     /// Build a server from a pre-built registry with explicit namespace and config_id.
     ///
-    /// Used by the multi-backend boot path in `serve.rs` where the registry is
-    /// assembled externally before constructing the server.
+    /// This registry-only constructor opens no project files. Configured serving builders
+    /// attach their prepared runtime with [`Self::with_runtime`], which also attaches its
+    /// project serving; callers that only need registry dispatch need no project bootstrap.
     pub fn from_registry_with_meta(
         registry: VerbRegistry,
         default_namespace: &str,
@@ -248,6 +249,7 @@ impl KhiveMcpServer {
             spawn_db: None,
             coordinator: None,
             projects: None,
+            projects_configured: false,
             pool: None,
             secondary_pools: Vec::new(),
             default_output_format: OutputFormat::Json,
@@ -304,8 +306,14 @@ impl KhiveMcpServer {
     /// Attach the default-backend `KhiveRuntime` (see the `runtime` field docs
     /// on [`KhiveMcpServer`]). Used by the multi-backend boot path to wire in
     /// the same `default_runtime` it already resolved while building the
-    /// registry.
+    /// registry. Projects already recorded on that runtime are attached automatically unless
+    /// an explicit [`Self::with_projects`] selector was supplied first.
     pub fn with_runtime(mut self, runtime: KhiveRuntime) -> Self {
+        // An explicit programmatic selector wins; otherwise the runtime is the single source
+        // of the projects prepared at boot, for both the graph selector and projects pack.
+        if self.projects.is_none() {
+            self.projects = runtime.project_serving().cloned();
+        }
         #[cfg(any(feature = "channel-email", feature = "channel-telegram"))]
         if self.channel_outbox_runtime.is_none() {
             self.channel_outbox_runtime = Some(runtime.clone());
@@ -376,6 +384,49 @@ impl KhiveMcpServer {
     pub fn with_projects(mut self, projects: Arc<ProjectServing>) -> Self {
         self.projects = Some(projects);
         self
+    }
+
+    /// Remember configuration without opening project files. Registry-only constructors are
+    /// also used by administrative callers; the requirement is enforced at serving admission.
+    pub(crate) fn with_project_configuration(
+        mut self,
+        config: &khive_runtime::KhiveConfig,
+    ) -> Self {
+        self.projects_configured = !config.projects.is_empty();
+        self
+    }
+
+    /// Refuse an omitted preparation step before transport/background work starts. Invalid
+    /// entries that were examined produce a prepared empty serving, and failed installs remain
+    /// represented as unserved; neither is mistaken for a forgotten boot step.
+    pub(crate) fn ensure_projects_ready(&self) -> anyhow::Result<()> {
+        if self.projects_configured
+            && self.projects.is_none()
+            && !crate::serve::is_forwarding_client()
+        {
+            anyhow::bail!(
+                "projects are configured but project serving was not prepared; build the server \
+                 through the configured serving builders before starting a transport"
+            );
+        }
+        Ok(())
+    }
+
+    // Serving admission runs before any request dispatch or project preparation.
+    // Preserve that boundary in the JSON-RPC error, including resumed sessions.
+    fn projects_not_prepared_error(error: anyhow::Error) -> McpError {
+        let message = error.to_string();
+        McpError::internal_error(
+            message.clone(),
+            Some(error_with_disposition(
+                json!({
+                    "kind": "unavailable",
+                    "message": message,
+                    "details": {"class": "tool_error", "reason": "projects_not_prepared"},
+                }),
+                DomainDisposition::NotCommitted,
+            )),
+        )
     }
 
     /// Attach a connection pool for the WAL checkpoint background task.
@@ -772,11 +823,26 @@ mod request_result_error_tests;
 
 #[tool_handler]
 impl ServerHandler for KhiveMcpServer {
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, McpError> {
+        self.ensure_projects_ready()
+            .map_err(Self::projects_not_prepared_error)?;
+        // Preserve the SDK's peer-info and protocol-negotiation behavior after admission.
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        // Also cover transports using a resumed or initialization-free protocol session.
+        self.ensure_projects_ready()
+            .map_err(Self::projects_not_prepared_error)?;
         let is_request_tool = request.name == "request";
         // The router turns parameter-deserialization failures into tool errors.
         // Plan isolation requires the JSON-RPC invalid_params response instead.
