@@ -30,3 +30,18 @@ messages deferred by the page limit resume on the next poll.
 
 - [Exchange Online / Microsoft 365 (OAuth)](docs/exchange-online-oauth-setup.md)
 - [Gmail / Google Workspace](docs/gmail-setup.md)
+
+## SMTP delivery outcomes
+
+SMTP sends distinguish a definite refusal from an uncertain delivery. After the
+server replies exactly `354` to DATA, a missing or malformed final reply, an
+intermediate final reply, or an exchange deadline returns
+`ChannelError::DeliveryUnknown`. A final `2xx` accepts the message; final `4xx`
+and `5xx` replies retain their transient and permanent per-message outcomes.
+Unexpected positive DATA replies send no body and remain transient failures.
+
+A failed or cancelled exchange discards its connection and never resends
+internally. A later explicit connector call may reconnect, but that capability
+does not authorize automatic retries of a message whose delivery is unknown.
+The outbound coordinator handles uncertainty holds separately. SMTPUTF8,
+8BITMIME, envelope recipients, Message-ID and body encoding remain unchanged.
