@@ -178,6 +178,7 @@ impl KhiveMcpServer {
     pub async fn serve_stdio(mut self) -> anyhow::Result<()> {
         use rmcp::transport::{async_rw::AsyncRwTransport, stdio};
 
+        self.ensure_projects_ready()?;
         let _ = bridge_instance_id();
         self.stdio_bridge = true;
         self.bridge_executable = crate::daemon::executable::BridgeExecutable::current()
@@ -232,6 +233,7 @@ impl KhiveMcpServer {
     pub async fn serve_stdio(mut self) -> anyhow::Result<()> {
         use rmcp::transport::{async_rw::AsyncRwTransport, stdio};
 
+        self.ensure_projects_ready()?;
         let _ = bridge_instance_id();
         self.stdio_bridge = true;
         let root = tokio_util::sync::CancellationToken::new();
