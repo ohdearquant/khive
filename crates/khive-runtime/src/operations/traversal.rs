@@ -322,31 +322,13 @@ impl KhiveRuntime {
             .map(|window| window.hits)
     }
 
-    /// Expand a resolved origin and return visible live entity-kind hints for
-    /// mailbox endpoint checks. Lightweight projections obtain these hints in
-    /// the existing deletion-screen read, without enriching the returned hits.
-    /// Missing hints still require the owning message-note backend's policy read.
-    ///
-    /// The window also reports how many hits were read before records
-    /// outside the read scope were dropped, and which hit ids this backend
-    /// holds no record for, so the caller can screen those on other backends.
-    pub async fn neighbors_for_resolved_kg_read_with_entity_kinds(
-        &self,
-        token: &NamespaceToken,
-        node_id: Uuid,
-        options: crate::KgNeighborRead,
-    ) -> RuntimeResult<crate::KgNeighborWindow> {
-        self.neighbors_for_resolved_kg_window(token, node_id, options, true)
-            .await
-    }
-
     pub(crate) async fn neighbors_for_resolved_kg_window(
         &self,
         token: &NamespaceToken,
         node_id: Uuid,
         options: crate::KgNeighborRead,
         with_entity_kinds: bool,
-    ) -> RuntimeResult<crate::KgNeighborWindow> {
+    ) -> RuntimeResult<crate::kg_read::RawKgNeighborWindow> {
         let crate::KgNeighborRead {
             mut query,
             after,
@@ -408,7 +390,7 @@ impl KhiveRuntime {
                 .then(a.node_id.cmp(&b.node_id))
                 .then(a.edge_id.cmp(&b.edge_id))
         });
-        Ok(crate::KgNeighborWindow {
+        Ok(crate::kg_read::RawKgNeighborWindow {
             hits,
             entity_kinds: screen.entity_kinds,
             scanned,
