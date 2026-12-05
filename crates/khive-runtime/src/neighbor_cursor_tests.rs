@@ -110,7 +110,12 @@ fn framing_and_scope_fail_closed_without_a_plaintext_fallback() {
 
 #[tokio::test]
 async fn request_binding_changes_refuse_and_runtime_clones_keep_the_binding() {
-    let runtime = KhiveRuntime::new_for_test(RuntimeConfig::no_embeddings()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = KhiveRuntime::new_for_test(RuntimeConfig {
+        db_path: Some(directory.path().join("neighbors.db")),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
     let token = runtime.authorize(Namespace::local()).unwrap();
     let query = query();
     let original = scope(&runtime, &token, &query);
@@ -130,7 +135,12 @@ async fn request_binding_changes_refuse_and_runtime_clones_keep_the_binding() {
     assert!(scope(&runtime, &other_actor, &query)
         .open(&encoded)
         .is_err());
-    let other_runtime = KhiveRuntime::new_for_test(RuntimeConfig::no_embeddings()).unwrap();
+    let other_directory = tempfile::tempdir().unwrap();
+    let other_runtime = KhiveRuntime::new_for_test(RuntimeConfig {
+        db_path: Some(other_directory.path().join("neighbors.db")),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
     assert!(scope(&other_runtime, &token, &query)
         .open(&encoded)
         .is_err());
@@ -253,7 +263,12 @@ fn options(query: NeighborQuery) -> KgNeighborRead {
 
 #[tokio::test]
 async fn empty_screened_window_resumes_after_its_private_boundary() {
-    let runtime = KhiveRuntime::new_for_test(RuntimeConfig::no_embeddings()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = KhiveRuntime::new_for_test(RuntimeConfig {
+        db_path: Some(directory.path().join("neighbors.db")),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
     let token = runtime.authorize(Namespace::local()).unwrap();
     let mut anchor = Entity::new("local", "concept", "anchor");
     anchor.id = Uuid::from_u128(1);
@@ -349,7 +364,12 @@ async fn empty_screened_window_resumes_after_its_private_boundary() {
 
 #[tokio::test]
 async fn unequal_namespace_windows_use_the_earliest_unexhausted_boundary() {
-    let runtime = KhiveRuntime::new_for_test(RuntimeConfig::no_embeddings()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = KhiveRuntime::new_for_test(RuntimeConfig {
+        db_path: Some(directory.path().join("neighbors.db")),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
     let project = Namespace::parse("project").unwrap();
     let token = runtime
         .authorize_with_visibility(Namespace::local(), vec![project.clone()])
@@ -442,7 +462,12 @@ async fn unequal_namespace_windows_use_the_earliest_unexhausted_boundary() {
 
 #[tokio::test]
 async fn compacted_scan_keeps_only_first_permitted_rows_and_the_raw_watermark() {
-    let runtime = KhiveRuntime::new_for_test(RuntimeConfig::no_embeddings()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = KhiveRuntime::new_for_test(RuntimeConfig {
+        db_path: Some(directory.path().join("neighbors.db")),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
     let token = runtime.authorize(Namespace::local()).unwrap();
     let mut anchor = Entity::new("local", "concept", "anchor");
     anchor.id = Uuid::from_u128(1);
