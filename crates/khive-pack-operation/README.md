@@ -77,8 +77,11 @@ by two slots or by one (`duplicate_issuer_class`). `operation.record` takes a `d
 (`document_type`, `reference`, `digest`, `issued_by?`, `issued_on?`) and refuses a document type
 that is not loaded where the operation's type is published. When a step that acts on a document
 type is owed, blocked or held and has no act, the frontier reads the requiring lines of that
-type's forms, each from the form revision loaded last. It reports `document_missing` for each
-line that owes a document as `forms.check` reads its necessity (`required`, `at_least_one_row`,
+type's forms, each from the current form revision: the one with the greatest stored creation
+time, with ties broken by the greater revision string in byte order. A missing revision string
+ranks below a present one. Reloading an existing revision does not change its stored creation
+time or make it current. The frontier reports `document_missing` for each line that owes a
+document as `forms.check` reads its necessity (`required`, `at_least_one_row`,
 or `one_of` when no line of its group on that form revision is met) and that no document record
 of the required type meets as of the time asked; an `optional` line owes nothing, and the item
 names the group of a `one_of` line. A document type the frontier must read that the forms pack
@@ -137,8 +140,10 @@ qualifier no slot carries takes the slot with none; a relation to a subject that
 another slot is defined by; and a carrying relation to a subject that has a slot, which gives
 that subject's slot. A subject offered more than one slot, or reaching a slot that does not
 repeat beside another subject, is `undecided` with its candidates, and a subject nothing reaches
-is `no_slot`. The latest type version and the form revision loaded last are read unless others
-are named. On an operation opened with no type, `operation` is given in place of `type`, and the
+is `no_slot`. The latest type version and the current form revision are read unless others
+are named. The current form revision is selected by greatest stored creation time, with ties
+broken by the greater revision string in byte order. On an operation opened with no type,
+`operation` is given in place of `type`, and the
 slots are the operation's bindings: each distinct slot name, kind, role and qualifier among them,
 every one repeating, with nothing placed by relation and no decision read.
 
