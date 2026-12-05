@@ -150,6 +150,33 @@ Before cutover, also quiesce every Phase-4a application reader/writer or prove
 it cannot access the database. Only a GC-only worker has narrow completed-V21
 compatibility; start Phase-4b serving after exact-current topology validation.
 
+## Admin inspection
+
+`inspect_database(path, include_integrity)` reads an existing database without
+migrations or checkpoints. A live WAL database with an existing readable,
+metadata-writable shared-memory index uses ordinary SQLite read-only access.
+The database and WAL are not written; SQLite can update shared-memory reader
+slots. The existing `inspect_schema_version`, `inspect_schema_is_current`,
+`inspect_page_accounting` and `inspect_integrity` APIs retain their frozen-snapshot
+opening rules.
+
+The returned `AdminInspection` keeps the readable schema version, canonical
+schema-validation error, page-accounting result and optional integrity result
+separate. An integrity refusal does not discard the schema version.
+`AdminInspectionError::RecoveryRequired` distinguishes missing or unusable SHM
+beside a nonempty WAL; `Unavailable` retains other file or SQLite failures.
+Callers can report each backend independently without matching error text or
+turning an unreadable version into zero. Recovery means providing a complete
+frozen snapshot or recovering a writable copy, never deleting a live sidecar.
+
+The access mode describes the opening policy, not proof that a writer exists.
+Sidecar metadata is observed before open and can race concurrent filesystem
+changes. `WalReader` uses ordinary locking; the snapshot branch retains its
+existing frozen-file requirement where it uses immutable mode. The inspector
+does not promise unchanged live SHM bytes or an atomic snapshot across its
+diagnostic reads.
+This library API does not itself change the `kkernel db check` command.
+
 ## Vector storage
 
 `vectors_for_namespace(model_key, embedding_model, dimensions, namespace)` creates a
