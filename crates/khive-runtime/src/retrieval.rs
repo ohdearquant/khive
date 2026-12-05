@@ -15,8 +15,8 @@ use khive_retrieval::hybrid::{combine_leg_first_appearance, fuse_labelled, HitLa
 use khive_retrieval::HYBRID_CANDIDATE_MULTIPLIER as CANDIDATE_MULTIPLIER;
 use khive_score::DeterministicScore;
 use khive_storage::types::{
-    PageRequest, TextFilter, TextQueryMode, TextSearchHit, TextSearchRequest, VectorRecord,
-    VectorSearchHit,
+    PageRequest, TextFilter, TextQueryMode, TextSearchHit, TextSearchRequest, VectorMetadataFilter,
+    VectorRecord, VectorSearchHit,
 };
 use khive_storage::ContentRef;
 use khive_storage::EntityFilter;
@@ -891,22 +891,18 @@ impl KhiveRuntime {
                 text_mode,
                 None,
                 false,
-                None,
             )
             .await?;
         Ok(hits)
     }
 
-    /// Hybrid search over several entity kinds that issues the vector query once.
+    /// Hybrid search over several entity kinds with a shared query embedding.
     ///
     /// Returns one list per entry of `entity_kinds`, in that order. Each list is what
-    /// [`Self::hybrid_search`] returns for that kind with the same `limit`: the text stage
-    /// is filtered to the kind and keeps its own `limit * 4` budget, and fusion, the kind
-    /// filter and the cut to `limit` run per kind. Only the vector stage is shared, because
-    /// it takes no entity kind: the single query is the one every per-kind search would have
-    /// issued. When `query_vector` is `None` and an embedding model is configured, the query
-    /// text is embedded once instead of once per kind. No entity-type, tag or property
-    /// filter is set. An empty `entity_kinds` returns no lists and runs no query.
+    /// [`Self::hybrid_search`] returns for that kind with the same `limit`. Text and
+    /// vector candidate windows are independently filtered to each kind before fusion.
+    /// When a model is configured and a query vector is absent, the text is embedded
+    /// once. An empty `entity_kinds` returns no lists and runs no query.
     pub async fn hybrid_search_each_kind(
         &self,
         token: &NamespaceToken,
@@ -918,9 +914,8 @@ impl KhiveRuntime {
         if entity_kinds.is_empty() {
             return Ok(Vec::new());
         }
-        let candidates = limit.saturating_mul(CANDIDATE_MULTIPLIER).max(limit);
-        let (vector_hits, _vector_error) = self
-            .hybrid_vector_stage(token, query_text, query_vector, candidates, None, false)
+        let query_vector = self
+            .prepare_per_kind_query_embedding(token, query_vector, query_text)
             .await?;
         let mut per_kind = Vec::with_capacity(entity_kinds.len());
         for (index, &kind) in entity_kinds.iter().enumerate() {
@@ -929,7 +924,7 @@ impl KhiveRuntime {
                 self.hybrid_search_inner(
                     token,
                     query_text,
-                    None,
+                    query_vector.clone(),
                     limit,
                     Some(kind),
                     None,
@@ -938,7 +933,6 @@ impl KhiveRuntime {
                     TextQueryMode::Plain,
                     None,
                     false,
-                    Some(vector_hits.clone()),
                 ),
             )
             .await?;
@@ -977,7 +971,6 @@ impl KhiveRuntime {
                 TextQueryMode::Plain,
                 Some(vector_similarity_floor),
                 false,
-                None,
             )
             .await?;
         Ok(hits)
@@ -1043,14 +1036,11 @@ impl KhiveRuntime {
                 text_mode,
                 None,
                 true,
-                None,
             )
             .await?;
         Ok(HybridSearchOutcome { hits, vector_error })
     }
 
-    /// `vector_pool`, when `Some`, supplies the vector stage's hits and the stage does not
-    /// run; `None` runs it. The stage takes no entity kind, so one pool serves every kind.
     #[allow(clippy::too_many_arguments)]
     async fn hybrid_search_inner(
         &self,
@@ -1065,7 +1055,6 @@ impl KhiveRuntime {
         text_mode: TextQueryMode,
         vector_similarity_floor: Option<f64>,
         tolerate_vector_error: bool,
-        vector_pool: Option<Vec<VectorSearchHit>>,
     ) -> RuntimeResult<(Vec<SearchHit>, Option<String>)> {
         khive_storage::await_request_read_phase("hybrid_search", async {
             let candidates = limit.saturating_mul(CANDIDATE_MULTIPLIER).max(limit);
@@ -1116,20 +1105,23 @@ impl KhiveRuntime {
                 let _phase = khive_storage::request_context::enter_search_phase(
                     khive_storage::request_context::SearchPhase::VectorSearch,
                 );
-                match vector_pool {
-                    Some(pool) => Ok((pool, None)),
-                    None => {
-                        self.hybrid_vector_stage(
-                            token,
-                            query_text,
-                            query_vector,
-                            candidates,
-                            vector_similarity_floor,
-                            tolerate_vector_error,
-                        )
-                        .await
+                let filter = (entity_kind.is_some() || entity_type.is_some()).then(|| {
+                    VectorMetadataFilter {
+                        entity_kinds: entity_kind.into_iter().map(str::to_owned).collect(),
+                        entity_types: entity_type.into_iter().map(str::to_owned).collect(),
+                        ..VectorMetadataFilter::default()
                     }
-                }
+                });
+                self.hybrid_vector_stage(
+                    token,
+                    query_text,
+                    query_vector,
+                    candidates,
+                    filter,
+                    vector_similarity_floor,
+                    tolerate_vector_error,
+                )
+                .await
             };
             let (text_search_result, vector_result) = tokio::join!(text_fut, vector_fut);
             // FtsPasses is counted inside the store's `search()` (khive-db

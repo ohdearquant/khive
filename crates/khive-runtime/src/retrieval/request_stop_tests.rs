@@ -7,20 +7,25 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use khive_db::stores::vectors::SqliteVecStore;
 use khive_storage::{
     ensure_request_read_active, scope_request_read_cancellation, scope_request_read_deadline,
-    StorageError,
+    Entity, StorageCapability, StorageError, TextDocument, VectorMetadataFilter, VectorStore,
 };
+use khive_types::SubstrateKind;
 use lattice_embed::{EmbedError, EmbeddingModel, EmbeddingService};
 use tokio::sync::{watch, Notify};
+use uuid::Uuid;
 
+use super::single_engine::{ENTITY_FILTER_CAPABILITIES_DOUBLE, ENTITY_FILTER_STORE_DOUBLE};
 use crate::embedder_registry::EmbedderProvider;
 use crate::runtime::RuntimeConfig;
 use crate::stage_seam::{TextStageDouble, TEXT_STAGE_DOUBLE};
-use crate::{KhiveRuntime, NamespaceToken, RuntimeError, RuntimeResult};
+use crate::{KhiveRuntime, NamespaceToken, RuntimeError, RuntimeResult, SearchSource};
 
 #[derive(Clone, Copy)]
 enum ProviderMode {
+    Success,
     ReadyFailure,
     CancelReadyFailure,
     WaitForRelease,
@@ -39,11 +44,17 @@ struct ControlledProvider {
 impl EmbeddingService for ControlledProvider {
     async fn embed(
         &self,
-        _texts: &[String],
-        _model: EmbeddingModel,
+        texts: &[String],
+        model: EmbeddingModel,
     ) -> lattice_embed::Result<Vec<Vec<f32>>> {
         self.entered.fetch_add(1, Ordering::SeqCst);
         let reason = match self.mode {
+            ProviderMode::Success => {
+                let mut vector = vec![0.0; model.dimensions()];
+                vector[0] = 1.0;
+                self.returned.fetch_add(1, Ordering::SeqCst);
+                return Ok(vec![vector; texts.len()]);
+            }
             ProviderMode::ReadyFailure => "ordinary-provider-failure",
             ProviderMode::CancelReadyFailure => {
                 // Both the provider error and outer cancellation become ready in this poll.
@@ -146,7 +157,7 @@ async fn vector_ready_error_cannot_hide_cancellation_in_the_same_poll() {
     let token = NamespaceToken::local();
     let result = scope_request_read_cancellation(
         receiver,
-        runtime.hybrid_vector_stage(&token, "query", None, 4, None, true),
+        runtime.hybrid_vector_stage(&token, "query", None, 4, None, None, true),
     )
     .await;
     assert_eq!(provider.entered.load(Ordering::SeqCst), 1);
@@ -160,7 +171,7 @@ async fn inherited_deadline_drops_a_pending_custom_provider_without_waiting_for_
     let token = NamespaceToken::local();
     let mut call = Box::pin(scope_request_read_deadline(
         Duration::from_millis(100),
-        runtime.hybrid_vector_stage(&token, "query", None, 4, None, true),
+        runtime.hybrid_vector_stage(&token, "query", None, 4, None, None, true),
     ));
     assert!(poll_once(call.as_mut()).await.is_pending());
     assert_eq!(provider.entered.load(Ordering::SeqCst), 1);
@@ -184,7 +195,7 @@ async fn active_request_still_tolerates_provider_failure_and_a_shorter_local_tim
         let token = NamespaceToken::local();
         let (hits, error) = scope_request_read_deadline(Duration::from_secs(10), async {
             let result = runtime
-                .hybrid_vector_stage(&token, "query", None, 4, None, true)
+                .hybrid_vector_stage(&token, "query", None, 4, None, None, true)
                 .await;
             ensure_request_read_active("test.outer-still-active").expect("outer budget remains");
             result
@@ -201,6 +212,170 @@ async fn active_request_still_tolerates_provider_failure_and_a_shorter_local_tim
         assert_eq!(provider.entered.load(Ordering::SeqCst), 1);
         assert_eq!(provider.returned.load(Ordering::SeqCst), 1);
     }
+}
+
+async fn searchable_document(runtime: &KhiveRuntime, token: &NamespaceToken, query: &str) -> Uuid {
+    let id = Uuid::from_u128(31);
+    runtime
+        .entities(token)
+        .unwrap()
+        .upsert_entity(Entity::minimal(id, "local", "document", query, 1, 1))
+        .await
+        .unwrap();
+    runtime
+        .text(token)
+        .unwrap()
+        .upsert_document(TextDocument {
+            subject_id: id,
+            kind: SubstrateKind::Entity,
+            record_kind: Some("document".into()),
+            namespace: "local".into(),
+            title: Some(query.into()),
+            body: query.into(),
+            tags: Vec::new(),
+            metadata: None,
+            updated_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    id
+}
+
+fn assert_vector_unsupported<T: std::fmt::Debug>(result: RuntimeResult<T>) {
+    assert!(
+        matches!(
+            result,
+            Err(RuntimeError::Storage(StorageError::Unsupported {
+                capability: StorageCapability::Vectors,
+                ..
+            }))
+        ),
+        "expected vector capability or authority refusal, got {result:?}"
+    );
+}
+
+async fn assert_filtered_entrypoints_refuse(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    query: &str,
+) {
+    assert_vector_unsupported(
+        runtime
+            .hybrid_search(token, query, None, 1, Some("document"), None, &[], None)
+            .await,
+    );
+    assert_vector_unsupported(
+        runtime
+            .hybrid_search_each_kind(token, query, None, 1, &["document"])
+            .await,
+    );
+    assert_vector_unsupported(
+        runtime
+            .hybrid_search_outcome(token, query, 1, Some("document"), None, &[], None)
+            .await,
+    );
+}
+
+#[tokio::test]
+async fn generic_filtering_cannot_enable_entity_eligibility_or_mask_its_refusal() {
+    let (runtime, provider, _receiver) = fixture(ProviderMode::ReadyFailure).await;
+    let token = NamespaceToken::local();
+    let query = "authoritative eligibility nonce";
+    let id = searchable_document(&runtime, &token, query).await;
+    let baseline = runtime
+        .hybrid_search_outcome(&token, query, 1, None, None, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(baseline.hits[0].entity_id, id);
+    assert!(baseline.vector_error.is_some());
+    let mut capabilities = runtime.vectors(&token).unwrap().capabilities().clone();
+    capabilities.supports_filter = true;
+    capabilities.supports_entity_filter = false;
+    ENTITY_FILTER_CAPABILITIES_DOUBLE
+        .scope(capabilities, async {
+            assert_filtered_entrypoints_refuse(&runtime, &token, query).await;
+            for filter in [
+                VectorMetadataFilter {
+                    namespaces: vec!["local".into()],
+                    ..VectorMetadataFilter::default()
+                },
+                VectorMetadataFilter {
+                    kinds: vec![SubstrateKind::Entity],
+                    ..VectorMetadataFilter::default()
+                },
+            ] {
+                assert_vector_unsupported(
+                    runtime
+                        .hybrid_vector_stage(&token, query, None, 1, Some(filter), None, true)
+                        .await,
+                );
+            }
+        })
+        .await;
+    // Only the unfiltered control should have reached the failing provider.
+    assert_eq!(provider.entered.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn entity_capability_without_its_bound_authority_still_refuses() {
+    let (runtime, _provider, _receiver) = fixture(ProviderMode::Success).await;
+    let token = NamespaceToken::local();
+    let query = "actual unbound route nonce";
+    let id = searchable_document(&runtime, &token, query).await;
+    let baseline = runtime
+        .hybrid_search_outcome(&token, query, 1, Some("document"), None, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(baseline.hits[0].entity_id, id);
+    assert!(baseline.vector_error.is_none());
+    let model = EmbeddingModel::AllMiniLmL6V2;
+    let unbound = SqliteVecStore::new(
+        runtime.backend().pool_arc(),
+        false,
+        "all_minilm_l6_v2".into(),
+        model.to_string(),
+        model.dimensions(),
+        "local".into(),
+    )
+    .expect("a direct store constructor can omit entity authority");
+    assert!(unbound.capabilities().supports_entity_filter);
+    ENTITY_FILTER_STORE_DOUBLE
+        .scope(Arc::new(unbound), async {
+            assert_filtered_entrypoints_refuse(&runtime, &token, query).await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn filtered_local_provider_timeout_degrades_only_the_outcome_entrypoint() {
+    let (runtime, _provider, _receiver) = fixture(ProviderMode::LocalTimeout).await;
+    let token = NamespaceToken::local();
+    let query = "local vector timeout nonce";
+    let id = searchable_document(&runtime, &token, query).await;
+    let ordinary = runtime
+        .hybrid_search(&token, query, None, 1, Some("document"), None, &[], None)
+        .await;
+    let per_kind = runtime
+        .hybrid_search_each_kind(&token, query, None, 1, &["document"])
+        .await;
+    for error in [ordinary.unwrap_err(), per_kind.unwrap_err()] {
+        assert!(matches!(
+            error,
+            RuntimeError::Embedding(EmbedError::ModelInitialization(reason))
+                if reason == "local-provider-timeout"
+        ));
+    }
+    let outcome = runtime
+        .hybrid_search_outcome(&token, query, 1, Some("document"), None, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.hits.len(), 1);
+    assert_eq!(outcome.hits[0].entity_id, id);
+    assert!(matches!(outcome.hits[0].source, SearchSource::Text));
+    assert!(outcome
+        .vector_error
+        .unwrap()
+        .contains("local-provider-timeout"));
 }
 
 #[tokio::test]
@@ -251,7 +426,7 @@ async fn an_already_stopped_request_cannot_succeed_through_a_skipped_vector_stag
     let (cancel, receiver) = watch::channel(true);
     let result = scope_request_read_cancellation(
         receiver,
-        runtime.hybrid_vector_stage(&token, "query", None, 4, None, true),
+        runtime.hybrid_vector_stage(&token, "query", None, 4, None, None, true),
     )
     .await;
     assert_stopped(result, "hybrid_search.vector");
