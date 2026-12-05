@@ -16,6 +16,15 @@ fn open_refusal_params(f: &Fixture) -> Value {
     json!({"head":"work","base":"main","title":"Fixture","body":"","expected_head":f.head})
 }
 
+fn reported_refusal_message(error: RuntimeError) -> String {
+    let message = error.to_string();
+    let value =
+        khive_runtime::runtime_error_value(error, khive_runtime::DomainDisposition::Unknown);
+    assert_eq!(value["domain_disposition"], "not_committed");
+    assert_eq!(value["message"], message);
+    message
+}
+
 #[tokio::test]
 async fn api_pr_open_distinguishes_refusals_and_preserves_the_receipt() {
     let f = Fixture::new(true, None).await;
@@ -46,8 +55,8 @@ async fn api_pr_open_distinguishes_refusals_and_preserves_the_receipt() {
         let error = f
             .call(&f.actor, "git.pr_open", open_refusal_params(&f))
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
+        let error = reported_refusal_message(error);
         let receipt = f.last(&f.actor).await;
         assert!(
             error.ends_with(&format!(
@@ -92,8 +101,8 @@ async fn api_pr_close_keeps_status_with_no_usable_message() {
                 json!({"number":n,"expected_head":f.head}),
             )
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
+        let error = reported_refusal_message(error);
         let receipt = f.last(&f.actor).await;
         assert!(
             error.ends_with(&format!(
@@ -140,8 +149,8 @@ async fn api_read_refusals_surface_status_but_write_no_receipt() {
         let error = f
             .call(&f.actor, "git.pr_state", json!({"number":n}))
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
+        let error = reported_refusal_message(error);
         assert!(
             error.ends_with(&format!("remote_refused: status {status}: {message}")),
             "{error}"
@@ -157,8 +166,8 @@ async fn api_read_refusals_surface_status_but_write_no_receipt() {
     let error = f
         .call(&f.actor, "git.check_log", json!({"check_run":7}))
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    let error = reported_refusal_message(error);
     assert!(error.ends_with("remote_refused: status 410"), "{error}");
     assert_eq!(state_receipt_count(&f, &f.actor).await, receipts);
     assert_eq!(f.remote.writes(), writes);
@@ -184,8 +193,9 @@ async fn legacy_and_ambiguous_failures_do_not_gain_api_refusal_records() {
         let error = f
             .call(&f.actor, "git.pr_open", open_refusal_params(&f))
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
+        assert_eq!(error.batch_write_disposition(), None);
+        let error = error.to_string();
         let receipt = f.last(&f.actor).await;
         assert!(
             error.ends_with(&format!("{reason}; receipt_id={}", receipt.id)),
@@ -223,8 +233,8 @@ async fn api_refusal_cut_marker_is_reported_separately_from_the_message() {
     let error = f
         .call(&f.actor, "git.pr_open", open_refusal_params(&f))
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    let error = reported_refusal_message(error);
     let receipt = f.last(&f.actor).await;
     assert!(
         error.ends_with(&format!("status 422: {message} [cut at 1000 characters]")),

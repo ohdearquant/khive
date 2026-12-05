@@ -1120,7 +1120,6 @@ impl GitPack {
         mut receipt: Receipt,
         outcome: Result<Value, Failure>,
     ) -> Result<Value, RuntimeError> {
-        let mut detail = None;
         let outcome = match outcome {
             Ok(mut result) => {
                 result["receipt_id"] = json!(receipt.id);
@@ -1139,14 +1138,13 @@ impl GitPack {
                         "message_cut": refusal.message_cut(),
                     });
                 }
-                detail = failure.detail;
                 receipt.disposition = if failure.ambiguous {
                     Disposition::Unknown
                 } else {
                     Disposition::NotCommitted
                 };
                 receipt.reason = Some(failure.reason.into());
-                Err(())
+                Err(failure)
             }
         };
         receipt.finished_at = Some(khive_storage::now_micros());
@@ -1215,13 +1213,21 @@ impl GitPack {
                 receipt.id
             )));
         }
-        outcome.map_err(|()| {
+        outcome.map_err(|failure| {
             let mut error = wire_error(&receipt);
-            if let (RuntimeError::InvalidInput(message), Some(detail)) = (&mut error, detail) {
+            if let (RuntimeError::InvalidInput(message), Some(detail)) =
+                (&mut error, failure.detail)
+            {
                 message.push_str(": ");
                 message.push_str(&detail);
             }
-            error
+            // An explicit API refusal proves that the requested remote effect did not commit.
+            if receipt.disposition == Disposition::NotCommitted && failure.remote_refusal.is_some()
+            {
+                error.before_requested_write()
+            } else {
+                error
+            }
         })
     }
 

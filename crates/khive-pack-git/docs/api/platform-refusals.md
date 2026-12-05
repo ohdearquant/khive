@@ -15,8 +15,8 @@ retaining at most 1,000 Unicode scalar values. A longer message ends with
 `[cut at 1000 characters]` in the reply. When no usable message exists, only
 `status <N>` is added. Response headers and other body fields are omitted.
 
-A definitively refused write settles as `not_committed`. Its receipt keeps the
-existing result fields and adds:
+A confirmed platform API refusal reports `domain_disposition: not_committed`.
+A refused write keeps its receipt result fields and adds:
 
 ```json
 {

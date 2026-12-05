@@ -85,7 +85,7 @@ pub(super) fn refuse(failure: Failure) -> RuntimeError {
             RuntimeError::InvalidInput(format!("remote_rate_limited: {detail}"))
         }
         ("remote_refused", Some(detail)) if reported_refusal => {
-            RuntimeError::InvalidInput(format!("remote_refused: {detail}"))
+            RuntimeError::InvalidInput(format!("remote_refused: {detail}")).before_requested_write()
         }
         (reason, _) => RuntimeError::InvalidInput(reason.into()),
     }
