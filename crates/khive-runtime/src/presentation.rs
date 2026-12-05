@@ -762,6 +762,8 @@ const LIFECYCLE_NULL_PRESERVE: &[&str] = &[
     "pending_rows_limit",
     "oldest_pending_created_at",
     "oldest_pending_age_secs",
+    "held_external_id_unverifiable_rows",
+    "held_delivery_unknown_rows",
 ];
 
 /// Empty collection fields that define a stable response envelope and must

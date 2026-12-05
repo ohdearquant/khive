@@ -95,6 +95,8 @@ fn agent_preserves_unknown_outbox_scan_facts() {
                 "pending_rows_seen": null,
                 "pending_rows_limit": null,
                 "oldest_pending_created_at": null,
+                "held_external_id_unverifiable_rows": null,
+                "held_delivery_unknown_rows": null,
                 "scan_interval_secs": null,
                 "stalled": null,
                 "oldest_pending_age_secs": null,
@@ -120,6 +122,8 @@ fn agent_preserves_unknown_outbox_scan_facts() {
         "pending_rows_seen",
         "pending_rows_limit",
         "oldest_pending_created_at",
+        "held_external_id_unverifiable_rows",
+        "held_delivery_unknown_rows",
         "scan_interval_secs",
         "stalled",
         "oldest_pending_age_secs",
@@ -146,6 +150,8 @@ fn agent_keeps_a_recorded_empty_outbox_scan() {
                 "pending_rows_seen": 0,
                 "pending_rows_limit": 500,
                 "oldest_pending_created_at": null,
+                "held_external_id_unverifiable_rows": 0,
+                "held_delivery_unknown_rows": 0,
                 "scan_interval_secs": 60,
                 "stalled": false,
                 "oldest_pending_age_secs": null,
@@ -163,6 +169,12 @@ fn agent_keeps_a_recorded_empty_outbox_scan() {
     assert_eq!(outbox["consecutive_failures"], json!(0), "{out}");
     assert_eq!(outbox["pending_rows_seen"], json!(0), "{out}");
     assert_eq!(outbox["pending_rows_limit"], json!(500), "{out}");
+    assert_eq!(
+        outbox["held_external_id_unverifiable_rows"],
+        json!(0),
+        "{out}"
+    );
+    assert_eq!(outbox["held_delivery_unknown_rows"], json!(0), "{out}");
     assert_eq!(outbox["scan_interval_secs"], json!(60), "{out}");
     assert_eq!(outbox["stalled"], json!(false), "{out}");
     assert!(outbox["last_scan_completed_at"].is_string(), "{out}");
