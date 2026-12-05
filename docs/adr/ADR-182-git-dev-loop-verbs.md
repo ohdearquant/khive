@@ -2592,8 +2592,9 @@ separate policy row `git.issue_close.others`; otherwise the call refuses `not_op
 the opener is the platform's author, or this actor's own successful `git.issue_open` receipt for
 the same repository and number when there is one. One PATCH sends `state: "closed"` and
 `state_reason: "completed"`. The reply is `{repo, slug, number, state: "closed", state_reason:
-"completed", authority, receipt_id}`, with `authority` in the form the pull request edit and close
-verbs already use. The returned identity, state and reason are verified. No compare-and-set against
+"completed", authority, receipt_id}`. `authority` is exactly one of `{source: "platform_login"}`,
+`{source: "issue_open_receipt"}` and `{source: "policy", policy: <the tool policy decision>}`.
+The returned identity, state and reason are verified. No compare-and-set against
 a stale state is claimed for this endpoint.
 
 Each write applies, on its own, the admission order of the pull request writes: the HTTPS mapping,
@@ -2802,12 +2803,16 @@ context unchanged where the hunk gives some. Whether a file ends in a newline is
 change is applied only after every hunk and path has passed, and offset and fuzz are never left to
 `git apply` defaults.
 
-The first hunk that fails refuses `patch_conflict` with `{path, hunk, old_start, old_count,
-reason}` in the receipt and error evidence. `hunk` counts from 1 within its file, and paths and
-hunks are taken in byte order of path and source order of hunk. `reason` is `context_mismatch`
-when required bytes differ, `position_out_of_range` for a location that is not valid, or
-`path_state_mismatch` when an addition, deletion or mode precondition fails, with `hunk` 0 only
-when the file has no text hunk. No line of source text is echoed. A hunk that would match at a
+The first hunk that fails refuses `patch_conflict`. The receipt keeps `result.conflict` as `{path,
+hunk, old_start, old_count, reason}`, and the refusal text names the path (JSON-quoted), the hunk,
+the reason and the `receipt_id`. `hunk` counts from 1 within its file, and paths and hunks are
+taken in byte order of path and source order of hunk. `reason` is exactly `context_mismatch` when
+required bytes differ, `position_out_of_range` for a location that is not valid, or
+`path_state_mismatch` when an addition, deletion or mode precondition fails; for such a
+precondition with no text hunk, `hunk`, `old_start` and `old_count` are all 0. An unsupported
+change keeps `result.unsupported` as `{path, kind}` on the receipt, with `kind` exactly one of
+`mode`, `symlink`, `submodule`, `non_utf8` and `binary`, and the refusal text names the path, the
+kind and the `receipt_id` beside `unsupported_patch_kind`. No line of source text is echoed. A hunk that would match at a
 shifted position gets `context_mismatch` or `position_out_of_range`, with no search to find the
 shift.
 
