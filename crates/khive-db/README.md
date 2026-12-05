@@ -50,6 +50,43 @@ store. Namespace-scoped variants
 non-empty; the store itself remains namespace-agnostic — callers pass namespace on
 each query.
 
+## Bounded database copies
+
+`SqlAccess::copy_database(destination, deadline)` implements ADR-100's accepted
+storage copy with parameter-bound `VACUUM INTO`. The destination must be absolute,
+with an existing parent and no destination or destination sidecars. Source and
+source-sidecar names are refused after resolving the parent. The operation keeps
+an exclusively created output handle, checks its identity before and after the
+statement, and requires a nonempty held file before reporting its path and size.
+On Unix it also syncs the parent directory. In-memory databases and governed code
+maps refuse this operation.
+
+A copy uses its own read-only source connection with `SQLITE_OPEN_NOFOLLOW` and
+verified synchronous/query-only settings. It consumes no pooled reader,
+reader-admission slot, or writer task. Its infrastructure open is counted and a
+fixed `database-copy` span attributes the held snapshot to the pool's source
+identity. Only one copy per physical source runs in a process. An interrupt
+watcher and SQLite progress callback enforce the required deadline; the span and
+connection are released on completion, refusal, timeout, or unwind.
+
+Concurrent writers can commit, but the copy can delay WAL checkpoint progress
+while its read snapshot is held. The holder registry is process-local; an
+out-of-process backup scheduler must separately report its activity. Copying does
+not directly open or copy source sidecars. Destination checks are separate from
+SQLite's open: directory-entry substitution remains outside the caller-owned
+directory boundary documented in ADR-100. Failure removes the destination only
+while it still names the owned file. Journal cleanup begins only once the SQLite
+statement is attempted; a sidecar appearing before that point is left alone. If
+initial output identity capture fails, one retry may establish ownership for
+cleanup only. If identity remains unavailable, the error names the retained
+output instead of unlinking by path alone. Cleanup errors name their paths.
+A killed process can leave incomplete files, and only an
+`Ok` result marks a copy complete. Cancellation of the awaiting task does not
+stop its blocking worker before the required deadline.
+
+This is the storage primitive. Scheduling, backup-registry configuration-time
+map exclusion, and cross-process backup health remain host responsibilities.
+
 ## Guarded note property patches
 
 `NoteStore::try_patch_note_properties` updates one live note only while its ID,
