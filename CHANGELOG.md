@@ -52,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any operation definition, as a typed open and a typed import already were in the namespace holding
   their type. Before, an operation with no type could be opened or imported there. The
   `operation.export_records` description now states the rule the refusal enforces.
+- `operation.open` and `operation.import_records` of a typed operation are refused with
+  `instance_in_type_namespace` and write nothing when the namespace written publishes any
+  operation definition, as an operation with no type already was. Before, a namespace that
+  published one type could open or import an operation of a type published in another namespace
+  (#7289).
 - Forms writes (`forms.load`, `forms.add_item`, `forms.same`, `forms.split`, `forms.replay`)
   decide what is already there from the namespace they write. A request that also reads another
   namespace holding the same form revision now loads the form into its own namespace, where it
