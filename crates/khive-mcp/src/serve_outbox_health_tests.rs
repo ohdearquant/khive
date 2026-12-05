@@ -106,6 +106,40 @@ async fn empty_real_outbox_scans_advance_completed_and_success_times_for_both_tr
 }
 
 #[tokio::test]
+async fn actual_email_scan_exposes_both_hold_kinds_in_channel_health() {
+    let (runtime, token) = fixture();
+    let channels = channels("email", Outcome::Success);
+    let notes = runtime
+        .backend()
+        .notes_for_namespace(token.namespace().as_str())
+        .unwrap();
+    for kind in ["external_id_unverifiable", "delivery_unknown"] {
+        let id = seed(&runtime, &token, "email", Some("sender@example.com")).await;
+        let mut note = notes.get_note(id).await.unwrap().unwrap();
+        let properties = note.properties.as_mut().unwrap();
+        properties["delivery_hold"] = json!(kind);
+        if kind == "external_id_unverifiable" {
+            properties["external_id_diagnostic_note_id"] = json!(uuid::Uuid::new_v4());
+        }
+        notes.upsert_note(note).await.unwrap();
+    }
+    pass(&runtime, &channels, "email", &mut None).await.unwrap();
+
+    let server = KhiveMcpServer::with_packs(runtime, &["kg".into(), "comm".into()]).unwrap();
+    let health = server
+        .verb_registry_clone()
+        .dispatch("comm.health", json!({}))
+        .await
+        .unwrap();
+    let outbox = &health["channels"][0]["outbox"];
+    assert_eq!(outbox["held_external_id_unverifiable_rows"], 1);
+    assert_eq!(outbox["held_delivery_unknown_rows"], 1);
+    assert_eq!(outbox["undelivered_rows"], 0);
+    assert_eq!(outbox["pending_rows_seen"], 0);
+    assert_eq!(outbox["last_scan_succeeded"], true);
+}
+
+#[tokio::test]
 async fn paused_real_scan_keeps_aged_observation_and_health_reports_stalled() {
     let (runtime, token) = fixture();
     let channels = channels("telegram", Outcome::Success);
@@ -176,6 +210,8 @@ async fn failed_real_scan_preserves_success_without_hiding_the_failure() {
         "backlog_observed_at",
         "undelivered_rows",
         "backoff_rows",
+        "held_external_id_unverifiable_rows",
+        "held_delivery_unknown_rows",
         "oldest_undelivered_created_at",
         "oldest_backoff_created_at",
         "earliest_backoff_next_attempt_at",

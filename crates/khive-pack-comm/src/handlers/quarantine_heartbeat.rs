@@ -371,7 +371,10 @@ pub(super) async fn persist_heartbeat(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
     p: HeartbeatParams,
-    outbox_scan: Option<super::outbox_scan::OutboxScan>,
+    outbox_scan: Option<(
+        super::outbox_scan::OutboxScan,
+        Option<khive_runtime::curation::OutboundHoldCounts>,
+    )>,
 ) -> Result<Value, RuntimeError> {
     if p.channel_kind.trim().is_empty() {
         return Err(RuntimeError::InvalidInput(
@@ -548,8 +551,8 @@ pub(super) async fn persist_heartbeat(
 
     props["channel_kind"] = json!(p.channel_kind);
     props["channel_slug"] = json!(p.channel_slug);
-    if let Some(scan) = outbox_scan {
-        super::outbox_scan::update_properties(&mut props, scan)?;
+    if let Some((scan, holds)) = outbox_scan {
+        super::outbox_scan::update_properties(&mut props, scan, holds)?;
     } else {
         props["last_poll_attempt_at"] = json!(at);
         if let Some(poll_interval_secs) = p.poll_interval_secs {
