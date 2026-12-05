@@ -2577,6 +2577,7 @@ dependencies = [
  "khive-storage",
  "khive-types",
  "lattice-embed",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",
