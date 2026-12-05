@@ -63,14 +63,17 @@ pub(crate) async fn ensure_stdio_pack_compatibility(
          and store for a narrower pack set; {}",
         config_mismatch_remedy(pid)
     );
-    let mut data = json!({
-        "reason": "config_mismatch",
-        "config_mismatch_field": "packs",
-        "domain_disposition": "not_committed",
-        "message": message,
-    });
-    if let Some(pid) = pid {
+    let mut error = McpError::internal_error(
+        message.clone(),
+        Some(json!({
+            "reason": "config_mismatch",
+            "config_mismatch_field": "packs",
+            "domain_disposition": "not_committed",
+            "message": message,
+        })),
+    );
+    if let (Some(pid), Some(data)) = (pid, error.data.as_mut()) {
         data["daemon_pid"] = json!(pid);
     }
-    Err(McpError::internal_error(message, Some(data)))
+    Err(error)
 }
