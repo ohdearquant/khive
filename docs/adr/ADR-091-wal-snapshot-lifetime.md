@@ -2122,6 +2122,11 @@ naming the grant. A live counted grant is decremented guarded on the count the r
 two units racing for the last use exactly one commits. A live uncounted grant writes nothing. The
 policy decision and the registration pin are computed before the unit.
 
+The same check runs during `tool.restore` for #7179. It reads the restored registry row by id
+and derives the latest pinned-grant decision time for that id across namespaces. The check issues
+no update and returns no grant data. If the prepared cutoff no longer covers those decisions, it
+refuses the restore and the registry row, companion writes and events roll back together.
+
 ### 2026-12-03 amendment (Amendment 27): stored-call consume write scope
 
 This inventory entry records `khive-pack-tool::policy::consume_stored_call` under Amendment 11's
