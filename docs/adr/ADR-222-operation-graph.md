@@ -4121,6 +4121,12 @@ today is accepted unchanged. No proposal or approval is stored before this amend
 this amendment, so no proposal names section 11's single requirements part and no approval of it
 exists to carry over.
 
+A proposal for a version after 1 is approved by the roles the type's latest published version
+allows for each part, which is what A15.7 means by the type. The `approvers` member the proposal
+compiles governs that version once it is published, read as A21.3 says. So a proposal that changes
+who may approve is approved by those who may approve now, and cannot name the roles that approve
+it.
+
 ### A21.2 What a part's digest covers
 
 A part's digest is the digest of the canonical form of the part's name (A21.1) and that part's own
@@ -4175,10 +4181,11 @@ gives, per part, its digest, `approvals` (the rows matching the digest that coun
 `approvals_not_allowed` (the rows matching the digest that do not, each with actor, role, the
 version approved and `reason`: `role` when the version does not allow the row's role, `author` when
 the row's actor is the version's author). A version is approved when every part's `approvals` is
-non-empty. For a proposed version 1 the allowed roles are the proposal's `approvers`, and its author
-is the proposer. Leaving a role out is not a revocation: a later version that allows that role
-again counts its matching approvals again, and `contract` gives each approval with the version it
-was made under. Withdrawing one approval is not part of this amendment.
+non-empty. For a proposed version 1 the allowed roles are the proposal's `approvers`; for a proposed
+later version they are those of the type's latest published version (A21.1). The author of a
+proposed version is its proposer. Leaving a role out is not a revocation: a later version that
+allows that role again counts its matching approvals again, and `contract` gives each approval
+with the version it was made under. Withdrawing one approval is not part of this amendment.
 
 ### A21.4 Acceptance
 
@@ -4214,5 +4221,8 @@ was made under. Withdrawing one approval is not part of this amendment.
 - An actor that approved a part of version N and then publishes version N+1 by `define`, keeping
   that part's digest, has that row listed for N+1 under `approvals_not_allowed` with `reason`
   `author`; the row still counts for version N.
+- A proposal for version N+1 whose `approvers` member drops role R and adds role S is approved by
+  R and not by S, as version N allows; once published, version N+1 reads R's approvals under
+  `approvals_not_allowed` with `reason` `role`, and S may approve it.
 - A variant whose `when` changes changes the slot part of every step it names, and a change to the
   declaration of a field a requirement reads changes that requirement's part.
