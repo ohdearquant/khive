@@ -1,8 +1,7 @@
 use super::evidence;
 use crate::error::{ReceiptRefusal, RuntimeError};
-use khive_storage::{
-    SqliteWriteFailure, SqliteWriteStage, StorageCapability, StorageError, WriterTaskRequestState,
-};
+use khive_storage::error::{SqliteWriteFailure, SqliteWriteStage};
+use khive_storage::{StorageCapability, StorageError, WriterTaskRequestState};
 use khive_types::{Details, KhiveError};
 use serde_json::json;
 
