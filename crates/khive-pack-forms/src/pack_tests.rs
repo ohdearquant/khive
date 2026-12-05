@@ -12,7 +12,20 @@ fn every_verb_is_namespaced_and_unique() {
         assert!(seen.insert(handler.name), "{} twice", handler.name);
         assert!(!handler.description.is_empty(), "{}", handler.name);
     }
-    assert_eq!(seen.len(), 12);
+    assert_eq!(seen.len(), 13);
+    assert_eq!(
+        FormsPack::HANDLERS
+            .iter()
+            .filter(|handler| handler.visibility == Visibility::Verb)
+            .count(),
+        12
+    );
+    let private: Vec<_> = FormsPack::HANDLERS
+        .iter()
+        .filter(|handler| handler.visibility == Visibility::Subhandler)
+        .map(|handler| handler.name)
+        .collect();
+    assert_eq!(private, ["forms.choice_findings"]);
 }
 
 #[test]

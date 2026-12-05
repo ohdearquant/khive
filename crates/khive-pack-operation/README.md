@@ -68,6 +68,16 @@ compared. `operation.define` refuses a step in `after` that the type does not de
 (`unknown_step`), and an empty list or a step named twice (`invalid_document`). The frontier
 reports no finding.
 
+`operation.check` also checks the effective choice facts against current form revisions. It reads
+every document type named by the pinned type's steps, including completed and unasked units,
+and the existing broader places. A rejected array member gives one `value_outside_domain` finding
+with its original position; a scalar uses `position: null`. Each finding names the canonical
+field, its fact and identity when present, the allowed names, and the printed lines with their
+`asked` flags. The same member printed on several lines remains one finding. A correction removes
+the finding from later reads, while an earlier cut still cites the old fact. A current revision
+that no longer prints a field contributes no old line. These findings apply even without any
+`facts.after` entry and do not change frontier replies.
+
 A step or step type may name the document type it acts on (`document_type`), and a slot may name
 the issuer classes whose documents the identity bound to it issues (`issuer_classes`).
 `operation.define` refuses a document type the forms pack has not loaded in the publishing

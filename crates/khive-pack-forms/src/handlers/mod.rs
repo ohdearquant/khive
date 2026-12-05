@@ -13,7 +13,7 @@ mod write;
 
 use khive_runtime::{KhiveRuntime, NamespaceToken, VerbRegistry};
 
-pub(crate) use check::check;
+pub(crate) use check::{check, choice_findings};
 pub(crate) use read::{export, lint, neighbourhood, subjects, terms};
 pub(crate) use resolve::resolve;
 pub(crate) use write::{add_item, load, replay, same, split};

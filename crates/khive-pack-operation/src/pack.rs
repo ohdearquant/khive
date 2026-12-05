@@ -134,7 +134,7 @@ pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     },
     HandlerDef {
         name: "operation.check",
-        description: "What is out of order in an operation's records as of a time, as a list of findings told apart by kind. One kind is built: fact_before_step, for a fact recorded before an act of a step that the type's facts entry for that field names in after. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The finding's fact, and its act when it has one, name recorded_by, the actor whose call recorded it, or null for a record written before the pack kept it. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
+        description: "Check a typed operation's records as of a time, with findings told apart by kind. fact_before_step reports a fact recorded before an act of a step that the type's facts entry for that field names in after. The fact is compared with each asked unit of the step, or only with its own identity's unit when the fact is about an identity bound to the slot the step is asked per; a unit a rule skips or does not activate is not compared. The order is observed time and then sequence, or sequence alone under basis recorded. A unit with no earlier act that no observation voided gives one finding, naming the unit's earliest such act, or null when it has none. The finding's fact, and its act when it has one, name recorded_by, the actor whose call recorded it, or null for a record written before the pack kept it. value_outside_domain reports each rejected member of an effective choice fact, with its canonical field, fact citation, identity when present, original value, array position or null, allowed names, and current printed lines with their asked flags. It checks all document types named by the pinned type's steps and existing broader places, including done and unasked units, and runs even without facts.after. Non-choice fields and fields no checked form prints give no domain finding. Current form revisions are read even for a historical record cut; a removed line is not restored from an older revision. The frontier reads no finding. The form over a type (type=) is not built. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[OPERATION, AS_OF, BASIS],
@@ -267,7 +267,7 @@ impl PackRuntime for OperationPack {
             "operation.bind" => self.bind(params, token).await,
             "operation.record" => self.record(params, registry, token).await,
             "operation.frontier" => self.frontier(params, registry, token).await,
-            "operation.check" => self.check(params, token).await,
+            "operation.check" => self.check(params, registry, token).await,
             "operation.resolve" => self.resolve(params, registry, token).await,
             "operation.decide" => self.decide(params, registry, token).await,
             "operation.export_records" => self.export_records(params, token).await,
@@ -684,6 +684,9 @@ use store_rows::{
 
 #[path = "pack_resolve.rs"]
 mod resolving;
+
+#[path = "pack_choice_domains.rs"]
+mod choice_domains;
 
 #[path = "pack_records.rs"]
 mod records;
@@ -2271,9 +2274,13 @@ impl OperationPack {
         Ok(view)
     }
 
-    /// The findings of one operation's records as of a time (ADR-222 A7.2). Reads only the
-    /// pack's tables.
-    async fn check(&self, params: Params, token: &NamespaceToken) -> Result<Value, RuntimeError> {
+    /// Findings from the operation's records and current forms at the requested cut.
+    async fn check(
+        &self,
+        params: Params,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
         let operation_id = params.str("operation")?;
         let as_of = params.time("as_of")?;
         let (basis, by_recorded) = read_basis(&params)?;
@@ -2281,10 +2288,14 @@ impl OperationPack {
         let applied = self
             .applied(&loaded, as_of.unwrap_or_else(now_us), by_recorded)
             .await?;
-        let findings = check_operation(&loaded.definition, &loaded.step_types, &applied, &basis)
-            .map_err(|message| {
-                RuntimeError::Internal(format!("operation {operation_id}: {message}"))
-            })?;
+        let mut findings =
+            check_operation(&loaded.definition, &loaded.step_types, &applied, &basis).map_err(
+                |message| RuntimeError::Internal(format!("operation {operation_id}: {message}")),
+            )?;
+        findings.extend(
+            self.choice_findings(&loaded, &applied, registry, token)
+                .await?,
+        );
         Ok(json!({
             "operation_id": loaded.operation_id,
             "namespace": loaded.namespace,

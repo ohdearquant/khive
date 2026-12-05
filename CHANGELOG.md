@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Typed operation checks report effective choice values outside their allowed domain, with fact
+  and current form-line citations, even after a step completes or its line stops being asked (#6894).
 - The audit row of a successful `update` carries `resource.record = {kind, text_bytes}`: the kind of the record updated and the UTF-8 byte length of its name, content and description after the update. It carries no id and no text, sits beside `resource.units` rather than inside it, and leaves the response's `usage` unchanged. A failed or refused update's row has no `resource.record`.
 - `forms.add_item` keeps the complete validated field proposal as passive `proposed_field`
   evidence in its reply, item views and exports. Explicit binding/splitting preserves the original

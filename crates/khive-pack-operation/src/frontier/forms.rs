@@ -428,13 +428,26 @@ pub(crate) fn form_answers(
     check: &FormCheck,
     form: &str,
 ) -> Vec<Value> {
+    form_fact_answers(definition, records, check, form)
+        .into_iter()
+        .map(|(answer, _)| answer)
+        .collect()
+}
+
+/// The same projection, retaining the effective fact's sequence for check citations.
+pub(crate) fn form_fact_answers(
+    definition: &OperationType,
+    records: &[Applied],
+    check: &FormCheck,
+    form: &str,
+) -> Vec<(Value, i64)> {
     let state = State::apply(records, &definition.reopens);
     let mut facts: Vec<(&(String, Option<String>), &FactHeld)> = state.facts.iter().collect();
     facts.sort_by_key(|(key, _)| *key);
     let mut answers = Vec::new();
     for ((field, about), held) in facts {
         let Some(reference) = about else {
-            answers.push(json!({"field": field, "value": held.value}));
+            answers.push((json!({"field": field, "value": held.value}), held.sequence));
             continue;
         };
         for (subject, slot) in &check.slots {
@@ -456,13 +469,16 @@ pub(crate) fn form_answers(
             if row > check.printed_rows(subject, field) {
                 continue;
             }
-            answers.push(json!({
-                "subject": subject,
-                "form": form,
-                "field": field,
-                "row": row,
-                "value": held.value,
-            }));
+            answers.push((
+                json!({
+                    "subject": subject,
+                    "form": form,
+                    "field": field,
+                    "row": row,
+                    "value": held.value,
+                }),
+                held.sequence,
+            ));
         }
     }
     answers

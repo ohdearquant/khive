@@ -21,6 +21,9 @@ use crate::store::{
 use crate::text::normalize;
 use crate::vocab::{self, FIELD_VALUE, FORM, FORM_ITEM, FORM_RULE, FORM_SECTION};
 
+#[path = "check_choice.rs"]
+mod choice;
+
 /// The keys an answer given as a list entry may carry.
 const ANSWER_KEYS: [&str; 7] = ["subject", "form", "field", "row", "state", "value", "key"];
 
@@ -55,8 +58,13 @@ type Unbound<'g> = Vec<(&'g Entity, &'g Entity)>;
 
 /// The lines of the checked forms that ask for a field, form by form in
 /// printed order, and the items that ask for one and are bound to none. A
-/// line that states its field is never asked, so it is neither.
-fn lines_of<'g>(graph: &'g Graph, set: &[&'g Entity]) -> (Vec<Line<'g>>, Unbound<'g>) {
+/// stating line is included only for diagnostic placement, never as an answer
+/// or a premise in the ordinary check.
+fn lines_of<'g>(
+    graph: &'g Graph,
+    set: &[&'g Entity],
+    include_stating: bool,
+) -> (Vec<Line<'g>>, Unbound<'g>) {
     let mut lines = Vec::new();
     let mut unbound = Vec::new();
     for form in set.iter().copied() {
@@ -66,7 +74,7 @@ fn lines_of<'g>(graph: &'g Graph, set: &[&'g Entity]) -> (Vec<Line<'g>>, Unbound
             .into_iter()
             .filter_map(|i| graph.get(i))
             .filter(|i| prop_text(i, "item_kind").is_some_and(|k| vocab::item_needs_field(&k)))
-            .filter(|i| !is_stating(i))
+            .filter(|i| include_stating || !is_stating(i))
             .collect();
         items.sort_by(|a, b| {
             number(a, "page")
@@ -789,6 +797,21 @@ fn end_lines(graph: &Graph, lines: &[Line<'_>], form: Uuid, end: &Value) -> Vec<
 
 /// forms.check: a set of forms and answers against the forms' own rules.
 pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
+    check_impl(ctx, params, CheckMode::Public).await
+}
+
+/// Internal choice-domain diagnostics with the same validation and rule evaluation.
+pub(crate) async fn choice_findings(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
+    check_impl(ctx, params, CheckMode::ChoiceFindings).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckMode {
+    Public,
+    ChoiceFindings,
+}
+
+async fn check_impl(ctx: &Ctx<'_>, params: Value, mode: CheckMode) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
     let specs = params::string_list(&args, "forms")?;
     if specs.is_empty() {
@@ -853,7 +876,15 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
     }
 
-    let (lines, unbound) = lines_of(&graph, &set);
+    let (lines, unbound) = lines_of(&graph, &set, false);
+    // Diagnostic placement also reads stating lines, without treating their facts as
+    // answers to ordinary asking lines or as premises of the form's rules.
+    let printing = if mode == CheckMode::ChoiceFindings {
+        lines_of(&graph, &set, true).0
+    } else {
+        Vec::new()
+    };
+    let mut rejected_choices = Vec::new();
     let by_item: HashMap<Uuid, &Line<'_>> = lines.iter().map(|l| (l.item.id, l)).collect();
     // The subjects each checked form declares, by folded id.
     let subjects: HashMap<Uuid, HashMap<String, Uuid>> = set
@@ -872,7 +903,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
     let mut placed: Vec<Placed> = Vec::new();
     let mut unresolved = Vec::new();
     let mut unplaced = Vec::new();
-    for answer in &answers {
+    for (answer_index, answer) in answers.iter().enumerate() {
         let key = &answer.field;
         let field = match graph.find_field(key) {
             Ok(field) if is_general(field) => {
@@ -902,6 +933,11 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 json!({"answer": key, "reason": "an answer is text, a number or a list of them"}),
             );
             continue;
+        }
+        if mode == CheckMode::ChoiceFindings
+            && place(&graph, &set, &printing, answer, field).is_ok()
+        {
+            rejected_choices.extend(choice::rejected(&graph, field, answer_index, &answer.value));
         }
         let (slot, row, printed) = match place(&graph, &set, &lines, answer, field) {
             Ok(placed) => placed,
@@ -958,11 +994,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         }
         let values = graph.values_of_field(field.id);
         for text in &texts {
-            let hit = values.iter().copied().find(|v| {
-                graph
-                    .get(*v)
-                    .is_some_and(|e| normalize(&e.name) == normalize(text))
-            });
+            let hit = choice::matching_value(&graph, &values, text);
             match hit {
                 Some(value) => entry.values.push(value),
                 None => findings.push(json!({
@@ -1404,6 +1436,16 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 }));
             }
         }
+    }
+
+    if mode == CheckMode::ChoiceFindings {
+        return Ok(choice::reply(
+            &graph,
+            &printing,
+            &gates,
+            &subjects,
+            rejected_choices,
+        ));
     }
 
     Ok(json!({

@@ -189,6 +189,10 @@ Revision `domain-effects-v46` classifies the two verbs of the projects pack as
 schema version, and `projects.describe` counts one project store's records,
 proposals and inbox notes; neither writes.
 
+Revision `domain-effects-v47` classifies the internal Forms choice-domain reader
+`forms.choice_findings` as `Read`. It evaluates supplied answers against current
+form lines and allowed values, and writes nothing.
+
 | Exact name                        | Access | Surface    | Registration                                                                                            |
 | --------------------------------- | ------ | ---------- | ------------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs#L101)                              |
@@ -286,6 +290,7 @@ proposals and inbox notes; neither writes.
 | `exec.tree_put`                   | Write  | Verb       | [khive-pack-exec/src/vocab.rs](../../../khive-pack-exec/src/vocab.rs#L73)                               |
 | `forms.add_item`                  | Write  | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs#L51)                               |
 | `forms.check`                     | Read   | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs#L129)                              |
+| `forms.choice_findings`           | Read   | Subhandler | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs)                                   |
 | `forms.export`                    | Read   | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs#L146)                              |
 | `forms.lint`                      | Read   | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs#L139)                              |
 | `forms.load`                      | Write  | Verb       | [khive-pack-forms/src/pack.rs](../../../khive-pack-forms/src/pack.rs#L44)                               |
