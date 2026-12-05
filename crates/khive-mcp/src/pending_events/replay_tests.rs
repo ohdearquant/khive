@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
+use khive_pack_kg::KgPack;
 use khive_pack_schedule::pending_events::{run_pending_events_on_registry, PendingEventReplay};
 use khive_pack_schedule::SchedulePack;
 use khive_runtime::audit_batch::AuditTerminalReason;
@@ -94,6 +95,7 @@ async fn run_committed_replay_case(via_mcp: bool) -> (Vec<u8>, Vec<Value>) {
     let mut builder = VerbRegistryBuilder::new();
     builder.with_default_namespace("local");
     builder.with_gate(Arc::new(AllowAllGate));
+    builder.register(KgPack::new(rt.clone()));
     builder.register(SchedulePack::new(rt.clone()));
     builder.register(CommittedFailurePack {
         runtime: rt.clone(),
