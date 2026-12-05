@@ -329,7 +329,7 @@ pub struct StorageBackend {
     /// The async worker and explicit startup barrier share this counter;
     /// `notes_seq_repair_run_count` exposes it for regression tests.
     notes_seq_repair_runs: Arc<AtomicUsize>,
-    /// Failed lazy initialization gets one retry, shared by every factory handle.
+    /// Nonretryable lazy initialization failures get one retry across factory handles.
     notes_init_attempts: Arc<parking_lot::Mutex<notes_init::Attempts>>,
     notes_init_admission: Arc<tokio::sync::Semaphore>,
     store_schemas: [Arc<StoreSchemaGate>; 5],
