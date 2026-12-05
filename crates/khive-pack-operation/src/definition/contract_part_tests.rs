@@ -257,3 +257,251 @@ fn rule_alternative_and_conjunction_order_remain_part_content() {
         );
     }
 }
+
+fn dependency_fixture() -> (OperationType, BTreeMap<String, StepType>) {
+    let (mut definition, mut step_types) = fixture();
+    for (name, slot) in [
+        ("V", "maker"),
+        ("W", "clerk"),
+        ("C", "carrier"),
+        ("D", "other"),
+    ] {
+        definition.slots.push(
+            serde_json::from_value(json!({
+                "name":slot,"repeats":false,"required":true
+            }))
+            .unwrap(),
+        );
+        let mut step = definition.steps[0].clone();
+        step.name = name.into();
+        step.step_type.id = name.into();
+        step.outcome = false;
+        definition.steps.push(step);
+        let mut body = step_types["issue"].clone();
+        body.id = name.into();
+        body.name = name.into();
+        body.by = slot.into();
+        step_types.insert(name.into(), body);
+    }
+    for step in &mut definition.steps {
+        if matches!(step.name.as_str(), "W" | "C") {
+            step.after = vec!["V".into()];
+        }
+    }
+    definition.variants = serde_json::from_value(json!([
+        {"name":"B","when":[{"fact":{"field":"ready","present":false}}],"steps":["W"]},
+        {"name":"A","when":[{"condition":{"name":"can-issue"}}],"steps":["V"]},
+        {"name":"Later","when":[{"fact":{"field":"parcel","present":true}}],"steps":["D"]}
+    ]))
+    .unwrap();
+    (definition, step_types)
+}
+
+fn projected_step<'a>(parts: &'a BTreeMap<String, Value>, slot: &str, name: &str) -> &'a Value {
+    parts[&format!("slot:{slot}")]["content"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"] == name)
+        .unwrap()
+}
+
+#[test]
+fn required_defined_by_and_supply_content_change_only_the_performing_slot() {
+    let (definition, step_types) = dependency_fixture();
+    let before = parts(&definition, &step_types);
+    assert_eq!(before["slot:clerk"]["content"]["slot"]["required"], true);
+    assert_eq!(
+        before["slot:clerk"]["content"]["slot"]["defined_by"],
+        Value::Null
+    );
+    for member in ["required", "defined_by"] {
+        let mut changed = definition.clone();
+        let slot = changed
+            .slots
+            .iter_mut()
+            .find(|slot| slot.name == "clerk")
+            .unwrap();
+        if member == "required" {
+            slot.required = false;
+        } else {
+            slot.defined_by =
+                Some(serde_json::from_value(json!({"relation":"owns","slot":"observer"})).unwrap());
+        }
+        assert_eq!(
+            changed_parts(&before, &parts(&changed, &step_types)),
+            ["slot:clerk"],
+            "{member}"
+        );
+    }
+    let mut supplied = definition;
+    supplied
+        .steps
+        .iter_mut()
+        .find(|step| step.name == "W")
+        .unwrap()
+        .supplies =
+        serde_json::from_value(json!([{"from":"V","field":"parcel","as":"detail"}])).unwrap();
+    let with_supply = parts(&supplied, &step_types);
+    assert_eq!(changed_parts(&before, &with_supply), ["slot:clerk"]);
+    for member in ["from", "field", "as"] {
+        let mut changed = supplied.clone();
+        let supply = &mut changed
+            .steps
+            .iter_mut()
+            .find(|step| step.name == "W")
+            .unwrap()
+            .supplies[0];
+        match member {
+            "from" => supply.from = "D".into(),
+            "field" => supply.field = "ready".into(),
+            "as" => supply.as_field = "alternative".into(),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            changed_parts(&with_supply, &parts(&changed, &step_types)),
+            ["slot:clerk"],
+            "{member}"
+        );
+    }
+}
+
+#[test]
+fn variant_prefix_and_common_predecessor_dependencies_cover_selection() {
+    let (definition, step_types) = dependency_fixture();
+    let before = parts(&definition, &step_types);
+    assert_eq!(
+        projected_step(&before, "maker", "V")["variants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        projected_step(&before, "carrier", "C")["variants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        projected_step(&before, "office", "issue")["variants"],
+        json!([])
+    );
+    let mut earlier = definition.clone();
+    earlier.variants[0].when =
+        serde_json::from_value(json!([{"fact":{"field":"ready","present":true}}])).unwrap();
+    let after = parts(&earlier, &step_types);
+    assert_ne!(
+        before["slot:maker"]["digest"],
+        after["slot:maker"]["digest"]
+    );
+    assert_ne!(
+        before["slot:carrier"]["digest"],
+        after["slot:carrier"]["digest"]
+    );
+    assert_eq!(before["slot:office"], after["slot:office"]);
+
+    let mut later = definition.clone();
+    later.variants[2].when =
+        serde_json::from_value(json!([{"fact":{"field":"parcel","present":false}}])).unwrap();
+    let after = parts(&later, &step_types);
+    assert_eq!(before["slot:maker"], after["slot:maker"]);
+    assert_eq!(before["slot:clerk"], after["slot:clerk"]);
+    assert_ne!(
+        before["slot:carrier"]["digest"],
+        after["slot:carrier"]["digest"]
+    );
+
+    // A last owner later in the list extends the prefix, even when V was named earlier.
+    later.variants[2].steps.push("V".into());
+    assert_eq!(
+        projected_step(&parts(&later, &step_types), "maker", "V")["variants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    // The prefix carries earlier variants' step names as well as their conditions.
+    let mut membership = definition;
+    membership.variants[0].steps.push("D".into());
+    assert_ne!(
+        before["slot:maker"]["digest"],
+        parts(&membership, &step_types)["slot:maker"]["digest"]
+    );
+}
+
+#[test]
+fn a_later_variants_predecessor_membership_covers_both_directions_and_derived_edges() {
+    for derived in [false, true] {
+        let (mut definition, step_types) = dependency_fixture();
+        if derived {
+            let w = definition
+                .steps
+                .iter_mut()
+                .find(|step| step.name == "W")
+                .unwrap();
+            w.derived_after = std::mem::take(&mut w.after);
+        }
+        let before = parts(&definition, &step_types);
+        let w = projected_step(&before, "clerk", "W");
+        assert_eq!(w["variants"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            w["variant_predecessors"],
+            json!([{"step":"V","variants":["A"]}])
+        );
+        definition.variants[1].steps.clear();
+        let common = parts(&definition, &step_types);
+        assert_eq!(
+            w["variants"],
+            projected_step(&common, "clerk", "W")["variants"]
+        );
+        assert_eq!(
+            projected_step(&common, "clerk", "W")["variant_predecessors"],
+            json!([])
+        );
+        assert_ne!(
+            before["slot:clerk"]["digest"],
+            common["slot:clerk"]["digest"]
+        );
+        definition.variants[1].steps.push("V".into());
+        let named_again = parts(&definition, &step_types);
+        assert_ne!(
+            common["slot:clerk"]["digest"],
+            named_again["slot:clerk"]["digest"]
+        );
+        assert_eq!(before, named_again);
+    }
+}
+
+#[test]
+fn rules_and_carried_variants_include_the_field_declarations_their_conditions_read() {
+    let (mut definition, step_types) = fixture();
+    definition.rules = serde_json::from_value(json!([
+        {"step":"issue","action":"activate","status":"active",
+         "when":[[{"fact":{"field":"parcel","slot":"observer","present":true}}]],"unless":[]}
+    ]))
+    .unwrap();
+    let before = parts(&definition, &step_types);
+    assert_eq!(
+        projected_step(&before, "office", "issue")["facts"],
+        json!([
+            {"field":"parcel","slot":"observer","json_type":"string"},
+            {"field":"ready","json_type":"boolean"}
+        ])
+    );
+    for index in [1, 2] {
+        let mut changed = definition.clone();
+        changed.facts.as_mut().unwrap()[index].json_type = JsonType::Number;
+        assert_eq!(
+            changed_parts(&before, &parts(&changed, &step_types)),
+            ["slot:office"]
+        );
+    }
+    // The global parcel declaration is a different subject, read only by the requirements.
+    definition.facts.as_mut().unwrap()[0].json_type = JsonType::Number;
+    assert_eq!(
+        changed_parts(&before, &parts(&definition, &step_types)),
+        ["requirement:copy", "requirement:review"]
+    );
+}

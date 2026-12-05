@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
-use super::{canonical_json, check_name, digest, OperationType, Refusal, StepType, Term};
+use super::{
+    canonical_json, check_name, digest, FactField, OperationType, Refusal, Slot, StepType, Term,
+};
 
 pub(crate) type Approvers = BTreeMap<String, Vec<String>>;
 
@@ -101,6 +103,34 @@ fn conditions<'a>(
     Ok(bodies)
 }
 
+fn declarations<'a>(
+    definition: &'a OperationType,
+    terms: impl IntoIterator<Item = &'a Term>,
+) -> Vec<&'a FactField> {
+    let fields: BTreeSet<_> = terms
+        .into_iter()
+        .flat_map(|term| definition.condition_leaves(std::slice::from_ref(term)))
+        .filter_map(|term| match term {
+            Term::Fact(fact) => Some((fact.field.as_str(), fact.slot.as_deref())),
+            _ => None,
+        })
+        .collect();
+    let mut declarations: Vec<_> = definition
+        .facts
+        .iter()
+        .flatten()
+        .filter(|fact| fields.contains(&(fact.field.as_str(), fact.slot.as_deref())))
+        .collect();
+    declarations.sort_by(|left, right| (&left.field, &left.slot).cmp(&(&right.field, &right.slot)));
+    declarations
+}
+
+fn slot_content(slot: &Slot) -> Value {
+    json!({"role":slot.role,"qualifier":slot.qualifier,"kind":slot.kind,
+        "repeats":slot.repeats,"required":slot.required,"defined_by":slot.defined_by,
+        "issuer_classes":slot.issuer_classes})
+}
+
 fn part(definition: &OperationType, name: String, content: Value) -> Result<Value, Refusal> {
     let bytes = canonical_json(&json!({"part": name, "content": content}))
         .map_err(|error| invalid(error.to_string()))?;
@@ -141,21 +171,6 @@ pub(crate) fn project(
     )?;
     let mut parts = Vec::new();
     for requirement in &definition.requirements {
-        let fields: BTreeSet<_> = definition
-            .condition_leaves(&requirement.holds)
-            .filter_map(|term| match term {
-                Term::Fact(fact) => Some((fact.field.as_str(), fact.slot.as_deref())),
-                _ => None,
-            })
-            .collect();
-        let mut declarations: Vec<_> = definition
-            .facts
-            .iter()
-            .flatten()
-            .filter(|fact| fields.contains(&(fact.field.as_str(), fact.slot.as_deref())))
-            .collect();
-        declarations
-            .sort_by(|left, right| (&left.field, &left.slot).cmp(&(&right.field, &right.slot)));
         let mut declared = value(requirement)?;
         declared
             .as_object_mut()
@@ -166,7 +181,7 @@ pub(crate) fn project(
             format!("requirement:{}", requirement.name),
             json!({
                 "requirement": declared,
-                "facts": declarations,
+                "facts": declarations(definition, &requirement.holds),
                 "conditions": conditions(definition, &requirement.holds)?
             }),
         )?);
@@ -199,6 +214,42 @@ pub(crate) fn project(
                 .iter()
                 .filter(|rule| rule.step == step.name)
                 .collect();
+            // A predecessor outside the selected variant is satisfied. Its complete
+            // membership matters even when that variant is later than this step's last
+            // owner; do not replace these entries with only the carried prefix.
+            let mut variant_predecessors = BTreeMap::new();
+            for predecessor in step.after.iter().chain(&step.derived_after) {
+                let mut owners: Vec<_> = definition
+                    .variants
+                    .iter()
+                    .filter(|variant| variant.steps.contains(predecessor))
+                    .map(|variant| variant.name.as_str())
+                    .collect();
+                if !owners.is_empty() {
+                    owners.sort();
+                    variant_predecessors.insert(predecessor.as_str(), owners);
+                }
+            }
+            let carried = definition
+                .variants
+                .iter()
+                .rposition(|variant| variant.steps.contains(&step.name))
+                .map(|last| last + 1)
+                .unwrap_or_else(|| {
+                    if variant_predecessors.is_empty() {
+                        0
+                    } else {
+                        definition.variants.len()
+                    }
+                });
+            let carried_variants = &definition.variants[..carried];
+            let facts = declarations(
+                definition,
+                rules
+                    .iter()
+                    .flat_map(|rule| rule.when.iter().chain(&rule.unless).flatten())
+                    .chain(carried_variants.iter().flat_map(|variant| &variant.when)),
+            );
             let condition_bodies = conditions(
                 definition,
                 rules
@@ -215,16 +266,17 @@ pub(crate) fn project(
                     Ok(rule)
                 })
                 .collect::<Result<Vec<_>, Refusal>>()?;
-            let variants: Vec<_> = definition
-                .variants
+            let variants: Vec<_> = carried_variants
                 .iter()
                 .enumerate()
-                .filter(|(_, variant)| variant.steps.contains(&step.name))
                 .map(|(index, variant)| {
+                    let mut names = variant.steps.clone();
+                    names.sort();
                     Ok(json!({
                         "name": variant.name,
                         "position": index,
                         "when": variant.when,
+                        "steps": names,
                         "conditions": conditions(definition, &variant.when)?
                     }))
                 })
@@ -233,17 +285,28 @@ pub(crate) fn project(
             after.sort();
             let mut derived_after = step.derived_after.clone();
             derived_after.sort();
+            let mut supplies: Vec<_> = step.supplies.iter().collect();
+            supplies.sort_by(|left, right| {
+                (&left.from, &left.field, &left.as_field).cmp(&(
+                    &right.from,
+                    &right.field,
+                    &right.as_field,
+                ))
+            });
+            let variant_predecessors: Vec<_> = variant_predecessors
+                .into_iter()
+                .map(|(name, variants)| json!({"step":name,"variants":variants}))
+                .collect();
             steps.push(json!({"name":step.name,"definition":content,"after":after,
-                "derived_after":derived_after,"rules":rules,"conditions":condition_bodies,"variants":variants}));
+                "derived_after":derived_after,"supplies":supplies,"rules":rules,
+                "conditions":condition_bodies,"variants":variants,"facts":facts,
+                "variant_predecessors":variant_predecessors}));
         }
-        // A21.2 enumerates this subset: required/defined_by and StepRef.supplies remain
-        // visible in the full projection but are not independently added to this digest.
         parts.push(part(
             definition,
             format!("slot:{}", slot.name),
             json!({
-                "slot":{"role":slot.role,"qualifier":slot.qualifier,"kind":slot.kind,
-                    "repeats":slot.repeats,"issuer_classes":slot.issuer_classes},"steps":steps
+                "slot":slot_content(slot),"steps":steps
             }),
         )?);
     }
