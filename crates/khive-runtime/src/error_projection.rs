@@ -420,6 +420,12 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
             {
                 value["code"] = json!("external_id_unverifiable");
             }
+            if k.kind() == khive_types::ErrorKind::Unavailable
+                && k.details().and_then(|d| d.get("reason")) == Some("neighbor_cursor_unavailable")
+            {
+                value["code"] = json!("neighbor_cursor_unavailable");
+                value["retryable"] = json!(false);
+            }
             value
         }
         RuntimeError::RemoteFetchError { remote, message } => json!({

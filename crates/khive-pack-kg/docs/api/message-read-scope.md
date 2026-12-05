@@ -112,14 +112,16 @@ node. Windows double up to 10,000 candidates, then merge and deduplicate admitte
 Candidate work includes all visible namespaces and repeated refill windows; a small
 output limit or `context` character budget is not a bound on that work.
 
-`scan_incomplete: true` means a scan stopped at its cap with a potentially incomplete
-graph view. It differs from `context`'s output-budget `truncated` flag. A limited
-`neighbors` response sets `next_after` only when it has an extra admitted row beyond the
-requested page. The cursor is based on the last returned admitted row, never a hidden
-message. A capped scan can have `scan_incomplete: true` and `next_after: null`; do not read
-that combination as proof that no later readable neighbors exist. If a cursor is present,
-pass it unchanged as `after` with an explicit `limit`. `context` has no scan cursor and
-repeating the same capped request does not guarantee progress.
+For limited `neighbors`, `scan_incomplete: true` means the emitted page ends at a
+scan cap boundary. That page carries an encrypted `next_after`, even when no
+neighbors were admitted. A full page with an extra admitted row uses the ordinary
+visible JSON cursor based on its last returned row and omits `scan_incomplete`,
+even if a namespace reached its cap. Neither cursor exposes a screened message.
+Pass `next_after` unchanged as `after` with an explicit `limit` and the same query
+and caller scope. See [neighbor scan continuations](../../README.md#neighbor-scan-continuations).
+For `context`, `scan_incomplete` still denotes a capped graph scan, separately from
+its output-budget `truncated` flag. `context` has no scan cursor, so repeating the
+same capped request does not guarantee progress.
 
 ## Coordinator integration and implementation pointers
 

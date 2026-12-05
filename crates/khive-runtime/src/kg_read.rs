@@ -48,12 +48,15 @@ pub struct KgNeighborWindow {
     /// read scope were dropped. A windowed caller compares this with its
     /// window to decide whether storage is exhausted.
     pub scanned: usize,
+    pub(crate) scan_boundary: Option<NeighborCursor>,
+    pub(crate) scan_selection: [u8; 32],
 }
 
 pub(crate) struct RawKgNeighborWindow {
     pub(crate) hits: Vec<NeighborHit>,
     pub(crate) entity_kinds: HashMap<Uuid, String>,
     pub(crate) scanned: usize,
+    pub(crate) scan_boundary: Option<NeighborCursor>,
     pub(crate) unresolved: HashSet<Uuid>,
 }
 
@@ -121,6 +124,66 @@ impl VerbRegistry {
             .await
     }
 
+    /// Retain an origin-checked screened scan for private prefix selection.
+    pub async fn neighbor_scan_for_kg_read(
+        &self,
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        node_id: Uuid,
+        options: KgNeighborRead,
+    ) -> Result<crate::KgNeighborScan, RuntimeError> {
+        self.neighbors_for_kg_read_with_entity_kinds(runtime, token, node_id, options)
+            .await
+            .map(crate::KgNeighborScan)
+    }
+
+    /// Retain a screened scan after the caller has resolved and authorized the origin.
+    pub async fn neighbor_scan_for_resolved_kg_read(
+        &self,
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        node_id: Uuid,
+        options: KgNeighborRead,
+    ) -> Result<crate::KgNeighborScan, RuntimeError> {
+        self.neighbors_for_resolved_kg_read_with_entity_kinds(runtime, token, node_id, options)
+            .await
+            .map(crate::KgNeighborScan)
+    }
+
+    /// Resume a screened window after a process-local encrypted continuation.
+    /// Scope validation runs before origin lookup or adjacency reads.
+    pub async fn neighbors_for_kg_read_continuation(
+        &self,
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        node_id: Uuid,
+        mut options: KgNeighborRead,
+        scope: &crate::NeighborCursorScope,
+        cursor: &crate::NeighborContinuation,
+    ) -> Result<crate::KgNeighborScan, RuntimeError> {
+        scope.resume(runtime, token, node_id, &mut options, cursor)?;
+        self.neighbors_for_kg_read_with_entity_kinds(runtime, token, node_id, options)
+            .await
+            .map(crate::KgNeighborScan)
+    }
+
+    /// Resume after an already resolved origin, retaining the existing origin
+    /// precondition and destination screen without an additional lookup.
+    pub async fn neighbors_for_resolved_kg_read_continuation(
+        &self,
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        node_id: Uuid,
+        mut options: KgNeighborRead,
+        scope: &crate::NeighborCursorScope,
+        cursor: &crate::NeighborContinuation,
+    ) -> Result<crate::KgNeighborScan, RuntimeError> {
+        scope.resume(runtime, token, node_id, &mut options, cursor)?;
+        self.neighbors_for_resolved_kg_read_with_entity_kinds(runtime, token, node_id, options)
+            .await
+            .map(crate::KgNeighborScan)
+    }
+
     async fn neighbors_for_kg_read_inner(
         &self,
         runtime: &KhiveRuntime,
@@ -152,6 +215,13 @@ impl VerbRegistry {
         options: KgNeighborRead,
         with_entity_kinds: bool,
     ) -> Result<KgNeighborWindow, RuntimeError> {
+        let scan_selection = crate::neighbor_cursor::selection(
+            runtime,
+            token,
+            node_id,
+            &options.query,
+            options.neighbor_kinds.as_deref(),
+        );
         let mut window = runtime
             .neighbors_for_resolved_kg_window(token, node_id, options, with_entity_kinds)
             .await?;
@@ -168,6 +238,8 @@ impl VerbRegistry {
             hits: window.hits,
             entity_kinds: window.entity_kinds,
             scanned: window.scanned,
+            scan_boundary: window.scan_boundary,
+            scan_selection,
         })
     }
 
