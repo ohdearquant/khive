@@ -412,6 +412,23 @@ impl KhiveMcpServer {
         Ok(())
     }
 
+    // Serving admission runs before any request dispatch or project preparation.
+    // Preserve that boundary in the JSON-RPC error, including resumed sessions.
+    fn projects_not_prepared_error(error: anyhow::Error) -> McpError {
+        let message = error.to_string();
+        McpError::internal_error(
+            message.clone(),
+            Some(error_with_disposition(
+                json!({
+                    "kind": "unavailable",
+                    "message": message,
+                    "details": {"class": "tool_error", "reason": "projects_not_prepared"},
+                }),
+                DomainDisposition::NotCommitted,
+            )),
+        )
+    }
+
     /// Attach a connection pool for the WAL checkpoint background task.
     ///
     /// Used by the multi-backend boot path to wire the main backend's pool into a
@@ -812,7 +829,7 @@ impl ServerHandler for KhiveMcpServer {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::InitializeResult, McpError> {
         self.ensure_projects_ready()
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(Self::projects_not_prepared_error)?;
         // Preserve the SDK's peer-info and protocol-negotiation behavior after admission.
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
@@ -825,7 +842,7 @@ impl ServerHandler for KhiveMcpServer {
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
         // Also cover transports using a resumed or initialization-free protocol session.
         self.ensure_projects_ready()
-            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            .map_err(Self::projects_not_prepared_error)?;
         let is_request_tool = request.name == "request";
         // The router turns parameter-deserialization failures into tool errors.
         // Plan isolation requires the JSON-RPC invalid_params response instead.

@@ -359,6 +359,12 @@ impl ClientHandler for ProjectClient {
 #[serial_test::serial]
 #[serial_test::serial(config_ledger)]
 async fn direct_rmcp_transport_refuses_unprepared_projects_and_serves_prepared_projects() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+    // Keep the real MCP request path, but route it to this fixture's stores.
+    // The private child also prevents configuration or daemon state under the real HOME.
+    std::env::set_var("KHIVE_NO_DAEMON", "1");
     let _role = RoleGuard::set(false);
     for prepared in [false, true] {
         let fixture = Fixture::new();
@@ -381,10 +387,24 @@ async fn direct_rmcp_transport_refuses_unprepared_projects_and_serves_prepared_p
             Ok::<(), String>(())
         };
         let client_side = async {
-            let client = ProjectClient
-                .serve(client_io)
-                .await
-                .map_err(|error| error.to_string())?;
+            let client = ProjectClient.serve(client_io).await.map_err(|error| {
+                if !prepared {
+                    let rmcp::service::ClientInitializeError::JsonRpcError(rpc_error) = &error
+                    else {
+                        panic!("unprepared server must return a structured refusal: {error}");
+                    };
+                    let data = rpc_error
+                        .data
+                        .as_ref()
+                        .expect("project admission error data");
+                    assert_eq!(data["kind"], "unavailable");
+                    assert_eq!(data["message"], rpc_error.message.as_ref());
+                    assert_eq!(data["details"]["class"], "tool_error");
+                    assert_eq!(data["details"]["reason"], "projects_not_prepared");
+                    assert_eq!(data["domain_disposition"], "not_committed");
+                }
+                error.to_string()
+            })?;
             let result = client.call_tool(
                 rmcp::model::CallToolRequestParams::new("request").with_arguments(
                     json!({"ops": "projects.list()", "presentation": "verbose", "format": "json"})
@@ -414,9 +434,7 @@ async fn direct_rmcp_transport_refuses_unprepared_projects_and_serves_prepared_p
                 true
             );
         } else {
-            let error = reply
-                .err()
-                .expect("configured but unprepared MCP handshake must refuse");
+            let error = reply.expect_err("configured but unprepared MCP handshake must refuse");
             assert!(
                 error.contains("projects are configured but project serving was not prepared"),
                 "{error}"
