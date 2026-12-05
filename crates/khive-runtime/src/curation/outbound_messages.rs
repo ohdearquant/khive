@@ -608,12 +608,16 @@ impl KhiveRuntime {
         crate::secret_gate::check_at(&reason, "message", "delivery_hold_reason")?;
         let snapshot = self.outbound_message(token, id).await?;
         let props = snapshot.properties.as_ref().and_then(Value::as_object);
-        if props
+        if let Some(hold) = props
             .and_then(|p| p.get("delivery_hold"))
-            .and_then(Value::as_str)
-            == Some("external_id_unverifiable")
+            .filter(|value| !value.is_null())
         {
-            return Ok(snapshot);
+            if hold.as_str() == Some("external_id_unverifiable") {
+                return Ok(snapshot);
+            }
+            return Err(RuntimeError::InvalidInput(format!(
+                "outbound message {id} already has a different delivery hold"
+            )));
         }
         if Self::outbound_delivery_is_terminal(props)
             || props
