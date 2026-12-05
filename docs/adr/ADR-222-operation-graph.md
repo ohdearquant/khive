@@ -3766,3 +3766,126 @@ Draft #6894 row 16 covers these arms; its allocation is subject to acceptance:
   choice finding from that form. A type with no `facts.after` still gives the finding. Adding
   a fact-before-step case preserves that finding as well, and frontier replies before and
   after this check are equal.
+
+## Amendment 18 (2026-12-04): a fact recorded as a placeholder
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+A caller may record a fact's value as a placeholder. The flag states what the caller knows
+about that value; it is not inferred from a spelling, an empty value, a sentinel, or a domain
+finding. `operation.check` reports the required form lines which currently rely on such facts.
+
+### A18.1 The fact and its bytes
+
+The `fact` item of `operation.record` takes optional boolean `placeholder`. Absent or false
+means the fact is not flagged. When `record` admits the fact, it omits that member from the
+canonical payload it writes. True is stored as `"placeholder": true` and participates in the
+payload digest. Explicit null
+and every non-boolean value are refused before the call writes anything. No other record kind
+takes the member.
+
+For record admission, a fact with the flag absent and the same fact with false have the same
+canonical bytes and digest. A true flag changes the bytes and digest; an exact retry remains
+idempotent, and a
+retry with the same caller key and a different flag is a key conflict under the existing record
+contract. Existing facts retain their bytes and digests. No SQL column, table, record kind or
+migration is added.
+
+The flag does not change the fact's value, whether it applies, or which later fact replaces it.
+It is still projected as an answer by A12.2 and satisfies the same frontier and Forms tests it
+would satisfy without the flag. A bad choice does not become valid because it is a placeholder,
+and a placeholder does not make an otherwise valid answer missing. No value is guessed to be a
+placeholder by the operation pack or the forms pack.
+
+### A18.2 The check
+
+This placeholder check has A17.1's typed-operation scope; A15.3's checks of untyped operations
+are unchanged. Use the effective facts under `operation.check`'s requested `as_of` and `basis`, the typed
+answer projection of A12.2 and the current form revisions of A15.11, as A17.1 reads them.
+The Forms evaluation decides which lines are asked and which answers satisfy them. A flagged
+fact gives one finding per asked required line which relies on that fact:
+
+```text
+{kind: "placeholder_fact", field, identity?,
+ fact: {key, sequence, observed_at, recorded_by},
+ line: {form, revision, line, item, necessity, row?, group?, state?}}
+```
+
+The field and fact citation have A17.2's meaning. `line` cites the particular form revision and
+printed item, with the item's id in its `line` member. An applicable row, group or state is
+included when the line has one. Reaching the same line through several steps does not duplicate
+the finding. The fact's identity, when present, remains the identity in the finding.
+
+An optional line, a line with no necessity or explicit `not_stated`, a rule-disabled line, and
+a line left out because its optional slot is unbound give no placeholder finding. The placement
+rules of A12.2 and A12.4 still apply: a fact which does not answer a line cannot give a finding
+for that line. A flagged fact which no asked required line relies on gives none.
+
+For a `one_of` group, consider the effective facts which satisfy its asked members. For an
+`at_least_one_row` line, consider those which satisfy any eligible bound row. The group or line
+gives placeholder findings only when at least one fact satisfies it and every such satisfying
+fact is flagged. One unflagged satisfying fact is enough to give no placeholder findings for
+that group or line. When every satisfying fact is flagged, report each flagged fact against
+each asked member line or row which it satisfies, using the same fact and line citations.
+An empty satisfying set is a missing-value case, not a placeholder finding.
+
+A later unflagged correction for the same identity and field removes its placeholder findings
+from reads in which that correction is effective; reads before the correction retain them.
+Facts for different identities do not replace one another. Forms read and check failures
+propagate as errors.
+
+This is a check only. It changes neither frontier items nor Forms answers or consistency, and
+`fact_before_step` retains its existing meaning and citations. It runs even when the type has no
+`facts.after`; the absence of that order check does not disable this one. Checks write no
+records or graph data.
+
+### A18.3 Carrying the flag between stores
+
+The records document needs a reader which knows this flag. `operation.export_records` emits
+`khive.operation.records.v2` when any record included in the document carries
+`"placeholder": true`, even if a later record has replaced that fact at the current read time.
+The flag and its digest are carried unchanged. With no flagged record, export keeps
+`khive.operation.records.v1` and the same bytes it emitted before this amendment.
+
+`operation.import_records` reads both versions. A version 1 document carrying a true flag is
+refused as `invalid_document`, naming the operation and record, before any write. The flag in
+either version must be a boolean when present; null or another type is refused, and the existing
+digest, sequence and atomic import checks remain. Import retains the validated exact payload
+bytes and digest. An imported boolean false has unflagged meaning and stays in the payload if
+the document carries it: the record-admission omission rule is not permission to normalize or
+reserialize imported history. Version 2 retains the true flag, so reads of the imported
+operation at each cut retain the same placeholder findings.
+
+The new format makes an older importer refuse the transfer instead of silently discarding the
+flag. It does not protect direct reads by an older binary sharing the SQL store, because that
+binary can ignore an unknown fact member. Every binary serving that store must be upgraded
+before the first flagged fact is recorded or imported. This changes a payload and its transfer
+format, not the SQL schema.
+
+### A18.4 Acceptance
+
+Draft #6894 row 17 covers these arms; its allocation is subject to acceptance:
+
+- The same effective value on an asked required line, once unflagged and once explicitly
+  flagged: only the flagged fact gives `placeholder_fact`, with its exact citation and line.
+  Frontier and Forms answers are equal apart from the operation check findings.
+- Optional, explicit `not_stated`, rule-disabled and unbound-optional-slot lines give none.
+  The same flagged fact printed on two asked required lines gives two cited findings.
+- A `one_of` group and an `at_least_one_row` line with only flagged satisfying facts give the
+  findings above. Adding one unflagged satisfying alternative removes them for the whole group
+  or line. A disabled alternative or an unbound row is not that control; an empty satisfying
+  set gives no placeholder finding.
+- A later unflagged correction clears the finding after its cut; a read before it keeps the
+  old finding. A different identity's correction does not clear it. Both read bases and equal
+  observed times retain section 9's ordering.
+- Absent and explicit false preserve the old canonical fact bytes and digest; true is retained
+  and changes the digest. Null and non-boolean flags, and a flag on another record kind, refuse
+  the whole record call. Ordinary strings which look provisional are never flagged by inference.
+- An unflagged export stays byte-identical version 1. An export containing a flagged historical
+  fact uses version 2; importing it preserves the flag, digest and findings before and after a
+  later correction. Downgrading its format to version 1 is atomically refused by the new reader,
+  while an old importer refuses version 2. A validated imported false member retains its exact
+  bytes and digest and has no placeholder finding. A changed true flag with the old digest is
+  refused.
+- A type with no `facts.after` still gives the placeholder finding. Existing fact-before-step
+  findings remain, and running the check leaves instance and graph data unchanged.
