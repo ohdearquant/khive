@@ -25,8 +25,8 @@ fn attempt_log_capped_file_reports_drops_and_keeps_failure_rows() {
         &dropped,
         QueuedEvent::new(QueuedEventKind::SlowWrite, "db"),
     );
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
     assert_eq!(
         dropped.snapshot()[QueuedEventKind::WriterAttempt as usize],
         2
@@ -96,6 +96,66 @@ fn disconnected_writer_drains_and_reports_cap_drops_before_first_heartbeat() {
         rows[2]["dropped_by_kind"],
         serde_json::json!({"writer_attempt": 2})
     );
+}
+
+#[test]
+fn a_locked_writer_reports_the_unwritten_final_summary_once() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = AppendSink::new();
+    sink.ensure_open(dir.path());
+    assert!(sink.is_open());
+    let holder = File::open(dir.path().join(retention::LOCK_FILE_NAME)).unwrap();
+    holder.lock().unwrap();
+
+    let dropped = DropCounts::new();
+    dropped.increment(QueuedEventKind::WriterAttempt);
+    dropped.increment(QueuedEventKind::WriterAttempt);
+    dropped.increment(QueuedEventKind::Timeout);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    drop(sender);
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        drain_writer_events(sink, receiver, dir.path(), "db", &dropped, Duration::MAX);
+    });
+    holder.unlock().unwrap();
+
+    let log = log.0.lock().unwrap();
+    let log = std::str::from_utf8(&log).unwrap();
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            line.contains("could not persist the final writer timeout sink drop summary")
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{log}");
+    let warning = warnings[0];
+    assert!(warning.contains("WARN"), "{warning}");
+    assert!(warning.contains("dropped_total=3"), "{warning}");
+    assert!(warning.contains(r#""timeout": 1"#), "{warning}");
+    assert!(warning.contains(r#""writer_attempt": 2"#), "{warning}");
+    let path = dir.path().join(ndjson_file_name());
+    assert!(!std::fs::read_to_string(path)
+        .unwrap()
+        .contains("sink_error_summary"));
 }
 
 #[test]
@@ -490,16 +550,16 @@ fn loss_summary_recovers_pending_kinds_once_after_reopen() {
     let mut last_summary = DropSnapshot::default();
     dropped.increment(QueuedEventKind::WriterAttempt);
     dropped.increment(QueuedEventKind::Timeout);
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
     assert!(!sink.is_open());
     assert_eq!(last_summary, DropSnapshot::default());
 
     dropped.increment(QueuedEventKind::WriterAttempt);
     sink.set_target(target());
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
     dropped.increment(QueuedEventKind::SlowWrite);
-    write_drop_summary(&mut sink, &dropped, &mut last_summary);
+    write_drop_summary(&mut sink, &dropped, &mut last_summary, false);
 
     let written = sink.into_target().unwrap().written;
     let rows: Vec<serde_json::Value> = std::str::from_utf8(&written)

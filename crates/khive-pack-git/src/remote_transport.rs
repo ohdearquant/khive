@@ -14,6 +14,14 @@ use zeroize::Zeroizing;
 
 use crate::git_env;
 
+#[path = "fetch_diagnostics.rs"]
+mod fetch_diagnostics;
+pub use fetch_diagnostics::{FetchDiagnostic, FetchFailure, FetchTransportClass};
+
+#[cfg(all(test, unix))]
+#[path = "fetch_process_tests.rs"]
+mod fetch_process_tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteError {
     Refused,
@@ -150,6 +158,15 @@ pub trait RemoteTransport: Send + Sync {
         token: Option<&str>,
         request: FetchRequest,
     ) -> Result<Fetched, RemoteError>;
+    /// Additive fetch diagnostics. Old implementations retain their outcome; an unavailable
+    /// legacy fetch has no native evidence and is explicitly unclassified.
+    async fn fetch_reported(
+        &self,
+        token: Option<&str>,
+        request: FetchRequest,
+    ) -> Result<Fetched, FetchFailure> {
+        self.fetch(token, request).await.map_err(FetchFailure::from)
+    }
     /// `GET` a platform path the platform answers with a redirect to a text download, keeping the
     /// body's last `limit` bytes as the download location sent them: the caller removes the
     /// credential from them. The credential goes to the platform's API host only, never to the
@@ -694,6 +711,14 @@ impl RemoteTransport for GhTransport {
     ) -> Result<Fetched, RemoteError> {
         fetch_native(&self.program, token, request, token.is_none()).await
     }
+
+    async fn fetch_reported(
+        &self,
+        token: Option<&str>,
+        request: FetchRequest,
+    ) -> Result<Fetched, FetchFailure> {
+        fetch_native_reported(&self.program, token, request, token.is_none()).await
+    }
 }
 
 pub(crate) async fn push_native(
@@ -846,11 +871,20 @@ const FETCH_SETTINGS: &[&str] = &[
     "maintenance.auto=false",
 ];
 
+async fn bounded_fetch_stderr(
+    stderr: impl AsyncRead + Unpin,
+) -> Result<Vec<u8>, FetchTransportClass> {
+    read_to_end_bounded_async(stderr, 64 * 1024)
+        .await
+        .map_err(|_| FetchTransportClass::Io)?
+        .ok_or(FetchTransportClass::Unclassified)
+}
+
 /// Run `command` in its own process group, bounded by `limit`. On expiry the whole group is
 /// killed: a remote helper or `index-pack` left running would keep writing into the clone's object
 /// store after the call has answered. The group is signalled only while its leader is unreaped, so
 /// the id cannot name another group. Returns success and the bounded stderr.
-async fn run_group(mut command: Command, limit: Duration) -> Result<(bool, Vec<u8>), RemoteError> {
+async fn run_group(mut command: Command, limit: Duration) -> Result<(bool, Vec<u8>), FetchFailure> {
     #[cfg(unix)]
     command.process_group(0);
     let mut child = khive_runtime::process_retry::spawn_retrying_executable_busy_async(
@@ -858,31 +892,40 @@ async fn run_group(mut command: Command, limit: Duration) -> Result<(bool, Vec<u
         || command.spawn(),
     )
     .await
-    .map_err(|_| RemoteError::Unavailable)?;
+    .map_err(|_| fetch_diagnostics::failure(FetchTransportClass::Spawn))?;
     #[cfg(unix)]
     let group = child.id().and_then(|id| i32::try_from(id).ok());
-    let stdout = child.stdout.take().ok_or(RemoteError::Unavailable)?;
-    let stderr = child.stderr.take().ok_or(RemoteError::Unavailable)?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| fetch_diagnostics::failure(FetchTransportClass::Io))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| fetch_diagnostics::failure(FetchTransportClass::Io))?;
     let completed = tokio::time::timeout(limit, async {
-        let (_stdout, stderr, status) = tokio::try_join!(
-            bounded(stdout, 64 * 1024),
-            bounded(stderr, 64 * 1024),
-            child.wait()
-        )?;
-        Ok::<_, std::io::Error>((status.success(), stderr))
+        let drain_stdout = async {
+            bounded(stdout, 64 * 1024)
+                .await
+                .map_err(|_| FetchTransportClass::Io)
+        };
+        let (_stdout, stderr) = tokio::try_join!(drain_stdout, bounded_fetch_stderr(stderr))?;
+        // A pipe failure still has an unreaped leader whose process group can be ended.
+        let status = child.wait().await.map_err(|_| FetchTransportClass::Io)?;
+        Ok((status.success(), stderr))
     })
     .await;
-    match completed {
-        Ok(Ok(result)) => Ok(result),
-        _ => {
-            #[cfg(unix)]
-            if let Some(group) = group {
-                let _ = khive_runtime::process_group::signal_process_group(group, libc::SIGKILL);
-            }
-            let _ = child.kill().await;
-            Err(RemoteError::Unavailable)
-        }
+    let class = match completed {
+        Ok(Ok(result)) => return Ok(result),
+        Ok(Err(class)) => class,
+        Err(_) => FetchTransportClass::Timeout,
+    };
+    #[cfg(unix)]
+    if let Some(group) = group {
+        let _ = khive_runtime::process_group::signal_process_group(group, libc::SIGKILL);
     }
+    let _ = child.kill().await;
+    Err(fetch_diagnostics::failure(class))
 }
 
 /// Fetch one remote ref into the clone's object store from a scratch repository.
@@ -907,15 +950,32 @@ pub(crate) async fn fetch_native(
     request: FetchRequest,
     allow_file: bool,
 ) -> Result<Fetched, RemoteError> {
-    let scratch = bare(program).await?;
+    fetch_native_reported(program, token, request, allow_file)
+        .await
+        .map_err(RemoteError::from)
+}
+
+pub(crate) async fn fetch_native_reported(
+    program: &Path,
+    token: Option<&str>,
+    request: FetchRequest,
+    allow_file: bool,
+) -> Result<Fetched, FetchFailure> {
+    let io = || fetch_diagnostics::failure(FetchTransportClass::Io);
+    let scratch = tempfile::tempdir().map_err(|_| io())?;
+    let mut init = git_command(program, scratch.path(), None);
+    init.args(["init", "--bare", "--quiet", "--template="]);
+    if !run_group(init, Duration::from_secs(60)).await?.0 {
+        return Err(RemoteError::Unavailable.into());
+    }
     let objects = crate::local_git::object_directory(program, &request.repo)
         .await
         .map_err(|_| RemoteError::Unavailable)?;
     let incoming = tempfile::Builder::new()
         .prefix(FETCH_INCOMING_PREFIX)
         .tempdir_in(&objects)
-        .map_err(|_| RemoteError::Unavailable)?;
-    std::fs::create_dir(incoming.path().join("pack")).map_err(|_| RemoteError::Unavailable)?;
+        .map_err(|_| io())?;
+    std::fs::create_dir(incoming.path().join("pack")).map_err(|_| io())?;
     let alternate = serde_json::to_string(&objects.display().to_string())
         .map_err(|_| RemoteError::Unavailable)?;
     let quarantined = |mut command: Command| {
@@ -928,14 +988,14 @@ pub(crate) async fn fetch_native(
         let mut input = String::new();
         for (index, sha) in request.haves.iter().enumerate() {
             if !crate::object_id::is_40_hex(sha.as_bytes()) {
-                return Err(RemoteError::Unavailable);
+                return Err(RemoteError::Unavailable.into());
             }
             input.push_str(&format!("create refs/khive/have/{index} {sha}\n"));
         }
         let mut command = quarantined(git_command(program, scratch.path(), None));
         command.args(["update-ref", "--stdin"]);
         if !run(command, Some(input.into_bytes()), false).await?.0 {
-            return Err(RemoteError::Unavailable);
+            return Err(RemoteError::Unavailable.into());
         }
     }
     let refspec = format!("{}:{FETCH_STAGED}", request.source);
@@ -969,27 +1029,29 @@ pub(crate) async fn fetch_native(
     let (success, stderr) = run_group(command, FETCH_TIMEOUT).await?;
     if !success {
         // The two failures this verb names; every other one is the transport's.
-        let stderr = String::from_utf8_lossy(&stderr);
-        if stderr.contains("couldn't find remote ref") {
+        let text = String::from_utf8_lossy(&stderr);
+        if text.contains("couldn't find remote ref") {
             return Ok(Fetched::Absent);
         }
-        if stderr.contains("fsck error") {
+        if text.contains("fsck error") {
             return Ok(Fetched::ObjectsRefused);
         }
-        return Err(RemoteError::Unavailable);
+        return Err(FetchFailure::Transport(fetch_diagnostics::classify(
+            &stderr,
+        )));
     }
     let staged = format!("{FETCH_STAGED}^{{commit}}");
     let mut command = quarantined(git_command(program, scratch.path(), None));
     command.args(["rev-parse", "--verify", "--end-of-options", staged.as_str()]);
     let (success, bytes) = run(command, None, false).await?;
     if !success {
-        return Err(RemoteError::InvalidResponse);
+        return Err(RemoteError::InvalidResponse.into());
     }
     let sha = std::str::from_utf8(&bytes)
         .map_err(|_| RemoteError::InvalidResponse)?
         .trim();
     if !crate::object_id::is_40_hex(sha.as_bytes()) {
-        return Err(RemoteError::InvalidResponse);
+        return Err(RemoteError::InvalidResponse.into());
     }
     let sha = sha.to_ascii_lowercase();
     if request
@@ -1003,7 +1065,7 @@ pub(crate) async fn fetch_native(
     tokio::task::spawn_blocking(move || migrate_incoming(&from, &objects))
         .await
         .map_err(|_| RemoteError::Unavailable)?
-        .map_err(|_| RemoteError::Unavailable)?;
+        .map_err(|_| io())?;
     Ok(Fetched::Commit(sha))
 }
 

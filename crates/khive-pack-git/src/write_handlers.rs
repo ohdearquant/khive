@@ -477,7 +477,7 @@ impl GitPack {
             }
         };
 
-        let exec: Result<String, RuntimeError> = (|| {
+        let exec: Result<(String, String), RuntimeError> = (|| {
             if let Some(add_argv) = &add_argv {
                 run_git(program, &canonical_repo, add_argv)?;
             }
@@ -489,12 +489,14 @@ impl GitPack {
             )?
             .trim()
             .to_string();
-            Ok(sha)
+            let git_tree = crate::local_git::commit_root_tree(program, &canonical_repo, &sha)
+                .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
+            Ok((sha, git_tree))
         })();
 
         match exec {
-            Ok(sha) => {
-                self.emit_write_audit(
+            Ok((sha, git_tree)) => {
+                self.emit_write_result_audit(
                     token,
                     "git.commit",
                     &canonical_repo,
@@ -502,11 +504,13 @@ impl GitPack {
                     "allow",
                     EventOutcome::Success,
                     Some(&sha),
+                    Some(&git_tree),
                 )
                 .await;
                 Ok(json!({
                     "repo": canonical_repo.display().to_string(),
                     "sha": sha,
+                    "git_tree": git_tree,
                 }))
             }
             Err(e) => {
@@ -589,6 +593,22 @@ impl GitPack {
         outcome: EventOutcome,
         sha: Option<&str>,
     ) {
+        self.emit_write_result_audit(token, verb, repo, branch, decision, outcome, sha, None)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn emit_write_result_audit(
+        &self,
+        token: &NamespaceToken,
+        verb: &str,
+        repo: &Path,
+        branch: Option<&str>,
+        decision: &str,
+        outcome: EventOutcome,
+        sha: Option<&str>,
+        git_tree: Option<&str>,
+    ) {
         if outcome == EventOutcome::Success
             && self.runtime().config().git_write.contract_faults
             && self.runtime().config().git_write.fault.as_deref()
@@ -609,6 +629,9 @@ impl GitPack {
         }
         if let Some(s) = sha {
             payload["sha"] = json!(s);
+        }
+        if let Some(tree) = git_tree {
+            payload["git_tree"] = json!(tree);
         }
         let event = Event::new(
             token.namespace().as_str(),

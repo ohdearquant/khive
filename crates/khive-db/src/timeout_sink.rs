@@ -78,6 +78,7 @@
 //! Attempt rows can occupy at most 768 of the 1024 FIFO slots. Other rows
 //! can use the whole queue. Each loss summary gives the total and counts
 //! by row kind in `dropped_by_kind` since the last successful summary write.
+//! If that final write fails, the drain reports the same counts in a tracing warning.
 //!
 //! Regular sink files in the same directory share a 256 MiB limit. A writer
 //! holds a lock on its live file while it appends there, and the operating
@@ -699,7 +700,7 @@ struct EventRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     sqlite: Option<SqliteIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    dropped_by_kind: Option<BTreeMap<&'static str, u64>>,
+    dropped_by_kind: Option<&'a BTreeMap<&'static str, u64>>,
 }
 
 impl<'a> EventRecord<'a> {
@@ -1133,13 +1134,14 @@ fn maybe_emit_heartbeat(
     let hb = EventRecord::for_process("heartbeat", db_identity).into_line();
     sink.write_line(&hb);
 
-    write_drop_summary(sink, dropped, last_summary_dropped);
+    write_drop_summary(sink, dropped, last_summary_dropped, false);
 }
 
 fn write_drop_summary<W: Write>(
     sink: &mut AppendSink<W>,
     dropped: &DropCounts,
     last_summary_dropped: &mut DropSnapshot,
+    final_attempt: bool,
 ) {
     let current_dropped = dropped.snapshot();
     if current_dropped != *last_summary_dropped {
@@ -1156,10 +1158,16 @@ fn write_drop_summary<W: Write>(
         let message = format!("sink drops since last summary: {total}");
         let mut summary = EventRecord::new(now_rfc3339(), "sink_error_summary", "-");
         summary.error = Some(&message);
-        summary.dropped_by_kind = Some(by_kind);
+        summary.dropped_by_kind = Some(&by_kind);
         let summary = summary.into_line();
         if sink.write_line(&summary) {
             *last_summary_dropped = current_dropped;
+        } else if final_attempt {
+            tracing::warn!(
+                dropped_total = %total,
+                dropped_by_kind = ?by_kind,
+                "could not persist the final writer timeout sink drop summary"
+            );
         }
     }
 }
@@ -1275,7 +1283,7 @@ fn drain_writer_events(
             heartbeat_interval,
         );
     }
-    write_drop_summary(&mut sink, dropped, &mut last_summary_dropped);
+    write_drop_summary(&mut sink, dropped, &mut last_summary_dropped, true);
 }
 
 /// Resolve the daemon logs directory the same way `khive-mcp`'s
