@@ -965,7 +965,8 @@ impl KhiveRuntime {
     ) -> RuntimeResult<khive_storage::note::Note> {
         crate::keyed_memory::validate_memory_key(key)?;
         let mut matches = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_live_notes_by_key(token.namespace().as_str(), key, kind)
             .await?;
         if let Some(scope) = mailbox {

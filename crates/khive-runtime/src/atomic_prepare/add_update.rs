@@ -685,7 +685,11 @@ pub(crate) async fn attach_note_update_effects(
             .into());
         }
     }
-    let current = runtime.notes(token)?.get_note(snapshot.id).await?;
+    let current = runtime
+        .notes_async(token)
+        .await?
+        .get_note(snapshot.id)
+        .await?;
     if !current.is_some_and(|current| {
         current.updated_at == snapshot.updated_at
             && current.deleted_at == snapshot.deleted_at

@@ -1414,7 +1414,7 @@ impl KhiveRuntime {
 
             // --- Notes: embed content where no vector entry exists ---
             let text_store = self.text_for_notes(token).ok();
-            let note_store = self.notes(token).ok();
+            let note_store = self.notes_async(token).await.ok();
             let mut note_total = 0usize;
             // Excluded kinds remain absent from this model's vector table.
             // Advancing by id prevents a full page of them from repeating.

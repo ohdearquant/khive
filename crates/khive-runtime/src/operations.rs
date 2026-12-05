@@ -1059,7 +1059,8 @@ impl KhiveRuntime {
                 }
                 result?
             } else {
-                self.raw_notes(token)?
+                self.raw_notes_async(token)
+                    .await?
                     .try_insert_note_with_attachments(
                         note.clone(),
                         vec![Attachment::from_new(
@@ -1072,7 +1073,10 @@ impl KhiveRuntime {
                     .await?
             }
         } else {
-            self.raw_notes(token)?.try_insert_note(note.clone()).await?
+            self.raw_notes_async(token)
+                .await?
+                .try_insert_note(note.clone())
+                .await?
         };
         if !inserted {
             return Ok(None);
@@ -1272,9 +1276,9 @@ impl KhiveRuntime {
             note = note.with_properties(p);
         }
         let notes = if web_receipt {
-            self.raw_notes(token)?
+            self.raw_notes_async(token).await?
         } else {
-            self.notes(token)?
+            self.notes_async(token).await?
         };
         // The upsert is its own writer request: when it rolls back, nothing of
         // this note was written.
@@ -1784,7 +1788,12 @@ impl KhiveRuntime {
         token: &NamespaceToken,
         id: Uuid,
     ) -> RuntimeResult<Option<(Note, bool)>> {
-        let Some(note) = self.notes(token)?.get_note_including_deleted(id).await? else {
+        let Some(note) = self
+            .notes_async(token)
+            .await?
+            .get_note_including_deleted(id)
+            .await?
+        else {
             return Ok(None);
         };
         if note.namespace != token.namespace().as_str() {
@@ -1795,7 +1804,8 @@ impl KhiveRuntime {
         }
         if let Some(key) = note.key.as_deref() {
             if let Some(holder) = self
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .get_live_notes_by_key(&note.namespace, key, Some(&note.kind))
                 .await?
                 .into_iter()
@@ -1898,7 +1908,8 @@ impl KhiveRuntime {
             ))) => {
                 if let Some(key) = note.key.as_deref() {
                     if let Some(holder) = self
-                        .notes(token)?
+                        .notes_async(token)
+                        .await?
                         .get_live_notes_by_key(&note.namespace, key, Some(&note.kind))
                         .await?
                         .into_iter()

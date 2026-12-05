@@ -1485,6 +1485,16 @@ impl KhiveRuntime {
         ))
     }
 
+    /// Acquire the same policy-enforcing note store without running cold schema
+    /// initialization or legacy sequence repair on an async worker. Readiness is
+    /// complete before this returns, including for callers that next use SQL.
+    /// The synchronous [`Self::notes`] accessor retains its eager behavior.
+    pub async fn notes_async(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn NoteStore>> {
+        Ok(crate::note_store_guard::PolicyEnforcingNoteStore::wrap(
+            self.raw_notes_async(token).await?,
+        ))
+    }
+
     /// Get the unwrapped, policy-free NoteStore scoped to the token's namespace.
     ///
     /// Bypasses `note_store_guard::PolicyEnforcingNoteStore`. Callers
@@ -1498,6 +1508,16 @@ impl KhiveRuntime {
         Ok(self
             .backend
             .notes_for_namespace(token.namespace().as_str())?)
+    }
+
+    pub(crate) async fn raw_notes_async(
+        &self,
+        token: &NamespaceToken,
+    ) -> RuntimeResult<Arc<dyn NoteStore>> {
+        Ok(self
+            .backend
+            .notes_for_namespace_async(token.namespace().as_str())
+            .await?)
     }
 
     /// Return the role-keyed attachment substrate on the canonical main backend.
