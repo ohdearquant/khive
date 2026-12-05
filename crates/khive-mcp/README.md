@@ -94,3 +94,9 @@ Governed by [ADR-016](https://github.com/ohdearquant/khive/blob/main/docs/adr/AD
 ## License
 
 Apache-2.0.
+
+## Project embeddings
+
+[Project embedding configuration](docs/api/project-embeddings.md) explains model
+sharing for `embed = true`, independent vector storage, and the memory cost of
+older installations. Every project must state its embedding setting.
