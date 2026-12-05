@@ -1,6 +1,7 @@
 use super::*;
 
 /// A choice at this read, or the first undecided selector / all failed selectors.
+#[derive(Clone)]
 pub(super) struct Selection {
     pub name: Option<String>,
     by: Option<&'static str>,
@@ -156,6 +157,7 @@ pub(super) fn select(
         return Ok(selection);
     }
     let mut common = HashMap::new();
+    let inference = inference::Index::new(definition, step_types, state, records, &selection)?;
     let mut failed = Vec::new();
     for variant in &definition.variants {
         let mut missing = Vec::new();
@@ -176,6 +178,7 @@ pub(super) fn select(
                                 &mut common,
                                 name,
                                 &selection,
+                                &inference,
                             )?;
                         }
                         if *name == step.name {

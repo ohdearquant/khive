@@ -30,6 +30,37 @@ supplier. A step every rule skips is bypassed, and the steps after it wait on wh
 An act on a step whose required slot nobody has bound is refused as `act_slot_unbound`; a
 binding earlier in the same call counts.
 
+A step type, or an inline step, may name `via`, the non-repeating slot whose system carries
+its act. A pinned step inherits its step type's carrier and cannot override it
+(`pinned_step_shape`). An undeclared carrier is refused as `unknown_slot`, and a repeating one
+as `via_repeats`. Each `act_owed`, `act_blocked` and `input_missing` item of the step carries
+`via: {slot, identity?}`; the identity is present only when bound. `group_by="via"` groups those
+items under the carrier, keeping the usual supplier grouping for items without one. The default
+supplier grouping and `group_by="by"` are unchanged. An act record takes no `via` field. The
+same carrier appears on each `steps[].units` entry and on each existing void-history row.
+
+`steps[].units` follows the identities' first applying binding under the read's basis:
+observed time then sequence, or recorded sequence. Repeated bindings do not move a unit.
+Each entry gives `identity` when bound and `asked`. An asked unit with its own applying,
+non-void act gives `basis: "recorded"` and that act's `sequence`. Otherwise a later live act
+may make it done with `basis: "inferred"` and `inferred_from: {step, identity?, sequence}`;
+an inferred unit has no own `sequence` member. An own live act always wins, even when the
+inference source applied earlier. A unit with neither has no basis or evidence members.
+The top-level `acts: {recorded, inferred}` counts asked done units, not records. A skipped or
+nonactivated unit carries no basis even when a record names it. Existing `not_asked` and
+recorded void-history rows retain their meaning; formerly inferred units gain no synthetic
+void history.
+
+Inference follows `after` and `derived_after` through every intervening step of the selected
+variant, including skipped or nonactivated steps. Such intermediate units remain not asked.
+A later unit asked once infers every earlier asked unit, including every identity in a repeating
+slot. A repeating unit infers only earlier units of its own identity in the same slot and
+units asked once. Evidence comes from the earliest eligible live source act under the read's
+basis. A void source provides no evidence; a reopening of an earlier unit requires evidence
+after that observation. No inferred act is written, no Fact value is manufactured, and unknown
+requirements remain unknown. `operation.check` compares a Fact against the source record when
+its required earlier unit is inferred.
+
 An operation type may declare `variants: [{name, when, steps}]`. A selector's `when` is one
 conjunction; the first holding selector chooses the variant. A selector missing a field or check
 without a failing term stops selection with `variant_undecided`; all failing selectors give
@@ -168,3 +199,50 @@ told apart by its digest, so it becomes an item again without one.
 | `operation.decide`         | one decision                                      |
 | `operation.export_records` | nothing                                           |
 | `operation.import_records` | operations and their records                      |
+
+## Rust history measure
+
+`OperationPack::measure_conformance(operation, document, as_of_us, registry, token)` measures
+one caller-visible operation against an unpublished candidate in the caller's namespace. The
+candidate uses the existing `operation.define` document grammar and must contain exactly one
+operation type. Definition checks, Forms reference checks and pinned step-type digest checks
+run as usual; the measure publishes no definition, changes no working graph and appends no record.
+
+The observed-time cut uses sequence order to break ties. Acts given by act type are placed
+again against the candidate's selected variant at that full read, ignoring their old stored
+step list. Historical comparisons then read only records before each act, using that selected
+candidate variant. The result's `departures` identify unplaced acts, unsatisfied predecessors
+or inputs, acts done while held, applicable unmet requirements, and final required steps with
+neither recorded nor inferred completion. Historical items retain their actual sequence,
+observed time and recorder (null for legacy records with no recorder). An untyped sent-back observation's explicit `about` keys void exactly the named acts once
+both the observation and target are in the cut, including when the observation is backdated;
+other acts with different keys remain live. Historical departures still inspect the actual acts.
+A document hold does not produce a departure.
+
+The staged measure refuses more than 4096 applying records or more than 1,000,000 estimated
+replay work units, including checked-arithmetic overflow, before returning any report. It never
+truncates a history. Work counts two full reads plus each act's strict prefix, weighted by steps,
+rules, requirements and expanded condition leaves. These are internal implementation limits,
+with no configurable verb parameters.
+
+This is the internal Rust component for a proposal's measure. It registers no MCP verb and
+has no published-type, proposal selector or population aggregation interface; those callers
+remain separate work. Its JSON result is not a published `operation.conform` response contract.
+
+## Rust published projection
+
+`OperationPack::project_contract(type_id, version, type_namespace, token)` reads a published
+operation type at the exact positive version given. It searches only caller-visible namespaces;
+a type found in more than one requires an explicit visible namespace. The caller may project a
+type published in its own namespace. Opening an operation there remains refused.
+
+The projection retains all compiled operation members, including slots, requirements, rules,
+conditions and variants. Its steps follow explicit and derived predecessors, with declaration
+order breaking ties; each step reference includes its complete pinned step definition, including
+its carrier. The result names the outcome and publication namespace and retains the original
+operation-definition digest. That digest covers the stored definition, not the expanded view.
+
+The read verifies definition and step pins without an operation instance or a live Forms lookup.
+Later publications and working-graph edits do not change a pinned projection. It writes nothing.
+This is a Rust component with an internal JSON representation, not a registered `operation.contract`
+verb, a part-digest format or an approval interface. Candidate/proposal projection is not included.
