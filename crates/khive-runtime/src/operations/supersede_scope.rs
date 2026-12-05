@@ -3,8 +3,8 @@ use uuid::Uuid;
 
 use super::{KhiveRuntime, NamespaceToken, RuntimeError};
 use crate::atomic_runner::{
-    apply_plan, run_atomic_unit, run_prepared_atomic_unit, AtomicOpFailure, AtomicOpPlan,
-    AtomicRunOutcome, PreparedAtomicError, PreparedAtomicOp, PreparedAtomicOutcome,
+    apply_plan_preserving_storage, run_atomic_unit, run_prepared_atomic_unit, AtomicOpFailure,
+    AtomicOpPlan, AtomicRunOutcome, PreparedAtomicError, PreparedAtomicOp, PreparedAtomicOutcome,
 };
 
 const STORED_SUPERSEDE_TEXT: &str = "CASE WHEN json_valid(properties) THEN
@@ -99,6 +99,9 @@ pub(super) enum NoteRestoreRefusal {
     Supersede(RuntimeError),
 }
 
+// Retain only genuine storage causes until the transaction owner confirms rollback.
+type CheckedNoteRestoreFailure = (NoteRestoreRefusal, Option<AtomicOpFailure>);
+
 pub(super) async fn apply_note_restore(
     access: &dyn SqlAccess,
     token: &NamespaceToken,
@@ -121,7 +124,7 @@ pub(super) async fn apply_note_restore(
     };
     let token = token.clone();
     let namespace = note.namespace.clone();
-    let operation: PreparedAtomicOp<(), NoteRestoreRefusal> = Box::new(move |writer| {
+    let operation: PreparedAtomicOp<(), CheckedNoteRestoreFailure> = Box::new(move |writer| {
         Box::pin(async move {
             match writer.query_scalar(statement).await? {
                 Some(SqlValue::Text(target_namespace)) => {
@@ -142,7 +145,7 @@ pub(super) async fn apply_note_restore(
                          namespace local, or in a namespace the caller owns, as memory.apply_batch requires"
                     ));
                     return Err(PreparedAtomicError::Refused {
-                        failure: NoteRestoreRefusal::Supersede(error),
+                        failure: (NoteRestoreRefusal::Supersede(error), None),
                         message: "note restore supersede namespace refused".into(),
                     });
                 }
@@ -154,16 +157,43 @@ pub(super) async fn apply_note_restore(
                     .into());
                 }
             }
-            let applied = apply_plan(writer, &plan, false).await.map_err(|failure| {
-                PreparedAtomicError::Refused {
-                    failure: NoteRestoreRefusal::Apply(failure),
-                    message: "note restore plan refused".into(),
-                }
-            })?;
+            let applied = apply_plan_preserving_storage(writer, &plan, false)
+                .await
+                .map_err(|failure| {
+                    let (failure, storage_failure) = match failure {
+                        crate::atomic_runner::PlanExecutionFailure::Operation(failure) => {
+                            (failure, None)
+                        }
+                        crate::atomic_runner::PlanExecutionFailure::Storage {
+                            statement_label,
+                            source,
+                        } => {
+                            let failure = AtomicOpFailure::SqlError {
+                                statement_label,
+                                message: source.to_string(),
+                            };
+                            (failure.clone(), Some(failure))
+                        }
+                    };
+                    PreparedAtomicError::Refused {
+                        failure: (NoteRestoreRefusal::Apply(failure), storage_failure),
+                        message: "note restore plan refused".into(),
+                    }
+                })?;
             Ok(((), applied.effect.into_iter().collect()))
         })
     });
-    run_prepared_atomic_unit(access, operation).await
+    match run_prepared_atomic_unit(access, operation).await? {
+        PreparedAtomicOutcome::Committed { value, post_commit } => {
+            Ok(PreparedAtomicOutcome::Committed { value, post_commit })
+        }
+        PreparedAtomicOutcome::RolledBack((refusal, storage_failure)) => {
+            if let Some(failure) = storage_failure {
+                tracing::warn!(failed_op_index = 0, failure = ?failure, "atomic unit rolled back");
+            }
+            Ok(PreparedAtomicOutcome::RolledBack(refusal))
+        }
+    }
 }
 
 #[cfg(test)]
