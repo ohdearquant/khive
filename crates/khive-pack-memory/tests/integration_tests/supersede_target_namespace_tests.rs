@@ -99,10 +99,14 @@ async fn link_supersedes_onto_foreign_memory_is_refused_like_apply_batch() {
         1
     );
 
+    // A target the caller cannot read is refused exactly like an absent row,
+    // so the refusal gives no evidence that the row exists.
     let message = st_refusal(st_link(&alice, alice_new, bob_old, "supersedes", "alice").await);
-    assert!(
-        message.contains("is in a namespace the caller cannot read")
-            && message.contains("as memory.apply_batch requires"),
+    let absent = Uuid::new_v4();
+    let missing = st_refusal(st_link(&alice, alice_new, absent, "supersedes", "alice").await);
+    assert_eq!(
+        message.replace(&bob_old.to_string(), "<target>"),
+        missing.replace(&absent.to_string(), "<target>"),
         "{message}"
     );
     assert!(
@@ -217,9 +221,13 @@ async fn supersede_refusal_names_the_target_namespace_only_when_readable() {
     let bob_old = ab_seed(&bob, "plover nesting count bob original").await;
 
     let hidden = st_refusal(st_link(&blind, alice_new, bob_old, "supersedes", "alice").await);
-    assert!(
-        hidden.contains("cannot read") && !hidden.contains("namespace bob"),
-        "{hidden}"
+    let absent = Uuid::new_v4();
+    let missing = st_refusal(st_link(&blind, alice_new, absent, "supersedes", "alice").await);
+    assert!(!hidden.contains("namespace bob"), "{hidden}");
+    assert_eq!(
+        hidden.replace(&bob_old.to_string(), "<target>"),
+        missing.replace(&absent.to_string(), "<target>"),
+        "an unreadable target is refused like an absent one: {hidden}"
     );
     // An explicit `namespace` argument narrows the request's visible set to
     // that namespace, so the readable case omits it and writes in `local`. Its

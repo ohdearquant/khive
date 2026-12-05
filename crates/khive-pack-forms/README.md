@@ -20,7 +20,7 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 | `forms.resolve`       | Find the field a wording means, from the exact wording down to its initials and its words; a shared wording resolves as ambiguous, and a miss names the nearest fields. With `form`, only the labels that form prints count. |
 | `forms.neighbourhood` | Read one node with its typed edges.                                                                                                                                                                                          |
 | `forms.terms`         | List the loaded kinds, roles, relations, purposes and counting qualifiers, each with its definition and aliases, and whether a relation carries.                                                                             |
-| `forms.subjects`      | List the subjects one form revision declares; the revision loaded last unless one is named.                                                                                                                                  |
+| `forms.subjects`      | List the subjects one form revision declares; unless one is named, the current revision: greatest stored creation time, ties broken by the greater revision string.                                                          |
 | `forms.check`         | Check a set of forms and answers against the printed rules.                                                                                                                                                                  |
 | `forms.lint`          | List nodes that break the store's invariants.                                                                                                                                                                                |
 | `forms.export`        | Export the forms graph keyed by content.                                                                                                                                                                                     |
@@ -161,6 +161,12 @@ still refuses.
 Scoped/grouped rules export as `khive.forms/2`. Replay remaps targets to fresh local IDs and
 validates each leaf, its owning subject and exact agreement with premise edges before writing.
 A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.
+
+Export and replay use the same semantic-format guard. A rule carrying `premise_groups`,
+`when`, learned origin or `evidence`, or an item carrying `not_stated`, requires version 2.
+Property presence includes null or malformed values; the version marker never replaces the
+feature's own validation. Legacy-only documents and passive `proposed_field` evidence keep
+version 1.
 
 ## Learned rule evidence
 

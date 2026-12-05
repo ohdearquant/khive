@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -24,8 +24,8 @@ use crate::definition::{
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, forms_named, missing_sought,
-    place_act, read_check_reply, reads_form, subjects_revision, Applied, FormCheck, Found, GroupBy,
-    Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
+    place_act, read_check_reply, reads_form, subjects_revision, ActPlacement, Applied, FormCheck,
+    Found, GroupBy, Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -67,7 +67,7 @@ const BASIS: ParamDef = param(
 pub(crate) static OPERATION_HANDLERS: [HandlerDef; 10] = [
     HandlerDef {
         name: "operation.define",
-        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
+        description: "Publish operation types in the caller's namespace: slots, steps (who acts, after which steps, how many of a repeating slot), and rules that ask or skip a step on facts and on other steps. Step types may also be published on their own and pinned by a step of a type. Each step given inside a type is published as its own step type, and every step type a type uses is pinned by digest. A step that requires a value another step produces comes after it. A requirement, product or supply names a field by its canonical name in any case or spacing, and the canonical name is what is stored; a supply from a step type pinned from the namespace names the product as that type stores it, and in another case or spacing it is refused as unknown_supply unless the document names the field in a requirement or product too. A slot is given by a kind and a role with an optional qualifier, by a relation to another slot of the type, or by neither; a kind, role or relation a slot names must be a term of the namespace (forms.terms) by name or alias. Publishing the same type again is a no-op; a different type under a published version is refused. A document may also publish the namespace's source order: the document types a value is read from, in the deployment's order, each a form loaded in the namespace and named once. It may also publish the namespace's goal list, the terms operation.open takes as goals, and its word list, the status words of operations opened with no type, each word with what it means (reached, abandoned, sent_back or none); each list is one per namespace and versioned like a source order, a term or word named twice in one list, case and spacing aside, is refused as duplicate_goal or duplicate_word, and a different list under a published version as version_conflict. A goal list or word list holds at most 1024 entries and 262144 bytes of JSON, measured in both its submitted and compiled forms; over-limit lists are refused before publication. After the publish commits, the working type graph of every id the document names, those already published included, is derived again from the published versions and written as kg nodes and edges linked to the forms pack's fields; `graph` in the reply names each id's outcome, written, unchanged or failed with the reason, and the publish stands whatever it is. A name another node holds in a vocabulary is refused as key_conflict, and a published version defined again with other names is refused as version_conflict. A type may declare the facts it takes (facts): each a loaded field, about the operation or a slot, with the JSON type of its value; such a type is refused when a rule, requirement or step reads or writes a fact it does not declare (unknown_fact_field), and a field declared twice about one subject is refused as duplicate_fact. A field name matches exactly as declared. A facts entry may give after, the steps of the type the fact is recorded after, which operation.check reads; a step the type does not declare is refused as unknown_step, and an empty list or a step named twice as invalid_document. A step or step type may give document_type, the forms-pack document type it acts on. That type must already be loaded in the publishing namespace, because document types load before the operation types that name them; otherwise the publish is refused as unknown_document_type and nothing is written. One that gives document_type may also give documents_required: true, and then a unit of it with no act is held back while a requiring line of that type gives document_missing; documents_required without document_type is refused as invalid_document. A pinned step gives neither (pinned_step_shape). A slot may give issuer_classes, the issuer classes whose documents the identity bound to it issues. An empty list is refused as invalid_document, and a class given by two slots, or twice by one, as duplicate_issuer_class.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[param(
@@ -1373,6 +1373,7 @@ impl OperationPack {
         // what was written before this call, the replay check below matches keys, and the
         // write's stale check counts sequences, none of which a read time cuts.
         let applied = self.applied(loaded, i64::MAX, false).await?;
+        let held_keys: HashSet<&str> = applied.iter().map(|record| record.key.as_str()).collect();
         // On a type that declares variants, placement reads the variant the operation's records
         // select, and the records of this call are not among them: a pin, a fact, a check
         // result, a binding or an act of the same call could select another. A type with no
@@ -1380,7 +1381,7 @@ impl OperationPack {
         if !loaded.definition.variants.is_empty() {
             let fresh: Vec<&Prepared> = prepared
                 .iter()
-                .filter(|item| !applied.iter().any(|record| record.key == item.key))
+                .filter(|item| !held_keys.contains(item.key.as_str()))
                 .collect();
             let act = fresh.iter().find(|item| {
                 matches!(
@@ -1408,6 +1409,35 @@ impl OperationPack {
                 }
             }
         }
+        // Keep the one-act entry point shared with other readers. A batch builds the same
+        // placement snapshot once instead of replaying the complete history for every act.
+        let fresh_acts = prepared
+            .iter()
+            .filter(|item| {
+                !held_keys.contains(item.key.as_str())
+                    && matches!(
+                        &item.payload,
+                        Payload::Act {
+                            placed: Some(_),
+                            ..
+                        }
+                    )
+            })
+            .count();
+        let placement = if fresh_acts > 1 {
+            Some(
+                ActPlacement::new(&loaded.definition, &loaded.step_types, &applied).map_err(
+                    |message| {
+                        RuntimeError::Internal(format!(
+                            "operation {}: {message}",
+                            loaded.operation_id
+                        ))
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
         let mut placed_any = false;
         for item in prepared.iter_mut() {
             let Payload::Act {
@@ -1417,7 +1447,7 @@ impl OperationPack {
             else {
                 continue;
             };
-            if applied.iter().any(|record| record.key == item.key) {
+            if held_keys.contains(item.key.as_str()) {
                 continue;
             }
             let done_by = match (&placed.by, &placed.role) {
@@ -1425,11 +1455,17 @@ impl OperationPack {
                 (None, Some(role)) => format!("by role {role}"),
                 (None, None) => String::new(),
             };
-            let placement = place_act(&loaded.definition, &loaded.step_types, &applied, placed)
-                .map_err(|message| {
-                    RuntimeError::Internal(format!("operation {}: {message}", loaded.operation_id))
-                })?;
-            let on = match placement {
+            let on = match &placement {
+                Some(placement) => placement.place(placed),
+                None => place_act(&loaded.definition, &loaded.step_types, &applied, placed)
+                    .map_err(|message| {
+                        RuntimeError::Internal(format!(
+                            "operation {}: {message}",
+                            loaded.operation_id
+                        ))
+                    })?,
+            };
+            let on = match on {
                 Placement::On(on) => on,
                 Placement::Ambiguous(candidates) => {
                     return Err(params.refused(Refusal::new(
@@ -2311,6 +2347,8 @@ impl OperationPack {
     ) -> Result<Vec<Applied>, RuntimeError> {
         let operation_id = &loaded.operation_id;
         let mut reader = self.runtime.sql().reader().await?;
+        #[cfg(test)]
+        crate::placement_work_tests::record_list_read();
         let rows = reader
             .query_all(stmt(
                 include_str!("../sql/records-for-operation.sql"),
