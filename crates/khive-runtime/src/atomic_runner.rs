@@ -883,3 +883,7 @@ mod failure_display_tests;
 #[cfg(test)]
 #[path = "atomic_rollback_logging_tests.rs"]
 mod rollback_logging_tests;
+
+#[cfg(test)]
+#[path = "atomic_direct_logging_tests.rs"]
+mod direct_logging_tests;
