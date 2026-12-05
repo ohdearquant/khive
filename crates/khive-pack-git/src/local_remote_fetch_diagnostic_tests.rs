@@ -21,7 +21,8 @@ async fn native_fetch_records_closed_diagnostics_without_retry_ref_or_object_cha
     let before = f.object_store();
     let previous = f.clone_ref("refs/remotes/origin/work");
     let oversized = vec![b'x'; 64 * 1024 + 1];
-    let cases: Vec<(&[u8], &str, Option<&str>, Option<u16>)> = vec![
+    type FetchCase<'a> = (&'a [u8], &'a str, Option<&'a str>, Option<u16>);
+    let cases: Vec<FetchCase<'_>> = vec![
         (&oversized, "remote_unavailable", Some("unclassified"), None),
         (
             b"fatal: Could not resolve host: secret-host.invalid",
