@@ -179,8 +179,85 @@ class OpenLoopArrivalTests(unittest.TestCase):
             with self.subTest(rate=rate), self.assertRaisesRegex(ValueError, "arrival rate"):
                 harness._drive_open_loop([], None, rate, 1, 0)
 
+    def test_open_loop_distinguishes_typed_store_failure_from_rpc_and_harness_failure(self):
+        clock = VirtualClock()
+        pool = SlowServicePool(clock, [0, 0, 0, 0])
+        worker = (None, harness.WorkerResult(0, 0))
+
+        def update(proc, tenant, sequence, request_id=None):
+            return harness._timed_call(proc, "update", {"id": "fixture"}, request_id)
+
+        responses = [
+            harness.mbc.VerbFailure("update", {"code": "writer_queue_saturated", "retryable": True,
+                                               "timeout_ms": 100}),
+            harness.mbc.VerbFailure("update", {"code": "writer_task_terminated",
+                                               "request_state": "side_effects_unknown"}),
+            RuntimeError("untyped message mentions writer_queue_saturated"),
+            {"updated": True},
+        ]
+        with patch.dict(harness._OP_NAMES, {update: "update"}), \
+                patch.object(harness.bpd, "_call_verb", side_effect=responses):
+            report = harness._drive_open_loop(
+                [worker], pool, 10, 4, 1, pick_op=lambda: update, menu=[(update, 1)],
+                clock=clock, sleep=clock.sleep, request_id_prefix=5,
+            )
+
+        counts = report["classes"]["update"]
+        self.assertEqual({key: counts[key] for key in (
+            "completed", "refused", "failed", "store_refused", "outcome_unknown", "other_failed",
+            "queue_saturated",
+        )}, {"completed": 1, "refused": 0, "failed": 3, "store_refused": 1,
+             "outcome_unknown": 1, "other_failed": 1, "queue_saturated": 1})
+        self.assertEqual(report["records"][0]["timeout_ms"], 100)
+        self.assertEqual(counts["saturation_reply_roundtrip_micros"], report["records"][0]["latency_us"])
+        self.assertIsNone(report["records"][2]["error_code"])
+
 
 class OpenLoopLifecycleTests(unittest.TestCase):
+    def test_readback_negative_control_reverts_exactly_one_verified_update(self):
+        tenant = 2
+        identifiers = ["195bc608-e9ce-489b-95cf-f3be632d407b", "32a5a7f2-5abe-4d7e-9208-20c888b87a40"]
+        store = {}
+        worker = harness.WorkerResult(tenant, 0)
+        records = []
+        for index, ident in enumerate(identifiers):
+            args = {"id": ident, "description": f"acknowledged effect {index}"}
+            store[ident] = {**args, "namespace": "tenant_2"}
+            outcome = harness.OpOutcome("update", True, 1)
+            outcome.ack = harness.br.capture_ack(index + 1, tenant, "update", args, {"id": ident})
+            worker.outcomes.append(outcome)
+            records.append({"request_id": index + 1, "state": "completed", "op": "update", "tenant": tenant})
+        arrival = {"counts": {"outstanding": 0}, "records": records, "classes": {"update": {}}}
+
+        def call(proc, verb, args, presentation):
+            self.assertEqual((proc, presentation), ("tenant-2-leader", "verbose"))
+            if verb == "update":
+                self.assertEqual(args["id"], identifiers[0])
+                store[args["id"]]["description"] = args["description"]
+            else:
+                self.assertEqual(verb, "get")
+            return store[args["id"]]
+
+        with patch.object(harness.bpd, "_call_verb", side_effect=call):
+            harness._verify_open_loop_acks([("tenant-2-leader", worker)], ImmediatePool(), arrival, 1, True)
+        result = arrival["readback"]
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["missing_request_ids"], [1])
+        self.assertEqual(result["classes"]["update"],
+                         {"acknowledged": 2, "found": 1, "missing": 1, "unverified": 0})
+
+    def test_readback_drain_timeout_or_uncaptured_success_cannot_pass(self):
+        arrival = {"counts": {"outstanding": 1}, "classes": {"update": {}},
+                   "records": [{"request_id": 9, "op": "update", "tenant": 0, "state": "completed"}]}
+        worker = harness.WorkerResult(0, 0)
+        with patch.object(harness.bpd, "_call_verb") as call:
+            harness._verify_open_loop_acks([("leader", worker)], ImmediatePool(), arrival, 1, False)
+            arrival["counts"]["outstanding"] = 0
+            harness._verify_open_loop_acks([("leader", worker)], ImmediatePool(), arrival, 1, False)
+            call.assert_not_called()
+        self.assertEqual(arrival["readback"]["unverified_request_ids"], [9])
+        self.assertFalse(arrival["readback"]["passed"])
+
     def test_worker_handshakes_and_attribution_precede_arrival_zero(self):
         events, registry = [], {}
         pool = ImmediatePool()
@@ -394,13 +471,15 @@ class FixtureTests(unittest.TestCase):
             calls.append((proc, verb, args))
             if verb == "create":
                 return {"id": f"entity-{proc}"}
+            if verb == "whoami":
+                return {"actor_id": "resolved-fixture-actor"}
             if verb == "comm.send":
                 return {"id": "outbound"}
             if verb == "comm.inbox":
                 offset = args["offset"]
                 chunk = inbox_ids[offset:offset + page]
                 more = offset + page < len(inbox_ids)
-                return {"messages": [{"id": i} for i in chunk], "has_more": more,
+                return {"messages": [{"full_id": i} for i in chunk], "has_more": more,
                         "next_offset": offset + page if more else None}
             if verb == "comm.mark_read":
                 return {"marked_count": 1 if args["ids"][0] != "bad" else 0}
@@ -416,7 +495,7 @@ class FixtureTests(unittest.TestCase):
             second = harness._prepare_fixtures("w1", 4, 1, planned, pool)
         sends = [args for _, verb, args in calls if verb == "comm.send"]
         self.assertEqual(len(sends), 3)
-        self.assertTrue(all(a["to"] == "tenant_4_actor" and a["self_send"] for a in sends))
+        self.assertTrue(all(a["to"] == "resolved-fixture-actor" and a["self_send"] for a in sends))
         self.assertEqual([proc for proc, verb, _ in calls if verb == "comm.inbox"], ["w0", "w0"])
         self.assertEqual(list(pool), ["m1", "m2", "m3"])
         self.assertIs(first["receipts"], second["receipts"])
@@ -425,7 +504,7 @@ class FixtureTests(unittest.TestCase):
     def test_inbox_count_unlike_the_plan_stops_setup(self):
         _, call = self.fake_server(["m1"])
         with patch.object(harness.bpd, "_call_verb", side_effect=call):
-            with self.assertRaisesRegex(RuntimeError, "sent 2 messages to tenant 0, its inbox lists 1 unread"):
+            with self.assertRaisesRegex(RuntimeError, "sent 2 messages to tenant 0, its inbox lists 1 distinct unread"):
                 harness._prepare_fixtures("w0", 0, 0, {"comm.mark_read": 2}, harness.deque())
 
     def test_no_fixture_shape_means_no_fixture_call(self):
@@ -446,6 +525,18 @@ class FixtureTests(unittest.TestCase):
         self.assertFalse(missed.ok)
         self.assertIn("unexpected result", missed.error)
         self.assertEqual((empty.ok, empty.error), (False, "read-receipt fixture pool exhausted"))
+
+    def test_one_target_mark_read_preserves_member_only_storage_outcomes(self):
+        cases = [
+            ({"code": "writer_queue_saturated", "retryable": True, "timeout_ms": 100}, "store_refused"),
+            ({"code": "write_outcome_unknown", "domain_disposition": "unknown"}, "outcome_unknown"),
+        ]
+        for error, expected in cases:
+            result = {"marked_count": 0, "results": [{"mark_error_details": error}]}
+            with self.subTest(expected=expected), patch.object(harness.bpd, "_call_verb", return_value=result):
+                outcome = harness._op_read_receipt("w0", 0, 0, fixtures={"receipts": harness.deque(["m1"])})
+            self.assertFalse(outcome.ok)
+            self.assertEqual(outcome.failure_class, expected)
 
     def test_arrival_hands_fixtures_only_to_a_worker_that_has_them(self):
         seen = []

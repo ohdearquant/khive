@@ -319,5 +319,175 @@ class ExecuteTests(unittest.TestCase):
         self.assertIsNone(summary["paired_cost"])
 
 
+OVERLOAD = {"workers": 50, "rate_per_s": 500.0, "ceiling_per_s": 200.0, "queue_capacity": 8, "deadline_ms": 100}
+
+
+class OverloadHarness(FakeHarness):
+    def __init__(self, alter=None, **kwargs):
+        super().__init__(states={"overload": ["completed", "failed", "completed", "failed"]}, **kwargs)
+        self.alter = alter
+
+    def __call__(self, argv, stdout=None, stderr=None):
+        if "--write-routing" in argv:
+            name = pathlib.Path(argv[argv.index("--report") + 1]).parent.name
+            self.states[name] = ["completed", "failed", "completed", "failed"]
+        result = super().__call__(argv, stdout, stderr)
+        if "--write-routing" not in argv:
+            return result
+        path = pathlib.Path(argv[argv.index("--report") + 1])
+        report = json.loads(path.read_text())
+        arrival = report["arrival"]
+        arrival["configured_rate_per_s"] = float(argv[argv.index("--arrival-rate") + 1])
+        arrival["writer_admission"] = {
+            "routing": argv[argv.index("--write-routing") + 1],
+            "queue_capacity": int(argv[argv.index("--write-queue-capacity") + 1]),
+            "deadline_ms": int(argv[argv.index("--write-admission-deadline-ms") + 1]),
+            "saturation_deadline_echo_mismatches": [],
+        }
+        arrival["classes"] = {}
+        for offset, op in ((0, "stream.append"), (2, "memory.remember")):
+            for row in arrival["records"][offset:offset + 2]:
+                row["op"] = op
+            arrival["classes"][op] = {
+                "submitted": 2, "completed": 1, "failed": 1, "refused": 0, "outstanding": 0,
+                "store_refused": int(offset == 0), "outcome_unknown": int(offset == 2), "other_failed": 0,
+                "queue_saturated": int(offset == 0), "late_admission": None,
+                "saturation_reply_roundtrip_micros": 110000 if offset == 0 else None,
+            }
+        if self.alter:
+            self.alter(arrival)
+        path.write_text(json.dumps(report))
+        return result
+
+
+class OverloadTests(unittest.TestCase):
+    def reading(self, alter=None):
+        run = {**OVERLOAD, "name": "overload", "role": "overload", "attempt_log": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            fake = OverloadHarness(alter)
+            fake(sweep.harness_argv(run, directory, args(), python="py"))
+            arrival = json.loads((directory / "harness.json").read_text())["arrival"]
+        return sweep.overload_report(run, arrival)
+
+    def test_plan_and_argv_isolate_explicit_overload_from_existing_arms(self):
+        old = sweep.plan_runs([100], aa=True, paired_workers=50, paired_rounds=1, burst_sizes=[10])
+        plan = sweep.plan_runs([100], aa=True, paired_workers=50, paired_rounds=1, burst_sizes=[10],
+                               overload=OVERLOAD)
+        self.assertEqual(plan[:-1], old)
+        self.assertEqual(plan[-1]["role"], "overload")
+        argv = sweep.harness_argv(plan[-1], pathlib.Path("/x/overload"), args(), python="py")
+        flag = lambda key: argv[argv.index(key) + 1]
+        self.assertEqual((flag("--workers"), flag("--tenants"), flag("--ops-per-worker"), flag("--arrival-rate")),
+                         ("50", "10", "30", "500.0"))
+        self.assertEqual((flag("--write-routing"), flag("--write-queue-capacity"),
+                          flag("--write-admission-deadline-ms")), ("strict", "8", "100"))
+        self.assertNotIn("--burst-size", argv)
+        self.assertNotIn("--write-routing", sweep.harness_argv(old[0], pathlib.Path("/x/aa"), args(), python="py"))
+
+    def test_overload_parameters_are_complete_finite_and_above_supplied_ceiling(self):
+        base = ["--out", "/x/o", "--rate-per-worker", "1"]
+        options = ["--overload-workers", "50", "--overload-rate", "500", "--overload-ceiling", "200",
+                   "--overload-queue-capacity", "8", "--overload-admission-deadline-ms", "100"]
+        self.assertIsNone(sweep.parse_args(base).overload)
+        self.assertEqual(sweep.parse_args(base + options).overload, OVERLOAD)
+        for index, bad in ((1, "0"), (1, "51"), (3, "200"), (3, "inf"), (5, "nan"), (5, "0"),
+                           (7, "0"), (9, "99"), (9, "10001")):
+            changed = options.copy()
+            changed[index] = bad
+            with self.subTest(index=index, bad=bad), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                sweep.parse_args(base + changed)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            sweep.parse_args(base + options[:-2])
+
+    def test_store_saturation_is_distinct_from_unknown_and_deadline_is_not_invented(self):
+        report = self.reading()
+        self.assertEqual(report["load_acceptance"], "PASS")
+        self.assertEqual(report["verdict"], "INCOMPLETE")
+        self.assertEqual(report["admission_deadline_acceptance"], "UNVERIFIED")
+        self.assertIsNone(report["totals"]["late_admission"])
+        self.assertEqual(report["totals"]["store_refused"], 1)
+        self.assertEqual(report["totals"]["outcome_unknown"], 1)
+        self.assertEqual(report["classes"]["stream.append"]["saturation_reply_roundtrip_micros"], 110000)
+        self.assertEqual(report["writer_admission"]["deadline_ms"], 100)
+        self.assertEqual(report["baseline_source"], "caller-supplied measurement")
+        # Even a reported zero is not proof of actual queue-admission timing.
+        zero = self.reading(lambda a: [r.update(late_admission=0) for r in a["classes"].values()])
+        self.assertEqual(zero["admission_deadline_acceptance"], "UNVERIFIED")
+
+    def test_other_store_refusals_do_not_demonstrate_queue_saturation(self):
+        report = self.reading(lambda a: a["classes"]["stream.append"].update(queue_saturated=0,
+                                                                 saturation_reply_roundtrip_micros=None))
+        self.assertEqual(report["load_acceptance"], "FAIL")
+        self.assertIn("no typed queue saturation", report["load_failures"][0])
+
+    def test_harness_refusal_outstanding_and_other_failure_fail_load_acceptance(self):
+        for field in ("refused", "outstanding", "other_failed"):
+            def alter(arrival):
+                row = arrival["classes"]["memory.remember"]
+                row["outcome_unknown"] = 0
+                row[field] = 1
+                if field != "other_failed":
+                    row["failed"] = 0
+                    arrival["counts"]["failed"] -= 1
+                    arrival["counts"][field] += 1
+                    arrival["records"][3]["state"] = field
+            with self.subTest(field=field):
+                report = self.reading(alter)
+                self.assertEqual(report["load_acceptance"], "FAIL")
+                self.assertIn(f"{field}=1", report["load_failures"])
+        late = self.reading(lambda a: a["classes"]["stream.append"].update(late_admission=1))
+        self.assertEqual(late["admission_deadline_acceptance"], "FAIL")
+        self.assertEqual(late["verdict"], "FAIL")
+
+    def test_settings_partition_and_missing_evidence_cannot_pass(self):
+        mutations = [
+            lambda a: a["writer_admission"].update(routing="legacy"),
+            lambda a: a["writer_admission"].update(deadline_ms=101),
+            lambda a: a["writer_admission"].pop("saturation_deadline_echo_mismatches"),
+            lambda a: a.update(configured_rate_per_s=200),
+            lambda a: a["classes"]["stream.append"].update(store_refused=0),
+            lambda a: a["classes"]["stream.append"].update(queue_saturated=2),
+            lambda a: a["classes"]["stream.append"].update(other_failed=True),
+            lambda a: a["classes"]["stream.append"].pop("late_admission"),
+            lambda a: a["classes"].pop("memory.remember"),
+            lambda a: a["counts"].update(failed=3),
+            lambda a: a["records"][0].update(state="refused"),
+            lambda a: a["classes"]["stream.append"].update(saturation_reply_roundtrip_micros=None),
+        ]
+        for i, alter in enumerate(mutations):
+            with self.subTest(mutation=i), self.assertRaises(war.ReportError):
+                self.reading(alter)
+        echo = self.reading(lambda a: a["writer_admission"].update(saturation_deadline_echo_mismatches=[123]))
+        self.assertEqual(echo["load_acceptance"], "FAIL")
+
+    def test_execute_keeps_old_point_evidence_and_nonzero_incomplete_overload(self):
+        fake, lines = OverloadHarness(), []
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = sweep.plan_runs([100], aa=False, paired_workers=50, paired_rounds=0, overload=OVERLOAD)
+            summary, rc = sweep.execute(plan, pathlib.Path(tmp), args(), spawn=fake, emit=lines.append)
+        self.assertEqual(rc, 1)
+        self.assertEqual([r["verdict"] for r in summary["runs"]], ["WITHIN", "INCOMPLETE"])
+        overloaded = summary["runs"][1]
+        self.assertEqual(overloaded["point"]["verdict"], "OUTSIDE")
+        self.assertEqual(overloaded["overload"]["load_acceptance"], "PASS")
+        self.assertIn("deadline_acceptance=UNVERIFIED", lines[1])
+        self.assertIn("outcome_unknown=1", lines[1])
+
+    def test_overload_preserves_loss_retry_and_daemon_crash_refusal(self):
+        plan = sweep.plan_runs([100], aa=False, paired_workers=50, paired_rounds=0, overload=OVERLOAD)[1:]
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = OverloadHarness(drops={"overload": 1, "overload-retry1": 1})
+            summary, rc = sweep.execute(plan, pathlib.Path(tmp), args(), spawn=fake, emit=lambda _: None)
+        self.assertEqual(rc, 1)
+        self.assertEqual([r["verdict"] for r in summary["runs"]], ["VOID", "VOID"])
+        with tempfile.TemporaryDirectory() as tmp:
+            summary, rc = sweep.execute(plan, pathlib.Path(tmp), args(), spawn=OverloadHarness(failing={"overload"}),
+                                        emit=lambda _: None)
+        self.assertEqual(rc, 2)
+        self.assertEqual(summary["runs"][0]["verdict"], "BROKEN")
+
+
 if __name__ == "__main__":
     unittest.main()
