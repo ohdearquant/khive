@@ -821,7 +821,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
     semantics, so the test runs the expression itself rather than matching its text.
     """
 
-    UBUNTU = [{"os": "ubuntu-latest", "shard": 1}, {"os": "ubuntu-latest", "shard": 2}]
+    UBUNTU = [{"os": "ubuntu-26.04", "shard": 1}, {"os": "ubuntu-26.04", "shard": 2}]
     LINUX_ONLY_PREFIXES = ("codex/", "split/", "app/", "docs" + "/")
 
     def matrix_for(self, event_name, head_ref="", head_repo=None, repository="ohdearquant/khive",
@@ -865,7 +865,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
         self.assertEqual(tuple(prefixes), self.LINUX_ONLY_PREFIXES)
 
     def test_own_prefix_pull_requests_skip_macos_only_after_a_negative_path_check(self):
-        expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
+        expected = self.UBUNTU + [{"os": "macos-26", "shard": 1}]
         for prefix in self.LINUX_ONLY_PREFIXES:
             for spelling in (prefix, prefix.upper(), prefix.title()):
                 for required in ("false", "true", "", None):
@@ -877,7 +877,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
                         )
 
     def test_fork_prefix_pull_requests_always_keep_the_macos_lane(self):
-        expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
+        expected = self.UBUNTU + [{"os": "macos-26", "shard": 1}]
         for prefix in self.LINUX_ONLY_PREFIXES:
             for head_repo in ("contributor/khive", None):
                 for required in ("false", "true", ""):
@@ -889,7 +889,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
                         )
 
     def test_other_pull_requests_keep_the_macos_lane(self):
-        expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
+        expected = self.UBUNTU + [{"os": "macos-26", "shard": 1}]
         for head_ref, head_repo in [
             ("batch/125", "ohdearquant/khive"),
             ("feature/codex/x", "ohdearquant/khive"),
@@ -904,8 +904,8 @@ class CiMatrixWorkflowTests(unittest.TestCase):
 
     def test_push_schedule_and_dispatch_runs_keep_all_four_jobs(self):
         expected = self.UBUNTU + [
-            {"os": "macos-latest", "shard": 1},
-            {"os": "macos-latest", "shard": 2},
+            {"os": "macos-26", "shard": 1},
+            {"os": "macos-26", "shard": 2},
         ]
         for event_name in ["push", "schedule", "workflow_dispatch"]:
             with self.subTest(event_name=event_name):
@@ -3428,7 +3428,7 @@ class DocsOnlyClassifierTests(unittest.TestCase):
                 self.assertEqual(
                     CiMatrixWorkflowTests().matrix_for("pull_request", "App/change", "ohdearquant/khive",
                                                        macos_required=required),
-                    CiMatrixWorkflowTests.UBUNTU + [{"os": "macos-latest", "shard": 1}],
+                    CiMatrixWorkflowTests.UBUNTU + [{"os": "macos-26", "shard": 1}],
                 )
 
     def test_macos_path_classifier_leaves_unprotected_app_changes_on_linux(self):
