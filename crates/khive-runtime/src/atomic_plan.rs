@@ -225,6 +225,8 @@ impl EdgeNaturalKey {
 /// ```
 #[derive(Debug, Clone)]
 pub struct UpdatePlan {
+    pub(crate) note_finalization:
+        Option<crate::secret_gate_finalizer::note_transaction::NoteFinalization>,
     /// The id of the entity or note being updated. For a symmetric edge
     /// update this is the CALLER's requested id — advisory only, never the
     /// basis for post-commit result rendering (see [`EdgeNaturalKey`]).
@@ -318,6 +320,8 @@ impl AddEntityPlan {
 /// document in the same atomic unit.
 #[derive(Debug, Clone)]
 pub struct AddNotePlan {
+    pub(crate) note_finalization:
+        Option<crate::secret_gate_finalizer::note_transaction::NoteFinalization>,
     /// The freshly generated id of the note being created.
     pub(crate) note_id: Uuid,
     pub(crate) note_guard: Option<crate::note_write::NoteWriteGuard>,

@@ -171,6 +171,7 @@ fn delete_plan(id: Uuid, label: &str) -> AtomicOpPlan {
 
 fn rename_plan(id: Uuid, new_name: &str, label: &str) -> AtomicOpPlan {
     AtomicOpPlan::Update(Box::new(UpdatePlan {
+        note_finalization: None,
         graph_effects: Vec::new(),
         note_vector_purge: None,
         note_embedding_inheritance: None,

@@ -247,6 +247,7 @@ pub(crate) fn prepare_update_edge_plan(
     )?);
 
     Ok(AtomicOpPlan::Update(Box::new(UpdatePlan {
+        note_finalization: None,
         graph_effects: Vec::new(),
         note_vector_purge: None,
         note_embedding_inheritance: None,

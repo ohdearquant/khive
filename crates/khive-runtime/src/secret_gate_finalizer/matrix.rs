@@ -97,6 +97,29 @@ pub(crate) fn route_witness(row: MatrixRow) -> RouteWitness {
         return Deferred("note storage routes are not wired");
     }
     match (row.entry_point.id, row.case) {
+        ("note.create" | "note.update" | "note.atomic_message", Case::FixtureMatch) => {
+            SourceTest("declared_note_constructors_persist_stamp_and_one_exact_audit")
+        }
+        (
+            "note.create" | "note.update" | "note.atomic_message",
+            Case::LegacyScannerBehavior
+            | Case::OneByteMiss
+            | Case::WrongScopeMiss
+            | Case::ReservedKeyMutation,
+        ) => SourceTest("note_constructor_negative_matrix_preserves_rows_and_indexes"),
+        (
+            "note.create" | "note.update" | "note.atomic_message",
+            Case::RecordWriteFailure
+            | Case::StampFailure
+            | Case::SuccessAuditFailure
+            | Case::SecondOrderFailureAuditFailure,
+        ) => SourceTest("note_constructor_fault_matrix_rolls_back_and_reports_audit_loss"),
+        ("note.update", Case::OneSnapshotRefreshRace) => {
+            SourceTest("note_candidate_snapshot_survives_refresh_and_stale_update_refuses")
+        }
+        ("note.create" | "note.atomic_message", Case::OneSnapshotRefreshRace) => {
+            SourceTest("prepared_note_create_and_message_keep_their_captured_snapshot")
+        }
         (_, Case::SupportedEcho) => Deferred("caller echo is not enabled; reserved keys refuse"),
         (_, Case::FixtureMatch) => {
             SourceTest("declared_entity_routes_persist_stamp_and_one_exact_audit")
@@ -157,12 +180,19 @@ mod tests {
     }
 
     #[test]
-    fn wired_matrix_contains_entity_families_without_activating_notes_or_echo() {
+    fn wired_matrix_contains_all_declared_families_without_enabling_caller_echo() {
         let rows = generated_wired_acceptance_matrix();
         let families: BTreeSet<_> = rows.iter().map(|row| row.entry_point.id).collect();
         assert_eq!(
             families,
-            BTreeSet::from(["entity.create", "entity.update", "entity.bulk"])
+            BTreeSet::from([
+                "entity.create",
+                "entity.update",
+                "entity.bulk",
+                "note.create",
+                "note.update",
+                "note.atomic_message"
+            ])
         );
         assert!(rows
             .iter()

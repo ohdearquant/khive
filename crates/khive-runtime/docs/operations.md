@@ -10,16 +10,16 @@ The in-source comments carry only short pointers here.
 `operations.rs` retains shared types, endpoint matching and base rules, note creation and search,
 and note restoration. Its other concerns live in private children:
 
-| Module under `operations/` | Responsibility |
-| --- | --- |
-| `read_helpers.rs` | Search result types, UUID prefix helpers, previews and embedding-task collection |
-| `record_ops.rs` | Record reads, counts, event listing and note-plan preparation |
-| `identity_reads.rs` | UUID prefix and substrate resolution |
-| `graph_rules.rs` | Endpoint validation, relation rules and edge metadata |
-| `link_ops.rs` | Single and batch links and edge construction |
-| `traversal.rs` | Neighbors, traversal and graph-result enrichment |
-| `delete_restore.rs` | Atomic hard deletion, entity/edge restoration and record deletion |
-| `edge_query.rs` | Graph queries and edge reads, updates and deletion |
+| Module under `operations/` | Responsibility                                                                   |
+| -------------------------- | -------------------------------------------------------------------------------- |
+| `read_helpers.rs`          | Search result types, UUID prefix helpers, previews and embedding-task collection |
+| `record_ops.rs`            | Record reads, counts, event listing and note-plan preparation                    |
+| `identity_reads.rs`        | UUID prefix and substrate resolution                                             |
+| `graph_rules.rs`           | Endpoint validation, relation rules and edge metadata                            |
+| `link_ops.rs`              | Single and batch links and edge construction                                     |
+| `traversal.rs`             | Neighbors, traversal and graph-result enrichment                                 |
+| `delete_restore.rs`        | Atomic hard deletion, entity/edge restoration and record deletion                |
+| `edge_query.rs`            | Graph queries and edge reads, updates and deletion                               |
 
 Entity create and claim live in `operations/entity_create.rs`; bulk entity preparation lives in
 `operations/entity_bulk.rs`. `operations/entity_indexes.rs` prepares required indexes and
@@ -54,7 +54,32 @@ preflight, final preparation and retries. The public facade returns either an un
 candidate, a committed admitted candidate, or conditional-write contention. It accepts no SQL,
 manifest installation, caller stamp or audit-verb override. Source ingest keeps its bounded CAS
 rebase; finding ingest keeps its legacy upsert for clean candidates and uses insert-if-absent
-for admitted candidates. Notes, atomic prepare and administrative curation remain reservation-only.
+for admitted candidates. Atomic prepare and administrative curation remain reservation-only.
+
+## Note candidate finalization
+
+Unkeyed `create_note_with_options` and the public atomic-note/message constructors capture an
+immutable admission snapshot and scan after ordinary property derivation. A match binds the runtime stamp
+to the complete candidate and retains the existing note/FTS/vector/attachment/edge plans in one
+writer transaction. The shared runner appends exactly one exemption audit per matched note,
+observes success only after commit, and attempts failure diagnostics only after confirmed rollback.
+A later companion failure rolls back earlier notes and their exemption audits together.
+
+Structural ingest can prepare `NoteCandidateContext` and call
+`try_commit_manifest_note_candidate` with `CreateIfAbsent` or `ReplaceIfUnchanged`. This facade
+returns `Legacy` without writing when there is no match; a match uses the captured identity and
+revision guards. It accepts a caller-prepared structural candidate, not SQL, a manifest, an audit
+verb or a stamp. Its FTS changes commit with the row; dense vector publication remains owned by
+the ingest caller. Code-pack callers have not been migrated to this facade.
+
+Production manifests remain empty. Nonempty manifests exist only in namespace-scoped test
+fixtures. Legacy `create_note`/conditional-ingest funnels, curation, proposal materialization and
+stream preparation retain their existing reservation-only behavior. Generic keyed note creation
+also remains reservation-only: its exact derived-property replay comparison is unchanged, and this
+foundation does not define a stamp-insensitive comparison. The keyed-message transport retains
+its existing physical-key claim and replay contract. Caller-supplied stamps, including echoes,
+remain refused. See `secret_gate_finalizer/note_route_tests.rs` for actual constructor, rollback,
+refresh and excluded-path controls; source tests do not imply native validation.
 
 ## Fault-injection arm migration
 

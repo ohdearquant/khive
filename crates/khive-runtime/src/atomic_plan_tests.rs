@@ -42,6 +42,7 @@ fn affected_row_guard_at_least_one_has_no_upper_bound() {
 fn update_plan_guard_is_anchored_to_the_row_statement_not_the_fts_mirror() {
     let id = Uuid::new_v4();
     let plan = UpdatePlan {
+        note_finalization: None,
         graph_effects: Vec::new(),
         entity_guard: None,
         note_guard: None,
@@ -257,6 +258,7 @@ fn add_entity_plan_guard_is_anchored_to_the_row_statement_not_the_fts_mirror() {
 fn add_note_plan_guard_is_anchored_to_the_row_statement_not_the_fts_mirror() {
     let id = Uuid::new_v4();
     let plan = AddNotePlan {
+        note_finalization: None,
         note_guard: None,
         note_id: id,
         statements: vec![

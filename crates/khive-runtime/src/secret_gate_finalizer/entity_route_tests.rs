@@ -277,7 +277,10 @@ impl Fixture {
 
 #[tokio::test]
 async fn declared_entity_routes_persist_stamp_and_one_exact_audit() {
-    let rows = generated_wired_acceptance_matrix();
+    let rows = generated_wired_acceptance_matrix()
+        .into_iter()
+        .filter(|row| row.entry_point.id.starts_with("entity."))
+        .collect::<Vec<_>>();
     let families: Vec<_> = rows
         .iter()
         .filter(|row| row.case == MatrixCaseKind::FixtureMatch)
@@ -1591,6 +1594,7 @@ async fn assert_route_unchanged(f: &Fixture, before: Option<&Entity>) {
 async fn generated_negative_candidates_refuse_on_every_wired_route() {
     for row in generated_wired_acceptance_matrix()
         .into_iter()
+        .filter(|row| row.entry_point.id.starts_with("entity."))
         .filter(|row| {
             matches!(
                 row.case,
@@ -1655,6 +1659,7 @@ async fn generated_negative_candidates_refuse_on_every_wired_route() {
 async fn generated_faults_preserve_each_route_and_classify_failure_audit_loss() {
     let families: Vec<_> = generated_wired_acceptance_matrix()
         .into_iter()
+        .filter(|row| row.entry_point.id.starts_with("entity."))
         .filter(|row| row.case == MatrixCaseKind::FixtureMatch)
         .map(|row| row.entry_point.id)
         .collect();
