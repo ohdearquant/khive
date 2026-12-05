@@ -52,7 +52,7 @@ impl KhiveRuntime {
                 "outbox health requires a complete channel prefix ending in one colon".into(),
             ));
         }
-        let _ = self.notes(token)?;
+        let _ = self.notes_async(token).await?;
         // Match delivery's microsecond comparison, including the rest of this microsecond.
         let due_through = DateTime::from_timestamp_micros(observed_at.timestamp_micros())
             .and_then(|at| at.checked_add_signed(chrono::Duration::nanoseconds(999)))

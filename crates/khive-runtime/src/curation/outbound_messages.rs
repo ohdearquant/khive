@@ -24,7 +24,7 @@ impl KhiveRuntime {
         id: Uuid,
         external_id: String,
     ) -> RuntimeResult<khive_storage::note::Note> {
-        let store = self.notes(token)?;
+        let store = self.notes_async(token).await?;
         let note = store
             .get_note(id)
             .await?
@@ -234,7 +234,8 @@ impl KhiveRuntime {
             ..Default::default()
         };
         let page = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_notes_filtered_count_free(
                 token.namespace().as_str(),
                 &filter,
@@ -257,7 +258,8 @@ impl KhiveRuntime {
         id: Uuid,
     ) -> RuntimeResult<khive_storage::note::Note> {
         let note = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_note(id)
             .await?
             .ok_or_else(|| RuntimeError::NotFound(format!("note {id}")))?;
@@ -302,7 +304,7 @@ impl KhiveRuntime {
         );
 
         // Delivery outcomes preserve transport-owned route fields from the loaded snapshot.
-        let store = self.raw_notes(token)?;
+        let store = self.raw_notes_async(token).await?;
         let persisted = store
             .replace_note_if_unchanged(snapshot, expected_updated_at, expected_deleted_at)
             .await?;
@@ -335,7 +337,7 @@ impl KhiveRuntime {
         );
         // Owner operations preserve any transport evidence on the snapshot.
         // Re-running the public full-row guard would reject that existing evidence.
-        let store = self.raw_notes(token)?;
+        let store = self.raw_notes_async(token).await?;
         if !store
             .replace_note_if_unchanged(snapshot, expected_updated_at, expected_deleted_at)
             .await?
@@ -683,7 +685,8 @@ impl KhiveRuntime {
             ..Default::default()
         };
         Ok(self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_notes_filtered_count_free(
                 token.namespace().as_str(),
                 &filter,
