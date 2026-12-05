@@ -2826,6 +2826,7 @@ dependencies = [
 name = "khive-pack-schedule"
 version = "0.26.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "chrono",
  "criterion",
@@ -2843,7 +2844,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "tempfile",
  "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
