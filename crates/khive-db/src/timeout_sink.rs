@@ -462,6 +462,7 @@ struct QueuedEvent {
     writer_stages: Option<WriterStageFields>,
     labels: Option<SlowWriteLabels>,
     attempt: Option<WriterAttemptFields>,
+    saturation_admission: Option<SaturationAdmissionFields>,
 }
 
 impl QueuedEvent {
@@ -479,6 +480,7 @@ impl QueuedEvent {
             writer_stages: None,
             labels: None,
             attempt: None,
+            saturation_admission: None,
         }
     }
 
@@ -521,6 +523,7 @@ impl QueuedEvent {
             writer_stages,
             labels,
             attempt,
+            saturation_admission,
         } = self;
         EventRecord {
             site,
@@ -532,6 +535,7 @@ impl QueuedEvent {
             writer_stages,
             labels,
             attempt,
+            saturation_admission,
             ..EventRecord::new(ts_utc, kind.as_str(), &db)
         }
         .into_line()
@@ -563,6 +567,24 @@ struct WriterAttemptFields {
     outcome: &'static str,
     rows_changed: u64,
     top_level: bool,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    admission: Option<AdmissionTiming>,
+}
+
+/// The bounded enqueue future's elapsed time, sampled at reservation or timeout,
+/// before any accepted queue residence, SQLite work, or reply wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct AdmissionTiming {
+    pub(crate) admission_wait_micros: u64,
+    pub(crate) admission_timeout_micros: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct SaturationAdmissionFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<u64>,
+    #[serde(flatten)]
+    admission: AdmissionTiming,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -693,6 +715,8 @@ struct EventRecord<'a> {
     labels: Option<SlowWriteLabels>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     attempt: Option<WriterAttemptFields>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    saturation_admission: Option<SaturationAdmissionFields>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -718,6 +742,7 @@ impl<'a> EventRecord<'a> {
             writer_stages: None,
             labels: None,
             attempt: None,
+            saturation_admission: None,
             pid: None,
             version: None,
             sqlite: None,
@@ -1449,13 +1474,17 @@ fn sqlite_full_event(db: &str, error: &(dyn std::error::Error + 'static)) -> Que
 /// full for the caller's whole `send_with_timeout` deadline and the request
 /// was never accepted (ADR-136 D1 gate 6a). Before this, `WriteQueueFull`
 /// reached the caller with no sink emission at all.
-pub(crate) fn emit_queue_saturation(db: &str, timeout_ms: u64) {
+pub(crate) fn emit_queue_saturation(db: &str, timeout_ms: u64, admission: Option<AdmissionTiming>) {
     let kind = QueuedEventKind::QueueSaturation;
     let Some(handle) = lifecycle::route(db, kind) else {
         return;
     };
     let mut event = QueuedEvent::new(kind, db);
     event.timeout_ms = Some(timeout_ms);
+    event.saturation_admission = admission.map(|admission| SaturationAdmissionFields {
+        request_id: khive_storage::current_request_id(),
+        admission,
+    });
     handle.enqueue(event);
 }
 
@@ -1629,6 +1658,7 @@ pub(crate) struct WriterAttempt {
     pub(crate) succeeded: bool,
     pub(crate) rows_changed: u64,
     pub(crate) top_level: bool,
+    pub(crate) admission: Option<AdmissionTiming>,
 }
 
 /// Record a `writer_attempt` row for one completed writer-task attempt, in
@@ -1652,6 +1682,7 @@ pub(crate) fn emit_writer_attempt(
         outcome: if attempt.succeeded { "ok" } else { "error" },
         rows_changed: attempt.rows_changed,
         top_level: attempt.top_level,
+        admission: attempt.admission,
     });
     handle.enqueue(event);
 }
