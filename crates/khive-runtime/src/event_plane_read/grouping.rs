@@ -14,6 +14,7 @@ use super::gtd_grouping::GtdTransitionCounts;
 pub enum EventCountDimension {
     Verb,
     Actor,
+    ErrorClass,
     FromStatus,
     ToStatus,
 }
@@ -22,6 +23,7 @@ pub enum EventCountDimension {
 #[serde(try_from = "Vec<EventCountDimension>")]
 pub enum EventCountGroupBy {
     VerbActor,
+    VerbErrorClass,
     GtdTransitionActor,
 }
 
@@ -29,11 +31,15 @@ impl TryFrom<Vec<EventCountDimension>> for EventCountGroupBy {
     type Error = &'static str;
 
     fn try_from(dimensions: Vec<EventCountDimension>) -> Result<Self, Self::Error> {
-        use EventCountDimension::{Actor, FromStatus, ToStatus, Verb};
+        use EventCountDimension::{Actor, ErrorClass, FromStatus, ToStatus, Verb};
         match dimensions.as_slice() {
             [Verb, Actor] => Ok(Self::VerbActor),
+            [Verb, ErrorClass] => Ok(Self::VerbErrorClass),
             [FromStatus, ToStatus, Actor] => Ok(Self::GtdTransitionActor),
-            _ => Err("group_by supports [\"verb\", \"actor\"] or [\"from_status\", \"to_status\", \"actor\"] in that order"),
+            _ => Err(concat!(
+                "group_by supports [\"verb\", \"actor\"], [\"verb\", \"error_class\"], or ",
+                "[\"from_status\", \"to_status\", \"actor\"] in that order"
+            )),
         }
     }
 }
@@ -47,22 +53,11 @@ impl EventCountGroupBy {
         default_actor: Option<&str>,
         truncated: bool,
     ) {
-        match self {
-            Self::VerbActor => {
-                let mut cross = EventCountCross::default();
-                for event in items {
-                    cross.observe(event, default_actor);
-                }
-                cross.add_to_result(result, truncated);
-            }
-            Self::GtdTransitionActor => {
-                let mut counts = GtdTransitionCounts::default();
-                for event in items {
-                    counts.observe(event);
-                }
-                counts.add_to_result(result, truncated);
-            }
+        let mut counts = EventCountsAccumulator::new(default_actor, Some(self));
+        for event in items {
+            counts.observe(event);
         }
+        counts.add_groups(result, truncated);
     }
 }
 
@@ -92,6 +87,7 @@ impl EventCountCross {
 pub struct EventCountsAccumulator {
     default_actor: Option<String>,
     group_counts: Option<EventCountCross>,
+    error_counts_by_verb: Option<BTreeMap<String, BTreeMap<&'static str, u64>>>,
     gtd_counts: Option<GtdTransitionCounts>,
     counts_by_kind: std::collections::BTreeMap<String, u64>,
     counts_by_actor: std::collections::BTreeMap<String, u64>,
@@ -118,6 +114,8 @@ impl EventCountsAccumulator {
             default_actor: default_actor.map(str::to_owned),
             group_counts: matches!(group_by, Some(EventCountGroupBy::VerbActor))
                 .then(EventCountCross::default),
+            error_counts_by_verb: matches!(group_by, Some(EventCountGroupBy::VerbErrorClass))
+                .then(BTreeMap::new),
             gtd_counts: matches!(group_by, Some(EventCountGroupBy::GtdTransitionActor))
                 .then(GtdTransitionCounts::default),
             ..Default::default()
@@ -133,12 +131,12 @@ impl EventCountsAccumulator {
         *self.counts_by_actor.entry(actor_key.clone()).or_insert(0) += 1;
         *self.counts_by_verb.entry(event.verb.clone()).or_insert(0) += 1;
         if event.kind == EventKind::Audit && event.outcome != EventOutcome::Success {
-            match event
+            let class = event
                 .payload
                 .get("error_class")
                 .and_then(Value::as_str)
-                .and_then(AuditErrorClass::from_token)
-            {
+                .and_then(AuditErrorClass::from_token);
+            match class {
                 Some(class) => {
                     *self
                         .counts_by_error_class
@@ -146,6 +144,13 @@ impl EventCountsAccumulator {
                         .or_default() += 1
                 }
                 None => self.unclassified_error_count += 1,
+            }
+            if let Some(cross) = &mut self.error_counts_by_verb {
+                *cross
+                    .entry(event.verb.clone())
+                    .or_default()
+                    .entry(class.map_or("unclassified", AuditErrorClass::as_str))
+                    .or_default() += 1;
             }
         }
         if event.kind == khive_types::EventKind::FeedbackExplicit {
@@ -226,7 +231,20 @@ impl EventCountsAccumulator {
         }
     }
 
-    pub fn add_to_result(self, result: &mut Value, truncated: bool) {
+    fn add_groups(&mut self, result: &mut Value, truncated: bool) {
+        if let Some(cross) = self.group_counts.take() {
+            cross.add_to_result(result, truncated);
+        }
+        if let Some(cross) = self.error_counts_by_verb.take() {
+            result[truncatable_total_key("counts_by_verb_and_error_class", truncated)] =
+                json!(cross);
+        }
+        if let Some(gtd_counts) = self.gtd_counts.take() {
+            gtd_counts.add_to_result(result, truncated);
+        }
+    }
+
+    pub fn add_to_result(mut self, result: &mut Value, truncated: bool) {
         result[truncatable_total_key("sampled_success_rows", truncated)] =
             json!(self.sampled_success_rows);
         result["counts_by_kind"] = json!(self.counts_by_kind);
@@ -240,12 +258,7 @@ impl EventCountsAccumulator {
             result[truncatable_total_key("unclassified_error_count", truncated)] =
                 json!(self.unclassified_error_count);
         }
-        if let Some(cross) = self.group_counts {
-            cross.add_to_result(result, truncated);
-        }
-        if let Some(gtd_counts) = self.gtd_counts {
-            gtd_counts.add_to_result(result, truncated);
-        }
+        self.add_groups(result, truncated);
         if !self.by_profile.is_empty() {
             result["by_profile"] = json!(self.by_profile);
         }

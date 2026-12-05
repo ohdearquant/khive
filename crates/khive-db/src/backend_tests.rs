@@ -2137,7 +2137,9 @@ fn issue_1029_pool(write_queue_enabled: bool) -> (tempfile::TempDir, StorageBack
         vector_tables_ready: Default::default(),
         text_tables_ready: Default::default(),
         sparse_tables_ready: Default::default(),
-        notes_seq_repair_runs: AtomicUsize::new(0),
+        notes_seq_repair_runs: Arc::new(AtomicUsize::new(0)),
+        notes_init_attempts: Default::default(),
+        notes_init_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         store_schemas: std::array::from_fn(|_| Arc::new(StoreSchemaGate::default())),
     };
     (dir, backend)
@@ -2230,7 +2232,9 @@ async fn issue_1029_two_pools_same_file_write_queue_on() {
         vector_tables_ready: Default::default(),
         text_tables_ready: Default::default(),
         sparse_tables_ready: Default::default(),
-        notes_seq_repair_runs: AtomicUsize::new(0),
+        notes_seq_repair_runs: Arc::new(AtomicUsize::new(0)),
+        notes_init_attempts: Default::default(),
+        notes_init_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         store_schemas: std::array::from_fn(|_| Arc::new(StoreSchemaGate::default())),
     };
     let pool_b = ConnectionPool::new(cfg(path.clone())).expect("pool B should open");
@@ -2241,7 +2245,9 @@ async fn issue_1029_two_pools_same_file_write_queue_on() {
         vector_tables_ready: Default::default(),
         text_tables_ready: Default::default(),
         sparse_tables_ready: Default::default(),
-        notes_seq_repair_runs: AtomicUsize::new(0),
+        notes_seq_repair_runs: Arc::new(AtomicUsize::new(0)),
+        notes_init_attempts: Default::default(),
+        notes_init_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         store_schemas: std::array::from_fn(|_| Arc::new(StoreSchemaGate::default())),
     };
 

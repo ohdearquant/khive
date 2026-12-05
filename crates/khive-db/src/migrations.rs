@@ -1776,6 +1776,10 @@ pub struct PageAccounting {
 /// migrating or walking the file. The caller must ensure `path` exists.
 pub fn inspect_page_accounting(path: &std::path::Path) -> Result<PageAccounting, SqliteError> {
     let conn = crate::pool::open_read_only_snapshot_connection(path)?;
+    read_page_accounting(&conn)
+}
+
+pub(crate) fn read_page_accounting(conn: &Connection) -> Result<PageAccounting, SqliteError> {
     let read = |pragma: &str| -> Result<u64, SqliteError> {
         let value: i64 = conn.query_row(pragma, [], |row| row.get(0))?;
         u64::try_from(value)
@@ -1795,6 +1799,10 @@ pub fn inspect_page_accounting(path: &std::path::Path) -> Result<PageAccounting,
 /// accepts is passed instead.
 pub fn inspect_integrity(path: &std::path::Path) -> Result<Vec<String>, SqliteError> {
     let conn = crate::pool::open_read_only_snapshot_connection(path)?;
+    read_integrity(&conn)
+}
+
+pub(crate) fn read_integrity(conn: &Connection) -> Result<Vec<String>, SqliteError> {
     let mut statement = conn.prepare(&format!("PRAGMA integrity_check({})", i32::MAX))?;
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))?

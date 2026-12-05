@@ -129,8 +129,11 @@ use runtime_config::{
 use runtime_config::{open_single_backend, resolve_runtime_wal_ceiling, volume_lock_disclosure};
 
 use disk_policy::{disk_guard_numbers, open_backend_with_policies, validate_disk_guard_topology};
+#[path = "serve/project_boot.rs"]
+mod project_boot;
 #[path = "serve/project_installs.rs"]
 mod project_installs;
+use project_boot::prepare_projects_for_server;
 #[path = "serve/runtime_hooks.rs"]
 mod runtime_hooks;
 #[cfg(test)]
@@ -141,6 +144,7 @@ pub use events_socket_preflight::{
     prepare_preflighted_daemon_store_plan,
 };
 pub use project_installs::project_install;
+#[cfg(test)]
 pub(crate) use project_installs::project_serving_for;
 #[cfg(test)]
 pub(crate) use project_installs::{find_or_create_project_entity, kg_registry_over};
@@ -545,7 +549,7 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
 
     // Built once per boot, after the main store's boot repair, and recorded on
     // the default runtime, where the server and the projects pack read it.
-    let projects = project_serving_for(khive_cfg, &default_runtime).await?;
+    prepare_projects_for_server(khive_cfg, &default_runtime).await?;
 
     Ok(MultiBackendRegistry {
         registry,
@@ -555,7 +559,6 @@ async fn build_registry_for_multi_backend_inner_with_max_readers(
         main_backend,
         default_runtime,
         recipient_ingress,
-        projects,
     })
 }
 

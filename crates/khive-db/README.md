@@ -50,6 +50,22 @@ store. Namespace-scoped variants
 non-empty; the store itself remains namespace-agnostic — callers pass namespace on
 each query.
 
+For note acquisition on an async task, use `backend.notes_async().await` or
+`backend.notes_for_namespace_async(namespace).await`. Both return a ready store after the
+notes schema and sequence repair finish on a blocking thread. The backend's `NoteStore`
+capability methods use this path too. Existing `notes()` and `notes_for_namespace()` remain
+eager synchronous accessors, including for callers using them as schema barriers before
+direct SQL; they can block and should not be used for cold acquisition on an async worker.
+
+Lazy notes initialization shares one attempt plus one retry for nonretryable failures across
+handles and namespaces. An attempted failure retains its original error. Request cancellation,
+writer-pool checkout timeout, volume-lock contention, and SQLite busy/locked refusals do not
+consume this budget or replace the last nonretryable failure. After both counted attempts fail,
+later acquisition refuses without another writer checkout and reports the last failure; reopen
+the backend before retrying. This bound does not replace the serving schema barrier. Cancellation
+before admission performs no schema work. Once admitted, the unit finishes and retains its result
+even if its caller stops waiting. A successful sequence repair is still counted once per backend.
+
 ## Guarded note property patches
 
 `NoteStore::try_patch_note_properties` updates one live note only while its ID,
@@ -149,6 +165,40 @@ dry-run and destructive modes; it does not create or backfill attachments.
 Before cutover, also quiesce every Phase-4a application reader/writer or prove
 it cannot access the database. Only a GC-only worker has narrow completed-V21
 compatibility; start Phase-4b serving after exact-current topology validation.
+
+## Admin inspection
+
+Use `inspect_database` only from an external admin process with no SQLite connection
+to the target database or its sidecars, including through an alias. This caller
+precondition is not detected at runtime. Header and sidecar probes open and close
+ordinary file handles; on POSIX, a close can release the calling process's SQLite
+locks on the same inode. A daemon must not inspect its own open store through this
+API. A writer in a separate process can remain open during inspection.
+
+`inspect_database(path, include_integrity)` reads an existing database without
+migrations or checkpoints. A live WAL database with an existing readable,
+metadata-writable shared-memory index uses ordinary SQLite read-only access.
+The database and WAL are not written; SQLite can update shared-memory reader
+slots. The existing `inspect_schema_version`, `inspect_schema_is_current`,
+`inspect_page_accounting` and `inspect_integrity` APIs retain their frozen-snapshot
+opening rules.
+
+The returned `AdminInspection` keeps the readable schema version, canonical
+schema-validation error, page-accounting result and optional integrity result
+separate. An integrity refusal does not discard the schema version.
+`AdminInspectionError::RecoveryRequired` distinguishes missing or unusable SHM
+beside a nonempty WAL; `Unavailable` retains other file or SQLite failures.
+Callers can report each backend independently without matching error text or
+turning an unreadable version into zero. Recovery means providing a complete
+frozen snapshot or recovering a writable copy, never deleting a live sidecar.
+
+The access mode describes the opening policy, not proof that a writer exists.
+Sidecar metadata is observed before open and can race concurrent filesystem
+changes. `WalReader` uses ordinary locking; the snapshot branch retains its
+existing frozen-file requirement where it uses immutable mode. The inspector
+does not promise unchanged live SHM bytes or an atomic snapshot across its
+diagnostic reads.
+This library API does not itself change the `kkernel db check` command.
 
 ## Vector storage
 

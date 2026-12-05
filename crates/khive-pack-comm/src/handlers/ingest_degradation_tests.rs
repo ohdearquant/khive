@@ -680,7 +680,7 @@ async fn quarantine_on_secondary_backend_is_recorded_without_its_original() {
     let body = json!({
         "from": "email:quarantine",
         "to": "local",
-        "content": "Inbound channel message quarantined.",
+        "content": "Inbound channel message quarantined. Original bytes are temporarily available through the attached content reference.",
         "channel_kind": "email",
         "channel_slug": "inbox",
         "external_id": "imap:mail.example.com:inbox:14:1673",
@@ -725,6 +725,11 @@ async fn quarantine_on_secondary_backend_is_recorded_without_its_original() {
         .await
         .expect("read quarantine message")
         .expect("quarantine message is stored on the comm backend");
+    assert_eq!(
+        note.content,
+        "Inbound channel message quarantined. Its original bytes were not stored (secondary-backend); the external id names it at the source."
+    );
+    assert!(!note.content.contains("temporarily available"));
     let props = note.properties.as_ref().expect("message properties");
     assert!(
         matches!(props.get("quarantined"), Some(Value::Bool(true)))
@@ -782,6 +787,10 @@ async fn quarantine_on_secondary_backend_is_recorded_without_its_original() {
         .await
         .expect("read quarantine message")
         .expect("quarantine message is still stored");
+    assert_eq!(
+        replayed.content, note.content,
+        "replay preserves the stored notice"
+    );
     assert!(
         replayed
             .properties
