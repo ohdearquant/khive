@@ -298,9 +298,9 @@ impl KhiveRuntime {
     }
 }
 
-// This exact native trigger message is the canonical attachment fence in
-// khive-db/sql/047-attachment-role-quarantine.sql. Generic storage failures
-// must not be misreported as a sweep or converted to successful ingestion.
+// The DB recognizes its native attachment trigger. Keep the operation and
+// known-noncommit guards here: an unrelated failure or unknown settlement must
+// never be converted into successful ingestion without original ownership.
 fn owner_insert_was_fenced(error: &StorageError) -> bool {
     match error {
         StorageError::SqliteWrite { failure, source } if !failure.settlement_unknown => {
@@ -318,9 +318,7 @@ fn owner_insert_was_fenced(error: &StorageError) -> bool {
         } if *capability == StorageCapability::Attachments
             && operation.as_ref() == "try_insert_attachment" =>
         {
-            source
-                .to_string()
-                .contains("content_ref is reserved by an active blob sweep")
+            khive_db::stores::attachment::is_attachment_blob_sweep_fence(source.as_ref())
         }
         _ => false,
     }
@@ -500,3 +498,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "quarantine_fence_tests.rs"]
+mod fence_tests;
