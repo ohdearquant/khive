@@ -4,6 +4,9 @@ use super::{
     VerbRegistry,
 };
 
+#[path = "audit_policy.rs"]
+mod policy;
+
 /// Audit target in the submitted args; only `link` also accepts `target` for `target_id`.
 fn target_id_from_args(verb: &str, args: &serde_json::Value) -> Option<uuid::Uuid> {
     let alias = args.get("target").filter(|_| verb == "link");
@@ -258,6 +261,20 @@ pub(super) fn stamp_error_class(event: &mut Event, class: crate::audit_error::Au
         if let Value::Object(ref mut payload) = event.payload {
             payload.insert("error_class".into(), Value::from(class.as_str()));
         }
+    }
+}
+
+/// Handler failures may carry a typed policy issuer; gate rows use their own path.
+pub(super) fn stamp_handler_error(event: &mut Event, error: &RuntimeError) {
+    let class = error.audit_error_class();
+    stamp_error_class(event, class);
+    if event.outcome != EventOutcome::Error
+        || class != crate::audit_error::AuditErrorClass::PolicyRefusal
+    {
+        return;
+    }
+    if let (Value::Object(payload), Some(policy)) = (&mut event.payload, policy::evidence(error)) {
+        payload.insert("policy".into(), policy);
     }
 }
 
