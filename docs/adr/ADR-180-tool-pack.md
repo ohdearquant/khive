@@ -327,6 +327,8 @@ Additional acceptance for item 1a and upgrade:
 
 ## Amendment 4 (2026-09-11): a policy row can name what it is about
 
+**Status:** Proposed; not signed, not implemented.
+
 A policy row answers for every call an actor makes to a tool. There is no way to write "this actor
 may push in this repository" without also writing "this actor may push anywhere", because the row
 has nowhere to put the repository. The only place the word scope appears today is on
@@ -339,8 +341,9 @@ answer `ask` for work that was authorized. This amendment adds the missing colum
 asking operators to pick.
 
 1. **`tool_policy` gains a nullable `scope`**, in the same pattern language the row already uses for
-   `actor` and `tool`: `*`, a trailing-`*` prefix, or an exact string. The pack's own `CREATE TABLE`
-   carries it and migration 034 adds it to a database whose table predates this amendment.
+   `actor` and `tool`: `*`, a trailing-`*` prefix, or an exact string. The proposal calls for the
+   column in the pack's own `CREATE TABLE` and a migration for existing databases. Assign the
+   migration number with the implementation.
 
 2. **A row without a scope means exactly what it means today.** It is consulted for every call. That
    is the property that makes this amendment additive: a table with no scope anywhere decides every
@@ -894,6 +897,11 @@ making it binding would change what rows already granted allow. This amendment a
    is `"append"` and whose `fixed_args` hold no file element, because the caller's arguments would then name the
    program. A program of literals only is accepted under `"none"`, where the whole command is fixed.
 
+   A file element path uses `/` to separate nonempty components. Registration refuses a backslash,
+   repeated or trailing separators, absolute paths and components equal to `.` or `..`. Run validation
+   compares the stored path byte for byte with the tree entry, using exact lookup without normalization,
+   case folding or an alternate spelling.
+
 2. **It joins the pinned inputs only on rows that carry it.** When a row has a `program` key, the whole stored object
    joins Amendment 1's policy inputs, serialized by the one canonical function (Amendment 2,
    `khive_types::canonical_json_bytes`). A row without the key keeps its four inputs byte for byte, so no stored grant
@@ -937,9 +945,9 @@ making it binding would change what rows already granted allow. This amendment a
    failed condition named. An `allow` event beside a refused receipt is a valid pair: the policy question and the run's
    admission are separate answers, as ADR-181 Amendment 14 item 7 already states for networked rows.
 
-7. **Amendment 7 is unchanged.** Its by-id entry keeps its signature and predicate. Its pin now covers the program
-   when the row carries one, and its `true` still means only that the grant is live for that pin; it never asserts that
-   a particular run matches. A caller consuming on the strength of a grant validates the run separately.
+7. **The existing by-id check uses a pin that includes the program.** Its signature and predicate
+   stay the same. A result of `true` means the grant is live for that pin. A caller consuming on
+   the strength of a grant validates the run separately.
 
 ### What this does not cover
 
@@ -997,6 +1005,9 @@ control and asserts that no child process was spawned.
    with the caller's `args` in place of the built vector.
 4. File identity. Changed bytes at the pinned path, a missing entry, a symbolic link entry and a symbolic link parent
    are each refused; a matching regular file runs. Control: check the path only, ignoring content ref and mode.
+   Beside a passing canonical path, register the same file with each forbidden spelling from item 1
+   and assert its named refusal. Run against a tree that would match only after path normalization
+   or case folding and assert exact lookup refuses it.
 5. Working directory. The root runs; a subdirectory holding a same-named different script is refused, and so is a
    symbolic link resolving to the root. Rows without `program` keep accepting a valid subdirectory. Control: join the
    requested `cwd` silently.
