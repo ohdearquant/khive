@@ -135,6 +135,23 @@ fields (while retaining `elapsed_ms` and `queue_depth` for compatibility).
 Observation is completed before the oneshot reply wakes the caller, so a
 successful response cannot race ahead of its telemetry sample.
 
+With `KHIVE_WRITER_ATTEMPT_LOG=1`, bounded sends additionally keep
+`admission_wait_micros` and `admission_timeout_micros` on their existing
+`writer_attempt` row. The measured interval starts immediately before the timed
+enqueue future and ends when channel capacity is reserved, before the request is
+published. It includes enqueue setup and capacity wait; it excludes residence in
+the accepted queue, SQLite execution, and reply delivery. The timeout field is the
+actual bound used by that send, including a caller's explicit timeout override.
+On bounded capacity refusal, the existing `queue_saturation` row carries these
+same two fields and the submitting request's `request_id`, when one is scoped.
+Default logging keeps its existing row shape; no additional event stream is added.
+
+These fields are evidence, not a guarantee that every public request is covered.
+Unbounded sends omit both fields. A request can issue multiple writes, and a
+cancelled or lost sink row leaves incomplete evidence. Absence must not be read as
+zero wait or deadline compliance. Existing `queue_wait_micros` still includes
+accepted queue residence and cannot substitute for the admission measurement.
+
 ## `run_writer_task` — drain loop and failure modes
 
 See `crates/khive-db/src/writer_task.rs` — private fn `run_writer_task`.
