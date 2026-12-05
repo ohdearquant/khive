@@ -215,8 +215,10 @@ arguments!(Log {
     repo,
     r#ref,
     limit,
-    path
+    path,
+    body
 });
+arguments!(IsAncestor { repo, base, head });
 
 fn decode<T: DeserializeOwned + Serialize>(
     verb: &str,
@@ -263,6 +265,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.gates" => decode::<Gates>(verb, params),
         "git.status" => decode::<Status>(verb, params),
         "git.log" => decode::<Log>(verb, params),
+        "git.is_ancestor" => decode::<IsAncestor>(verb, params),
         _ => Err(RuntimeError::InvalidInput(format!(
             "git pack does not handle verb {verb:?}"
         ))),

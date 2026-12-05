@@ -834,6 +834,9 @@
       "path": {
         "type": "string",
         "minLength": 1
+      },
+      "body": {
+        "type": "boolean"
       }
     },
     "required": [
@@ -881,6 +884,29 @@
     "required": [
       "project",
       "source_kind"
+    ],
+    "additionalProperties": false
+  },
+  "git.is_ancestor": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "base": {
+        "type": "string",
+        "minLength": 1
+      },
+      "head": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "base",
+      "head"
     ],
     "additionalProperties": false
   }

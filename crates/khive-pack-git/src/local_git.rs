@@ -27,6 +27,9 @@ pub(crate) use fetch::{exact_ref, fetch_haves, fetch_refs, update_fetched_ref, F
 #[path = "local_git_merge.rs"]
 mod merge;
 pub(crate) use merge::{merge_support, merge_trees, MergeOutcome};
+#[path = "local_git_log.rs"]
+mod log;
+pub(crate) use log::{compare_ancestry, log};
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Settings only local invocations carry, passed after `git_env::SHARED_SETTINGS`.
@@ -1894,72 +1897,6 @@ pub(crate) async fn init(program: &Path, repo: &Path, branch: &str) -> Result<St
 async fn resolve_head_branch(program: &Path, repo: &Path) -> Result<String> {
     let bytes = run_async(program, repo, &["symbolic-ref", "--short", "HEAD"], None).await?;
     Ok(String::from_utf8_lossy(&bytes).trim().to_string())
-}
-
-#[derive(Serialize)]
-pub(crate) struct LogEntry {
-    pub sha: String,
-    pub author_name: String,
-    pub author_email: String,
-    pub authored_at: String,
-    pub committed_at: String,
-    pub subject: String,
-}
-
-/// A bounded page of `git log`. Fields are newline-separated inside a NUL-separated record: `%s`
-/// is the subject line and can hold no newline, and neither can an author name or an ISO date, so
-/// the split is unambiguous for every path and message git can store. `--literal-pathspecs` is a
-/// main-command option and so precedes the subcommand; it stops a caller-supplied path from being
-/// read as a glob or a magic pathspec.
-pub(crate) async fn log(
-    program: &Path,
-    repo: &Path,
-    reference: &str,
-    limit: usize,
-    path: Option<&str>,
-) -> Result<Vec<LogEntry>> {
-    let resolved = checked_ref(reference)?;
-    let count = limit.to_string();
-    let mut argv = vec![
-        "--literal-pathspecs",
-        "log",
-        "-z",
-        "--no-color",
-        // Beside `log.showSignature=false` in HARDENING. The config key closes the door for any
-        // caller of this builder; the flag closes it on the one command that reads that key, so
-        // neither a config override nor a future change to the hardening list re-opens it alone.
-        "--no-show-signature",
-        "--format=%H%n%an%n%ae%n%aI%n%cI%n%s",
-        "-n",
-        &count,
-        "--end-of-options",
-        &resolved,
-    ];
-    if let Some(path) = path {
-        argv.push("--");
-        argv.push(path);
-    }
-    let bytes = run_async(program, repo, &argv, None).await?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| LocalGitError::new("git_failed", "git log emitted a non-UTF-8 record"))?;
-    let mut entries = Vec::new();
-    for record in text.split('\0') {
-        if record.is_empty() {
-            continue;
-        }
-        let mut fields = record.splitn(6, '\n');
-        let sha = fields.next().unwrap_or_default().to_string();
-        validate_oid(&sha, "sha")?;
-        entries.push(LogEntry {
-            sha,
-            author_name: fields.next().unwrap_or_default().to_string(),
-            author_email: fields.next().unwrap_or_default().to_string(),
-            authored_at: fields.next().unwrap_or_default().to_string(),
-            committed_at: fields.next().unwrap_or_default().to_string(),
-            subject: fields.next().unwrap_or_default().to_string(),
-        });
-    }
-    Ok(entries)
 }
 
 #[cfg(all(test, unix))]

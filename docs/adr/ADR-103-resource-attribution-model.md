@@ -966,7 +966,7 @@ The cross-pack source census classifies every current public Assertive handler e
 `knowledge.search` / `knowledge.suggest` / `knowledge.compose` (persistent ANN
 consumer/checkpoint maintenance), `git.checkout` / `git.diff` / `git.reconcile` (a durable receipt
 on every dispatch), `tool.check` (a required policy decision receipt), `git.receipts` /
-`git.gates` / `git.status` / `git.log` / `git.pr_state` (each runs that policy check first, so it
+`git.gates` / `git.status` / `git.log` / `git.is_ancestor` / `git.pr_state` (each runs that policy check first, so it
 carries the same receipt write) and `telemetry.channels` / `telemetry.counts` / `telemetry.emit` /
 `telemetry.read` (telemetry answers that must refuse when their audit cannot be recorded) and
 `exec.tree_diff` (it writes the full change list as a blob whenever its reply cuts that list, ADR-181

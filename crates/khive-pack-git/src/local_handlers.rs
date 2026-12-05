@@ -1322,12 +1322,16 @@ impl GitPack {
     ) -> Result<Value, RuntimeError> {
         let params = crate::params::parse("git.log", params)?;
         let invalid = || RuntimeError::InvalidInput("invalid_params".into());
-        validate_keys(&params, &["repo", "ref", "limit", "path"]).map_err(|_| invalid())?;
+        validate_keys(&params, &["repo", "ref", "limit", "path", "body"]).map_err(|_| invalid())?;
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let reference = optional(&params, "ref")
             .map_err(|_| invalid())?
             .unwrap_or("HEAD");
         let path = optional(&params, "path").map_err(|_| invalid())?;
+        let body = match params.get("body") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(invalid)?,
+        };
         let limit = match params.get("limit") {
             None => 100,
             Some(value) => value
@@ -1342,18 +1346,55 @@ impl GitPack {
             reference,
             limit,
             path,
+            body,
         )
         .await
         .map_err(read_refusal)?;
         let truncated = commits.len() == limit;
         let commits = serde_json::to_value(&commits)
             .map_err(|_| RuntimeError::Internal("log entries did not serialize".into()))?;
-        Ok(json!({
+        let mut reply = json!({
             "repo": canonical.display().to_string(),
             "gate": {"decision":"allow", "source":"git_write.allowed", "id": index},
             "ref": reference,
             "commits": commits,
             "truncated": truncated,
+        });
+        if body {
+            reply["trust"] = json!("untrusted");
+        }
+        Ok(reply)
+    }
+
+    pub(crate) async fn handle_is_ancestor(
+        &self,
+        token: &NamespaceToken,
+        registry: &VerbRegistry,
+        params: Value,
+    ) -> Result<Value, RuntimeError> {
+        let params = crate::params::parse("git.is_ancestor", params)?;
+        let invalid = || RuntimeError::InvalidInput("invalid_params".into());
+        validate_keys(&params, &["repo", "base", "head"]).map_err(|_| invalid())?;
+        let repo = required(&params, "repo").map_err(|_| invalid())?;
+        let base = required(&params, "base").map_err(|_| invalid())?;
+        let head = required(&params, "head").map_err(|_| invalid())?;
+        let (canonical, index) = self
+            .read_gate(token, registry, "git.is_ancestor", repo)
+            .await?;
+        let (base, head, is_ancestor) = local_git::compare_ancestry(
+            self.runtime().config().git_write.git_program(),
+            &canonical,
+            base,
+            head,
+        )
+        .await
+        .map_err(read_refusal)?;
+        Ok(json!({
+            "repo": canonical.display().to_string(),
+            "gate": {"decision":"allow", "source":"git_write.allowed", "id":index},
+            "base": base,
+            "head": head,
+            "is_ancestor": is_ancestor,
         }))
     }
 

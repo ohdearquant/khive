@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `git.log` returns ordered parent ids and optional complete commit bodies, preserving Unicode,
+  newlines and NUL characters and marking replies with bodies as untrusted. `git.is_ancestor`
+  compares two resolved commits under the repository
+  read allowlist and its own policy, with explicit refusals for missing objects and process failures
+  (#7005).
 - The audit row of a successful `update` carries `resource.record = {kind, text_bytes}`: the kind of the record updated and the UTF-8 byte length of its name, content and description after the update. It carries no id and no text, sits beside `resource.units` rather than inside it, and leaves the response's `usage` unchanged. A failed or refused update's row has no `resource.record`.
 - `forms.add_item` keeps the complete validated field proposal as passive `proposed_field`
   evidence in its reply, item views and exports. Explicit binding/splitting preserves the original

@@ -72,7 +72,7 @@ pub(crate) static GIT_ENTITY_TYPES: [EntityTypeDef; 1] = [EntityTypeDef {
 /// still `Commissive` — the speaker commits a persistent change, exactly the
 /// same illocutionary force as `create`/`link`, just against a different
 /// substrate (a git repo instead of khive's own storage).
-pub(crate) static GIT_HANDLERS: [HandlerDef; 28] = [
+pub(crate) static GIT_HANDLERS: [HandlerDef; 29] = [
     crate::local_vocab::INIT,
     crate::local_vocab::CHECKOUT,
     crate::local_vocab::DIFF,
@@ -81,6 +81,7 @@ pub(crate) static GIT_HANDLERS: [HandlerDef; 28] = [
     crate::local_vocab::RECONCILE,
     crate::local_vocab::STATUS,
     crate::local_vocab::LOG,
+    crate::local_vocab::IS_ANCESTOR,
     HandlerDef {
         name: "git.ingest_cursor",
         description: "Read the stored ingest cursor and checkpoint for a project and source kind in one snapshot. Values are exact opaque strings, not a completion receipt or a guarantee of resumability; oversized values are explicitly omitted. No ingest, remote access, or cursor writes.",

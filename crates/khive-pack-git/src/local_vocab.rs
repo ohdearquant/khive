@@ -141,7 +141,7 @@ pub(crate) const STATUS: HandlerDef = HandlerDef {
 };
 pub(crate) const LOG: HandlerDef = HandlerDef {
     name: "git.log",
-    description: "Read a bounded page of commit history from one resolved ref, newest first, with decoration and color disabled and pathspecs taken literally. Returns sha, author name and email, authored_at, committed_at and subject per commit. Takes no credential and writes no receipt.",
+    description: "Read a bounded page of commit history from one resolved ref, newest first, with decoration and color disabled and pathspecs taken literally. Returns sha, author name and email, authored_at, committed_at, subject and ordered parent ids per commit. body=true also returns the complete message after its subject and separating blank lines, preserving newlines and valid NUL characters; body defaults to false. Invalid UTF-8 or malformed records refuse git_failed and output beyond 64 MiB refuses output_limit. With body=true the reply also carries trust=untrusted; the marker is absent otherwise and body text is never cleaned. Takes no credential and writes no operation receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
     params: &[
@@ -149,6 +149,19 @@ pub(crate) const LOG: HandlerDef = HandlerDef {
         param("ref", false, "Commit SHA or ref resolved exactly once; default HEAD."),
         ParamDef { name: "limit", param_type: "integer", required: false, description: "Commits returned, 1 through 500; default 100.", resolution_mode: IdResolutionMode::NotApplicable },
         param("path", false, "Optional literal path filter; never interpreted as a glob or magic pathspec."),
+        ParamDef { name: "body", param_type: "boolean", required: false, description: "Include each complete commit body; default false. Null and non-booleans refuse.", resolution_mode: IdResolutionMode::NotApplicable },
+    ],
+};
+
+pub(crate) const IS_ANCESTOR: HandlerDef = HandlerDef {
+    name: "git.is_ancestor",
+    description: "Read whether base is an ancestor of head, resolving each selector once to a commit after the repository read allowlist and this verb's tool.check policy allow it. Returns repo, gate, resolved base and head ids, and is_ancestor. Equal commits give true; unrelated commits give false. Missing or non-commit objects and process failures refuse, never false. Takes no credential, writes no operation receipt and changes no object, ref, index or worktree.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Assertive,
+    params: &[
+        REPO,
+        param("base", true, "Non-empty commit selector, resolved once with the checkout commit resolver."),
+        param("head", true, "Non-empty commit selector, resolved once with the checkout commit resolver."),
     ],
 };
 
