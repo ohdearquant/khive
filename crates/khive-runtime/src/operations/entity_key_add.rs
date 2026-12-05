@@ -36,6 +36,7 @@ pub enum EntityKeyAdd {
 
 fn assertion_plan(target_id: Uuid, statement: SqlStatement) -> AtomicOpPlan {
     AtomicOpPlan::Update(Box::new(UpdatePlan {
+        note_finalization: None,
         target_id,
         statements: vec![PlanStatement {
             statement,
@@ -83,6 +84,7 @@ pub fn entity_key_add_plans(
         label: Some(ENTITY_KEY_ADD_LIVE_LABEL.into()),
     };
     let claim = AtomicOpPlan::Update(Box::new(UpdatePlan {
+        note_finalization: None,
         target_id: entity_id,
         statements: vec![PlanStatement {
             statement: entity_key_claim_statement(namespace, kind, key, entity_id, at),

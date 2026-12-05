@@ -160,6 +160,7 @@ pub(crate) fn unchanged_entity_assertion_plan(row: &Entity, label: &str) -> Atom
         label: Some(label.into()),
     };
     AtomicOpPlan::Update(Box::new(UpdatePlan {
+        note_finalization: None,
         target_id: row.id,
         statements: vec![PlanStatement {
             statement: assertion,
@@ -289,6 +290,7 @@ pub(super) fn materialize(
         .map_err(|error| failure(error.to_string()))?,
     );
     Ok(AtomicOpPlan::Update(Box::new(UpdatePlan {
+        note_finalization: None,
         target_id: id,
         statements,
         // Aliases are part of the entity's text and vector bodies.

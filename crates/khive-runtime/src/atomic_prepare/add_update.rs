@@ -374,6 +374,7 @@ pub(crate) async fn prepare_add_note_record(
     Ok((
         note.clone(),
         AtomicOpPlan::AddNote(Box::new(AddNotePlan {
+            note_finalization: None,
             note_guard: None,
             note_id: note.id,
             statements,
@@ -1159,6 +1160,7 @@ async fn prepare_update_entity_record_with_version_and_type(
         PostCommitEffect::None
     };
     let plan = AtomicOpPlan::Update(Box::new(UpdatePlan {
+        note_finalization: None,
         graph_effects: Vec::new(),
         note_vector_purge: None,
         note_embedding_inheritance: None,

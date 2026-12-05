@@ -36,13 +36,13 @@ suspending work.
 
 This module honors that invariant structurally, not by convention: every statement the
 commit-pass closure drives comes from `AtomicOpPlan::plan_statements` (private — the runner's own
-internal flattening step), or the runtime-owned entity finalizer's phased statement list. Both
-contain plain parameterized
+internal flattening step), or runtime-owned finalizer statements. Note finalization retains the existing guarded plan and
+appends its audit only after all required companion statements. These contain plain parameterized
 SQL, the same shape ADR-099 D1's prepare pass produces for the v1 DML-only admissible verb set
 (ADR-099 D3). There is no code path in this module that can hand `atomic_unit` an embedding call
 or any other suspending future.
 
-The entity finalizer's success observation happens after the outer commit acknowledgement.
+Entity and note finalizers' success observation happens after the outer commit acknowledgement.
 After a confirmed rollback, its failure audit runs in a fresh atomic unit. Neither that audit
 nor its independent diagnostic sink can turn an unknown commit acknowledgement into rollback
 evidence. Cloning a finalization plan creates independent failure state for the new invocation.

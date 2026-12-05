@@ -361,7 +361,13 @@ pub async fn create_notes_atomic_with_extra_statements(
     extra_statements: Vec<khive_storage::SqlStatement>,
 ) -> RuntimeResult<(Vec<Note>, crate::retrieval::EmbeddingTruncationReport)> {
     validate_note_attachments(runtime, attachments)?;
-    let mut prepared = prepare_atomic_notes(runtime, specs, AtomicNoteOptions::default()).await?;
+    let mut prepared = prepare_atomic_notes_admitted(
+        runtime,
+        specs,
+        AtomicNoteOptions::default(),
+        crate::secret_gate_finalizer::note_admission::NoteEntryPoint::AtomicMessage,
+    )
+    .await?;
     append_note_attachments(&mut prepared, attachments)?;
     append_extra_statements(&mut prepared, extra_statements)?;
     match crate::atomic_runner::run_atomic_unit_with_note_versions(
@@ -504,6 +510,46 @@ pub(crate) async fn prepare_atomic_note_requests(
     runtime: &KhiveRuntime,
     requests: Vec<AtomicNoteRequest<'_>>,
 ) -> RuntimeResult<PreparedAtomicNotes> {
+    prepare_atomic_note_requests_with_admission(runtime, requests, None).await
+}
+
+pub(crate) async fn prepare_atomic_notes_admitted(
+    runtime: &KhiveRuntime,
+    specs: Vec<AtomicNoteSpec<'_>>,
+    options: AtomicNoteOptions<'_>,
+    entry: crate::secret_gate_finalizer::note_admission::NoteEntryPoint,
+) -> RuntimeResult<PreparedAtomicNotes> {
+    let contexts = specs
+        .iter()
+        .enumerate()
+        .map(|(index, spec)| {
+            crate::secret_gate_finalizer::note_admission::NoteAdmissionContext::capture(
+                spec.token.namespace().as_str(),
+                entry,
+                &format!("note[{index}]"),
+            )
+        })
+        .collect();
+    prepare_atomic_note_requests_with_admission(
+        runtime,
+        specs
+            .into_iter()
+            .map(|spec| AtomicNoteRequest { spec, options })
+            .collect(),
+        Some(contexts),
+    )
+    .await
+}
+
+pub(crate) async fn prepare_atomic_note_requests_with_admission(
+    runtime: &KhiveRuntime,
+    requests: Vec<AtomicNoteRequest<'_>>,
+    contexts: Option<Vec<crate::secret_gate_finalizer::note_admission::NoteAdmissionContext>>,
+) -> RuntimeResult<PreparedAtomicNotes> {
+    assert!(contexts
+        .as_ref()
+        .is_none_or(|contexts| contexts.len() == requests.len()));
+    let mut finalizers = Vec::with_capacity(requests.len());
     let mut embed_model_names = Vec::new();
     let mut note_models = Vec::with_capacity(requests.len());
     for request in &requests {
@@ -552,16 +598,6 @@ pub(crate) async fn prepare_atomic_note_requests(
             runtime.derive_note_write_properties(spec.kind, spec.token, spec.properties.clone())?
         };
         crate::secret_gate::reject_reserved_secret_gate_property(properties.as_ref())?;
-        crate::secret_gate::check_note_fields_at(
-            spec.content,
-            spec.name,
-            properties.as_ref(),
-            &record,
-        )?;
-        if let Some(key) = options.key {
-            crate::secret_gate::check_at(key, &record, "key")?;
-        }
-
         let ns = spec.token.namespace().as_str();
         let mut note = Note::new(ns, spec.kind, spec.content);
         note.key = options.key.map(str::to_owned);
@@ -580,6 +616,28 @@ pub(crate) async fn prepare_atomic_note_requests(
         if let Some(p) = properties {
             note = note.with_properties(p);
         }
+        // Construction above only copies the already-derived fields. Scan
+        // that complete candidate once, before key validation and all I/O.
+        // Empty production snapshots retain the original refusal order.
+        let (note, finalizer) = if let Some(contexts) = &contexts {
+            contexts[index].clone().admit(spec.token, note)?
+        } else {
+            crate::secret_gate::check_note_fields_at(
+                &note.content,
+                note.name.as_deref(),
+                note.properties.as_ref(),
+                &record,
+            )?;
+            (note, None)
+        };
+        if let Some(key) = options.key {
+            crate::secret_gate::check_at(key, &record, "key")?;
+        }
+        finalizers.push(
+            finalizer
+                .map(|prepared| prepared.into_finalization())
+                .transpose()?,
+        );
         notes.push(note);
     }
 
@@ -886,6 +944,7 @@ pub(crate) async fn prepare_atomic_note_requests(
         }
 
         plans.push(AtomicOpPlan::AddNote(Box::new(AddNotePlan {
+            note_finalization: finalizers[note_idx].take(),
             note_guard: Some(crate::note_write::NoteWriteGuard {
                 namespace: requests[note_idx].spec.token.namespace().as_str().into(),
                 target_id: note.id,

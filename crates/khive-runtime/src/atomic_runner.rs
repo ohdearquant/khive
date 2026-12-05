@@ -446,6 +446,27 @@ pub(crate) async fn apply_plan_preserving_storage(
     plan: &AtomicOpPlan,
     capture_note_versions: bool,
 ) -> Result<AppliedPlan, PlanExecutionFailure> {
+    let finalizer = crate::secret_gate_finalizer::note_transaction::for_plan(plan);
+    let result = apply_plan_inner(writer, plan, capture_note_versions).await;
+    match result {
+        Ok(applied) => {
+            if let Some(finalizer) = finalizer {
+                finalizer.write_success(writer).await?;
+            }
+            Ok(applied)
+        }
+        Err(failure) => Err(match finalizer {
+            Some(finalizer) => finalizer.execution_failed(failure),
+            None => failure,
+        }),
+    }
+}
+
+async fn apply_plan_inner(
+    writer: &mut dyn SqlWriter,
+    plan: &AtomicOpPlan,
+    capture_note_versions: bool,
+) -> Result<AppliedPlan, PlanExecutionFailure> {
     if matches!(plan, AtomicOpPlan::Canonical(_)) {
         return Err(AtomicOpFailure::SqlError {
             statement_label: Some("canonical-materialize".into()),
@@ -536,6 +557,10 @@ pub(crate) async fn apply_plan_preserving_storage(
             }
         }
     }
+    let finalizer = crate::secret_gate_finalizer::note_transaction::for_plan(plan);
+    if let Some(finalizer) = finalizer {
+        finalizer.before_record()?;
+    }
     for (index, (stmt, read_assertion)) in plan.plan_statements().into_iter().enumerate() {
         let label = stmt.statement.label.clone();
         #[cfg(any(test, feature = "fault-injection"))]
@@ -571,6 +596,11 @@ pub(crate) async fn apply_plan_preserving_storage(
         })?;
         if let Some(guard) = stmt.guard {
             if !guard.holds_for(affected) {
+                if index == 0 {
+                    if let Some(finalizer) = finalizer {
+                        finalizer.contention();
+                    }
+                }
                 if let Some(note_guard) = note_guard.filter(|_| index == 0) {
                     if let Some(conflict) =
                         note_guard.classify_refusal(writer).await.map_err(|error| {
@@ -589,6 +619,11 @@ pub(crate) async fn apply_plan_preserving_storage(
                     observed: affected,
                 }
                 .into());
+            }
+        }
+        if index == 0 {
+            if let Some(finalizer) = finalizer {
+                finalizer.after_record()?;
             }
         }
     }
@@ -684,6 +719,14 @@ pub(crate) async fn run_atomic_unit_with_note_versions(
             _ => None,
         })
         .collect();
+    let note_finalizers: Vec<_> = plans
+        .iter()
+        .enumerate()
+        .filter_map(|(index, plan)| {
+            crate::secret_gate_finalizer::note_transaction::for_plan(plan)
+                .map(|finalizer| (index, finalizer.for_settlement()))
+        })
+        .collect();
     let op: PreparedAtomicOp<Vec<i64>, (usize, AtomicOpFailure)> = Box::new(move |writer| {
         Box::pin(async move {
             let mut post_commit = Vec::new();
@@ -738,11 +781,21 @@ pub(crate) async fn run_atomic_unit_with_note_versions(
             for (_, plan) in finalizers {
                 plan.finish_commit();
             }
+            for (_, plan) in note_finalizers {
+                plan.finish_commit();
+            }
             Ok((AtomicRunOutcome::Committed { post_commit }, value))
         }
         Ok(PreparedAtomicOutcome::RolledBack((failed_op_index, failure))) => {
             let mut native_source = None;
             for (index, plan) in finalizers {
+                if index <= failed_op_index {
+                    if let Some(source) = plan.finish_rollback(access).await {
+                        native_source = Some(source);
+                    }
+                }
+            }
+            for (index, plan) in note_finalizers {
                 if index <= failed_op_index {
                     if let Some(source) = plan.finish_rollback(access).await {
                         native_source = Some(source);
@@ -775,6 +828,9 @@ pub(crate) async fn run_atomic_unit_with_note_versions(
                 }
             ) {
                 for (_, plan) in finalizers {
+                    let _ = plan.finish_rollback(access).await;
+                }
+                for (_, plan) in note_finalizers {
                     let _ = plan.finish_rollback(access).await;
                 }
             }
