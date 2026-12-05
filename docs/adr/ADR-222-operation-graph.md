@@ -1351,13 +1351,13 @@ are then absent. `inferred_from` is absent for a recorded basis and present only
 basis. The top-level `acts: {recorded, inferred}` counts asked done units on each basis, in
 A3.5's scope; it does not count records or units a rule does not ask. Existing `not_asked` and
 void-history rows keep their shape and meaning. A step's existing void rows also carry its
-declared `via`, with the same bound-identity omission. When an inferred unit's source act becomes
-void, no void-history row is synthesized for the unit, and the unit is read again from the rest
-of the history: it is inferred from the next eligible applying, non-void act in the same order
-when there is one, and otherwise it has no `basis` and is owed again (A3.3). A unit whose own
-act becomes void is read again the same way: its next applying, non-void act of its own makes it
-`recorded`, else it is inferred from the next eligible act as above, and otherwise it has no
-`basis` and is owed again (A3.3); the void act keeps its own void-history row.
+declared `via`, with the same bound-identity omission. When the act that makes a unit done
+becomes void, whether its own act or an inferred unit's source act, the unit is read again by
+the rules above over the remaining applying, non-void acts in the whole order, wherever the void
+act stood in it: its first own act makes it `recorded`; else the first act eligible under A3.3
+and A3.5 makes it `inferred`, even when that act comes before the void act; otherwise it has no
+`basis` and is owed again (A3.3). No void-history row is synthesized for an inferred unit; a
+void act of the unit's own keeps its own void-history row.
 
 ### A3.6 Recording an act by act type
 
