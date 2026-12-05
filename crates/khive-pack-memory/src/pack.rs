@@ -405,6 +405,13 @@ static MEMORY_HANDLERS: [HandlerDef; 11] = [
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
+                name: "exclude_ids",
+                param_type: "array",
+                required: false,
+                description: "Exclude full memory UUIDs before fusion, ranking and limit. Prefixes and names are refused; IDs are not resolved or looked up. Empty or omitted means no exclusions. Candidate windows widen for excluded hits within the existing round, candidate and deadline bounds.",
+                resolution_mode: IdResolutionMode::NotApplicable,
+            },
+            ParamDef {
                 name: "prefer_tags",
                 param_type: "array",
                 required: false,
