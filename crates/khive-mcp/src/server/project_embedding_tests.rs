@@ -158,9 +158,7 @@ async fn shared_project_models_preserve_vector_isolation_and_disabled_lexical_di
         khive_runtime::NamedVectorIdentity::new("project_cache_probe", "project-probe", 4).unwrap();
     let mut named = Vec::new();
     for (runtime, id) in runtimes.iter().zip(&ids) {
-        let token = runtime
-            .authorize(Namespace::parse("test").unwrap())
-            .unwrap();
+        let token = runtime.authorize(Namespace::local()).unwrap();
         let vectors = runtime
             .vectors_for_named_identity(&token, &identity)
             .await
@@ -169,7 +167,7 @@ async fn shared_project_models_preserve_vector_isolation_and_disabled_lexical_di
             .insert(
                 *id,
                 khive_types::SubstrateKind::Entity,
-                "test",
+                "local",
                 "probe",
                 vec![vec![1.0; 4]],
             )
@@ -178,9 +176,11 @@ async fn shared_project_models_preserve_vector_isolation_and_disabled_lexical_di
         named.push(vectors);
     }
     for (index, runtime) in runtimes.iter().enumerate() {
-        let token = runtime
-            .authorize(Namespace::parse("test").unwrap())
-            .unwrap();
+        let token = runtime.authorize(Namespace::local()).unwrap();
+        // Default public dispatch writes to local; the fixture's configured
+        // test namespace is gate context, not the record's storage partition.
+        let stored = runtime.get_entity(&token, ids[index]).await.unwrap();
+        assert_eq!(stored.namespace, "local");
         let vectors = runtime.vectors_for_model(&token, PROJECT_MODEL).unwrap();
         let hits = vectors
             .score_candidates(
