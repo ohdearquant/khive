@@ -49,13 +49,13 @@ pub(crate) static FORMS_HANDLERS: [HandlerDef; 12] = [
     },
     HandlerDef {
         name: "forms.add_item",
-        description: "Add one printed item to a loaded form and say which field it means. With same_as the item means that field and its label becomes an alias of it. With field, a live field already named or aliased by the proposed name comes back as status match, so the caller decides same (forms.same) or different (forms.split); when no field has that name, the up to three nearest fields of the same value type come back as status no_match, sharing a word or not, and the proposed field is created only when no field of that type exists (status new_field). In match and no_match the item is added without a field.",
+        description: "Add one printed item to a loaded form and say which field it means. With same_as the item means that field and its label becomes an alias of it. With field, a live field already named or aliased by the proposed name comes back as status match, so the caller decides same (forms.same) or different (forms.split); when no field has that name, the up to three nearest fields of the same value type come back as status no_match, sharing a word or not, and the proposed field is created only when no field of that type exists (status new_field). In match and no_match the item is added without a field. Every field proposal is retained as proposed_field in the reply and item views, before alias filtering, and survives explicit same or split decisions as historical evidence.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
             param("form", "string", true, "The form: its id, its form_id, or form_id@revision."),
             param("item", "object", true, "The printed item: {label, page, order, item_kind, filled_by, about?, known_to?, state?, repeats?, necessity?, group?, selects?, section?, widget?}, checked against the subjects its form declares as in forms.load."),
-            param("field", "object", false, "The proposed field: {name, definition, value_type, aliases?, values?}."),
+            param("field", "object", false, "The proposed field: {name, definition, value_type, aliases?, values?, exclusive?, comparison?}; its complete validated proposal is retained on the item."),
             param("same_as", "string", false, "The id or name of the field this item means."),
         ],
     },

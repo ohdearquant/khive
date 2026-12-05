@@ -28,6 +28,16 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 
 ## Types and edges
 
+When `forms.add_item` receives `field`, the reply and item detail keep the complete validated
+proposal as `proposed_field`: name, definition, value type, aliases, choice values and their
+definitions, exclusive (default false), and comparison when supplied. Empty lists are kept as
+`[]`. This is historical evidence captured before alias conflicts are filtered; it survives
+`forms.same` and `forms.split` even when the item is bound to a different field. An unresolved
+proposal claims no field name or alias and does not create or bind a field implicitly. Requests
+using `same_as` and historical items without a proposal omit the property. Export/replay preserve
+it without UUID remapping and retain the `khive.forms/1` format for this passive extension;
+malformed proposal metadata refuses replay before any write.
+
 All ten types are `concept` entities: `form_issuer`, `document_type`, `form`, `form_section`, `form_item`, `field`, `field_value`, `form_rule`, `form_subject` and `form_term`. The pack adds typed endpoint rules for `contains`, `variant_of`, `links_to`, `competes_with`, `composed_with`, `precedes`, `depends_on` and `enables` between them; `depends_on`, `precedes` and `links_to` between concepts are open only for these pairs.
 
 A document may relate its form to other forms (`relations`: a relation and a form id, with an optional revision). A relation to a form that is loaded is written as an edge. One to a form not loaded yet is kept on the form as `relations_pending`, which `forms.neighbourhood` shows, and is written when that form loads; the load that writes it counts it as `relations_completed`. A pending relation that names no revision is written by the first revision of that form loaded, and later revisions leave it alone. A symmetric relation that both documents state is written once. A relation to the form itself, or to a form id that has several loaded revisions with none named, is not kept and comes back as a warning.

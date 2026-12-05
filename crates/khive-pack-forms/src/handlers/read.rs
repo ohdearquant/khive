@@ -61,13 +61,19 @@ fn source(node: &Entity) -> Value {
 }
 
 fn node_view(graph: &Graph, node: &Entity) -> Value {
-    json!({
+    let mut view = json!({
         "id": node.id.to_string(),
         "type": type_of(node),
         "name": node.name,
         "key": graph.key(node.id),
         "source": source(node),
-    })
+    });
+    if type_of(node) == FORM_ITEM {
+        if let Some(proposal) = prop(node, "proposed_field") {
+            view["proposed_field"] = proposal.clone();
+        }
+    }
+    view
 }
 
 fn item_view(graph: &Graph, item: &Entity) -> Value {
@@ -103,6 +109,7 @@ fn item_view(graph: &Graph, item: &Entity) -> Value {
         "necessity",
         "group",
         "selects",
+        "proposed_field",
     ] {
         if let Some(value) = prop(item, key) {
             view[key] = value.clone();

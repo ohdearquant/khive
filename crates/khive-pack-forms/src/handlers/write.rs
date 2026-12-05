@@ -17,6 +17,8 @@ use super::params::{self, Args};
 use super::views::{field_reply, nearest};
 use super::Ctx;
 
+#[path = "write_proposed_field.rs"]
+mod proposed;
 #[path = "write_sections.rs"]
 mod sections;
 use crate::store::{
@@ -2380,6 +2382,7 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
         refuse_known_as(&proposed)?;
         refuse_narrows(&proposed)?;
         refuse_roles(&proposed)?;
+        properties.insert("proposed_field".to_owned(), proposed::capture(&proposed));
         let owners = graph.owners(&proposed.name, None);
         if !owners.is_empty() {
             properties.insert("matched_field_wording".to_owned(), json!(proposed.name));
@@ -2424,6 +2427,7 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
         reply["field"] = json!({"id": field.id.to_string(), "name": field.name});
         reply["alias_added"] = json!(added);
     } else if let Some((mut proposed, owners)) = proposed_field {
+        reply["proposed_field"] = proposed::capture(&proposed);
         if !owners.is_empty() {
             reply["status"] = json!("match");
             reply["proposed"] = json!(proposed.name);
@@ -2827,6 +2831,7 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
         let mut properties = params::object(node, "properties")?
             .cloned()
             .unwrap_or_default();
+        proposed::validate_replay(&entity_type, &properties)?;
         if entity_type == FORM {
             if let Some(pending) = properties.get("relations_pending") {
                 check_replay_pending(key.trim(), pending)?;
