@@ -231,7 +231,8 @@ async fn repair_duplicate_quarantine(
         } else {
             None
         };
-    let store = runtime.core().attachments()?;
+    let core = runtime.core();
+    let store = core.attachments()?;
     match store
         .get_attachment(duplicate.id, "quarantine-original")
         .await?
@@ -248,7 +249,7 @@ async fn repair_duplicate_quarantine(
         None => {
             // Retry/backfill an older metadata-only quarantine.
             // A failed owner write keeps the channel cursor stalled.
-            let blob = runtime.blob_store().ok_or_else(|| {
+            let blob = core.blob_store().ok_or_else(|| {
                 RuntimeError::Unconfigured(
                     "ingest: quarantine replay requires a BlobStore".to_string(),
                 )
@@ -808,7 +809,7 @@ pub(crate) async fn handle_ingest(
         }
     }
 
-    // A secondary without a BlobStore still records quarantine without owning the original.
+    // A secondary without a canonical BlobStore records quarantine without the original.
     let quarantine_attachment = if is_quarantined
         && quarantine_attachment.is_some()
         && runtime.backend_id().as_str() != khive_runtime::BackendId::MAIN
@@ -822,6 +823,9 @@ pub(crate) async fn handle_ingest(
                 json!("secondary-backend"),
             );
         }
+        // The adapter described a successful upload, but this store cannot own it.
+        // Keep the notification consistent with the final retention metadata.
+        p.content = "Inbound channel message quarantined. Its original bytes were not stored (secondary-backend); the external id names it at the source.".into();
         None
     } else {
         quarantine_attachment

@@ -24,8 +24,8 @@ use super::validation::{parse_supplied_timestamp, validate_actor_label};
 
 /// Reasons a record may be written without its original (ADR-056, 2026-10-14
 /// and 2026-10-15 amendments). The heartbeat's `original_not_retained_reason`
-/// accepts exactly these tokens, including historical `secondary-backend`
-/// reports from before canonical-main ownership supported routed quarantine.
+/// accepts exactly these tokens. `secondary-backend` still reports a secondary
+/// runtime without a canonical BlobStore, as well as historical routed records.
 const ORIGINAL_NOT_RETAINED_REASONS: [&str; 8] = [
     "retention-limit",
     "original-unavailable",
