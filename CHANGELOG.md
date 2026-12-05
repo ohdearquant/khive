@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `git.diff(inline=true)` adds a cleaned diff preview of at most 16 KiB, with complete byte
+  counts and alteration/truncation flags, beside its unchanged full diff blob (#7004).
+- Git can open an issue with verified identity, an exact response check and a durable receipt, without retrying an uncertain result (#7060).
 - The audit row of a successful `update` carries `resource.record = {kind, text_bytes}`: the kind of the record updated and the UTF-8 byte length of its name, content and description after the update. It carries no id and no text, sits beside `resource.units` rather than inside it, and leaves the response's `usage` unchanged. A failed or refused update's row has no `resource.record`.
 - `forms.add_item` keeps the complete validated field proposal as passive `proposed_field`
   evidence in its reply, item views and exports. Explicit binding/splitting preserves the original
@@ -52,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any operation definition, as a typed open and a typed import already were in the namespace holding
   their type. Before, an operation with no type could be opened or imported there. The
   `operation.export_records` description now states the rule the refusal enforces.
+- `operation.open` and `operation.import_records` of a typed operation are refused with
+  `instance_in_type_namespace` and write nothing when the namespace written publishes any
+  operation definition, as an operation with no type already was. Before, a namespace that
+  published one type could open or import an operation of a type published in another namespace
+  (#7289).
 - Forms writes (`forms.load`, `forms.add_item`, `forms.same`, `forms.split`, `forms.replay`)
   decide what is already there from the namespace they write. A request that also reads another
   namespace holding the same form revision now loads the form into its own namespace, where it
@@ -60,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `forms.same` with `new_field` now logs its decision on the new field, as its description says
   and as binding to an existing field already did. Before, it wrote no decision note, so the
   export's `log` had no entry for it.
+- A registered project is served even when its store cannot be given its own `project` entity at
+  boot; the failure is logged. Two live `project` entities whose names match the project's,
+  ignoring case, are now seen and refused with both ids and names. Before, the lookup saw one of
+  them and used it silently (#7309).
 
 ## [0.26.0] - 2026-12-04
 

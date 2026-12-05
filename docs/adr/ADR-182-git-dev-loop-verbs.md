@@ -2304,3 +2304,542 @@ the filtered runs turns 181 red; filtering before counting turns 181 and 183 red
 `tail` for zero instead of leaving it out turns 179 red; keeping the old thousand-entry default
 turns 173 red; refusing exact whole-number floats turns 173 and 179 red; accepting a non-integral
 number turns 175 and 180 red.
+
+## Amendment 32 (2026-12-04): the Git tree a checkout or commit names
+
+**Status**: Accepted 2026-12-04 (#7007). The ADR's Accepted status and every amendment above stand unchanged.
+
+`git.checkout` and both forms of `git.commit` add `git_tree` to a successful reply. It is the
+40-character lowercase hexadecimal Git object id of the root tree of the commit the reply names:
+`commit` for a checkout and `sha` for a commit. The existing `tree` field still names a khive tree
+manifest, and the two are not interchangeable. `git.merge` already returns `git_tree` with this
+meaning (Amendment 27), so the name is the one in use.
+
+For a checkout with `paths` (Amendment 24), `git_tree` names the complete root tree of the returned
+commit. The manifest holds only the named entries, and the reply does not claim the manifest has
+the content of the complete tree.
+
+The value comes from the commit the call already captured or created. The call never resolves
+`HEAD` again to find it. The same field joins the receipt's result and any audit result that
+records that result. A stored receipt from before this amendment stays readable: a checkout that
+reuses one derives the tree from the receipt's captured commit, does not require the field, and
+does not rewrite the receipt.
+
+There is no new input, verb, credential lookup, ref change, index change or worktree change. The
+repository and tool-policy checks, the result bounds and the refusals of the existing verbs stand.
+
+### Acceptance
+
+184. A fresh, a reused and a path-selected checkout each return the root tree of their returned
+     `commit`. The path-selected checkout's manifest holds only the named entries, and its
+     `git_tree` equals the complete checkout's.
+185. A one-parent and a two-parent tree commit, and the path-based commit form, return the root
+     tree of the returned `sha`, and the stored result holds the same value.
+186. Executable files, symlinks and an empty tree give Git's own tree id. A change to a file's
+     content changes it; a change to only the commit message or author does not.
+187. A stored checkout receipt with no `git_tree` can still be reused. Moving `HEAD` after the
+     checkout captured its commit changes neither returned id. The ref, the index and the worktree
+     are unchanged by reading the new field.
+
+## Amendment 33 (2026-12-04): a failed fetch names its transport class
+
+**Status**: Accepted 2026-12-04 (#7008). The ADR's Accepted status and every amendment above stand unchanged.
+It is independent of Amendment 32 and returns no transport output.
+
+### A33.1 The class and where it is recorded
+
+`git.fetch` (Amendment 16) keeps its inputs and its `remote_unavailable` refusal. When the transfer
+fails for a transport reason, the error detail also names `transport_class=<class>`, and
+`http_status=<n>` when an HTTP status was observed, beside its receipt id, and the receipt result
+adds a `transport` object:
+
+```json
+{ "transport": { "class": "http", "http_status": 503 } }
+```
+
+The class is one of `dns`, `connect`, `tls`, `http`, `auth`, `timeout`, `spawn`, `io` or
+`unclassified`: failure to resolve the destination, to connect to it, to complete TLS, to get an
+acceptable HTTP response, to authenticate, to finish within the existing timeout, to start the
+child process, to perform local transfer I/O, or to classify the evidence there is. The issue's own
+list (dns, connect, tls, http status, auth) is a subset of this set. A nonzero exit alone
+establishes none of the first five classes.
+
+`http_status` is present whenever the transport observed an HTTP status from 400 through 599,
+whatever the class: a number, in the receipt's `transport` object and in the error's detail beside
+`transport_class`, with no reason phrase, body or header. An observed 401 is class `auth` with
+`http_status` 401, so a caller can tell it from a 403. A 403 is `http` with `http_status` 403,
+unless the evidence also establishes an authentication failure, when it is `auth` with 403; a
+generic permission refusal does not say which permission the credential lacks.
+
+A timeout, a failed spawn and a local I/O failure are classed by the outcome itself, not by
+reading text. For a nonzero child exit the classifier reads the existing bounded stderr. Evidence
+that names no class, or names more than one, is `unclassified`. The class reports the transfer
+that failed, not that the remote or the credential is unusable in general.
+
+The `remote_ref_absent` and `objects_refused` refusals keep their reasons and carry no
+`transport`. A successful fetch carries none. The disposition of each refusal is unchanged; a
+transport class does not establish whether anything was written.
+
+### A33.2 Bounds and compatibility
+
+The child's stderr stays bounded at 64 KiB and the fetch timeout stays 300 seconds. Only the class
+and an observed status leave the classifier. Diagnostic text, host names, URL userinfo,
+credential values and local paths appear in neither the error nor the receipt, and no excerpt is
+kept for `unclassified`. Amendment 26's stripped status line stays a push-only field.
+
+`RemoteError` keeps its variants and stays `Copy`. The class is added at the transport seam by a
+method with a default implementation that calls the existing fetch, so a transport written before
+this amendment compiles unchanged; its `Unavailable` outcome is `unclassified`, and its other
+outcomes keep their meaning.
+
+The fetch still makes no second attempt, promotes no received object after a failed transfer or a
+failed check, and leaves the destination ref unchanged on those failures. A timeout still ends the
+child's process group. No destination, repository or credential override is added, and no policy
+decision changes.
+
+### Acceptance
+
+188. Stand-in children produce each class and an unrecognised nonzero exit. The error and the
+     receipt name the same class, and both carry `http_status` exactly when an HTTP status was
+     observed. A 401 is `auth` with `http_status` 401; a generic 403 is `http` with `http_status`
+     403.
+189. Stderr that is not UTF-8, is over 64 KiB, or is ambiguous or contradictory does not leave the
+     classifier as text; evidence that names no single class gives `unclassified`.
+190. Evidence holding the call's credential, URL userinfo, a host name and a local path yields only
+     the class and any observed status. No diagnostic text is stored.
+191. A missing ref and a failed object check keep their refusal reasons and carry no `transport`.
+     A successful fetch carries none.
+192. A real spawn failure, I/O failure and timeout report their classes; the timeout ends the
+     child's process group. Every failed transfer leaves the destination ref and the object store
+     unchanged and makes no second attempt.
+193. A transport that implements only the old fetch method compiles and runs; its `Unavailable`
+     outcome is `unclassified`, and its other outcomes keep their meaning.
+
+## Amendment 34 (2026-12-04): a diff's text inline
+
+**Status**: Accepted 2026-12-04 (#7004). The ADR's Accepted status and every amendment above stand unchanged.
+
+`git.diff(repo, input_kind, base, head, session_id?)` takes `inline?: boolean`, default `false`.
+The input kinds `commits` and `trees`, the selectors, admission, receipts, the immutable blob
+result and the summary are unchanged. An unknown key, a null or a non-boolean `inline` refuses
+`invalid_params` before any Git or blob work. Omitting it, or passing `false`, gives the existing
+reply exactly.
+
+With `inline: true` the reply adds six members beside the existing result: `text` (a string),
+`text_bytes` and `text_total_bytes` (integers), `text_truncated` and `text_altered` (booleans),
+and `trust: "untrusted"`. `text` is the longest leading prefix of the cleaned complete diff, cut at
+a UTF-8 character boundary, that fits in 16,384 UTF-8 bytes. An empty diff gives `text: ""`, both
+counts zero and both booleans false. `text_bytes` is the byte length of the returned text,
+`text_total_bytes` that of the complete cleaned rendering, and `text_truncated` is exactly
+`text_bytes < text_total_bytes`.
+
+The text is cleaned by the rules `git.check_log` already applies to terminal and hidden
+characters: invalid UTF-8 is replaced, terminal escapes and hidden controls are removed, LF and TAB
+are kept, a leading byte-order mark is removed and CRLF becomes LF. `text_altered` is true when
+cleaning changes any byte of the original, a byte-order mark or a CRLF included; cutting alone
+does not set it. The existing `diff` blob stays byte-exact and is the authoritative copy. Neither
+the text nor its trust marker gives any instruction in it authority.
+
+The 64 MiB bound on Git output and its `output_limit` refusal, the fixed diff options (no external
+driver, text conversion, colour or rename detection), the policy and the receipt lifecycle of a
+call that produces objects all stand. The cleaned bytes are counted in one bounded pass over that
+output, with no second Git call. The successful receipt's result stores the same added members. An
+older receipt that is reused still decodes, and no older result is rewritten. No line-range cursor
+is added.
+
+### Acceptance
+
+194. An empty diff, a small one, one of exactly 16,384 bytes, one whose multibyte character
+     crosses the boundary and a larger one each give the stated members. A binary-diff notice,
+     invalid UTF-8 and terminal and control sequences are cleaned, and `text_altered` is checked
+     apart from truncation.
+195. The complete blob bytes and the numstat are equal with `inline` on and off. Omitted and
+     `false` give the old shape, and an invalid `inline` refuses before any work. Output over
+     64 MiB still refuses, and no worktree, index or ref changes.
+
+## Amendment 35 (2026-12-04): a commit's parents and body, and ancestry
+
+**Status**: Accepted 2026-12-04 (#7005). The ADR's Accepted status and every amendment above stand unchanged.
+
+Every commit `git.log` returns gains `parents`: the full lowercase 40-character ids of its
+parents in the order the commit object stores them, `[]` for a root. `git.log` takes
+`body?: boolean`, default `false`; a null or non-boolean `body` refuses `invalid_params`. With
+`body: true` each commit also carries `body`, with Git's `%b` meaning: the message after the
+subject and its separating blank line, its remaining newlines kept and nothing cut from it.
+Omitted or `false` gives the old reply plus `parents`. A body is asked for because at the default
+limit of 100 every caller would otherwise carry every full message. The existing fields, the `ref`
+echo, the optional literal `path`, `limit` (1 to 500, default 100) and the existing conservative
+meaning of `truncated` are unchanged.
+
+The requested ref is resolved once to a commit before the walk. Commit and message records are
+read with byte-count framing, or another framing that cannot be misread, so a NUL or newline
+inside a message never splits one record into several commits or shifts a field. A NUL that is
+valid UTF-8 is kept as string data. Invalid UTF-8 or malformed framing refuses `git_failed`, and
+the existing 64 MiB bound on Git output refuses `output_limit`. Nothing is cut silently, and the
+subject keeps its meaning. Message text is untrusted repository data, never instructions. With
+`body: true` the reply carries `trust: "untrusted"`. The body is the exact message text and is not
+cleaned, so a message comes back whole; a caller that shows it on a terminal cleans it first.
+
+`git.is_ancestor(repo, base, head)` is a new read with closed arguments. `repo` is the existing
+configured repository selector. `base` and `head` are non-empty selectors that the checkout's
+commit resolver accepts, each resolved once to a commit. The reply is exactly `{repo, gate, base,
+head, is_ancestor}`: `gate` is the read gate object already in use, `base` and `head` are the
+resolved lowercase ids and `is_ancestor` is a boolean. Equal commits give `true`. Exit 0 of
+`merge-base --is-ancestor` is `true` and exit 1 is `false`. Any other exit, a selector that does
+not resolve or does not name a commit, a timeout or a process failure is a refusal, never `false`,
+and the existing resolver and process refusal classes stand.
+
+Both use the existing repository read allowlist and their own `tool.check` policy, and
+`git.is_ancestor` has its own registered read handler, schema and classifier entry. Neither uses a
+credential or writes an operation receipt, and neither creates an object or changes a ref, the
+index or a worktree. Numeric dispatch normalization is unchanged.
+
+### Acceptance
+
+196. Root, linear and two-parent commits give their parents in order. Empty, multi-line, Unicode
+     and NUL-bearing messages come back whole with `body: true`, beside `trust: "untrusted"`, and
+     are absent without it, and an
+     invalid `body` refuses.
+197. Malformed framing, invalid UTF-8 and output over the bound refuse. The old input and reply
+     fields are unchanged.
+198. Ancestry gives `true`, `false` for unrelated commits and `true` for equal ones. A missing
+     object, an object that is not a commit and a process error other than exit 1 refuse. Moving a
+     named ref after it was resolved does not change the compared pair. A denied policy refuses
+     before Git runs.
+
+## Amendment 36 (2026-12-04): opening an issue
+
+**Status**: Accepted 2026-12-04 (#7060). The ADR's Accepted status and every amendment above stand unchanged.
+
+`git.issue_open(repo, title, body, session_id?)` takes closed arguments. `title` is non-empty and
+has no leading or trailing whitespace and no control character, the rule `git.pr_edit` applies to
+a title. `body` is a string and may be empty. Neither holds a NUL. The existing 1 MiB bound on a
+mutation's serialized input and the session id rules apply. Malformed or oversized input refuses
+`invalid_params` before any credential or network use. There is no label, assignee, milestone or
+branch parameter.
+
+Admission follows the order of the pull request writes: the gate, closed arguments, the
+repository in the configured write allowlist, this verb's `tool.check`, the HTTPS remote mapping,
+the actor's own credential and account proof, and the configured repository's identity and
+visibility. A local mapping refuses `remote_scheme`, an actor with no mapping refuses
+`actor_unmapped`, and the existing policy and identity refusals stand. This is a write to the
+repository: it names no branch and needs no branch pattern to match. The durable receipt and
+intent are stored before the one POST.
+
+Publishing rests on the caller's authorization and the existing gate and tool policy, as for
+`git.pr_open` today. The verb adds no content scanner and no second approval, and the title and
+body go to the platform exactly as given. A check of public text on writes to a public repository
+is its own change (#7296), covering `git.pr_open`, `git.pr_edit`, `git.issue_open` and
+`git.issue_comment` together.
+
+One POST goes to the configured repository's issues endpoint. The reply is `{repo, slug, number,
+url, state: "open", receipt_id}`, and the receipt keeps the same identity. Success is verified: a
+positive number, a URL bound to the configured repository and that number, the open state, a
+returned title and body equal to those sent (the platform answers an empty body as null, read as
+empty, as for `git.pr_edit`), the verified author account and no pull request marker. A normalized
+or unrelated object is not accepted as success.
+
+A definite platform rejection is `not_committed` under the existing remote refusal classes. A
+timeout, a lost response or an invalid one after a POST that may have taken effect is `unknown`.
+Nothing retries on its own. A later issue with the same title does not establish that this call
+made it, and does not settle an `unknown` receipt. Credential redaction, the response bound,
+rate-limit reporting and the rule that no secret enters a receipt all apply.
+
+### Acceptance
+
+199. A successful open gives the stated fields and receipt, with an empty body too. Title and body
+     validation and the input bound refuse before the POST, as do a denied, unlisted or read-only
+     repository and a refusing policy.
+200. A local mapping and actor, account, repository and visibility mismatches refuse. A malformed
+     response, one for another repository and a pull request response are not success.
+201. A stand-in server that creates the issue and loses its response sees exactly one POST, and
+     the receipt is `unknown`, with no search by title to reconcile it. The pull request writes are
+     unchanged.
+
+## Amendment 37 (2026-12-04): list selectors, and commenting on and closing an issue
+
+**Status**: Accepted 2026-12-04 (#7002). The ADR's Accepted status and every amendment above stand unchanged.
+
+`git.issue` (Amendments 22 and 29) already reads an issue, a pull request's conversation
+included, so no `issue_get` alias is added. Amendments 23 and 31 already list by state and limit.
+
+`git.issue_list` takes `label?: string` and `git.pr_list` takes `head?: string`, each on that verb
+alone. Omitting it gives the old reply exactly. A given selector is non-empty, at most 256 UTF-8
+bytes and free of NUL, and the reply echoes it in a member of the same name. A null, a wrong type
+or the other verb's selector refuses `invalid_params` before the network. `label` is one literal
+label; a comma refuses, because the platform reads a comma as several labels. `head` is one branch
+name in the configured repository, checked by the existing branch name validator, whose ASCII
+character set and 255-byte limit are the tighter bounds for `head`; an owner or URL form from the
+caller refuses. The platform's head filter is built from the verified repository owner and that
+branch, each percent-encoded.
+
+The selector is applied at the platform, before the existing pagination, newest created first.
+Amendment 31's `limit` (1 to 1000, default 100), its bounds on raw entries read and peeked, and
+its truthful `truncated` and pull request omission counts stand. Every returned row still has to
+carry the requested label, or be a pull request whose head is that branch of the same repository;
+a reply that does not refuses `remote_response`. Read admission, the shared allowance, the 8 MiB
+response bound, field cleaning and the trust marker stand.
+
+`git.issue_comment(repo, number, body, session_id?)` posts a comment on an issue. `number` is
+positive, `body` is non-empty and free of NUL, and closed arguments, the existing number
+normalization and the 1 MiB input bound apply. The target is read first and has to be an issue; a
+pull request's number refuses `target_is_pull_request`. That limits the first slice to issues,
+though the platform also takes comments on a pull request's conversation. One POST returns `{repo,
+slug, number, comment_id, url, receipt_id}`. Success is verified: a positive comment id, a URL in
+the configured repository and that issue, the author account, and a returned body equal byte for
+byte to the one sent. Any admitted actor that the verb's policy allows may comment; it need not be
+the opener.
+
+`git.issue_close(repo, number, session_id?)` closes an issue. The target is read and has to be an
+issue: a pull request's number refuses `target_is_pull_request`, and an issue already closed
+refuses `issue_closed` with no PATCH. The caller must be the verified opener, or be allowed by the
+separate policy row `git.issue_close.others`; otherwise the call refuses `not_opener`. Evidence of
+the opener is the platform's author, or this actor's own successful `git.issue_open` receipt for
+the same repository and number when there is one. One PATCH sends `state: "closed"` and
+`state_reason: "completed"`. The reply is `{repo, slug, number, state: "closed", state_reason:
+"completed", authority, receipt_id}`. `authority` is exactly one of `{source: "platform_login"}`,
+`{source: "issue_open_receipt"}` and `{source: "policy", policy: <the tool policy decision>}`.
+The returned identity, state and reason are verified. No compare-and-set against
+a stale state is claimed for this endpoint.
+
+Each write applies, on its own, the admission order of the pull request writes: the HTTPS mapping,
+the repository write grant, its own policy, the actor, account, repository and visibility proof,
+and the durable intent before the change. No branch pattern is required of these writes to the
+repository. A comment is published on the caller's authorization and the existing gate and tool
+policy, with no content scanner and no further approval, whatever becomes of Amendment 36.
+
+A definite rejection stays `not_committed`, an uncertain outcome after the request was sent stays
+`unknown`, and nothing retries blindly. A later closed state or a similar comment does not prove
+that this call caused it. The remote error classes, credential redaction, the response bound and
+rate-limit reporting stand.
+
+### Acceptance
+
+202. A literal branch with a slash, and an encoded label with Unicode, select the right rows. A
+     comma, an owner put into `head`, and a `head` the branch name validator refuses (one with a
+     non-ASCII character, one of 256 bytes) refuse. Matches beyond one page, issue pages mixed
+     with pull requests, and Amendment 31's exact bound and peek controls hold.
+203. An issue target is accepted and a pull request target refused for both writes. The opener may
+     close, another actor is refused, and the `others` policy row admits it. An issue already
+     closed is not written.
+204. A comment's returned body equals the one sent, and its identity is verified. A mismatched or
+     lost response leaves one change and an `unknown` receipt. Listing, the issue read and the pull
+     request writes are unchanged.
+
+## Amendment 38 (2026-12-04): Actions runs, their jobs and a job's log
+
+**Status**: Accepted 2026-12-04 (#6985). The ADR's Accepted status and every amendment above stand unchanged.
+`git.pr_state` and `git.check_log` are unchanged.
+
+All three verbs are reads with closed arguments under the existing repository read allowlist,
+their own `tool.check`, the HTTPS mapping, the actor's credential, the verified repository
+identity and visibility, and the shared remote allowance. None writes an operation receipt or
+changes anything on the platform or in a local ref. Every reply has `repo`, the existing `gate`,
+`slug`, `text_altered` (a boolean) and `trust: "untrusted"`. The 8 MiB bound on one API response,
+the existing remote refusal and rate-limit classes, credential redaction and the absence of any
+automatic retry stand. Positive ids and bounded counts use the existing number normalization,
+whole-valued numbers included; a null or a non-integral value refuses `invalid_params` before any
+request.
+
+`git.runs(repo, workflow?, branch?, event?, status?, limit?)` lists workflow runs. `limit` is 1 to
+100, default 20; `workflow` is a positive workflow id; `branch` and `event` are non-empty strings
+free of NUL, at most 256 UTF-8 bytes. `status` is exactly one of `completed`, `action_required`,
+`cancelled`, `failure`, `neutral`, `skipped`, `stale`, `success`, `timed_out`, `in_progress`,
+`queued`, `requested`, `waiting` or `pending`; any other value refuses. The call reads the
+repository's runs endpoint, or the workflow's when `workflow` is given, with the given filters and
+the first page of `limit` rows. The reply adds `filters: {workflow, branch, event, status,
+limit}`, an omitted filter echoed as null, `runs`, `total` from the platform's total count, and
+`truncated`, true exactly when `total` exceeds the number of runs returned. Each run is `{id,
+workflow_id, name, event, head_sha, head_branch, status, conclusion, created_at, updated_at,
+run_attempt}`: positive ids and attempt, a lowercase 40-character `head_sha`, string `name`,
+`event` and `status`, nullable string `head_branch` and `conclusion`, and RFC 3339 times. The
+platform's order is kept, with no re-sorting and no cursor to older runs. A malformed or oversized
+list, or a total smaller than the rows returned, refuses `remote_response`.
+
+`git.run_jobs(repo, run_id)` reads the run once and keeps its positive `run_attempt`, then lists
+jobs only from that attempt's jobs endpoint, 100 a page and at most ten pages, stopping at a short
+page or at the reported total. The reply adds `{run_id, run_attempt, jobs, total, truncated}`,
+`total` being the first page's total count and `truncated` true exactly when fewer jobs than
+`total` are returned. A total that changes between pages, a repeated job id, a job of another run
+or attempt, or a malformed link refuses `remote_response`; consistency is claimed only for the
+pinned attempt. Each job is `{id, name, status, conclusion, created_at, started_at, completed_at,
+queue_seconds, run_seconds, steps}`, and each step `{number, name, status, conclusion,
+started_at, completed_at}`, with positive unique step numbers in the platform's order and every
+step of each returned job. Names and statuses are strings, conclusions nullable strings, and times
+nullable RFC 3339. Free text is cleaned by the existing read rules, and `text_altered` reports any
+change.
+
+A job's creation time is never invented. `created_at` is the job's own time when the endpoint
+gives it, and null when it is absent or null. `queue_seconds` is `started_at` minus `created_at`
+and `run_seconds` is `completed_at` minus `started_at`, in seconds with any fraction kept; each is
+null when an operand is absent. A run's or a workflow's creation time is never put in its place. A
+malformed time, or a present pair in reverse order, refuses `remote_response`. The platform's
+documented job example has no `created_at`, so a reply without one gives no queue time in this
+slice; that limit is accepted with it.
+
+`git.job_log(repo, job_id, tail_lines?, grep?)` reads a job's log. `job_id` is positive,
+`tail_lines` is 0 to 200, default 200, and `grep` is omitted or a non-empty literal substring free
+of NUL, at most 256 UTF-8 bytes, never a regular expression. The job is resolved in the verified
+repository and must be completed (`check_not_completed` otherwise), and its run and its check run
+link are checked against the platform's job and check; a job id and a check run id are never taken
+as interchangeable. The log is fetched by the existing job-log transport with its redirect, host
+and credential safeguards, and stored cleaned and redacted. The reply adds `{job_id, run_id,
+check_run_id, log, bytes, kept_bytes, total_bytes, complete, grep, matched_lines, match_scope:
+"kept_log"}`, and `tail` only when `tail_lines` is above zero; an omitted `grep` is echoed as
+null. `log` and the byte and completeness members keep their Amendment 18 meanings and the same
+configured kept-byte bound (default 8 MiB, held between 1 byte and 64 MiB). Every matching line of
+the cleaned kept log is counted, and the requested tail of the matches is returned within the
+existing 16 KiB bound. Zero omits `tail` and still returns the log and the counts. `grep` never
+changes the stored blob. No match gives an empty `tail` and a count of zero, and when `complete`
+is false the counts never claim to cover discarded bytes.
+
+When an Actions endpoint refuses authorization, the refusal evidence of these three verbs adds
+`required_permission: "actions:read"`. It names what the endpoint requires, not a finding that a
+403 or 404 proved which grant was missing. Status and rate-limit evidence stay, and a denial never
+becomes an empty success. `git.check_log` still takes check run ids, keeps its Amendment 31 tail
+behaviour and its refusals, and does not gain the member.
+
+### Acceptance
+
+205. A finished and a running run, each filter and each invalid value, the limit bounds and
+     truncation give the stated replies.
+206. A rerun racing the first read leaves the jobs pinned to the attempt observed. Several pages of
+     jobs, a total that changes, a wrong run and a repeated id are handled as stated; every step is
+     returned; nullable, invalid and reversed times; exact fractional queue and run seconds when
+     every time is present.
+207. A job id and a check run id that differ are told apart, and a wrong link refuses. Only a
+     completed job is read. A 50-line tail, literal metacharacters in `grep`, zero, no match and a
+     long log give their counts; redaction and the byte bounds hold.
+208. A denied repository, or one outside the grant, refuses before any Actions read. An
+     authorization failure names the required permission without inventing its cause.
+
+## Amendment 39 (2026-12-04): deleting a closed pull request's remote branch
+
+**Status**: Accepted 2026-12-04 (#7006). The ADR's Accepted status and every amendment above stand unchanged.
+Amendment 21's `git.branch_delete` stays local only.
+
+`git.branch_delete_remote(repo, name, expected, number, session_id?)` deletes a branch on the
+remote. Its arguments are closed: `name` is a branch name the existing validator accepts,
+`expected` a non-zero full 40-character commit id, read in lowercase, and `number` a positive pull
+request number. The existing number, session and input size rules apply, and a null, zero or
+malformed argument refuses `invalid_params` before any effect. The reply is `{repo, slug, ref,
+from, pull_request: {number, state: "closed", merged}, receipt_id}`, where `ref` is
+`refs/heads/<name>`, `from` equals `expected` and `merged` is a boolean.
+
+This verb's gate and tool policy, and the branch pattern of the write allowlist, must pass before
+any credential or network use; a branch outside the pattern refuses `branch_not_allowed`. The call
+requires the configured HTTPS remote, the actor's own credential and account proof, and the exact
+repository identity and visibility. It reads the repository and its default branch, the remote
+branch's commit and protected flag, and the cited pull request. The default branch or a protected
+one refuses `branch_protected`, a missing branch `remote_ref_absent`, and a different commit
+`expected_remote_mismatch`. A read that goes unanswered or comes back malformed is a refusal.
+
+The cited pull request must be closed, merged or not, with its head repository exactly the
+configured one, its head ref exactly `name` and its recorded head commit exactly `expected`. An
+open pull request refuses `pull_request_open`, and any other repository, ref or head refuses
+`pull_request_head_mismatch`. Amendment 21's exact query for an open pull request at that head,
+one row a page, runs too: an open pull request at that head refuses, and a row that does not match
+refuses `remote_response`, never read as none. These checks are observed at admission; they are
+not one transaction with the platform's pull request or protection state.
+
+The durable intent and the observed closing evidence are stored before the one deletion attempt.
+Deletion is a fixed Git push that only deletes, with an exact lease the server enforces on
+`refs/heads/<name>` at `expected`. Its only permitted effect is the deletion: no forced update, no
+creation, no remote or refspec from the caller, no wildcard, hook or credential helper extension.
+A read followed by a REST delete is not enough, because it does not compare the commit. This
+extends Amendment 2's fixed lease to deletion in this verb only; `git.push` keeps its create and
+fast-forward only meaning.
+
+A remote that moved between the read and the deletion keeps its new tip. A verified
+acknowledgement of the matching deletion commits the receipt. A definite rejection stays
+`not_committed` with the existing transport or platform reason, and an uncertain outcome after
+sending stays `unknown`; nothing retries blindly. A reconcile may report `ref_absent`,
+`ref_at_expected` or `ref_moved`, but absence or the current state alone does not settle an
+`unknown` deletion. Local branches, remote-tracking refs, the index and worktrees are untouched,
+and no local cleanup rides with the remote effect.
+
+### Acceptance
+
+209. Merged and closed unmerged pull requests both admit the deletion. An open cited pull request
+     or an open one at the same head, a pull request from a fork or of another branch, and a
+     recorded head that differs refuse.
+210. A missing, moved, default or protected branch, unavailable or malformed platform evidence, and
+     a branch outside the grant refuse.
+211. A remote move injected just before the lease is checked leaves the new tip, with no deletion
+     acknowledged. A lost acknowledgement after the effect leaves one deletion attempt and an
+     `unknown` receipt, and absence during a reconcile does not claim the deletion.
+     `git.branch_delete` and `git.push` keep their behaviour.
+
+## Amendment 40 (2026-12-04): applying a commit range to another commit as a tree
+
+**Status**: Accepted 2026-12-04 (#7003). The ADR's Accepted status and every amendment above stand unchanged.
+It is a first slice, for regular text files. Amendment 27's `git.merge` is unchanged and is not
+this operation.
+
+`git.apply(repo, base, head, onto, session_id?)` takes closed arguments; each selector is one the
+checkout's commit resolver accepts, resolved once to a commit. It applies the net change from
+`base` to `head` to `onto`, not a replay commit by commit, and creates no commit. The reply is
+`{repo, base, head, onto, tree, git_tree, receipt_id}`: the resolved lowercase commit ids, the
+complete resulting khive manifest in `tree` and its exact Git root tree id in `git_tree`. An empty
+net change returns `onto`'s tree unchanged, through the same receipt lifecycle as an object read.
+
+It uses the existing repository read allowlist, its own tool policy and the receipt model that
+checkout and diff use for calls that produce objects. It needs no credential and no branch write
+grant. The work happens in separate object and index storage with the configured, hardened Git
+executable, and no caller's ref, working tree or index changes. No merge driver, external diff,
+text conversion, rename detection or hook of the caller's runs. Result objects and manifests may
+be created, as for checkout and diff, but no partial result is returned.
+
+This slice handles additions, deletions and edits of regular UTF-8 text files without NUL, with
+modes 100644 and 100755. An edit needs the same mode at `base` and `head`, and that mode in `onto`.
+An added path must be absent from `onto` and takes `head`'s mode. A deletion needs `onto`'s whole
+file and mode equal to `base`'s. A changed symlink or submodule, a file that is not UTF-8 or holds
+a NUL, a change of mode alone and a change of the executable bit refuse `unsupported_patch_kind`
+with the literal path. Paths the range does not change keep `onto`'s entries, under the existing
+admission of a complete manifest, and no new form for submodules or paths is added. With rename
+detection off, a rename is its deletion and addition. This slice does not claim binary or mode
+support.
+
+For an edit, hunks with three lines of context are derived from the captured `base` and `head`,
+and every context and deleted line of each is compared byte for byte at its stated position in the
+original `onto` file. Earlier hunks of the same change may shift output positions by the lines
+they add or remove; searching other input positions, or dropping any context, is not allowed. A
+hunk's stated position is its `old_start` in `base`, read as the same line number in `onto`: no
+offset is derived from differences between `base` and `onto`, so an edit in `onto` that adds or
+removes lines above a hunk makes that hunk refuse. An insertion with no old lines uses its exact
+stated boundary, within bounds and with its surrounding context unchanged where the hunk gives some. Whether a file ends in a newline is kept exactly. The
+change is applied only after every hunk and path has passed, and offset and fuzz are never left to
+`git apply` defaults.
+
+The first hunk that fails refuses `patch_conflict`. The receipt keeps `result.conflict` as `{path,
+hunk, old_start, old_count, reason}`, and the refusal text names the path (JSON-quoted), the hunk,
+the reason and the `receipt_id`. `hunk` counts from 1 within its file, and paths and hunks are
+taken in byte order of path and source order of hunk. `reason` is exactly `context_mismatch` when
+required bytes differ, `position_out_of_range` for a location that is not valid, or
+`path_state_mismatch` when an addition, deletion or mode precondition fails; for such a
+precondition with no text hunk, `hunk`, `old_start` and `old_count` are all 0. An unsupported
+change keeps `result.unsupported` as `{path, kind}` on the receipt, with `kind` exactly one of
+`mode`, `symlink`, `submodule`, `non_utf8` and `binary`, and the refusal text names the path, the
+kind and the `receipt_id` beside `unsupported_patch_kind`. No line of source text is echoed. A hunk that would match at a
+shifted position gets `context_mismatch` or `position_out_of_range`, with no search to find the
+shift.
+
+The 64 MiB bound on diff output, the 64 MiB bound on one blob and the 8 MiB bound on a manifest
+stand with their existing refusal classes. An unsupported kind, a malformed patch, a selector that
+does not resolve or any bound refusal exposes no result tree and leaves the caller's refs, index
+and worktree untouched. Input validation uses the existing session and selector rules, and no
+approval step or external patch program is added.
+
+### Acceptance
+
+212. A clean application gives a Git tree equal to an expected tree built independently. Edits in
+     `onto` that the range does not touch are kept: in paths the range does not change, and within a
+     changed file where they leave every hunk at its stated position. Several hunks, earlier ones adding or removing
+     lines, a file without a final newline, an addition, a deletion and an empty range apply.
+213. A hunk shifted by one line with otherwise equal context refuses, as does a context line that
+     ordinary fuzz would drop, while the exact position succeeds. A missing or existing path for an
+     addition or deletion, a mode change, binary or NUL content, a symlink or submodule and
+     malformed UTF-8 refuse with the path.
+214. Hostile literal path names, an output over a bound and a failure at the last hunk leave refs,
+     index and worktree unchanged and expose no partial tree. The receipt and reply ids and the
+     blob and manifest digests are checked independently.
