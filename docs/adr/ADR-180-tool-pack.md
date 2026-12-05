@@ -945,9 +945,9 @@ making it binding would change what rows already granted allow. This amendment a
    failed condition named. An `allow` event beside a refused receipt is a valid pair: the policy question and the run's
    admission are separate answers, as ADR-181 Amendment 14 item 7 already states for networked rows.
 
-7. **The existing by-id check uses a pin that includes the program.** Its signature and predicate
-   stay the same. A result of `true` means the grant is live for that pin. A caller consuming on
-   the strength of a grant validates the run separately.
+7. **Amendment 7's by-id check uses a pin that includes the program.** Its signature and predicate
+   stay the same. A result of `true` means only that the grant is live for that pin and never asserts
+   that a particular run matches. A caller consuming on the strength of a grant validates the run separately.
 
 ### What this does not cover
 
