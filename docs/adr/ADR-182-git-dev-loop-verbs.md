@@ -2304,3 +2304,113 @@ the filtered runs turns 181 red; filtering before counting turns 181 and 183 red
 `tail` for zero instead of leaving it out turns 179 red; keeping the old thousand-entry default
 turns 173 red; refusing exact whole-number floats turns 173 and 179 red; accepting a non-integral
 number turns 175 and 180 red.
+
+## Amendment 32 (2026-12-04): the Git tree a checkout or commit names
+
+**Status**: Accepted 2026-12-04 (#7007). The ADR's Accepted status and every amendment above stand unchanged.
+
+`git.checkout` and both forms of `git.commit` add `git_tree` to a successful reply. It is the
+40-character lowercase hexadecimal Git object id of the root tree of the commit the reply names:
+`commit` for a checkout and `sha` for a commit. The existing `tree` field still names a khive tree
+manifest, and the two are not interchangeable. `git.merge` already returns `git_tree` with this
+meaning (Amendment 27), so the name is the one in use.
+
+For a checkout with `paths` (Amendment 24), `git_tree` names the complete root tree of the returned
+commit. The manifest holds only the named entries, and the reply does not claim the manifest has
+the content of the complete tree.
+
+The value comes from the commit the call already captured or created. The call never resolves
+`HEAD` again to find it. The same field joins the receipt's result and any audit result that
+records that result. A stored receipt from before this amendment stays readable: a checkout that
+reuses one derives the tree from the receipt's captured commit, does not require the field, and
+does not rewrite the receipt.
+
+There is no new input, verb, credential lookup, ref change, index change or worktree change. The
+repository and tool-policy checks, the result bounds and the refusals of the existing verbs stand.
+
+### Acceptance
+
+184. A fresh, a reused and a path-selected checkout each return the root tree of their returned
+     `commit`. The path-selected checkout's manifest holds only the named entries, and its
+     `git_tree` equals the complete checkout's.
+185. A one-parent and a two-parent tree commit, and the path-based commit form, return the root
+     tree of the returned `sha`, and the stored result holds the same value.
+186. Executable files, symlinks and an empty tree give Git's own tree id. A change to a file's
+     content changes it; a change to only the commit message or author does not.
+187. A stored checkout receipt with no `git_tree` can still be reused. Moving `HEAD` after the
+     checkout captured its commit changes neither returned id. The ref, the index and the worktree
+     are unchanged by reading the new field.
+
+## Amendment 33 (2026-12-04): a failed fetch names its transport class
+
+**Status**: Accepted 2026-12-04 (#7008). The ADR's Accepted status and every amendment above stand unchanged.
+It is independent of Amendment 32 and returns no transport output.
+
+### A33.1 The class and where it is recorded
+
+`git.fetch` (Amendment 16) keeps its inputs and its `remote_unavailable` refusal. When the transfer
+fails for a transport reason, the error detail also names `transport_class=<class>`, and
+`http_status=<n>` when an HTTP status was observed, beside its receipt id, and the receipt result
+adds a `transport` object:
+
+```json
+{ "transport": { "class": "http", "http_status": 503 } }
+```
+
+The class is one of `dns`, `connect`, `tls`, `http`, `auth`, `timeout`, `spawn`, `io` or
+`unclassified`: failure to resolve the destination, to connect to it, to complete TLS, to get an
+acceptable HTTP response, to authenticate, to finish within the existing timeout, to start the
+child process, to perform local transfer I/O, or to classify the evidence there is. The issue's own
+list (dns, connect, tls, http status, auth) is a subset of this set. A nonzero exit alone
+establishes none of the first five classes.
+
+`http_status` is present whenever the transport observed an HTTP status from 400 through 599,
+whatever the class: a number, in the receipt's `transport` object and in the error's detail beside
+`transport_class`, with no reason phrase, body or header. An observed 401 is class `auth` with
+`http_status` 401, so a caller can tell it from a 403. A 403 is `http` with `http_status` 403,
+unless the evidence also establishes an authentication failure, when it is `auth` with 403; a
+generic permission refusal does not say which permission the credential lacks.
+
+A timeout, a failed spawn and a local I/O failure are classed by the outcome itself, not by
+reading text. For a nonzero child exit the classifier reads the existing bounded stderr. Evidence
+that names no class, or names more than one, is `unclassified`. The class reports the transfer
+that failed, not that the remote or the credential is unusable in general.
+
+The `remote_ref_absent` and `objects_refused` refusals keep their reasons and carry no
+`transport`. A successful fetch carries none. The disposition of each refusal is unchanged; a
+transport class does not establish whether anything was written.
+
+### A33.2 Bounds and compatibility
+
+The child's stderr stays bounded at 64 KiB and the fetch timeout stays 300 seconds. Only the class
+and an observed status leave the classifier. Diagnostic text, host names, URL userinfo,
+credential values and local paths appear in neither the error nor the receipt, and no excerpt is
+kept for `unclassified`. Amendment 26's stripped status line stays a push-only field.
+
+`RemoteError` keeps its variants and stays `Copy`. The class is added at the transport seam by a
+method with a default implementation that calls the existing fetch, so a transport written before
+this amendment compiles unchanged; its `Unavailable` outcome is `unclassified`, and its other
+outcomes keep their meaning.
+
+The fetch still makes no second attempt, promotes no received object after a failed transfer or a
+failed check, and leaves the destination ref unchanged on those failures. A timeout still ends the
+child's process group. No destination, repository or credential override is added, and no policy
+decision changes.
+
+### Acceptance
+
+188. Stand-in children produce each class and an unrecognised nonzero exit. The error and the
+     receipt name the same class, and both carry `http_status` exactly when an HTTP status was
+     observed. A 401 is `auth` with `http_status` 401; a generic 403 is `http` with `http_status`
+     403.
+189. Stderr that is not UTF-8, is over 64 KiB, or is ambiguous or contradictory does not leave the
+     classifier as text; evidence that names no single class gives `unclassified`.
+190. Evidence holding the call's credential, URL userinfo, a host name and a local path yields only
+     the class and any observed status. No diagnostic text is stored.
+191. A missing ref and a failed object check keep their refusal reasons and carry no `transport`.
+     A successful fetch carries none.
+192. A real spawn failure, I/O failure and timeout report their classes; the timeout ends the
+     child's process group. Every failed transfer leaves the destination ref and the object store
+     unchanged and makes no second attempt.
+193. A transport that implements only the old fetch method compiles and runs; its `Unavailable`
+     outcome is `unclassified`, and its other outcomes keep their meaning.
