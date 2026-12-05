@@ -359,6 +359,10 @@
         "type": "string",
         "minLength": 1
       },
+      "inline": {
+        "type": "boolean",
+        "default": false
+      },
       "session_id": {
         "type": "string",
         "minLength": 1

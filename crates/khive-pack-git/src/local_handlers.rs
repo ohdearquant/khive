@@ -194,7 +194,7 @@ fn validate_operation(verb: &str, params: &Value) -> Result<(), Failure> {
         .map_err(|error| Failure::invalid(error.to_string()))?;
     let keys: &[&str] = match verb {
         "git.checkout" => &["repo", "ref", "paths", "session_id"],
-        "git.diff" => &["repo", "input_kind", "base", "head", "session_id"],
+        "git.diff" => &["repo", "input_kind", "base", "head", "inline", "session_id"],
         "git.branch" => &["repo", "name", "from", "expected", "session_id"],
         "git.update_ref" => &[
             "repo",
@@ -279,6 +279,12 @@ fn validate_operation(verb: &str, params: &Value) -> Result<(), Failure> {
             }
             required(params, "base")?;
             required(params, "head")?;
+            if params
+                .get("inline")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                return Err(Failure::refused("invalid_params"));
+            }
         }
         "git.branch" => {
             validate_ref_name("name", required(params, "name")?)
@@ -726,11 +732,13 @@ impl GitPack {
                     required(params, "input_kind")?,
                     required(params, "base")?,
                     required(params, "head")?,
+                    params
+                        .get("inline")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 )
                 .await?;
-                Ok(
-                    json!({"base":result.base, "head":result.head, "diff":result.diff, "summary":result.summary}),
-                )
+                Ok(json!(result))
             }
             "git.branch" => {
                 let name = required(params, "name")?;

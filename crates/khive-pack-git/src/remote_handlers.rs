@@ -1289,5 +1289,8 @@ mod pr_edit;
 #[path = "check_log.rs"]
 mod check_log;
 
+#[path = "inline_diff.rs"]
+pub(crate) mod inline_diff;
+
 #[path = "branch_delete.rs"]
 pub(crate) mod branch_delete;
