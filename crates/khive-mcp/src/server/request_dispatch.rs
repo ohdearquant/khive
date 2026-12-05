@@ -207,6 +207,7 @@ impl KhiveMcpServer {
     /// Replay deliberately sets `from_wire=true`: scheduling delays a public
     /// request; it does not upgrade that request into the operator-only local
     /// surface where [`khive_runtime::Visibility::Subhandler`] verbs are callable.
+    #[cfg(test)]
     pub(crate) async fn dispatch_request_replay_as(
         &self,
         p: RequestParams,
@@ -228,6 +229,15 @@ impl KhiveMcpServer {
             owned_namespaces: Vec::new(),
             request_id: None,
         };
+        self.dispatch_scheduled_request(p, identity).await
+    }
+
+    /// Dispatch a stored operation using the identity resolved by the schedule drain.
+    pub(crate) async fn dispatch_scheduled_request(
+        &self,
+        p: RequestParams,
+        identity: khive_runtime::RequestIdentity,
+    ) -> Result<String, McpError> {
         self.dispatch_request_inner(p, true, Some(identity), DispatchOrigin::Local)
             .await
     }
