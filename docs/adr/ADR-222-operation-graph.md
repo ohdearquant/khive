@@ -4104,21 +4104,26 @@ one call per requirement, one per slot that performs a step, and one for the out
 The roles that may approve each part are declared in the type's `approvers` member and, for a
 version 1, in the proposal's `approvers` (A15.6), under these names. On `define` the member is
 optional. A `define` with no `approvers` member is accepted, and every part of that version has no
-allowed role, so `contract` reads every part as unapprovable and the version is approved only once
-a later version that declares approvers is published. A `define` with the member, and every
-`propose` for a version 1, where `approvers` stays required because A15.6 gives it no default, must
-name every part of the version and no other. `define` and `propose` refuse, writing nothing, a
-declaration that leaves a part of the version with no allowed role (`approver_part_missing`, naming
-every such part, since nobody could ever approve that part) and one that names a part the version
-does not have (`approver_part_unknown`, naming it), which includes a declaration for a single
-requirements part. No published type and no existing call is broken: `define` refuses members it
-does not know, so no type published before this amendment declares approvers, every such type
-reads as a `define` with no `approvers` member, and every `define` call accepted today is accepted
-unchanged.
+allowed role, so `contract` reads every part as unapprovable, `approve` refuses every actor for it,
+and that version is never approved. A later version that declares approvers is approved by
+approvals read against it (A21.3). A `define` with the member, and every `propose` for a version 1,
+where `approvers` stays required because A15.6 gives it no default, must name every part of the
+version and no other. `define` and `propose` refuse, writing nothing, a declaration that names a
+part the version does not have (`approver_part_unknown`, naming every such part), which includes a
+declaration for a single requirements part, and one that leaves a part of the version with no
+allowed role (`approver_part_missing`, naming every such part, since nobody could ever approve that
+part). A part given an empty list of roles has no allowed role. A declaration that does both is
+refused with `approver_part_unknown`. No published type and no existing call is broken: `define`
+refuses members it does not know, so no type published before this amendment declares approvers,
+every such type reads as a `define` with no `approvers` member, and every `define` call accepted
+today is accepted unchanged. No approval is stored before this amendment either:
+`operation_approvals` and `approve` are built in A15.12 step 5, to this amendment, so no approval
+of section 11's single requirements part exists to carry over.
 
 ### A21.2 What a part's digest covers
 
-A part's digest is the digest of the canonical form of that part's own content:
+A part's digest is the digest of the canonical form of the part's name (A21.1) and that part's own
+content:
 
 - a requirement part: the requirement as declared (`level`, `resolved_by`, `per`, `holds`,
   `max_age`), with the slots, steps, checks and fields its terms read named, and the bodies of the
@@ -4135,34 +4140,48 @@ A part's digest never holds the content of another part (a step before it is in 
 the type's id or version, the roles that may approve it (A21.3), sources (section 8), or anything
 else of the type. A new version that changes nothing a part covers keeps that part's digest and its
 approvals, so a version-only republish keeps every approval and a change elsewhere in the type asks
-again for no part it does not touch. Renaming a step changes every part that names it. Section 11's
-digest of the whole is unchanged.
+again for no part it does not touch. Because the name is in it, two parts with the same content,
+such as two requirements with the same terms, have different digests, and an approval of one never
+counts for the other. Renaming a part changes its digest, and renaming a step changes every part
+that names it. Section 11's digest of the whole is still computed and given by `contract`: it is
+the digest `frontier` and `check` report for an operation's version (section 11), and no approval
+is matched by it.
 
 ### A21.3 Approving roles are read at the read
 
 The roles allowed to approve a part are not in its digest. `approve` still refuses an actor whose
-role the version does not allow for the part (A15.7). Whether a stored approval counts is read
-against the version being read: an approval row matching a part's digest counts only when that
+role the version does not allow for the part (A15.7). Through a proposal, `approve` also refuses,
+writing nothing, the actor the proposal's kg change set records as its proposer, whatever its role
+(`approver_is_proposer`): a version 1 proposal names its own approvers and the approval that
+completes it publishes it (A15.7), so without this one actor could propose and publish alone. A
+version published by `define` is published by that call and not by its approvals, and any actor
+whose role it allows may approve its parts. Whether a stored approval counts is read against the
+version being read: an approval row matching a part's digest counts only when that
 version allows the row's role for that part. A new version that changes only who may approve keeps
 every part digest, and of the approvals that match, those whose role it still allows count and the
 others do not. `contract` gives, per part, its digest, `approvals` (the rows matching the digest
 whose role the version allows) and `approvals_not_allowed` (the rows matching the digest whose role
 it does not, each with actor, role and the version approved). A version is approved when every
 part's `approvals` is non-empty. For a proposed version 1 the allowed roles are the proposal's
-`approvers`.
+`approvers`. Leaving a role out is not a revocation: a later version that allows that role again
+counts its matching approvals again, and `contract` gives each approval with the version it was
+made under. Withdrawing one approval is not part of this amendment.
 
 ### A21.4 Acceptance
 
 - A version has one part per requirement, one per slot that performs a step, and `outcome`; a slot
   that performs no step has no part. A requirement and a slot both named `review` give the parts
   `requirement:review` and `slot:review`, each approved by its own call.
-- `define` and `propose` refuse a declaration that gives one part no allowed role
-  (`approver_part_missing`, naming it) and one that names a part the version lacks, a single
-  requirements part included (`approver_part_unknown`); nothing is written. A `define` whose
+- Two requirements with the same terms and different names have different digests, and an approval
+  of one does not count for the other.
+- `define` and `propose` refuse a declaration that names a part the version lacks, a single
+  requirements part included (`approver_part_unknown`), and one that gives a part no allowed role,
+  an empty list of roles included (`approver_part_missing`, naming every such part); nothing is
+  written. A declaration that does both is refused with `approver_part_unknown`. A `define` whose
   `approvers` names every part but one is refused with `approver_part_missing` naming that one.
 - A `define` with no `approvers` member is accepted, and `contract` lists each part of the version
-  with empty `approvals`; the version is not approved. A type published before this amendment reads
-  the same way.
+  with empty `approvals`; `approve` refuses every actor for it, and the version is never approved.
+  A type published before this amendment reads the same way.
 - A new version that changes one requirement's `holds` changes that part's digest alone; every other
   part keeps its digest and its approvals.
 - A version-only republish keeps every part digest. A step type republished with the same content
@@ -4174,3 +4193,7 @@ part's `approvals` is non-empty. For a proposed version 1 the allowed roles are 
 - A new version that changes only the approving roles keeps every digest: an approval by a role no
   longer allowed is listed under `approvals_not_allowed`, the part reads unapproved when no other
   approval counts, and `approve` refuses that role for the new version.
+- A later version that allows again a role an earlier version left out counts that role's approvals
+  whose digest still matches, each given with the version it was made under.
+- `approve` through a proposal by the actor the proposal records as its proposer is refused with
+  `approver_is_proposer`, whatever its role; another actor whose role is allowed is accepted.
