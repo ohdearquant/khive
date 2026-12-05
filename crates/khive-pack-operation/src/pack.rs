@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -24,8 +24,8 @@ use crate::definition::{
 };
 use crate::frontier::{
     check_operation, document_types_sought, evaluate, form_answers, forms_named, missing_sought,
-    place_act, read_check_reply, reads_form, subjects_revision, Applied, FormCheck, Found, GroupBy,
-    Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
+    place_act, read_check_reply, reads_form, subjects_revision, ActPlacement, Applied, FormCheck,
+    Found, GroupBy, Identity, Payload, Placed, Placement, Places, Requiring, RequiringLine,
 };
 use crate::resolve::{resolve, Decision, Subject, Terms};
 
@@ -1373,6 +1373,7 @@ impl OperationPack {
         // what was written before this call, the replay check below matches keys, and the
         // write's stale check counts sequences, none of which a read time cuts.
         let applied = self.applied(loaded, i64::MAX, false).await?;
+        let held_keys: HashSet<&str> = applied.iter().map(|record| record.key.as_str()).collect();
         // On a type that declares variants, placement reads the variant the operation's records
         // select, and the records of this call are not among them: a pin, a fact, a check
         // result, a binding or an act of the same call could select another. A type with no
@@ -1380,7 +1381,7 @@ impl OperationPack {
         if !loaded.definition.variants.is_empty() {
             let fresh: Vec<&Prepared> = prepared
                 .iter()
-                .filter(|item| !applied.iter().any(|record| record.key == item.key))
+                .filter(|item| !held_keys.contains(item.key.as_str()))
                 .collect();
             let act = fresh.iter().find(|item| {
                 matches!(
@@ -1408,6 +1409,35 @@ impl OperationPack {
                 }
             }
         }
+        // Keep the one-act entry point shared with other readers. A batch builds the same
+        // placement snapshot once instead of replaying the complete history for every act.
+        let fresh_acts = prepared
+            .iter()
+            .filter(|item| {
+                !held_keys.contains(item.key.as_str())
+                    && matches!(
+                        &item.payload,
+                        Payload::Act {
+                            placed: Some(_),
+                            ..
+                        }
+                    )
+            })
+            .count();
+        let placement = if fresh_acts > 1 {
+            Some(
+                ActPlacement::new(&loaded.definition, &loaded.step_types, &applied).map_err(
+                    |message| {
+                        RuntimeError::Internal(format!(
+                            "operation {}: {message}",
+                            loaded.operation_id
+                        ))
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
         let mut placed_any = false;
         for item in prepared.iter_mut() {
             let Payload::Act {
@@ -1417,7 +1447,7 @@ impl OperationPack {
             else {
                 continue;
             };
-            if applied.iter().any(|record| record.key == item.key) {
+            if held_keys.contains(item.key.as_str()) {
                 continue;
             }
             let done_by = match (&placed.by, &placed.role) {
@@ -1425,11 +1455,17 @@ impl OperationPack {
                 (None, Some(role)) => format!("by role {role}"),
                 (None, None) => String::new(),
             };
-            let placement = place_act(&loaded.definition, &loaded.step_types, &applied, placed)
-                .map_err(|message| {
-                    RuntimeError::Internal(format!("operation {}: {message}", loaded.operation_id))
-                })?;
-            let on = match placement {
+            let on = match &placement {
+                Some(placement) => placement.place(placed),
+                None => place_act(&loaded.definition, &loaded.step_types, &applied, placed)
+                    .map_err(|message| {
+                        RuntimeError::Internal(format!(
+                            "operation {}: {message}",
+                            loaded.operation_id
+                        ))
+                    })?,
+            };
+            let on = match on {
                 Placement::On(on) => on,
                 Placement::Ambiguous(candidates) => {
                     return Err(params.refused(Refusal::new(
@@ -2311,6 +2347,8 @@ impl OperationPack {
     ) -> Result<Vec<Applied>, RuntimeError> {
         let operation_id = &loaded.operation_id;
         let mut reader = self.runtime.sql().reader().await?;
+        #[cfg(test)]
+        crate::placement_work_tests::record_list_read();
         let rows = reader
             .query_all(stmt(
                 include_str!("../sql/records-for-operation.sql"),
