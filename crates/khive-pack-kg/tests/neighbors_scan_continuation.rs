@@ -21,11 +21,18 @@ struct Fixture {
     token: NamespaceToken,
     pack: KgPack,
     registry: VerbRegistry,
+    // Runtime and all pack/registry clones are dropped before the database directory.
+    _directory: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn new(project: bool) -> Self {
-        let runtime = KhiveRuntime::new_for_test(RuntimeConfig::no_embeddings()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = KhiveRuntime::new_for_test(RuntimeConfig {
+            db_path: Some(directory.path().join("neighbors.db")),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .unwrap();
         let token = runtime
             .authorize_with_visibility(
                 Namespace::local(),
@@ -45,6 +52,7 @@ impl Fixture {
             token,
             pack,
             registry,
+            _directory: directory,
         };
         f.entities("local", vec![(ANCHOR, "local", 0.0)], false)
             .await;
