@@ -180,7 +180,7 @@ pub(super) fn sqlite_header_uses_wal(path: &Path) -> Result<bool, SqliteError> {
     Ok(&header[..16] == b"SQLite format 3\0" && header[18] == 2 && header[19] == 2)
 }
 
-fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = path.as_os_str().to_os_string();
     sidecar.push(suffix);
     PathBuf::from(sidecar)
@@ -259,7 +259,7 @@ pub(super) fn writer_read_only_open_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
-fn reader_open_flags() -> OpenFlags {
+pub(super) fn reader_open_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
