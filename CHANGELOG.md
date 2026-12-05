@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Operation frontier counts unmet requiring lines under `no_necessity`. Exports with this
   semantic extension use `khive.forms/2`, and replay refuses a version-1 payload carrying it
   (#7239).
+- Forms rules accept subject-scoped premises and bounded positive alternatives through
+  `when: {any: [{all: [...]}]}`. Scope stays within the rule's own form revision, unresolved
+  vocabulary keeps the entire rule unchecked, and export/replay preserves grouping and scope
+  using `khive.forms/2` (#7239). Existing unscoped conjunctions and answer placement keep
+  their behavior. Every binary serving that store must be upgraded before the first rule using
+  these features is loaded.
 
 ### Changed
 

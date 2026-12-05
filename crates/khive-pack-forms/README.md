@@ -116,3 +116,44 @@ The Operation frontier counts otherwise-unmet non-owed requiring lines under
 `lines_not_owed.no_necessity`, preserving the precedence of disabled rules, optional unbound
 slots and documents already meeting the line. All serving Forms readers and the Operation
 consumer must support the stored extension before callers create it.
+
+Rules keep the existing `depends_on` conjunction and can instead use positive alternatives:
+
+```json
+{
+  "text": "Give supporting details",
+  "page": 1,
+  "when": {
+    "any": [
+      { "all": [{ "field": "Employment", "value": "Employed", "subject": "applicant" }] },
+      {
+        "all": [
+          { "field": "Income", "subject": "applicant" },
+          { "field": "Savings", "subject": "applicant" }
+        ]
+      }
+    ]
+  },
+  "enables": [{ "item": "Supporting details" }]
+}
+```
+
+Use one premise form per rule. `when` accepts 1–16 nonempty alternatives and at most 128 leaf
+occurrences in total, including duplicates. It accepts no nested operators, negation, row or
+state selector. Optional `subject` also works on a legacy `depends_on` leaf and must name a
+subject declared by that rule's own form revision. Subject-scoped conjunctions have the same
+128-leaf limit. Omitted/null subject keeps the existing unscoped meaning; unchanged legacy
+conjunctions keep their existing bounds and empty-list behavior.
+
+A scoped leaf reads any usable, accepted row/state answer for that subject on that revision.
+An answer for another subject or revision, an unplaced answer, and an answer removed by the
+rule-gating fixed point cannot satisfy it. Existing answer-placement rules still apply: a
+scoped premise does not create an asking line for a rule-only field. Any unresolved field or
+value anywhere keeps the entire rule in `rules_unchecked`, including when another alternative
+would hold. `forms.same` and `forms.split` preserve grouping and subject scope while resolving
+pending wording. Rule detail includes `when`; unchecked explanations include `pending_groups`,
+with one-based group numbers and the pending leaf's optional subject.
+
+Scoped/grouped rules export as `khive.forms/2`. Replay remaps targets to fresh local IDs and
+validates each leaf, its owning subject and exact agreement with premise edges before writing.
+A version-1 marker on these semantics refuses. Every binary serving that store must be upgraded before the first rule using these features is loaded.

@@ -3,7 +3,9 @@
 mod check;
 mod lines;
 mod params;
+mod premises;
 mod read;
+mod replay_premises;
 mod resolve;
 mod views;
 mod write;

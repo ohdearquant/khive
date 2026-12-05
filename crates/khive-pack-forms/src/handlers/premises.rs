@@ -1,0 +1,153 @@
+//! The bounded, ordered premise representation (ADR-223 A2.4/A2.5/A2.7).
+
+use khive_runtime::RuntimeError;
+use khive_storage::Entity;
+use khive_types::EdgeRelation;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::store::{invalid, prop, Graph};
+use crate::text::normalize;
+use crate::vocab::{FIELD, FIELD_VALUE};
+
+pub(super) const MAX_GROUPS: usize = 16;
+pub(super) const MAX_LEAVES: usize = 128;
+pub(super) type Groups = Vec<Vec<Leaf>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pending {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Leaf {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+}
+
+pub(super) fn parse(value: &Value) -> Result<Groups, RuntimeError> {
+    let groups: Groups = serde_json::from_value(value.clone())
+        .map_err(|e| invalid(format!("invalid premise_groups: {e}")))?;
+    if groups.is_empty()
+        || groups.len() > MAX_GROUPS
+        || groups.iter().any(Vec::is_empty)
+        || groups.iter().map(Vec::len).sum::<usize>() > MAX_LEAVES
+    {
+        return Err(invalid(
+            "premise_groups needs 1..16 nonempty groups and at most 128 leaves",
+        ));
+    }
+    let text = |s: &str| !s.is_empty() && s.trim() == s;
+    for leaf in groups.iter().flatten() {
+        if leaf.target.is_some() == leaf.pending.is_some()
+            || leaf.target.as_deref().is_some_and(|s| !text(s))
+            || leaf
+                .subject
+                .as_deref()
+                .is_some_and(|s| !text(s) || normalize(s) != s)
+            || leaf
+                .pending
+                .as_ref()
+                .is_some_and(|p| !text(&p.field) || p.value.as_deref().is_some_and(|s| !text(s)))
+        {
+            return Err(invalid("each premise leaf needs exactly target or pending, with canonical text and optional canonical subject"));
+        }
+    }
+    // Option fields must be omitted, not null: there is only one stored/exported spelling.
+    if serde_json::to_value(&groups).map_err(|e| invalid(e.to_string()))? != *value {
+        return Err(invalid("premise_groups must use its canonical leaf shape"));
+    }
+    Ok(groups)
+}
+
+pub(super) fn of(rule: &Entity) -> Result<Option<Groups>, RuntimeError> {
+    prop(rule, "premise_groups").map(parse).transpose()
+}
+
+pub(super) fn pending_summary(groups: &Groups) -> Vec<Value> {
+    groups
+        .iter()
+        .flatten()
+        .filter_map(|leaf| leaf.pending.as_ref())
+        .map(|pending| json!(pending))
+        .collect()
+}
+
+pub(super) fn pending_details(groups: &Groups) -> Vec<Value> {
+    groups
+        .iter()
+        .enumerate()
+        .flat_map(|(index, group)| {
+            group.iter().filter_map(move |leaf| {
+                let mut value = json!(leaf.pending.as_ref()?);
+                value["group"] = json!(index + 1);
+                if let Some(subject) = &leaf.subject {
+                    value["subject"] = json!(subject);
+                }
+                Some(value)
+            })
+        })
+        .collect()
+}
+
+/// The public leaf grammar; a value target names both its field and its value.
+pub(super) fn view(graph: &Graph, groups: &Groups) -> Result<Value, RuntimeError> {
+    let mut alternatives = Vec::new();
+    for group in groups {
+        let mut leaves = Vec::new();
+        for leaf in group {
+            let mut value = if let Some(pending) = &leaf.pending {
+                json!(pending)
+            } else {
+                let target = leaf
+                    .target
+                    .as_deref()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .and_then(|id| graph.get(id))
+                    .ok_or_else(|| invalid("a grouped premise target is missing"))?;
+                if graph.is(target.id, FIELD) {
+                    json!({"field": target.name})
+                } else if graph.is(target.id, FIELD_VALUE) {
+                    let field = graph
+                        .incoming(target.id, EdgeRelation::Contains)
+                        .into_iter()
+                        .filter_map(|id| graph.get(id))
+                        .filter(|node| graph.is(node.id, FIELD))
+                        .min_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)))
+                        .ok_or_else(|| invalid("a grouped value premise has no field"))?;
+                    json!({"field": field.name, "value": target.name})
+                } else {
+                    return Err(invalid("a grouped premise target is not a field or value"));
+                }
+            };
+            if let Some(subject) = &leaf.subject {
+                value["subject"] = json!(subject);
+            }
+            leaves.push(value);
+        }
+        alternatives.push(json!({"all": leaves}));
+    }
+    Ok(json!({"any": alternatives}))
+}
+
+pub(super) fn map_targets(
+    value: &Value,
+    mut target: impl FnMut(&str) -> Result<String, RuntimeError>,
+) -> Result<Value, RuntimeError> {
+    let mut groups = parse(value)?;
+    for leaf in groups.iter_mut().flatten() {
+        if let Some(bound) = &mut leaf.target {
+            *bound = target(bound)?;
+        }
+    }
+    serde_json::to_value(groups).map_err(|e| invalid(e.to_string()))
+}

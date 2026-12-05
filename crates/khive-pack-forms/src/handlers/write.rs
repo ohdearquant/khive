@@ -23,6 +23,8 @@ mod item_selectors;
 mod proposed;
 #[path = "replay_necessity.rs"]
 pub(super) mod replay_necessity;
+#[path = "write_premises.rs"]
+mod rule_premises;
 #[path = "write_sections.rs"]
 mod sections;
 use crate::store::{
@@ -1885,47 +1887,30 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     for rule in params::list(doc, "rules")? {
         let obj = params::entry(rule, "rule")?;
         let text = params::text(obj, "text")?;
-        let mut premises = Vec::new();
-        let mut waiting = Vec::new();
-        for premise in params::list(obj, "depends_on")? {
-            let premise = params::entry(premise, "premise")?;
-            let field_name = params::text(premise, "field")?;
-            let value_name = params::opt_text(premise, "value")?;
-            let Some((field, values)) = document_field(&fields, &graph, &field_name)? else {
-                let name = blocked
-                    .get(&normalize(&field_name))
-                    .cloned()
-                    .unwrap_or(field_name);
-                warnings.push(format!(
-                    "rule \"{text}\" is not checked until \"{name}\" is decided"
-                ));
-                waiting.push(pending_premise(&name, value_name.as_deref()));
-                continue;
-            };
-            match value_name {
-                Some(value_name) => {
-                    let value = values.get(&normalize(&value_name)).ok_or_else(|| {
-                        invalid(format!(
-                            "rule \"{text}\" names value \"{value_name}\", which field \"{field_name}\" does not list"
-                        ))
-                    })?;
-                    premises.push(*value);
-                }
-                None => premises.push(field),
-            }
-        }
+        let built = rule_premises::build(
+            obj,
+            &text,
+            &fields,
+            &graph,
+            &blocked,
+            &declared,
+            &mut warnings,
+        )?;
         let mut rule_properties = map([
             ("text", json!(text)),
             ("source_page", params::number(obj, "page")?),
             ("form_key", json!(key)),
         ]);
-        if !waiting.is_empty() {
-            rule_properties.insert("premises_pending".to_owned(), json!(waiting));
+        if !built.pending.is_empty() {
+            rule_properties.insert("premises_pending".to_owned(), json!(built.pending));
+        }
+        if let Some(groups) = built.groups {
+            rule_properties.insert("premise_groups".to_owned(), groups);
         }
         let id = writes.create_entity(FORM_RULE, &text, None, rule_properties)?;
         counts.rules += 1;
         let mut linked = HashSet::new();
-        for target in premises {
+        for target in built.targets {
             if linked.insert(target) {
                 writes.link(id, EdgeRelation::DependsOn, target);
             }
@@ -2241,6 +2226,14 @@ fn settle_pending(
     let mut settled = Vec::new();
     for rule in graph.of_type(FORM_RULE) {
         if prop_text(rule, "form_key") != form {
+            continue;
+        }
+        if prop(rule, "premise_groups").is_some() {
+            if let Some(text) =
+                rule_premises::settle(graph, writes, rule, &folded, field, values, warnings)?
+            {
+                settled.push(text);
+            }
             continue;
         }
         let pending = pending_premises(rule);
@@ -2781,6 +2774,7 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
     let args = params::args(params)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     replay_necessity::check(doc)?;
+    super::replay_premises::check(doc)?;
     let nodes = params::list(doc, "nodes")?;
     let edges = params::list(doc, "edges")?;
     let log = params::list(doc, "log")?;
@@ -2840,6 +2834,11 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
                 .map(|k| id_of(k).map(|id| id.to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
             properties.insert("means".to_owned(), json!(mapped));
+        }
+        if let Some(groups) = properties.get("premise_groups") {
+            let mapped =
+                super::premises::map_targets(groups, |key| id_of(key).map(|id| id.to_string()))?;
+            properties.insert("premise_groups".to_owned(), mapped);
         }
         // A field's names in vocabularies are keys as well as a property.
         if entity_type == FIELD {

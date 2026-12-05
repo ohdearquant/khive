@@ -128,6 +128,25 @@ pub(crate) fn label(entity: &Entity) -> String {
 /// The premises a rule could not bind when it was loaded: each a field wording
 /// and an optional value name, waiting for that wording to be decided.
 pub(crate) fn pending_premises(rule: &Entity) -> Vec<(String, Option<String>)> {
+    if let Some(groups) = prop(rule, "premise_groups") {
+        return groups
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|leaf| {
+                let pending = leaf.get("pending")?;
+                Some((
+                    pending.get("field")?.as_str()?.to_owned(),
+                    pending
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                ))
+            })
+            .collect();
+    }
     prop(rule, "premises_pending")
         .and_then(Value::as_array)
         .map(|list| {

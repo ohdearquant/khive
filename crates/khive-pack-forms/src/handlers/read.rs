@@ -8,10 +8,10 @@ use khive_types::EdgeRelation;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::params;
 use super::views::{field_reply, usage};
 use super::write::{replay_necessity, DECISION, LOG_KEYS};
 use super::Ctx;
+use super::{params, premises};
 use crate::store::{
     aliases, definition, invalid, is_general, is_stating, is_system, label, line_relation, prop,
     prop_text, props, scalar, strings, type_of, wordings, Graph, FORM_KEY_SEPARATOR,
@@ -319,19 +319,22 @@ pub(super) fn names(graph: &Graph, ids: &[Uuid]) -> Vec<String> {
         .collect()
 }
 
-fn rules_of(graph: &Graph, form_key: &str) -> Vec<Value> {
+fn rules_of(graph: &Graph, form_key: &str) -> Result<Vec<Value>, RuntimeError> {
     graph
         .of_type(FORM_RULE)
         .into_iter()
-        .filter(|r| prop_text(r, "form_key").as_deref() == Some(form_key))
+        .filter(|rule| prop_text(rule, "form_key").as_deref() == Some(form_key))
         .map(|rule| {
-            json!({
-                "id": rule.id.to_string(),
-                "text": prop_text(rule, "text"),
+            let mut view = json!({
+                "id": rule.id.to_string(), "text": prop_text(rule, "text"),
                 "page": prop(rule, "source_page"),
                 "premises": names(graph, &graph.out(rule.id, EdgeRelation::DependsOn)),
                 "conclusions": names(graph, &graph.out(rule.id, EdgeRelation::Enables)),
-            })
+            });
+            if let Some(groups) = premises::of(rule)? {
+                view["when"] = premises::view(graph, &groups)?;
+            }
+            Ok(view)
         })
         .collect()
 }
@@ -413,6 +416,11 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
         "edges": edges.iter().map(|(s, r, t)| json!({"source": s, "relation": r, "target": t})).collect::<Vec<_>>(),
     });
     match type_of(root) {
+        FORM_RULE => {
+            if let Some(groups) = premises::of(root)? {
+                reply["when"] = premises::view(&graph, &groups)?;
+            }
+        }
         FORM => {
             let key = graph.key(root.id).unwrap_or_default();
             reply["outline"] = outline(&graph, root)?;
@@ -424,7 +432,7 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             reply["relations_pending"] = prop(root, "relations_pending")
                 .cloned()
                 .unwrap_or(json!([]));
-            reply["rules"] = json!(rules_of(&graph, &key));
+            reply["rules"] = json!(rules_of(&graph, &key)?);
             reply["related"] = json!({
                 "competes_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::CompetesWith)),
                 "composed_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::ComposedWith)),
@@ -889,7 +897,7 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
 
     let nodes: Vec<Value> = by_key
         .iter()
-        .map(|(key, node)| {
+        .map(|(key, node)| -> Result<Value, RuntimeError> {
             let mut properties = props(node);
             if let Some(means) = properties.get("means") {
                 let mapped: Vec<String> = strings(Some(means))
@@ -899,15 +907,26 @@ pub(crate) async fn export(ctx: &Ctx<'_>, _params: Value) -> Result<Value, Runti
                     .collect();
                 properties.insert("means".to_owned(), json!(mapped));
             }
-            json!({
+            if let Some(groups) = properties.get("premise_groups") {
+                let mapped = premises::map_targets(groups, |id| {
+                    Uuid::parse_str(id)
+                        .ok()
+                        .and_then(|id| keys.get(&id).cloned())
+                        .ok_or_else(|| {
+                            invalid("a grouped premise target cannot be exported without loss")
+                        })
+                })?;
+                properties.insert("premise_groups".to_owned(), mapped);
+            }
+            Ok(json!({
                 "key": key,
                 "type": type_of(node),
                 "name": node.name,
                 "description": node.description,
                 "properties": properties,
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let mut edges: Vec<(String, &'static str, String)> = graph
         .edges()
         .iter()

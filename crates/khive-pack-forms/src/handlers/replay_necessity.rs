@@ -10,10 +10,10 @@ use crate::vocab::{self, FORM_ITEM, LINE_RELATIONS, NECESSITIES};
 const NECESSITY_FORMAT: &str = "khive.forms/2";
 
 pub(crate) fn export_format(nodes: &[Value]) -> &'static str {
-    if nodes
-        .iter()
-        .any(|node| node["type"] == FORM_ITEM && node["properties"]["necessity"] == "not_stated")
-    {
+    if nodes.iter().any(|node| {
+        (node["type"] == FORM_ITEM && node["properties"]["necessity"] == "not_stated")
+            || node["properties"].get("premise_groups").is_some()
+    }) {
         NECESSITY_FORMAT
     } else {
         FORMAT
