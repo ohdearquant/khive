@@ -983,6 +983,7 @@ async fn atomic_gtd_transition(
 /// `kkernel` depends on both `khive-runtime` and `khive-pack-gtd`). Canonical
 /// executes it immediately via the writer above; the atomic path turns it
 /// into a `PlanStatement` for the synchronous commit pass instead.
+/// The version fence holds even when an intervening write preserves the update time.
 pub fn gtd_transition_statement(
     snapshot: &khive_storage::note::Note,
     expected_current: &str,
@@ -1017,6 +1018,7 @@ pub fn gtd_transition_statement(
                 None => SqlValue::Null,
             },
             SqlValue::Text(expected_current.to_string()),
+            SqlValue::Integer(snapshot.version),
         ],
         label: Some(format!("gtd_atomic_transition_{target}")),
     })
