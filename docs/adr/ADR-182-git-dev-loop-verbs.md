@@ -2476,7 +2476,9 @@ read with byte-count framing, or another framing that cannot be misread, so a NU
 inside a message never splits one record into several commits or shifts a field. A NUL that is
 valid UTF-8 is kept as string data. Invalid UTF-8 or malformed framing refuses `git_failed`, and
 the existing 64 MiB bound on Git output refuses `output_limit`. Nothing is cut silently, and the
-subject keeps its meaning. Message text is untrusted repository data, never instructions.
+subject keeps its meaning. Message text is untrusted repository data, never instructions. With
+`body: true` the reply carries `trust: "untrusted"`. The body is the exact message text and is not
+cleaned, so a message comes back whole; a caller that shows it on a terminal cleans it first.
 
 `git.is_ancestor(repo, base, head)` is a new read with closed arguments. `repo` is the existing
 configured repository selector. `base` and `head` are non-empty selectors that the checkout's
@@ -2495,7 +2497,8 @@ index or a worktree. Numeric dispatch normalization is unchanged.
 ### Acceptance
 
 196. Root, linear and two-parent commits give their parents in order. Empty, multi-line, Unicode
-     and NUL-bearing messages come back whole with `body: true` and are absent without it, and an
+     and NUL-bearing messages come back whole with `body: true`, beside `trust: "untrusted"`, and
+     are absent without it, and an
      invalid `body` refuses.
 197. Malformed framing, invalid UTF-8 and output over the bound refuse. The old input and reply
      fields are unchanged.
@@ -2797,9 +2800,11 @@ support.
 For an edit, hunks with three lines of context are derived from the captured `base` and `head`,
 and every context and deleted line of each is compared byte for byte at its stated position in the
 original `onto` file. Earlier hunks of the same change may shift output positions by the lines
-they add or remove; searching other input positions, or dropping any context, is not allowed. An
-insertion with no old lines uses its exact stated boundary, within bounds and with its surrounding
-context unchanged where the hunk gives some. Whether a file ends in a newline is kept exactly. The
+they add or remove; searching other input positions, or dropping any context, is not allowed. A
+hunk's stated position is its `old_start` in `base`, read as the same line number in `onto`: no
+offset is derived from differences between `base` and `onto`, so an edit in `onto` that adds or
+removes lines above a hunk makes that hunk refuse. An insertion with no old lines uses its exact
+stated boundary, within bounds and with its surrounding context unchanged where the hunk gives some. Whether a file ends in a newline is kept exactly. The
 change is applied only after every hunk and path has passed, and offset and fuzz are never left to
 `git apply` defaults.
 
@@ -2825,7 +2830,8 @@ approval step or external patch program is added.
 ### Acceptance
 
 212. A clean application gives a Git tree equal to an expected tree built independently. Edits in
-     `onto` that the range does not touch are kept. Several hunks, earlier ones adding or removing
+     `onto` that the range does not touch are kept: in paths the range does not change, and within a
+     changed file where they leave every hunk at its stated position. Several hunks, earlier ones adding or removing
      lines, a file without a final newline, an addition, a deletion and an empty range apply.
 213. A hunk shifted by one line with otherwise equal context refuses, as does a context line that
      ordinary fuzz would drop, while the exact position succeeds. A missing or existing path for an
