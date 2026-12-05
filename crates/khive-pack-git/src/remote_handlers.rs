@@ -13,8 +13,8 @@ use crate::local_handlers::{
 };
 use crate::receipts::{self, Disposition, Receipt};
 use crate::remote_transport::{
-    ApiRequest, FetchFailure, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest,
-    RemoteError,
+    ApiFailure, ApiRequest, FetchFailure, FetchRequest, Fetched, PushFailure, PushRefusal,
+    PushRequest, RemoteError,
 };
 use crate::sql::sql;
 use crate::write_argv::{reject_force, validate_ref_name, validate_repo_path};
@@ -26,6 +26,7 @@ impl Failure {
             reason,
             ambiguous: true,
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -38,10 +39,35 @@ impl From<RemoteError> for Failure {
                 reason: "remote_rate_limited",
                 ambiguous: false,
                 detail: reset.map(|at| format!("the allowance returns at epoch second {at}")),
+                remote_refusal: None,
             },
             RemoteError::Unavailable => Self::refused("remote_unavailable"),
             RemoteError::InvalidResponse => Self::refused("remote_response"),
             RemoteError::Unknown => Self::unknown("remote_unknown"),
+        }
+    }
+}
+
+impl From<ApiFailure> for Failure {
+    fn from(error: ApiFailure) -> Self {
+        match error {
+            ApiFailure::Remote(error) => error.into(),
+            ApiFailure::Refused(refusal) => {
+                let mut detail = format!("status {}", refusal.status());
+                if let Some(message) = refusal.message() {
+                    detail.push_str(": ");
+                    detail.push_str(message);
+                }
+                if refusal.message_cut() {
+                    detail.push_str(" [cut at 1000 characters]");
+                }
+                Self {
+                    reason: "remote_refused",
+                    ambiguous: false,
+                    detail: Some(detail),
+                    remote_refusal: Some(refusal),
+                }
+            }
         }
     }
 }
@@ -165,6 +191,7 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
             reason: "force_denied",
             ambiguous: false,
             detail: Some(error.to_string()),
+            remote_refusal: None,
         })?;
     }
     validate_repo_path(Path::new(required(params, "repo")?))
@@ -182,14 +209,14 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
             None => {
                 return Err(Failure::invalid(
                     "expected_remote is required; use null only for an absent remote branch",
-                ))
+                ));
             }
             Some(Value::Null) => {}
             Some(Value::String(sha)) => oid(sha)?,
             _ => {
                 return Err(Failure::invalid(
                     "expected_remote must be a 40-hex SHA or null",
-                ))
+                ));
             }
         }
     } else if verb == "git.fetch" {
@@ -201,7 +228,7 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
             _ => {
                 return Err(Failure::invalid(
                     "expected_remote must be a 40-hex SHA when given",
-                ))
+                ));
             }
         }
     } else if verb == "git.issue_open" {
@@ -508,7 +535,7 @@ impl GitPack {
         body: Option<Value>,
     ) -> Result<Value, Failure> {
         self.remote_transport()
-            .api(secret, ApiRequest { method, path, body })
+            .api_reported(secret, ApiRequest { method, path, body })
             .await
             .map_err(Failure::from)
     }
@@ -604,7 +631,7 @@ impl GitPack {
             GitIdentityProof::User => self.api(secret, "GET", "user".into(), None).await?,
             GitIdentityProof::Installation => self
                 .remote_transport()
-                .viewer(secret)
+                .viewer_reported(secret)
                 .await
                 .map_err(Failure::from)?,
         };
@@ -773,7 +800,7 @@ impl GitPack {
         }
         let review = self
             .remote_transport()
-            .review_decision(secret, &target.slug, n)
+            .review_decision_reported(secret, &target.slug, n)
             .await?;
         receipt.result["review_decision"] = json!({
             "source":"github.pullRequest.reviewDecision",

@@ -20,6 +20,7 @@ pub(crate) struct Failure {
     pub(crate) reason: &'static str,
     pub(crate) ambiguous: bool,
     pub(crate) detail: Option<String>,
+    pub(crate) remote_refusal: Option<crate::remote_transport::ApiRefusal>,
 }
 
 impl Failure {
@@ -28,6 +29,7 @@ impl Failure {
             reason: "invalid_params",
             ambiguous: false,
             detail: Some(detail.into()),
+            remote_refusal: None,
         }
     }
 
@@ -36,6 +38,7 @@ impl Failure {
             reason,
             ambiguous: false,
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -56,6 +59,7 @@ impl From<LocalGitError> for Failure {
             reason: error.code(),
             ambiguous: error.is_ambiguous(),
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -66,6 +70,7 @@ impl From<RuntimeError> for Failure {
             reason: "receipt_storage",
             ambiguous: true,
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -120,6 +125,7 @@ fn path_refusal(reason: &'static str, detail: String) -> Failure {
         reason,
         ambiguous: false,
         detail: Some(detail),
+        remote_refusal: None,
     }
 }
 
@@ -640,7 +646,7 @@ impl GitPack {
             Err(_) => {
                 return self
                     .finish_local(token, receipt, Err(Failure::refused("git_failed")))
-                    .await
+                    .await;
             }
         };
         let _guard = lock.lock().await;
@@ -1124,6 +1130,15 @@ impl GitPack {
                 Ok(result)
             }
             Err(failure) => {
+                if let (false, "remote_refused", Some(refusal)) =
+                    (failure.ambiguous, failure.reason, &failure.remote_refusal)
+                {
+                    receipt.result["remote_refusal"] = json!({
+                        "status": refusal.status(),
+                        "message": refusal.message(),
+                        "message_cut": refusal.message_cut(),
+                    });
+                }
                 detail = failure.detail;
                 receipt.disposition = if failure.ambiguous {
                     Disposition::Unknown

@@ -320,7 +320,7 @@ impl GitPack {
         }
         let download = self
             .remote_transport()
-            .download(
+            .download_reported(
                 secret,
                 endpoint(slug, &format!("actions/jobs/{id}/logs")),
                 log_limit(),

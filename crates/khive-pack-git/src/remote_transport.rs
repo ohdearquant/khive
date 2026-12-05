@@ -14,6 +14,14 @@ use zeroize::Zeroizing;
 
 use crate::git_env;
 
+#[path = "api_diagnostics.rs"]
+mod api_diagnostics;
+pub use api_diagnostics::{ApiFailure, ApiRefusal};
+
+#[cfg(test)]
+#[path = "api_transport_tests.rs"]
+mod api_transport_tests;
+
 #[path = "fetch_diagnostics.rs"]
 mod fetch_diagnostics;
 pub use fetch_diagnostics::{FetchDiagnostic, FetchFailure, FetchTransportClass};
@@ -127,6 +135,36 @@ pub enum Fetched {
 #[async_trait]
 pub trait RemoteTransport: Send + Sync {
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError>;
+    /// Additive API refusal diagnostics; old transports keep exactly their published errors.
+    async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
+        self.api(token, request).await.map_err(ApiFailure::from)
+    }
+    /// Review-decision read with the same optional refusal evidence.
+    async fn review_decision_reported(
+        &self,
+        token: &str,
+        slug: &str,
+        number: u64,
+    ) -> Result<Value, ApiFailure> {
+        self.review_decision(token, slug, number)
+            .await
+            .map_err(ApiFailure::from)
+    }
+    /// Viewer read with the same optional refusal evidence.
+    async fn viewer_reported(&self, token: &str) -> Result<Value, ApiFailure> {
+        self.viewer(token).await.map_err(ApiFailure::from)
+    }
+    /// Download with refusal diagnostics from its redirect or download response.
+    async fn download_reported(
+        &self,
+        token: &str,
+        path: String,
+        limit: u64,
+    ) -> Result<Download, ApiFailure> {
+        self.download(token, path, limit)
+            .await
+            .map_err(ApiFailure::from)
+    }
     /// Read the platform's aggregate review decision and the head it describes.
     async fn review_decision(
         &self,
@@ -268,7 +306,7 @@ async fn run(
             stdin.write_all(&input).await?;
         }
         let (stdout, _stderr, status) = tokio::try_join!(
-            bounded(stdout, 8 * 1024 * 1024),
+            bounded(stdout, API_RESPONSE_LIMIT),
             bounded(stderr, 64 * 1024),
             child.wait()
         )?;
@@ -280,6 +318,8 @@ async fn run(
     Ok(result)
 }
 
+/// The existing complete API response bound, also used for an explicit download refusal.
+const API_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 /// Header bytes accepted before a response body begins.
 const HEADER_LIMIT: usize = 64 * 1024;
 /// How long one download may take, end to end.
@@ -302,14 +342,16 @@ fn header_end(bytes: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Read a response printed as a header block, a blank line and a body. The header block is kept
-/// whole up to `HEADER_LIMIT`; of the body only the last `limit` bytes are kept, and every body
-/// byte is counted. Returns the header block, the kept bytes and the body's full length.
+/// whole up to `HEADER_LIMIT`; of a successful body's bytes only the last `limit` are kept.
+/// Explicit refusals use the existing complete API response bound instead, independent of the
+/// caller's successful-log tail. Every body byte is counted. Returns the header block, the kept
+/// bytes and the body's full length.
 async fn read_by_end(
     mut pipe: impl AsyncRead + Unpin,
     limit: u64,
 ) -> std::io::Result<(Vec<u8>, Vec<u8>, u64)> {
     use tokio::io::AsyncReadExt;
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut head = Vec::new();
     let mut body = Vec::new();
     let mut in_body = false;
@@ -328,6 +370,11 @@ async fn read_by_end(
             if let Some((end, start)) = header_end(&head) {
                 body = head.split_off(start);
                 head.truncate(end);
+                if std::str::from_utf8(&head).is_ok_and(|headers| {
+                    status_failure(status_code(headers), headers) == RemoteError::Refused
+                }) {
+                    limit = API_RESPONSE_LIMIT;
+                }
                 total = body.len() as u64;
                 in_body = true;
             } else if head.len() > HEADER_LIMIT {
@@ -418,16 +465,38 @@ fn status_failure(status: Option<u16>, headers: &str) -> RemoteError {
 }
 
 /// The downloaded log's response; a body is returned only under a 2xx status.
+#[cfg(test)]
 fn parse_download(
     success: bool,
     headers: &[u8],
     kept: Vec<u8>,
     total: u64,
 ) -> Result<Download, RemoteError> {
+    parse_download_reported(success, headers, kept, total).map_err(RemoteError::from)
+}
+
+fn parse_download_reported(
+    success: bool,
+    headers: &[u8],
+    kept: Vec<u8>,
+    total: u64,
+) -> Result<Download, ApiFailure> {
     let headers = std::str::from_utf8(headers).map_err(|_| RemoteError::InvalidResponse)?;
     let status = status_code(headers);
     if !success || !status.is_some_and(|status| (200..300).contains(&status)) {
-        return Err(status_failure(status, headers));
+        let failure = status_failure(status, headers);
+        return Err(match (failure, status) {
+            (RemoteError::Refused, Some(status)) => {
+                // A tail cut through JSON is not a complete response and cannot supply a message.
+                let body = if kept.len() as u64 == total {
+                    kept.as_slice()
+                } else {
+                    &[]
+                };
+                ApiFailure::Refused(ApiRefusal::from_response(status, body, None))
+            }
+            (failure, _) => failure.into(),
+        });
     }
     Ok(Download { kept, total })
 }
@@ -444,19 +513,30 @@ fn plain(text: &str) -> bool {
 /// The location the platform's reply to the log request redirects to. The platform answers that
 /// request with a redirect to a short-lived location on another host, and the redirect is never
 /// followed by the process that holds the credential.
+#[cfg(test)]
 fn parse_redirect(success: bool, reply: &[u8]) -> Result<String, RemoteError> {
+    parse_redirect_reported(success, reply, "").map_err(RemoteError::from)
+}
+
+fn parse_redirect_reported(success: bool, reply: &[u8], token: &str) -> Result<String, ApiFailure> {
     let end = header_end(reply).map_or(reply.len(), |(end, _)| end);
     let headers = std::str::from_utf8(&reply[..end]).map_err(|_| RemoteError::InvalidResponse)?;
     if !success {
-        return Err(RemoteError::Unavailable);
+        return Err(RemoteError::Unavailable.into());
     }
     match status_code(headers) {
         Some(301 | 302 | 303 | 307 | 308) => header_value(headers, "location")
             .filter(|location| location.starts_with("https://") && plain(location))
             .map(str::to_string)
-            .ok_or(RemoteError::InvalidResponse),
-        Some(status) if (200..300).contains(&status) => Err(RemoteError::InvalidResponse),
-        status => Err(status_failure(status, headers)),
+            .ok_or_else(|| RemoteError::InvalidResponse.into()),
+        Some(status) if (200..300).contains(&status) => Err(RemoteError::InvalidResponse.into()),
+        status => Err(match (status_failure(status, headers), status) {
+            (RemoteError::Refused, Some(status)) => {
+                let body = header_end(reply).map_or(&[][..], |(_, start)| &reply[start..]);
+                ApiFailure::Refused(ApiRefusal::from_response(status, body, Some(token)))
+            }
+            (failure, _) => failure.into(),
+        }),
     }
 }
 
@@ -517,7 +597,7 @@ impl GhTransport {
         token: &str,
         request: ApiRequest,
         effect: bool,
-    ) -> Result<Value, RemoteError> {
+    ) -> Result<Value, ApiFailure> {
         let dir = tempfile::tempdir().map_err(|_| RemoteError::Unavailable)?;
         let mut command = isolated("gh");
         command
@@ -545,13 +625,19 @@ impl GhTransport {
         }
         command.arg(request.path);
         let (success, bytes) = run(command, input, effect).await?;
-        parse_api_response(success, bytes, token, effect)
+        parse_api_response_reported(success, bytes, token, effect)
     }
 }
 
 #[async_trait]
 impl RemoteTransport for GhTransport {
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError> {
+        self.api_reported(token, request)
+            .await
+            .map_err(RemoteError::from)
+    }
+
+    async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
         let effect = request.method != "GET";
         self.call_api(token, request, effect).await
     }
@@ -562,6 +648,17 @@ impl RemoteTransport for GhTransport {
         slug: &str,
         number: u64,
     ) -> Result<Value, RemoteError> {
+        self.review_decision_reported(token, slug, number)
+            .await
+            .map_err(RemoteError::from)
+    }
+
+    async fn review_decision_reported(
+        &self,
+        token: &str,
+        slug: &str,
+        number: u64,
+    ) -> Result<Value, ApiFailure> {
         let (owner, name) = slug.split_once('/').ok_or(RemoteError::InvalidResponse)?;
         let number = i32::try_from(number).map_err(|_| RemoteError::InvalidResponse)?;
         let response = self.call_api(token, ApiRequest {
@@ -577,16 +674,20 @@ impl RemoteTransport for GhTransport {
         if response.get("errors").is_some_and(|errors| {
             !errors.is_null() && errors.as_array().is_none_or(|errors| !errors.is_empty())
         }) {
-            return Err(RemoteError::InvalidResponse);
+            return Err(RemoteError::InvalidResponse.into());
         }
         response
             .pointer("/data/repository/pullRequest")
             .filter(|pr| pr.is_object())
             .cloned()
-            .ok_or(RemoteError::InvalidResponse)
+            .ok_or_else(|| RemoteError::InvalidResponse.into())
     }
 
     async fn viewer(&self, token: &str) -> Result<Value, RemoteError> {
+        self.viewer_reported(token).await.map_err(RemoteError::from)
+    }
+
+    async fn viewer_reported(&self, token: &str) -> Result<Value, ApiFailure> {
         let response = self
             .call_api(
                 token,
@@ -602,13 +703,13 @@ impl RemoteTransport for GhTransport {
         if response.get("errors").is_some_and(|errors| {
             !errors.is_null() && errors.as_array().is_none_or(|errors| !errors.is_empty())
         }) {
-            return Err(RemoteError::InvalidResponse);
+            return Err(RemoteError::InvalidResponse.into());
         }
         response
             .pointer("/data/viewer")
             .filter(|viewer| viewer.is_object())
             .cloned()
-            .ok_or(RemoteError::InvalidResponse)
+            .ok_or_else(|| RemoteError::InvalidResponse.into())
     }
 
     /// None is the explicitly local, credential-free Git transport; HTTPS uses Some.
@@ -673,9 +774,20 @@ impl RemoteTransport for GhTransport {
         path: String,
         limit: u64,
     ) -> Result<Download, RemoteError> {
+        self.download_reported(token, path, limit)
+            .await
+            .map_err(RemoteError::from)
+    }
+
+    async fn download_reported(
+        &self,
+        token: &str,
+        path: String,
+        limit: u64,
+    ) -> Result<Download, ApiFailure> {
         let config = curl_config(&format!("{API_ORIGIN}{path}"), Some(token))?;
         let (success, reply) = run(curl(), Some(config.as_bytes().to_vec()), false).await?;
-        let location = parse_redirect(success, &reply)?;
+        let location = parse_redirect_reported(success, &reply, token)?;
         let config = curl_config(&location, None).map_err(|_| RemoteError::InvalidResponse)?;
         let mut command = curl();
         let mut child = khive_runtime::process_retry::spawn_retrying_executable_busy_async(
@@ -701,7 +813,7 @@ impl RemoteTransport for GhTransport {
             .await
             .map_err(|_| RemoteError::Unavailable)?
             .map_err(|_| RemoteError::Unavailable)?;
-        parse_download(success, &headers, kept, total)
+        parse_download_reported(success, &headers, kept, total)
     }
 
     async fn fetch(
@@ -1130,12 +1242,22 @@ fn place(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(test)]
 fn parse_api_response(
     success: bool,
     bytes: Vec<u8>,
     token: &str,
     effect: bool,
 ) -> Result<Value, RemoteError> {
+    parse_api_response_reported(success, bytes, token, effect).map_err(RemoteError::from)
+}
+
+fn parse_api_response_reported(
+    success: bool,
+    bytes: Vec<u8>,
+    token: &str,
+    effect: bool,
+) -> Result<Value, ApiFailure> {
     let raw = Zeroizing::new(bytes);
     let text = std::str::from_utf8(&raw).map_err(|_| {
         if effect {
@@ -1163,20 +1285,18 @@ fn parse_api_response(
         // missing permission and has no reason to stop asking.
         if matches!(status, Some(403 | 429)) {
             if let Some(reset) = spent_allowance(headers) {
-                return Err(RemoteError::RateLimited { reset });
+                return Err(RemoteError::RateLimited { reset }.into());
             }
         }
         // Only explicit platform refusals prove there was no effect. Server or
         // transport failures can follow a committed write.
-        return Err(
-            if matches!(status, Some(400 | 401 | 403 | 404 | 405 | 409 | 422)) {
-                RemoteError::Refused
-            } else if effect {
-                RemoteError::Unknown
-            } else {
-                RemoteError::Unavailable
-            },
-        );
+        return Err(match status {
+            Some(status @ (400 | 401 | 403 | 404 | 405 | 409 | 422)) => ApiFailure::Refused(
+                ApiRefusal::from_response(status, body.as_bytes(), Some(token)),
+            ),
+            _ if effect => RemoteError::Unknown.into(),
+            _ => RemoteError::Unavailable.into(),
+        });
     }
     // No native diagnostics are exposed, and echoed token material cannot
     // enter typed results or receipts even when a platform response is hostile.

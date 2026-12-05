@@ -79,10 +79,13 @@ pub(super) fn clean(value: Option<&Value>, limit: usize, altered: &mut bool) -> 
 }
 
 pub(super) fn refuse(failure: Failure) -> RuntimeError {
-    // A spent allowance is the one refusal whose detail the caller needs: when to ask again.
+    let reported_refusal = failure.remote_refusal.is_some();
     match (failure.reason, failure.detail) {
         ("remote_rate_limited", Some(detail)) => {
             RuntimeError::InvalidInput(format!("remote_rate_limited: {detail}"))
+        }
+        ("remote_refused", Some(detail)) if reported_refusal => {
+            RuntimeError::InvalidInput(format!("remote_refused: {detail}"))
         }
         (reason, _) => RuntimeError::InvalidInput(reason.into()),
     }

@@ -19,3 +19,6 @@ including uncompleted runs counted by status; `checks.total` remains the platfor
 and `checks.truncated` still reports whether the read cap omitted rows. Filtering out rows
 does not make the read truncated. The existing cap of 500 fetched runs remains, so counts
 cover those fetched rows when the platform has more. Statuses and reviews are unchanged.
+
+[Platform refusals](platform-refusals.md) include the HTTP status and available
+cleaned message, without writing an operation receipt.
