@@ -119,12 +119,12 @@ pub(crate) static FORMS_HANDLERS: [HandlerDef; 12] = [
     },
     HandlerDef {
         name: "forms.subjects",
-        description: "List the subjects one form revision declares, each with its kind, role, qualifier, row count and relations under their canonical term names. Without a revision, the revision loaded last; the reply names the revision it read and every revision of the form in load order. Writes nothing.",
+        description: "List the subjects one form revision declares, each with its kind, role, qualifier, row count and relations under their canonical term names. Without a revision, the current revision: the one with the greatest stored creation time, ties broken by the greater revision string in byte order, a missing revision string ranking below a present one. The reply names the revision it read and every revision of the form in that order. Writes nothing.",
         visibility: Visibility::Verb,
         category: VerbCategory::Assertive,
         params: &[
             param("form", "string", true, "A form_id, or form_id@revision."),
-            param("revision", "string", false, "The revision to read; default the one loaded last."),
+            param("revision", "string", false, "The revision to read; default the current one: greatest stored creation time, with ties broken by the greater revision string in byte order."),
         ],
     },
     HandlerDef {
