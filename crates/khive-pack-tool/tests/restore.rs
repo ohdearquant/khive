@@ -812,3 +812,6 @@ async fn both_verbs_agree_in_catalog_dispatch_and_classification() {
         true
     );
 }
+
+#[path = "restore/clock.rs"]
+mod clock;

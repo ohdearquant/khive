@@ -18,6 +18,8 @@ use khive_types::{EventKind, SubstrateKind, ToolCheckDecidedPayload};
 use crate::pin::{invalidating_registration, registration_snapshot, visible_registration};
 use crate::RegistryPin;
 
+pub(crate) mod restore_cutoff;
+
 /// Read a bounded non-negative integer; absent or null returns the supplied default.
 /// The caller supplies a maximum of at least one.
 pub fn opt_u32(params: &Value, key: &str, default: u32, max: u32) -> Result<u32, RuntimeError> {
@@ -1513,7 +1515,13 @@ pub(crate) async fn set_grant_status(
     } else {
         None
     };
-    let pin = registration.as_ref().map(|row| row.pin()).transpose()?;
+    let (pin, decided_at) = match registration.as_ref() {
+        Some(row) => {
+            let (pin, decided_at) = row.pin_and_decision_timestamp(now)?;
+            (Some(pin), decided_at)
+        }
+        None => (None, now),
+    };
     #[cfg(test)]
     if let Ok((ready, release)) =
         GRANT_PREPARED_PAUSE.try_with(|(ready, release)| (ready.clone(), release.clone()))
@@ -1592,7 +1600,7 @@ pub(crate) async fn set_grant_status(
                           expires_at = ?4, decision_note = ?5, registry_id = ?6, definition_digest = ?7, \
                           invalidated_by_registry_id = ?8, invalidated_at = ?9, uses_left = ?10 \
                           WHERE namespace = ?11 AND id = ?12".into(),
-                    params: vec![SqlValue::Text(status.clone()), SqlValue::Integer(now),
+                    params: vec![SqlValue::Text(status.clone()), SqlValue::Integer(decided_at),
                         SqlValue::Text(decided_by.clone()), opt_int(expires_at), opt_text(note.as_deref()),
                         opt_text(registry_id.as_deref()), opt_text(definition_digest.as_deref()),
                         opt_text(invalidated_by_registry_id.as_deref()), opt_int(invalidated_at),
