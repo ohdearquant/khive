@@ -331,6 +331,8 @@ fn same_diagnostic_database(a: &OpenedDiagnosticBackend, b: &OpenedDiagnosticBac
 /// for each storage capability, plus a lazily-loaded embedder.
 #[derive(Clone)]
 pub struct KhiveRuntime {
+    pub(crate) neighbor_cursor_domain: uuid::Uuid,
+    core_neighbor_cursor_domain: Option<uuid::Uuid>,
     pub(crate) visibility_receipts: Arc<crate::visibility_receipts::ReceiptCapability>,
     pub(crate) visibility_cutover: Arc<crate::visibility_receipts::ReceiptCutover>,
     core_visibility_cutover: Arc<crate::visibility_receipts::ReceiptCutover>,
@@ -916,6 +918,8 @@ impl KhiveRuntime {
             cutover_validated,
         ));
         Self {
+            neighbor_cursor_domain: uuid::Uuid::new_v4(),
+            core_neighbor_cursor_domain: None,
             visibility_receipts,
             core_visibility_cutover: visibility_cutover.clone(),
             visibility_cutover,
@@ -973,6 +977,13 @@ impl KhiveRuntime {
             "with_core_backend must not be called on the main runtime"
         );
         core.pool().main_pool_generation();
+        if !self
+            .core_backend
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &core))
+        {
+            self.core_neighbor_cursor_domain = Some(uuid::Uuid::new_v4());
+        }
         if !self
             .core_config_lock_ledger
             .as_ref()
@@ -1112,6 +1123,10 @@ impl KhiveRuntime {
                     ),
                 };
                 KhiveRuntime {
+                    neighbor_cursor_domain: self
+                        .core_neighbor_cursor_domain
+                        .expect("core binding has a cursor domain"),
+                    core_neighbor_cursor_domain: None,
                     visibility_receipts: self.visibility_receipts.clone(),
                     visibility_cutover: self.core_visibility_cutover.clone(),
                     core_visibility_cutover: self.core_visibility_cutover.clone(),
