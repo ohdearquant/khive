@@ -928,6 +928,29 @@ impl KhiveRuntime {
         required_events: Vec<khive_storage::Event>,
         companions: Vec<crate::atomic_plan::PlanStatement>,
     ) -> RuntimeResult<(Entity, EntityUpdateReport)> {
+        self.restore_tool_registry_entity_with_unit_check(
+            token,
+            expected,
+            restored_at,
+            required_events,
+            companions,
+            None,
+        )
+        .await
+    }
+
+    /// Restore a retired Tool registration and revalidate its owning pack's
+    /// prepared decision on the same writer. A refusal rolls back the row,
+    /// companion writes, and required events together.
+    pub async fn restore_tool_registry_entity_with_unit_check(
+        &self,
+        token: &NamespaceToken,
+        expected: &Entity,
+        restored_at: i64,
+        required_events: Vec<khive_storage::Event>,
+        companions: Vec<crate::atomic_plan::PlanStatement>,
+        check: Option<UnitCheck<()>>,
+    ) -> RuntimeResult<(Entity, EntityUpdateReport)> {
         use khive_types::pack::{pack_registry_tag, TOOL_REGISTRY_ENTITY_KIND, TOOL_REGISTRY_TAG};
         if expected.namespace != token.namespace().as_str()
             || expected.kind != TOOL_REGISTRY_ENTITY_KIND.name()
@@ -974,7 +997,7 @@ impl KhiveRuntime {
                 companions,
                 Vec::new(),
                 None,
-                None,
+                check,
             )
             .await?;
         Ok((entity, report))
