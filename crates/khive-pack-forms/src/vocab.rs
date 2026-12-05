@@ -63,8 +63,14 @@ pub(crate) const VALUE_TYPES: [&str; 5] = ["text", "date", "amount", "identifier
 pub(crate) const MAX_ROWS: u64 = 100;
 
 /// How necessary a line is: every row of it, none, any one line of a named
-/// group, or at least one row of a repeating line.
-pub(crate) const NECESSITIES: [&str; 4] = ["required", "optional", "one_of", "at_least_one_row"];
+/// group, at least one row of a repeating line, or explicitly not stated by the source.
+pub(crate) const NECESSITIES: [&str; 5] = [
+    "required",
+    "optional",
+    "one_of",
+    "at_least_one_row",
+    "not_stated",
+];
 
 /// How two answers compare when a constraint holds their lines to match or
 /// to differ: as written, with case and spacing folded, by their digits

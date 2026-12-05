@@ -18,6 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   string labels and export/replay identities remain compatible; malformed, ambiguous or missing
   targets refuse the whole load. Object selectors refuse fractional orders while item loading
   keeps accepting them; exact textual item-key matching is unchanged (#7239).
+- Forms accepts explicit `necessity:"not_stated"` on asking and requiring lines, preserving
+  existing omission/null defaults. Such lines create no necessity-derived missing requirement;
+  the Operation frontier counts unmet requiring lines under `no_necessity`. Exports with this
+  semantic extension use `khive.forms/2`, and replay refuses a version-1 payload carrying it
+  (#7239).
+- Forms rules accept subject-scoped premises and bounded positive alternatives through
+  `when: {any: [{all: [...]}]}`. Scope stays within the rule's own form revision, unresolved
+  vocabulary keeps the entire rule unchecked, and export/replay preserves grouping and scope
+  using `khive.forms/2` (#7239). Existing unscoped conjunctions and answer placement keep
+  their behavior. Every binary serving that store must be upgraded before the first rule using
+  these features is loaded.
+- Forms rules can retain learned provenance and bounded evidence without acquiring printed-rule
+  authority. `forms.check` lists them in `learned_rules` with `checked:false`; they never gate
+  lines or change consistency. Learned identities and evidence survive `khive.forms/2` replay,
+  and a version-1 marker cannot bypass the semantic guard (#7239).
 
 ### Changed
 
@@ -29,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `forms.check` validates grouped premises only for the requested form revisions. A malformed
+  rule or deleted premise target belonging to another form no longer refuses an unrelated check;
+  selecting the affected form still refuses.
 - `operation.open` with no type, and `operation.import_records` of an operation with no type, are
   refused with `instance_in_type_namespace` and write nothing when the namespace written publishes
   any operation definition, as a typed open and a typed import already were in the namespace holding
