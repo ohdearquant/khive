@@ -775,6 +775,7 @@ impl Fixture {
                 credential_resolver: vec![resolver.display().to_string(), "{ref}".into()],
                 contract_faults: fault.is_some(),
                 fault: fault.map(str::to_string),
+                public_write_rules: Vec::new(),
             },
             ..RuntimeConfig::no_embeddings()
         };
