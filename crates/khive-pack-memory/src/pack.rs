@@ -107,7 +107,20 @@ impl Pack for MemoryPack {
 // Illocutionary classification (Searle 1976):
 //   Commissive — commits caller to a persistent change
 //   Assertive  — retrieves/presents state of affairs
-static MEMORY_HANDLERS: [HandlerDef; 11] = [
+static MEMORY_HANDLERS: [HandlerDef; 12] = [
+    HandlerDef {
+        name: "memory.supersede_census",
+        description: "Read one page of stored supersedes whose local target namespace differs from the edge or carrier namespace and local, including declared owned namespaces. Examines at most 1000 rows across all work; an empty findings page may still have a cursor. Reads only the caller's visible edge/carrier namespaces and changes no domain records. Remote targets and dangling local edges are reported without endpoint details.",
+        visibility: Visibility::Verb,
+        category: VerbCategory::Assertive,
+        params: &[ParamDef {
+            name: "cursor",
+            param_type: "string",
+            required: false,
+            description: "Opaque continuation from the preceding page, valid for the same process, backend and effective read scope. Omit to start; restart without it when unavailable or when its source changed.",
+            resolution_mode: IdResolutionMode::NotApplicable,
+        }],
+    },
     // Commissive: commits a memory to the namespace
     HandlerDef {
         name: "memory.remember",
@@ -667,6 +680,7 @@ impl PackRuntime for MemoryPack {
     ) -> Result<Value, RuntimeError> {
         match verb {
             "memory.remember" => self.handle_remember(token, params).await,
+            "memory.supersede_census" => self.handle_supersede_census(token, params).await,
             "memory.feedback" => self.handle_feedback(token, params, registry).await,
             "memory.recall" => {
                 self.handle_recall_with_deadline(token, params, registry)

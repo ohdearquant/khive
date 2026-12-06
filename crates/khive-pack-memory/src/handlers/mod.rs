@@ -16,6 +16,7 @@ mod remember;
 #[cfg(test)]
 mod session_visibility_tests;
 mod sub_handlers;
+mod supersede_census;
 #[cfg(test)]
 mod tests;
 
