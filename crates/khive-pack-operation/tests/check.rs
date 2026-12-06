@@ -186,17 +186,17 @@ impl Store {
         .await
     }
 
-    async fn record(&self, operation: &str, items: Value) {
-        self.record_as(site(), operation, items).await;
+    async fn record(&self, operation: &str, items: Value) -> Value {
+        self.record_as(site(), operation, items).await
     }
 
-    async fn record_as(&self, identity: RequestIdentity, operation: &str, items: Value) {
+    async fn record_as(&self, identity: RequestIdentity, operation: &str, items: Value) -> Value {
         self.call(
             identity,
             "operation.record",
             json!({"operation": operation, "items": items}),
         )
-        .await;
+        .await
     }
 
     /// Removes the operation's actor rows, as a store from before ADR-222 Amendment 11 holds
@@ -282,14 +282,14 @@ async fn an_eligibility_fact_before_consent_gives_one_finding_and_the_same_front
     let store = Store::new().await;
     store.define(study_type(after_consent())).await;
     let early = store.enrol().await;
-    store
+    let early_records = store
         .record(
             &early,
             json!([eligible("eligible-1", 1), act("consent-1", CONSENT, 2)]),
         )
         .await;
     let late = store.enrol().await;
-    store
+    let late_records = store
         .record(
             &late,
             json!([act("consent-1", CONSENT, 2), eligible("eligible-1", 3)]),
@@ -313,8 +313,28 @@ async fn an_eligibility_fact_before_consent_gives_one_finding_and_the_same_front
     );
     assert!(store.check(&late, json!({})).await.is_empty());
 
-    let early = store.frontier(&early).await;
-    let late = store.frontier(&late).await;
+    let mut early = store.frontier(&early).await;
+    let mut late = store.frontier(&late).await;
+    // The two append orders give the same consent different record sequences.
+    // Check both references before comparing the rest of the frontier.
+    for (frontier, records) in [(&mut early, early_records), (&mut late, late_records)] {
+        let act = records["recorded"]
+            .as_array()
+            .expect("record receipts")
+            .iter()
+            .find(|record| record["key"] == "consent-1")
+            .expect("consent receipt");
+        let consent = frontier["steps"]
+            .as_array_mut()
+            .expect("frontier steps")
+            .iter_mut()
+            .find(|step| step["step"] == CONSENT)
+            .expect("consent step");
+        let unit = consent["units"][0].as_object_mut().expect("consent unit");
+        assert_eq!(unit.get("basis"), Some(&json!("recorded")));
+        let expected = act["sequence"].as_i64().expect("consent sequence");
+        assert_eq!(unit.remove("sequence"), Some(json!(expected)));
+    }
     for key in ["complete", "items", "groups", "not_asked", "steps"] {
         assert_eq!(early[key], late[key], "{key}: {early} against {late}");
     }
