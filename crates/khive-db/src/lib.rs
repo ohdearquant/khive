@@ -170,3 +170,6 @@ mod reader_lease_tests;
 
 #[cfg(test)]
 mod raw_sql_reader_admission_tests;
+
+#[cfg(test)]
+mod memory_census_query_tests;
