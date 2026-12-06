@@ -1871,9 +1871,9 @@ Each arm names the control that must turn it red.
 
 ## Amendment 8 (2026-12-06): Property Bytes on Successful Update Audit Rows (#7283)
 
-**Status: Proposed.** The field, measurement and presence rules below require approval before
-implementation. The existing accepted contract remains in force pending acceptance of this
-amendment.
+**Status**: Accepted (2026-12-06). The field, measurement and presence rules below are accepted
+for implementation. Until that implementation lands, successful update rows keep the two-field
+record object described in Decision (b).
 
 ### Context
 
@@ -1888,7 +1888,7 @@ to the audit path. The request's `properties` can be absent on a content-only up
 only a patch. A later store read can observe another update and attribute its size to the wrong
 request. Use the result size captured for this operation.
 
-### Proposed measurement and presence rules
+### Measurement and presence rules
 
 Add `properties_bytes` to each successful `update` audit row that already carries
 `resource.record`:
@@ -1949,7 +1949,7 @@ Keep `resource.record` beside `resource.units`. The response's `usage`, the clos
 `cost_unit`, audit row counts, admission and settlement remain unchanged. Record enrichment is
 limited to successful updates. Failed, refused and rolled-back updates retain their existing
 audit shape. Existing compare-and-set, unchanged-update, embedding, indexing, retention and
-version semantics remain in force. This proposal applies only to existing supported update
+version semantics remain in force. This amendment applies only to existing supported update
 forms.
 
 ### Acceptance before implementation release
