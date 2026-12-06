@@ -385,13 +385,20 @@ mod read_only_policy_tests {
         runtime
     }
 
-    async fn seed_runtime(runtime: khive_runtime::KhiveRuntime, name: &str) -> String {
-        let server = super::KhiveMcpServer::new_with_mounts_and_config(runtime, None)
-            .await
-            .expect("prepare current production pack schema");
-        let id = create_and_read_back(&server, name).await;
-        super::settle_exec_storage_before_return(server).await;
-        id
+    fn seed_runtime(
+        runtime: khive_runtime::KhiveRuntime,
+        name: &str,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = String> + '_>> {
+        // The child seeds two writable stores before exercising read-only boot.
+        // Keep that boot and dispatch state out of the child test future.
+        super::box_exec_continuation(move || async move {
+            let server = super::KhiveMcpServer::new_with_mounts_and_config(runtime, None)
+                .await
+                .expect("prepare current production pack schema");
+            let id = create_and_read_back(&server, name).await;
+            super::settle_exec_storage_before_return(server).await;
+            id
+        })
     }
 
     async fn seed_file(path: &Path, name: &str, packs: &[&str]) -> String {
