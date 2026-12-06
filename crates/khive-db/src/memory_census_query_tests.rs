@@ -169,6 +169,86 @@ fn id(number: usize) -> String {
     format!("12345678-0000-0000-0000-{number:012x}")
 }
 
+#[test]
+fn public_constructors_bind_the_exact_bounded_queries_and_live_carrier_recheck() {
+    use crate::memory_census;
+    use khive_storage::{SqlStatement, SqlValue};
+    use uuid::Uuid;
+
+    let conn = fixture();
+    note(
+        &conn,
+        1,
+        "readable",
+        "memory",
+        false,
+        Value::Text(r#"{"supersedes":"12345678"}"#.into()),
+    );
+    note(&conn, 2, "readable", "memory", true, Value::Null);
+    edge(&conn, 3, "readable", "supersedes", false);
+    let read = |statement: SqlStatement| {
+        let arguments: Vec<Value> = statement
+            .params
+            .into_iter()
+            .map(|value| match value {
+                SqlValue::Text(value) => Value::Text(value),
+                SqlValue::Integer(value) => Value::Integer(value),
+                _ => panic!("unexpected census parameter type"),
+            })
+            .collect();
+        let mut query = conn.prepare(&statement.sql).unwrap();
+        assert!(query.readonly());
+        let columns = query.column_count();
+        query
+            .query_map(rusqlite::params_from_iter(arguments.iter()), |row| {
+                (0..columns)
+                    .map(|column| row.get::<_, Value>(column))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let first = Uuid::parse_str(&id(1)).unwrap();
+    assert_eq!(
+        memory_census::carrier_page("readable", None, 1).sql,
+        CARRIERS
+    );
+    assert_eq!(memory_census::edge_page("readable", None, 1).sql, EDGES);
+    assert_eq!(
+        memory_census::target_page("12345678", "12345679", None, 1).sql,
+        TARGETS
+    );
+    assert_eq!(
+        read(memory_census::carrier_page("readable", None, 1)).len(),
+        1
+    );
+    assert!(read(memory_census::carrier_page("readable", Some(first), 1)).is_empty());
+    assert!(read(memory_census::carrier_page("readable", None, 1001)).is_empty());
+    assert_eq!(
+        read(memory_census::edge_page("readable", None, 1))[0][0],
+        Value::Text(id(3))
+    );
+    assert_eq!(
+        read(memory_census::target_page(
+            "12345678",
+            "12345679",
+            Some(first),
+            1
+        ))[0][0],
+        Value::Text(id(2))
+    );
+    let current = read(memory_census::carrier(first, "readable"));
+    assert_eq!(current[0][2], Value::Integer(1));
+    assert_eq!(current[0][3], Value::Text("12345678".into()));
+    assert!(read(memory_census::carrier(first, "other")).is_empty());
+    assert!(read(memory_census::carrier(
+        Uuid::parse_str(&id(2)).unwrap(),
+        "readable"
+    ))
+    .is_empty());
+}
+
 fn note(
     conn: &Connection,
     number: usize,

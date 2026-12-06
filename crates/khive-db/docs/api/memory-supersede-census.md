@@ -53,11 +53,13 @@ seeks and growth controls. They still require native execution by the owner.
 
 ## Memory consumer seam
 
-Memory already has `self.runtime.sql()`. Its later handler can acquire a
-`SqlReader` and call `query_all(SqlStatement { sql, params, label })` with these
-statements and bound `SqlValue` parameters. No storage trait change is required
-for that SQLite path. The SQL should enter that consumer's normal SQL catalog;
-this prerequisite adds no unused public Rust function.
+The public `khive_db::memory_census` module constructs the exact statements as
+`SqlStatement` values: `carrier_page`, `edge_page`, `target_page`, and the single
+live-row `carrier` recheck. These functions execute nothing and provide no
+policy, masking, or cursor. The Runtime consumer uses its own `SqlReader`,
+charges the shared row budget, and protects the returned target IDs. It also
+checks a resumed carrier's exact namespace, version, and stored value before
+using a hidden prefix boundary. No storage trait change is required.
 
 Only a namespace already in the caller's visible set may reach a carrier or edge
 query. The handler must not substitute the writable or owned sets. Target pages
