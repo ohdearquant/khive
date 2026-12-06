@@ -77,7 +77,7 @@ const REPO: ParamDef = param(
 
 pub(crate) const CHECKOUT: HandlerDef = HandlerDef {
     name: "git.checkout",
-    description: "Read one resolved commit into an immutable khive tree manifest without changing refs, index or working files. A symlink becomes a mode 120000 entry whose blob is its literal target; submodules refuse. With paths, only the entries at or beneath those paths are read, each path matched as literal text, into a scoped tree that git.commit refuses; a path that names nothing at the commit refuses path_not_found before any blob is read. Returns commit, tree, paths when given, and receipt_id.",
+    description: "Read one resolved commit into an immutable khive tree manifest without changing refs, index or working files. A symlink becomes a mode 120000 entry whose blob is its literal target; submodules refuse. With paths, only the entries at or beneath those paths are read, each path matched as literal text, into a scoped tree that git.commit refuses; a path that names nothing at the commit refuses path_not_found before any blob is read. Returns commit, tree (khive manifest), git_tree (the complete root Git tree of commit, including a scoped checkout), paths when given, and receipt_id.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
     params: &[

@@ -371,6 +371,13 @@ impl NoteSupersedeTarget {
             None => return Ok(Some(Self::INVALID_TARGET.into())),
             Some(_) => return Err(StorageError::Internal("invalid memory namespace".into())),
         };
+        if KhiveRuntime::supersede_target_is_hidden(
+            &self.scope,
+            &self.carrier_namespace,
+            &namespace,
+        ) {
+            return Ok(Some(Self::INVALID_TARGET.into()));
+        }
         Ok(KhiveRuntime::supersede_target_namespace_refusal(
             &self.scope,
             &self.carrier_namespace,
@@ -965,7 +972,8 @@ impl KhiveRuntime {
     ) -> RuntimeResult<khive_storage::note::Note> {
         crate::keyed_memory::validate_memory_key(key)?;
         let mut matches = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_live_notes_by_key(token.namespace().as_str(), key, kind)
             .await?;
         if let Some(scope) = mailbox {

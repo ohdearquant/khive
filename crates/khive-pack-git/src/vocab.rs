@@ -157,7 +157,7 @@ pub(crate) static GIT_HANDLERS: [HandlerDef; 30] = [
     },
     HandlerDef {
         name: "git.commit",
-        description: "Commit a complete tree manifest with actor identity and an atomic expected-head compare, or use the legacy paths form. Tree commits require the tool pack and actor mapping, preserve the index/worktree, and return receipt_id with the SHA. A scoped tree, including one edited from a scoped tree, refuses scoped_tree naming its scope before any git command runs. Paths retain their legacy behavior.",
+        description: "Commit a complete tree manifest with actor identity and an atomic expected-head compare, or use the legacy paths form. Tree commits require the tool pack and actor mapping, preserve the index/worktree, and return receipt_id with the SHA. A scoped tree, including one edited from a scoped tree, refuses scoped_tree naming its scope before any git command runs. Paths retain their legacy behavior. Both forms normally return git_tree, the root Git tree object id of sha; tree still names a khive manifest. If a paths commit succeeds but a following read fails, it returns disposition=committed and unavailable field reasons, omitting only the unread metadata; do not retry the commit.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[

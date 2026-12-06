@@ -179,6 +179,7 @@ type Result<T> = std::result::Result<T, LocalGitError>;
 pub(crate) struct Checkout {
     pub commit: String,
     pub tree: String,
+    pub git_tree: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -505,7 +506,7 @@ async fn run_async_with_snapshot(
     .map_err(|_| LocalGitError::new("git_failed", "git object worker did not complete"))?
 }
 
-fn validate_oid(value: &str, field: &str) -> Result<()> {
+pub(crate) fn validate_oid(value: &str, field: &str) -> Result<()> {
     if !crate::object_id::is_40_hex(value.as_bytes()) {
         return Err(LocalGitError::new(
             "invalid_params",
@@ -553,6 +554,24 @@ fn resolve_commit_sync(program: &Path, repo: &Path, reference: &str) -> Result<S
         program,
         repo,
         &["rev-parse", "--verify", "--end-of-options", &reference],
+        None,
+        None,
+        false,
+    )?)
+}
+
+/// The complete root tree of an already captured commit, never a second read of HEAD.
+pub(crate) fn commit_root_tree(program: &Path, repo: &Path, commit: &str) -> Result<String> {
+    validate_oid(commit, "commit")?;
+    oid_output(&run_git(
+        program,
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{commit}^{{tree}}"),
+        ],
         None,
         None,
         false,
@@ -750,9 +769,28 @@ pub(crate) async fn checkout_reusing(
         Ok(bytes) => oid_output(&bytes)?,
         Err(error) => return Err(fetch::unresolved(program, repo, requested, error).await),
     };
+    let git_tree = oid_output(
+        &run_async_with_snapshot(
+            program,
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{commit}^{{tree}}"),
+            ],
+            None,
+            &mut filters,
+        )
+        .await?,
+    )?;
     if let (Some(namespace), None) = (namespace, &scope) {
         if let Some(tree) = checkout_reuse::reusable_tree(rt, namespace, repo, &commit).await {
-            return Ok(Checkout { commit, tree });
+            return Ok(Checkout {
+                commit,
+                tree,
+                git_tree,
+            });
         }
     }
     let listing = match &scope {
@@ -837,7 +875,11 @@ pub(crate) async fn checkout_reusing(
         None => tree::store_from_value(rt, &value).await?,
         Some(scope) => tree::store_tree(rt, &entries, Some(scope)).await?,
     };
-    Ok(Checkout { commit, tree })
+    Ok(Checkout {
+        commit,
+        tree,
+        git_tree,
+    })
 }
 
 /// The refusal for a checkout whose manifest would exceed the tree limit. A whole-tree checkout

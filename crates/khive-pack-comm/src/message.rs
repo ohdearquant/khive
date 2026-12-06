@@ -146,6 +146,27 @@ fn attach_outbound_id_to_ambiguous_write(outbound_id: Uuid, error: RuntimeError)
     }
 }
 
+fn message_write_failure(
+    outbound_id: Uuid,
+    sole_atomic_write: bool,
+    prior_write_unproven: bool,
+    error: RuntimeError,
+) -> RuntimeError {
+    match attach_outbound_id_to_ambiguous_write(outbound_id, error) {
+        RuntimeError::Storage(error) if sole_atomic_write => {
+            RuntimeError::atomic_write_failure(error)
+        }
+        other
+            if prior_write_unproven
+                && matches!(&other, RuntimeError::Storage(_))
+                && other.retryable_failure_context().is_some() =>
+        {
+            other.after_possible_domain_write()
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn note_to_message_json(note: &Note) -> Value {
     #[cfg(test)]
     crate::handlers::read_cluster_tests::observe_message_render();
@@ -412,6 +433,21 @@ pub(crate) async fn dual_write_message_with_transport(
     identity: Option<&crate::idempotency::MessageIdentity>,
     transport: Option<khive_runtime::comm_transport::SenderEnvelope>,
 ) -> Result<MessageWrite, RuntimeError> {
+    // Attached and node sends are outside this operation-local sole-write proof.
+    let prior_write_unproven = verb == "comm.send"
+        && (!attachments.is_empty()
+            || transport.is_some()
+            || to_actor.is_some_and(|actor| {
+                crate::node_route::classify_recipient(actor)
+                    != crate::node_route::RecipientForm::Local
+            }));
+    let sole_atomic_write = verb == "comm.send"
+        && from_actor.is_some()
+        && to_actor.is_some_and(|actor| {
+            crate::node_route::classify_recipient(actor) == crate::node_route::RecipientForm::Local
+        })
+        && attachments.is_empty()
+        && transport.is_none();
     let recipient_ns_str = to.trim();
     if from != recipient_ns_str {
         // When actor labels are provided this is an actor-addressed local send;
@@ -715,8 +751,9 @@ pub(crate) async fn dual_write_message_with_transport(
             extra_statements,
         )
         .await
-        .map_err(|error| attach_outbound_id_to_ambiguous_write(outbound_id, error))?
-        {
+        .map_err(|error| {
+            message_write_failure(outbound_id, sole_atomic_write, prior_write_unproven, error)
+        })? {
             khive_runtime::keyed_message::KeyedMessageWrite::Created {
                 notes,
                 embedding_truncation,
@@ -739,7 +776,9 @@ pub(crate) async fn dual_write_message_with_transport(
             extra_statements,
         )
         .await
-        .map_err(|error| attach_outbound_id_to_ambiguous_write(outbound_id, error))?
+        .map_err(|error| {
+            message_write_failure(outbound_id, sole_atomic_write, prior_write_unproven, error)
+        })?
     };
     drop(external_admission_guard);
     Ok(MessageWrite {

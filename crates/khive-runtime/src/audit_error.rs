@@ -73,6 +73,7 @@ impl RuntimeError {
             | Self::LintFix { source, .. } => source.audit_error_class(),
             Self::RefusedWithEvents { context } => context.source.audit_error_class(),
             Self::BatchWrite { context } => context.source.audit_error_class(),
+            Self::AfterPossibleDomainWrite { source } => source.audit_error_class(),
             Self::WithResolution { context } => context.source.audit_error_class(),
             Self::SearchRead { context } => context.source().audit_error_class(),
             Self::Storage(error) => storage_class(error),

@@ -15,6 +15,8 @@ use super::{
 use crate::server::KhiveMcpServer;
 use crate::tools::request::RequestParams;
 
+include!("project_embedding_tests.rs");
+
 const MAINTAINER: &str = "maintainer";
 const LIST_REFUSAL: &str = "the verbs that take project are";
 

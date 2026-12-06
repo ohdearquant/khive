@@ -1,6 +1,7 @@
 use super::*;
 
-include!("tests/wire_values_tests.rs");
+#[path = "tests/wire_values_tests.rs"]
+mod wire_values_tests;
 
 const SENTINEL_TOKEN: &str = "SENTINEL-TOKEN-DO-NOT-LEAK-abcdef123456";
 

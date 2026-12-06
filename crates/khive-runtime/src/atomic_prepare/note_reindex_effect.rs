@@ -18,7 +18,7 @@ pub(super) async fn apply(
     note_id: Uuid,
     version: i64,
 ) -> RuntimeResult<Option<PostCommitEmbeddingOutcome>> {
-    let Some(note) = runtime.notes(token)?.get_note(note_id).await? else {
+    let Some(note) = runtime.notes_async(token).await?.get_note(note_id).await? else {
         return Ok(None);
     };
     if note.version != version {
@@ -40,7 +40,7 @@ async fn notify_if_current(
     note: &Note,
     reindex: RuntimeResult<impl Into<NoteReindexReport>>,
 ) -> RuntimeResult<Option<PostCommitEmbeddingOutcome>> {
-    let current = match runtime.notes(token)?.get_note(note.id).await {
+    let current = match runtime.notes_async(token).await?.get_note(note.id).await {
         Ok(current) => current,
         // A failed re-read must not hide the reindex failure.
         Err(error) => return reindex.and(Err(error.into())),

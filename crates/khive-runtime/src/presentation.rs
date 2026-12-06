@@ -762,6 +762,8 @@ const LIFECYCLE_NULL_PRESERVE: &[&str] = &[
     "pending_rows_limit",
     "oldest_pending_created_at",
     "oldest_pending_age_secs",
+    "held_external_id_unverifiable_rows",
+    "held_delivery_unknown_rows",
 ];
 
 /// Empty collection fields that define a stable response envelope and must
@@ -958,24 +960,12 @@ pub fn present_with_policy_at(
                 && value.get("has_more").and_then(Value::as_bool) == Some(false)
                 && value.get("next_offset").is_some_and(Value::is_null)
                 && value.get("items").is_some_and(Value::is_array);
-            // These root paths are selected by the registered agenda handler,
-            // never by a payload marker or a nested lookalike. The cursor's
-            // timestamp spelling and full UUID jointly define its seek position.
+            // The registered agenda handler preserves the cursor's exact timestamp
+            // and full UUID because they jointly define its seek position.
             let mut value = value;
             let agenda_next = (policy == VerbPresentationPolicy::AgendaContinuation)
                 .then(|| value.as_object_mut().and_then(|map| map.remove("next")))
                 .flatten();
-            let empty_collection = match policy {
-                VerbPresentationPolicy::AgendaContinuation => Some("events"),
-                VerbPresentationPolicy::SessionList => Some("sessions"),
-                _ => None,
-            }
-            .filter(|key| {
-                value
-                    .get(*key)
-                    .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty)
-            });
             let config = AgentTransformConfig {
                 preserved_nulls: LIFECYCLE_NULL_PRESERVE.iter().copied().collect(),
                 scores: SCORE_FIELDS.iter().copied().collect(),
@@ -989,6 +979,7 @@ pub fn present_with_policy_at(
                     inside_properties: false,
                     object_properties: false,
                     array_member: false,
+                    structural_root_arrays: policy.structural_root_arrays(),
                     receipt_context: match policy {
                         VerbPresentationPolicy::StreamAppendReceipt => ReceiptContext::AppendRoot,
                         VerbPresentationPolicy::StreamBatchReceipts => ReceiptContext::BatchRoot,
@@ -1004,9 +995,6 @@ pub fn present_with_policy_at(
                 }
                 if let Some(next) = agenda_next {
                     map.insert("next".into(), next);
-                }
-                if let Some(key) = empty_collection {
-                    map.insert(key.into(), Value::Array(Vec::new()));
                 }
             }
             value
@@ -1101,6 +1089,7 @@ struct AgentTreeContext {
     inside_properties: bool,
     object_properties: bool,
     array_member: bool,
+    structural_root_arrays: &'static [&'static str],
     receipt_context: ReceiptContext,
 }
 
@@ -1176,6 +1165,9 @@ fn transform_agent(
                         inside_properties: child_inside_properties,
                         object_properties: child_object_properties,
                         preserve_list_envelope,
+                        preserve_declared_array: context
+                            .structural_root_arrays
+                            .contains(&k.as_str()),
                         receipt_context: child_receipt_context,
                     },
                 );
@@ -1202,6 +1194,7 @@ fn transform_agent(
                             inside_properties: context.inside_properties,
                             object_properties: context.object_properties,
                             array_member: true,
+                            structural_root_arrays: &[],
                             receipt_context: if context.receipt_context
                                 == ReceiptContext::BatchResults
                             {
@@ -1235,6 +1228,7 @@ struct AgentFieldContext {
     inside_properties: bool,
     object_properties: bool,
     preserve_list_envelope: bool,
+    preserve_declared_array: bool,
     receipt_context: ReceiptContext,
 }
 
@@ -1255,11 +1249,11 @@ fn transform_field_agent(
                 None
             }
         }
-        // Stable page-envelope arrays remain present even when empty.
+        // Both stable page envelopes and registered root arrays keep their empty collection.
         Value::Array(a)
-            if context.preserve_list_envelope
-                && a.is_empty()
-                && EMPTY_ARRAY_PRESERVE.contains(&key) =>
+            if a.is_empty()
+                && (context.preserve_declared_array
+                    || (context.preserve_list_envelope && EMPTY_ARRAY_PRESERVE.contains(&key))) =>
         {
             Some(value)
         }
@@ -1304,6 +1298,7 @@ fn transform_field_agent(
                 inside_properties: context.inside_properties,
                 object_properties: context.object_properties,
                 array_member: false,
+                structural_root_arrays: &[],
                 receipt_context: context.receipt_context,
             },
         )),

@@ -573,8 +573,8 @@ async fn read_only_standalone_verbs_and_tools_list_use_only_native_catalog() {
                 assert_eq!(reply["summary"]["succeeded"], 1, "{ops}: {reply}");
                 let result = &reply["results"][0]["result"];
                 if expected.is_empty() && presentation == "agent" {
-                    // Agent presentation drops empty arrays, just as for the ordinary catalog.
-                    assert!(result.get("verbs").is_none(), "{ops}: {reply}");
+                    // The registered catalog keeps its structural verbs array in Agent mode.
+                    assert_eq!(result["verbs"], json!([]), "{ops}: {reply}");
                 } else {
                     assert_eq!(native_catalog_names(result), expected, "{ops}: {reply}");
                 }

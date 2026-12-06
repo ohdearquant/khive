@@ -65,7 +65,8 @@ pub use request_context::{
 };
 pub use sparse::{SparseStore, SparseStoreFactory};
 pub use sql::{
-    AtomicUnitOp, BoxFuture, SqlAccess, SqlReader, SqlRowConsumer, SqlWriter, TopLevelMaintenance,
+    AtomicUnitOp, BoxFuture, DatabaseCopy, SqlAccess, SqlReader, SqlRowConsumer, SqlWriter,
+    TopLevelMaintenance,
 };
 pub use telemetry::{
     ChannelBackoffArmedPayload, ChannelBackoffResetPayload, ChannelHeartbeatPersistFailedPayload,

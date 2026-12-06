@@ -50,6 +50,59 @@ store. Namespace-scoped variants
 non-empty; the store itself remains namespace-agnostic — callers pass namespace on
 each query.
 
+For note acquisition on an async task, use `backend.notes_async().await` or
+`backend.notes_for_namespace_async(namespace).await`. Both return a ready store after the
+notes schema and sequence repair finish on a blocking thread. The backend's `NoteStore`
+capability methods use this path too. Existing `notes()` and `notes_for_namespace()` remain
+eager synchronous accessors, including for callers using them as schema barriers before
+direct SQL; they can block and should not be used for cold acquisition on an async worker.
+
+Lazy notes initialization shares one attempt plus one retry for nonretryable failures across
+handles and namespaces. An attempted failure retains its original error. Request cancellation,
+writer-pool checkout timeout, volume-lock contention, and SQLite busy/locked refusals do not
+consume this budget or replace the last nonretryable failure. After both counted attempts fail,
+later acquisition refuses without another writer checkout and reports the last failure; reopen
+the backend before retrying. This bound does not replace the serving schema barrier. Cancellation
+before admission performs no schema work. Once admitted, the unit finishes and retains its result
+even if its caller stops waiting. A successful sequence repair is still counted once per backend.
+
+## Bounded database copies
+
+`SqlAccess::copy_database(destination, deadline)` implements ADR-100's accepted
+storage copy with parameter-bound `VACUUM INTO`. The destination must be absolute,
+with an existing parent and no destination or destination sidecars. Source and
+source-sidecar names are refused after resolving the parent. The operation keeps
+an exclusively created output handle, checks its identity before and after the
+statement, and requires a nonempty held file before reporting its path and size.
+On Unix it also syncs the parent directory. In-memory databases and governed code
+maps refuse this operation.
+
+A copy uses its own read-only source connection with `SQLITE_OPEN_NOFOLLOW` and
+verified synchronous/query-only settings. It consumes no pooled reader,
+reader-admission slot, or writer task. Its infrastructure open is counted and a
+fixed `database-copy` span attributes the held snapshot to the pool's source
+identity. Only one copy per physical source runs in a process. An interrupt
+watcher and SQLite progress callback enforce the required deadline; the span and
+connection are released on completion, refusal, timeout, or unwind.
+
+Concurrent writers can commit, but the copy can delay WAL checkpoint progress
+while its read snapshot is held. The holder registry is process-local; an
+out-of-process backup scheduler must separately report its activity. Copying does
+not directly open or copy source sidecars. Destination checks are separate from
+SQLite's open: directory-entry substitution remains outside the caller-owned
+directory boundary documented in ADR-100. Failure removes the destination only
+while it still names the owned file. Journal cleanup begins only once the SQLite
+statement is attempted; a sidecar appearing before that point is left alone. If
+initial output identity capture fails, one retry may establish ownership for
+cleanup only. If identity remains unavailable, the error names the retained
+output instead of unlinking by path alone. Cleanup errors name their paths.
+A killed process can leave incomplete files, and only an
+`Ok` result marks a copy complete. Cancellation of the awaiting task does not
+stop its blocking worker before the required deadline.
+
+This is the storage primitive. Scheduling, backup-registry configuration-time
+map exclusion, and cross-process backup health remain host responsibilities.
+
 ## Guarded note property patches
 
 `NoteStore::try_patch_note_properties` updates one live note only while its ID,
@@ -150,6 +203,40 @@ Before cutover, also quiesce every Phase-4a application reader/writer or prove
 it cannot access the database. Only a GC-only worker has narrow completed-V21
 compatibility; start Phase-4b serving after exact-current topology validation.
 
+## Admin inspection
+
+Use `inspect_database` only from an external admin process with no SQLite connection
+to the target database or its sidecars, including through an alias. This caller
+precondition is not detected at runtime. Header and sidecar probes open and close
+ordinary file handles; on POSIX, a close can release the calling process's SQLite
+locks on the same inode. A daemon must not inspect its own open store through this
+API. A writer in a separate process can remain open during inspection.
+
+`inspect_database(path, include_integrity)` reads an existing database without
+migrations or checkpoints. A live WAL database with an existing readable,
+metadata-writable shared-memory index uses ordinary SQLite read-only access.
+The database and WAL are not written; SQLite can update shared-memory reader
+slots. The existing `inspect_schema_version`, `inspect_schema_is_current`,
+`inspect_page_accounting` and `inspect_integrity` APIs retain their frozen-snapshot
+opening rules.
+
+The returned `AdminInspection` keeps the readable schema version, canonical
+schema-validation error, page-accounting result and optional integrity result
+separate. An integrity refusal does not discard the schema version.
+`AdminInspectionError::RecoveryRequired` distinguishes missing or unusable SHM
+beside a nonempty WAL; `Unavailable` retains other file or SQLite failures.
+Callers can report each backend independently without matching error text or
+turning an unreadable version into zero. Recovery means providing a complete
+frozen snapshot or recovering a writable copy, never deleting a live sidecar.
+
+The access mode describes the opening policy, not proof that a writer exists.
+Sidecar metadata is observed before open and can race concurrent filesystem
+changes. `WalReader` uses ordinary locking; the snapshot branch retains its
+existing frozen-file requirement where it uses immutable mode. The inspector
+does not promise unchanged live SHM bytes or an atomic snapshot across its
+diagnostic reads.
+This library API does not itself change the `kkernel db check` command.
+
 ## Vector storage
 
 `vectors_for_namespace(model_key, embedding_model, dimensions, namespace)` creates a
@@ -158,6 +245,14 @@ compatibility; start Phase-4b serving after exact-current topology validation.
 alphanumeric/underscore. Tables predating the `field`/`embedding_model` columns
 (pre-v0.2.8) are rejected with an explicit error rather than silently dropped —
 vector data is a cache, so callers re-embed after recreating the table.
+
+`VectorStore::provenance_batch(ids)` reads unique subjects in the handle's existing
+model-table and namespace scope. It acquires one reader, probes for the provenance
+sidecar once, and reuses the same indexed point statement and digest validation as
+`provenance(id)`. Missing vectors are omitted; present vectors can retain unknown
+fingerprints. An empty batch needs no reader. Read and decode errors fail the
+batch without returning a partial map. The batch shares reader admission but does
+not promise a new cross-record snapshot.
 
 ## Where this sits
 

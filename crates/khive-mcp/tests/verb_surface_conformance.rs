@@ -8,6 +8,9 @@ use khive_mcp::pack::{KhiveRuntime, PackRegistry, VerbRegistryBuilder};
 use khive_runtime::RuntimeConfig;
 use khive_types::{IdResolutionMode, ParamDef};
 
+#[path = "support/structural_collection_census.rs"]
+mod structural_collection_census;
+
 type Pair = (&'static str, &'static str);
 
 #[derive(Clone, Copy, Debug)]
@@ -265,6 +268,7 @@ fn compiled_handler_metadata_matches_shrink_only_legacy_baseline() {
         "registered population equals discovered population"
     );
     let handlers = metadata.all_handlers_with_names();
+    structural_collection_census::assert_registered_collections(&handlers);
     assert!(!handlers.is_empty(), "handler census must not be vacuous");
     let mut params = Vec::new();
     let mut errors =

@@ -719,7 +719,8 @@ impl GitPack {
                 )
                 .await
                 .map_err(checkout_failure)?;
-                let mut reply = json!({"commit":result.commit, "tree":result.tree});
+                let mut reply =
+                    json!({"commit":result.commit, "tree":result.tree, "git_tree":result.git_tree});
                 if let Some(paths) = paths {
                     reply["paths"] = json!(paths);
                 }
@@ -919,7 +920,7 @@ impl GitPack {
                 )
                 .await?;
                 let mut result = json!({"repo":repo.display().to_string(), "sha":sha, "parent":expected,
-                    "tree":tree, "ref":format!("refs/heads/{branch}"), "receipt_id":receipt.id});
+                    "tree":tree, "git_tree":git_tree, "ref":format!("refs/heads/{branch}"), "receipt_id":receipt.id});
                 // Present only on a two-parent commit, so a one-parent result is unchanged.
                 if let Some(merge_parent) = &merge_parent {
                     result["merge_parent"] = json!(merge_parent);
@@ -1152,7 +1153,7 @@ impl GitPack {
                 | "git.pr_close"
                 | "git.pr_ready"
         ) {
-            self.emit_write_audit(
+            self.emit_write_result_audit(
                 token,
                 &receipt.verb,
                 Path::new(&receipt.repo),
@@ -1173,6 +1174,11 @@ impl GitPack {
                     .result
                     .get("sha")
                     .or_else(|| receipt.result.get("to"))
+                    .and_then(Value::as_str),
+                receipt
+                    .result
+                    .get("git_tree")
+                    .filter(|_| receipt.verb == "git.commit")
                     .and_then(Value::as_str),
             )
             .await;

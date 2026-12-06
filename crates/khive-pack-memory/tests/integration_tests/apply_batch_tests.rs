@@ -483,7 +483,7 @@ async fn test_apply_batch_dry_run_writes_nothing() {
 #[tokio::test]
 async fn test_apply_batch_refusal_codes() {
     let rt = make_runtime();
-    let alice = make_registry_with_actor(rt.clone(), "alice");
+    let alice = st_registry(rt.clone(), "alice", &["bob"], &[]);
     let bob = make_registry_with_actor(rt.clone(), "bob");
     let old = ab_seed(&alice, "egret feeding notes original").await;
     let bob_old = ab_seed(&bob, "egret feeding notes from bob").await;
@@ -1067,14 +1067,12 @@ async fn test_apply_batch_refuses_an_owned_namespace_row_when_the_list_is_empty(
 
     let row = ab_supersede(old, "curlew shoreline tally revised");
     let code = ab_refusal_code(&rt, &alice, row.clone()).await;
-    assert_eq!(code, "old-namespace");
+    assert_eq!(code, "old-unresolved");
     let dry = ab_apply(&alice, "refusals", vec![row], true).await;
-    let message = dry["entries"][0]["reason"]["message"]
-        .as_str()
-        .expect("a refusal carries a message");
-    assert!(
-        message.contains("alice:archive"),
-        "the refusal names the namespace found: {message}"
+    assert!(dry["entries"][0]["old_namespace"].is_null());
+    assert_eq!(
+        dry["entries"][0]["reason"]["message"],
+        format!("no row resolves from id {old}")
     );
 }
 
@@ -1105,7 +1103,7 @@ async fn test_apply_batch_refuses_a_prefix_namespace_that_is_not_listed() {
         ab_supersede(unlisted, "ibis nesting count unlisted revised"),
     )
     .await;
-    assert_eq!(code, "old-namespace");
+    assert_eq!(code, "old-unresolved");
 }
 
 #[tokio::test]

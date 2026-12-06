@@ -1,108 +1,12 @@
 use super::*;
 
-/// One-shot drain: fire all pending, due scheduled events.
+/// Drain the schedule store through an already-admitted replay host.
 ///
-/// - Scans for `scheduled_event` notes with `status="pending"` and
-///   `trigger_at <= now`.
-/// - Dispatches the stored action DSL or reminder inbox delivery in the event's namespace.
-/// - Persists a claim-bound dispatch receipt before lifecycle finalization.
-/// - Marks successful one-shots `"fired"`; failed one-shots return to
-///   `"pending"` for a later pass.
-/// - For repeating events with named aliases (`"daily"` / `"weekly"` /
-///   `"monthly"`), resets status to `"pending"` and advances `trigger_at`.
-///   Unsupported recurrence is rejected at creation and fails closed for
-///   legacy rows (see module-level documentation).
-///
-/// Per-event failures accumulate in the returned [`DrainSummary`] without
-/// aborting the drain.
-pub async fn run_pending_events(
-    db: Option<&str>,
-    namespace: &str,
-    verbose: bool,
-) -> Result<DrainSummary> {
-    run_pending_events_with_config(db, None, namespace, verbose).await
-}
-
-/// One-shot drain with an explicit configuration-file selection.
-///
-/// This is the `kkernel exec --pending-events --config …` entrypoint. The
-/// compatibility wrapper above retains the original discovery behavior for
-/// callers that do not carry a config path.
-pub async fn run_pending_events_with_config(
-    db: Option<&str>,
-    config: Option<&std::path::Path>,
-    namespace: &str,
-    verbose: bool,
-) -> Result<DrainSummary> {
-    // Resolves through the same multi-backend-aware construction the daemon
-    // boot path uses, with the namespace marked explicit but NOT an actor
-    // override — `namespace_explicit: true, actor_explicit: false` — so a
-    // `"local"`-resolved default namespace still falls through to the
-    // project-configured actor. See "Server construction: explicit namespace,
-    // implicit actor" in `crates/khive-mcp/docs/pending-events.md`.
-    let ns = Namespace::parse(namespace)
-        .map_err(|e| anyhow::anyhow!("pending-events: invalid namespace {namespace:?}: {e}"))?;
-    let args = crate::args::Args {
-        db: db.map(str::to_string),
-        actor: None,
-        namespace: None,
-        no_embed: false,
-        pack: Vec::new(),
-        catalog_verbosity: crate::args::CatalogVerbosity::Full,
-        config: config.map(std::path::Path::to_path_buf),
-        daemon: false,
-        read_only: false,
-        lifetime: None,
-        idle_timeout_secs: None,
-        transport: None,
-        bind: None,
-        brain_profile: None,
-        resumed_generation: None,
-    };
-    // A `DatabaseOverrideConflict` raised by the builder must pass through
-    // unchanged so `kkernel exec`'s caller receives it as the top-level error
-    // and `db_override_refusal_envelope`'s `downcast_ref` recognizes it,
-    // emitting the documented JSON refusal envelope. Every other build
-    // failure keeps the generic "pending-events: build server" provenance.
-    let (server, schedule_rt) =
-        match crate::serve::build_server_with_explicit_namespace(&args, ns, true, false).await {
-            Ok(built) => built,
-            Err(error) => {
-                if error
-                    .downcast_ref::<crate::serve::DatabaseOverrideConflict>()
-                    .is_some()
-                {
-                    return Err(error);
-                }
-                return Err(error.context("pending-events: build server"));
-            }
-        };
-    tracing::info!(target: "khive.boot", "{}", crate::serve::resolved_actor_disclosure(server.actor_id()));
-    let rt = schedule_rt.ok_or_else(|| {
-        anyhow::anyhow!(
-            "pending-events: resolved pack set does not include \"schedule\"; nothing to drain"
-        )
-    })?;
-    run_pending_events_on(&rt, &server, verbose).await
-}
-
-/// One-shot drain against an already-constructed [`KhiveRuntime`] +
-/// [`KhiveMcpServer`] pair (ADR-106).
-///
-/// The caller supplies an already-resolved, already-validated pair — both by
-/// reference — so the drain's storage target, actor identity, and pack set
-/// are always identical to the server it is ticking for. `rt` and `server`
-/// serve two different roles that must NOT be collapsed into one: `rt` is
-/// the **schedule pack's own runtime** (the scan/claim/finalize SQL below
-/// reads and CAS-writes `scheduled_event` notes directly through it) while
-/// `server` is the **daemon's live, fully-wired `KhiveMcpServer`**, used
-/// only for `dispatch_action` (replaying a stored action's DSL) — building a
-/// second server from `rt` alone would misroute replayed actions in a
-/// multi-backend deployment. See
-/// `crates/khive-mcp/docs/api/pending-events.md` for the full rationale.
-pub async fn run_pending_events_on(
+/// The store and host can have different backends. The host is responsible for
+/// replaying through its existing executor; no registry or server is rebuilt.
+pub async fn run_pending_events_with_replay(
     rt: &KhiveRuntime,
-    server: &KhiveMcpServer,
+    server: &dyn PendingEventReplay,
     verbose: bool,
 ) -> Result<DrainSummary> {
     run_pending_events_on_with_lease(rt, server, verbose, DispatchLeaseConfig::from_env()).await
@@ -110,7 +14,7 @@ pub async fn run_pending_events_on(
 
 pub(super) async fn run_pending_events_on_with_lease(
     rt: &KhiveRuntime,
-    server: &KhiveMcpServer,
+    server: &dyn PendingEventReplay,
     verbose: bool,
     lease: DispatchLeaseConfig,
 ) -> Result<DrainSummary> {
@@ -349,14 +253,14 @@ pub(super) async fn run_pending_events_on_with_lease(
                 // borrowed or moved in between.
                 let snapshot_trigger_at = trigger_at_str.to_string();
 
-                let policy = khive_pack_schedule::misfire::parse_misfire_policy(
+                let policy = crate::misfire::parse_misfire_policy(
                     properties.as_ref().unwrap_or(&Value::Null),
                 );
                 // Catch-up decisions are made per row at the persisted receipt
                 // precision. Skip rows retain the original pass-wide clock.
                 let now = if matches!(
                     policy,
-                    Ok(khive_pack_schedule::misfire::MisfirePolicy::CatchUpOnce { .. })
+                    Ok(crate::misfire::MisfirePolicy::CatchUpOnce { .. })
                 ) {
                     let micros = misfire_now().timestamp_micros();
                     DateTime::<Utc>::from_timestamp_micros(micros)
@@ -369,10 +273,8 @@ pub(super) async fn run_pending_events_on_with_lease(
                     continue;
                 }
                 let (catch_up, mut admission_error) = match policy {
-                    Ok(khive_pack_schedule::misfire::MisfirePolicy::Skip) => (None, None),
-                    Ok(khive_pack_schedule::misfire::MisfirePolicy::CatchUpOnce {
-                        max_lateness,
-                    }) => {
+                    Ok(crate::misfire::MisfirePolicy::Skip) => (None, None),
+                    Ok(crate::misfire::MisfirePolicy::CatchUpOnce { max_lateness }) => {
                         match select_catch_up_occurrence(
                             properties.as_ref().unwrap_or(&Value::Null),
                             &snapshot_trigger_at,
@@ -452,7 +354,7 @@ pub(super) async fn run_pending_events_on_with_lease(
                 if admission_error.is_none() {
                     admission_error = match properties.as_ref().and_then(|p| p.get("repeat")) {
                         None | Some(Value::Null) => None,
-                        Some(Value::String(text)) if khive_pack_schedule::repeat::parse_repeat(text).is_ok() => None,
+                        Some(Value::String(text)) if crate::repeat::parse_repeat(text).is_ok() => None,
                         Some(Value::String(_)) => Some("scheduled event uses an unsupported repeat expression; it is not one the executor can advance".to_string()),
                         Some(_) => Some("stored repeat must be a string".to_string()),
                     };

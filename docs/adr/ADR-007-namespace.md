@@ -621,7 +621,9 @@ when the id is a full UUID. This does not add a namespace predicate to by-ID res
 used as given. A short prefix on a parameter carrying this contract resolves through an unfiltered
 lookup: no namespace predicate at all, not the caller's visible set. Visibility-bounded resolution
 and unfiltered resolution are different reaches, and only the unscoped-by-ID parameters take the
-second one. Rule 3b's visible set governs multi-record reads; it does not narrow by-ID resolution,
+second one. `context_entity_id` on the gtd task writes is the first parameter to take the first: it resolves a full UUID within the call's read set and refuses an id outside that set exactly as it refuses an id that names nothing ([ADR-019 Amendment 12](ADR-019-gtd-pack.md#amendment-12-2026-12-05-context-entity-resolves-within-the-read-set-7406)).
+
+Rule 3b's visible set governs multi-record reads; it does not narrow by-ID resolution,
 and a deployment must not read it as if it did. The prefix-scoped parameters noted above are the
 narrower case. The entity-name fallback, where a verb has one, does scope to the caller's primary
 namespace.

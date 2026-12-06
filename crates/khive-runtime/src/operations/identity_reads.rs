@@ -265,7 +265,7 @@ impl KhiveRuntime {
         token: &NamespaceToken,
         id: Uuid,
     ) -> RuntimeResult<Option<Resolved>> {
-        // Entity: use the namespace-checked getter (errors on mismatch/absent).
+        // Entity: use the unscoped by-ID getter, including its merged-entity refusal.
         match self.get_entity(token, id).await {
             Ok(entity) => return Ok(Some(Resolved::Entity(entity))),
             Err(RuntimeError::NotFound(_) | RuntimeError::NamespaceMismatch { .. }) => {}
@@ -273,7 +273,7 @@ impl KhiveRuntime {
         }
 
         // Note: storage get_note is ID-only — verify against visible set.
-        if let Some(note) = self.notes(token)?.get_note(id).await? {
+        if let Some(note) = self.notes_async(token).await?.get_note(id).await? {
             if Self::ensure_namespace_visible(&note.namespace, token).is_ok() {
                 return Ok(Some(Resolved::Note(note)));
             }
@@ -358,9 +358,12 @@ impl KhiveRuntime {
         }
 
         let note = if include_deleted {
-            self.notes(token)?.get_note_including_deleted(id).await?
+            self.notes_async(token)
+                .await?
+                .get_note_including_deleted(id)
+                .await?
         } else {
-            self.notes(token)?.get_note(id).await?
+            self.notes_async(token).await?.get_note(id).await?
         };
         if let Some(note) = note {
             if namespace.is_none_or(|ns| Self::ensure_namespace(&note.namespace, ns).is_ok()) {

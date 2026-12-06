@@ -585,10 +585,36 @@ pub(crate) async fn resolve_context_entity_id(
         ))
     })?;
 
-    // Mutation rule: the annotated entity must live in the PRIMARY namespace.
-    // A visible-only (foreign) entity returns NotFound here per ADR-007:215-219.
-    match runtime.resolve_primary(token, uuid).await? {
-        Some(Resolved::Entity(_)) => Ok(uuid),
+    // ADR-019 Amendment 12: check the caller's full context read set before
+    // exposing the substrate; an explicit write namespace does not narrow it.
+    let unreadable =
+        || RuntimeError::NotFound(format!("context_entity_id {uuid} is not a readable entity"));
+    let resolved = runtime.resolve_edge_endpoint(token, uuid).await?;
+    let namespace = match &resolved {
+        Some(Resolved::Entity(entity)) => Some(entity.namespace.as_str()),
+        Some(Resolved::Note(note)) => Some(note.namespace.as_str()),
+        Some(Resolved::Event(event)) => Some(event.namespace.as_str()),
+        Some(Resolved::PackRecord { data, .. }) => data.get("namespace").and_then(Value::as_str),
+        None => None,
+    };
+    let readable = namespace.is_some_and(|namespace| {
+        namespace == token.namespace().as_str()
+            || token
+                .visible_namespaces()
+                .iter()
+                .chain(token.default_visible_namespaces())
+                .any(|visible| visible.as_str() == namespace)
+    });
+    if !readable {
+        return Err(unreadable());
+    }
+    match resolved {
+        Some(Resolved::Entity(entity))
+            if entity.deleted_at.is_none() && entity.merged_into.is_none() =>
+        {
+            Ok(uuid)
+        }
+        Some(Resolved::Entity(_)) => Err(unreadable()),
         Some(Resolved::Note(n)) => Err(RuntimeError::InvalidInput(format!(
             "context_entity_id {uuid} must reference a KG entity; got note kind {:?}",
             n.kind
@@ -600,9 +626,7 @@ pub(crate) async fn resolve_context_entity_id(
             "context_entity_id {uuid} must reference a KG entity; got pack-private record \
              (pack={pack:?}, kind={kind:?})"
         ))),
-        None => Err(RuntimeError::NotFound(format!(
-            "context_entity_id {uuid} not found in namespace"
-        ))),
+        None => Err(unreadable()),
     }
 }
 

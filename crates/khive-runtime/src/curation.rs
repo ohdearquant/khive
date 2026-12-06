@@ -48,7 +48,7 @@ mod outbound_health;
 mod outbound_messages;
 
 pub use note_merge_guard::{GuardedNoteMerge, MergeAssertion, NoteMergeGuard};
-pub use outbound_health::OutboundHealthSummary;
+pub use outbound_health::{OutboundChannelHealth, OutboundHealthSummary, OutboundHoldCounts};
 
 /// Restrict an outbox scan before its SQL page bound is applied. A held row
 /// for another or unconfigured channel must not consume a channel's page.

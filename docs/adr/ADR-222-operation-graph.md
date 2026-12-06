@@ -3918,3 +3918,440 @@ published in another namespace, and an `import_records` of a document whose oper
 type, are each refused with `instance_in_type_namespace` naming the type's namespace, and nothing
 is written; in a store where the office publishes nothing, the same open and the same import are
 accepted (controls).
+
+## Amendment 20 (2026-12-05): what a trace element reads
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+A15.4 defines a trace element and the order between elements, and leaves five readings open: where
+before and after an element fall for its field names, which role a binding lookup gives when
+several fit, what the document type of an act on a typed operation is, what a requiring line that
+names a field is, and which key an act type carries while no node holds it. This amendment decides
+them. `trace` and `traces` (A15.12 step 3) take these readings, and neither verb is published
+before this amendment is accepted. No schema, record kind, payload, digest or stored definition
+changes.
+
+### A20.1 Field names before and after an element
+
+An element's change group is the records of one `record` call that carry the same `change` key
+(A15.3), or the element's own record alone when it carries none. No call identity is stored, so the
+group is read from what is: the run of records of the operation, consecutive in sequence, that carry
+the element's `change` key and its `recorded_at_us`. One call writes its items as such a run, at one
+time: `record` writes all of a call's items in one transaction, and the store admits one write
+transaction at a time, so no record of another call, by the same caller or another, lies between
+them; `import_records` writes its document in one transaction the same way (A10.5). A later call
+that reuses the key starts a new group unless its first record follows the earlier call's last with
+nothing between and carries the same `recorded_at_us`. Such calls are read as one group, since
+nothing stored can tell them apart: an import can carry such times, and two live calls can take the
+same microsecond, because a call takes its time before its transaction is admitted. The fields that
+had a value before an element are the fields of every fact read before the first record of its
+change group; the fields after it are those and the fields of the facts in the group. Records are
+read in section 9's order under the read's basis, and facts of every identity count. An act or a
+document changes no field, so an element whose group holds no fact has the same names before and
+after it. A field keeps its name once any fact gave it a value. No value enters the reply or the
+key.
+
+### A20.2 The role of a binding lookup
+
+In every comparison this amendment makes, null is a value of its own: a null role differs from a
+role, and no document type differs from a document type.
+
+On a typed operation a binding carries no role of its own; its slot gives it (A15.3), and a slot
+given by a relation gives none, so the role is null. A typed act's role is read as A20.3 says, from
+the slot of the step it is placed on: the `role` or `by` it gave only chose that step (A3.6). The
+rest of this section reads the acts of an untyped operation and the documents of either.
+
+An act that gives `role` has that role. Otherwise an act's role is the role of the bindings of the
+slot its `by` names, and a document's is the role of the bindings its `issued_by` identity fills.
+The bindings read are those recorded up to the end of the element's change group, in A20.1's order,
+and equal roles among them count once. One role is the element's role. Where no binding is read the
+role is null: a document whose `issued_by` identity fills no binding, and an act whose `by` slot
+holds no binding up to the end of its change group. `record` refuses such an act
+(`act_slot_unbound`, A15.3), but `import_records` runs none of `record`'s checks again (A10.5), so
+an imported act can be one; it is read, not refused, since no binding gives a role to choose
+between. Bindings that give more than one distinct role are not resolved by the order they were
+recorded in: `trace` refuses with `trace_role_ambiguous`, naming the operation, the record and the
+roles, and returns nothing else.
+
+### A20.3 An act on a typed operation
+
+An act on a typed operation names no `document` or `document_type`; its step gives the document
+type (A15.3, A3.6). Its element is read from the step type that the operation's pinned version
+gives the step it is placed on: the step type's act as the act type, the role its step's `by` slot
+carries (null for a slot given by a relation, A1.2), and the step type's document type, null when
+the step type names none. Every stored step type names an act, since `act` defaults to the step's
+name (A2.1), so no element lacks an act type. An act whose record names a step the pinned version
+does not give has no step type to read, and `trace` refuses with `trace_step_unknown`, naming the
+operation, the record and the step. `record` refuses such an act (`unknown_step`), so only an
+imported record can carry one (A10.5).
+
+An act placed on several steps (A3.6) is one element when those steps give the same act type, role
+and document type. `record` places an act given by `act_type` only on steps whose step type has that
+act, but an imported record's steps are not checked again, and an act's digest does not cover the
+steps it was placed on. Where the steps give different act types, `trace` refuses with
+`trace_act_type_ambiguous`, naming the operation, the record and the act types; where they give
+different document types, with `trace_document_type_ambiguous`, naming the document types; where
+they give different roles, with `trace_role_ambiguous` as in A20.2. None of them chooses one of the
+steps or counts the act once per step.
+
+### A20.4 A requiring line that names a field
+
+A15.4 orders an element after an earlier one when a requiring line of the later element's document
+type names the earlier document type or a field that type states. A line of the later document
+type's forms that asks a value for a field is a need of that field, and an earlier element whose
+document type is a different type that states that field meets it. A document type's own lines never
+order two elements of that same document type, and the walk never meets the type it starts from:
+its visited guard holds that type from the start, so a type reached again through another type's
+lines adds no need. Two elements of one type are ordered only through an element of another type
+between them, by A15.4's transitivity. These needs add no cycle: A15.4 orders a pair only when the
+earlier element was observed earlier, so where two document types each need the other the observed
+times choose which comes first, and equal times leave the pair unordered. A line that takes an
+attached document remains a need of that document type. Both kinds are read exactly as A15.10 reads
+requiring lines (as A8.3 reads a line under a step), and the walk continues through the met document
+type's own lines, with a visited guard. This reads lines the forms pack already stores; no Forms
+record, reply or stored line changes.
+
+### A20.5 The graph keys of an element
+
+Each element's act type carries section 2's key for a node of that act type,
+`operation/act_type/<canonical name>`, and its document type carries the key the forms pack gives a
+document type node, `forms/document_type/<id>`. An element whose document type is null carries a
+null document type key; no `forms/document_type/` key is formed for it. The act type key is the key
+such a node holds when one is written. `trace` writes no node and does not say that the node
+exists; the working graph (A2.10) writes no `act_type` node today, and writing them is a separate
+change. `trace` and `traces` stay read-only.
+
+### A20.6 Refusals and acceptance
+
+`trace` on one operation refuses as A20.2 and A20.3 say; an operation the token reads gives it no
+other reason to refuse. When several records of the operation would refuse, the refusal names the
+first of them in section 9's order. When one record meets several refusals, it gives the first that
+applies of `trace_step_unknown`, `trace_act_type_ambiguous`, `trace_document_type_ambiguous` and
+`trace_role_ambiguous`, the order in which an element's step type, act type, document type and role
+are read, and names that one alone. `traces` groups every operation it can read as `trace` reads
+it, and returns beside the groups `refused`: one row per matched operation that `trace` would
+refuse, giving the operation and the refusal code, ordered by operation id. `traces` matches only
+operations the token reads (A15.4), so every matched operation is grouped or refused. N counts
+every operation the filter matched, and the group counts and the refused rows add up to N. No
+operation is left out or grouped under an element it does not resolve to. The four codes are new,
+and a `traces` read with no refused operation gives `refused` empty.
+
+Acceptance arms:
+
+- A fact recorded in the same change as an act is among the act's after names and not its before
+  names; a fact recorded in a later call, with a change key of its own, is in neither; an element
+  with no `change` key and no fact has equal names before and after. No fact value appears in the
+  reply.
+- A later call at a different time that reuses an act's `change` key for a fact starts its own
+  group: the fact is not among the act's after names. Two imported records with the same key and
+  the same `recorded_at_us`, consecutive in sequence, are one group.
+- An untyped act by a slot whose bindings give one role resolves to that role, the role given twice
+  included. A binding of that slot with a second role, recorded before the act's change group ends,
+  makes `trace` refuse with `trace_role_ambiguous`; the same binding recorded after it does not
+  (control). An act that gives `role` resolves to it beside such bindings. A document whose
+  `issued_by` identity fills no binding has a null role, and so has an imported untyped act whose
+  `by` slot holds no binding up to the end of its change group.
+- A typed act on one step gives the step type's act, its slot's role and the step type's document
+  type, and a step whose slot is given by a relation gives a null role. An act placed on two steps
+  reads each step's act, role and document type from that step and its step type (A20.3). Steps
+  that give different act types make `trace` refuse with `trace_act_type_ambiguous`, whatever else
+  they give. Steps that give one act type and different document types, or one naming a document
+  type and one naming none, refuse with `trace_document_type_ambiguous`, whatever their roles.
+  Steps that give one act type and one document type give one element when they give one role, and
+  refuse with `trace_role_ambiguous` when they do not, a relation slot's null role beside a role
+  included. A typed act given by `role`
+  reads its step's slot role, and a binding on a typed operation reads its slot's role. An imported
+  act on two steps whose step types give different acts refuses with `trace_act_type_ambiguous`,
+  and an imported act naming a step the pinned version does not give refuses with
+  `trace_step_unknown`.
+- An imported act on two steps that give different document types and different roles refuses with
+  `trace_document_type_ambiguous` alone. With two refusing records, the refusal names the earlier
+  in sequence.
+- A document type whose form asks a field that an earlier element's document type states comes
+  after that element; with the asking line removed from the current revision the pair is unordered
+  (control). An attachment requiring line orders as before. Two documents of one type whose form
+  asks and states the same field are unordered. With type T2 asking a field T1 states and T1 asking
+  a field T2 states, an element of T2 is after an earlier T2 element only when a T1 element was
+  observed between them; with no T1 element the two are unordered (control). Two elements whose
+  types each need the other are ordered by observed time, and unordered at an equal time.
+- Each element carries `operation/act_type/<canonical name>` and `forms/document_type/<id>`, and
+  the working graph holds the same nodes before and after the read. An untyped act that names
+  neither `document` nor `document_type` carries a null document type and a null document type key.
+- A `traces` filter matching one refusing operation and two readable ones returns the two grouped,
+  one `refused` row naming the operation and its code, and N = 3.
+
+## Amendment 21 (2026-12-05): what a contract part covers
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+Section 11 makes the requirements, the steps each slot performs and the outcome the parts of a
+contract, and matches approvals by part digest, so that a new version keeps the approvals of every
+part it does not change. It does not say what a part's digest is computed from, and that decides
+whether the promise holds: a digest that takes in the whole type, the parts before it, or the
+type's version changes with every new version and keeps no approval. A15.7 approves by these
+digests. This amendment says what each part is, what its digest covers, and how an approval is read
+when the roles allowed to approve change. `contract` part digests and `approve` (A15.12 step 5) are
+built to it.
+
+A21 serves the instruction of #6893 section 2.3: "A change that leaves a part's digest unchanged
+leaves its approvals standing; only the changed parts are asked again." Section 11 makes the same
+promise: "A new version whose part keeps its digest therefore keeps that part's approvals with
+nothing copied, and only changed parts are asked again." Both halves bind. A part's digest stays
+when nothing it covers changes, and it moves when anything its approver relied on changes. A digest
+that misses such a thing carries an approval over to a meaning nobody approved, and one that moves
+on a change of no meaning asks again for an approval nothing required. A21.2 says what each part
+covers and, for each thing it covers, which approval that protects.
+
+### A21.1 The parts
+
+A version has one part per requirement (A3.2), one part per slot that performs at least one step,
+and one outcome part. This replaces section 11's single requirements part, so one approval covers
+one requirement and a change to one requirement asks again for that requirement alone. A part is
+named by its kind and then its own name: `requirement:<name>`, `slot:<name>` and `outcome`. The
+text before the first colon is the kind, so a requirement and a slot that share a name are two
+parts, and neither collides with the outcome part. `contract`, `approve`'s `part` and every approver
+declaration use these names. `approve` writes one row for one part, so approving a version takes
+one call per requirement, one per slot that performs a step, and one for the outcome.
+
+The roles that may approve each part are declared in the type's `approvers` member and, for a
+version 1, in the proposal's `approvers` (A15.6), under these names. On `define` the member is
+optional. A `define` with no `approvers` member is accepted, and every part of that version has no
+allowed role, so `contract` reads every part as unapprovable, `approve` refuses every actor for it,
+and that version is never approved. A later version that declares approvers is approved by
+approvals read against it (A21.3). A `define` with the member must name every part of the version
+and no other. So must every `propose`, for any version, for the `approvers` of the version it would
+publish, which a proposal must carry: for a version 1 because A15.6 gives it no default, and for a
+later version so that the version it publishes can always be approved. `define` and `propose`
+refuse, writing nothing, a declaration that names a
+part the version does not have (`approver_part_unknown`, naming every such part), which includes a
+declaration for a single requirements part, and one that leaves a part of the version with no
+allowed role (`approver_part_missing`, naming every such part, since nobody could ever approve that
+part). A part given an empty list of roles has no allowed role. A declaration that does both is
+refused with `approver_part_unknown`. No published type and no existing call is broken: `define`
+refuses members it does not know, so no type published before this amendment declares approvers,
+every such type reads as a `define` with no `approvers` member, and every `define` call accepted
+today is accepted unchanged. No proposal or approval is stored before this amendment either:
+`propose` is built in A15.12 step 4, and `operation_approvals` and `approve` in step 5, all to
+this amendment, so no proposal names section 11's single requirements part and no approval of it
+exists to carry over. Nor is any operation typed to such a type: A15.9 types an operation only to
+an approved version, and no approval could exist before `approve` (A15.12 step 5), so a type
+published before this amendment was never typeable and nothing it did changes. Such a type is
+approved only through a later version that carries approvers.
+
+A proposal for a version after 1 is approved, for each part the type's latest published version
+has, by the roles that version allows for it, which is what A15.7 means by the type. A part that
+version does not have, such as an added requirement or a slot that performs a step for the first
+time, has no role there, so it is approved by the roles the proposal's own `approvers` member
+allows for it, as for a version 1. `propose` refuses, as above, a member that leaves any part of
+that version with no allowed role, an added part or one the type already has
+(`approver_part_missing`, naming every such part), so a published version can always be approved.
+The `approve` call through a proposal after which every part counts an approval under these roles
+publishes the version in the same transaction, for a later version as for a version 1 (A15.7,
+section 12). A proposal whose parts all count approvals already, such as one that changes only who
+may approve, still publishes only on such a call. Once published, the version is governed by its
+own `approvers`, read as A21.3 says. So a proposal that changes who may approve a part the type
+already has is approved by those who may approve it now, and cannot name the roles that approve
+it; for a part it adds it names them, and its proposer still cannot approve that part (A21.3). A
+proposal against a version with no `approvers` member is never approved, as that version is not.
+
+### A21.2 What a part's digest covers
+
+A part's digest is the digest of the canonical form (section 13) of one object with two members,
+the part's name (A21.1) and that part's own content, so no other name and content give the same
+bytes. The content is:
+
+- a requirement part: the requirement as declared (`level`, `resolved_by`, `per`, `holds`,
+  `max_age`), with the slots, steps, checks and fields its terms read named, the declarations of
+  those fields (A4.1), the bodies of the named conditions they read (A5.1), and, for each slot it
+  names, `resolved_by` included, that performs no step and so is no part (A21.1), that slot's own
+  fields as a slot part gives them;
+- a slot part: the slot (its role, qualifier, kind, whether it repeats, whether it is `required`,
+  its `defined_by` and its `issuer_classes`), and each step it performs: the step's name, the
+  compiled content of its step type with the step type's own id, version and pin digest left out,
+  its `after`, its `supplies` and the edges A2.3 derives for it as the names of the steps they
+  point to, the rules that skip, activate, hold or require it with the bodies of the named
+  conditions they read, the variants that decide whether it is asked (below), and the declarations
+  (A4.1) of the fields those rules and variants read;
+- the outcome part: the outcome as the type states it, with the steps and status words it reads
+  named.
+
+The variants that decide whether a step is asked follow from A5.2: the variants are read in
+declared order and the first whose `when` holds is selected, a missing term stops selection
+undecided, a step outside the selected variant is not asked, and a common step ordered after a
+variant's step is blocked while selection is undecided or none is selected. So for a step that a
+variant names, the part carries every variant up to and including the last one that names it. For
+a step no variant names whose `after` or derived edges name a step a variant names, the part
+carries every variant of the type. Each variant carried gives its name, its place in the type's
+variant order, its `when`, the names of the steps it names, and the bodies of the named conditions
+its `when` reads. A step that no variant names, and that comes after no step a variant names,
+carries no variant.
+
+An `after` naming a step outside the selected variant is satisfied (A5.2), and whether a step is
+outside depends on the steps of every variant, the later ones included. So each step also carries,
+for each step its `after` or derived edges name that a variant names, that step's name with the
+names of every variant that names it, and nothing for a step it waits on that no variant names.
+Take variants [B, A], step W named by B with `after: [V]`, and V named by A only. With B selected,
+V is outside and W does not wait on it. A new version in which A stops naming V makes V common, and
+W waits on V under B; the variants W carries (B alone) are unchanged, and W's entry for V goes from
+A to none, so its digest moves. The mirror moves it as well: with V common and W waiting on it, a
+new version in which a later variant starts to name V puts V outside B, and W gains an entry
+for V.
+
+What each of these protects:
+
+- An earlier variant's `when` decides whether a later variant is selected at all, and its steps
+  decide whether a step it shares is asked, so carrying the earlier variants protects the approval
+  of a step's slot part from a change that stops the step being asked. Carrying every variant
+  protects the slot part of a common step that waits on a variant's step. The entry naming the
+  variants that name a step W waits on protects W's slot part from a change that makes W wait, or
+  stop waiting, on that step.
+- The declarations of the fields a step's rules and variants read decide whether those terms can
+  hold, as they do for a requirement's terms, so they protect the slot part's approval of when the
+  step is asked.
+- A slot a requirement names that performs no step, its resolving slot included, decides who
+  resolves the requirement and which identity its terms read. Carrying it protects the requirement
+  part's approval; without it, that slot's definition is covered by no approval.
+- A slot's `required` decides whether an unbound slot is asked for (`slot_unbound`), and its
+  `defined_by` decides which identity fills it (A1.2), so both protect the slot part's approval of
+  who performs its steps. A step's `supplies` decides which earlier step's field it reads and under
+  which name (A2.3), so it protects the approval of what the step reads.
+
+An array a part carries keeps the order the type declares where that order changes what is read,
+and is sorted before hashing where it does not, so that a reorder that changes nothing keeps every
+digest and its approvals:
+
+- Kept as declared: the variants (A5.2 reads them in order); the alternatives of a `when` or
+  `unless` and the terms of a conjunction (section 4 reports the first holding alternative, and
+  A5.2 the first failing term); and the rules on one step, in the type's rule order (section 4
+  cites the first firing rule, and A14.2 lists the rules in that order). A rule's index in the
+  type's rules is a reference and is not in the part, so a rule added on another step moves no
+  digest.
+- Sorted: the field declarations a part carries, by field and then slot, a declaration with no
+  slot first (A4.1 allows one declaration per field and subject, so their order means nothing);
+  the steps of a slot part, by name (`after` and A2.3 order them, and section 11's listing order is
+  not part content); the names in `after`, in the derived edges and in a variant's steps; a step's
+  `supplies`, by `from`, then field, then `as`; the slots a requirement part carries, by name; a
+  step's entries for the steps it waits on that variants name, by step name, and the variant names
+  in each, by name; and the named condition bodies, by name.
+
+A part's digest never holds the content of another part (a step before it is in it by name only),
+the type's id or version, the roles that may approve it (A21.3), sources (section 8), or anything
+else of the type. A new version that changes nothing a part covers keeps that part's digest and its
+approvals, so a version-only republish, one that changes the version and leaves everything else
+unchanged, `approvers` included, keeps every approval, and a change elsewhere in the type asks
+again for no part it does not touch. A requirement's approval covers its terms and the declarations
+of the fields they read; a change to a step a term names asks again for that step's slot part, not
+for the requirement. Because the name is in it, two parts with the same content, such as two
+requirements with the same terms, have different digests, and an approval of one never counts for
+the other. Renaming a part changes its digest, and renaming a step changes every part that names
+it. Section 11's digest of the whole is still computed and given by `contract`: it is the digest
+`frontier` and `check` report for an operation's version (section 11), and no approval is matched
+by it.
+
+### A21.3 Approving roles are read at the read
+
+The roles allowed to approve a part are not in its digest. `approve` still refuses an actor whose
+role the version does not allow for the part (A15.7). `approve` also refuses, writing nothing, the
+version's author, whatever its role (`approver_is_author`): for a version approved through a
+proposal, of any version, the actor the proposal's kg change set records as its proposer; for a
+version published by `define`, the actor whose call published it, which `define` stores with the
+version (`published_by`, added in A15.12 step 5). So no actor approves a version it wrote, and one
+actor cannot propose and publish alone, since the approval that completes a version 1 proposal
+publishes it (A15.7). Where the author is the only actor holding a role a part allows, that part
+waits for another actor with the role. Author and approver are compared as the actor ids the calls'
+tokens carry. Because an approval row counts for every later version whose part keeps its digest,
+the read checks the author again: a stored approval counts for a version only when its actor is not
+that version's author, so an actor that approved a part and then publishes a version keeping it
+does not approve its own version by that row. A type published before this amendment stores no
+author, and it declares no approvers (A21.1), so no actor may approve it. Whether a stored approval
+counts is read against the version being read: an approval row matching a part's digest counts
+only when that version allows the row's role for that part and the row's actor is not the version's
+author. A new version that changes only who may approve keeps every part digest, and of the
+approvals that match, those whose role it still allows count and the others do not. `contract`
+gives, per part, its digest, `approvals` (the rows matching the digest that count) and
+`approvals_not_allowed` (the rows matching the digest that do not, each with actor, role, the
+version approved and `reason`: `role` when the version does not allow the row's role, `author` when
+the row's actor is the version's author, and `author` when both hold). A version is approved when
+every part's `approvals` is non-empty. For a proposed version 1 the allowed roles are the
+proposal's `approvers`; for a proposed later version they are the latest published version's for
+a part it has and the proposal's for a part it adds (A21.1). The author of a proposed version is
+its proposer. Published and approved are two states. A proposed later version is published by the
+approval that completes it under those roles, and is approved, as every published version is,
+when its own `approvers` count an approval for every part. So a version whose `approvers` no
+longer allows a role that approved one of its parts is published and reads unapproved until an
+allowed role approves that part, and A15.9 types no operation to it until then. Its `approvers`
+still give the roles for the next proposal from its publication on, as the latest published
+version (A21.1): the roles before it approved its publication, and with it who approves next, so
+the handover waits for no approval by the roles it names. Leaving a role out is not a revocation:
+a later version that allows that role again counts its matching approvals again, and `contract`
+gives each approval with the version it was made under. Withdrawing one approval is not part of
+this amendment. The author check keeps one actor from
+approving its own version; two actors that approve each other's versions both pass it, and so
+does one principal holding two actor ids, one to write a version and one to approve it. Nothing
+in this amendment detects either. A `define` of a later version is not gated by the previous
+version's roles, so it may name the roles that approve it, reinstating a role an earlier version
+left out included; this amendment leaves that open.
+
+### A21.4 Acceptance
+
+- A version has one part per requirement, one per slot that performs a step, and `outcome`; a slot
+  that performs no step has no part. A requirement and a slot both named `review` give the parts
+  `requirement:review` and `slot:review`, each approved by its own call.
+- Two requirements with the same terms and different names have different digests, and an approval
+  of one does not count for the other.
+- `define`, and `propose` for any version, refuse a declaration that names a part the version
+  lacks, a single requirements part included (`approver_part_unknown`), and one that gives a part
+  no allowed role, an empty list of roles included (`approver_part_missing`, naming every such
+  part); nothing is written. A declaration that does both is refused with `approver_part_unknown`.
+  A `define` whose `approvers` names every part but one is refused with `approver_part_missing`
+  naming that one, and a `propose` whose version would carry no `approvers` is refused with
+  `approver_part_missing` naming every part.
+- A `define` with no `approvers` member is accepted, and `contract` lists each part of the version
+  with empty `approvals`; `approve` refuses every actor for it, and the version is never approved.
+  A type published before this amendment reads the same way.
+- A new version that changes one requirement's `holds` changes that part's digest alone; every other
+  part keeps its digest and its approvals.
+- A version-only republish keeps every part digest. A step type republished with the same content
+  keeps the slot part's digest; one whose `produces` changes changes it, and where A2.3 then derives
+  a new edge, the slot part of the step the edge is derived for.
+- Changing the step type of a step changes its own slot part and not the part of a step after it,
+  unless a derived edge of that later step changes.
+- A named condition whose body changes changes every part that reads it.
+- A new version that changes only the approving roles keeps every digest: an approval by a role no
+  longer allowed is listed under `approvals_not_allowed` with `reason` `role`, the part reads
+  unapproved when no other approval counts, and `approve` refuses that role for the new version.
+- A later version that allows again a role an earlier version left out counts that role's approvals
+  whose digest still matches, each given with the version it was made under.
+- `approve` by the version's author is refused with `approver_is_author`, whatever its role: the
+  proposer through its proposal, of any version, and the actor that published a version by
+  `define`; another actor whose role is allowed is accepted.
+- An actor that approved a part of version N and then publishes version N+1 by `define`, keeping
+  that part's digest, has that row listed for N+1 under `approvals_not_allowed` with `reason`
+  `author`; the row still counts for version N.
+- A proposal for version N+1 whose `approvers` member drops role R and adds role S is approved
+  through the proposal by R and not by S, as version N allows, and the `approve` call after which
+  every part counts publishes N+1. N+1 then reads R's approvals under `approvals_not_allowed` with
+  `reason` `role`, is unapproved, and has no operation typed to it until S approves those parts.
+  A proposal for N+2 is then approved by S and not by R, whether or not N+1 reads approved.
+- A proposal for version N+1 that adds requirement `r` is approved for `requirement:r` by the
+  roles its own `approvers` allows for it, and for every other part by the roles version N allows;
+  its proposer is refused for every part with `approver_is_author`. A `propose` for N+1 whose
+  `approvers` gives any part no allowed role, an added part or one version N has, is refused with
+  `approver_part_missing` naming every such part, writing nothing.
+- A variant whose `when` changes changes the slot part of every step it names, and a change to the
+  declaration of a field a requirement reads changes that requirement's part.
+- Changing the `when` of a variant declared before variant V changes the slot part of each step V
+  names; changing a variant declared after the last variant that names step S leaves S's slot part
+  unchanged. A step no variant names whose `after` names a step a variant names has its slot part
+  changed by a change to any variant's `when`.
+- Variants [B, A], step W named by B with `after: [V]`, V named by A only: a new version in which A
+  stops naming V changes W's slot part. So does the mirror: with V named by no variant, a new
+  version in which a variant declared after B starts to name V changes W's slot part.
+- Changing the `json_type` of a declared field that a rule or a variant on step S reads changes the
+  slot part of S.
+- Changing the role, qualifier, kind, `repeats`, `required`, `defined_by` or `issuer_classes` of a
+  slot that resolves requirement `r` and performs no step changes `requirement:r` and no slot part.
+- Changing a slot's `required` or `defined_by`, or a step's `supplies`, changes that slot part.
+- Reordering the type's `facts`, its steps, a step's `after` or `supplies`, or a variant's steps
+  keeps every digest. Swapping two rules on one step changes that step's slot part; swapping two
+  rules on different steps changes no part.

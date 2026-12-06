@@ -346,8 +346,8 @@ struct DbCheckArgs {
     #[arg(long)]
     backend: Option<String>,
 
-    /// Exit nonzero if any backend is behind the current schema version, or, with
-    /// `--integrity`, if any integrity check reports a problem.
+    /// Exit nonzero if any schema is not current, or, with `--integrity`, an integrity
+    /// check reports a problem. Unreadable checks always exit nonzero after reporting all backends.
     #[arg(long)]
     strict: bool,
 
@@ -743,10 +743,9 @@ async fn prepare_multi_backend_mcp_command(
     a: &khive_mcp::args::Args,
 ) -> Result<Option<PreparedMultiBackendMcpHost>> {
     a.resolve_bridge_read_only(false)?;
-    // Discover the topology with the same database anchor as resolve_runtime_config
-    // (ADR-028, ADR-029). An explicit --db or KHIVE_DB supplies that anchor.
-    // With neither override, pass None so discovery starts at the working directory.
-    // Using resolve_db_anchor's default home database here would skip a project-local
+    // Discover topology with the shared database anchor (ADR-028, ADR-029).
+    // Explicit --db/KHIVE_DB anchors it; otherwise discovery starts at cwd:
+    // using that default would skip a project-local
     // .khive/config.toml and misclassify a multi-backend project (#689).
     let db_path_hint = khive_mcp::serve::config_discovery_db_anchor(a.db.as_deref());
     // An explicit `--config`/`KHIVE_CONFIG` that fails to load — a
@@ -799,22 +798,23 @@ async fn prepare_multi_backend_mcp_command(
     let (cli_ns_explicit, cli_ns) =
         khive_mcp::args::resolve_cli_namespace(a).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let (base_cfg, mut db_anchor) = khive_mcp::serve::resolve_runtime_config_with_db_anchor(
-        khive_mcp::serve::RuntimeConfigInputs {
-            db: a.db.as_deref(),
-            config: a.config.as_deref(),
-            namespace: cli_ns,
-            namespace_explicit: cli_ns_explicit,
-            actor_explicit: cli_ns_explicit,
-            no_embed: a.no_embed,
-            packs: if a.pack.is_empty() {
-                None
-            } else {
-                Some(a.pack.clone())
+    let (base_cfg, mut db_anchor) =
+        khive_mcp::serve::resolve_serving_runtime_config_with_db_anchor(
+            khive_mcp::serve::RuntimeConfigInputs {
+                db: a.db.as_deref(),
+                config: a.config.as_deref(),
+                namespace: cli_ns,
+                namespace_explicit: cli_ns_explicit,
+                actor_explicit: cli_ns_explicit,
+                no_embed: a.no_embed,
+                packs: if a.pack.is_empty() {
+                    None
+                } else {
+                    Some(a.pack.clone())
+                },
+                brain_profile: a.brain_profile.clone(),
             },
-            brain_profile: a.brain_profile.clone(),
-        },
-    )?;
+        )?;
     // ADR-170: this arm is a resident daemon host when `--daemon`
     // is set — it supervises an events daemon at the derived
     // socket (`start_daemon_components_if_daemon`), so upgrade
@@ -1124,175 +1124,11 @@ async fn cmd_db_migrate(args: DbMigrateArgs) -> Result<()> {
     Ok(())
 }
 
+#[path = "cli_db_check.rs"]
+mod db_check;
+
 async fn cmd_db_check(args: DbCheckArgs) -> Result<()> {
-    let context = resolve_db_command_context(args.db.as_deref(), args.config.as_deref())?;
-    let latest = khive_db::MIGRATIONS
-        .last()
-        .map(|migration| migration.version)
-        .unwrap_or(0);
-    let targets = db_command_targets(context, args.backend.as_deref())?;
-
-    struct BackendReport {
-        backend: String,
-        current_version: u32,
-        is_current: bool,
-        ahead: bool,
-        validation_error: Option<String>,
-        pages: Option<khive_db::PageAccounting>,
-        integrity: Option<Vec<String>>,
-    }
-
-    impl BackendReport {
-        fn integrity_failed(&self) -> bool {
-            self.integrity
-                .as_ref()
-                .is_some_and(|rows| rows.len() != 1 || rows[0] != "ok")
-        }
-    }
-
-    let mut reports = Vec::with_capacity(targets.len());
-    for (backend, path) in targets {
-        let (current_version, validation_error, pages, integrity) = match path.as_deref() {
-            Some(path) if path.exists() => {
-                let version = khive_db::inspect_schema_version(path)
-                    .map_err(|error| anyhow::anyhow!("backend {backend}: {error}"))?;
-                let validation_error = if version == latest {
-                    khive_db::inspect_schema_is_current(path)
-                        .err()
-                        .map(|error| error.to_string())
-                } else {
-                    None
-                };
-                let pages = khive_db::inspect_page_accounting(path)
-                    .map_err(|error| anyhow::anyhow!("backend {backend}: {error}"))?;
-                let integrity = if args.integrity {
-                    Some(
-                        khive_db::inspect_integrity(path)
-                            .map_err(|error| anyhow::anyhow!("backend {backend}: {error}"))?,
-                    )
-                } else {
-                    None
-                };
-                (version, validation_error, Some(pages), integrity)
-            }
-            _ => (0, None, None, None),
-        };
-        let ahead = current_version > latest;
-        let is_current = current_version == latest && validation_error.is_none();
-        reports.push(BackendReport {
-            backend,
-            current_version,
-            is_current,
-            ahead,
-            validation_error,
-            pages,
-            integrity,
-        });
-    }
-
-    if args.human {
-        for report in &reports {
-            let state = if let Some(error) = &report.validation_error {
-                format!("invalid current-schema state — {error}")
-            } else if report.ahead {
-                "ahead — incompatible with this build".to_string()
-            } else if report.is_current {
-                "current".to_string()
-            } else {
-                "behind — run: kkernel db migrate".to_string()
-            };
-            let mut line = format!("{}: V{} ({state})", report.backend, report.current_version);
-            if let Some(pages) = report.pages {
-                let free_percent = if pages.page_count == 0 {
-                    0.0
-                } else {
-                    pages.freelist_count as f64 * 100.0 / pages.page_count as f64
-                };
-                line.push_str(&format!(
-                    ", {} pages of {} bytes, {} free ({free_percent:.1}%)",
-                    pages.page_count, pages.page_size, pages.freelist_count
-                ));
-            }
-            if let Some(rows) = &report.integrity {
-                if report.integrity_failed() {
-                    line.push_str(&format!(", integrity: {} problem(s)", rows.len()));
-                } else {
-                    line.push_str(", integrity: ok");
-                }
-            }
-            println!("{line}");
-            if report.integrity_failed() {
-                for row in report.integrity.iter().flatten() {
-                    println!("  {row}");
-                }
-            }
-        }
-    } else {
-        let backends = reports
-            .iter()
-            .map(|report| {
-                serde_json::json!({
-                    "backend": report.backend,
-                    "current_version": report.current_version,
-                    "latest_version": latest,
-                    "current": report.is_current,
-                    "ahead": report.ahead,
-                    "pending": latest.saturating_sub(report.current_version),
-                    "validation_error": report.validation_error,
-                    "page_size": report.pages.map(|pages| pages.page_size),
-                    "page_count": report.pages.map(|pages| pages.page_count),
-                    "freelist_count": report.pages.map(|pages| pages.freelist_count),
-                    "integrity": report.integrity,
-                })
-            })
-            .collect::<Vec<_>>();
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "current": reports.iter().all(|report| report.is_current),
-                "latest_version": latest,
-                "backends": backends,
-            }))
-            .expect("serialize")
-        );
-    }
-
-    if args.strict && reports.iter().any(|report| !report.is_current) {
-        let summary = reports
-            .iter()
-            .filter(|report| !report.is_current)
-            .map(|report| {
-                report
-                    .validation_error
-                    .as_ref()
-                    .map(|error| {
-                        format!("{}: V{}, {error}", report.backend, report.current_version)
-                    })
-                    .unwrap_or_else(|| format!("{}: V{}", report.backend, report.current_version))
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        anyhow::bail!(
-            "schema topology is not current ({summary}); V{latest} with a complete canonical \
-             attachment cutover is required"
-        );
-    }
-    if args.strict && reports.iter().any(BackendReport::integrity_failed) {
-        let summary = reports
-            .iter()
-            .filter(|report| report.integrity_failed())
-            .map(|report| {
-                format!(
-                    "{}: {} problem(s)",
-                    report.backend,
-                    report.integrity.as_ref().map_or(0, Vec::len)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        anyhow::bail!("integrity check failed ({summary})");
-    }
-    Ok(())
+    db_check::run(args).await
 }
 
 /// Writer adapter for process-lifetime diagnostics.

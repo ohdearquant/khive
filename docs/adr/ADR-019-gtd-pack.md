@@ -1303,3 +1303,19 @@ items before offset and limit. Compute it from the same page selection and discl
 that a count can require visiting all matches. Omitting both arguments preserves the
 default response and cost specified in Amendment 8, including the existing `gtd.next`
 behavior described there. A mandatory envelope and always-on total remain an open question.
+
+## Amendment 12 (2026-12-05): context entity resolves within the read set (#7406)
+
+**Status**: Accepted 2026-12-06. Issue [#7406](https://github.com/ohdearquant/khive/issues/7406).
+
+`context_entity_id` is taken by `gtd.assign`, by `create(kind="note", note_kind="task")` and by the task update path. It names the KG entity a task is about. Until this amendment it resolved in the caller's primary namespace only, so a caller whose entities live in a namespace it reads but does not write (a visible namespace under ADR-007 Rule 3b, or one a TenantGate mints into the read set) could not attach any of them to a task.
+
+1. The value is a full UUID, as before. A short prefix, a malformed UUID and a non-string value are refused as invalid input, unchanged.
+2. The id resolves within the call's namespace together with the set the same caller reads with no namespace named: the set ADR-007 Rule 3b assembles, or the set a host mints into the request's identity. It is accepted only when it names a live KG entity whose namespace is in that set. Naming a namespace does not narrow this one parameter: the caller reaches the same entity by leaving the namespace off, so narrowing would only refuse a reference, not protect a read.
+3. An id that names a record outside the read set and an id that names nothing are refused alike, as not found, with the message `context_entity_id <id> is not a readable entity`. The refusal names no kind, namespace or merge target, so it does not tell the caller whether such a record exists. A soft-deleted or merged entity is refused the same way.
+4. A record inside the read set that is not a KG entity (a note, an event, a pack record) keeps its existing invalid-input refusal naming what it is, since the caller can already read it.
+5. The task stores the canonical UUID string in `properties.context_entity_id` and, on create, an `annotates` edge from the task to the entity, written in the task's namespace like any edge the call writes. Nothing else is copied from the entity. Storing the reference changes no reader's access to the entity: a reader of the task holds an id, and what it can do with that id is what ADR-007 Rule 9 allows for any id.
+6. The stored reference is not checked again on read. An entity deleted later, or one that leaves the caller's read set, stays referenced; the Amendment 3 filter keeps comparing stored strings.
+7. `depends_on` is unchanged and stays scoped to the primary namespace (Decision, `depends_on` as both property and edge): a task depends only on tasks in the namespace it is written to.
+
+Acceptance: an entity in the primary namespace is accepted; an entity in a visible non-primary namespace is accepted, and the stored id and the edge both name it; under a request identity whose visible set holds two namespaces, a task write in the first takes an entity from the second, whether or not the call names the first; an entity in a namespace outside the read set and a random UUID give the same refusal text apart from the id; a note in the read set keeps its kind refusal; `depends_on` naming a visible-only task is still refused.

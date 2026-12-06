@@ -345,7 +345,8 @@ impl KhiveRuntime {
         crate::retrieval::EmbeddingTruncationReport,
     )> {
         let snapshot = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_note(id)
             .await?
             .ok_or_else(|| RuntimeError::NotFound(format!("note {id}")))?;

@@ -96,6 +96,10 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
         description: "Windowed event counts grouped by kind, actor, and verb over the event \
             plane. Optional group_by=[\"verb\",\"actor\"] emits a nested counts_by_verb_and_actor \
             map over the same events; when truncated it is named counts_by_verb_and_actor_page_scoped. \
+            Optional group_by=[\"verb\",\"error_class\"] instead adds counts_by_verb_and_error_class, \
+            a nested map of verb to failed-audit class counts. Missing, malformed or unknown classes \
+            use unclassified; success and non-audit rows never contribute. The map is {} when empty \
+            and uses the _page_scoped suffix when truncated. Existing flat counts are unchanged. \
             Optional group_by=[\"from_status\",\"to_status\",\"actor\"] instead aggregates committed \
             GTD lifecycle evidence. It reports assignments with an absent prior status; repairs and \
             no-lifecycle diagnostics do not contribute. The missing_transition_evidence object gives \
@@ -213,8 +217,9 @@ pub(crate) static BRAIN_HANDLERS: &[HandlerDef] = &[
                 name: "group_by",
                 param_type: "array",
                 required: false,
-                description: "Optional [\"verb\",\"actor\"] or [\"from_status\",\"to_status\",\"actor\"] \
-                    in that order. Returns verb and actor counts or committed GTD lifecycle groups \
+                description: "Optional [\"verb\",\"actor\"], [\"verb\",\"error_class\"], or \
+                    [\"from_status\",\"to_status\",\"actor\"] in that order. Returns verb and actor \
+                    counts, failed-audit classes by verb, or committed GTD lifecycle groups \
                     over the authorized event window. Grouped keys gain a _page_scoped suffix when \
                     truncated. Omission or null emits no grouping. Reversed, repeated, unknown, or \
                     other dimensions, wrong lengths, and non-array values are rejected.",

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use khive_pack_operation::OperationPack;
 use khive_runtime::{
     AllowAllGate, Gate, GateDecision, GateError, GateRequest, KhiveRuntime, PackRegistry,
-    RequestIdentity, RuntimeConfig, VerbRegistry, VerbRegistryBuilder,
+    RequestIdentity, RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
 };
 use khive_storage::SqlStatement;
 use khive_types::Pack;
@@ -24,10 +24,23 @@ const PREPARER: &str = "preparer-1";
 const OFFICE: &str = "office-2";
 const SECOND_OFFICE: &str = "office-3";
 
+const OFFICE_OWNER: &str = "office-owner";
+const DECLARED_DENIAL: &str = "declared requests are refused";
+const OFFICE_DENIAL: &str = "actor may not write this office";
+
+#[derive(Debug, Default, Clone, Copy)]
+enum Policy {
+    #[default]
+    Allow,
+    RefuseDeclared,
+    OfficeOwner,
+}
+
 /// Keeps the verb, the namespace and the declared flag of every request the gate is asked about.
 #[derive(Debug, Default)]
 struct Seen {
     requests: Mutex<Vec<(String, String, bool)>>,
+    policy: Mutex<Policy>,
 }
 
 impl Seen {
@@ -43,7 +56,22 @@ impl Gate for Seen {
             request.namespace.as_str().to_owned(),
             request.context.declared_default_read,
         ));
-        AllowAllGate.check(request)
+        match *self.policy.lock().expect("policy") {
+            Policy::RefuseDeclared if request.context.declared_default_read => {
+                Ok(GateDecision::deny(DECLARED_DENIAL))
+            }
+            Policy::OfficeOwner
+                if request.namespace.as_str() == OFFICE
+                    && request.actor.binding_id() != Some(OFFICE_OWNER)
+                    && matches!(
+                        request.verb.as_str(),
+                        "operation.open" | "operation.record" | "operation.import_records"
+                    ) =>
+            {
+                Ok(GateDecision::deny(OFFICE_DENIAL))
+            }
+            _ => AllowAllGate.check(request),
+        }
     }
 }
 
@@ -157,19 +185,24 @@ impl Store {
         }
     }
 
-    async fn dispatch(
+    async fn dispatch(&self, caller: &Caller, verb: &str, params: Value) -> Result<Value, String> {
+        self.dispatch_result(caller, verb, params)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn dispatch_result(
         &self,
         caller: &Caller,
         verb: &str,
         mut params: Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RuntimeError> {
         if let (Some(namespace), Value::Object(map)) = (caller.named, &mut params) {
             map.insert("namespace".to_owned(), json!(namespace));
         }
         self.registry
             .dispatch_with_identity(verb, params, Some(caller.identity()))
             .await
-            .map_err(|e| e.to_string())
     }
 
     async fn call(&self, caller: &Caller, verb: &str, params: Value) -> Value {
@@ -518,4 +551,207 @@ async fn an_unnamed_import_writes_local_as_before() {
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0].0, "operation.import_records");
     assert!(!seen[0].2, "{seen:?}");
+}
+
+// Arm (iv) needs a Gate-minted read-set API; the present Gate returns Allow/Deny only.
+// These cases exercise the separate, executable denial arms (viii) and (ix).
+
+async fn denied_write_fixture(verb: &str, document: &Value, caller: &Caller) -> (Store, Value) {
+    let store = types_store().await;
+    let params = match verb {
+        "operation.open" => opening(),
+        "operation.record" => {
+            store
+                .call(
+                    caller,
+                    "operation.import_records",
+                    json!({"document":document}),
+                )
+                .await;
+            json!({
+                "operation": document["operations"][0]["operation_id"],
+                "items": [{"kind":"act","key":"gate-controlled-act","step":"request"}]
+            })
+        }
+        "operation.import_records" => json!({"document":document}),
+        _ => panic!("unexpected declared verb {verb}"),
+    };
+    store.seen.take();
+    (store, params)
+}
+
+fn set_policy(store: &Store, policy: Policy) {
+    *store.seen.policy.lock().expect("policy") = policy;
+    store.seen.take();
+}
+
+async fn assert_policy_refusal(store: &Store, verb: &str, params: &Value, reason: &str) {
+    let before = store.rows().await;
+    let error = store
+        .dispatch_result(&office(), verb, params.clone())
+        .await
+        .expect_err("the gate must refuse before the handler runs");
+    match error {
+        RuntimeError::PermissionDenied {
+            verb: denied,
+            reason: actual,
+            ..
+        } => {
+            assert_eq!(denied, verb);
+            assert_eq!(actual, reason);
+        }
+        other => panic!("expected the exact policy refusal, got {other:?}"),
+    }
+    assert_eq!(
+        store.rows().await,
+        before,
+        "a policy refusal writes no rows"
+    );
+    assert_eq!(
+        store.seen.take(),
+        vec![(verb.to_owned(), OFFICE.to_owned(), true)],
+        "no nested handler read may run after a denied request"
+    );
+}
+
+async fn assert_control_writes(store: &Store, caller: &Caller, verb: &str, params: Value) {
+    let before = store.rows().await;
+    let reply = store.call(caller, verb, params).await;
+    match verb {
+        "operation.open" => {
+            assert_eq!(reply["namespace"], caller.named.unwrap_or("local"));
+            assert_eq!(reply["type"]["namespace"], TYPES);
+        }
+        "operation.record" => assert_eq!(reply["recorded"][0]["replayed"], false),
+        "operation.import_records" => {
+            assert_eq!(reply["operations"].as_array().map(Vec::len), Some(1));
+        }
+        _ => unreachable!(),
+    }
+    let namespace = caller.named.unwrap_or("local");
+    let expected = if verb == "operation.record" {
+        vec![("records".to_owned(), namespace.to_owned())]
+    } else {
+        vec![
+            ("operations".to_owned(), namespace.to_owned()),
+            ("records".to_owned(), namespace.to_owned()),
+        ]
+    };
+    assert_eq!(changed(&before, &store.rows().await), expected);
+    assert_eq!(
+        store.seen.take(),
+        vec![(
+            verb.to_owned(),
+            namespace.to_owned(),
+            caller.named.is_some()
+        )]
+    );
+}
+
+async fn declared_refusal_case(verb: &str) {
+    let document = office_document().await;
+    let (store, params) = denied_write_fixture(verb, &document, &office()).await;
+    set_policy(&store, Policy::RefuseDeclared);
+    assert_policy_refusal(&store, verb, &params, DECLARED_DENIAL).await;
+
+    // The record control keeps the exact operation id and payload, importing its ordinary
+    // history into local in a second store so the unnamed call may lawfully append there.
+    let (control, same_params) = denied_write_fixture(verb, &document, &office_unnamed()).await;
+    assert_eq!(same_params, params);
+    set_policy(&control, Policy::RefuseDeclared);
+    assert_control_writes(&control, &office_unnamed(), verb, same_params).await;
+}
+
+async fn namespace_refusal_case(verb: &str) {
+    let document = office_document().await;
+    let (store, params) = denied_write_fixture(verb, &document, &office()).await;
+    set_policy(&store, Policy::OfficeOwner);
+    // The denied caller already claims OFFICE in owned_namespaces; admission must still use
+    // the actor-bound policy, not the claimed ownership or the explicit namespace alone.
+    assert_policy_refusal(&store, verb, &params, OFFICE_DENIAL).await;
+    let admitted = Caller {
+        actor: OFFICE_OWNER,
+        named: Some(OFFICE),
+        visible: &[TYPES],
+    };
+    assert_control_writes(&store, &admitted, verb, params).await;
+}
+
+#[tokio::test]
+async fn declared_gate_refuses_open_but_allows_the_same_unnamed_call() {
+    declared_refusal_case("operation.open").await;
+}
+
+#[tokio::test]
+async fn declared_gate_refuses_record_but_allows_the_same_unnamed_call() {
+    declared_refusal_case("operation.record").await;
+}
+
+#[tokio::test]
+async fn declared_gate_refuses_import_but_allows_the_same_unnamed_call() {
+    declared_refusal_case("operation.import_records").await;
+}
+
+#[tokio::test]
+async fn namespace_gate_refuses_open_but_allows_the_authorized_actor() {
+    namespace_refusal_case("operation.open").await;
+}
+
+#[tokio::test]
+async fn namespace_gate_refuses_record_but_allows_the_authorized_actor() {
+    namespace_refusal_case("operation.record").await;
+}
+
+#[tokio::test]
+async fn namespace_gate_refuses_import_but_allows_the_authorized_actor() {
+    namespace_refusal_case("operation.import_records").await;
+}
+
+#[tokio::test]
+async fn defining_in_an_existing_operations_namespace_preserves_earlier_operations() {
+    let store = Store::new();
+    let opened = store.call(&office(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().expect("operation id");
+    assert_eq!(opened["namespace"], OFFICE);
+    let before = store.rows().await;
+
+    // ADR-222 A19 admits this definition even though the namespace already has an operation.
+    store.define(OFFICE).await;
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("definitions".to_owned(), OFFICE.to_owned())]
+    );
+    let after_define = store.rows().await;
+    let refusal = store.refused(&office(), "operation.open", json!({})).await;
+    assert!(refusal.contains("instance_in_type_namespace"), "{refusal}");
+    assert_eq!(store.rows().await, after_define);
+
+    let recorded = store
+        .call(
+            &office(),
+            "operation.record",
+            json!({
+                "operation": operation,
+                "items": [{"kind":"fact","key":"already-open","field":"note","value":"observed"}]
+            }),
+        )
+        .await;
+    assert_eq!(recorded["recorded"][0]["key"], "already-open");
+    assert_eq!(
+        changed(&after_define, &store.rows().await),
+        vec![("records".to_owned(), OFFICE.to_owned())]
+    );
+
+    let exported = store
+        .call(
+            &author(OFFICE),
+            "operation.export_records",
+            json!({"ids": [operation]}),
+        )
+        .await;
+    assert_eq!(exported["operations"][0]["operation_id"], operation);
+    assert_eq!(
+        exported["operations"][0]["records"][0]["caller_key"],
+        "already-open"
+    );
 }
