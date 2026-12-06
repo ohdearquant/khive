@@ -403,7 +403,7 @@ impl MemoryPack {
             self.runtime.resolve_embedding_model(Some(model_name))?;
         }
 
-        self.runtime.notes(write_token)?;
+        self.runtime.notes_async(write_token).await?;
         let sealing = self.runtime.ensure_visibility_receipt_key_if_configured()?;
 
         let annotates_target = annotates.first().copied();
