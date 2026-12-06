@@ -2978,3 +2978,93 @@ taken effect remains `unknown`, and nothing retries automatically.
 221. Two disposable controls independently bypass the screen and place it after the first
      text-bearing intent. The first fails the public no-write assertion; the second fails the
      intermediate durable-text assertion. Both use inert synthetic fixtures.
+
+## Amendment 42 (2026-12-06): bringing a pull request's head up to date with its base
+
+**Status**: Proposed 2026-12-06. The ADR's Accepted status and every amendment above stand
+unchanged.
+
+A client with no shell whose pull request has fallen behind its base can rebuild the merge as a
+tree (Amendments 14 and 27) and push it, but only to a branch its push allowlist names. The
+platform can itself merge the base into a pull request's head branch. This amendment admits that
+one platform act. A push of local commits to a pull request's head branch is not covered: it stays
+a push, admitted per branch by the push allowlist.
+
+1. **`git.pr_update_branch(repo, number, expected_head, session_id?)`.** `number` is positive and
+   `expected_head` is a full 40-hex commit id; arguments are closed and the existing number
+   normalization applies. A committed call returns `{repo, slug, number, previous_head, head_sha,
+   base_sha, authority, receipt_id}`.
+2. **The platform act.** One `PUT repos/<owner>/<repo>/pulls/<N>/update-branch` with the body
+   `{"expected_head_sha": <expected_head>}` and nothing else. The platform's REST reference
+   ("Update a pull request branch") documents that this merges the base branch's head into the
+   pull request's head branch, answers `202 Accepted` while the update is under way, and answers
+   `422` when `expected_head_sha` is not the pull request's head. The verb asks for no rebase and
+   names no merge method.
+3. **Admission.** The order and gates of `git.pr_edit` (Amendment 17 item 3) apply: arguments, the
+   repo-only allowlist match, `tool.check` for the verb, the repository mapping, the dispatching
+   actor's credential, the platform account, the repository's name and visibility, then the pull
+   request read. A local mapping refuses `remote_scheme` before any credential is resolved. On the
+   pull request read, a closed or merged pull request refuses `pull_request_closed`, a head other
+   than `expected_head` refuses `expected_head_mismatch`, and a head branch in another repository
+   (the platform's head repository is not the configured one) refuses `head_in_fork`, each before
+   any write. The caller must be the opener, by platform login or by a `git.pr_open` receipt for
+   this repository and number, or be allowed by the policy row `git.pr_update_branch.others`;
+   otherwise the call refuses `not_opener`. `authority` is one of `platform_login`,
+   `pr_open_receipt` and `policy` with the policy decision, as in Amendment 17 item 4. No branch
+   pattern is required: the head branch belongs to the pull request, not to the caller's push
+   allowlist.
+4. **A 202 is accepted, never committed.** The receipt's intent is durable before the `PUT`. On a
+   `202` the receipt stays `unknown` and the verb re-reads the pull request with `GET` at 1, 2, 4,
+   8 and 15 seconds after the reply, five reads over 30 seconds at most, and stops at the first
+   read whose head is not `expected_head`. When no read shows a moved head, the call answers
+   `unknown` with `head_not_moved`, the receipt id and the head it last read; the receipt is never
+   committed by this call. A `2xx` other than `202` is `unknown` with `remote_response`.
+5. **Verified by parents.** On the first read that shows a new head, the verb reads that commit.
+   The receipt is committed only when the commit has exactly two parents, the first
+   `expected_head` and the second the base commit that same pull request read reports. One
+   parent, three, either parent different, or a commit read that fails leaves the receipt
+   `unknown` with `parents_mismatch`, carrying the new head, that base commit and the parents read.
+   A head moved by someone else's push between the `PUT` and the read lands here, not as a
+   success.
+6. **A refusal changes nothing.** A `422`, whether a conflict between base and head or a head that
+   moved before the platform compared it, is a definite refusal: `remote_refused`,
+   `not_committed`, with the platform's status and message carried as Amendment 30 states. Every
+   other status Amendment 30 reads as a refusal is handled the same way. A timeout, a lost reply
+   or any other answer after the `PUT` was sent is `unknown`. Nothing retries, and no second `PUT`
+   is sent.
+7. **`git.reconcile` leaves it unknown.** A head that moves later can be anyone's push or update,
+   so a later read cannot show that this receipt caused it. Reconcile returns the receipt
+   unchanged without resolving a credential or touching the platform.
+8. **A write.** It writes a receipt and an audit row, the operation classifier lists it with the
+   pull request writes at its next version, and every published verb total counts it. It sends no
+   title or body, so Amendment 41's screen does not apply.
+
+What this does not cover: updating by rebase, pushing local commits to a pull request's head,
+updating a head in a fork, and waiting for the checks the new head starts.
+
+### Acceptance
+
+222. The opener's call sends one `PUT` with exactly `expected_head_sha`. After the `202`, a re-read
+     shows a new head whose two parents are `expected_head` and the reported base commit; the
+     receipt is committed with `authority` `platform_login`, and the result names
+     `previous_head`, `head_sha` and `base_sha`.
+223. A caller that did not open the pull request refuses `not_opener` with no `PUT`, and the same
+     call succeeds once `git.pr_update_branch.others` allows it, naming that policy row (control).
+     A caller whose login is not the author is admitted by its `git.pr_open` receipt.
+224. A closed or merged pull request, a stale `expected_head` and a head in another repository
+     refuse `pull_request_closed`, `expected_head_mismatch` and `head_in_fork`, each with no
+     `PUT`. A zero number, a short commit id and an unknown argument refuse `invalid_params` with
+     no platform request.
+225. A `202` followed by five reads of the unchanged head answers `unknown` with `head_not_moved`
+     after exactly five reads, and the receipt is not committed. A head that moves on the third
+     read stops the reads there.
+226. A new head with one parent, with three, with a first parent other than `expected_head`, with a
+     second parent other than the reported base, and a failing commit read each leave the receipt
+     `unknown` with `parents_mismatch` and the shas named. The correct two parents commit
+     (control).
+227. A `422` for a conflict and a `422` for a moved head each refuse `remote_refused`,
+     `not_committed`, with the status and message carried. A lost reply after the `PUT` is
+     `unknown`. No arm sends a second `PUT`.
+228. `git.reconcile` returns an unknown receipt unchanged with no platform request and no credential
+     read. A local mapping refuses `remote_scheme` with no credential read. The classifier lists the
+     verb as a write and every published verb total counts it.
