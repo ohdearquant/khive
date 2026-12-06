@@ -2,7 +2,7 @@
 
 Operation graphs for khive. An operation type is published once, as data: its slots (who or
 what takes part, one identity or many), its steps (which slot acts, after which steps, whether
-every identity of a repeating slot must act or one is enough) and the rules that ask or skip a
+every identity of a repeating slot must act or one is enough) and the rules that activate, skip, hold or require a
 step on recorded facts and on other steps. Each step is published as its own step type, and the
 operation type pins each one by digest.
 Versions, including step-type pins and the source order, take JSON integers, while rule conditions
@@ -11,6 +11,27 @@ keep `1` and `1.0` distinct in the definition digest.
 `operation.define` accepts at most 1024 entries in each goal list and word list. Both the
 submitted list and its compiled form must fit in 262144 bytes as compact JSON. A list over
 either limit is refused and the call publishes nothing.
+
+These fields describe the type published by `operation.define`.
+
+- `outcome: true` belongs on exactly one entry of `steps`. It defaults to `false`. The frontier
+  reads the operation as complete when that outcome step is done.
+- A step's `act` names its act type, such as `sign`. It defaults to the inline step's `name`.
+  A standalone step type defaults `act` to its `name`, which itself defaults to its `id`.
+  A pinned step inherits the act from its published step type.
+- `steps` lists declarations. Explicit `after` prerequisites and dependencies derived from
+  `requires`, `produces` and `supplies` determine step order. `define` refuses cycles.
+- A rule's `status` is `proposed`, `active` or `retired`, defaulting to `active`. Only active rules
+  are evaluated. Its `owner` is an opaque reference to the person responsible. `hold` requires an
+  owner and names it in the frontier's `held_by`. Other actions may omit it.
+- Type-level `requirements` contain `{name, level, resolved_by, per?, holds, max_age?}`.
+  `level` is `hard`, `soft` or `advisory`. `resolved_by` names the resolving slot. `per` names a
+  repeating slot and asks the requirement once per bound identity. `holds` is one conjunction.
+  `max_age` maps fact field names to durations such as `P30D`, using days, hours, minutes and
+  seconds. These produce `requirement_unmet`, `requirement_unknown` or `fact_stale` findings.
+  A rule with `action: "require"` names one in `requirement` to hold back its step. Omitting that
+  rule's `when` makes it apply whenever `unless` does not hold. A step's separate `requires`
+  entries describe input values as `{field, slot?, value_type}`.
 
 An operation is opened in the caller's namespace against one pinned type version, never in the
 namespace that holds the type. It grows only by appended records (bindings, facts and acts),
