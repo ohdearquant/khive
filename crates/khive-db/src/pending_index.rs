@@ -20,6 +20,13 @@ const LIVE: &str = include_str!("../sql/pending-entity-index-live.sql");
 const MOVE_PAGE: &str = include_str!("../sql/pending-entity-index-move-page.sql");
 const MOVE_PAGE_SIZE: i64 = 128;
 
+mod recovery;
+pub use recovery::{
+    due_page, read_live, read_observed, refresh, retire_inactive, PendingIndexCursor,
+    PendingIndexLive, PendingIndexOversized, PendingIndexPage, PendingIndexPageLimits,
+    PendingIndexRead, PendingIndexRefresh,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingIndexTargetKind {

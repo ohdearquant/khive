@@ -26,8 +26,11 @@ fn v70_preserves_historical_serve_rows_and_matches_fresh_schema() {
     }
 
     let mut fresh = open_memory();
-    assert_eq!(run_migrations(&mut upgraded).unwrap(), 70);
-    assert_eq!(run_migrations(&mut fresh).unwrap(), 70);
+    assert_eq!(
+        run_migrations(&mut upgraded).unwrap(),
+        latest_schema_version()
+    );
+    assert_eq!(run_migrations(&mut fresh).unwrap(), latest_schema_version());
 
     let schema = |conn: &Connection| {
         let mut query = conn
@@ -87,7 +90,10 @@ fn v70_preserves_historical_serve_rows_and_matches_fresh_schema() {
     );
 
     let changes = upgraded.total_changes();
-    assert_eq!(run_migrations(&mut upgraded).unwrap(), 70);
+    assert_eq!(
+        run_migrations(&mut upgraded).unwrap(),
+        latest_schema_version()
+    );
     assert_eq!(upgraded.total_changes(), changes);
     assert_eq!(schema(&upgraded), installed_schema);
 }
