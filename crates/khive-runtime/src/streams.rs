@@ -40,6 +40,9 @@ mod truncate;
 #[cfg(test)]
 mod append_failure_tests;
 
+#[cfg(test)]
+mod append_preparation_tests;
+
 fn validate_stream(stream: &str) -> RuntimeResult<()> {
     crate::note_validation::validate_key(
         stream,
@@ -161,14 +164,6 @@ impl StreamAppendSpec {
             return Err(error.into());
         }
         Ok(())
-    }
-
-    fn note_options(&self) -> AtomicNoteOptions<'_> {
-        AtomicNoteOptions {
-            embed: Some(self.embed.unwrap_or(false)),
-            embedding_model: self.embedding_model.as_deref(),
-            ..Default::default()
-        }
     }
 }
 
@@ -318,6 +313,32 @@ struct StreamCreateFields {
     embed: Option<bool>,
 }
 
+impl StreamCreateFields {
+    fn append_request<'a>(
+        &'a self,
+        token: &'a NamespaceToken,
+        spec: &'a StreamAppendSpec,
+    ) -> AtomicNoteRequest<'a> {
+        AtomicNoteRequest {
+            spec: AtomicNoteSpec {
+                token,
+                id: None,
+                kind: &spec.note_kind,
+                name: self.name.as_deref(),
+                content: &self.content,
+                properties: self.properties.clone(),
+            },
+            options: AtomicNoteOptions {
+                salience: self.salience,
+                decay_factor: self.decay_factor,
+                embed: Some(self.embed.or(spec.embed).unwrap_or(false)),
+                embedding_model: spec.embedding_model.as_deref(),
+                ..Default::default()
+            },
+        }
+    }
+}
+
 fn normalize_stream_create_fields(fields: &mut StreamCreateFields) -> RuntimeResult<()> {
     let tags = fields.tags.take();
     if let crate::EffectiveCreateTags::TopLevel(tags) =
@@ -348,7 +369,7 @@ struct PreparedStreamCreate {
 
 enum StreamBatchPreparation {
     Ready(Box<PreparedBatchAction>),
-    Append(Box<(StreamAppendSpec, String)>),
+    Append(Box<(StreamAppendSpec, StreamCreateFields)>),
     Create(Box<PreparedStreamCreate>),
 }
 
@@ -835,6 +856,47 @@ async fn apply_stream_member(
 }
 
 impl KhiveRuntime {
+    async fn prepare_stream_append_fields(
+        &self,
+        token: &NamespaceToken,
+        spec: &StreamAppendSpec,
+        registry: &VerbRegistry,
+    ) -> RuntimeResult<StreamCreateFields> {
+        let content = serde_json::to_string(&spec.record)
+            .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
+        let hook = registry.find_kind_hook(&spec.note_kind);
+        // A hooked kind may use its ordinary create fields from an object record (for
+        // example, `task` reads `title`), while an unhooked kind keeps the append record as
+        // opaque JSON content exactly as before.
+        let mut args = if hook.is_some() {
+            match &spec.record {
+                Value::Object(record) => Value::Object(record.clone()),
+                _ => json!({}),
+            }
+        } else {
+            json!({})
+        };
+        args["kind"] = json!("note");
+        args["note_kind"] = json!(&spec.note_kind);
+        args["content"] = json!(content);
+        args["namespace"] = json!(token.namespace().as_str());
+        if let Some(tags) = &spec.tags {
+            args["tags"] = json!(tags);
+        }
+        if let Some(embed) = spec.embed {
+            args["embed"] = json!(embed);
+        }
+        if let Some(hook) = hook {
+            hook.prepare_create(self, &mut args).await?;
+        }
+        let mut note_fields: StreamCreateFields =
+            serde_json::from_value(args).map_err(|error| {
+                RuntimeError::InvalidInput(format!("stream append fields: {error}"))
+            })?;
+        normalize_stream_create_fields(&mut note_fields)?;
+        Ok(note_fields)
+    }
+
     /// Validate every spec and prepare every note before any write. All
     /// allocations for embedding, note normalization and SQL plans complete
     /// here, so only bounded statement driving occurs while the writer is held.
@@ -854,60 +916,15 @@ impl KhiveRuntime {
                     self.validate_note_kind(&fence.kind)?;
                 }
             }
-            let content = serde_json::to_string(&spec.record)
-                .map_err(|e| RuntimeError::InvalidInput(e.to_string()))?;
-            let hook = registry.find_kind_hook(&spec.note_kind);
-            // A hooked kind may use its ordinary create fields from an object record (for
-            // example, `task` reads `title`), while an unhooked kind keeps the append record as
-            // opaque JSON content exactly as before.
-            let mut args = if hook.is_some() {
-                match &spec.record {
-                    Value::Object(record) => Value::Object(record.clone()),
-                    _ => json!({}),
-                }
-            } else {
-                json!({})
-            };
-            args["kind"] = json!("note");
-            args["note_kind"] = json!(&spec.note_kind);
-            args["content"] = json!(content);
-            args["namespace"] = json!(token.namespace().as_str());
-            if let Some(tags) = &spec.tags {
-                args["tags"] = json!(tags);
-            }
-            if let Some(embed) = spec.embed {
-                args["embed"] = json!(embed);
-            }
-            if let Some(hook) = hook {
-                hook.prepare_create(self, &mut args).await?;
-            }
-            let mut note_fields: StreamCreateFields =
-                serde_json::from_value(args).map_err(|error| {
-                    RuntimeError::InvalidInput(format!("stream append fields: {error}"))
-                })?;
-            normalize_stream_create_fields(&mut note_fields)?;
-            fields.push(note_fields);
+            fields.push(
+                self.prepare_stream_append_fields(token, spec, registry)
+                    .await?,
+            );
         }
         let atomic_specs = specs
             .iter()
             .zip(&fields)
-            .map(|(spec, fields)| AtomicNoteRequest {
-                spec: AtomicNoteSpec {
-                    token,
-                    id: None,
-                    kind: &spec.note_kind,
-                    name: fields.name.as_deref(),
-                    content: &fields.content,
-                    properties: fields.properties.clone(),
-                },
-                options: AtomicNoteOptions {
-                    salience: fields.salience,
-                    decay_factor: fields.decay_factor,
-                    embed: Some(fields.embed.or(spec.embed).unwrap_or(false)),
-                    embedding_model: spec.embedding_model.as_deref(),
-                    ..Default::default()
-                },
-            })
+            .map(|(spec, fields)| fields.append_request(token, spec))
             .collect();
         let prepared = prepare_atomic_note_requests(self, atomic_specs).await?;
         let mut out = Vec::with_capacity(specs.len());
@@ -1315,9 +1332,10 @@ impl KhiveRuntime {
                     }
                 }
                 StreamBatchMember::Append(spec) => {
-                    let content = serde_json::to_string(&spec.record)
-                        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
-                    StreamBatchPreparation::Append(Box::new((spec, content)))
+                    let fields = self
+                        .prepare_stream_append_fields(token, &spec, registry)
+                        .await?;
+                    StreamBatchPreparation::Append(Box::new((spec, fields)))
                 }
             };
             pending.push(action);
@@ -1327,18 +1345,8 @@ impl KhiveRuntime {
             .filter_map(|action| match action {
                 StreamBatchPreparation::Ready(_) => None,
                 StreamBatchPreparation::Append(append) => {
-                    let (spec, content) = append.as_ref();
-                    Some(AtomicNoteRequest {
-                        spec: AtomicNoteSpec {
-                            token,
-                            id: None,
-                            kind: &spec.note_kind,
-                            name: None,
-                            content,
-                            properties: spec.tags.clone().map(|tags| json!({"tags": tags})),
-                        },
-                        options: spec.note_options(),
-                    })
+                    let (spec, fields) = append.as_ref();
+                    Some(fields.append_request(token, spec))
                 }
                 StreamBatchPreparation::Create(create) => Some(AtomicNoteRequest {
                     spec: AtomicNoteSpec {
