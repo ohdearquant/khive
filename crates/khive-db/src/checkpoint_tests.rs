@@ -2196,7 +2196,7 @@ fn checkpoint_connection_sets_wal_pragmas_on_open_and_reopen() {
     for phase in ["initial open", "reopen"] {
         let connection = checkpoint_conn
             .ensure_open(&pool)
-            .unwrap_or_else(|error| panic!("{phase}: open checkpoint connection: {error}"));
+            .unwrap_or_else(|| panic!("{phase}: open checkpoint connection"));
         assert_eq!(
             connection
                 .wal_autocheckpoint_pages_for_test()

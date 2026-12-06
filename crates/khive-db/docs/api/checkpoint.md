@@ -297,8 +297,8 @@ process-global race and masquerade as the main backend's sample (#1849).
 Read `truncate_attempts` together with `truncate_consecutive_failures`.
 An attempt count of zero means this process has yet to attempt a truncation.
 A zero failure streak alone cannot establish that a truncation succeeded.
-The dedicated checkpoint connection receives the pool's configured
-`journal_size_limit` each time it opens.
+For a WAL store, the dedicated checkpoint connection receives the pool's
+configured `journal_size_limit` each time it opens.
 When SQLite returns a busy row, its frame columns are not used for pressure
 decisions, even if populated. The tick keeps the last valid routine sample and
 WAL-page gauge, counts the busy call in `checkpoint_timing`, and leaves the
