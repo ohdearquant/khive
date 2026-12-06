@@ -854,7 +854,7 @@ async fn fetch_all_matching_tasks(
         ..Default::default()
     }
     .with_default_note_status(khive_storage::note::NoteStatusSelector::Active);
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
 
     let notes = store
         .query_notes_filtered_bounded(token.namespace().as_str(), &filter, TASK_SCAN_MAX_ROWS)
@@ -882,7 +882,7 @@ pub(crate) async fn load_task(
     raw_id: &str,
 ) -> Result<(khive_storage::note::Note, String), RuntimeError> {
     let uuid = resolve_lifecycle_uuid(raw_id, runtime).await?;
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let note = store
         .get_note(uuid)
         .await
@@ -1384,7 +1384,8 @@ impl GtdPack {
             khive_runtime::keyed_memory::validate_memory_key(key)?;
             let existing = self
                 .runtime()
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .get_live_notes_by_key(token.namespace().as_str(), key, Some("task"))
                 .await?
                 .into_iter()
@@ -1424,7 +1425,8 @@ impl GtdPack {
                     Err(error) => {
                         let raced = self
                             .runtime()
-                            .notes(token)?
+                            .notes_async(token)
+                            .await?
                             .get_live_notes_by_key(token.namespace().as_str(), key, Some("task"))
                             .await?
                             .into_iter()
@@ -1895,7 +1897,7 @@ impl GtdPack {
             ..Default::default()
         }
         .with_default_note_status(khive_storage::note::NoteStatusSelector::Active);
-        let store = self.runtime().notes(token)?;
+        let store = self.runtime().notes_async(token).await?;
         let namespace = token.namespace().as_str();
         let request = PageRequest {
             limit: limit + 1,
@@ -1961,7 +1963,8 @@ impl GtdPack {
             });
             let terminal_page = self
                 .runtime()
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .query_notes_filtered_count_free(
                     token.namespace().as_str(),
                     &terminal_filter,

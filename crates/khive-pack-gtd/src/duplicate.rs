@@ -29,7 +29,8 @@ async fn partner(
         ));
     }
     let note = runtime
-        .notes(token)?
+        .notes_async(token)
+        .await?
         .get_note(id)
         .await?
         .filter(|note| note.deleted_at.is_none())

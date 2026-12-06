@@ -28,6 +28,9 @@ uuid = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+khive-db = { version = "0.26.0", path = "../khive-db", features = ["test-support"] }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
 khive-runtime = { version = "0.26.0", path = "../khive-runtime", features = ["test-internals"] }
 tokio = { workspace = true, features = ["full"] }
 khive-pack-kg = { version = "0.26.0", path = "../khive-pack-kg" }
