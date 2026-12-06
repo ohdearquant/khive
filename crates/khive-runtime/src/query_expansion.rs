@@ -293,7 +293,7 @@ impl KhiveRuntime {
         let scope = ChildWork {
             deadline,
             cancel: child.clone(),
-            limits: policy.limits.clone(),
+            limits: policy.limits.as_ref().clone(),
         };
         let original = request.original_query.to_owned();
         let cacheable = policy.limits.cache_entries > 0

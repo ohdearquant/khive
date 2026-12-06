@@ -13,7 +13,9 @@ use crate::error::{RuntimeError, RuntimeResult};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct QueryExpansionPolicy {
     pub generator: QueryExpanderIdentity,
-    pub limits: ExpansionLimits,
+    /// Keep the complete limits off the stack of configuration/boot callers.
+    /// Serde preserves the same nested limits object.
+    pub limits: Box<ExpansionLimits>,
 }
 
 impl QueryExpansionPolicy {
@@ -36,7 +38,7 @@ impl<'de> Deserialize<'de> for QueryExpansionPolicy {
         #[serde(deny_unknown_fields)]
         struct Policy {
             generator: QueryExpanderIdentity,
-            limits: ExpansionLimits,
+            limits: Box<ExpansionLimits>,
         }
         let policy = Policy::deserialize(deserializer)?;
         let policy = Self {
@@ -432,6 +434,37 @@ mod tests {
             policy.as_object_mut().unwrap().remove(key);
             assert!(load_document(&json!({"query_expansion": policy})).is_err());
         }
+    }
+
+    #[test]
+    fn policy_limits_stay_indirect_with_the_same_serialized_shape() {
+        // Boot futures carry the policy even when expansion is disabled. Keep
+        // its inline representation to the identity plus pointer/alignment.
+        assert!(
+            std::mem::size_of::<QueryExpansionPolicy>()
+                <= std::mem::size_of::<QueryExpanderIdentity>() + 2 * std::mem::size_of::<usize>()
+        );
+        #[derive(Serialize)]
+        struct InlinePolicy<'a> {
+            generator: &'a QueryExpanderIdentity,
+            limits: &'a ExpansionLimits,
+        }
+        let expected = policy_value();
+        let policy: QueryExpansionPolicy = serde_json::from_value(expected.clone()).unwrap();
+        let inline = InlinePolicy {
+            generator: &policy.generator,
+            limits: &policy.limits,
+        };
+        assert_eq!(
+            serde_json::to_vec(&policy).unwrap(),
+            serde_json::to_vec(&inline).unwrap()
+        );
+        assert_eq!(serde_json::to_value(&policy).unwrap(), expected);
+        // MCP includes this enabled tag in the effective policy fingerprint.
+        assert_eq!(
+            serde_json::to_vec(&(true, &policy)).unwrap(),
+            serde_json::to_vec(&(true, &inline)).unwrap()
+        );
     }
 
     #[test]
