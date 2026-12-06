@@ -22,20 +22,49 @@ pub struct KgNeighborRead {
 ///
 /// Unresolved storage ids are not part of the public window:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0609
 /// use khive_runtime::KgNeighborWindow;
 /// fn unresolved(window: &KgNeighborWindow) {
 ///     let _ = &window.unresolved;
 /// }
 /// ```
 ///
+/// The error code above is checked only by a nightly rustdoc; on stable a `compile_fail`
+/// doctest passes on any compile error, including a moved re-export. The control below is
+/// the same function reading a public field, so it must compile; if it stops compiling,
+/// the arm above is passing on its scaffolding instead of on the missing field.
+///
+/// ```
+/// use khive_runtime::KgNeighborWindow;
+/// fn visible(window: &KgNeighborWindow) {
+///     let _ = &window.hits;
+/// }
+/// ```
+///
 /// A runtime cannot return an unscreened window through the former public entrypoint:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use khive_runtime::{KgNeighborRead, KhiveRuntime, NamespaceToken};
 /// async fn raw_window(runtime: &KhiveRuntime, token: &NamespaceToken, options: KgNeighborRead) {
 ///     let _ = runtime.neighbors_for_resolved_kg_read_with_entity_kinds(
 ///         token, uuid::Uuid::nil(), options,
+///     ).await;
+/// }
+/// ```
+///
+/// Its control is the same call through the registry, which screens the window, so it
+/// must compile:
+///
+/// ```
+/// use khive_runtime::{KgNeighborRead, KhiveRuntime, NamespaceToken, VerbRegistry};
+/// async fn screened_window(
+///     registry: &VerbRegistry,
+///     runtime: &KhiveRuntime,
+///     token: &NamespaceToken,
+///     options: KgNeighborRead,
+/// ) {
+///     let _ = registry.neighbors_for_resolved_kg_read_with_entity_kinds(
+///         runtime, token, uuid::Uuid::nil(), options,
 ///     ).await;
 /// }
 /// ```
