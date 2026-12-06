@@ -103,3 +103,7 @@ harness = false
 [[bench]]
 name = "runtime_edge_mutations"
 harness = false
+
+[[bench]]
+name = "runtime_hub_scope"
+harness = false
