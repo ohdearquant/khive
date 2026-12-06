@@ -24,7 +24,7 @@ that does not declare keeps Rule 3 as written.
 **Qualified**: 2026-12-06, [namespace bindings at the enrollment gate](#qualification-namespace-bindings-at-the-enrollment-gate)
 lets an operator name, per namespace, the actors that may read it and the actors that may write it. A namespace
 with no binding keeps every rule as written, and by-ID resolution keeps Rule 9 as written (proposed 2026-12-04;
-accepted 2026-12-06).
+accepted 2026-12-06, #7527).
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -305,7 +305,7 @@ dispatches inside that call.
 
 ### Qualification: namespace bindings at the enrollment gate
 
-**Status**: accepted 2026-12-06, proposed 2026-12-04. It adds a policy to the static enrollment gate of
+**Status**: accepted 2026-12-06 (#7527), proposed 2026-12-04. It adds a policy to the static enrollment gate of
 [ADR-129](ADR-129-fail-closed-gate-default.md) and three fields to the gate request. A deployment
 that configures no binding sees no change in behaviour or in its configuration fingerprint.
 
