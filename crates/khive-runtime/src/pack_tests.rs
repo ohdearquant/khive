@@ -3983,7 +3983,7 @@ fn dispatch_verb_handlers(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (index, (verb, _quote_start, arrow_end)) in arms.iter().enumerate() {
         let next_arm_start = arms.get(index + 1).map(|arm| arm.1).unwrap_or(bytes.len());
-        let window_end = next_arm_start.min(arrow_end + 400).min(bytes.len());
+        let window_end = text.floor_char_boundary(next_arm_start.min(arrow_end + 400));
         if window_end <= *arrow_end {
             continue;
         }
@@ -3992,6 +3992,20 @@ fn dispatch_verb_handlers(text: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[test]
+fn dispatch_census_keeps_handlers_before_a_partial_utf8_character() {
+    let handler = " self.handle_probe(),";
+    let padding = " ".repeat(399 - handler.len());
+    let source = format!("\"probe\" =>{handler}{padding}\u{2500}\n\"list\" => self.handle_list(),");
+    assert_eq!(
+        dispatch_verb_handlers(&source),
+        [
+            ("probe".to_owned(), "handle_probe".to_owned()),
+            ("list".to_owned(), "handle_list".to_owned()),
+        ],
+    );
 }
 
 #[derive(Debug)]
