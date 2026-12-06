@@ -272,3 +272,33 @@ authorization and pack dispatch on top. Schema evolution follows
 ## License
 
 Apache-2.0.
+
+## Deferred entity-index recovery storage
+
+`pending_index::due_page` reads a bounded page in one already authorized domain
+store. It uses the V71 `(first_pending_at, entity_id)` index, then applies the
+unfinished-target retry predicate on generation- and size-guarded point reads.
+The recorded namespace does not filter the page. Callers resolve the live entity
+by id and authorize its current namespace before preparation or publication.
+
+The caller supplies positive row and byte budgets and a request read deadline.
+`examined` counts metadata candidates, including deferred rows. `bytes` counts
+stored text bytes and two eight-byte integer fields admitted to due evaluation,
+including ineligible rows. SQLite's `octet_length` measures the database encoding;
+normal UTF-8 stores therefore count UTF-8 bytes. Fixed metadata and Rust decoded
+object overhead are separate from that payload budget. An oversized body is not
+loaded or decoded: the page reports its identity, generation and required bytes
+and continues. Its durable obligation remains intact. Callers must carry `next`
+across bounded passes even when no due records were returned. Reaching the end
+finishes one sweep and does not prove that the backlog is empty.
+
+`read_live`, `read_observed`, `refresh` and `retire_inactive` provide the existing publisher's
+recovery prerequisites. `read_observed` checks generation and the supplied body budget before hydration,
+including retry metadata that grew after the page read. Oversized work remains
+explicit. The latter two helpers run inside the caller's atomic writer
+unit and recheck the observed generation and authorized live metadata. Refresh
+preserves the target set and latest retry history while resetting completion for
+a changed revision. Retirement only removes that generation after missing or
+inactive source state is rechecked. These helpers do not authorize, start a
+worker, embed, publish indexes, or change the entity. The existing enqueue and
+publication APIs retain their behavior.
