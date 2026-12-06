@@ -2732,6 +2732,7 @@ dependencies = [
  "lattice-embed",
  "lru",
  "parking_lot",
+ "rusqlite",
  "serde",
  "serde_json",
  "serial_test",
