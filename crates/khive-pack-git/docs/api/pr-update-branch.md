@@ -48,6 +48,18 @@ Anything else stays `unknown`:
   here.
 - A lost, timed-out or invalid reply after the request was sent.
 
+Each platform call is abandoned after 60 seconds. A read still running when its
+slot passes delays the later reads and skips none of them, so the call holds a
+request at most 421 seconds after it sends the update: 60 for the update
+request, reads until 301 seconds after the reply when every read takes its whole
+limit, and 60 for the commit read. Through the daemon, a caller that stops
+waiting first, at its request read timeout (`KHIVE_REQUEST_READ_TIMEOUT_SECS`,
+30 seconds by default), is answered `daemon_slow` with an `unknown` disposition
+and nothing is retried; the daemon does not cut the call, and `git.receipts`
+shows how the receipt ended. A call cut after the update was sent, as by a
+process exit, leaves the receipt it persisted before sending: `unknown`, with no
+reason, no finish time and `previous_head` named.
+
 A definite platform rejection, such as a `422` for a conflict or a moved head,
 or a `403`, is `not_committed`. Nothing retries and no second request is sent.
 `git.reconcile` leaves an unknown receipt unknown: a head that moves later can be

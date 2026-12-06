@@ -1358,7 +1358,7 @@ mod issue_write;
 #[path = "pr_edit.rs"]
 mod pr_edit;
 #[path = "pr_update_branch.rs"]
-mod pr_update_branch;
+pub(crate) mod pr_update_branch;
 
 #[path = "check_log.rs"]
 mod check_log;

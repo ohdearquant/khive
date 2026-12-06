@@ -278,3 +278,110 @@ async fn a_lost_reply_or_another_success_status_stays_unknown_with_one_request()
         assert_eq!(after_update(&f, n), (1, 0, 0), "{reason}");
     }
 }
+
+/// When each read after the update started, in seconds after the request on the update's clock.
+fn read_offsets(f: &Fixture) -> Vec<u64> {
+    f.remote
+        .state
+        .lock()
+        .unwrap()
+        .update_read_at
+        .iter()
+        .map(std::time::Duration::as_secs)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_read_that_overruns_its_slot_delays_the_later_reads_and_skips_none() {
+    for (secs, offsets) in [
+        // Control: reads that answer at once land on their slots.
+        (vec![], vec![1, 2, 4, 8, 15]),
+        // The first read takes 20 seconds, past every later slot, and each slot still reads.
+        (vec![20], vec![1, 21, 21, 21, 21]),
+    ] {
+        let f = Fixture::new(true, None).await;
+        let n = open_behind(&f).await;
+        {
+            let mut s = f.remote.state.lock().unwrap();
+            s.update_move_on_read = None;
+            s.update_read_secs = secs;
+        }
+        let error = f
+            .call(&f.actor, "git.pr_update_branch", update(&f, n))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("head_not_moved"), "{offsets:?}: {error}");
+        assert_eq!(read_offsets(&f), offsets);
+        assert_eq!(after_update(&f, n), (1, 5, 0), "{offsets:?}");
+        let receipt = f.last(&f.actor).await;
+        assert_eq!(receipt.disposition, Disposition::Unknown, "{offsets:?}");
+        assert_eq!(receipt.reason.as_deref(), Some("head_not_moved"));
+    }
+}
+
+#[tokio::test]
+async fn reads_that_each_take_the_whole_call_limit_still_end_on_the_parents_verdict() {
+    for wrong_parents in [false, true] {
+        let f = Fixture::new(true, None).await;
+        let n = open_behind(&f).await;
+        {
+            let mut s = f.remote.state.lock().unwrap();
+            s.update_move_on_read = Some(5);
+            s.update_read_secs = vec![crate::remote_transport::CALL_SECONDS; 5];
+            if wrong_parents {
+                s.update_parents = Some(vec![f.middle.clone(), f.base.clone()]);
+            }
+        }
+        let reply = f
+            .call(&f.actor, "git.pr_update_branch", update(&f, n))
+            .await;
+        let sent = f.remote.state.lock().unwrap().update_sent_at.unwrap();
+        assert_eq!(read_offsets(&f), [1, 61, 121, 181, 241]);
+        // The fifth read ends 301 seconds after the request; this platform reads the commit at once.
+        assert_eq!((clock::now() - sent).as_secs(), 301);
+        assert_eq!(after_update(&f, n), (1, 5, 1));
+        let receipt = f.last(&f.actor).await;
+        if wrong_parents {
+            let error = reply.unwrap_err().to_string();
+            assert!(error.contains("parents_mismatch"), "{error}");
+            assert_eq!(receipt.disposition, Disposition::Unknown);
+        } else {
+            assert_eq!(reply.unwrap()["head_sha"], "e".repeat(40));
+            assert_eq!(receipt.disposition, Disposition::Committed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_handler_cut_after_the_request_leaves_the_receipt_it_persisted_before_sending() {
+    let f = Fixture::new(true, None).await;
+    let n = open_behind(&f).await;
+    f.remote.state.lock().unwrap().update_read_hangs = true;
+    let writes = f.remote.writes();
+    {
+        let call = f.call(&f.actor, "git.pr_update_branch", update(&f, n));
+        tokio::pin!(call);
+        // Drive the call until its first read after the request hangs, then drop it there, as a
+        // process exit or a cancelled in-process call would.
+        while f.remote.state.lock().unwrap().update_read_at.is_empty() {
+            tokio::select! {
+                biased;
+                reply = &mut call => panic!("the call returned while its read hangs: {reply:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+    assert_eq!(f.remote.writes(), writes + 1);
+    assert_eq!(after_update(&f, n), (1, 1, 0));
+    let receipt = f.last(&f.actor).await;
+    assert_eq!(receipt.verb, "git.pr_update_branch");
+    assert_eq!(receipt.disposition, Disposition::Unknown);
+    assert_eq!(receipt.reason, None);
+    assert_eq!(receipt.finished_at, None);
+    assert_eq!(
+        receipt.result,
+        json!({"repo":receipt.repo, "slug":SLUG, "number":n, "previous_head":f.head,
+            "authority":{"source":"platform_login"}})
+    );
+}

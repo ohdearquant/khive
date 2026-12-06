@@ -20,7 +20,10 @@ use crate::remote_transport::ApiRequest;
 use crate::GitPack;
 
 /// When the pull request is read again, in seconds after the platform's reply. The reads stop at
-/// the first one whose head is not `expected_head`.
+/// the first one whose head is not `expected_head`. A read still running when the next slot
+/// passes delays the later reads and skips none, so with every platform call taking its whole
+/// limit the handler holds a request 421 seconds after sending the update; the test below pins
+/// that number and the verb's documentation states it.
 pub(super) const REREAD_AT_SECS: [u64; 5] = [1, 2, 4, 8, 15];
 
 /// The platform's answer to an update it has accepted and not yet applied.
@@ -40,12 +43,47 @@ pub(super) fn head_in_this_repository(opened: &Opened<'_>) -> Result<(), Failure
     Ok(())
 }
 
-/// Waits until `at`. Unit tests do not wait: the schedule is asserted on its own below.
-async fn wait_until(at: tokio::time::Instant) {
-    #[cfg(not(test))]
-    tokio::time::sleep_until(at).await;
-    #[cfg(test)]
-    let _ = at;
+/// The clock the reads are scheduled on.
+#[cfg(not(test))]
+mod clock {
+    pub(super) use tokio::time::Instant;
+
+    pub(super) fn now() -> Instant {
+        Instant::now()
+    }
+
+    /// A slot already past returns at once.
+    pub(super) async fn wait_until(at: Instant) {
+        tokio::time::sleep_until(at).await;
+    }
+}
+
+/// Tests schedule the reads on a virtual clock: a wait moves it forward to its slot, and a
+/// platform call the test platform makes slow moves it by that call's time. Nothing sleeps.
+#[cfg(test)]
+pub(crate) mod clock {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static NOW: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    pub(crate) type Instant = Duration;
+
+    pub(crate) fn now() -> Instant {
+        NOW.with(Cell::get)
+    }
+
+    /// As `tokio::time::sleep_until`: a slot already past returns at once.
+    pub(crate) async fn wait_until(at: Instant) {
+        NOW.with(|now| now.set(now.get().max(at)));
+    }
+
+    /// A platform call that takes `spent`.
+    pub(crate) fn spend(spent: Duration) {
+        NOW.with(|now| now.set(now.get() + spent));
+    }
 }
 
 /// The parents a commit read reports, in order, or `None` when the read does not name them.
@@ -94,7 +132,7 @@ impl GitPack {
             )
             .await
             .map_err(Failure::from)?;
-        let replied = tokio::time::Instant::now();
+        let replied = clock::now();
         // The request was sent; from here nothing but the parents check below commits.
         if status != ACCEPTED {
             receipt.result["remote_status"] = json!(status);
@@ -102,7 +140,7 @@ impl GitPack {
         }
         let mut last_head = Value::Null;
         for at in REREAD_AT_SECS {
-            wait_until(replied + Duration::from_secs(at)).await;
+            clock::wait_until(replied + Duration::from_secs(at)).await;
             // A read that fails is one of the five; the next one may still show the merge.
             let Ok(pr) = self
                 .api(
@@ -167,7 +205,20 @@ impl GitPack {
 #[cfg(test)]
 mod tests {
     use super::{parents, REREAD_AT_SECS};
+    use crate::remote_transport::CALL_SECONDS;
     use serde_json::json;
+
+    #[test]
+    fn the_handler_holds_a_request_at_most_421_seconds_after_it_sends_the_update() {
+        // Every call takes the transport's whole limit: the update request, then reads that fall
+        // behind their slots and run back to back, then the read of the moved head's commit.
+        let mut reads_end = 0;
+        for at in REREAD_AT_SECS {
+            reads_end = reads_end.max(at) + CALL_SECONDS;
+        }
+        assert_eq!(reads_end, 301);
+        assert_eq!(CALL_SECONDS + reads_end + CALL_SECONDS, 421);
+    }
 
     #[test]
     fn five_reads_at_one_two_four_eight_and_fifteen_seconds() {

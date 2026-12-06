@@ -289,6 +289,9 @@ async fn bounded(pipe: impl AsyncRead + Unpin, limit: u64) -> std::io::Result<Ve
         .ok_or_else(|| std::io::Error::other("remote output exceeded limit"))
 }
 
+/// How long one platform call may take before it is abandoned.
+pub(crate) const CALL_SECONDS: u64 = 60;
+
 async fn run(
     mut command: Command,
     input: Option<Vec<u8>>,
@@ -310,7 +313,7 @@ async fn run(
     } else {
         RemoteError::Unavailable
     };
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
+    let result = tokio::time::timeout(Duration::from_secs(CALL_SECONDS), async {
         if let Some(input) = input {
             let mut stdin = child
                 .stdin
