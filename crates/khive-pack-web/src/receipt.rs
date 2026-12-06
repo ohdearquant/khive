@@ -63,7 +63,7 @@ pub(crate) async fn capture_for_body(
         if !visited.insert(id) || visited.len() > 1_000 {
             break;
         }
-        let Some(note) = runtime.notes(token)?.get_note(id).await? else {
+        let Some(note) = runtime.notes_async(token).await?.get_note(id).await? else {
             break;
         };
         if note.namespace == token.namespace().as_str()
@@ -102,7 +102,7 @@ pub(crate) async fn capture_for_body(
             .map(|neighbor| neighbor.node_id);
     }
     if let Some(id) = stored {
-        let Some(note) = runtime.notes(token)?.get_note(id).await? else {
+        let Some(note) = runtime.notes_async(token).await?.get_note(id).await? else {
             return Ok(None);
         };
         if note.namespace == token.namespace().as_str()
