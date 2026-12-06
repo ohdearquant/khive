@@ -146,6 +146,13 @@ On bounded capacity refusal, the existing `queue_saturation` row carries these
 same two fields and the submitting request's `request_id`, when one is scoped.
 Default logging keeps its existing row shape; no additional event stream is added.
 
+Every bounded send rechecks that same absolute monotonic deadline after reserving
+capacity and before publishing the request, even when attempt logging is disabled.
+A reservation observed at or after the deadline is released and returns
+`WriteQueueFull`; it cannot execute the write. Scheduler delay remains visible in
+refusal timing rather than being clamped to the configured bound. Once admitted,
+the request still awaits its typed writer result without an admission timeout.
+
 These fields are evidence, not a guarantee that every public request is covered.
 Unbounded sends omit both fields. A request can issue multiple writes, and a
 cancelled or lost sink row leaves incomplete evidence. Absence must not be read as
