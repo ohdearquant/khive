@@ -72,7 +72,7 @@ async fn amendment12_arm5_program_is_unknown_on_every_repository_verb() {
             "git.pr_edit" => vec![
                 json!({"repo":f.repo,"number":1,"title":"Program control","expected_head":f.base}),
             ],
-            "git.pr_close" | "git.pr_ready" => {
+            "git.pr_close" | "git.pr_ready" | "git.pr_update_branch" => {
                 vec![json!({"repo":f.repo,"number":1,"expected_head":f.base})]
             }
             "git.merge" => vec![
