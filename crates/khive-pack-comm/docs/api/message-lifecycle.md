@@ -99,12 +99,21 @@ full `outbound_id` as `details.outbound_id`, so an automated caller can read
 the correlation id back out of the MCP error object instead of parsing prose,
 and use it for an exact `comm.delivered` lookup before retry.
 
-`WriterTaskBusy` is preserved unchanged. In that case the queue accepted the
-request but SQLite never entered the transaction and the dual-write operation
-never ran, so the failed `comm.send`/`comm.reply` operation is safe to retry.
-It carries no `outbound_id` and does not instruct the caller to use
-`comm.delivered`. In a chain or parallel batch, retry only that failed per-op
-entry; successful sibling operations may already have committed.
+An actor-addressed `comm.send` without attachments or node routing submits
+its message pair as its first and only domain writer request. Typed writer
+evidence that the request never started or its transaction rolled back carries
+`domain_disposition=not_committed`. The existing error classification determines
+whether retry is allowed. Queue-capacity and writer-begin refusals retain their
+timeout and retry delay without an `outbound_id` or a `comm.delivered` probe.
+
+Attached `comm.send` and node routing do not gain that whole-operation proof.
+Attachment preparation validates existing object metadata; it does not import
+files. These excluded paths retain `domain_disposition=unknown` and suppress
+automatic retry on message-pair admission refusal. Node sealing may already have
+persisted data. `comm.reply` and other callers retain their existing behavior.
+Uncertain commit outcomes still require the outbound confirmation above.
+In a chain or parallel batch, retry only the failed per-op entry when its own
+response permits it; successful siblings may already have committed.
 
 ## `message.rs::dual_write_message`
 

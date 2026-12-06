@@ -1389,3 +1389,50 @@ precedes every requested domain write. This amendment adopts it at exactly two h
 
 All other ordinary handler failures remain `unknown`; existing typed settlement proofs remain
 unchanged.
+
+## Amendment 13 (2026-12-05): Queue refusal at named single-write boundaries
+
+**Status**: Proposed. This amendment does not change the status of the base ADR or earlier amendments.
+
+**Addresses**: [#7426](https://github.com/ohdearquant/khive/pull/7426).
+
+Amendment 3.1 permits a handler to report `not_committed` only for a path named by a
+later amendment. At each boundary named below, the storage request is the handler's
+first and only domain write. The handler maps its typed storage failure through
+`RuntimeError::atomic_write_failure`. A queue refusal with no request admitted
+therefore reports `domain_disposition: "not_committed"` and retains its typed
+writer-admission diagnostics. An unknown settlement remains unknown.
+
+- `comm.send` to an actor, without attachments or node transport. The outbound and
+  inbound records enter one atomic request after recipient resolution and thread
+  lookup. Acceptance A13-1 compares the exact recorded writer-queue refusal.
+- `stream.append` for a hook-free `observation` with embedding disabled or omitted
+  and no embedding model. The note and stream ledger enter one prepared writer
+  transaction. Acceptance A13-2 checks refusal before writer admission and one
+  acquisition when the same request succeeds.
+- `stream.batch` in atomic mode with only hook-free `observation` appends, with
+  embedding disabled or omitted and no embedding model on each member. All notes
+  and ledger entries enter one prepared writer transaction. Acceptance A13-2 checks
+  refusal before writer admission and one acquisition for the whole batch on success.
+
+The message writer's refusal remains `unknown` for `comm.send` with attachments
+or a node recipient. Attachment preparation validates existing blob references
+before the message transaction. Node sealing or recovery can also precede that
+transaction. A later queue refusal on these paths reports `retryable: false`.
+Other fixture routes retain their existing settlement. A legacy entity `create`
+and unkeyed `memory.remember` can write indexes in a later request. An entity
+`update` can write its event or pending index publication after the row transaction.
+Non-atomic stream batches can commit earlier members before a member refuses.
+`comm.mark_read` reports per-message settlement in the result for its default
+best-effort mode.
+
+### Acceptance
+
+1. **A13-1.** An actor-send queue refusal at 250 ms projects the exact captured
+   error object with `domain_disposition` set to `not_committed`. Removing the
+   settlement mapping makes the assertion fail.
+2. **A13-2.** Each named stream path reports `not_committed` on writer admission
+   refusal and leaves the stream empty. A successful retry publishes the note and
+   ledger changes together through one writer acquisition.
+3. **A13-3.** Given a completed attachment preparation and then a refused message
+   write, dispatch reports `domain_disposition: "unknown"` and `retryable: false`.
