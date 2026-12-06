@@ -247,6 +247,71 @@ async fn unregister_accepts_the_registered_kind_and_tag() {
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
+async fn unregister_uses_one_timestamp_newer_than_the_registration() {
+    let f = Fixture::new();
+    let name = "future-retirement";
+    let target = id(&f.register("local", name).await);
+    let policy = f.policy("local", "agent:policy", name, "ask").await;
+    let grant = f.request("local", name, REQUESTER).await;
+
+    let future = (chrono::Utc::now() + chrono::Duration::days(1)).timestamp_micros();
+    f.write(
+        "UPDATE entities SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+        vec![
+            SqlValue::Integer(future),
+            SqlValue::Text(target.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(f.entity("local", target).await.updated_at, future);
+
+    let receipt = f.call("tool.unregister", json!({"tool":target})).await;
+    assert_retired(&receipt, target, 1, 1);
+    assert_eq!(f.entity("local", target).await.deleted_at, Some(future + 1));
+    assert_eq!(
+        f.row("tool_policy", &policy)
+            .await
+            .i64("deleted_at")
+            .unwrap(),
+        future + 1
+    );
+    assert_eq!(
+        f.row("tool_grants", &grant)
+            .await
+            .i64("decided_at")
+            .unwrap(),
+        future + 1
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn unregister_refuses_an_exhausted_timestamp_without_writes() {
+    let f = Fixture::new();
+    let name = "exhausted-retirement";
+    let target = id(&f.register("local", name).await);
+    f.policy("local", "agent:policy", name, "ask").await;
+    f.request("local", name, REQUESTER).await;
+    f.write(
+        "UPDATE entities SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+        vec![
+            SqlValue::Integer(i64::MAX),
+            SqlValue::Text(target.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(f.entity("local", target).await.updated_at, i64::MAX);
+    let before = f.snapshot().await;
+
+    let error = f.refused("tool.unregister", json!({"tool":target})).await;
+    assert!(error
+        .to_string()
+        .contains("registry retirement timestamp is exhausted"));
+    assert_eq!(f.snapshot().await, before);
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
 async fn unregister_retires_registry_authorization_and_discovery() {
     let f = Fixture::new();
     let registration = f.register("local", "retiring-tool").await;

@@ -1688,9 +1688,12 @@ The runtime retirement boundary validates the captured entity's namespace, regis
 then applies a version/time/deletion-marker compare-and-set and the two prepared companion UPDATEs
 inside one `atomic_unit`. A stale entity or either failed statement returns the transaction's outer
 error, rolling back all three domains. Clocks, actor labels, serialization, token validation and
-statement preparation precede writer admission. Existing grant decisions still revalidate their
-captured registration inside the applying writer, so a prepared decision cannot bind a registration
-retired before that decision commits.
+statement preparation precede writer admission. The retirement time is the later of the
+current time and one microsecond after the registration's last update. The registration,
+policy deletions and grant decisions share that time. An exhausted timestamp is refused
+before any write ([#6707](https://github.com/ohdearquant/khive/issues/6707)). Existing grant
+decisions still revalidate their captured registration inside the applying writer, so a prepared
+decision cannot bind a registration retired before that decision commits.
 
 After confirmed commit, existing entity deletion cleanup attempts FTS removal, vector removal for
 each registered model, and the lifecycle event. Failures are reported as postcommit degradations;
@@ -1731,6 +1734,10 @@ the policies or grants its retirement changed.
    degradation; the healthy path removes the text entry.
 9. The loaded verb catalog, dispatch and write classification agree. Read-only gates and malformed
    arguments refuse without changing domain rows.
+10. A last-update time ahead of the retiring host's clock makes the entity deletion, policy
+    deletion and grant decision equal that time plus one microsecond. At the largest timestamp,
+    retirement refuses with `registry retirement timestamp is exhausted` and all three sets of
+    rows remain unchanged.
 
 ## Amendment 12 (2026-11-14): tool policy matching uses the registry's name folding
 
