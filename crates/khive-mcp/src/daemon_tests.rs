@@ -2072,7 +2072,7 @@ fn spawn_daemon_with_exe_and_config_appends_config_flag_to_command_line() {
         &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\n", record.display()),
     );
 
-    let config_path = dir.path().join("selected.toml");
+    let config_path = DaemonConfigSelection::Explicit(dir.path().join("selected.toml"));
     let mut child = spawn_daemon_with_exe_and_config(&exe, Some(&config_path), None, None)
         .expect("spawn argv-recording fixture");
     let status = child.wait().expect("wait for argv-recording fixture");
@@ -2083,7 +2083,7 @@ fn spawn_daemon_with_exe_and_config_appends_config_flag_to_command_line() {
         recorded.trim_end(),
         format!(
             "mcp --daemon --lifetime demand --config {}",
-            config_path.display()
+            config_path.path().display()
         ),
         "the explicit config selection must reach the daemon command line"
     );
@@ -2174,7 +2174,7 @@ fn spawn_daemon_with_exe_and_config_appends_memory_db_flag_to_command_line() {
         &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\n", record.display()),
     );
 
-    let config_path = dir.path().join("selected.toml");
+    let config_path = DaemonConfigSelection::Explicit(dir.path().join("selected.toml"));
     let mut child =
         spawn_daemon_with_exe_and_config(&exe, Some(&config_path), Some(":memory:"), None)
             .expect("spawn argv-recording fixture");
@@ -2186,7 +2186,7 @@ fn spawn_daemon_with_exe_and_config_appends_memory_db_flag_to_command_line() {
         recorded.trim_end(),
         format!(
             "mcp --daemon --lifetime demand --config {} --db :memory:",
-            config_path.display()
+            config_path.path().display()
         ),
         "the ephemeral :memory: override must reach the daemon command line"
     );

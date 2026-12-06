@@ -95,6 +95,7 @@ fn assert_count(event: &CapturedEvent, configured: bool, attributed: usize, anon
             "configured_principal_count",
             "grant_unattributed",
             "message",
+            "public_write_rule_count",
             "roster_configured",
         ],
         "only source and aggregate roster facts are disclosed"
@@ -228,6 +229,64 @@ fn gate_config_disclosure_distinguishes_absent_empty_and_no_file() {
             &resolved,
             ActorRef::new("actor", "actor:unlisted")
         ));
+    }
+}
+
+#[test]
+fn git_public_write_disclosure_counts_effective_rules_without_rule_values() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let first =
+        r#"{id = "screen_rule_a", fields = ["title"], contains = "Synthetic title marker"}"#;
+    let second = r#"{id = "screen_rule_b", fields = ["body"], contains = "Synthetic body marker", ascii_case_insensitive = true}"#;
+    let changed = second.replace("Synthetic body marker", "Changed body marker");
+
+    for no_embed in [false, true] {
+        let configs = [
+            (String::new(), 0),
+            ("[git_write]\npublic_write_rules = []".to_owned(), 0),
+            (
+                format!("[git_write]\npublic_write_rules = [{first}, {second}]"),
+                2,
+            ),
+            (
+                format!("[git_write]\npublic_write_rules = [{first}, {changed}]"),
+                2,
+            ),
+            (
+                format!("[git_write]\npublic_write_rules = [{second}, {first}]"),
+                2,
+            ),
+        ];
+        let fingerprints = configs.map(|(text, count)| {
+            let file = write_config(dir.path(), &text);
+            let (runtime, reported) = resolve_and_capture(Some(&file), ":memory:", no_embed, false);
+            assert_count(&reported, false, 0, false);
+            assert_eq!(
+                reported.fields["public_write_rule_count"],
+                count.to_string()
+            );
+            assert_eq!(runtime.git_write.public_write_rules.len(), count);
+            let fingerprint =
+                crate::server::compute_config_id_with_ann_fresh_tail(&runtime, None, true);
+            for marker in [
+                "screen_rule_a",
+                "screen_rule_b",
+                "Synthetic title marker",
+                "Synthetic body marker",
+                "Changed body marker",
+            ] {
+                assert!(!reported.fields.values().any(|value| value.contains(marker)));
+                assert!(!fingerprint.contains(marker));
+            }
+            fingerprint
+        });
+        assert_eq!(fingerprints[0], fingerprints[1]);
+        assert_ne!(fingerprints[1], fingerprints[2]);
+        assert_ne!(fingerprints[2], fingerprints[3]);
+        assert_ne!(fingerprints[2], fingerprints[4]);
     }
 }
 
