@@ -369,9 +369,9 @@ impl KgPack {
         mut fields: CreateParams,
         args: &mut Value,
         hook: Option<&Arc<dyn KindHook>>,
-        kind_resolution: (&VerbRegistry, Option<&BulkKindContext>),
+        preparation: (&NamespaceToken, &VerbRegistry, Option<&BulkKindContext>),
     ) -> Result<(CreateParams, Option<Value>), RuntimeError> {
-        let (registry, context) = kind_resolution;
+        let (token, registry, context) = preparation;
         // ADR-221 section 2: aliases name entities only, and each one is
         // validated and secret-gated before any record is read.
         if let Some(aliases) = &fields.aliases {
@@ -388,7 +388,8 @@ impl KgPack {
         // Owners may then normalize values before semantic validation; both
         // singleton and bulk creation pass through this same boundary.
         if let Some(hook) = hook {
-            hook.prepare_create(&self.runtime, args).await?;
+            hook.prepare_create_with_token(&self.runtime, token, args)
+                .await?;
             fields = deser(args.clone())?;
         }
         super::common::require_object_param(fields.properties.as_ref(), "properties")?;
@@ -532,7 +533,7 @@ impl KgPack {
                 fields,
                 &mut args,
                 hook.as_ref(),
-                (registry, context),
+                (token, registry, context),
             )
             .await?;
         if fields.kind != "entity" {
@@ -624,7 +625,7 @@ impl KgPack {
                 fields,
                 &mut args,
                 hook.as_ref(),
-                (registry, None),
+                (token, registry, None),
             )
             .await?;
         if fields.kind != "note" {
@@ -1294,7 +1295,7 @@ impl KgPack {
                 fields,
                 &mut params,
                 hook.as_ref(),
-                (registry, None),
+                (token, registry, None),
             )
             .await?;
         let skip_dedup = p.skip_dedup_check.unwrap_or(false);

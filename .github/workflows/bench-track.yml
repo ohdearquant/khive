@@ -36,7 +36,10 @@ on:
     tags: ["v*"]
   # Do not path-filter the workflow itself: a required selector check must be
   # created even when every component resolves to skipped.
+  # ready_for_review starts the selection when a draft is marked ready; on a draft the selector and
+  # every component job skip.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # Workflow-level default is read-only. `contents: write` is granted only to
 # component/e2e jobs that may push to `perf-data`; PR tokens remain subject to
@@ -70,8 +73,19 @@ jobs:
   # can affect every component. An unmatched PR path sets no component output,
   # and every component job skips without doing setup or bench work.
   # ─────────────────────────────────────────────────────────────────────────
+  draft:
+    name: Draft pull request check
+    # A draft pull request skips this job, and with it the selector and every component job; marking
+    # the draft ready runs them. Push, schedule and dispatch runs carry no pull request and pass through.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Not a draft pull request."
+
   changes:
     name: Select changed benchmark components
+    needs: draft
     # Pull requests from this repository's codex/ branches skip this job, and with it every
     # component job; the push of the merge train that carries them benchmarks their closure.
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') && github.event.pull_request.head.repo.full_name == github.repository) }}

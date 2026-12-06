@@ -5191,6 +5191,48 @@ class OptionalWorkflowCodexSkipTests(unittest.TestCase):
         self.assertIn("!(github.event_name == 'push' && startsWith(github.ref, 'refs/heads/integration/'))", e2e)
 
 
+class OptionalWorkflowDraftTests(unittest.TestCase):
+    """Optional pull-request workflows run nothing on a draft and start when the draft is marked ready."""
+
+    JOBS = {
+        "bench-pipeline.yml": "pipeline-gate",
+        "tz-database-audit.yml": "tz-database-audit",
+        "sqlite-capacity.yml": "sqlite-capacity",
+        "bench-1m.yml": "ann-ci-gate",
+        "bench-track.yml": "changes",
+    }
+    TYPES = "types: [opened, synchronize, reopened, ready_for_review]"
+    GATE = "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
+
+    def evaluate(self, event_name, draft):
+        expression = self.GATE.replace("github.event.pull_request.draft", "draft")
+        expression = expression.replace("github.event_name", "event_name").replace("||", " or ")
+        expression = expression.replace("true", "True")
+        self.assertNotRegex(expression, r"github\.|\||!=\s*true", "an unmapped name or operator is left in the expression")
+        return eval(expression, {"__builtins__": {}}, {"event_name": event_name, "draft": draft})
+
+    def test_a_draft_marked_ready_starts_each_optional_workflow(self):
+        for workflow in self.JOBS:
+            with self.subTest(workflow=workflow):
+                pull_request = indented_block(indented_block(workflow_text(workflow), "on", 0), "pull_request", 2)
+                self.assertEqual(re.findall(r"(?m)^    (types: .+)$", pull_request), [self.TYPES])
+
+    def test_each_optional_job_needs_the_draft_check(self):
+        for workflow, job in self.JOBS.items():
+            with self.subTest(workflow=workflow):
+                jobs = indented_block(workflow_text(workflow), "jobs", 0)
+                check = indented_block(jobs, "draft", 2)
+                self.assertEqual(re.findall(r"(?m)^    if: (.+)$", check), [self.GATE])
+                self.assertEqual(re.findall(r"(?m)^    needs: (.+)$", indented_block(jobs, job, 2)), ["draft"])
+
+    def test_the_draft_check_skips_drafts_only(self):
+        self.assertFalse(self.evaluate("pull_request", True))
+        for event_name, draft in (("pull_request", False), ("push", None), ("schedule", None),
+                                  ("workflow_dispatch", None)):
+            with self.subTest(event_name=event_name, draft=draft):
+                self.assertTrue(self.evaluate(event_name, draft))
+
+
 class PipelineGateCacheTests(unittest.TestCase):
     """A pull request run can restore only a cache saved by its own ref or by main, so the pipeline gate saves
     from main alone and main pushes run it; without that every run builds from cold against the time limit."""

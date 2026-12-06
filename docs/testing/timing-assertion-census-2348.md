@@ -128,6 +128,15 @@ without compiler instrumentation do not establish coverage-run acceptance.
 
 These updates do not establish coverage-run acceptance or close the other census follow-ups.
 
+### DB lease and deadline follow-up (6 December 2026)
+
+| Test                                                            | Class | Ordinary bound and coverage behavior                                                                                                                                                                |
+| --------------------------------------------------------------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `constructor_writer_observes_absolute_blocking_deadline`        | D     | Ten times the 20 ms request deadline. Coverage keeps the cancellation and writer-counter assertions.                                                                                                |
+| `nested_checkout_on_one_thread_fails_at_once_naming_both_sites` | D     | One fifth of the fixture's five-second lease deadline. Coverage keeps both typed reentry refusals and their holder/requester sites.                                                                 |
+| `a_writer_held_by_one_test_pool_does_not_hold_up_another`       | D     | Half the shipped two-second lease deadline keeps the one-second ceiling stable across ambient overrides. Coverage keeps the successful independent checkout while the other writer holds its lease. |
+| `close_returns_while_another_handle_holds_the_directory_lock`   | H     | The ten-second shutdown watchdog and the held-row assertion remain. The adjacent real-lock test verifies cooldown and recovery directly.                                                            |
+
 The Python completion-envelope assertion at
 `scripts/tests/test_contract_harness.py:157-167`, called at
 `292,311,349,377,502`, is **D with a fixed scheduling floor**: its formula

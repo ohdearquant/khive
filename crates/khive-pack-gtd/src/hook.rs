@@ -25,7 +25,7 @@ use crate::task_create::{link_depends_on_edges, prepare_task_create, TaskCreateI
 /// KindHook implementation for the `task` note kind; normalises GTD fields on create.
 pub struct TaskHook;
 
-/// Reuse creation's primary-namespace entity resolver for a supplied context.
+/// Reuse creation's context read-set resolver for a supplied context.
 /// Absence preserves the stored reference; explicit null retains patch clearing.
 async fn normalize_context_entity_update(
     runtime: &KhiveRuntime,
@@ -372,6 +372,15 @@ impl KindHook for TaskHook {
             .map(|ns| runtime.authorize(ns))
             .unwrap_or_else(|| runtime.authorize(Namespace::local()))?;
 
+        self.prepare_create_with_token(runtime, &token, args).await
+    }
+
+    async fn prepare_create_with_token(
+        &self,
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        args: &mut Value,
+    ) -> Result<(), RuntimeError> {
         // #625/#626: this generic `create(kind="note", note_kind="task")`
         // entry point and `gtd.assign` (`GtdPack::handle_assign` in
         // handlers.rs) both normalize/validate through
@@ -379,7 +388,7 @@ impl KindHook for TaskHook {
         // `depends_on` resolution, and `context_entity_id` handling can't
         // drift between the two paths again.
         let input = TaskCreateInput::from_create_args(args)?;
-        let prepared = prepare_task_create(runtime, &token, input).await?;
+        let prepared = prepare_task_create(runtime, token, input).await?;
         prepared.apply_to_create_args(args)?;
 
         Ok(())
