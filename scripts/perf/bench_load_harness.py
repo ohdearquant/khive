@@ -319,6 +319,8 @@ SINK_HEARTBEAT_ENV = "KHIVE_WRITER_TIMEOUT_SINK_HEARTBEAT_MS"
 DRAIN_TIMEOUT_CRASH = "open-loop drain exceeded --worker-timeout"
 DEFAULT_WORKER_TIMEOUT_S = 120.0
 FIXTURE_WRITE_ATTEMPTS = 5
+# Bound startup and fixture writers independently of measured worker concurrency.
+FIXTURE_SETUP_CONCURRENCY = 4
 
 # The F7 transaction shapes (ADR-135 F7, #6743), one verb each. Every one is a write.
 BULK_INGEST_MEMBERS = 100
@@ -986,13 +988,20 @@ def _run_open_workers(binary, jobs, base_env, log_level, tmpdir, proc_registry,
     stop = threading.Event()
     workers = []
     try:
-        setup_deadline = time.monotonic() + worker_timeout
-        futures = [pool.submit(_prepare_open_worker, binary, tenant, idx, base_env,
-                               log_level, tmpdir, proc_registry, stop, planned, receipt_pools[tenant],
-                               update_pools.get(tenant), update_counts[tenant], readback, setup_deadline)
-                   for tenant, idx in jobs]
-        for future in futures:
-            workers.append(future.result(timeout=max(0.0, setup_deadline - time.monotonic())))
+        # Setup is not the measured workload: retain every connection for arrival
+        # zero, but admit only one bounded wave of handshakes/fixture writers at a
+        # time. Each wave keeps the existing timeout; the whole setup budget grows
+        # with the number of waves rather than sharing one timeout across all jobs.
+        setup_waves = math.ceil(len(jobs) / FIXTURE_SETUP_CONCURRENCY)
+        setup_deadline = time.monotonic() + worker_timeout * setup_waves
+        for start in range(0, len(jobs), FIXTURE_SETUP_CONCURRENCY):
+            wave_deadline = min(setup_deadline, time.monotonic() + worker_timeout)
+            futures = [pool.submit(_prepare_open_worker, binary, tenant, idx, base_env,
+                                   log_level, tmpdir, proc_registry, stop, planned, receipt_pools[tenant],
+                                   update_pools.get(tenant), update_counts[tenant], readback, wave_deadline)
+                       for tenant, idx in jobs[start:start + FIXTURE_SETUP_CONCURRENCY]]
+            for future in futures:
+                workers.append(future.result(timeout=max(0.0, wave_deadline - time.monotonic())))
         arrival = _drive_open_loop(workers, pool, rate, operations, worker_timeout,
                                    request_id_prefix=new_request_id_prefix(),
                                    pick_op=iter(plan).__next__, menu=menu, schedule=schedule,

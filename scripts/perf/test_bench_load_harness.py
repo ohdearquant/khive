@@ -96,6 +96,39 @@ class ImmediatePool:
         self.shutdowns.append(kwargs)
 
 
+class SetupServicePool(ImmediatePool):
+    """Four simulated startup service slots, with real future timeout semantics."""
+
+    def __init__(self, clock, duration):
+        super().__init__()
+        self.clock, self.duration = clock, duration
+        self.slots = [clock()] * 4
+        self.submissions = self.pending = self.max_pending = 0
+        self.deadlines = []
+
+    def submit(self, fn, *args):
+        slot = min(range(len(self.slots)), key=self.slots.__getitem__)
+        ready = max(self.clock(), self.slots[slot]) + self.duration
+        self.slots[slot] = ready
+        self.submissions += 1
+        self.pending += 1
+        self.max_pending = max(self.max_pending, self.pending)
+        self.deadlines.append(args[-1])
+        pool = self
+
+        class Future:
+            def result(self, timeout=None):
+                remaining = max(0.0, ready - pool.clock())
+                if timeout is not None and remaining > timeout:
+                    pool.clock.sleep(timeout)
+                    raise harness.FutureTimeoutError("simulated setup exceeded its deadline")
+                pool.clock.sleep(remaining)
+                pool.pending -= 1
+                return fn(*args)
+
+        return Future()
+
+
 class OpenLoopArrivalTests(unittest.TestCase):
     def drive(self, delays, operations, workers=1, drain_timeout=1.0, failures=(), request_id_prefix=None,
               schedule=None):
@@ -395,6 +428,94 @@ class OpenLoopLifecycleTests(unittest.TestCase):
             proc.kill.assert_called_once()
             proc.wait.assert_called_once_with(timeout=5)
         self.assertEqual(pool.shutdowns, [{"wait": False, "cancel_futures": True}, {"wait": True, "cancel_futures": True}])
+
+    def test_300_worker_setup_is_bounded_and_finishes_before_unchanged_arrivals(self):
+        clock = VirtualClock()
+        pool = SetupServicePool(clock, duration=6.0)
+        jobs = [(tenant, 0) for tenant in range(300)]
+        registry, processes, sends = {}, [], []
+        menu = [(harness._op_read_receipt, 1)]
+        schedule = {"sentinel": "unchanged measured schedule"}
+        arrival = {"counts": {"outstanding": 0}}
+
+        def spawn(binary, tenant, env, log_level, stderr_path):
+            proc = Mock()
+            proc.tenant = tenant
+            proc.poll.return_value = None
+            processes.append(proc)
+            return proc
+
+        def call(proc, verb, args):
+            if verb == "whoami":
+                return {"actor_id": f"resolved-actor-{proc.tenant}"}
+            self.assertEqual(verb, "comm.send")
+            self.assertEqual(args["to"], f"resolved-actor-{proc.tenant}")
+            sends.append(proc.tenant)
+            return {}
+
+        def drive(workers, selected_pool, rate, operations, timeout, **kwargs):
+            self.assertEqual([(row.tenant, row.idx) for _, row in workers], jobs)
+            self.assertEqual((rate, operations, timeout), (500.0, 1, 10.0))
+            self.assertIs(selected_pool, pool)
+            self.assertIs(kwargs["menu"], menu)
+            self.assertIs(kwargs["schedule"], schedule)
+            self.assertIs(kwargs["pick_op"](), harness._op_read_receipt)
+            self.assertEqual(kwargs["tenant_routes"], {})
+            self.assertEqual(sends, list(range(300)))
+            self.assertEqual(clock(), 450.0)  # 75 waves, beyond the old single 10s budget.
+            for proc, row in workers:
+                self.assertEqual(row.fixtures["readback_receipt_ids"], frozenset([f"receipt-{proc.tenant}"]))
+                proc.kill.assert_not_called()
+            return arrival
+
+        with (
+            patch.object(harness.time, "monotonic", side_effect=clock),
+            patch.object(harness, "ThreadPoolExecutor", return_value=pool) as executor,
+            patch.object(harness, "_spawn_worker_proc", side_effect=spawn),
+            patch.object(harness.bpd, "_handshake") as handshake,
+            patch.object(harness, "_attribution_probe", return_value={}),
+            patch.object(harness.bpd, "_call_verb", side_effect=call),
+            patch.object(harness, "_page_inbox_ids", side_effect=lambda proc: [f"receipt-{proc.tenant}"]),
+            patch.object(harness, "_drive_open_loop", side_effect=drive) as measured,
+            patch.object(harness, "_verify_open_loop_acks") as readback,
+        ):
+            results, report = harness._run_open_workers(
+                "fake", jobs, {}, "warn", "/fake", registry, 1, 500.0, 10.0,
+                daemon_pid=321, menu=menu, schedule=schedule, readback=True,
+            )
+        executor.assert_called_once_with(max_workers=300)
+        self.assertEqual(handshake.call_count, 300)
+        measured.assert_called_once()
+        self.assertIs(report, arrival)
+        self.assertEqual(len(results), 300)
+        self.assertEqual(pool.max_pending, 4)
+        self.assertEqual(pool.deadlines, [wave * 6.0 + 10.0 for wave in range(75) for _ in range(4)])
+        readback.assert_called_once()
+        self.assertEqual(readback.call_args.args[2:], (arrival, 10.0, False))
+        for proc in processes:
+            proc.kill.assert_called_once()
+            proc.wait.assert_called_once_with(timeout=5)
+
+    def test_setup_wave_timeout_stops_before_later_workers_or_arrivals(self):
+        clock = VirtualClock()
+        pool = SetupServicePool(clock, duration=11.0)
+        with (
+            patch.object(harness.time, "monotonic", side_effect=clock),
+            patch.object(harness, "ThreadPoolExecutor", return_value=pool),
+            patch.object(harness, "_prepare_open_worker") as prepare,
+            patch.object(harness, "_drive_open_loop") as measured,
+        ):
+            with self.assertRaisesRegex(harness.FutureTimeoutError, "setup exceeded its deadline"):
+                harness._run_open_workers(
+                    "fake", [(0, idx) for idx in range(300)], {}, "warn", "/fake", {},
+                    1, 500.0, 10.0, daemon_pid=321,
+                )
+        self.assertEqual(clock(), 10.0)
+        self.assertEqual(pool.submissions, 4)
+        self.assertEqual(pool.deadlines, [10.0] * 4)
+        self.assertEqual(pool.shutdowns, [{"wait": False, "cancel_futures": True}, {"wait": True, "cancel_futures": True}])
+        prepare.assert_not_called()
+        measured.assert_not_called()
 
     def test_drain_timeout_requires_live_worker_and_original_daemon(self):
         def drive(*args, **kwargs):
