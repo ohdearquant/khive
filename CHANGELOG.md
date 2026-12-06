@@ -164,6 +164,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the caller's read scope as export does, and checks the keys of each record payload (#7350).
 - **Recording several acts in one call** builds one placement read instead of replaying history
   per act (#7341).
+- **Operation help says how the current form revision is chosen.** `operation.frontier`,
+  `operation.resolve` and `operation.decide` read the revision with the greatest stored creation
+  time, with ties broken by the greater revision string in byte order (#7333).
 
 ### Projects
 
@@ -249,13 +252,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- **Design records:** ADR-222 `steps[].units`, Amendments 17, 18, 20 and 21, and acceptance
-  fixtures that carry their own Forms documents (#7300, #7304, #7326, #7327, #7328, #7301); ADR-182
-  Amendments 26, 30 and 31 accepted, Amendments 32 to 40 for the next Git verbs, and Amendment 41 on
-  screening text before public Git writes (#7301, #7315, #7490); ADR-103 Amendment 8 (#7489);
-  ADR-021 Delta 4, memory reference validation during note merges and remote and dangling edge
-  findings (#7499, #7506); ADR-133 Amendment 13 (#7451); ADR-019 Amendment 12 (#7425, #7427,
-  #7429); ADR-007, namespace bindings at the enrollment gate and the default namespace as gate context (#7301).
+- **Design records:** ADR-222 `steps[].units`, Amendments 17, 18, 20 and 21, A21.2 on what a
+  contract part covers, and acceptance fixtures that carry their own Forms documents (#7300, #7304,
+  #7326, #7327, #7328, #7396, #7301); ADR-222 Amendment 15 accepted, with A15.11 reading places
+  from the current form revision (#7295, #7297); ADR-223 Amendment 2, A2.1 to A2.7 accepted
+  (#7293); ADR-182 Amendments 26, 30 and 31 accepted, Amendments 32 to 40 for the next Git verbs,
+  and Amendment 41 on screening text before public Git writes (#7301, #7315, #7490); ADR-103
+  Amendment 8 (#7489); ADR-021 Delta 4, memory reference validation during note merges and remote
+  and dangling edge findings (#7499, #7506); ADR-133 Amendment 13 (#7451); ADR-019 Amendment 12
+  accepted (#7479); ADR-014 Amendment 7 rule 8 clarified, so index recovery checks one
+  host-installed maintenance authority with no default allow (#7470); ADR-007, namespace bindings
+  at the enrollment gate and the default namespace as gate context (#7301).
+- **Proposed design records:** ADR-008 Amendment 5, ordering variable-length GQL results by
+  `_depth` and `_total_weight`; ADR-180 Amendments 4 and 15; and the retention class of tool
+  registration correction events in ADR-168 (#7361, #7365, #7366, #7367).
+- **Pack READMEs:** the Runtime README says the kg pack's `neighbors` now returns encrypted scan
+  continuations (#7443), and the comm README says actor-addressed copies land in the request's
+  write namespace, `local` unless `namespace=` is passed (#7444).
 - **The documented SPARQL example runs** (#7338).
 
 ## [0.26.0] - 2026-12-04
