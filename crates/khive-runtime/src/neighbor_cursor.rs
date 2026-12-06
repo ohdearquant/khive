@@ -1,27 +1,25 @@
 //! Process-local encrypted continuation for screened neighbor windows.
 
 use std::cmp::Ordering;
-use std::sync::OnceLock;
 
+#[cfg(test)]
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chacha20poly1305::{AeadInOut, KeyInit, Tag, XChaCha20Poly1305, XNonce};
 use khive_storage::types::{NeighborCursor, NeighborQuery};
 use khive_types::{Details, KhiveError};
-use rand::{rngs::SysRng, TryRng};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::opaque_cursor::{self, CursorCodec};
 use crate::{
     KgNeighborRead, KgNeighborWindow, KhiveRuntime, MailboxView, NamespaceToken, RuntimeError,
 };
 
 const VERSION: u8 = 1;
-const NONCE_BYTES: usize = 24;
 const CURSOR_BYTES: usize = 40;
-const TAG_BYTES: usize = 16;
-const ENVELOPE_BYTES: usize = 1 + NONCE_BYTES + CURSOR_BYTES + TAG_BYTES;
+#[cfg(test)]
+const ENVELOPE_BYTES: usize = 1 + 24 + CURSOR_BYTES + 16;
 const ENCODED_BYTES: usize = 108;
 const PURPOSE: &[u8] = b"khive.neighbors.continuation.v1";
 
@@ -298,84 +296,39 @@ impl NeighborCursorScope {
     }
 }
 
-struct CursorCodec(Zeroizing<[u8; 32]>);
-
 fn process_codec() -> Result<&'static CursorCodec, RuntimeError> {
-    static CODEC: OnceLock<Result<CursorCodec, ()>> = OnceLock::new();
-    CODEC
-        .get_or_init(|| {
-            let mut key = Zeroizing::new([0; 32]);
-            SysRng.try_fill_bytes(key.as_mut()).map_err(|_| ())?;
-            Ok(CursorCodec(key))
-        })
-        .as_ref()
-        .map_err(|_| key_unavailable())
+    opaque_cursor::process_codec().map_err(|_| key_unavailable())
 }
 
 impl CursorCodec {
-    fn aad(fingerprint: &[u8; 32]) -> Vec<u8> {
-        [PURPOSE, &[VERSION], fingerprint.as_slice()].concat()
-    }
-
     fn seal(&self, cursor: NeighborCursor, fingerprint: &[u8; 32]) -> Result<String, RuntimeError> {
         if !cursor.weight.is_finite() {
             return Err(cannot_open());
         }
-        let cipher =
-            XChaCha20Poly1305::new_from_slice(self.0.as_ref()).map_err(|_| key_unavailable())?;
-        let mut nonce = [0; NONCE_BYTES];
-        SysRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|_| key_unavailable())?;
         let mut body = Zeroizing::new(Vec::with_capacity(CURSOR_BYTES));
         body.extend_from_slice(&cursor.weight.to_be_bytes());
         body.extend_from_slice(cursor.node_id.as_bytes());
         body.extend_from_slice(cursor.edge_id.as_bytes());
-        let tag = cipher
-            .encrypt_inout_detached(
-                &XNonce::from(nonce),
-                &Self::aad(fingerprint),
-                body.as_mut_slice().into(),
-            )
-            .map_err(|_| key_unavailable())?;
-        let mut envelope = Vec::with_capacity(ENVELOPE_BYTES);
-        envelope.push(VERSION);
-        envelope.extend_from_slice(&nonce);
-        envelope.extend_from_slice(&body);
-        envelope.extend_from_slice(&tag);
-        Ok(URL_SAFE_NO_PAD.encode(envelope))
+        self.seal_bytes(VERSION, PURPOSE, fingerprint, body)
+            .map_err(|_| key_unavailable())
     }
 
     fn open(&self, encoded: &str, fingerprint: &[u8; 32]) -> Result<NeighborCursor, RuntimeError> {
         if encoded.len() != ENCODED_BYTES {
             return Err(cannot_open());
         }
-        let envelope = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| cannot_open())?;
-        if envelope.len() != ENVELOPE_BYTES
-            || envelope[0] != VERSION
-            || URL_SAFE_NO_PAD.encode(&envelope) != encoded
-        {
-            return Err(cannot_open());
-        }
-        let nonce_end = 1 + NONCE_BYTES;
-        let tag_start = nonce_end + CURSOR_BYTES;
-        let nonce: &XNonce = (&envelope[1..nonce_end])
-            .try_into()
-            .map_err(|_| cannot_open())?;
-        let tag: &Tag = (&envelope[tag_start..])
-            .try_into()
-            .map_err(|_| cannot_open())?;
-        let cipher =
-            XChaCha20Poly1305::new_from_slice(self.0.as_ref()).map_err(|_| key_unavailable())?;
-        let mut body = Zeroizing::new(envelope[nonce_end..tag_start].to_vec());
-        cipher
-            .decrypt_inout_detached(
-                nonce,
-                &Self::aad(fingerprint),
-                body.as_mut_slice().into(),
-                tag,
+        let body = self
+            .open_bytes(
+                VERSION,
+                PURPOSE,
+                fingerprint,
+                encoded,
+                CURSOR_BYTES..=CURSOR_BYTES,
             )
-            .map_err(|_| cannot_open())?;
+            .map_err(|error| match error {
+                opaque_cursor::CodecError::Invalid => cannot_open(),
+                opaque_cursor::CodecError::Unavailable => key_unavailable(),
+            })?;
         let cursor = NeighborCursor {
             weight: f64::from_be_bytes(body[..8].try_into().map_err(|_| cannot_open())?),
             node_id: Uuid::from_slice(&body[8..24]).map_err(|_| cannot_open())?,

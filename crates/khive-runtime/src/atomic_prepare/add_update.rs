@@ -371,10 +371,24 @@ pub(crate) async fn prepare_add_note_record(
         });
     }
 
+    let supersede_target = crate::note_write::NoteSupersedeTarget::prepare_create(
+        token,
+        &note.kind,
+        &note.namespace,
+        note.properties.as_ref(),
+    )?;
+    let note_guard = supersede_target.map(|target| crate::note_write::NoteWriteGuard {
+        namespace: note.namespace.clone(),
+        target_id: note.id,
+        expected_version: None,
+        fence: None,
+        create_key: None,
+        supersede_target: Some(target),
+    });
     Ok((
         note.clone(),
         AtomicOpPlan::AddNote(Box::new(AddNotePlan {
-            note_guard: None,
+            note_guard,
             note_id: note.id,
             statements,
             post_commit: PostCommitEffect::ReindexNote {
