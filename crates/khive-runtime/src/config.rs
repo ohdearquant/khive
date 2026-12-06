@@ -623,6 +623,8 @@ pub struct RuntimeConfig {
     /// `[memory]` policy: the fusion strategy `memory.recall` uses when a request
     /// names none.
     pub memory: crate::engine_config::MemorySectionConfig,
+    /// Optional validated query-expansion policy (ADR-160 D9); absent is disabled.
+    pub query_expansion: Option<crate::query_expansion_config::QueryExpansionPolicy>,
     /// `[git_digest]` policy: the sources `git.digest` may read.
     pub git_digest: crate::engine_config::GitDigestSectionConfig,
     /// `[code_ingest]` policy: the directories `code.ingest` may use.
@@ -785,6 +787,7 @@ impl Default for RuntimeConfig {
             },
             knowledge: crate::engine_config::KnowledgeSectionConfig::default(),
             memory: crate::engine_config::MemorySectionConfig::default(),
+            query_expansion: None,
             git_digest: crate::engine_config::GitDigestSectionConfig::default(),
             code_ingest: crate::engine_config::CodeIngestSectionConfig::default(),
             exec: crate::engine_config::ExecSectionConfig::default(),
@@ -1400,6 +1403,7 @@ pub fn runtime_config_from_khive_config(
     };
     let knowledge = khive_cfg.knowledge.clone();
     let memory = khive_cfg.memory.clone();
+    let query_expansion = khive_cfg.query_expansion.clone();
     let git_digest = khive_cfg.git_digest.clone();
     let code_ingest = khive_cfg.code_ingest.clone();
     let exec = khive_cfg.exec.clone();
@@ -1446,6 +1450,7 @@ pub fn runtime_config_from_khive_config(
             blob,
             knowledge,
             memory,
+            query_expansion,
             git_digest,
             code_ingest,
             exec,
@@ -1493,6 +1498,7 @@ pub fn runtime_config_from_khive_config(
         blob,
         knowledge,
         memory,
+        query_expansion,
         git_digest,
         code_ingest,
         exec,
