@@ -13,7 +13,7 @@ fn policy() -> QueryExpansionPolicy {
             revision: "fixture-1".into(),
             identity_fingerprint: "f".repeat(64),
         },
-        limits: ExpansionLimits {
+        limits: Box::new(ExpansionLimits {
             cache_bytes: 2_048,
             cache_entries: 2,
             cache_ttl_seconds: 5,
@@ -32,7 +32,7 @@ fn policy() -> QueryExpansionPolicy {
             max_output_tokens: 64,
             max_variant_bytes: 64,
             return_reserve_ms: 10,
-        },
+        }),
     }
 }
 
