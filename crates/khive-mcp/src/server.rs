@@ -821,6 +821,10 @@ impl KhiveMcpServer {
 #[path = "server/request_result_error_tests.rs"]
 mod request_result_error_tests;
 
+#[cfg(test)]
+#[path = "server/initialize_parity_tests.rs"]
+mod initialize_parity_tests;
+
 #[tool_handler]
 impl ServerHandler for KhiveMcpServer {
     async fn initialize(
