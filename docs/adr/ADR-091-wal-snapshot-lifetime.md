@@ -2146,36 +2146,45 @@ none. Any error rolls back both writes. The closure performs no non-SQL await, s
 filesystem, process or network I/O, or unbounded computation while holding the writer. The stored
 call is dispatched only after the unit commits, so no target work is inside the transaction.
 
-### 2026-12-06 proposed amendment (Amendment 29): a live-name check inside Tool restore
+### 2026-12-06 amendment (Amendment 29): a bounded live-name check inside Tool restore
 
-**Status: Proposed; awaiting sign-off before source implementation.** This proposal addresses
-#7160. It depends on Amendment 28 and the restore unit check prepared in #7423/#7424; those changes
-are not present in the main revision on which this document is drafted. Amendment 28's grant
-cutoff, refusal and rollback behavior remain required.
+**Status: Accepted (2026-12-06).** This amendment addresses #7160. It must land after
+Amendment 28 and the restore unit check in #7423/#7424; those changes are not present in the main
+revision on which this document is drafted. Amendment 28's grant cutoff, refusal and rollback
+behavior remain required. This acceptance does not permit source implementation against the
+previous unsigned text.
 
 **Context.** A registry row with a legacy random id can lose a name race between the current
 preparation read and its restore write. The preparation read may remain useful to the caller, but
 it cannot establish name availability at commit. The restore's existing `UnitCheck` is the place
 to recheck it on the same writer as the restored row, its companions and its required event.
 
-**Decision proposed.** This is one additional, Tool-owned read expression in that existing check's
-single SQL statement. It adds no transaction owner, second check, update or clock read. The
-statement retains the registry-id lookup and the indexed `MAX(decided_at)` of Amendment 28, and
-adds an `EXISTS` expression containing exactly this seek:
+**Decision.** This is one additional, Tool-owned read expression in that existing check's single
+SQL statement. It adds no transaction owner, second check, update or clock read. The statement
+retains the registry-id lookup and the indexed `MAX(decided_at)` of Amendment 28, and adds this
+scalar name-unavailable expression:
 
 ```sql
-SELECT 1
-FROM entities AS candidate INDEXED BY idx_entities_namespace_name_ci
-WHERE candidate.namespace = ?2
-  AND LOWER(candidate.name) = ?3 COLLATE BINARY
-  AND candidate.kind = ?4
-  AND candidate.deleted_at IS NULL
-  AND candidate.id <> ?1
-  AND EXISTS (
-      SELECT 1 FROM json_each(candidate.tags)
-      WHERE LOWER(json_each.value) = ?5
-  )
-LIMIT 1
+WITH candidates AS MATERIALIZED (
+    SELECT candidate.kind, candidate.tags
+    FROM entities AS candidate INDEXED BY idx_entities_namespace_name_ci
+    WHERE candidate.namespace = ?2
+      AND LOWER(candidate.name) = ?3 COLLATE BINARY
+      AND candidate.deleted_at IS NULL
+      AND candidate.id <> ?1
+    LIMIT 17
+)
+SELECT CASE
+    WHEN (SELECT COUNT(*) FROM candidates) = 17 THEN 1
+    ELSE EXISTS (
+        SELECT 1 FROM candidates
+        WHERE candidates.kind = ?4
+          AND EXISTS (
+              SELECT 1 FROM json_each(candidates.tags)
+              WHERE LOWER(json_each.value) = ?5
+          )
+    )
+END
 ```
 
 The bindings are prepared before the writer is acquired: `?1` is the captured registry id, `?2`
@@ -2187,46 +2196,59 @@ runs after its `deleted_at` replacement. No prefix, visible-namespace list or na
 fallback participates in this check.
 
 **The actual index and bound.** V9's `idx_entities_namespace_name_ci` is the partial index on
-`entities(namespace, LOWER(name)) WHERE deleted_at IS NULL`. The statement names it with
-`INDEXED BY` and uses equality on both indexed expressions. In particular, it must not wrap
-`LOWER(name)` in the existing preparation query's `CAST(... AS BLOB)`, which is a different
-expression from the indexed one. No `ORDER BY`, temporary sort, OFFSET, full-table scan fallback
-or hydration query is permitted. A missing index is a statement failure that rolls back the unit;
-it must not be caught and retried with an unindexed query.
+`entities(namespace, LOWER(name)) WHERE deleted_at IS NULL`. The inner seek names it with
+`INDEXED BY` and uses equality on both indexed expressions, live-row filtering and id exclusion,
+then stops at `LIMIT 17`. In particular, it must not wrap `LOWER(name)` in the existing preparation
+query's `CAST(... AS BLOB)`, which is a different expression from the indexed one. No `ORDER BY`,
+temporary sort, OFFSET, full-table scan fallback or further candidate scan is permitted. A missing
+index is a statement failure that rolls back the unit; it must not be caught and retried with an
+unindexed query.
 
-`LIMIT 1` bounds the seek's result to one constant and `EXISTS` reduces that result to a boolean.
-It does not bound the number of candidates visited within the equal-name index range. Kind, the
-excluded id and registry-tag membership are residual predicates because this index does not
-contain kind or tag membership. Duplicate folded names can therefore require multiple candidate
-visits, including SQL tag membership work. This proposal claims an indexed equality range and a
-bounded result, not constant execution work or a one-row physical visit. The native plan control
-below must prove both index equalities; a seek on namespace alone is insufficient.
+The materialized result contains at most 17 rows. The first 16 are the maximum candidate population
+whose kind and registry-tag membership may be evaluated. A 17th row is an overflow sentinel: it
+makes the name unavailable without inspecting kind or registry-tag membership, even when every row
+would otherwise be unrelated. The `CASE` above takes that refusal branch before either residual
+predicate runs. With at most 16 rows, only that bounded population is evaluated. Explicit
+materialization, as above, or an equivalent plan proven to prevent predicate pushdown is required;
+putting kind or tag predicates inside the limited indexed subquery is not equivalent. Id exclusion
+can skip the one restored primary-key row and does not permit a second scan. The plan controls must
+prove both index equalities and the inner limit before residual evaluation, not merely an outer
+`LIMIT 1` or a namespace-only seek.
 
 **What the seek may read.** Its only candidate fields are the exact namespace, indexed folded
-name, kind, deletion state, id for exclusion and tags for the SQL membership predicate. It
-projects only the constant `1`, never a candidate id, name or tags. It must not fetch or decode a
-candidate's properties, description, source, body, policy inputs or executable content, read a
-foreign namespace, or resolve another record. It must not acquire another store, perform a
-non-SQL await, call a service, or perform filesystem, process or network I/O while the writer is
-held. The existing grant-cutoff projection is unchanged; this name seek adds no policy or grant
-read of its own.
+name, kind, deletion state, id for exclusion and tags for the SQL membership predicate. Kind and
+tags may be held in the bounded materialization; the statement exposes only the name-unavailable
+boolean, never a candidate id, name or tags. It must not fetch or decode a candidate's properties,
+description, source, body, policy inputs or executable content, read a foreign namespace, or resolve
+another record. It must not acquire another store, perform a non-SQL await, call a service, or
+perform filesystem, process or network I/O while the writer is held. The existing grant-cutoff
+projection is unchanged; this name seek adds no policy or grant read of its own.
 
 **Decision and rollback.** The existing pinned-grant cutoff decision runs first and retains its
 current typed conflict if a decision at or after the prepared restore stamp exists. If that check
-passes and the new boolean is true, the Tool check returns the existing
-`RuntimeError::Khive(KhiveError::conflict(...))` error class with a name-unavailable explanation.
-It must not disclose the competing row's identity or contents. Both refusals roll back the
-restored row, every companion and the required event together. A false boolean admits no extra
-write. A tombstoned competitor is not a live holder. Derived-id registration, grants, authorization
-and the generic entity restore contract are unchanged. The cutoff is a grant-decision timestamp,
-not an execution deadline.
+passes and the new boolean is true, whether from a matching registry holder or the 17th-row
+sentinel, the Tool check returns the existing
+`RuntimeError::Khive(KhiveError::conflict(...))` error class with the same name-unavailable
+explanation. It must not disclose the competing row's identity or contents or distinguish overflow
+from a matching holder in that explanation. Both refusals roll back the restored row, every
+companion and the required event together. A false boolean admits no extra write. A tombstoned
+competitor is not a live holder. Derived-id registration, grants, authorization and the generic
+entity restore contract are unchanged. The cutoff is a grant-decision timestamp, not an execution
+deadline.
 
 **Acceptance before source release.**
 
 - On the actual combined writer statement, `EXPLAIN QUERY PLAN` shows an equality `SEARCH` using
   `idx_entities_namespace_name_ci` for both namespace and `LOWER(name)`, with no candidate-table
-  scan or temporary sort. Include same-folded rows of other kinds, untagged rows and foreign
-  namespaces so residual predicates and scope are exercised rather than omitted.
+  scan or temporary sort. Inspect the executable plan/bytecode as needed to prove the inner
+  `LIMIT 17` and materialization occur before kind/tag evaluation; a numeric limit need not be
+  printed by `EXPLAIN QUERY PLAN` itself. Include same-folded rows of other kinds, untagged rows
+  and foreign namespaces so the bounded residual predicates and scope are exercised.
+- Seventeen same-folded unrelated live rows in the exact namespace refuse with the same typed
+  conflict and name-unavailable explanation, without restore effects. Sixteen such unrelated
+  rows admit the same otherwise-valid restore. A control that pushes kind or registry-tag
+  filtering below the inner limit must fail the 17-row refusal assertion. No sort or additional
+  range scan may be introduced to choose the bounded rows.
 - In an isolated fixture, dropping the named index makes the real restore statement fail closed.
   The retired row, companions and event remain unchanged. Restoring the index admits the same
   otherwise-valid restore. The negative control removes the forced-index clause and must fail
@@ -2235,10 +2257,10 @@ not an execution deadline.
   live registry holder refuses with `ErrorKind::Conflict`, with no restore effects committed.
   The causal control removes the new existence decision and must fail this assertion. The
   competing holder stays live; its identity does not appear in the refusal.
-- The corresponding tombstoned-holder case restores successfully. A live row of another kind,
-  a row without the registry tag, and a holder in another namespace do not create a conflict.
-  Derived-id registration retains its existing behavior.
+- The corresponding tombstoned-holder case restores successfully. Within the 16-row population,
+  a live row of another kind, a row without the registry tag, and a holder in another namespace do
+  not create a conflict. Derived-id registration retains its existing behavior.
 - Preserve #7424's concurrent pinned-grant decision, backward-clock, exhausted-stamp and whole-unit
-  rollback controls. When both conflicts exist, the cutoff refusal keeps its precedence. The
-  proposal does not replace that acceptance with the new name check or claim #7160 complete
+  rollback controls. When both conflicts exist, the cutoff refusal keeps its precedence. This
+  amendment does not replace that acceptance with the new name check or claim #7160 complete
   before the combined race controls have run.
