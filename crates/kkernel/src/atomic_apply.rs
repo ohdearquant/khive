@@ -1255,7 +1255,8 @@ async fn build_op_result(
         // than an empty statement list.
         ("gtd.transition", AtomicOpPlan::GtdTransition(p)) => {
             let note = runtime
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .get_note(p.task_id())
                 .await?
                 .ok_or_else(|| {
@@ -1315,7 +1316,8 @@ async fn build_op_result(
         // Canonical shape: handlers.rs:918-926.
         ("gtd.complete", AtomicOpPlan::GtdComplete(p)) => {
             let note = runtime
-                .notes(token)?
+                .notes_async(token)
+                .await?
                 .get_note(p.task_id())
                 .await?
                 .ok_or_else(|| {

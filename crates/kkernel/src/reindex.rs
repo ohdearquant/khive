@@ -916,7 +916,8 @@ async fn run_reindex_with_setup(
         let mut note_after = None;
         loop {
             let page = rt
-                .notes(&token)
+                .notes_async(&token)
+                .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .query_notes_filtered_after(
                     token.namespace().as_str(),
@@ -1400,7 +1401,7 @@ fn quote_sqlite_identifier(identifier: &str) -> String {
 }
 
 async fn count_notes(rt: &KhiveRuntime, token: &khive_runtime::NamespaceToken) -> u64 {
-    let Ok(notes) = rt.notes(token) else {
+    let Ok(notes) = rt.notes_async(token).await else {
         return 0;
     };
     notes
@@ -1520,3 +1521,7 @@ mod tests;
 #[cfg(test)]
 #[path = "reindex/tests/fts_batch_tests.rs"]
 mod fts_batch_tests;
+
+#[cfg(test)]
+#[path = "reindex/note_initialization_tests.rs"]
+mod note_initialization_tests;
