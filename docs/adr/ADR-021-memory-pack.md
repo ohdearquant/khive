@@ -1298,6 +1298,8 @@ affected, because the edge or property sits outside its visible set.
    carrier with two listed targets prints two lines. A source or target namespace the caller
    cannot read is printed as `unreadable`, never by name, the same split as Delta 3 rule 1 and rule 1 above give
    refusals. The supersede is still listed, because the owner of the readable namespace that stores it can remove it.
+   The census also reports an edge whose target is on another backend as `remote_target` and an edge whose target id
+   names no stored row as `local_dangling`, giving only the edge id and stored edge namespace for either finding.
 
    It reads in id order and returns a cursor. A page is at most 1,000 rows read, counting every edge and memory row it
    examines, whether or not it is listed, so a page can list nothing and still return a cursor. One call's cost is
