@@ -74,6 +74,10 @@
   },
   "cases": [
     {
+      "row": "6892-4.9-15",
+      "roundtrip_from": "6892-4.9-12"
+    },
+    {
       "row": "6892-4.9-14",
       "setup": [
         {
@@ -1229,11 +1233,6 @@
       "row": "6892-4.9-13",
       "item": 1,
       "reason": "The operation pack exposes no instance list or search view for a type-only caller to check the returned rows."
-    },
-    {
-      "row": "6892-4.9-15",
-      "item": 12,
-      "reason": "Comparing the original and replayed operations requires export and import of operation records into a fresh store."
     }
   ]
 }
