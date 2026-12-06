@@ -1,5 +1,8 @@
 //! Stable, already-loaded ANN reads for opt-in query expansion.
-use super::*;
+use super::{
+    ann_registry, force_rebuild_required, search_loaded_with_seq, AnnKey, KhiveRuntime, SharedAnn,
+    SqlStatement, SqlValue, Uuid, ANN_CONSUMER,
+};
 
 /// Refuse the expansion leg rather than warming, repairing registry state, or
 /// reading an unbounded newer tail. The original search keeps its normal policy.
