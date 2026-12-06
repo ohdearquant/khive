@@ -105,7 +105,7 @@ public_write_rules = [{ id = "synthetic_rule", fields = ["title"], contains = "s
     let error = result.expect_err("forwarded config retains its discovery origin");
     let diagnostic = format!("{error:#}");
     assert!(
-        diagnostic.contains("git_write.public_write_rules"),
+        diagnostic.contains("[git_write] public_write_rules"),
         "{diagnostic}"
     );
     assert!(!diagnostic.contains("synthetic_rule"));
