@@ -1036,7 +1036,8 @@ mod read_only_policy_tests {
     }
 }
 
-async fn run_exec_inline_read_only(
+// Keep read-only dispatch state behind a pointer in the shared exec future.
+fn run_exec_inline_read_only(
     ops: String,
     cfg: RuntimeConfig,
     presentation: Option<String>,
@@ -1044,77 +1045,79 @@ async fn run_exec_inline_read_only(
     save_file: Option<String>,
     db_context: ExecDbContext,
     strict: bool,
-) -> Result<()> {
-    if let Err(error) = enforce_strict_actor_mode(
-        cfg.actor_id.as_deref(),
-        &cfg.packs,
-        cfg.require_attributed_actor,
-    ) {
-        return Err(report_invocation_refusal(
-            Some(&ops),
-            RefusalReason::AnonymousActor,
-            error,
-        ));
-    }
-    let (khive_cfg, _) = load_exec_config(&db_context)?;
-    if !khive_cfg.backends.is_empty() {
-        anyhow::bail!("--read-only does not support declared backends");
-    }
-    if !cfg.mounts.is_empty() {
-        anyhow::bail!("--read-only does not support configured mounts");
-    }
-    if cfg.db_path.is_none() {
-        anyhow::bail!("--read-only requires an existing file-backed database");
-    }
-    validate_wal_ceiling_topology(&cfg, &khive_cfg.backends, false)?;
-    let path = cfg
-        .db_path
-        .as_deref()
-        .expect("file-backed path checked above");
-    if !path.is_file() {
-        anyhow::bail!(
-            "--read-only requires an existing file-backed database: {}",
-            path.display()
-        );
-    }
-    disclose_resolved_database(&cfg, &khive_cfg, false);
-    disclose_resolved_actor(&cfg);
-    // This path never takes the writable construction guard, prepares host
-    // schema/cutover state or forwards to a daemon. The runtime validates the
-    // existing schema and the registry validates pack columns without DDL.
-    let runtime = khive_runtime::KhiveRuntime::new_readonly(cfg)?;
-    if !runtime.is_read_only() {
-        anyhow::bail!("--read-only requires a read-only file-backed runtime");
-    }
-    let env_fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
-    let server = KhiveMcpServer::new_with_mounts_and_config(runtime, Some(&khive_cfg))
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?
-        .with_default_output_format(env_fmt);
-    let params = RequestParams {
-        plan: None,
-        ops,
-        presentation,
-        presentation_per_op: None,
-        save_to: save_file,
-        format: output_format,
-        format_per_op: None,
-        request_id: None,
-    };
-    let result = server
-        .dispatch_request_local_for_exec(params, strict)
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"));
-    let result = match result {
-        Ok(raw_output) => {
-            let output = prepare_exec_output(&raw_output, strict);
-            println!("{output}");
-            enforce_strict_batch_result(&output, strict)
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>>>> {
+    Box::pin(async move {
+        if let Err(error) = enforce_strict_actor_mode(
+            cfg.actor_id.as_deref(),
+            &cfg.packs,
+            cfg.require_attributed_actor,
+        ) {
+            return Err(report_invocation_refusal(
+                Some(&ops),
+                RefusalReason::AnonymousActor,
+                error,
+            ));
         }
-        Err(error) => Err(error),
-    };
-    settle_exec_storage_before_return(server).await;
-    result
+        let (khive_cfg, _) = load_exec_config(&db_context)?;
+        if !khive_cfg.backends.is_empty() {
+            anyhow::bail!("--read-only does not support declared backends");
+        }
+        if !cfg.mounts.is_empty() {
+            anyhow::bail!("--read-only does not support configured mounts");
+        }
+        if cfg.db_path.is_none() {
+            anyhow::bail!("--read-only requires an existing file-backed database");
+        }
+        validate_wal_ceiling_topology(&cfg, &khive_cfg.backends, false)?;
+        let path = cfg
+            .db_path
+            .as_deref()
+            .expect("file-backed path checked above");
+        if !path.is_file() {
+            anyhow::bail!(
+                "--read-only requires an existing file-backed database: {}",
+                path.display()
+            );
+        }
+        disclose_resolved_database(&cfg, &khive_cfg, false);
+        disclose_resolved_actor(&cfg);
+        // This path never takes the writable construction guard, prepares host
+        // schema/cutover state or forwards to a daemon. The runtime validates the
+        // existing schema and the registry validates pack columns without DDL.
+        let runtime = khive_runtime::KhiveRuntime::new_readonly(cfg)?;
+        if !runtime.is_read_only() {
+            anyhow::bail!("--read-only requires a read-only file-backed runtime");
+        }
+        let env_fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
+        let server = KhiveMcpServer::new_with_mounts_and_config(runtime, Some(&khive_cfg))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .with_default_output_format(env_fmt);
+        let params = RequestParams {
+            plan: None,
+            ops,
+            presentation,
+            presentation_per_op: None,
+            save_to: save_file,
+            format: output_format,
+            format_per_op: None,
+            request_id: None,
+        };
+        let result = server
+            .dispatch_request_local_for_exec(params, strict)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"));
+        let result = match result {
+            Ok(raw_output) => {
+                let output = prepare_exec_output(&raw_output, strict);
+                println!("{output}");
+                enforce_strict_batch_result(&output, strict)
+            }
+            Err(error) => Err(error),
+        };
+        settle_exec_storage_before_return(server).await;
+        result
+    })
 }
 
 fn resolve_exec_runtime_config(args: &ExecArgs) -> Result<(RuntimeConfig, Option<PathBuf>)> {
