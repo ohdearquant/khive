@@ -1206,6 +1206,10 @@
           }
         }
       ]
+    },
+    {
+      "row": "6892-4.9-13",
+      "type_only_from": "6892-4.9-12"
     }
   ],
   "waiting": [
@@ -1228,11 +1232,6 @@
       "row": "6892-4.9-6",
       "item": 11,
       "reason": "Reporting the receiving institution's outstanding outcome after the acts are complete requires an external outcome observation."
-    },
-    {
-      "row": "6892-4.9-13",
-      "item": 1,
-      "reason": "The operation pack exposes no instance list or search view for a type-only caller to check the returned rows."
     }
   ]
 }
