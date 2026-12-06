@@ -105,7 +105,7 @@ impl khive_types::Pack for AsyncBlockingSideEffectPack {
         name: "test.async_blocking_side_effect",
         description: "wait asynchronously, then commit one marker",
         visibility: Visibility::Verb,
-        category: VerbCategory::Assertive,
+        category: VerbCategory::Commissive,
         params: &[],
     }];
 }
@@ -206,7 +206,7 @@ impl khive_types::Pack for OrdinaryHandlerFailurePack {
         name: "test.ordinary_handler_failure",
         description: "return an ordinary error after handler admission",
         visibility: Visibility::Verb,
-        category: VerbCategory::Assertive,
+        category: VerbCategory::Commissive,
         params: &[],
     }];
 }
