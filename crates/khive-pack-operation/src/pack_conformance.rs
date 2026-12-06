@@ -1,6 +1,13 @@
 //! Read-only candidate compilation and the internal A15.12 step-4 measure.
 
-use super::*;
+use serde_json::json;
+
+use super::{
+    check_document_types, check_places, check_terms, check_value_types, col_bytes, col_i64,
+    col_opt_text, col_text, compile_document, digest, named_fields, read_fields, step_type_refs,
+    stmt, text, write_canonical_field_names, Applied, Available, BTreeMap, Document, HashMap,
+    NamespaceToken, OperationPack, Params, RuntimeError, SqlValue, StepType, Value, VerbRegistry,
+};
 
 impl OperationPack {
     /// Measure one visible operation against an unpublished candidate in the caller's namespace.
