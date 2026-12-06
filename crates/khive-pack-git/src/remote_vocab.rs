@@ -172,10 +172,15 @@ pub(crate) const PR_STATE: HandlerDef = HandlerDef {
 
 pub(crate) const PR_LIST: HandlerDef = HandlerDef {
     name: "git.pr_list",
-    description: "Read the configured repository's pull requests in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, draft flag, author login when available, head ref and SHA, base ref, and timestamps. `truncated` is true exactly when another platform entry exists after the limit, before repeated numbers are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and refs, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
+    description: "Read the configured repository's pull requests in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, draft flag, author login when available, head ref and SHA, base ref, and timestamps. With head, only pull requests whose head is that branch of the configured repository are asked for, pull requests from forks are not matched, and a returned row with any other head refuses remote_response; `head` echoes the filter and is absent when it is omitted. `truncated` is true exactly when another platform entry exists after the limit, before repeated numbers are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and refs, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
-    params: &[REPO, LIST_STATE, LIST_LIMIT],
+    params: &[
+        REPO,
+        LIST_STATE,
+        LIST_LIMIT,
+        p("head", "string", false, "Head branch name of the configured repository; lists only pull requests from that branch. An owner or URL form, or a name the branch name validator refuses (ASCII letters, digits, '-', '_', '.' and '/', at most 255 bytes), is invalid_params before any platform request."),
+    ],
 };
 
 pub(crate) const ISSUE: HandlerDef = HandlerDef {
@@ -197,10 +202,15 @@ pub(crate) const ISSUE: HandlerDef = HandlerDef {
 
 pub(crate) const ISSUE_LIST: HandlerDef = HandlerDef {
     name: "git.issue_list",
-    description: "Read the configured repository's issues in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, author login when available, label names, comment count, and timestamps. The platform lists pull requests among issues; distinct pull request numbers are omitted and counted in `pull_requests_omitted`. `truncated` is true exactly when another platform entry exists after the limit, before repeats and pull requests are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and labels, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
+    description: "Read the configured repository's issues in the requested state, newest created first, up to limit platform entries (100 by default, at most 1000), with their number, title, state, author login when available, label names, comment count, and timestamps. With label, only entries carrying that label are asked for, and a returned row without it (names compared without regard to ASCII case) refuses remote_response; `label` echoes the filter and is absent when it is omitted. The platform lists pull requests among issues; distinct pull request numbers are omitted and counted in `pull_requests_omitted`. `truncated` is true exactly when another platform entry exists after the limit, before repeats and pull requests are dropped; a full page boundary requires one extra request. The first row for each number is kept; pages are live reads, not a snapshot, so concurrent changes can still omit rows. A state other than open or closed, or a timestamp that is not RFC 3339, refuses remote_response. Terminal escape sequences and control and format characters are removed from titles and labels, and `text_altered` says when that changed anything. Titles are returned as data with `trust` `untrusted` and are never interpreted. Reads with the dispatching actor's credential after the allowlist match and policy decision; local mappings refuse `remote_scheme` before credential resolution, and the configured repository identity is checked with the platform. Writes no receipt.",
     visibility: Visibility::Verb,
     category: VerbCategory::Assertive,
-    params: &[REPO, LIST_STATE, LIST_LIMIT],
+    params: &[
+        REPO,
+        LIST_STATE,
+        LIST_LIMIT,
+        p("label", "string", false, "One literal label name, at most 256 UTF-8 bytes; lists only entries carrying it. Empty, a comma (the platform would read several labels) or NUL is invalid_params before any platform request."),
+    ],
 };
 
 pub(crate) const CHECK_LOG: HandlerDef = HandlerDef {

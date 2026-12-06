@@ -736,6 +736,11 @@
         "minimum": 1,
         "maximum": 1000,
         "default": 100
+      },
+      "head": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255
       }
     },
     "required": [
@@ -786,6 +791,11 @@
         "minimum": 1,
         "maximum": 1000,
         "default": 100
+      },
+      "label": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
       }
     },
     "required": [

@@ -152,8 +152,18 @@ arguments!(IssueOpen {
     body,
     session_id
 });
-arguments!(PrList { repo, state, limit });
-arguments!(IssueList { repo, state, limit });
+arguments!(PrList {
+    repo,
+    state,
+    limit,
+    head
+});
+arguments!(IssueList {
+    repo,
+    state,
+    limit,
+    label
+});
 arguments!(CheckLog {
     repo,
     check_run,
