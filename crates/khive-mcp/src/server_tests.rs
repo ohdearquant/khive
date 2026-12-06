@@ -7116,6 +7116,8 @@ async fn scheduled_replay_does_not_inherit_owned_namespaces() {
     // it is reported as unresolved and its namespace is not disclosed.
     assert_eq!(entry["reason"]["code"], "old-unresolved");
     assert!(entry["old_namespace"].is_null(), "{entry}");
+    assert_eq!(replay["results"][0]["result"]["counts"]["planned"], 0);
+    assert_eq!(replay["results"][0]["result"]["counts"]["refused"], 1);
 }
 
 #[tokio::test]
