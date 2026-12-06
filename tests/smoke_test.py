@@ -341,15 +341,16 @@ def main():
         # NDJSON change-set; attach records a rendition of a record and
         # hydrates the selected roles; gtd contributes gtd.counts, one assignee's
         # task counts by status without task bodies; memory contributes
-        # memory.apply_batch, checked and resumable memory rewrites (ADR-021).
+        # memory.apply_batch for checked rewrites and memory.supersede_census
+        # for inspecting stored supersedes (ADR-021).
         # comm.quiet requests bounded cooperative background deferral (ADR-103).
         # comm contributes comm.topic_open, comm.post and comm.topic_members, the
         # forum topic writers, and comm.topics, the sweep over a caller's topics
         # (ADR-040, forum topics amendment).
         # Update this number when the pack set or verb surface changes; a
         # silent drift here is the bug this assertion exists to catch.
-        assert verbs_result["total"] == 184, (
-            f"expected 184 user-facing verbs from the 14 default packs "
+        assert verbs_result["total"] == 185, (
+            f"expected 185 user-facing verbs from the 14 default packs "
             f"(session contributes 4 T1 verbs promoted to Visibility::Verb per "
             f"ADR-083 plus dependency-gated transcript search, stats and vacuum; "
             f"context is the 17th kg-substrate bare verb per ADR-089; "
@@ -380,7 +381,7 @@ def main():
             f"kg contributes attach, which records a rendition of a record and "
             f"hydrates the selected roles; "
             f"gtd contributes gtd.counts and gtd.revisit; "
-            f"memory contributes memory.apply_batch; "
+            f"memory contributes memory.apply_batch and memory.supersede_census; "
             f"comm.quiet is bounded cooperative background deferral; "
             f"comm.topic_open, comm.post and comm.topic_members write forum topics; "
             f"got {verbs_result['total']}: {verbs_result}"

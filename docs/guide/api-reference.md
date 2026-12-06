@@ -21,7 +21,7 @@ An always-machine-readable copy of this page is at
 | ----------- | ----- | ------------------------------------------ | ------------------- |
 | `kg`        | 31    | `KHIVE_PACKS=kg`                           | No — base substrate |
 | `gtd`       | 9     | `KHIVE_PACKS=kg,gtd`                       | Yes                 |
-| `memory`    | 6     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
+| `memory`    | 7     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
 | `brain`     | 17    | `KHIVE_PACKS=kg,brain`                     | Yes                 |
 | `comm`      | 20    | `KHIVE_PACKS=kg,comm`                      | Yes                 |
 | `schedule`  | 4     | `KHIVE_PACKS=kg,schedule`                  | Yes                 |
@@ -1780,7 +1780,7 @@ for the request shape, refusal reasons, and preserved evidence.
 
 ---
 
-## `memory` pack — 6 verbs
+## `memory` pack — 7 verbs
 
 Salience- and decay-weighted memory notes. Optional; load with
 `KHIVE_PACKS=kg,memory`.
@@ -1950,6 +1950,23 @@ Soft-delete memories below a salience threshold and/or past `expires_at`
 
 ```
 request(ops="memory.prune(min_salience=0.2, dry_run=true)")
+```
+
+### `memory.supersede_census` — Assertive
+
+Inspect stored supersedes in the caller's readable namespaces. Rows targeting a
+different non-local namespace are reported, including writes to declared owned
+namespaces. Locally dangling edges and remote edges have separate findings.
+The census checks the selected local store and reports remote targets without a
+lookup.
+
+Each page examines at most 1,000 rows or probes. The reply carries `findings`,
+`examined`, `next_cursor` and `notice`. Repeat the same request with the returned
+cursor while it is non-null, even after a page with empty findings. A changed
+read scope or stale continuation requires a fresh census.
+
+```
+request(ops="memory.supersede_census()")
 ```
 
 ### `memory.vacuum` — Commissive
