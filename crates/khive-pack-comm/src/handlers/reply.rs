@@ -65,7 +65,7 @@ pub(crate) async fn handle_reply(
         ));
     }
 
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let original = store
         .get_note(id)
         .await

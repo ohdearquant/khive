@@ -322,7 +322,7 @@ pub(crate) async fn handle_health(
         ));
     }
 
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     const MAX_CHANNELS: usize = 200;
     let filter = NoteFilter {
         kind: Some("channel_health".to_string()),
