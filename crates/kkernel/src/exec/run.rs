@@ -1,5 +1,7 @@
+use std::future::Future;
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use anyhow::{Context, Result};
 
@@ -36,6 +38,13 @@ use super::{plan, ExecArgs};
 // cannot depend back on `kkernel`).
 use khive_mcp::pending_events;
 
+// Keep both the size and the construction of each continuation out of the
+// shared exec future. Only the selected continuation is built or polled.
+#[inline(never)]
+fn box_exec_continuation<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// Execute the DSL expression, routing through the warm daemon when available.
 ///
 /// Strategy:
@@ -71,7 +80,7 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
         }
     }
     if args.plan {
-        let result = plan::run(&args).await?;
+        let result = box_exec_continuation(|| plan::run(&args)).await?;
         writeln!(std::io::stdout().lock(), "{result}")?;
         return Ok(());
     }
@@ -86,12 +95,14 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
 
     // ── pending-events drain ─────────────────────────────────────────────────
     if args.pending_events {
-        let summary = pending_events::run_pending_events_with_config(
-            args.db.as_deref(),
-            args.config.as_deref(),
-            &args.namespace,
-            args.verbose,
-        )
+        let summary = box_exec_continuation(|| {
+            pending_events::run_pending_events_with_config(
+                args.db.as_deref(),
+                args.config.as_deref(),
+                &args.namespace,
+                args.verbose,
+            )
+        })
         .await?;
         pending_events::print_summary(&summary);
         return Ok(());
@@ -172,31 +183,35 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
                 )
                 .await;
             }
-            run_exec_inline(
-                ops,
-                cfg,
-                args.presentation,
-                args.output_format,
-                args.save_file,
-                db_context,
-                args.strict,
-            )
+            box_exec_continuation(|| {
+                run_exec_inline(
+                    ops,
+                    cfg,
+                    args.presentation,
+                    args.output_format,
+                    args.save_file,
+                    db_context,
+                    args.strict,
+                )
+            })
             .await
         }
         ExecMode::OpsFile(path) => {
-            run_exec_ops_file(
-                path,
-                cfg,
-                args.presentation,
-                args.output_format,
-                args.save_file,
-                args.dry_run,
-                db_context,
-                args.serial,
-                args.atomic,
-                args.atomic_max_ops,
-                args.strict,
-            )
+            box_exec_continuation(|| {
+                run_exec_ops_file(
+                    path,
+                    cfg,
+                    args.presentation,
+                    args.output_format,
+                    args.save_file,
+                    args.dry_run,
+                    db_context,
+                    args.serial,
+                    args.atomic,
+                    args.atomic_max_ops,
+                    args.strict,
+                )
+            })
             .await
         }
     }
