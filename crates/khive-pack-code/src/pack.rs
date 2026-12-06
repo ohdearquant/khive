@@ -79,6 +79,9 @@ impl PackRuntime for CodePack {
             "code.list" => self.handle_list(params).await,
             "code.search" => self.handle_search(params).await,
             "code.deps" => self.handle_deps(params).await,
+            "code.coupling" | "code.health" | "code.cycles" => {
+                self.handle_analysis(verb, params).await
+            }
             _ => Err(RuntimeError::InvalidInput(format!(
                 "code pack does not handle verb {verb:?}"
             ))),

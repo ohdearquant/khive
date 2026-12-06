@@ -84,6 +84,12 @@ source ownership for the sweep, so files in one package do not reopen the same m
 Both the project and module endpoints of `project contains module` carry the same
 `source_project`, so either endpoint supports ownership aggregation.
 
+## Map analysis
+
+`code.coupling`, `code.health`, and `code.cycles` analyze an explicitly named dedicated
+map database through the guarded read-only path. See [analysis parameters and results](api/analysis.md)
+for degree ranking, coherent health snapshots, cyclic components and bounded responses.
+
 ## Registered map reads
 
 `code.list(map, kind?, project_id?, cursor?, limit?)`,
