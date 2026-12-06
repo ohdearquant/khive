@@ -2888,10 +2888,11 @@ include `ascii_case_insensitive`.
 - `ascii_case_insensitive` is a boolean that defaults to `false`. When `true`, comparison
   folds ASCII letters only. Non-ASCII characters compare as their original UTF-8 bytes.
 
-The default search is case-sensitive substring equality on the exact outgoing string. The
-per-rule ASCII option handles names with several case spellings within the 64-rule limit.
-A rule performs at most one substring search per supplied field it names. The existing input
-and rule limits apply in both modes. Scan title before body and rules in configuration
+The default search is case-sensitive substring equality on the exact outgoing string, without
+trimming, normalization or rewriting. The per-rule ASCII option handles names with several case
+spellings within the 64-rule limit. A rule performs at most one substring search per supplied field
+it names. There are no regular expressions, scripts, external lookups or generated matches. The
+existing input and rule limits apply in both modes. Scan title before body and rules in configuration
 order. Report only the first match. Rules are validated before accepting calls and remain fixed
 for that server configuration. Ordinary configuration validation rejects malformed, unknown,
 duplicate or over-limit fields. Diagnostics do not echo rule literals.
