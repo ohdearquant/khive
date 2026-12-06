@@ -306,7 +306,7 @@ async fn run(
             stdin.write_all(&input).await?;
         }
         let (stdout, _stderr, status) = tokio::try_join!(
-            bounded(stdout, API_RESPONSE_LIMIT),
+            bounded(stdout, API_RESPONSE_LIMIT as u64),
             bounded(stderr, 64 * 1024),
             child.wait()
         )?;
