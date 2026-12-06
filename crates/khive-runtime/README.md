@@ -59,6 +59,29 @@ Concurrent cold acquisitions share the DB initialization gate and its bounded
 retry policy. The synchronous accessor remains eager for existing synchronous
 callers; hosts still complete the ADR-154 serving schema barrier before readiness.
 
+`recover_entity_indexes` is an explicit Rust maintenance pass for durable unfinished
+entity indexes (ADR-014 A7). Its caller supplies an optional synchronous
+`EntityIndexMaintenanceAuthority`, finite pass limits, a UTC retry clock, and a
+cancellation receiver. The host has selected the actual domain store. The checker
+receives its opaque backend-instance identity and the live namespace before
+preparation and again after preparation, immediately before the publication
+transaction. The writer performs no Gate work: it revalidates equality with the
+second authorized namespace, plus source version and pending generation. Recovery
+holds no principal or token. Missing binding, denial, and Gate error remain distinct blocked
+states; there is no built-in binding or automatic recovery loop.
+
+The pass uses the existing guarded index publisher, preserves per-target retry
+state, and returns a continuation even when a bounded page contains only deferred
+work. Carry that continuation to the next pass; an empty page is not a completed
+backlog. Oversized or unauthorized work remains pending. Unknown writer outcomes
+remain typed errors rather than retry or completion claims. Cancellation and the
+elapsed budget stop new work while already admitted reads, providers, and writers
+settle. Hosts must retain the pass future and resolve providers and derived-index
+schemas within their drain contract before enabling a supervised loop. Recovery
+uses only an already cached service and never starts cold ambient initialization.
+The declared payload budget bounds
+pending/source hydration and prepared statements; it is not a provider RSS limit.
+
 `KhiveRuntime::new` is suitable for fresh, exact-current, and in-memory
 databases. It deliberately refuses a legacy V20 database that needs verified
 application-assisted migration, with `RuntimeError::AttachmentCutoverRequired`;
