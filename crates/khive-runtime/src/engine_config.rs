@@ -1731,6 +1731,7 @@ where
 /// - `[blob]`: server-local file-transfer opt-in
 /// - `[knowledge]`: directories `knowledge.import` may read
 /// - `[memory]`: the fusion strategy `memory.recall` uses when a request names none
+/// - `[query_expansion]`: optional bounded query generation (ADR-160 D9)
 /// - `[git_digest]`: sources `git.digest` may read
 /// - `[code_ingest]`: directories `code.ingest` may read and write under
 ///
@@ -1859,6 +1860,10 @@ pub struct KhiveConfig {
     /// request names none.
     #[serde(default)]
     pub memory: MemorySectionConfig,
+
+    /// Absent disables expansion; a present policy must name every effective limit.
+    #[serde(default)]
+    pub query_expansion: Option<crate::query_expansion_config::QueryExpansionPolicy>,
 
     /// The local roots and remote repositories `git.digest` may read.
     #[serde(default)]
@@ -2317,6 +2322,14 @@ impl KhiveConfig {
     /// Engine names and storage keys are unique; dimensions and weights are
     /// positive. Non-unit weights remain refused until retrieval applies them.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(policy) = &self.query_expansion {
+            policy
+                .validate()
+                .map_err(|error| ConfigError::InvalidRuntimeConfig {
+                    key: "query_expansion".to_owned(),
+                    reason: error.to_string(),
+                })?;
+        }
         #[cfg(not(feature = "blob-s3"))]
         if matches!(&self.storage.blob, Some(BlobConfig::S3 { .. })) {
             return Err(ConfigError::BlobS3FeatureDisabled);

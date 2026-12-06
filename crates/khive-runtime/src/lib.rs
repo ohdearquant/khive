@@ -73,6 +73,13 @@ pub mod hooks;
 mod index_repair;
 #[cfg(feature = "native-rerank")]
 pub mod native_reranker;
+mod query_expansion;
+mod query_expansion_config;
+pub use query_expansion::{
+    ExpansionBudget, ExpansionCharge, ExpansionParentStop, ExpansionScope, ExpansionSeedPolicy,
+    QueryExpander, QueryExpansionRequest,
+};
+pub use query_expansion_config::{ExpansionLimits, QueryExpanderIdentity, QueryExpansionPolicy};
 mod query_tuple_limit;
 pub use index_repair::IndexRepairReport;
 pub mod channel_section;
