@@ -87,18 +87,26 @@ async fn recovery_rejects_authorized_namespace_change_before_writer_admission() 
             .all(|ns| ns == NAMESPACE));
 
         // The real mover advances the source version and refreshes the row.
-        // Change only the namespace in this scratch store so neither the
-        // version guard nor a new pending generation can mask this comparison.
+        // Suspend the version trigger inside this one scratch transaction to
+        // change only the namespace, then restore the exact installed trigger.
         let updated = rt
             .backend()
             .pool_arc()
             .writer()
             .unwrap()
-            .autocommit(|connection| {
-                Ok(connection.execute(
+            .transaction(|connection| {
+                let version_guard: String = connection.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'entities_version_update_guard'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                connection.execute_batch("DROP TRIGGER entities_version_update_guard")?;
+                let updated = connection.execute(
                     "UPDATE entities SET namespace = 'recovery-moved' WHERE id = ?1",
                     [entity.id.to_string()],
-                )?)
+                )?;
+                connection.execute_batch(&version_guard)?;
+                Ok(updated)
             })
             .unwrap();
         assert_eq!(updated, 1);
