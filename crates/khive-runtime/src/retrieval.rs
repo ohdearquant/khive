@@ -368,10 +368,36 @@ impl KhiveRuntime {
         model_name: &str,
         text: &str,
     ) -> RuntimeResult<DocumentEmbeddingOutcome> {
-        let model = lattice_model_for_engine(model_name);
         let (service, audited_document_preparation) = self
             .embedder_with_input_attestation(model_name, token)
             .await?;
+        self.embed_document_with_resolved_service(
+            model_name,
+            text,
+            service,
+            audited_document_preparation,
+        )
+        .await
+    }
+
+    pub(crate) async fn embed_document_with_cached_model_outcome(
+        &self,
+        model_name: &str,
+        text: &str,
+    ) -> RuntimeResult<DocumentEmbeddingOutcome> {
+        let (service, audited) = self.cached_embedder_with_input_attestation(model_name)?;
+        self.embed_document_with_resolved_service(model_name, text, service, audited)
+            .await
+    }
+
+    async fn embed_document_with_resolved_service(
+        &self,
+        model_name: &str,
+        text: &str,
+        service: std::sync::Arc<dyn lattice_embed::EmbeddingService>,
+        audited_document_preparation: bool,
+    ) -> RuntimeResult<DocumentEmbeddingOutcome> {
+        let model = lattice_model_for_engine(model_name);
         let emb_model = model.unwrap_or_default();
         let source_bytes = text.len();
         let (text, truncated) =

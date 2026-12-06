@@ -101,9 +101,9 @@ jobs:
   pipeline-gate:
     name: Pipeline Regression Gate
     needs: draft
-    # Pull requests from this repository's codex/ branches skip this job; the integration/** push
-    # run that merges them runs it on the merged tree.
-    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') && github.event.pull_request.head.repo.full_name == github.repository) }}
+    # Pull requests from this repository's work/ branches skip this job.
+    # Combined train/ pull requests run it on the proposed merged tree.
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'work/') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     # A build without a restored cache takes 11-16 minutes; this limit leaves margin for one.
     timeout-minutes: 25

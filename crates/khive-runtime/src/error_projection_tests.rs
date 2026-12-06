@@ -1,4 +1,5 @@
 use super::runtime_error_value;
+use crate::error::{BatchWriteContext, RequestedWritePhase};
 use crate::{
     AuditObligationFailure, DenialAuditOutcome, DenialReceipt, DomainDisposition, RuntimeError,
 };
@@ -38,6 +39,99 @@ fn later_writer_refusal_keeps_typed_cause_without_whole_operation_retry() {
         runtime_error_value(error, DomainDisposition::Unknown),
         expected
     );
+}
+
+#[test]
+fn requested_write_phase_preserves_the_typed_queue_refusal() {
+    let queue_full = || StorageError::WriteQueueFull { timeout_ms: 250 };
+    let baseline = runtime_error_value(queue_full().into(), DomainDisposition::Unknown);
+    assert_eq!(baseline["code"], "writer_queue_saturated");
+    assert_eq!(baseline["stage"], "writer_queue_saturated");
+    assert_eq!(baseline["retry_after_ms"], 250);
+
+    for (phase, disposition, retryable) in [
+        (
+            RequestedWritePhase::Unproven,
+            DomainDisposition::Unknown,
+            true,
+        ),
+        (
+            RequestedWritePhase::SoleAtomicWrite,
+            DomainDisposition::NotCommitted,
+            true,
+        ),
+        (
+            RequestedWritePhase::AfterPossibleWrite,
+            DomainDisposition::Unknown,
+            false,
+        ),
+    ] {
+        let error = RuntimeError::Storage(queue_full()).with_requested_write_phase(phase);
+        let dispatch = crate::DispatchError::after_handler(error, false);
+        assert_eq!(dispatch.disposition(), disposition, "{phase:?}");
+        let (error, disposition) = dispatch.into_parts();
+        let mut expected = baseline.clone();
+        expected["domain_disposition"] = json!(disposition.as_str());
+        expected["retryable"] = json!(retryable);
+        assert_eq!(
+            runtime_error_value(error, disposition),
+            expected,
+            "{phase:?}"
+        );
+    }
+}
+
+#[test]
+fn requested_write_phase_preserves_an_existing_batch_write_proof() {
+    let wrapped_queue_refusal = || RuntimeError::BatchWrite {
+        context: Box::new(BatchWriteContext {
+            source: Box::new(StorageError::WriteQueueFull { timeout_ms: 250 }.into()),
+            // The underlying refusal by itself would allow a sole-write proof.
+            disposition: DomainDisposition::Unknown,
+            admission: None,
+        }),
+    };
+    let expected = runtime_error_value(wrapped_queue_refusal(), DomainDisposition::Unknown);
+    assert_eq!(expected["domain_disposition"], "unknown");
+    for phase in [
+        RequestedWritePhase::Unproven,
+        RequestedWritePhase::SoleAtomicWrite,
+        RequestedWritePhase::AfterPossibleWrite,
+    ] {
+        let error = wrapped_queue_refusal().with_requested_write_phase(phase);
+        assert_eq!(
+            error.batch_write_disposition(),
+            Some(DomainDisposition::Unknown),
+            "{phase:?}"
+        );
+        assert_eq!(
+            runtime_error_value(error, DomainDisposition::Unknown),
+            expected,
+            "{phase:?}"
+        );
+    }
+}
+
+#[test]
+fn requested_write_phase_preserves_other_errors() {
+    let storage_error =
+        RuntimeError::Storage(StorageError::Internal("nonretryable storage error".into()))
+            .with_requested_write_phase(RequestedWritePhase::AfterPossibleWrite);
+    assert!(matches!(
+        storage_error,
+        RuntimeError::Storage(StorageError::Internal(_))
+    ));
+    for phase in [
+        RequestedWritePhase::Unproven,
+        RequestedWritePhase::SoleAtomicWrite,
+        RequestedWritePhase::AfterPossibleWrite,
+    ] {
+        let error =
+            RuntimeError::InvalidInput("ordinary refusal".into()).with_requested_write_phase(phase);
+        assert!(
+            matches!(error, RuntimeError::InvalidInput(message) if message == "ordinary refusal")
+        );
+    }
 }
 
 #[test]
