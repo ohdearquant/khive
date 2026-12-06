@@ -119,6 +119,10 @@ struct State {
     issue_list_reply: Option<Value>,
     issue_open_reply: Option<Value>,
     issue_open_error: Option<RemoteError>,
+    /// A reply to an issue comment in place of the comment the platform stored.
+    issue_comment_reply: Option<Value>,
+    /// A reply to an issue close in place of the issue the platform stored.
+    issue_close_reply: Option<Value>,
     /// The draft state an open reports in place of the one asked for.
     open_draft_reply: Option<bool>,
     /// A reply to the ready mutation in place of the platform's own.
@@ -404,6 +408,43 @@ impl RemoteTransport for Recording {
             }
         }
         if let Some(rest) = path.strip_prefix(&format!("repos/{SLUG}/issues/")) {
+            if request.method == "POST" {
+                let number = rest
+                    .strip_suffix("/comments")
+                    .and_then(|number| number.parse::<u64>().ok())
+                    .ok_or(RemoteError::Refused)?;
+                if !s.issues.contains_key(&number) && !s.prs.contains_key(&number) {
+                    return Err(RemoteError::Refused);
+                }
+                let id = 9000 + s.issue_comments.values().map(Vec::len).sum::<usize>() as u64 + 1;
+                let comment = json!({"id":id,
+                    "html_url":format!("https://github.com/{SLUG}/issues/{number}#issuecomment-{id}"),
+                    "body":request.body.as_ref().unwrap()["body"],
+                    "user":{"login":Self::login(token)},
+                    "created_at":"2026-11-21T15:00:00Z", "updated_at":"2026-11-21T15:00:00Z"});
+                s.issue_comments
+                    .entry(number)
+                    .or_default()
+                    .push(comment.clone());
+                s.writes += 1;
+                if s.lost_ack {
+                    return Err(RemoteError::Unknown);
+                }
+                return Ok(s.issue_comment_reply.take().unwrap_or(comment));
+            }
+            if request.method == "PATCH" {
+                let number = rest.parse::<u64>().map_err(|_| RemoteError::Refused)?;
+                let body = request.body.clone().unwrap_or(Value::Null);
+                let issue = s.issues.get_mut(&number).ok_or(RemoteError::Refused)?;
+                issue["state"] = body["state"].clone();
+                issue["state_reason"] = body["state_reason"].clone();
+                let issue = issue.clone();
+                s.writes += 1;
+                if s.lost_ack {
+                    return Err(RemoteError::Unknown);
+                }
+                return Ok(s.issue_close_reply.take().unwrap_or(issue));
+            }
             // The platform pages one hundred comments at a time.
             if let Some((number, page)) = rest.split_once("/comments?per_page=100&page=") {
                 let number = number
@@ -866,6 +907,8 @@ impl Fixture {
                 issue_list_reply: None,
                 issue_open_reply: None,
                 issue_open_error: None,
+                issue_comment_reply: None,
+                issue_close_reply: None,
                 open_draft_reply: None,
                 graphql_reply: None,
             }),
@@ -904,6 +947,8 @@ impl Fixture {
                 "git.push",
                 "git.pr_open",
                 "git.issue_open",
+                "git.issue_comment",
+                "git.issue_close",
                 "git.pr_review",
                 "git.pr_merge",
                 "git.pr_edit",
@@ -1054,6 +1099,8 @@ include!("remote_tests/identity_proof_tests.rs");
 include!("remote_tests/branch_delete_tests.rs");
 
 include!("remote_tests/issue_open_tests.rs");
+
+include!("remote_tests/issue_write_tests.rs");
 
 include!("remote_tests/api_refusal_tests.rs");
 

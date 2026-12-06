@@ -203,6 +203,10 @@ record; its continuation is sealed in the response, not stored. It is not on the
 admission degrade-safe list, so its dispatch audit is not eligible for admission
 degradation.
 
+Revision `domain-effects-v50` classifies `git.issue_comment` and `git.issue_close`
+as `Write`: each changes an issue on the configured remote and records the durable
+outcome.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -323,6 +327,8 @@ degradation.
 | `git.ingest_cursor`               | Read   | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |
 | `git.is_ancestor`                 | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.issue`                       | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.issue_close`                 | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.issue_comment`               | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.issue_list`                  | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.issue_open`                  | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.init`                        | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |

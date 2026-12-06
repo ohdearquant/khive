@@ -34,6 +34,8 @@
 //! | `git.issue` | `repo`, `number`, `comments_from?` | Read an issue's title, state, author, dates, labels, whole body and its whole comments, at most ten pages of one hundred or 1 MiB of comment text per call, naming the comment to read on from when more exist |
 //! | `git.issue_list` | `repo`, `state?`, `limit?`, `label?` | List issues in platform order, filtered by state and optionally by one label; default 100 platform entries, maximum 1000 before omitting pull requests |
 //! | `git.issue_open` | `repo`, `title`, `body`, `session_id?` | Open one issue with a durable receipt and actor-bound identity proof |
+//! | `git.issue_comment` | `repo`, `number`, `body`, `session_id?` | Comment on one issue with a durable receipt and a verified returned body |
+//! | `git.issue_close` | `repo`, `number`, `session_id?` | Close one open issue as completed; its opener, or a caller `git.issue_close.others` allows |
 //! | `git.fetch` | `repo`, `ref`, `expected_remote?` | Fetch one branch or one pull request's head from the configured remote into a remote-tracking ref by compare-and-swap |
 //! | `git.pr_edit` | `repo`, `number`, `title?`, `body?`, `expected_head` | Change a pull request's title or body; its opener, or a caller `git.pr_edit.others` allows |
 //! | `git.pr_close` | `repo`, `number`, `expected_head` | Close an open pull request without merging; its opener, or a caller `git.pr_close.others` allows |

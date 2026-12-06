@@ -174,6 +174,8 @@ async fn assert_refusal_evidence(
             | "git.fetch"
             | "git.pr_open"
             | "git.issue_open"
+            | "git.issue_comment"
+            | "git.issue_close"
             | "git.pr_review"
             | "git.pr_merge"
             | "git.pr_edit"
@@ -191,6 +193,8 @@ async fn assert_refusal_evidence(
             | "git.fetch"
             | "git.pr_open"
             | "git.issue_open"
+            | "git.issue_comment"
+            | "git.issue_close"
             | "git.pr_review"
             | "git.pr_merge"
             | "git.pr_edit"
@@ -404,6 +408,12 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             json!({"repo":repo,"title":"fixture","body":""}),
             "title",
         ),
+        (
+            "git.issue_comment",
+            json!({"repo":repo,"number":1,"body":"fixture"}),
+            "body",
+        ),
+        ("git.issue_close", json!({"repo":repo,"number":1}), "number"),
         (
             "git.check_log",
             json!({"repo":repo,"check_run":1}),

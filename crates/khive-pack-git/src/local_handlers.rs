@@ -1048,6 +1048,8 @@ impl GitPack {
                     prior.verb.as_str(),
                     "git.pr_open"
                         | "git.issue_open"
+                        | "git.issue_comment"
+                        | "git.issue_close"
                         | "git.pr_review"
                         | "git.pr_edit"
                         | "git.pr_close"
@@ -1163,6 +1165,8 @@ impl GitPack {
                 | "git.fetch"
                 | "git.pr_open"
                 | "git.issue_open"
+                | "git.issue_comment"
+                | "git.issue_close"
                 | "git.pr_review"
                 | "git.pr_merge"
                 | "git.pr_edit"

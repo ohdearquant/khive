@@ -83,6 +83,31 @@ pub(crate) const ISSUE_OPEN: HandlerDef = HandlerDef {
     ],
 };
 
+pub(crate) const ISSUE_COMMENT: HandlerDef = HandlerDef {
+    name: "git.issue_comment",
+    description: "Post one comment on an issue after repository write admission, this verb's policy, actor account and HTTPS repository identity checks. No branch grant is required and the caller need not have opened the issue. Local mappings refuse remote_scheme before credential access. The target is read first and has to be an issue: a pull request's number refuses target_is_pull_request before any write. A durable intent precedes one POST. Success verifies a positive comment id, the comment URL in the configured repository and that issue, the author account and a returned body equal byte for byte to the one sent; a lost or invalid response stays unknown without retry. Returns repo, slug, number, comment_id, url and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[
+        REPO,
+        p("number", "integer", true, "Positive issue number."),
+        p("body", "string", true, "Exact comment body; empty and NUL are invalid."),
+        SESSION,
+    ],
+};
+
+pub(crate) const ISSUE_CLOSE: HandlerDef = HandlerDef {
+    name: "git.issue_close",
+    description: "Close one open issue as completed after repository write admission, this verb's policy, actor account and HTTPS repository identity checks. No branch grant is required. Local mappings refuse remote_scheme before credential access. The target is read first and has to be an issue: a pull request's number refuses target_is_pull_request and an issue already closed refuses issue_closed, each before any write. The caller must have opened the issue (the same platform account, or this actor's own successful git.issue_open receipt for that repository and number); anyone else needs git.issue_close.others, and without it the act refuses not_opener before any write. A durable intent precedes one PATCH with state closed and state_reason completed. Success verifies the issue number, the closed state and the reason; a lost or invalid response stays unknown without retry. Returns repo, slug, number, state, state_reason, authority and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[
+        REPO,
+        p("number", "integer", true, "Positive issue number."),
+        SESSION,
+    ],
+};
+
 pub(crate) const PR_OPEN: HandlerDef = HandlerDef {
     name: "git.pr_open",
     description: "Open a pull request after checking configured slug, visibility and exact platform head. Local mappings refuse remote_scheme before resolving credentials; PR verbs require HTTPS. Uses the dispatching actor credential: [git_write] actors.<actor>.credential_ref is resolved through credential_resolver (by default the login keychain item with that service name), never stored, and an unmapped actor or a failed resolver refuses actor_unmapped before any network call. The resolved token must belong to the actor configured platform_identity or the act refuses platform_identity_mismatch. With draft true the pull request opens as a draft; the reply must report the draft state asked for, or the receipt stays unknown with remote_response. Returns number, url, head_sha, draft and receipt_id.",
