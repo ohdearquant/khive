@@ -154,7 +154,10 @@ pub use pool::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use read_cancellation::scope_test_read_progress;
-pub use read_cancellation::{sqlite_interrupt_grace_from_env, DEFAULT_SQLITE_INTERRUPT_GRACE_MS};
+pub use read_cancellation::{
+    scope_read_worker_settlement, sqlite_interrupt_grace_from_env,
+    DEFAULT_SQLITE_INTERRUPT_GRACE_MS,
+};
 pub use sql_bridge::SqlBridge;
 #[cfg(any(test, feature = "test-support"))]
 pub use statement_observer::{StartedStatement, StatementStartObservation};
