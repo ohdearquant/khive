@@ -1,5 +1,6 @@
 """Deterministic arrival, accounting, lifecycle and legacy-report fixtures."""
 
+import ast
 import contextlib
 import io
 import json
@@ -13,6 +14,17 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 from scripts.perf import bench_load_harness as harness
+
+
+# Exact error repr captured in overload/harness.log line 222. Keep the complete
+# wire evidence: retryability alone must not override an unknown disposition.
+LINE_222_ERROR = (
+    "{'capability': None, 'code': 'writer_queue_saturated', "
+    "'domain_disposition': 'unknown', 'kind': 'unavailable', "
+    "'message': 'storage: write queue full: timed out after 250ms waiting for writer task capacity', "
+    "'operation': None, 'retry_after_ms': 250, 'retryable': True, "
+    "'scope': 'writer_admission', 'stage': 'writer_queue_saturated', 'timeout_ms': 250}"
+)
 
 
 class VirtualClock:
@@ -643,6 +655,105 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(len(attempts), 5)
         self.assertTrue(all(args == attempts[0] for args in attempts))
         self.assertEqual([item.args for item in sleep.call_args_list], [(0.25,)] * 4)
+        self.assertEqual([verb for _, verb, _ in calls], ["whoami"])
+        self.assertEqual(list(pool), [])
+
+    def test_line_222_unknown_disposition_is_one_attempt_without_retry(self):
+        error = ast.literal_eval(LINE_222_ERROR)
+        self.assertEqual(repr(error), LINE_222_ERROR)
+        refusal = harness.mbc.VerbFailure("comm.send", error)
+        self.assertEqual(str(refusal), f"Verb comm.send failed: {LINE_222_ERROR}")
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=[
+            {"actor_id": "resolved-fixture-actor"}, refusal,
+        ]) as call, patch.object(harness.time, "sleep") as sleep, \
+                self.assertRaises(harness.mbc.VerbFailure) as raised:
+            harness._prepare_fixtures("w0", 4, 0, {"comm.mark_read": 1}, pool)
+        self.assertIs(raised.exception, refusal)
+        self.assertIs(raised.exception.error, error)
+        self.assertEqual([item.args[1] for item in call.call_args_list], ["whoami", "comm.send"])
+        sleep.assert_not_called()
+        self.assertEqual(list(pool), [])
+
+    def test_line_222_only_not_committed_change_retries_after_the_advertised_delay(self):
+        original = ast.literal_eval(LINE_222_ERROR)
+        error = {**original, "domain_disposition": "not_committed"}
+        self.assertEqual(
+            {key for key in original if original[key] != error[key]}, {"domain_disposition"},
+        )
+        self.assertEqual(set(error), set(original))
+        refusal = harness.mbc.VerbFailure("comm.send", error)
+        clock = VirtualClock()
+        calls, serve = self.fake_server(["m1"])
+        attempts = []
+
+        def call(proc, verb, args, request_id=None):
+            if verb == "comm.send":
+                attempts.append((clock(), dict(args)))
+                if len(attempts) == 1:
+                    raise refusal
+            return serve(proc, verb, args, request_id)
+
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=call), \
+                patch.object(harness.time, "monotonic", side_effect=clock), \
+                patch.object(harness.time, "sleep", side_effect=clock.sleep) as sleep:
+            fixtures = harness._prepare_fixtures(
+                "w0", 4, 0, {"comm.mark_read": 1}, pool,
+                capture_acks=True, setup_deadline=10.0,
+            )
+        self.assertEqual(len(attempts), 2)
+        self.assertGreaterEqual(attempts[1][0] - attempts[0][0], error["retry_after_ms"] / 1000)
+        self.assertEqual(attempts[1][1], attempts[0][1])
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual([verb for _, verb, _ in calls], ["whoami", "comm.send", "comm.inbox"])
+        self.assertEqual(list(pool), ["m1"])
+        self.assertIs(fixtures["receipts"], pool)
+        self.assertEqual(fixtures["readback_receipt_ids"], frozenset({"m1"}))
+
+    def test_line_222_not_committed_exhaustion_preserves_the_last_refusal(self):
+        original = ast.literal_eval(LINE_222_ERROR)
+        error = {**original, "domain_disposition": "not_committed"}
+        self.assertEqual(
+            {key for key in original if original[key] != error[key]}, {"domain_disposition"},
+        )
+        self.assertEqual(set(error), set(original))
+        refusals = [
+            harness.mbc.VerbFailure("comm.send", dict(error))
+            for _ in range(harness.FIXTURE_WRITE_ATTEMPTS)
+        ]
+        clock = VirtualClock()
+        calls, serve = self.fake_server([])
+        attempts = []
+
+        def call(proc, verb, args, request_id=None):
+            if verb == "comm.send":
+                attempts.append((clock(), dict(args)))
+                raise refusals[len(attempts) - 1]
+            return serve(proc, verb, args, request_id)
+
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=call), \
+                patch.object(harness.time, "monotonic", side_effect=clock), \
+                patch.object(harness.time, "sleep", side_effect=clock.sleep) as sleep, \
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    f"fixture comm.send exhausted {harness.FIXTURE_WRITE_ATTEMPTS} attempts",
+                ) as raised:
+            harness._prepare_fixtures(
+                "w0", 4, 0, {"comm.mark_read": 1}, pool, setup_deadline=10.0,
+            )
+        self.assertIs(raised.exception.__cause__, refusals[-1])
+        self.assertIsNot(raised.exception.__cause__, refusals[0])
+        self.assertEqual(raised.exception.__cause__.error, error)
+        self.assertEqual(len(attempts), harness.FIXTURE_WRITE_ATTEMPTS)
+        self.assertTrue(all(args == attempts[0][1] for _, args in attempts))
+        for previous, current in zip(attempts, attempts[1:]):
+            self.assertGreaterEqual(current[0] - previous[0], error["retry_after_ms"] / 1000)
+        self.assertEqual(
+            [item.args for item in sleep.call_args_list],
+            [(0.25,)] * (harness.FIXTURE_WRITE_ATTEMPTS - 1),
+        )
         self.assertEqual([verb for _, verb, _ in calls], ["whoami"])
         self.assertEqual(list(pool), [])
 
