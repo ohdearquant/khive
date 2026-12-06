@@ -2981,8 +2981,8 @@ taken effect remains `unknown`, and nothing retries automatically.
 
 ## Amendment 42 (2026-12-06): bringing a pull request's head up to date with its base
 
-**Status**: Proposed 2026-12-06. The ADR's Accepted status and every amendment above stand
-unchanged.
+**Status**: Accepted 2026-12-06 (#7523), ahead of its implementation. The ADR's Accepted status
+and every amendment above stand unchanged.
 
 A client with no shell whose pull request has fallen behind its base can rebuild the merge as a
 tree (Amendments 14 and 27) and push it, but only to a branch its push allowlist names. The
