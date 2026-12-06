@@ -96,6 +96,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same edge (#7301).
 - **Superseding a memory the caller cannot read** gets the same refusal as a missing target
   (#7342).
+- **A memory batch screens its targets before reporting on them.** A target outside the caller's
+  write, shared and owned scopes gets the same row refusal as an absent id, in preview and in
+  execution, before its kind or namespace is reported; readable targets keep their diagnostics
+  (#7403).
 - **`khive-runtime` adds a bounded, resumable walk over stored memory supersede edges.** Its
   continuation is an authenticated, process-local cursor, now shared with the neighbour reader,
   whose behaviour is unchanged (#7484).
