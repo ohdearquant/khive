@@ -6,15 +6,15 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use super::{
     heartbeat_interval_from_env, mpsc, thread, writer_thread_loop, DropCounts, QueuedEventKind,
-    SinkHandle, QUEUE_CAPACITY,
+    SinkHandle,
 };
 use crate::error::SqliteError;
 
-type SharedRegistry = Arc<Mutex<Registry>>;
+type SharedRegistry = Arc<RwLock<Registry>>;
 
 #[derive(Default)]
 struct Registry {
@@ -76,7 +76,7 @@ impl TimeoutSinkCloseHandle {
     }
 
     fn try_close(&self) -> Option<Result<(), TimeoutSinkCloseError>> {
-        let mut registry = self.registry.lock();
+        let mut registry = self.registry.write();
         let mut state = self.entry.state.lock();
         if let Some(result) = &state.result {
             return Some(result.clone());
@@ -156,9 +156,7 @@ impl Drop for WriterOwner {
 }
 
 pub(super) fn init(dir: PathBuf, db: &str) -> Result<Option<Registration>, SqliteError> {
-    // Resolve once at boot, never by allocating environment strings per event.
-    let _ = super::capture::configured();
-    let registry = REGISTRY.get_or_init(|| Arc::new(Mutex::new(Registry::default())));
+    let registry = REGISTRY.get_or_init(|| Arc::new(RwLock::new(Registry::default())));
     init_in(registry, dir, db)
 }
 
@@ -167,7 +165,7 @@ fn init_in(
     dir: PathBuf,
     db: &str,
 ) -> Result<Option<Registration>, SqliteError> {
-    let mut guard = registry.lock();
+    let mut guard = registry.write();
     let entry = if let Some(entry) = guard.directories.get(&dir) {
         if entry.state.lock().handle.is_none() {
             return Err(SqliteError::InvalidConfig(format!(
@@ -182,10 +180,10 @@ fn init_in(
                 "database diagnostic sink is already registered in another directory".into(),
             ));
         }
-        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        // Use the same boot-time cohort that the event producers use.
+        let (handle, receiver) = SinkHandle::channel(super::capture::configured());
         let (go_sender, go_receiver) = mpsc::sync_channel(1);
-        let dropped = Arc::new(DropCounts::new());
-        let thread_dropped = dropped.clone();
+        let thread_dropped = Arc::clone(&handle.dropped);
         let thread_dir = dir.clone();
         let identity = db.to_owned();
         let heartbeat = heartbeat_interval_from_env();
@@ -210,7 +208,7 @@ fn init_in(
             state: Mutex::new(State {
                 pools: 0,
                 writers: 0,
-                handle: Some(Arc::new(SinkHandle::new(sender, dropped))),
+                handle: Some(handle),
                 join: Some(join),
                 result: None,
             }),
@@ -239,7 +237,8 @@ fn init_in(
     }))
 }
 
-/// Producer routing never waits for initialization or shutdown registry locks.
+/// Concurrent producers share route lookups. A producer never waits for
+/// initialization or shutdown registry writes.
 pub(super) fn route(db: &str, kind: QueuedEventKind) -> Option<Arc<SinkHandle>> {
     let registry = REGISTRY.get()?;
     route_in(registry, &ROUTING_DROPPED, db, kind)
@@ -251,7 +250,7 @@ fn route_in(
     db: &str,
     kind: QueuedEventKind,
 ) -> Option<Arc<SinkHandle>> {
-    let Some(guard) = registry.try_lock() else {
+    let Some(guard) = registry.try_read() else {
         routing_dropped.increment(kind);
         return None;
     };

@@ -42,7 +42,11 @@ fn attempt(request_id: Option<u64>) -> WriterAttempt {
 fn sink(capacity: usize) -> (Arc<SinkHandle>, Receiver<QueueEntry>) {
     let (sender, receiver) = mpsc::sync_channel(capacity);
     (
-        Arc::new(SinkHandle::new(sender, Arc::new(DropCounts::new()))),
+        Arc::new(SinkHandle::new(
+            sender,
+            Arc::new(DropCounts::new()),
+            QUEUE_CAPACITY * 3 / 4,
+        )),
         receiver,
     )
 }
@@ -126,7 +130,7 @@ fn cohort_filters_both_producers_before_routing_and_sequence_allocation() {
     assert_eq!(handle.attempt_seq.load(Ordering::Relaxed), 0);
     assert_eq!(
         handle.attempt_slots.load(Ordering::Relaxed),
-        ATTEMPT_QUEUE_CAPACITY
+        QUEUE_CAPACITY * 3 / 4
     );
     assert_eq!(handle.dropped.snapshot(), [0; QueuedEventKind::ALL.len()]);
 
@@ -194,7 +198,7 @@ fn selected_queue_loss_retains_kind_counts_and_attempt_sequence_gaps() {
     assert_eq!(receive(&receiver)["attempt_seq"], 3);
     assert_eq!(
         handle.attempt_slots.load(Ordering::Relaxed),
-        ATTEMPT_QUEUE_CAPACITY
+        QUEUE_CAPACITY * 3 / 4
     );
 }
 
@@ -221,4 +225,84 @@ fn startup_advertises_only_an_explicit_numeric_capture_range() {
         .unwrap()
         .remove("capture_request_id_max_exclusive");
     assert_eq!(scoped, ordinary);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn measured_queue_retains_the_300_worker_burst_across_all_row_kinds() {
+    const WORKERS: u64 = 300;
+    const ATTEMPTS: u64 = 42;
+    const SATURATIONS: u64 = 17;
+    const PER_WORKER: u64 = ATTEMPTS + SATURATIONS;
+    let cohort = capture::RequestIdRange {
+        capture_request_id_min: 100,
+        capture_request_id_max_exclusive: 100 + WORKERS * PER_WORKER,
+    };
+
+    async fn offer(
+        profile: Option<capture::RequestIdRange>,
+        cohort: capture::RequestIdRange,
+    ) -> (DropSnapshot, DropSnapshot) {
+        let (handle, receiver) = SinkHandle::channel(profile);
+        let mut workers = tokio::task::JoinSet::new();
+        for worker in 0..WORKERS {
+            let handle = Arc::clone(&handle);
+            workers.spawn(async move {
+                let stages = stages();
+                let start = cohort.capture_request_id_min + worker * PER_WORKER;
+                let route = || Some(Arc::clone(&handle));
+                for id in start..start + ATTEMPTS {
+                    emit_writer_attempt_captured(
+                        "db",
+                        &stages,
+                        attempt(Some(id)),
+                        Some(cohort),
+                        route,
+                    );
+                }
+                for id in start + ATTEMPTS..start + PER_WORKER {
+                    emit_queue_saturation_captured(
+                        "db",
+                        250,
+                        Some(timing()),
+                        Some(id),
+                        Some(cohort),
+                        route,
+                    );
+                }
+                for kind in QueuedEventKind::ALL {
+                    if !matches!(
+                        kind,
+                        QueuedEventKind::WriterAttempt | QueuedEventKind::QueueSaturation
+                    ) {
+                        handle.enqueue(QueuedEvent::new(kind, "db"));
+                    }
+                }
+            });
+        }
+        // The receiver deliberately makes no progress during the burst.
+        while let Some(result) = workers.join_next().await {
+            result.unwrap();
+        }
+        let mut counts = [0; QueuedEventKind::ALL.len()];
+        while let Ok(entry) = receiver.try_recv() {
+            counts[entry.take_event().kind as usize] += 1;
+        }
+        (counts, handle.dropped.snapshot())
+    }
+
+    let mut expected = [WORKERS; QueuedEventKind::ALL.len()];
+    expected[QueuedEventKind::WriterAttempt as usize] = WORKERS * ATTEMPTS;
+    expected[QueuedEventKind::QueueSaturation as usize] = WORKERS * SATURATIONS;
+    let (received, dropped) = offer(Some(cohort), cohort).await;
+    assert_eq!(dropped, [0; QueuedEventKind::ALL.len()]);
+    assert_eq!(received, expected);
+
+    // Use the same measured rows with the pre-change 1,024 / 768 limits.
+    let (received, dropped) = offer(None, cohort).await;
+    assert_eq!(received.iter().sum::<u64>(), QUEUE_CAPACITY as u64);
+    for ((received, dropped), expected) in received.into_iter().zip(dropped).zip(expected) {
+        assert_eq!(received + dropped, expected);
+    }
+    assert!(dropped[QueuedEventKind::WriterAttempt as usize] > 0);
+    assert!(dropped[QueuedEventKind::QueueSaturation as usize] > 0);
 }

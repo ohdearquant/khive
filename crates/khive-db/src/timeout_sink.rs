@@ -75,8 +75,10 @@
 //! can still be written. Graceful close drains the queue, then attempts to
 //! write a summary of any drops since the last summary.
 //!
-//! Attempt rows can occupy at most 768 of the 1024 FIFO slots. Other rows
-//! can use the whole queue. Each loss summary gives the total and counts
+//! Attempt rows can occupy at most three quarters of the FIFO. Ordinary
+//! telemetry has 1,024 slots. An explicit measurement cohort has 32,768
+//! slots, sized to retain a 300-worker burst even while the writer stalls.
+//! Other rows can use the whole queue. Each loss summary gives the total and counts
 //! by row kind in `dropped_by_kind` since the last successful summary write.
 //! If that final write fails, the drain reports the same counts in a tracing warning.
 //!
@@ -142,7 +144,7 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Bounded capacity of the caller → writer-thread event channel. A caller
 /// never blocks on this: a full channel just drops the event (counted).
 const QUEUE_CAPACITY: usize = 1024;
-const ATTEMPT_QUEUE_CAPACITY: usize = QUEUE_CAPACITY * 3 / 4;
+const CAPTURE_QUEUE_CAPACITY: usize = 32 * 1024;
 
 const WRITER_ATTEMPT_BYTES_PER_OPEN: usize = 64 * 1024 * 1024;
 
@@ -646,10 +648,25 @@ struct SinkHandle {
 }
 
 impl SinkHandle {
-    fn new(sender: SyncSender<QueueEntry>, dropped: Arc<DropCounts>) -> Self {
+    fn channel(range: Option<capture::RequestIdRange>) -> (Arc<Self>, Receiver<QueueEntry>) {
+        let capacity = if range.is_some() {
+            CAPTURE_QUEUE_CAPACITY
+        } else {
+            QUEUE_CAPACITY
+        };
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let handle = Self::new(sender, Arc::new(DropCounts::new()), capacity * 3 / 4);
+        (Arc::new(handle), receiver)
+    }
+
+    fn new(
+        sender: SyncSender<QueueEntry>,
+        dropped: Arc<DropCounts>,
+        attempt_capacity: usize,
+    ) -> Self {
         Self {
             sender,
-            attempt_slots: Arc::new(AtomicUsize::new(ATTEMPT_QUEUE_CAPACITY)),
+            attempt_slots: Arc::new(AtomicUsize::new(attempt_capacity)),
             dropped,
             attempt_seq: AtomicU64::new(0),
         }
