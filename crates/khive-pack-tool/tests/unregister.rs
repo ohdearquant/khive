@@ -216,6 +216,21 @@ fn assert_retired(receipt: &Value, target: Uuid, policies: u64, grants: u64) {
     assert_eq!(receipt["grants_revoked"], grants);
 }
 
+fn assert_already_retired(receipt: Value, target: Uuid) {
+    assert_eq!(
+        receipt,
+        json!({
+            "id": target,
+            "full_id": target,
+            "retired": false,
+            "name_retired": true,
+            "policies_retired": 0,
+            "grants_revoked": 0,
+            "post_commit_degradations": [],
+        })
+    );
+}
+
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn unregister_accepts_the_registered_kind_and_tag() {
@@ -342,13 +357,24 @@ async fn unregister_retires_registry_authorization_and_discovery() {
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn unregister_preserves_shared_rules_and_other_registry_ids() {
-    for name in ["ExactName", "nul\0name", "literal*", "nul\0name*"] {
+    for (name, unrelated_label) in [
+        ("Exact%_Name", "ExactXXName"),
+        ("nul\0name", "NUL\0different"),
+        ("Run-Ä", "RUN-ä"),
+        ("literal*", "literalz"),
+        ("nul\0name*", "NUL\0different"),
+    ] {
         let f = Fixture::new();
         let target = id(&f.register("local", name).await);
         let survivor = id(&f.register("local", "survivor").await);
         let mut exact = Vec::new();
-        for actor in ["agent:one", "agent:two"] {
-            let policy = f.policy("local", actor, name, "ask").await;
+        let case_variant = name.to_ascii_uppercase();
+        for (actor, tool) in [
+            ("agent:one", name),
+            ("agent:one", case_variant.as_str()),
+            ("agent:two", name),
+        ] {
+            let policy = f.policy("local", actor, tool, "ask").await;
             exact.push((policy.clone(), f.row("tool_policy", &policy).await));
         }
         let mut preserved = Vec::new();
@@ -356,7 +382,7 @@ async fn unregister_preserves_shared_rules_and_other_registry_ids() {
             "*".to_owned(),
             format!("{name}*"),
             format!("{name}*interior"),
-            name.to_uppercase(),
+            unrelated_label.to_owned(),
             format!("{name}\0different"),
         ]
         .iter()
@@ -367,8 +393,19 @@ async fn unregister_preserves_shared_rules_and_other_registry_ids() {
                 .await;
             preserved.push((policy.clone(), f.row("tool_policy", &policy).await));
         }
-        let foreign = f.policy("foreign", "agent:foreign", name, "deny").await;
+        let foreign = f
+            .policy("foreign", "agent:foreign", &case_variant, "deny")
+            .await;
         preserved.push((foreign.clone(), f.row("tool_policy", &foreign).await));
+        let deleted = f
+            .policy("local", "agent:deleted", &case_variant, "deny")
+            .await;
+        f.write(
+            "UPDATE tool_policy SET deleted_at = 1, deleted_by = 'agent:former' WHERE id = ?1",
+            vec![SqlValue::Text(deleted.clone())],
+        )
+        .await;
+        preserved.push((deleted.clone(), f.row("tool_policy", &deleted).await));
         let other = f
             .historical_grant(
                 "local",
@@ -380,9 +417,13 @@ async fn unregister_preserves_shared_rules_and_other_registry_ids() {
             .await;
         let other_before = f.row("tool_grants", &other).await;
         let unpinned = f
-            .historical_grant("local", name, "requested", None, None)
+            .historical_grant("local", &case_variant, "requested", None, None)
             .await;
         let unpinned_before = f.row("tool_grants", &unpinned).await;
+        let unrelated = f
+            .historical_grant("local", unrelated_label, "requested", None, None)
+            .await;
+        let unrelated_before = f.row("tool_grants", &unrelated).await;
         let pinned = f
             .historical_grant(
                 "local",
@@ -397,7 +438,7 @@ async fn unregister_preserves_shared_rules_and_other_registry_ids() {
         assert_retired(
             &receipt,
             target,
-            if has_star { 0 } else { 2 },
+            if has_star { 0 } else { 3 },
             if has_star { 1 } else { 2 },
         );
         for (policy, before) in exact {
@@ -413,6 +454,7 @@ async fn unregister_preserves_shared_rules_and_other_registry_ids() {
             unchanged_row(&before, &f.row("tool_policy", &policy).await);
         }
         unchanged_row(&other_before, &f.row("tool_grants", &other).await);
+        unchanged_row(&unrelated_before, &f.row("tool_grants", &unrelated).await);
         if has_star {
             unchanged_row(&unpinned_before, &f.row("tool_grants", &unpinned).await);
         } else {
@@ -521,7 +563,10 @@ async fn unregister_ends_existing_unpinned_requests_without_revival() {
     f.call("tool.deny", json!({"id":denied,"note":"retained denial"}))
         .await;
     let legacy = f
-        .historical_grant("local", "request-tool", "granted", None, None)
+        .historical_grant("local", "REQUEST-TOOL", "granted", None, None)
+        .await;
+    let case_variant = f
+        .historical_grant("local", "Request-tool", "requested", None, None)
         .await;
     let pinned = f
         .historical_grant(
@@ -532,18 +577,17 @@ async fn unregister_ends_existing_unpinned_requests_without_revival() {
             Some("captured digest"),
         )
         .await;
-    let ended = [requested, denied, legacy, pinned];
+    let ended = [requested, denied, legacy, case_variant, pinned];
     let mut ended_before = Vec::new();
     for grant in &ended {
         ended_before.push(f.row("tool_grants", grant).await);
     }
     let mut preserved = Vec::new();
     for (name, status, registry, digest) in [
-        ("request-tool", "revoked", None, None),
+        ("Request-tool", "revoked", None, None),
         ("*", "granted", None, None),
         ("request-*", "requested", None, None),
         ("request*tool", "denied", None, None),
-        ("Request-tool", "requested", None, None),
         ("request-tool", "requested", None, Some("half pin")),
         ("request-tool", "granted", Some(other.to_string()), None),
         (
@@ -558,6 +602,10 @@ async fn unregister_ends_existing_unpinned_requests_without_revival() {
             .await;
         preserved.push((grant.clone(), f.row("tool_grants", &grant).await));
     }
+    let foreign = f
+        .historical_grant("foreign", "Request-tool", "requested", None, None)
+        .await;
+    preserved.push((foreign.clone(), f.row("tool_grants", &foreign).await));
     let receipt = f
         .call("tool.unregister", json!({"tool":"request-tool"}))
         .await;
@@ -648,10 +696,7 @@ async fn unregister_is_own_namespace_only_and_idempotent() {
     let settled = f.snapshot().await;
     for reference in [json!(own), json!("shared-name")] {
         let retry = f.call("tool.unregister", json!({"tool":reference})).await;
-        assert_eq!(
-            retry,
-            json!({"id":own,"full_id":own,"retired":false,"name_retired":true,"policies_retired":0,"grants_revoked":0,"post_commit_degradations":[]})
-        );
+        assert_already_retired(retry, own);
         assert_eq!(f.snapshot().await, settled);
     }
     assert!(f
@@ -667,11 +712,10 @@ async fn unregister_is_own_namespace_only_and_idempotent() {
             .unwrap(),
         "requested"
     );
-    assert!(f
-        .refused("tool.register", json!({"name":"shared-name"}))
-        .await
-        .to_string()
-        .contains("retired"));
+    for name in ["shared-name", "Shared-Name"] {
+        let error = f.refused("tool.register", json!({"name": name})).await;
+        assert!(error.to_string().contains("retired"), "{name}: {error}");
+    }
     assert!(f
         .refused(
             "tool.ingest",
@@ -701,6 +745,52 @@ async fn unregister_is_own_namespace_only_and_idempotent() {
         0,
     );
     assert!(f.entity("local", prefix_target).await.deleted_at.is_some());
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn historical_tombstone_reserves_folded_name_without_editing_authorization_rows() {
+    let f = Fixture::new();
+    let target = id(&f.register("local", "historical-tool").await);
+    let policy = f
+        .policy("local", "agent:historical", "Historical-Tool", "allow")
+        .await;
+    let request = f
+        .historical_grant("local", "Historical-Tool", "requested", None, None)
+        .await;
+
+    let mut row = f.entity("local", target).await;
+    assert!(row.deleted_at.is_none());
+    row.deleted_at = Some(row.updated_at);
+    f.rt.entities(&f.token("local"))
+        .unwrap()
+        .upsert_entity(row)
+        .await
+        .unwrap();
+    assert!(f.entity("local", target).await.deleted_at.is_some());
+    assert!(f
+        .row("tool_policy", &policy)
+        .await
+        .opt_i64("deleted_at")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        f.row("tool_grants", &request).await.text("status").unwrap(),
+        "requested"
+    );
+    let before = f.snapshot().await;
+
+    for name in ["historical-tool", "Historical-Tool"] {
+        let error = f.refused("tool.register", json!({"name": name})).await;
+        assert!(error.to_string().contains("retired"), "{name}: {error}");
+        assert_eq!(f.snapshot().await, before);
+    }
+
+    for reference in [json!(target), json!("historical-tool")] {
+        let retry = f.call("tool.unregister", json!({"tool": reference})).await;
+        assert_already_retired(retry, target);
+        assert_eq!(f.snapshot().await, before);
+    }
 }
 
 #[tokio::test]
