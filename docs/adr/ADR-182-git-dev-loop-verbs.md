@@ -2877,18 +2877,21 @@ Repository-local automatic configuration discovery, repository contents and meta
 arguments cannot supply, replace or relax these rules. The host selects a trusted startup configuration independently of repository-local automatic
 discovery. This adds no repository or caller exemption.
 
-The list contains at most 64 rules. Each rule has exactly `id`, `fields` and `contains`:
+The list contains at most 64 rules. Each rule requires `id`, `fields` and `contains` and may
+include `ascii_case_insensitive`.
 
 - `id` is unique in the list, 1 to 64 ASCII bytes, starts with a lowercase letter, and contains
   only lowercase letters, digits and underscore. It is the stable identifier reported on refusal.
 - `fields` is a nonempty list drawn from `title` and `body`, without duplicates.
 - `contains` is a nonempty literal UTF-8 string, at most 1,024 bytes and without NUL. Total
   literal bytes across the list are at most 64 KiB.
+- `ascii_case_insensitive` is a boolean that defaults to `false`. When `true`, comparison
+  folds ASCII letters only. Non-ASCII characters compare as their original UTF-8 bytes.
 
-Matching is case-sensitive substring equality on the exact outgoing string, without trimming,
-normalization or rewriting. A rule performs at most one substring search per supplied field it
-names. There are no regular expressions, scripts, external lookups or generated matches. The
-input and rule bounds bound matching work. Scan title before body and rules in configuration
+The default search is case-sensitive substring equality on the exact outgoing string. The
+per-rule ASCII option handles names with several case spellings within the 64-rule limit.
+A rule performs at most one substring search per supplied field it names. The existing input
+and rule limits apply in both modes. Scan title before body and rules in configuration
 order. Report only the first match. Rules are validated before accepting calls and remain fixed
 for that server configuration. Ordinary configuration validation rejects malformed, unknown,
 duplicate or over-limit fields. Diagnostics do not echo rule literals.
@@ -2897,6 +2900,11 @@ duplicate or over-limit fields. Diagnostics do not echo rule literals.
 rules, preserving existing deployments. A configured malformed list never becomes an empty list
 through a fallback. Effective rules participate in the existing server configuration identity;
 changed rules require the corresponding server configuration to be selected before they apply.
+
+The startup configuration report includes the number of effective public-write rules as its
+only screening-specific value. Both absent and empty lists report zero. This lets operators
+detect a missing intended rule list before any public write. The count excludes rule
+identifiers and literals from the report.
 
 ### A41.3 Verified visibility and order
 
@@ -2954,10 +2962,15 @@ taken effect remains `unknown`, and nothing retries automatically.
      platform proof cannot produce a content-screening refusal.
 218. Absent and empty rules follow the stated default. Malformed rules, duplicate IDs or fields,
      unknown fields, empty literals and every over-limit case fail configuration validation. Exact
-     limits pass. Case-sensitive matching and deterministic first-match selection are covered.
+     limits pass. The same differently cased ASCII text matches when the optional flag is true
+     and gives a clean result when the flag is false. With the flag true, uppercase and lowercase
+     forms of a non-ASCII letter remain distinct. Deterministic first-match selection is covered.
 219. Repository-local and request-supplied attempts to change the rule list do not alter the
      effective host policy. A valid host rule change changes configuration identity. Matching
      reads no repository files and makes no network calls.
+     The startup report has a zero count for absent or empty rules and the exact nonzero count
+     for a configured list. Its only screening-specific value is the count, with neither rule
+     identifiers nor literals.
 220. The durable admitted-text intent precedes the one platform mutation. A receipt-write failure
      prevents that mutation. A lost or invalid post-send response still yields `unknown`, and a
      definite platform refusal retains its prior status and diagnostic behavior.
