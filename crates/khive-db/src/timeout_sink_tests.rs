@@ -68,7 +68,7 @@ fn disconnected_writer_drains_and_reports_cap_drops_before_first_heartbeat() {
 
     let (sender, receiver) = mpsc::sync_channel(3);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, Arc::clone(&dropped));
+    let handle = SinkHandle::new(sender, Arc::clone(&dropped), QUEUE_CAPACITY * 3 / 4);
     for kind in [
         QueuedEventKind::WriterAttempt,
         QueuedEventKind::WriterAttempt,
@@ -355,7 +355,7 @@ fn truncate_error_respects_utf8_char_boundaries() {
 fn enqueue_drops_and_counts_on_full_channel() {
     let (sender, _receiver) = mpsc::sync_channel(1);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, dropped.clone());
+    let handle = SinkHandle::new(sender, dropped.clone(), QUEUE_CAPACITY * 3 / 4);
     let kind = QueuedEventKind::Timeout;
     let make_event = || {
         let mut event = QueuedEvent::with_error(kind, "test-db", "boom");
@@ -377,7 +377,7 @@ fn enqueue_drops_and_counts_on_full_channel() {
     assert_eq!(dropped.snapshot()[attempt as usize], 1);
     assert_eq!(
         handle.attempt_slots.load(Ordering::Relaxed),
-        ATTEMPT_QUEUE_CAPACITY
+        QUEUE_CAPACITY * 3 / 4
     );
 }
 
@@ -393,7 +393,7 @@ fn full_attempt_share_leaves_failure_capacity_in_fifo_order() {
     let attempt_share = QUEUE_CAPACITY - 256;
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, dropped.clone());
+    let handle = SinkHandle::new(sender, dropped.clone(), QUEUE_CAPACITY * 3 / 4);
     let attempt = QueuedEventKind::WriterAttempt;
     let timeout = QueuedEventKind::Timeout;
     let slow_write = QueuedEventKind::SlowWrite;
@@ -620,7 +620,11 @@ fn append_sink_recovers_after_transient_directory_failure() {
 fn concurrent_enqueue_then_single_threaded_drain_produces_intact_lines() {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = Arc::new(DropCounts::new());
-    let handle = Arc::new(SinkHandle::new(sender, dropped.clone()));
+    let handle = Arc::new(SinkHandle::new(
+        sender,
+        dropped.clone(),
+        QUEUE_CAPACITY * 3 / 4,
+    ));
     let kind = QueuedEventKind::Timeout;
 
     const THREADS: usize = 64;

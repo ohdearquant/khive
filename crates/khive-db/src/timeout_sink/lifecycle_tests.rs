@@ -252,7 +252,7 @@ impl Drop for HeldFile {
 #[tokio::test]
 async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
     let temp = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(Registry::default()));
+    let registry = Arc::new(RwLock::new(Registry::default()));
     let directory = temp.path().to_path_buf();
     let (sender, receiver) = mpsc::sync_channel(1);
     let (release, gate) = mpsc::sync_channel(1);
@@ -270,7 +270,7 @@ async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
         gate.recv_timeout(WATCHDOG)
             .expect("file release gate opened");
     });
-    let handle = Arc::new(SinkHandle::new(sender, Arc::new(DropCounts::new())));
+    let handle = Arc::new(SinkHandle::new(sender, Arc::new(DropCounts::new()), 1));
     let entry = Arc::new(Entry {
         directory: directory.clone(),
         state: Mutex::new(State {
@@ -282,10 +282,10 @@ async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
         }),
     });
     registry
-        .lock()
+        .write()
         .directories
         .insert(directory.clone(), entry.clone());
-    registry.lock().routes.insert("controlled".into(), handle);
+    registry.write().routes.insert("controlled".into(), handle);
     let close = TimeoutSinkCloseHandle {
         registry: registry.clone(),
         entry,
@@ -329,12 +329,12 @@ async fn cancelled_close_resumes_join_after_file_release_and_refuses_reopen() {
 #[tokio::test]
 async fn registry_contention_drops_without_wait_and_transfers_loss_count() {
     let temp = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(Registry::default()));
+    let registry = Arc::new(RwLock::new(Registry::default()));
     let registration = init_in(&registry, temp.path().into(), "test-db")
         .unwrap()
         .unwrap();
     let pending = Arc::new(DropCounts::new());
-    let held = registry.lock();
+    let held = registry.write();
     let worker_registry = registry.clone();
     let worker_pending = pending.clone();
     let (sent, received) = mpsc::sync_channel(1);
@@ -377,10 +377,31 @@ async fn registry_contention_drops_without_wait_and_transfers_loss_count() {
     );
 }
 
+#[test]
+fn concurrent_registry_readers_route_without_recording_loss() {
+    let (handle, _receiver) = SinkHandle::channel(None);
+    let registry = Arc::new(RwLock::new(Registry::default()));
+    registry
+        .write()
+        .routes
+        .insert("test-db".into(), Arc::clone(&handle));
+    let pending = DropCounts::new();
+    let concurrent_reader = registry.read();
+    let routed = route_in(
+        &registry,
+        &pending,
+        "test-db",
+        QueuedEventKind::QueueSaturation,
+    );
+    assert!(Arc::ptr_eq(&routed.unwrap(), &handle));
+    assert_eq!(pending.snapshot(), super::super::DropSnapshot::default());
+    drop(concurrent_reader);
+}
+
 #[tokio::test]
 async fn different_directories_do_not_share_a_sink_or_its_close() {
     let temp = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(Registry::default()));
+    let registry = Arc::new(RwLock::new(Registry::default()));
     let first = init_in(&registry, temp.path().join("a"), "a")
         .unwrap()
         .unwrap();
