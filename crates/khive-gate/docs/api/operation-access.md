@@ -197,6 +197,12 @@ two resolved commits without changing a repository or writing an operation recei
 Like `git.log`, it still requires the existing `tool.check` policy decision write,
 so its dispatch audit is not eligible for admission degradation.
 
+Revision `domain-effects-v49` classifies `memory.supersede_census` as `Read`. It
+pages stored supersede links in the caller's readable namespaces and changes no
+record; its continuation is sealed in the response, not stored. It is not on the
+admission degrade-safe list, so its dispatch audit is not eligible for admission
+degradation.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -379,6 +385,7 @@ so its dispatch audit is not eligible for admission degradation.
 | `memory.recall_rerank`            | Read   | Subhandler | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.recall_score`             | Read   | Subhandler | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.remember`                 | Write  | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
+| `memory.supersede_census`         | Read   | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.vacuum`                   | Write  | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `merge`                           | Write  | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs)                     |
 | `moodboard.ingest`                | Write  | Verb       | [khive-pack-moodboard/src/vocab.rs](../../../khive-pack-moodboard/src/vocab.rs)                     |
