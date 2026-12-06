@@ -216,7 +216,7 @@ async fn guarded_memory_insert_preserves_note_store_policy_checks() {
         .insert_created_memory(store.as_ref(), &note, guard)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("reserved"));
+    assert!(error.to_string().contains("runtime-owned"));
     assert_eq!(snapshot(&rt).await, before);
 }
 
