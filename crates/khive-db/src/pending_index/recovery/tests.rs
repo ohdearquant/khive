@@ -376,29 +376,34 @@ async fn retire_rechecks_inactive_source_and_generation_without_following_merge(
                 assert!(!retire_inactive(writer, &observed, Some(&live)).await?);
                 writer
                     .execute(SqlStatement::new(
-                        "UPDATE entities SET deleted_at=2 WHERE id=?1",
+                        "UPDATE entities SET deleted_at=2, version=version+1 WHERE id=?1",
                         vec![SqlValue::Text(observed.entity_id.to_string())],
                     ))
                     .await?;
                 let inactive = read_live(writer, observed.entity_id).await?.unwrap();
                 assert!(inactive.inactive);
+                assert_eq!(inactive.source_version, live.source_version + 1);
                 writer
                     .execute(SqlStatement::new(
-                        "UPDATE entities SET deleted_at=NULL WHERE id=?1",
+                        "UPDATE entities SET deleted_at=NULL, version=version+1 WHERE id=?1",
                         vec![SqlValue::Text(observed.entity_id.to_string())],
                     ))
                     .await?;
                 assert!(!retire_inactive(writer, &observed, Some(&inactive)).await?);
                 writer
                     .execute(SqlStatement::new(
-                        "UPDATE entities SET deleted_at=2 WHERE id=?1",
+                        "UPDATE entities SET deleted_at=2, version=version+1 WHERE id=?1",
                         vec![SqlValue::Text(observed.entity_id.to_string())],
                     ))
                     .await?;
+                let inactive_again = read_live(writer, observed.entity_id).await?.unwrap();
+                assert!(inactive_again.inactive);
+                assert_eq!(inactive_again.source_version, inactive.source_version + 2);
+                assert!(!retire_inactive(writer, &observed, Some(&inactive)).await?);
                 let mut stale = observed.clone();
                 stale.generation = Uuid::from_u128(8888);
-                assert!(!retire_inactive(writer, &stale, Some(&inactive)).await?);
-                assert!(retire_inactive(writer, &observed, Some(&inactive)).await?);
+                assert!(!retire_inactive(writer, &stale, Some(&inactive_again)).await?);
+                assert!(retire_inactive(writer, &observed, Some(&inactive_again)).await?);
                 assert!(read(writer, observed.entity_id).await?.is_none());
                 // A distinct absent id can have legacy pending work; no entity is recreated.
                 let absent = record(2, 2, 0);
@@ -411,7 +416,7 @@ async fn retire_rechecks_inactive_source_and_generation_without_following_merge(
                 assert!(retire_inactive(writer, &absent, None).await?);
                 writer
                     .execute(SqlStatement::new(
-                        "UPDATE entities SET merged_into=?1 WHERE id=?2",
+                        "UPDATE entities SET merged_into=?1, version=version+1 WHERE id=?2",
                         vec![
                             SqlValue::Text(survivor.entity_id.to_string()),
                             SqlValue::Text(merged.entity_id.to_string()),
@@ -420,6 +425,7 @@ async fn retire_rechecks_inactive_source_and_generation_without_following_merge(
                     .await?;
                 let inactive_merge = read_live(writer, merged.entity_id).await?.unwrap();
                 assert!(inactive_merge.inactive);
+                assert_eq!(inactive_merge.source_version, merged.source_version + 1);
                 assert!(retire_inactive(writer, &merged, Some(&inactive_merge)).await?);
                 assert_eq!(read(writer, survivor.entity_id).await?, Some(survivor));
                 Ok(())
