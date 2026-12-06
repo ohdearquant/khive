@@ -186,7 +186,20 @@ fn account_move() -> Value {
 /// Fixture A's transfer form: the owner's legal name and each account's number, required and
 /// filled by the owner.
 fn transfer_form() -> Value {
-    account_move()["cases"][0]["setup"][0]["args"]["document"].clone()
+    let fixture = account_move();
+    let case = fixture["cases"]
+        .as_array()
+        .expect("account-move cases")
+        .iter()
+        .find(|case| case["row"] == "6892-4.9-14")
+        .expect("account-move transfer form case");
+    let load = case["setup"]
+        .as_array()
+        .expect("transfer form setup")
+        .iter()
+        .find(|step| step["verb"] == "forms.load")
+        .expect("transfer form load");
+    load["args"]["document"].clone()
 }
 
 /// Fixture A's account move: the owner fills and signs the transfer form and attaches a

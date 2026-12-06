@@ -1,14 +1,20 @@
-//! Published definition projection for Rust callers; no contract verb or approval part format.
+//! Published definition and contract part projection for Rust callers.
 
-use super::*;
+use serde_json::json;
+
+use super::{
+    check_type_namespace_readable, checked_definition, col_text, stmt, text, type_not_found,
+    visible_namespaces_json, BTreeMap, BTreeSet, NamespaceToken, OperationPack, OperationType,
+    Params, Refusal, RuntimeError, SqlRow, SqlValue, StepType, StorageResult, Value,
+};
 
 impl OperationPack {
     /// Project one caller-visible published type without reading instances or live Forms data.
     ///
     /// The internal JSON retains every compiled operation member and expands each step reference
     /// with its complete pinned `definition`. Steps follow explicit and derived predecessors,
-    /// with declaration order breaking ties. `digest` is the kept operation-definition digest,
-    /// not a digest of this expanded view or an approval part. No MCP verb is registered.
+    /// with declaration order breaking ties. The top-level `digest` is the kept
+    /// operation-definition digest. Each part carries its own digest and declared approvers.
     pub async fn project_contract(
         &self,
         type_id: &str,
@@ -51,6 +57,7 @@ impl OperationPack {
         let order = ordered_steps(&definition)?;
         let mut reader = self.runtime.sql().reader().await?;
         let mut expanded = Vec::with_capacity(order.len());
+        let mut step_types = BTreeMap::new();
         for index in order {
             let step = &definition.steps[index];
             let pin = &step.step_type;
@@ -85,6 +92,7 @@ impl OperationPack {
                     step.name, body.by
                 )));
             }
+            step_types.insert(step.name.clone(), body.clone());
             let mut value =
                 serde_json::to_value(step).map_err(|error| projection_error(error.to_string()))?;
             let body =
@@ -115,6 +123,9 @@ impl OperationPack {
         object.insert("namespace".into(), json!(namespace));
         object.insert("digest".into(), json!(held_digest));
         object.insert("outcome".into(), json!(outcomes[0].name));
+        let parts = crate::definition::contract_parts::project(&definition, &step_types)
+            .map_err(projection_error)?;
+        object.insert("parts".into(), Value::Array(parts));
         Ok(value)
     }
 

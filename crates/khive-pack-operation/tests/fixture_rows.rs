@@ -12,6 +12,11 @@ use khive_types::Pack;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+#[path = "fixture_rows/records_roundtrip.rs"]
+mod records_roundtrip;
+#[path = "fixture_rows/type_only.rs"]
+mod type_only;
+
 const TYPES: &str = "fixture-types";
 const WRITER: &str = "preparer-1";
 const DOMAIN_ROWS: &[&str] = &[
@@ -50,6 +55,8 @@ struct Fixture {
 #[derive(Deserialize)]
 struct Case {
     row: String,
+    roundtrip_from: Option<String>,
+    type_only_from: Option<String>,
     #[serde(default)]
     setup: Vec<Setup>,
     given: Option<Given>,
@@ -365,7 +372,13 @@ async fn run_source(files: &[(&str, &str)], rows: &[&str], runnable: &[&str]) {
     check_rows(&fixtures, rows, runnable);
     let store = Store::new();
     for ((name, _), fixture) in files.iter().zip(&fixtures) {
-        if !fixture.cases.is_empty() && fixture.cases.iter().all(|case| !case.setup.is_empty()) {
+        if !fixture.cases.is_empty()
+            && fixture.cases.iter().all(|case| {
+                !case.setup.is_empty()
+                    || case.roundtrip_from.is_some()
+                    || case.type_only_from.is_some()
+            })
+        {
             continue;
         }
         store
@@ -379,7 +392,11 @@ async fn run_source(files: &[(&str, &str)], rows: &[&str], runnable: &[&str]) {
     }
     for fixture in &fixtures {
         for case in &fixture.cases {
-            if case.setup.is_empty() {
+            if case.type_only_from.is_some() {
+                type_only::exercise(fixture, case).await;
+            } else if case.roundtrip_from.is_some() {
+                records_roundtrip::exercise(fixture, case).await;
+            } else if case.setup.is_empty() {
                 exercise(&store, fixture, case).await;
             } else {
                 let fresh = Store::new();
@@ -426,7 +443,9 @@ async fn domain_rows() {
             "6892-4.9-9",
             "6892-4.9-10",
             "6892-4.9-12",
+            "6892-4.9-13",
             "6892-4.9-14",
+            "6892-4.9-15",
         ],
     )
     .await;
