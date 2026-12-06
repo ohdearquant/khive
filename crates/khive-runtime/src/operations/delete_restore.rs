@@ -15,9 +15,9 @@ use crate::atomic_plan::{
     AffectedRowGuard, DeletePlan, PlanStatement, PostCommitEffect, UpdatePlan,
 };
 use crate::atomic_runner::{
-    apply_plan, run_atomic_unit, run_prepared_atomic_unit, AtomicOpFailure, AtomicOpPlan,
-    AtomicRunOutcome, EntityRestoreKeyConflict, PreparedAtomicError, PreparedAtomicOp,
-    PreparedAtomicOutcome,
+    apply_plan_preserving_storage, run_atomic_unit, run_prepared_atomic_unit, AtomicOpFailure,
+    AtomicOpPlan, AtomicRunOutcome, EntityRestoreKeyConflict, PlanExecutionFailure,
+    PreparedAtomicError, PreparedAtomicOp, PreparedAtomicOutcome,
 };
 use crate::curation::entity_fts_document;
 use crate::entity_write::read_released_keys;
@@ -238,33 +238,63 @@ impl KhiveRuntime {
         entity: Entity,
         plan: AtomicOpPlan,
     ) -> RuntimeResult<PreparedAtomicOutcome<(), AtomicOpFailure>> {
-        let op: PreparedAtomicOp<(), AtomicOpFailure> = Box::new(move |writer| {
-            Box::pin(async move {
-                let refused = |failure| PreparedAtomicError::Refused {
-                    failure,
-                    message: "entity restore refused in writer transaction".into(),
-                };
-                let Some(keys) = read_released_keys(writer, &entity).await? else {
-                    return Err(refused(AtomicOpFailure::SqlError {
-                        statement_label: Some("entity-restore".into()),
-                        message: "entity restore keys no longer match the tombstone".into(),
-                    }));
-                };
-                if !keys.taken.is_empty() {
-                    return Err(refused(AtomicOpFailure::RestoreKeyConflict(
-                        EntityRestoreKeyConflict {
-                            target_id: entity.id,
-                            taken_keys: keys.taken,
-                        },
-                    )));
-                }
-                apply_plan(writer, &plan, false).await.map_err(refused)?;
-                Ok(((), Vec::new()))
-            })
-        });
-        run_prepared_atomic_unit(self.sql().as_ref(), op)
+        let op: PreparedAtomicOp<(), (AtomicOpFailure, Option<AtomicOpFailure>)> =
+            Box::new(move |writer| {
+                Box::pin(async move {
+                    let refused = |failure| PreparedAtomicError::Refused {
+                        failure: (failure, None),
+                        message: "entity restore refused in writer transaction".into(),
+                    };
+                    let Some(keys) = read_released_keys(writer, &entity).await? else {
+                        return Err(refused(AtomicOpFailure::SqlError {
+                            statement_label: Some("entity-restore".into()),
+                            message: "entity restore keys no longer match the tombstone".into(),
+                        }));
+                    };
+                    if !keys.taken.is_empty() {
+                        return Err(refused(AtomicOpFailure::RestoreKeyConflict(
+                            EntityRestoreKeyConflict {
+                                target_id: entity.id,
+                                taken_keys: keys.taken,
+                            },
+                        )));
+                    }
+                    apply_plan_preserving_storage(writer, &plan, false)
+                        .await
+                        .map_err(|failure| match failure {
+                            PlanExecutionFailure::Operation(failure) => refused(failure),
+                            PlanExecutionFailure::Storage {
+                                statement_label,
+                                source,
+                            } => {
+                                let failure = AtomicOpFailure::SqlError {
+                                    statement_label,
+                                    message: source.to_string(),
+                                };
+                                PreparedAtomicError::Refused {
+                                    failure: (failure.clone(), Some(failure)),
+                                    message: "entity restore refused in writer transaction".into(),
+                                }
+                            }
+                        })?;
+                    Ok(((), Vec::new()))
+                })
+            });
+        match run_prepared_atomic_unit(self.sql().as_ref(), op)
             .await
-            .map_err(RuntimeError::Storage)
+            .map_err(RuntimeError::Storage)?
+        {
+            PreparedAtomicOutcome::Committed { value, post_commit } => {
+                Ok(PreparedAtomicOutcome::Committed { value, post_commit })
+            }
+            PreparedAtomicOutcome::RolledBack((failure, storage_failure)) => {
+                if let Some(storage_failure) = storage_failure {
+                    tracing::warn!(failed_op_index = 0, failure = ?storage_failure,
+                        "atomic unit rolled back");
+                }
+                Ok(PreparedAtomicOutcome::RolledBack(failure))
+            }
+        }
     }
 
     pub(crate) fn project_entity_restore(entity: &mut Entity, now: i64) -> RuntimeResult<()> {
