@@ -1079,6 +1079,7 @@ impl KhiveRuntime {
             );
         }
         let plan = UpdatePlan {
+            note_finalization: None,
             target_id: id,
             statements,
             post_commit: PostCommitEffect::None,

@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::atomic_message::{
-    prepare_atomic_notes, AtomicNoteOptions, AtomicNoteSpec, PreparedAtomicNotes,
+    prepare_atomic_notes, prepare_atomic_notes_admitted, AtomicNoteOptions, AtomicNoteSpec,
+    PreparedAtomicNotes,
 };
 use crate::atomic_plan::{AffectedRowGuard, PlanStatement};
 use crate::atomic_runner::AtomicOpPlan;
@@ -102,6 +103,10 @@ pub(crate) async fn prepare_note_create_classified(
             return Err(NoteCreatePrepareError::MissingAnnotation(*target));
         }
     }
+    // A6 compares the exact derived properties before preparation. Keyed
+    // admission needs a separately specified retry representation; preserve
+    // its existing equality and reservation-only behavior here.
+    let keyed = options.key.is_some();
     let claim_last = match publication {
         KeyPublication::AtInsert => None,
         KeyPublication::AfterDependents => Some(
@@ -114,13 +119,23 @@ pub(crate) async fn prepare_note_create_classified(
                 .to_owned(),
         ),
     };
-    let mut prepared = prepare_atomic_notes(runtime, vec![spec], options).await?;
+    let mut prepared = if keyed {
+        prepare_atomic_notes(runtime, vec![spec], options).await?
+    } else {
+        prepare_atomic_notes_admitted(
+            runtime,
+            vec![spec],
+            options,
+            crate::secret_gate_finalizer::note_admission::NoteEntryPoint::Create,
+        )
+        .await?
+    };
     let note = &prepared.notes[0];
-    crate::secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())?;
     let AtomicOpPlan::AddNote(plan) = &mut prepared.plans[0] else {
         return Err(RuntimeError::Internal("expected prepared note creation".into()).into());
     };
     if claim_last.is_some() {
+        crate::secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())?;
         plan.statements[0].statement =
             khive_db::stores::note::note_insert_if_absent_statement(note);
     }

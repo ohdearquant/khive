@@ -70,7 +70,7 @@ pub(crate) const FINALIZER_ENTRY_POINTS: &[FinalizerEntryPoint] = &[
         mutation: "create",
         substrate: Substrate::Note,
         origins: &["runtime", "code.ingest"],
-        wired: false,
+        wired: true,
     },
     FinalizerEntryPoint {
         id: "note.update",
@@ -78,7 +78,7 @@ pub(crate) const FINALIZER_ENTRY_POINTS: &[FinalizerEntryPoint] = &[
         mutation: "update",
         substrate: Substrate::Note,
         origins: &["runtime", "code.ingest"],
-        wired: false,
+        wired: true,
     },
     FinalizerEntryPoint {
         id: "note.atomic_message",
@@ -86,7 +86,7 @@ pub(crate) const FINALIZER_ENTRY_POINTS: &[FinalizerEntryPoint] = &[
         mutation: "atomic message",
         substrate: Substrate::Note,
         origins: &["runtime"],
-        wired: false,
+        wired: true,
     },
 ];
 
@@ -197,6 +197,19 @@ pub(crate) enum Acceptance {
 #[allow(dead_code)]
 pub(crate) const ROUTE_INVENTORY: &[RouteInventoryEntry] = &[
     RouteInventoryEntry {
+        id: "runtime.finalized.note.create",
+        site: "khive-runtime/src/secret_gate_finalizer/note_direct.rs::KhiveRuntime::try_commit_manifest_note_candidate",
+        expected_writes: 1,
+        target: Substrate::Note,
+        write_class: WriteClass::WholeObject,
+        kind_policy: KindPolicy::SpecializedWriter,
+        reservation: Reservation::NamedCheck { function: "admit", file: "khive-runtime/src/secret_gate_finalizer/note_admission.rs" },
+        transaction: TransactionOwner::RunAtomicUnit,
+        stamp: StampCapability::AdmissionCapable,
+        family: Some("note.create"),
+        acceptance: Acceptance::Test { path: "khive-runtime/src/secret_gate_finalizer/note_route_tests.rs::direct_note_create_commits_and_duplicate_identity_refuses" },
+    },
+    RouteInventoryEntry {
         id: "runtime.finalized.entity",
         site: "khive-runtime/src/secret_gate_finalizer/entity_transaction.rs::PreparedEntityExemption::into_plan",
         expected_writes: 2,
@@ -276,29 +289,29 @@ pub(crate) const ROUTE_INVENTORY: &[RouteInventoryEntry] = &[
     },
     RouteInventoryEntry {
         id: "runtime.atomic.note.update",
-        site: "khive-runtime/src/note_write.rs::KhiveRuntime::materialize_versioned_note_update",
+        site: "khive-runtime/src/note_write.rs::KhiveRuntime::materialize_note_update_with_admission",
         expected_writes: 1,
         target: Substrate::Note,
         write_class: WriteClass::WholeObject,
         kind_policy: KindPolicy::UpdateAgainstSnapshot,
         reservation: Reservation::NamedCheck { function: "check_reserved_carry_forward", file: "khive-runtime/src/secret_gate.rs" },
         transaction: TransactionOwner::RunAtomicUnit,
-        stamp: StampCapability::ReservationOnly,
+        stamp: StampCapability::AdmissionCapable,
         family: Some("note.update"),
-        acceptance: Acceptance::Missing,
+        acceptance: Acceptance::Test { path: "khive-runtime/src/secret_gate_finalizer/note_route_tests.rs::declared_note_constructors_persist_stamp_and_one_exact_audit" },
     },
     RouteInventoryEntry {
         id: "runtime.atomic.message",
-        site: "khive-runtime/src/atomic_message.rs::prepare_atomic_note_requests",
+        site: "khive-runtime/src/atomic_message.rs::prepare_atomic_note_requests_with_admission",
         expected_writes: 2,
         target: Substrate::Note,
         write_class: WriteClass::WholeObject,
         kind_policy: KindPolicy::SpecializedWriter,
         reservation: Reservation::NamedCheck { function: "reject_reserved_secret_gate_property", file: "khive-runtime/src/secret_gate.rs" },
         transaction: TransactionOwner::RunAtomicUnit,
-        stamp: StampCapability::ReservationOnly,
+        stamp: StampCapability::AdmissionCapable,
         family: Some("note.atomic_message"),
-        acceptance: Acceptance::Missing,
+        acceptance: Acceptance::Test { path: "khive-runtime/src/secret_gate_finalizer/note_route_tests.rs::declared_note_constructors_persist_stamp_and_one_exact_audit" },
     },
     RouteInventoryEntry {
         id: "gtd.transition.statement",
@@ -619,11 +632,11 @@ pub(crate) const ROUTE_INVENTORY: &[RouteInventoryEntry] = &[
         target: Substrate::Note,
         write_class: WriteClass::WholeObject,
         kind_policy: KindPolicy::SpecializedWriter,
-        reservation: Reservation::NamedCheck { function: "reject_reserved_secret_gate_property", file: "khive-runtime/src/secret_gate.rs" },
+        reservation: Reservation::NamedCheck { function: "prepare_atomic_notes_admitted", file: "khive-runtime/src/atomic_message.rs" },
         transaction: TransactionOwner::RunAtomicUnit,
-        stamp: StampCapability::ReservationOnly,
+        stamp: StampCapability::AdmissionCapable,
         family: Some("note.atomic_message"),
-        acceptance: Acceptance::Missing,
+        acceptance: Acceptance::Test { path: "khive-runtime/src/secret_gate_finalizer/note_route_tests.rs::keyed_message_finalization_preserves_claim_replay_and_whole_unit_rollback" },
     },
     RouteInventoryEntry {
         id: "runtime.note_create",
@@ -941,7 +954,7 @@ pub(crate) const ROUTE_INVENTORY: &[RouteInventoryEntry] = &[
 
 /// Existing routes without a real-path acceptance test are explicit debt.
 #[allow(dead_code)]
-pub(crate) const PINNED_MISSING_ACCEPTANCE: usize = 8;
+pub(crate) const PINNED_MISSING_ACCEPTANCE: usize = 5;
 
 #[cfg(test)]
 mod tests {

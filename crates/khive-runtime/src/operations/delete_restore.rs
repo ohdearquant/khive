@@ -325,6 +325,7 @@ impl KhiveRuntime {
             });
         }
         let plan = UpdatePlan {
+            note_finalization: None,
             graph_effects: Vec::new(),
             target_id: id,
             statements,
@@ -377,6 +378,7 @@ impl KhiveRuntime {
         };
         let updated_at = Utc::now();
         let plan = AtomicOpPlan::Update(Box::new(UpdatePlan {
+            note_finalization: None,
             graph_effects: Vec::new(),
             target_id: id,
             statements: vec![PlanStatement {

@@ -309,7 +309,8 @@ pub use runtime::{
 pub use secret_gate::SecretMatch;
 pub use secret_gate_finalizer::{
     EntityCandidateAdmission, EntityCandidateContext, EntityCandidateMutation,
-    EntityCandidateOrigin, EntityCandidatePrepared, EntityFinalizationPlan,
+    EntityCandidateOrigin, EntityCandidatePrepared, EntityFinalizationPlan, NoteCandidateAdmission,
+    NoteCandidateContext, NoteCandidateMutation, NoteCandidateOrigin, NoteCandidatePrepared,
 };
 pub use telemetry_config::{
     TelemetryCarrier, TelemetryChannelConfig, TelemetryConfig, TelemetryFailurePosture,

@@ -58,7 +58,7 @@ pub(crate) fn install(namespace: &str, snapshot: Arc<ManifestSnapshot>) -> Manif
     }
 }
 
-pub(super) fn snapshot(namespace: &str) -> Arc<ManifestSnapshot> {
+pub(crate) fn snapshot(namespace: &str) -> Arc<ManifestSnapshot> {
     FIXTURES
         .lock()
         .unwrap()

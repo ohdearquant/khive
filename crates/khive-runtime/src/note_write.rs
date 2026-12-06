@@ -1049,12 +1049,37 @@ impl KhiveRuntime {
     pub(crate) fn materialize_versioned_note_update(
         token: &NamespaceToken,
         snapshot: khive_storage::Note,
-        mut note: khive_storage::Note,
+        note: khive_storage::Note,
         text_changed: bool,
         changed: bool,
         options: NoteWriteOptions,
         metadata_only: bool,
         now: i64,
+    ) -> RuntimeResult<(khive_storage::Note, crate::atomic_plan::UpdatePlan)> {
+        Self::materialize_note_update_with_admission(
+            token,
+            snapshot,
+            note,
+            text_changed,
+            changed,
+            options,
+            metadata_only,
+            now,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn materialize_note_update_with_admission(
+        token: &NamespaceToken,
+        snapshot: khive_storage::Note,
+        mut note: khive_storage::Note,
+        text_changed: bool,
+        mut changed: bool,
+        options: NoteWriteOptions,
+        metadata_only: bool,
+        now: i64,
+        admission: Option<crate::secret_gate_finalizer::note_admission::NoteAdmissionContext>,
     ) -> RuntimeResult<(khive_storage::Note, crate::atomic_plan::UpdatePlan)> {
         use crate::atomic_plan::{AffectedRowGuard, PlanStatement, PostCommitEffect, UpdatePlan};
         let expected_updated_at = snapshot.updated_at;
@@ -1071,6 +1096,21 @@ impl KhiveRuntime {
                         snapshot.properties.as_ref(),
                     ),
         )?;
+        let note_finalization = if let Some(admission) = admission {
+            let (admitted, finalizer) = admission.admit(token, note)?;
+            changed |= finalizer.is_some();
+            note = admitted;
+            if finalizer.is_some() && note.updated_at <= expected_updated_at {
+                note.updated_at = now.max(expected_updated_at.checked_add(1).ok_or_else(|| {
+                    RuntimeError::InvalidInput("note timestamp exhausted".into())
+                })?);
+            }
+            finalizer
+                .map(|prepared| prepared.into_finalization())
+                .transpose()?
+        } else {
+            None
+        };
         // ADR-172 Amendment 5: the no-op answer is for unfenced updates only.
         // A write that names `expected_version` is asking for exactly one
         // accepted write at that version, and the version it mints is the only
@@ -1092,6 +1132,7 @@ impl KhiveRuntime {
                 label: Some("note-noop-assertion".into()),
             };
             let plan = UpdatePlan {
+                note_finalization,
                 graph_effects: Vec::new(),
                 target_id: note.id,
                 statements: vec![PlanStatement {
@@ -1217,6 +1258,7 @@ impl KhiveRuntime {
                 PostCommitEffect::None
             };
         let plan = UpdatePlan {
+            note_finalization,
             graph_effects: Vec::new(),
             target_id: note.id,
             statements,

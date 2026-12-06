@@ -1876,6 +1876,7 @@ impl KhiveRuntime {
             });
         }
         let plan = AtomicOpPlan::Update(Box::new(UpdatePlan {
+            note_finalization: None,
             graph_effects: Vec::new(),
             target_id: id,
             statements,

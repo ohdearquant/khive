@@ -7,7 +7,7 @@ use khive_storage::{Note, SqlStatement, SqlValue};
 use khive_types::{Details, KhiveError};
 use uuid::Uuid;
 
-use crate::atomic_message::{prepare_atomic_notes, AtomicNoteOptions, AtomicNoteSpec};
+use crate::atomic_message::{prepare_atomic_notes_admitted, AtomicNoteOptions, AtomicNoteSpec};
 use crate::atomic_plan::{AffectedRowGuard, PlanStatement};
 use crate::atomic_runner::{run_atomic_unit, AtomicOpFailure, AtomicOpPlan, AtomicRunOutcome};
 use crate::{KhiveRuntime, RuntimeError, RuntimeResult};
@@ -87,11 +87,14 @@ pub async fn create_keyed_message_pair_with_extra_statements(
             "a keyed message write requires distinct IDs in one actor namespace".into(),
         ));
     }
-    let mut prepared = prepare_atomic_notes(runtime, specs, AtomicNoteOptions::default()).await?;
+    let mut prepared = prepare_atomic_notes_admitted(
+        runtime,
+        specs,
+        AtomicNoteOptions::default(),
+        crate::secret_gate_finalizer::note_admission::NoteEntryPoint::AtomicMessage,
+    )
+    .await?;
     crate::atomic_message::append_note_attachments(&mut prepared, attachments)?;
-    for note in &prepared.notes {
-        crate::secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())?;
-    }
     let outbound_id = prepared.notes[0].id;
     for (plan, note) in prepared.plans.iter_mut().zip(&prepared.notes) {
         let AtomicOpPlan::AddNote(plan) = plan else {
