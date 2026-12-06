@@ -98,6 +98,11 @@ mod entity_curation;
 pub use entity_curation::{UnitCheck, UnitCheckDecision};
 mod entity_pending_index;
 pub use entity_pending_index::{EntityIndexFailure, EntityIndexReport, EntityUpdateReport};
+mod entity_index_recovery;
+pub use entity_index_recovery::{
+    EntityIndexAuthorityDecision, EntityIndexMaintenanceAuthority, EntityIndexRecoveryLimits,
+    EntityIndexRecoveryReport, EntityIndexStoreIdentity,
+};
 mod merge_edges;
 
 use merge_edges::{

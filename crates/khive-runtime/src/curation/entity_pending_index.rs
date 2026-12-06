@@ -13,7 +13,8 @@ use crate::{KhiveRuntime, NamespaceToken, PostCommitDegradation, RuntimeError, R
 
 #[cfg(test)]
 tokio::task_local! {
-    static UNKNOWN_AFTER_PUBLISH: bool;
+    pub(super) static UNKNOWN_AFTER_PUBLISH: bool;
+    pub(super) static BEFORE_RECOVERY_PUBLICATION: std::sync::Arc<(tokio::sync::Semaphore, tokio::sync::Semaphore)>;
 }
 
 /// One required index whose publication was not established by this update.
@@ -95,12 +96,19 @@ impl EntityUpdateReport {
     }
 }
 
-fn unsettled(error: &RuntimeError) -> bool {
+pub(super) fn unsettled(error: &RuntimeError) -> bool {
     error
         .writer_task_failure_context()
         .is_some_and(|context| context.request_state == WriterTaskRequestState::SideEffectsUnknown)
         || matches!(error.refusal_source(), RuntimeError::Storage(error)
         if error.sqlite_write_failure().is_some_and(|failure| failure.settlement_unknown))
+}
+
+pub(super) enum PendingIndexMutation {
+    Applied,
+    Superseded,
+    Oversized,
+    Blocked(super::entity_index_recovery::EntityIndexAuthorityDecision),
 }
 
 impl KhiveRuntime {
@@ -112,12 +120,92 @@ impl KhiveRuntime {
         target: &PendingIndexTargetKind,
         statements: Vec<SqlStatement>,
     ) -> RuntimeResult<bool> {
+        self.publish_pending_entity_target_inner(observed, target, statements, None, None)
+            .await
+            .map(|result| matches!(result, PendingIndexMutation::Applied))
+    }
+
+    pub(super) async fn publish_pending_entity_target_bounded(
+        &self,
+        observed: &PendingEntityIndex,
+        target: &PendingIndexTargetKind,
+        statements: Vec<SqlStatement>,
+        max_bytes: usize,
+        authorized_namespace: khive_types::Namespace,
+    ) -> RuntimeResult<PendingIndexMutation> {
+        #[cfg(test)]
+        if let Ok(pause) = BEFORE_RECOVERY_PUBLICATION.try_with(std::sync::Arc::clone) {
+            pause.0.add_permits(1);
+            pause
+                .1
+                .acquire()
+                .await
+                .expect("recovery publication pause")
+                .forget();
+        }
+        self.publish_pending_entity_target_inner(
+            observed,
+            target,
+            statements,
+            Some(max_bytes),
+            Some(authorized_namespace),
+        )
+        .await
+    }
+
+    async fn publish_pending_entity_target_inner(
+        &self,
+        observed: &PendingEntityIndex,
+        target: &PendingIndexTargetKind,
+        statements: Vec<SqlStatement>,
+        max_bytes: Option<usize>,
+        authorized_namespace: Option<khive_types::Namespace>,
+    ) -> RuntimeResult<PendingIndexMutation> {
         let observed = observed.clone();
         let target = target.clone();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
-                let Some(current) = pending_index::read(writer, observed.entity_id).await? else {
-                    return Ok(Box::new(false) as Box<dyn Any + Send>);
+                if let Some(authorized_namespace) = authorized_namespace {
+                    // The Gate check already completed outside the transaction.
+                    // This writer only revalidates the named namespace and live
+                    // revision; it must never run a Gate while holding SQL state.
+                    let Some(live) = pending_index::read_live(writer, observed.entity_id).await?
+                    else {
+                        return Ok(
+                            Box::new(PendingIndexMutation::Superseded) as Box<dyn Any + Send>
+                        );
+                    };
+                    if live.inactive
+                        || live.namespace != authorized_namespace.as_str()
+                        || live.namespace != observed.namespace
+                        || live.source_version != observed.source_version
+                    {
+                        return Ok(
+                            Box::new(PendingIndexMutation::Superseded) as Box<dyn Any + Send>
+                        );
+                    }
+                }
+
+                let current = if let Some(max_bytes) = max_bytes {
+                    match pending_index::read_observed(writer, &observed, max_bytes).await? {
+                        pending_index::PendingIndexRead::Current(current) => current,
+                        pending_index::PendingIndexRead::Superseded => {
+                            return Ok(
+                                Box::new(PendingIndexMutation::Superseded) as Box<dyn Any + Send>
+                            )
+                        }
+                        pending_index::PendingIndexRead::Oversized { .. } => {
+                            return Ok(
+                                Box::new(PendingIndexMutation::Oversized) as Box<dyn Any + Send>
+                            )
+                        }
+                    }
+                } else if let Some(current) =
+                    pending_index::read(writer, observed.entity_id).await?
+                {
+                    current
+                } else {
+                    return Ok(Box::new(PendingIndexMutation::Superseded) as Box<dyn Any + Send>);
                 };
                 if current.generation != observed.generation
                     || current.namespace != observed.namespace
@@ -127,7 +215,7 @@ impl KhiveRuntime {
                     })
                     || !pending_index::live_matches(writer, &current).await?
                 {
-                    return Ok(Box::new(false) as Box<dyn Any + Send>);
+                    return Ok(Box::new(PendingIndexMutation::Superseded) as Box<dyn Any + Send>);
                 }
                 for statement in statements {
                     writer.execute(statement).await?;
@@ -140,7 +228,7 @@ impl KhiveRuntime {
                         "pending index consumption guard failed".into(),
                     ));
                 }
-                Ok(Box::new(true) as Box<dyn Any + Send>)
+                Ok(Box::new(PendingIndexMutation::Applied) as Box<dyn Any + Send>)
             })
         });
         let outcome = self.sql().atomic_unit(op).await?;
@@ -154,7 +242,7 @@ impl KhiveRuntime {
             )));
         }
         outcome
-            .downcast::<bool>()
+            .downcast::<PendingIndexMutation>()
             .map(|result| *result)
             .map_err(|_| RuntimeError::Internal("invalid pending index publication outcome".into()))
     }
@@ -193,9 +281,32 @@ impl KhiveRuntime {
             .map_err(|_| RuntimeError::Internal("invalid pending index failure outcome".into()))
     }
 
-    async fn prepare_pending_entity_target(
+    pub(super) async fn prepare_pending_entity_target(
         &self,
         token: &NamespaceToken,
+        entity: &Entity,
+        target: &PendingIndexTargetKind,
+        snapshot: &[(String, usize)],
+        report: &mut EmbeddingTruncationReport,
+    ) -> Result<Vec<SqlStatement>, (&'static str, RuntimeError)> {
+        self.prepare_pending_entity_target_inner(Some(token), entity, target, snapshot, report)
+            .await
+    }
+
+    pub(super) async fn prepare_recovery_entity_target(
+        &self,
+        entity: &Entity,
+        target: &PendingIndexTargetKind,
+        snapshot: &[(String, usize)],
+        report: &mut EmbeddingTruncationReport,
+    ) -> Result<Vec<SqlStatement>, (&'static str, RuntimeError)> {
+        self.prepare_pending_entity_target_inner(None, entity, target, snapshot, report)
+            .await
+    }
+
+    async fn prepare_pending_entity_target_inner(
+        &self,
+        token: Option<&NamespaceToken>,
         entity: &Entity,
         target: &PendingIndexTargetKind,
         snapshot: &[(String, usize)],
@@ -210,7 +321,9 @@ impl KhiveRuntime {
                         RuntimeError::Internal("injected FTS failure".into()),
                     ));
                 }
-                self.text(token).map_err(|error| ("fts_prepare", error))?;
+                if let Some(token) = token {
+                    self.text(token).map_err(|error| ("fts_prepare", error))?;
+                }
                 let doc = super::entity_fts_document(entity);
                 Ok(khive_db::stores::text::delete_document_statements(
                     "fts_entities",
@@ -248,14 +361,27 @@ impl KhiveRuntime {
                         RuntimeError::InvalidInput("pending model dimensions changed".into()),
                     ));
                 }
-                let outcome = self
-                    .embed_document_with_model_outcome_for_token(
-                        token,
-                        model,
-                        &super::entity_fts_document(entity).body,
-                    )
-                    .await
-                    .map_err(|error| ("embedding", error))?;
+                let body = super::entity_fts_document(entity).body;
+                let outcome = match token {
+                    Some(token) => {
+                        self.embed_document_with_model_outcome_for_token(token, model, &body)
+                            .await
+                    }
+                    None => {
+                        self.embed_document_with_cached_model_outcome(model, &body)
+                            .await
+                    }
+                }
+                .map_err(|error| {
+                    let stage = if token.is_none()
+                        && matches!(error.refusal_source(), RuntimeError::Unconfigured(_))
+                    {
+                        "blocked_model_unresolved"
+                    } else {
+                        "embedding"
+                    };
+                    (stage, error)
+                })?;
                 report.observe(&outcome);
                 if outcome.vector.len() != *captured_dimensions
                     || crate::atomic_message::non_finite_index(&outcome.vector).is_some()
@@ -277,8 +403,10 @@ impl KhiveRuntime {
                         RuntimeError::InvalidInput("pending model dimensions changed".into()),
                     ));
                 }
-                self.vectors_for_model(token, model)
-                    .map_err(|error| ("vector_prepare", error))?;
+                if let Some(token) = token {
+                    self.vectors_for_model(token, model)
+                        .map_err(|error| ("vector_prepare", error))?;
+                }
                 let table = format!("vec_{}", crate::config::sanitize_key(model));
                 Ok(Self::entity_vector_insert_statements(
                     &table,
