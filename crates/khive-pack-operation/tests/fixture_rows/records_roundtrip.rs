@@ -173,9 +173,12 @@ async fn a_changed_fact_digest_refuses_the_whole_roundtrip_import() {
         .expect_err("changed payload must not retain its old digest");
     let projected = runtime_error_value(error, DomainDisposition::NotCommitted);
     assert!(
-        projected["kind"] == "record_integrity" || projected["code"] == "record_integrity",
+        projected["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("record_integrity:")),
         "{projected}"
     );
+    assert_eq!(projected["domain_disposition"], "not_committed");
     assert_eq!(
         records(&b, &case.row).await,
         empty,
