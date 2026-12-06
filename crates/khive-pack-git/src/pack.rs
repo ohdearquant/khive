@@ -143,6 +143,7 @@ impl PackRuntime for GitPack {
             "git.gates" => self.handle_gates(token, registry, params).await,
             "git.status" => self.handle_status(token, registry, params).await,
             "git.log" => self.handle_log(token, registry, params).await,
+            "git.is_ancestor" => self.handle_is_ancestor(token, registry, params).await,
             _ => Err(RuntimeError::InvalidInput(format!(
                 "git pack does not handle verb {verb:?}"
             ))),

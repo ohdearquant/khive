@@ -58,6 +58,8 @@ pub mod graph_lint;
 /// Canonical physical store sets for cooperative maintenance metadata.
 #[cfg(unix)]
 pub mod maintenance;
+/// Caller-executed bounded reads for the supersede census.
+pub mod memory_census;
 /// Schema migration system (versioned migrations).
 pub mod migrations;
 /// What a live store's schema says about `namespace` (ADR-189).
@@ -173,3 +175,6 @@ mod reader_lease_tests;
 
 #[cfg(test)]
 mod raw_sql_reader_admission_tests;
+
+#[cfg(test)]
+mod memory_census_query_tests;

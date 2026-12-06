@@ -100,6 +100,7 @@ const KNOWN_ADMISSION_UNSAFE_VERBS: &[&str] = &[
     "git.checkout",
     "git.diff",
     "git.gates",
+    "git.is_ancestor",
     "git.issue",
     "git.issue_list",
     "git.log",
@@ -741,11 +742,12 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         }
     }
     static TOOL_HANDLERS: [HandlerDef; 2] = [handler("tool.check"), handler("tool.describe")];
-    static GIT_HANDLERS: [HandlerDef; 9] = [
+    static GIT_HANDLERS: [HandlerDef; 10] = [
         handler("git.receipts"),
         handler("git.gates"),
         handler("git.status"),
         handler("git.log"),
+        handler("git.is_ancestor"),
         handler("git.pr_state"),
         handler("git.pr_list"),
         handler("git.issue"),
@@ -775,6 +777,7 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         "git.gates",
         "git.status",
         "git.log",
+        "git.is_ancestor",
         "git.pr_state",
         "git.pr_list",
         "git.issue",
@@ -3980,7 +3983,7 @@ fn dispatch_verb_handlers(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (index, (verb, _quote_start, arrow_end)) in arms.iter().enumerate() {
         let next_arm_start = arms.get(index + 1).map(|arm| arm.1).unwrap_or(bytes.len());
-        let window_end = next_arm_start.min(arrow_end + 400).min(bytes.len());
+        let window_end = text.floor_char_boundary(next_arm_start.min(arrow_end + 400));
         if window_end <= *arrow_end {
             continue;
         }
@@ -3989,6 +3992,20 @@ fn dispatch_verb_handlers(text: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[test]
+fn dispatch_census_keeps_handlers_before_a_partial_utf8_character() {
+    let handler = " self.handle_probe(),";
+    let padding = " ".repeat(399 - handler.len());
+    let source = format!("\"probe\" =>{handler}{padding}\u{2500}\n\"list\" => self.handle_list(),");
+    assert_eq!(
+        dispatch_verb_handlers(&source),
+        [
+            ("probe".to_owned(), "handle_probe".to_owned()),
+            ("list".to_owned(), "handle_list".to_owned()),
+        ],
+    );
 }
 
 #[derive(Debug)]
