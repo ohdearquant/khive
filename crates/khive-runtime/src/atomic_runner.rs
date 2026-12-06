@@ -510,6 +510,19 @@ pub(crate) async fn apply_plan_preserving_storage(
             return Err(AtomicOpFailure::NoteConflict(conflict).into());
         }
         if let Some(target) = &guard.supersede_target {
+            // Creation-only target validation cannot override the current keyed
+            // holder's replay/conflict answer. This is the same transaction and
+            // comparison used when the guarded INSERT finds that holder.
+            if guard.create_key.is_some() {
+                if let Some(conflict) = guard.classify_refusal(writer).await.map_err(|error| {
+                    PlanExecutionFailure::Storage {
+                        statement_label: Some("note-write-guard".into()),
+                        source: error,
+                    }
+                })? {
+                    return Err(AtomicOpFailure::NoteConflict(conflict).into());
+                }
+            }
             if let Some(message) =
                 target
                     .refusal(writer)

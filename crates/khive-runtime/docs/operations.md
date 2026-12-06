@@ -10,16 +10,16 @@ The in-source comments carry only short pointers here.
 `operations.rs` retains shared types, endpoint matching and base rules, note creation and search,
 and note restoration. Its other concerns live in private children:
 
-| Module under `operations/` | Responsibility |
-| --- | --- |
-| `read_helpers.rs` | Search result types, UUID prefix helpers, previews and embedding-task collection |
-| `record_ops.rs` | Record reads, counts, event listing and note-plan preparation |
-| `identity_reads.rs` | UUID prefix and substrate resolution |
-| `graph_rules.rs` | Endpoint validation, relation rules and edge metadata |
-| `link_ops.rs` | Single and batch links and edge construction |
-| `traversal.rs` | Neighbors, traversal and graph-result enrichment |
-| `delete_restore.rs` | Atomic hard deletion, entity/edge restoration and record deletion |
-| `edge_query.rs` | Graph queries and edge reads, updates and deletion |
+| Module under `operations/` | Responsibility                                                                   |
+| -------------------------- | -------------------------------------------------------------------------------- |
+| `read_helpers.rs`          | Search result types, UUID prefix helpers, previews and embedding-task collection |
+| `record_ops.rs`            | Record reads, counts, event listing and note-plan preparation                    |
+| `identity_reads.rs`        | UUID prefix and substrate resolution                                             |
+| `graph_rules.rs`           | Endpoint validation, relation rules and edge metadata                            |
+| `link_ops.rs`              | Single and batch links and edge construction                                     |
+| `traversal.rs`             | Neighbors, traversal and graph-result enrichment                                 |
+| `delete_restore.rs`        | Atomic hard deletion, entity/edge restoration and record deletion                |
+| `edge_query.rs`            | Graph queries and edge reads, updates and deletion                               |
 
 Entity create and claim live in `operations/entity_create.rs`; bulk entity preparation lives in
 `operations/entity_bulk.rs`. `operations/entity_indexes.rs` prepares required indexes and
@@ -55,6 +55,27 @@ candidate, a committed admitted candidate, or conditional-write contention. It a
 manifest installation, caller stamp or audit-verb override. Source ingest keeps its bounded CAS
 rebase; finding ingest keeps its legacy upsert for clean candidates and uses insert-if-absent
 for admitted candidates. Notes, atomic prepare and administrative curation remain reservation-only.
+
+## Memory creation references
+
+`create_note` and its embedding, decay, report and visibility variants validate a
+non-null memory `properties.supersedes` through the same target guard as note
+updates. The target must be a complete UUID naming a live memory in the carrier's
+namespace, shared `local`, or a namespace the caller owns. An unreadable target
+and an absent target have the same refusal. Other note kinds retain ordinary
+property handling.
+
+The direct creation path checks the target inside the row-and-sequence writer
+transaction. Its existing policy checks and later indexing, annotation and
+compensation behavior remain intact. Options-based creation, atomic note sets and
+prepared AddNote plans use the same guard inside their existing transaction.
+Keyed creation checks the current holder before creation-only target validation.
+A refusal rolls back the entire unit, including any earlier note in that unit.
+
+The legacy conditional `try_create_note` primitive retains its existing database
+insert-or-ignore, external-ID deduplication and attachment transaction. It is a
+separate entry and does not acquire this creation guard. Merge behavior is
+unchanged.
 
 ## Fault-injection arm migration
 
