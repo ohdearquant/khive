@@ -53,8 +53,8 @@ fn existing_settlement_and_sanitized_plan_failures_are_unchanged() {
 
 #[test]
 fn queue_refusal_changes_only_the_observed_wire_disposition() {
-    // Owner receipt 32080d5d, harness.log line 222. The verb is in the
-    // outer VerbFailure envelope; both stream calls share this error shape.
+    // The verb is in the outer VerbFailure envelope, and both stream calls
+    // share this error shape.
     let observed = serde_json::json!({
         "capability": null,
         "code": "writer_queue_saturated",
