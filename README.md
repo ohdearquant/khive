@@ -173,7 +173,7 @@ records what's connected, in which direction, and why.
 ┌──────────────────────────────────────────────────────────────┐
 │  khive-pack-kg:        KG vocabulary + 31 public verbs        │
 │  khive-pack-gtd:       task lifecycle (9 verbs)               │
-│  khive-pack-memory:    salience + decay recall (6 verbs)      │
+│  khive-pack-memory:    salience + decay recall (7 verbs)      │
 │  khive-pack-brain:     Bayesian profiles (17 verbs)           │
 │  khive-pack-comm:      threaded messaging (20 verbs)          │
 │  khive-pack-schedule:  reminders + scheduled ops (4 verbs)    │
