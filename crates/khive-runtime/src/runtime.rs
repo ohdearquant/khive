@@ -40,6 +40,7 @@ mod embedder_init;
 mod engine_binding;
 mod events_disk_policy;
 mod serving_policy;
+mod shared_embedders;
 
 #[cfg(all(test, target_os = "macos"))]
 const IN_PROCESS_TEST_NOFILE_LIMIT: libc::rlim_t = 4096;
@@ -331,6 +332,8 @@ fn same_diagnostic_database(a: &OpenedDiagnosticBackend, b: &OpenedDiagnosticBac
 /// for each storage capability, plus a lazily-loaded embedder.
 #[derive(Clone)]
 pub struct KhiveRuntime {
+    pub(crate) neighbor_cursor_domain: uuid::Uuid,
+    core_neighbor_cursor_domain: Option<uuid::Uuid>,
     pub(crate) visibility_receipts: Arc<crate::visibility_receipts::ReceiptCapability>,
     pub(crate) visibility_cutover: Arc<crate::visibility_receipts::ReceiptCutover>,
     core_visibility_cutover: Arc<crate::visibility_receipts::ReceiptCutover>,
@@ -633,6 +636,7 @@ impl KhiveRuntime {
             false,
             background,
             gql_match_tuple_limit,
+            None,
         ))
     }
 
@@ -723,6 +727,7 @@ impl KhiveRuntime {
             false,
             background,
             gql_match_tuple_limit,
+            None,
         ))
     }
 
@@ -760,7 +765,7 @@ impl KhiveRuntime {
         backend: Arc<StorageBackend>,
         config: RuntimeConfig,
     ) -> RuntimeResult<Self> {
-        Self::try_from_backend_with_background(backend, config, None)
+        Self::try_from_backend_with_background(backend, config, None, None)
     }
 
     /// Assemble a backend in the main runtime's existing admission domain.
@@ -785,13 +790,14 @@ impl KhiveRuntime {
         config: RuntimeConfig,
         background: crate::resource_admission::BackgroundRoot,
     ) -> RuntimeResult<Self> {
-        Self::try_from_backend_with_background(backend, config, Some(background))
+        Self::try_from_backend_with_background(backend, config, Some(background), None)
     }
 
     fn try_from_backend_with_background(
         backend: Arc<StorageBackend>,
         mut config: RuntimeConfig,
         background: Option<crate::resource_admission::BackgroundRoot>,
+        shared_embedders: Option<&Self>,
     ) -> RuntimeResult<Self> {
         let limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
@@ -804,6 +810,9 @@ impl KhiveRuntime {
             ));
         }
         config.prepare_engines()?;
+        if let Some(source) = shared_embedders {
+            Self::check_shared_embedding_config(&config, source)?;
+        }
         let models = configured_builtin_models(&config)?;
         validate_configured_embedding_indexes(&backend, &models)?;
         if !backend.is_read_only() {
@@ -825,6 +834,7 @@ impl KhiveRuntime {
             false,
             background,
             gql_match_tuple_limit,
+            shared_embedders,
         ))
     }
 
@@ -863,6 +873,7 @@ impl KhiveRuntime {
             true,
             background,
             gql_match_tuple_limit,
+            None,
         ))
     }
 
@@ -897,12 +908,22 @@ impl KhiveRuntime {
         cutover_validated: bool,
         background: crate::resource_admission::BackgroundRoot,
         gql_match_tuple_limit: Option<i64>,
+        shared_embedders: Option<&Self>,
     ) -> Self {
         if config.backend_id.as_str() == BackendId::MAIN {
             backend.pool().main_pool_generation();
         }
         let ann_fresh_tail_enabled = crate::config::ann_fresh_tail_enabled_from_env();
-        let (registry, default_embedder_name) = build_embedder_registry(&config, models);
+        let (embedder_registry, default_embedder_name) = match shared_embedders {
+            Some(source) => (
+                source.embedder_registry.clone(),
+                source.default_embedder_name.clone(),
+            ),
+            None => {
+                let (registry, name) = build_embedder_registry(&config, models);
+                (Arc::new(std::sync::RwLock::new(registry)), name)
+            }
+        };
         let runtime_db_path = backend.pool().canonical_path().map(PathBuf::from);
         let code_map_registry = Arc::new(crate::CodeMapRegistry::load_for_runtime(
             &config,
@@ -916,6 +937,8 @@ impl KhiveRuntime {
             cutover_validated,
         ));
         Self {
+            neighbor_cursor_domain: uuid::Uuid::new_v4(),
+            core_neighbor_cursor_domain: None,
             visibility_receipts,
             core_visibility_cutover: visibility_cutover.clone(),
             visibility_cutover,
@@ -937,7 +960,7 @@ impl KhiveRuntime {
             late_diagnostic_backends: Arc::new(Mutex::new(Vec::new())),
             ann_fresh_tail_enabled,
             gql_match_tuple_limit,
-            embedder_registry: Arc::new(std::sync::RwLock::new(registry)),
+            embedder_registry,
             default_embedder_name,
             core_embedders: None,
             edge_rules: Arc::new(RwLock::new(Vec::new())),
@@ -973,6 +996,13 @@ impl KhiveRuntime {
             "with_core_backend must not be called on the main runtime"
         );
         core.pool().main_pool_generation();
+        if !self
+            .core_backend
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &core))
+        {
+            self.core_neighbor_cursor_domain = Some(uuid::Uuid::new_v4());
+        }
         if !self
             .core_config_lock_ledger
             .as_ref()
@@ -1112,6 +1142,10 @@ impl KhiveRuntime {
                     ),
                 };
                 KhiveRuntime {
+                    neighbor_cursor_domain: self
+                        .core_neighbor_cursor_domain
+                        .expect("core binding has a cursor domain"),
+                    core_neighbor_cursor_domain: None,
                     visibility_receipts: self.visibility_receipts.clone(),
                     visibility_cutover: self.core_visibility_cutover.clone(),
                     core_visibility_cutover: self.core_visibility_cutover.clone(),
@@ -1485,6 +1519,16 @@ impl KhiveRuntime {
         ))
     }
 
+    /// Acquire the same policy-enforcing note store without running cold schema
+    /// initialization or legacy sequence repair on an async worker. Readiness is
+    /// complete before this returns, including for callers that next use SQL.
+    /// The synchronous [`Self::notes`] accessor retains its eager behavior.
+    pub async fn notes_async(&self, token: &NamespaceToken) -> RuntimeResult<Arc<dyn NoteStore>> {
+        Ok(crate::note_store_guard::PolicyEnforcingNoteStore::wrap(
+            self.raw_notes_async(token).await?,
+        ))
+    }
+
     /// Get the unwrapped, policy-free NoteStore scoped to the token's namespace.
     ///
     /// Bypasses `note_store_guard::PolicyEnforcingNoteStore`. Callers
@@ -1498,6 +1542,19 @@ impl KhiveRuntime {
         Ok(self
             .backend
             .notes_for_namespace(token.namespace().as_str())?)
+    }
+
+    pub(crate) async fn raw_notes_async(
+        &self,
+        token: &NamespaceToken,
+    ) -> RuntimeResult<Arc<dyn NoteStore>> {
+        // Every note read awaits this accessor. Keep its initialization future on
+        // the heap so callers' futures stay small enough for default thread stacks.
+        Ok(Box::pin(
+            self.backend
+                .notes_for_namespace_async(token.namespace().as_str()),
+        )
+        .await?)
     }
 
     /// Return the role-keyed attachment substrate on the canonical main backend.

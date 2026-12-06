@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::counts::{fetch_event_counts_window, fold_event_counts_window_exhaustive};
-use super::grouping::EventCountsAccumulator;
+use super::grouping::{EventCountGroupBy, EventCountsAccumulator};
 
 const CALLER: &str = "lambda:reader";
 const SINCE: i64 = 1_000_000;
@@ -52,6 +52,77 @@ async fn seed(runtime: &KhiveRuntime, event: Event) -> Uuid {
         .await
         .unwrap();
     id
+}
+
+#[tokio::test]
+async fn verb_error_class_groups_failed_audit_rows_in_the_authorized_window() {
+    let runtime = fixture();
+    let token = runtime
+        .authorize_with_visibility(Namespace::local(), runtime.visible_namespaces().to_vec())
+        .unwrap();
+    for (index, (verb, outcome, class)) in [
+        ("search", EventOutcome::Error, Some("storage")),
+        ("search", EventOutcome::Denied, Some("policy_refusal")),
+        ("get", EventOutcome::Error, Some("storage")),
+        ("get", EventOutcome::Error, Some("future_class")),
+        ("get", EventOutcome::Denied, None),
+        ("update", EventOutcome::Success, Some("storage")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut event = audit(outcome, json!({"error_class": class}), SINCE + index as i64);
+        event.verb = verb.into();
+        seed(&runtime, event).await;
+    }
+    let mut non_audit = audit(
+        EventOutcome::Error,
+        json!({"error_class": "internal"}),
+        SINCE + 7,
+    );
+    non_audit.kind = EventKind::SearchExecuted;
+    seed(&runtime, non_audit).await;
+
+    let mut params = json!({
+        "since": crate::micros_to_iso(SINCE),
+        "until": crate::micros_to_iso(SINCE + 8),
+        "group_by": ["verb", "error_class"]
+    });
+    for exhaustive in [false, true] {
+        params["exhaustive"] = json!(exhaustive);
+        let reply = runtime
+            .read_event_counts(&token, params.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply["truncated"], false);
+        assert_eq!(
+            reply["counts_by_verb_and_error_class"],
+            json!({
+                "search": {"storage": 1, "policy_refusal": 1},
+                "get": {"storage": 1, "unclassified": 2}
+            })
+        );
+        assert_eq!(
+            reply["counts_by_error_class"],
+            json!({"storage": 2, "policy_refusal": 1})
+        );
+        assert_eq!(reply["unclassified_error_count"], 2);
+        assert!(reply
+            .get("counts_by_verb_and_error_class_page_scoped")
+            .is_none());
+    }
+
+    for invalid in [
+        json!(["error_class", "verb"]),
+        json!(["verb", "error_class", "error_class"]),
+        json!(["verb", "unknown"]),
+    ] {
+        params["group_by"] = invalid;
+        assert!(matches!(
+            runtime.read_event_counts(&token, params.clone()).await,
+            Err(crate::RuntimeError::InvalidInput(_))
+        ));
+    }
 }
 
 // Reproduce a live-window shortfall: admission observes one more audit row than
@@ -126,7 +197,7 @@ async fn bounded_and_exhaustive_shortfalls_use_only_page_scoped_error_keys() {
         .await
         .unwrap();
     assert_eq!((items.len(), total, truncated), (1, 3, true));
-    let mut counts = EventCountsAccumulator::new(None, None);
+    let mut counts = EventCountsAccumulator::new(None, Some(EventCountGroupBy::VerbErrorClass));
     for event in &items {
         counts.observe(event);
     }
@@ -137,6 +208,11 @@ async fn bounded_and_exhaustive_shortfalls_use_only_page_scoped_error_keys() {
         json!({"storage": 1})
     );
     assert_eq!(bounded["unclassified_error_count_page_scoped"], 0);
+    assert_eq!(
+        bounded["counts_by_verb_and_error_class_page_scoped"],
+        json!({"test.audit": {"storage": 1}})
+    );
+    assert!(bounded.get("counts_by_verb_and_error_class").is_none());
     assert!(bounded.get("counts_by_error_class").is_none());
     assert!(bounded.get("unclassified_error_count").is_none());
 
@@ -144,7 +220,7 @@ async fn bounded_and_exhaustive_shortfalls_use_only_page_scoped_error_keys() {
         inner: store.clone(),
         queries: AtomicUsize::new(0),
     };
-    let mut counts = EventCountsAccumulator::new(None, None);
+    let mut counts = EventCountsAccumulator::new(None, Some(EventCountGroupBy::VerbErrorClass));
     let result = fold_event_counts_window_exhaustive(&stale, &filter, 2, 10, &mut counts)
         .await
         .unwrap();
@@ -160,6 +236,11 @@ async fn bounded_and_exhaustive_shortfalls_use_only_page_scoped_error_keys() {
         json!({"storage": 1})
     );
     assert_eq!(folded["unclassified_error_count_page_scoped"], 1);
+    assert_eq!(
+        folded["counts_by_verb_and_error_class_page_scoped"],
+        json!({"test.audit": {"storage": 1, "unclassified": 1}})
+    );
+    assert!(folded.get("counts_by_verb_and_error_class").is_none());
     assert!(folded.get("counts_by_error_class").is_none());
     assert!(folded.get("unclassified_error_count").is_none());
 }

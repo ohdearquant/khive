@@ -7112,6 +7112,10 @@ async fn scheduled_replay_does_not_inherit_owned_namespaces() {
     assert_eq!(replay["results"][0]["ok"], true, "{replay}");
     let entry = &replay["results"][0]["result"]["entries"][0];
     assert_eq!(entry["outcome"], "refused");
+    // Without the owned namespace the replay cannot read the archived row, so
+    // it is reported as unresolved and its namespace is not disclosed.
+    assert_eq!(entry["reason"]["code"], "old-unresolved");
+    assert!(entry["old_namespace"].is_null(), "{entry}");
     assert_eq!(replay["results"][0]["result"]["counts"]["planned"], 0);
     assert_eq!(replay["results"][0]["result"]["counts"]["refused"], 1);
 }

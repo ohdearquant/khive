@@ -21,7 +21,8 @@ impl KhiveRuntime {
             .map(str::to_owned)
             .collect();
         Ok(self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_notes_filtered_count_free(
                 token.namespace().as_str(),
                 &filter,
@@ -42,7 +43,7 @@ impl KhiveRuntime {
         limit: u32,
     ) -> RuntimeResult<(Vec<Note>, Option<Uuid>)> {
         filter = filter.with_default_note_status(NoteStatusSelector::Active);
-        let store = self.notes(token)?;
+        let store = self.notes_async(token).await?;
         let after = match after {
             None => None,
             Some(id) => {

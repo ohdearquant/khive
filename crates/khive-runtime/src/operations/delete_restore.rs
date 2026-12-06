@@ -475,7 +475,7 @@ impl KhiveRuntime {
         id: Uuid,
         hard: bool,
     ) -> RuntimeResult<(bool, Vec<PostCommitDegradation>)> {
-        let note_store = self.notes(token)?;
+        let note_store = self.notes_async(token).await?;
         let note = if hard {
             match note_store.get_note_including_deleted(id).await? {
                 Some(n) => n,
@@ -610,7 +610,7 @@ impl KhiveRuntime {
         token: &NamespaceToken,
         id: Uuid,
     ) -> RuntimeResult<()> {
-        let note_store = self.notes(token)?;
+        let note_store = self.notes_async(token).await?;
         let Some(note) = note_store.get_note_including_deleted(id).await? else {
             return Ok(());
         };

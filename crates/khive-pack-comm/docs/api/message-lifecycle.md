@@ -1017,8 +1017,10 @@ is a JSON boolean derived from the completed original-ownership outcome. A
 failed registration cannot be reported as retained. When it is `false` the receipt also carries
 `quarantine_original_not_retained_reason` with the record's own stored reason
 (for example `retention-limit`, `original-unavailable`, `original-store-failed`,
-`quarantine-write-failed`, `blob-sweep-active` or `owner-mismatch`). Historical
-`secondary-backend` reasons remain readable. These outcomes feed the existing
+`quarantine-write-failed`, `blob-sweep-active` or `owner-mismatch`). A secondary
+runtime without a canonical BlobStore still writes `secondary-backend`; its record
+text says the original was not stored and that the external ID identifies it at
+the source. Historical `secondary-backend` reasons remain readable. These outcomes feed the existing
 `originals_not_retained` heartbeat total and `comm.health` reason; no second counter
 or interim upload gate is introduced. A
 non-quarantine message carries neither key, and a deduplicated acknowledgement

@@ -1,4 +1,8 @@
+use super::*;
 use crate::topics::{CommTopicView, TopicBindings, TopicRoute, SENDER_ACTOR_METADATA};
+
+#[path = "topic_race_tests.rs"]
+mod race_tests;
 
 /// A comm topic's title and its current participants.
 type CommTopic = (String, Vec<String>);
@@ -79,7 +83,12 @@ impl TopicBindings for MemoryBindings {
         }
         let mut rows = self.rows.lock().unwrap();
         if let Some(winner) = self.race_winner.lock().unwrap().take() {
-            rows.push((chat_id, topic_slug.to_string(), winner, "agent:racer".into()));
+            rows.push((
+                chat_id,
+                topic_slug.to_string(),
+                winner,
+                "agent:racer".into(),
+            ));
         }
         if let Some(row) = rows
             .iter()
@@ -115,7 +124,8 @@ impl TopicBindings for MemoryBindings {
 }
 
 /// Records every send with its thread and creates topics while it has a thread
-/// to hand out; with none it refuses as a bot without the topic right is refused.
+/// to hand out; with none left it refuses the call, as Telegram refuses a bot
+/// that lacks the right to manage topics.
 struct TopicConnector {
     sent: StdMutex<Vec<(i64, Option<i64>, String)>>,
     created: StdMutex<Vec<(i64, String)>>,
@@ -194,6 +204,30 @@ fn topic_note(to: &str, from_actor: Option<&str>) -> ChannelEnvelope {
 }
 
 #[tokio::test]
+async fn a_connector_without_topic_support_refuses_without_binding_or_sending() {
+    let connector = Arc::new(MockConnector::new(Vec::new()));
+    let bindings = Arc::new(MemoryBindings::default());
+    let channel = TelegramChannel::with_connector(make_config(), Box::new(connector.clone()))
+        .with_topic_bindings(bindings.clone());
+
+    let error = channel
+        .send(topic_note(
+            "telegram:maintainer/build-log",
+            Some("agent:build"),
+        ))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        ChannelError::PermanentTransport(ref message)
+            if message == "createForumTopic is not supported by this connector"
+    ));
+    assert!(bindings.rows().is_empty());
+    assert!(connector.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn first_topic_send_creates_and_binds_one_topic_and_the_next_send_reuses_it() {
     let connector = std::sync::Arc::new(TopicConnector::creating_from(Some(41)));
     let bindings = std::sync::Arc::new(MemoryBindings::default().with_topic(
@@ -205,7 +239,10 @@ async fn first_topic_send_creates_and_binds_one_topic_and_the_next_send_reuses_i
 
     for _ in 0..2 {
         channel
-            .send(topic_note("telegram:maintainer/build-log", Some("agent:build")))
+            .send(topic_note(
+                "telegram:maintainer/build-log",
+                Some("agent:build"),
+            ))
             .await
             .unwrap();
     }
@@ -235,7 +272,10 @@ async fn only_a_participant_of_the_comm_topic_causes_the_binding() {
     let channel = topic_channel(&connector, &bindings);
 
     let refused = channel
-        .send(topic_note("telegram:maintainer/build-log", Some("agent:other")))
+        .send(topic_note(
+            "telegram:maintainer/build-log",
+            Some("agent:other"),
+        ))
         .await
         .unwrap_err();
     match refused {
@@ -314,7 +354,10 @@ async fn refused_topic_creation_fails_the_note_permanently_and_sends_nothing() {
     let channel = topic_channel(&connector, &bindings);
 
     let error = channel
-        .send(topic_note("telegram:maintainer/build-log", Some("agent:build")))
+        .send(topic_note(
+            "telegram:maintainer/build-log",
+            Some("agent:build"),
+        ))
         .await
         .expect_err("a refused creation fails the delivery");
 
@@ -340,7 +383,10 @@ async fn a_topic_whose_binding_failed_is_bound_on_the_retry_and_not_created_agai
     let channel = topic_channel(&connector, &bindings);
 
     let error = channel
-        .send(topic_note("telegram:maintainer/build-log", Some("agent:build")))
+        .send(topic_note(
+            "telegram:maintainer/build-log",
+            Some("agent:build"),
+        ))
         .await
         .expect_err("the binding store did not answer");
     assert_eq!(
@@ -351,7 +397,10 @@ async fn a_topic_whose_binding_failed_is_bound_on_the_retry_and_not_created_agai
     assert!(bindings.rows().is_empty());
 
     channel
-        .send(topic_note("telegram:maintainer/build-log", Some("agent:build")))
+        .send(topic_note(
+            "telegram:maintainer/build-log",
+            Some("agent:build"),
+        ))
         .await
         .unwrap();
 
@@ -374,7 +423,10 @@ async fn a_send_that_loses_the_binding_race_goes_to_the_recorded_thread() {
     let channel = topic_channel(&connector, &bindings);
 
     channel
-        .send(topic_note("telegram:maintainer/build-log", Some("agent:build")))
+        .send(topic_note(
+            "telegram:maintainer/build-log",
+            Some("agent:build"),
+        ))
         .await
         .unwrap();
 
@@ -439,7 +491,10 @@ async fn topic_send_without_a_binding_store_stays_pending() {
     let channel = TelegramChannel::with_connector(make_config(), Box::new(connector.clone()));
 
     let error = channel
-        .send(topic_note("telegram:maintainer/build-log", Some("agent:build")))
+        .send(topic_note(
+            "telegram:maintainer/build-log",
+            Some("agent:build"),
+        ))
         .await
         .expect_err("no binding store");
 
@@ -468,7 +523,10 @@ async fn an_unbound_topic_send_without_a_sender_actor_is_refused() {
             .send(topic_note("telegram:maintainer/build-log", actor))
             .await
             .expect_err("no actor to bind the topic to");
-        assert!(matches!(error, ChannelError::InvalidEnvelope(_)), "{error:?}");
+        assert!(
+            matches!(error, ChannelError::InvalidEnvelope(_)),
+            "{error:?}"
+        );
     }
     assert!(connector.created().is_empty());
     assert!(connector.sent().is_empty());
