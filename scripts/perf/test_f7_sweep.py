@@ -424,6 +424,16 @@ class OverloadHarness(FakeHarness):
             }
         if self.alter:
             self.alter(arrival)
+        if "--writer-capture-arrivals" in argv:
+            start = arrival["request_id_prefix"] << arrival["request_id_sequence_bits"]
+            arrival["writer_capture"] = {"request_id_min": start,
+                                         "request_id_max_exclusive": start + len(arrival["records"])}
+            sink_path = path.parent / "sink" / "writer_timeouts.1.ndjson"
+            rows = [json.loads(line) for line in sink_path.read_text().splitlines()]
+            for row in rows:
+                if row["kind"] == "startup":
+                    row.update({"capture_" + key: value for key, value in arrival["writer_capture"].items()})
+            sink_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         path.write_text(json.dumps(report))
         return result
 
@@ -454,6 +464,9 @@ class OverloadTests(unittest.TestCase):
         self.assertEqual((flag("--write-routing"), flag("--write-queue-capacity"),
                           flag("--write-admission-deadline-ms")), ("strict", "8", "100"))
         self.assertNotIn("--burst-size", argv)
+        self.assertIn("--writer-capture-arrivals", argv)
+        self.assertTrue(all("--writer-capture-arrivals" not in
+                            sweep.harness_argv(run, pathlib.Path("/x/ordinary"), args(), python="py") for run in old))
         self.assertNotIn("--write-routing", sweep.harness_argv(old[0], pathlib.Path("/x/aa"), args(), python="py"))
 
     def test_overload_parameters_are_complete_finite_and_above_supplied_ceiling(self):
@@ -632,6 +645,92 @@ class OverloadTests(unittest.TestCase):
                                         emit=lambda _: None)
         self.assertEqual(rc, 2)
         self.assertEqual(summary["runs"][0]["verdict"], "BROKEN")
+
+    def test_every_overload_sink_segment_must_confirm_its_measured_cohort(self):
+        plan = sweep.plan_runs([100], aa=False, paired_workers=50, paired_rounds=0, overload=OVERLOAD)[1:]
+        for field in ("capture_request_id_min", "capture_request_id_max_exclusive"):
+            for change in ("missing", "mismatch", "later_segment"):
+                def spawn(argv, stdout=None, stderr=None):
+                    result = OverloadHarness()(argv, stdout, stderr)
+                    sink = pathlib.Path(argv[argv.index("--report") + 1]).parent / "sink" / "writer_timeouts.1.ndjson"
+                    rows = [json.loads(line) for line in sink.read_text().splitlines()]
+                    if change == "missing":
+                        rows[0].pop(field)
+                    elif change == "mismatch":
+                        rows[0][field] += 1
+                    else:
+                        rows.append(dict(STARTUP))
+                    sink.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    return result
+
+                with self.subTest(field=field, change=change), tempfile.TemporaryDirectory() as tmp:
+                    summary, rc = sweep.execute(plan, pathlib.Path(tmp), args(), spawn=spawn, emit=lambda _: None)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(summary["runs"][0]["verdict"], "BROKEN")
+                    self.assertIn("did not confirm", summary["runs"][0]["reason"])
+
+    def test_capture_requires_exact_dense_integer_arrival_ids_not_just_declared_bounds(self):
+        records = [{"sequence": sequence, "request_id": (PREFIX << BITS) + sequence} for sequence in range(2)]
+        arrival = {"request_id_prefix": PREFIX, "request_id_sequence_bits": BITS, "records": records,
+                   "writer_capture": {"request_id_min": PREFIX << BITS,
+                                      "request_id_max_exclusive": (PREFIX << BITS) + 2}}
+        mutations = [lambda a: a.update(records={}), lambda a: a["records"].__setitem__(0, None),
+                     lambda a: a["records"][0].pop("request_id"),
+                     lambda a: a["records"][0].update(sequence=False),
+                     lambda a: a["records"][1].update(sequence=0),
+                     lambda a: a["records"][1].update(sequence=2),
+                     lambda a: a["records"][0].update(request_id=str(PREFIX << BITS)),
+                     lambda a: a["records"][0].update(request_id=True),
+                     lambda a: a["records"][1].update(request_id=PREFIX << BITS),
+                     lambda a: a["records"][1].update(request_id=(PREFIX << BITS) + 2)]
+        for index, mutate in enumerate(mutations):
+            changed = json.loads(json.dumps(arrival))
+            mutate(changed)
+            with self.subTest(index=index), self.assertRaises(war.ReportError):
+                sweep.verify_capture_scope(changed, {})
+
+    def test_any_measured_attempt_or_saturation_drop_prevents_a_pass_even_below_loss_limit(self):
+        plan = sweep.plan_runs([100], aa=False, paired_workers=50, paired_rounds=0, overload=OVERLOAD)[1:]
+        for kind in ("writer_attempt", "queue_saturation"):
+            for late in (False, True):
+                def spawn(argv, stdout=None, stderr=None):
+                    result = OverloadHarness()(argv, stdout, stderr)
+                    report_path = pathlib.Path(argv[argv.index("--report") + 1])
+                    harness_report = json.loads(report_path.read_text())
+                    for arrival in harness_report["arrival"]["records"]:
+                        if arrival["state"] == "failed":
+                            arrival["error_code"] = "writer_queue_saturated"
+                    report_path.write_text(json.dumps(harness_report))
+                    sink = report_path.parent / "sink" / "writer_timeouts.1.ndjson"
+                    rows = [json.loads(line) for line in sink.read_text().splitlines()]
+                    for row in rows:
+                        if row["kind"] == "writer_attempt":
+                            row.update(admission_timeout_micros=100_000,
+                                       admission_wait_micros=100_001 if late and row["attempt_seq"] == 1 else 10)
+                    # Many attempts may share one arrival ID. Keep the exact loss below 1%, while every
+                    # arrival still has visible timing, so only the lost producer row prevents completeness.
+                    template = rows[1]
+                    rows.extend({**template, "attempt_seq": sequence} for sequence in range(5, 201))
+                    rows.extend({"kind": "queue_saturation", "request_id": (PREFIX << BITS) | sequence,
+                                 "admission_wait_micros": 100_000, "admission_timeout_micros": 100_000}
+                                for sequence in (1, 3))
+                    rows.append({"kind": "sink_error_summary", "error": "sink drops since last summary: 1",
+                                 "dropped_by_kind": {kind: 1}})
+                    sink.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    return result
+
+                with self.subTest(kind=kind, late=late), tempfile.TemporaryDirectory() as tmp:
+                    summary, rc = sweep.execute(plan, pathlib.Path(tmp), args(), spawn=spawn, emit=lambda _: None)
+                    self.assertEqual(rc, 1)
+                    run = summary["runs"][0]
+                    self.assertLess(run["point"]["loss"]["loss_upper"], 0.01)
+                    self.assertEqual(run["verdict"], "FAIL" if late else "INCOMPLETE")
+                    report = run["overload"]
+                    self.assertEqual(report["load_acceptance"], "PASS")
+                    self.assertEqual(report["admission_deadline_acceptance"], "FAIL" if late else "UNVERIFIED")
+                    self.assertTrue(report["admission_timing"]["sink_incomplete"])
+                    self.assertEqual(report["admission_timing"]["missing_request_ids"], [])
+                    self.assertIsNotNone(report["admission_evidence_gap"])
 
 
 if __name__ == "__main__":

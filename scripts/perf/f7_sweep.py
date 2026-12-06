@@ -24,6 +24,8 @@ The run order is fixed before the first run and written to plan.json in the outp
      harness-refused arrivals do not prove that offered load reached the daemon. Queue-capacity admission is not
      total request latency: missing admission evidence stays
      UNVERIFIED even when all requests drained and typed store refusals were observed.
+     Only this arm scopes attempt/saturation capture to its preallocated request-ID range. Setup and read-back
+     keep their ordinary calls but do not consume that telemetry budget. Every sink startup must confirm the range.
 
 Each run gets its own directory under --out with the harness report (harness.json), the harness log and the sink
 directory the daemon wrote (sink/), which is kept. Every attempt-log run prints the attempts expected, rows written,
@@ -103,7 +105,7 @@ def harness_argv(run, run_dir, args, python=sys.executable):
     if run.get("burst_size"):
         argv += ["--burst-size", str(run["burst_size"]), "--burst-every", repr(args.burst_every)]
     if run.get("role") == "overload":
-        argv += ["--write-routing", "strict", "--write-queue-capacity", str(run["queue_capacity"]),
+        argv += ["--writer-capture-arrivals", "--write-routing", "strict", "--write-queue-capacity", str(run["queue_capacity"]),
                  "--write-admission-deadline-ms", str(run["deadline_ms"])]
     return argv
 
@@ -191,6 +193,34 @@ def overload_report(run, arrival, timing=None):
             "classes": details, "totals": totals}
 
 
+def verify_capture_scope(arrival, sink):
+    """Require producer confirmation before interpreting an overload's scoped evidence."""
+    prefix = arrival.get("request_id_prefix")
+    records = arrival.get("records")
+    if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+        raise war.ReportError("overload capture needs an ordered list of arrival records")
+    count = len(records)
+    if (type(prefix) is not int or not 0 < prefix < (1 << 32)
+            or arrival.get("request_id_sequence_bits") != 20 or not 0 < count <= (1 << 20)):
+        raise war.ReportError("overload capture needs a valid 32-bit prefix and bounded 20-bit arrival sequence")
+    start = prefix << 20
+    if any(type(row.get("sequence")) is not int or row["sequence"] != sequence
+           or type(row.get("request_id")) is not int or row["request_id"] != start + sequence
+           for sequence, row in enumerate(records)):
+        raise war.ReportError("overload capture records must carry the exact dense sequence and request-ID cohort")
+    expected = {"request_id_min": start, "request_id_max_exclusive": start + count}
+    capture = arrival.get("writer_capture")
+    if not isinstance(capture, dict) or any(type(capture.get(k)) is not int or capture[k] != v
+                                            for k, v in expected.items()):
+        raise war.ReportError("overload capture range does not match its planned arrivals")
+    for name, lines in sink.items():
+        for segment in war.parse_sink_lines(lines):
+            startup = segment["startup"] or {}
+            if any(type(startup.get("capture_" + k)) is not int or startup["capture_" + k] != v
+                   for k, v in expected.items()):
+                raise war.ReportError(f"overload sink {name} did not confirm the requested capture range")
+
+
 def read_sink(sink_dir):
     files = sorted(pathlib.Path(sink_dir).glob("writer_timeouts.*.ndjson"))
     return {f.name: f.read_text().splitlines() for f in files}
@@ -236,6 +266,8 @@ def read_run(run, run_dir, *, loss_limit, util_limit, queue_p99_limit_micros, ha
                               f"smoke_result={harness.get('smoke_result')} for a reason other than a drain timeout "
                               f"alone (errors={harness.get('smoke_errors')})")
     sink = read_sink(run_dir / "sink")
+    if run.get("role") == "overload":
+        verify_capture_scope(arrival, sink)
     if not run["attempt_log"]:
         rows = attempt_rows(sink)
         if rows:

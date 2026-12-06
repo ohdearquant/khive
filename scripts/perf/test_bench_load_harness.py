@@ -462,6 +462,7 @@ class OpenLoopLifecycleTests(unittest.TestCase):
             self.assertIs(kwargs["schedule"], schedule)
             self.assertIs(kwargs["pick_op"](), harness._op_read_receipt)
             self.assertEqual(kwargs["tenant_routes"], {})
+            self.assertEqual(kwargs["request_id_prefix"], 0xABC)
             self.assertEqual(sends, list(range(300)))
             self.assertEqual(clock(), 450.0)  # 75 waves, beyond the old single 10s budget.
             for proc, row in workers:
@@ -482,7 +483,7 @@ class OpenLoopLifecycleTests(unittest.TestCase):
         ):
             results, report = harness._run_open_workers(
                 "fake", jobs, {}, "warn", "/fake", registry, 1, 500.0, 10.0,
-                daemon_pid=321, menu=menu, schedule=schedule, readback=True,
+                daemon_pid=321, menu=menu, schedule=schedule, readback=True, request_id_prefix=0xABC,
             )
         executor.assert_called_once_with(max_workers=300)
         self.assertEqual(handshake.call_count, 300)
@@ -1145,6 +1146,7 @@ class AuditSuccessRowsLoadPreflightTests(unittest.TestCase):
             if arrival_rate is not None:
                 self.assertEqual(kwargs["daemon_pid"], 321)
             worker_envs.append(dict(args[2] if arrival_rate else args[3]))
+            self.worker_options = kwargs
             raise RuntimeError("worker boundary")
         argv = ["bench_load_harness.py", "--mode", "bench", "--workers", "1",
                 "--tenants", "1", "--ops-per-worker", "1"]
@@ -1155,7 +1157,9 @@ class AuditSuccessRowsLoadPreflightTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(contextlib.redirect_stdout(output))
             stack.enter_context(patch.dict(harness.os.environ, {"KHIVE_AUDIT_SUCCESS_ROWS": "reduced",
-                                                                "KHIVE_WRITER_ATTEMPT_LOG": "1"}))
+                                                                "KHIVE_WRITER_ATTEMPT_LOG": "1",
+                                                                harness.CAPTURE_MIN_ENV: "123",
+                                                                harness.CAPTURE_MAX_ENV: "456"}))
             patches = [patch.object(harness.sys, "argv", argv),
                        patch.object(harness, "_resolve_binary", return_value="fixture-binary"),
                        patch.object(harness.tempfile, "mkdtemp", return_value="/fixture"),
@@ -1181,6 +1185,7 @@ class AuditSuccessRowsLoadPreflightTests(unittest.TestCase):
         process.wait.assert_called_once()
         mocks[11].assert_called_once()
         self.assertIn("reduced mode refused" if refuse else "worker boundary", output.getvalue())
+        self.bootstrap_calls = mocks[8].call_args_list
         return events, mocks[6].call_args.kwargs["env"], worker_envs
 
     def test_preflight_precedes_oracle_and_worker_fanout(self):
@@ -1214,6 +1219,52 @@ class AuditSuccessRowsLoadPreflightTests(unittest.TestCase):
             _, on_env, worker_envs = self.run_to_worker_boundary(10, extra_argv=["--sink-dir", sink, "--writer-attempt-log"])
             self.assertEqual(on_env["KHIVE_WRITER_ATTEMPT_LOG"], "1")
             self.assertEqual(worker_envs[0]["KHIVE_WRITER_ATTEMPT_LOG"], "1")
+
+    def test_capture_is_absent_by_default_and_inherited_bounds_never_leak(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(harness.random, "SystemRandom", side_effect=AssertionError("scope is disabled")):
+            for rate, logging in ((None, False), (10, False), (10, True)):
+                options = ["--sink-dir", tmp] + (["--writer-attempt-log"] if logging else [])
+                with self.subTest(rate=rate, logging=logging):
+                    _, bootstrap, workers = self.run_to_worker_boundary(rate, extra_argv=options)
+                    for env in (bootstrap, *workers):
+                        self.assertNotIn(harness.CAPTURE_MIN_ENV, env)
+                        self.assertNotIn(harness.CAPTURE_MAX_ENV, env)
+                    self.assertNotIn("request_id_prefix", self.worker_options)
+
+    def test_capture_range_reaches_bootstrap_and_measured_workers_without_marking_setup(self):
+        generator = Mock()
+        generator.randrange.return_value = 0xABC
+        rng_state = harness.random.getstate()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(harness.random, "SystemRandom", return_value=generator) as factory:
+            _, bootstrap, workers = self.run_to_worker_boundary(10, extra_argv=[
+                "--sink-dir", tmp, "--writer-attempt-log", "--writer-capture-arrivals", "--ops-per-worker", "7",
+            ])
+        factory.assert_called_once_with()
+        generator.randrange.assert_called_once_with(1, 1 << 32)
+        self.assertEqual(harness.random.getstate(), rng_state)
+        for env in (bootstrap, *workers):
+            self.assertEqual(env[harness.CAPTURE_MIN_ENV], str(0xABC << 20))
+            self.assertEqual(env[harness.CAPTURE_MAX_ENV], str((0xABC << 20) + 7))
+        self.assertEqual(self.worker_options["request_id_prefix"], 0xABC)
+        self.assertTrue(self.bootstrap_calls)
+        self.assertTrue(all("request_id" not in call.kwargs for call in self.bootstrap_calls))
+
+    def test_capture_requires_logging_open_loop_and_a_nonempty_bounded_plan_before_startup(self):
+        base = ["bench_load_harness.py", "--workers", "1", "--tenants", "1", "--writer-capture-arrivals",
+                "--sink-dir", "/unused"]
+        invalid = [[], ["--writer-attempt-log"], ["--arrival-rate", "10"],
+                   ["--writer-attempt-log", "--arrival-rate", "10", "--ops-per-worker", "0"],
+                   ["--writer-attempt-log", "--arrival-rate", "10", "--ops-per-worker", str((1 << 20) + 1)]]
+        for extra in invalid:
+            with self.subTest(extra=extra), patch.object(harness.sys, "argv", base + extra), \
+                    patch.object(harness, "_resolve_binary") as resolve, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                try:
+                    harness.main()
+                finally:
+                    resolve.assert_not_called()
 
     def test_the_sweep_reads_the_drain_timeout_error_the_harness_writes(self):
         from scripts.perf import f7_sweep

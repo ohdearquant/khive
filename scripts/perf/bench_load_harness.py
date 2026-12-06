@@ -311,6 +311,8 @@ SINK_SETTLE_S = 2 * SINK_HEARTBEAT_MS / 1000 + 1.0
 
 # The daemon reads these names in crates/khive-db/src/timeout_sink.rs; a test compares them with that file.
 ATTEMPT_LOG_ENV = "KHIVE_WRITER_ATTEMPT_LOG"
+CAPTURE_MIN_ENV = "KHIVE_WRITER_CAPTURE_REQUEST_ID_MIN"
+CAPTURE_MAX_ENV = "KHIVE_WRITER_CAPTURE_REQUEST_ID_MAX_EXCLUSIVE"
 SINK_DIR_ENV = "KHIVE_WRITER_TIMEOUT_SINK_DIR"
 SINK_HEARTBEAT_ENV = "KHIVE_WRITER_TIMEOUT_SINK_HEARTBEAT_MS"
 
@@ -973,7 +975,7 @@ def _verify_open_loop_acks(workers, pool, arrival, timeout, control):
 
 def _run_open_workers(binary, jobs, base_env, log_level, tmpdir, proc_registry,
                       operations, rate, worker_timeout, *, daemon_pid, menu=_OP_MENU, schedule=None,
-                      readback=False, readback_control=False):
+                      readback=False, readback_control=False, request_id_prefix=None):
     plan = plan_arrivals(menu, operations)
     planned = Counter(_OP_NAMES[fn] for fn in plan)
     receipt_pools = {tenant: deque() for tenant, _ in jobs}
@@ -1011,7 +1013,8 @@ def _run_open_workers(binary, jobs, base_env, log_level, tmpdir, proc_registry,
         # Arrival routing still receives the original tenant-major worker list.
         workers = [prepared[job] for job in jobs]
         arrival = _drive_open_loop(workers, pool, rate, operations, worker_timeout,
-                                   request_id_prefix=new_request_id_prefix(),
+                                   request_id_prefix=(new_request_id_prefix() if request_id_prefix is None
+                                                      else request_id_prefix),
                                    pick_op=iter(plan).__next__, menu=menu, schedule=schedule,
                                    **({"tenant_routes": tenant_routes} if readback else {}))
         if arrival["counts"]["outstanding"]:
@@ -1116,6 +1119,9 @@ def main() -> int:
     ap.add_argument("--writer-attempt-log", action="store_true",
                     help="set KHIVE_WRITER_ATTEMPT_LOG=1 on the daemon: one writer_attempt row per writer attempt; needs "
                          "--sink-dir. Without it the variable is removed from the spawned environment")
+    ap.add_argument("--writer-capture-arrivals", action="store_true",
+                    help="scope attempt/saturation telemetry to this open-loop arrival cohort, excluding setup "
+                         "and read-back; needs --writer-attempt-log and 1..1048576 planned arrivals")
     ap.add_argument("--write-routing", choices=["strict"],
                     help="require every logical write to use the scratch daemon's writer queue")
     ap.add_argument("--write-queue-capacity", type=int)
@@ -1150,6 +1156,12 @@ def main() -> int:
         ap.error("--burst-size needs --arrival-rate and a positive --burst-every")
     if args.writer_attempt_log and not args.sink_dir:
         ap.error("--writer-attempt-log needs --sink-dir, so the attempt rows land where the report reads them")
+    if args.writer_capture_arrivals and (
+        not args.writer_attempt_log or args.arrival_rate is None
+        or not 0 < args.workers * args.ops_per_worker <= (1 << REQUEST_ID_SEQUENCE_BITS)
+    ):
+        ap.error("--writer-capture-arrivals needs --writer-attempt-log, open-loop mode "
+                 "and 1..1048576 planned arrivals")
     admission = (args.write_routing, args.write_queue_capacity, args.write_admission_deadline_ms)
     if any(value is not None for value in admission) and (
         None in admission or args.arrival_rate is None or args.write_queue_capacity <= 0
@@ -1173,6 +1185,13 @@ def main() -> int:
         )
         return 2
     workers_per_tenant = args.workers // args.tenants
+
+    # Choose before the first process starts, without consuming the operation menu's RNG.
+    capture_prefix = new_request_id_prefix(random.SystemRandom()) if args.writer_capture_arrivals else None
+    capture_range = None if capture_prefix is None else {
+        "request_id_min": capture_prefix << REQUEST_ID_SEQUENCE_BITS,
+        "request_id_max_exclusive": (capture_prefix << REQUEST_ID_SEQUENCE_BITS) + args.workers * args.ops_per_worker,
+    }
 
     binary = _resolve_binary(args.mode)
     print(f"Using {args.mode}-embedder binary: {binary}", flush=True)
@@ -1218,12 +1237,17 @@ def main() -> int:
         base_env["KHIVE_WRITE_ADMISSION_DEADLINE_MS"] = str(args.write_admission_deadline_ms)
     base_env.pop("KHIVE_NO_DAEMON", None)
     base_env.pop(ATTEMPT_LOG_ENV, None)
+    base_env.pop(CAPTURE_MIN_ENV, None)
+    base_env.pop(CAPTURE_MAX_ENV, None)
     if args.sink_dir:
         pathlib.Path(args.sink_dir).mkdir(parents=True, exist_ok=True)
         base_env[SINK_DIR_ENV] = str(pathlib.Path(args.sink_dir).resolve())
         base_env[SINK_HEARTBEAT_ENV] = str(SINK_HEARTBEAT_MS)
     if args.writer_attempt_log:
         base_env[ATTEMPT_LOG_ENV] = "1"
+    if capture_range is not None:
+        base_env[CAPTURE_MIN_ENV] = str(capture_range["request_id_min"])
+        base_env[CAPTURE_MAX_ENV] = str(capture_range["request_id_max_exclusive"])
 
     report: dict = {
         "meta": {
@@ -1245,6 +1269,8 @@ def main() -> int:
             "mode": "open-loop", "status": "setup_incomplete", "warmup_boundary": None,
             "counts": {"submitted": 0, "completed": 0, "failed": 0, "refused": 0, "outstanding": 0},
         }
+        if capture_range is not None:
+            report["arrival"]["writer_capture"] = capture_range
 
     bootstrap_proc = None
     worker_procs: dict = {}
@@ -1312,7 +1338,10 @@ def main() -> int:
                 schedule=arrival_schedule(args.workers * args.ops_per_worker, args.arrival_rate,
                                           args.burst_size, args.burst_every) if args.burst_size else None,
                 **({"readback": True, "readback_control": args.readback_negative_control} if args.verify_acks else {}),
+                **({"request_id_prefix": capture_prefix} if capture_prefix is not None else {}),
             )
+            if capture_range is not None:
+                report["arrival"]["writer_capture"] = capture_range
             if args.burst_size:
                 report["arrival"]["burst"] = {"size": args.burst_size, "every_s": args.burst_every}
             report["arrival"]["mix"] = args.mix
