@@ -23,6 +23,8 @@ name: Timezone Database Audit
 
 on:
   pull_request:
+    # ready_for_review starts the run when a draft is marked ready; a draft runs nothing here.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/Cargo.toml"
       - "crates/Cargo.lock"
@@ -61,8 +63,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  draft:
+    name: Draft pull request check
+    # A draft pull request skips this job, and with it the job that needs it; marking the draft ready
+    # runs both. Push and dispatch runs carry no pull request and pass through.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Not a draft pull request."
+
   tz-database-audit:
     name: Timezone Database Audit
+    needs: draft
     # Pull requests from this repository's codex/ branches skip this job; the integration/** push
     # run that merges them runs it on the merged tree.
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') && github.event.pull_request.head.repo.full_name == github.repository) }}

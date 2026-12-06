@@ -400,6 +400,7 @@ Amendments to accepted records:
 
 - [ADR-133 Amendment 13](ADR-133-incidental-writes-off-the-request-hot-path.md#amendment-13-2026-12-05-queue-refusal-at-named-single-write-boundaries) (2026-12-05): a typed writer-queue refusal carries domain settlement on specifically named single-write paths (#7426).
 - [ADR-019 Amendment 10](ADR-019-gtd-pack.md#amendment-10-2026-11-28-committed-gtd-transition-evidence-6698) (2026-11-28): proposed typed evidence and actor grouping for committed lifecycle changes (#6698).
+- [ADR-019 Amendment 12](ADR-019-gtd-pack.md#amendment-12-2026-12-05-context-entity-resolves-within-the-read-set-7406) (2026-12-05): proposed task context references within the call namespace and caller's default read set (#7406).
 - [ADR-008 Amendment 4](ADR-008-query-layer-separation.md#amendment-4-bound-connected-match-tuples-2026-11-28)
   proposes a deployment cap on visible binding tuples in connected comma-separated GQL matches (#6715).
 - [ADR-008 Amendment 5](ADR-008-query-layer-separation.md#amendment-5-order-ordinary-traversal-results-by-their-metrics-2026-12-05)

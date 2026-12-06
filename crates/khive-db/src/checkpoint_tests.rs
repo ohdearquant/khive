@@ -2181,26 +2181,38 @@ fn ensure_open_does_not_move_writer_acquisition_counters() {
 }
 
 #[test]
-fn checkpoint_connection_disables_wal_autocheckpoint_on_open_and_reopen() {
+fn checkpoint_connection_sets_wal_pragmas_on_open_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("checkpoint_autocheckpoint.db");
-    let pool = file_pool(&path);
+    let path = dir.path().join("checkpoint_pragmas.db");
+    let journal_size_limit_bytes = 12_345_678;
+    let pool = ConnectionPool::new(PoolConfig {
+        path: Some(path),
+        journal_size_limit_bytes,
+        ..PoolConfig::for_test()
+    })
+    .expect("WAL pool open");
     let mut checkpoint_conn = CheckpointConnection::new();
 
-    let initial: u32 = checkpoint_conn
-        .ensure_open(&pool)
-        .expect("dedicated checkpoint connection must open")
-        .wal_autocheckpoint_pages_for_test()
-        .expect("read initial autocheckpoint setting");
-    assert_eq!(initial, 0);
-
-    checkpoint_conn.conn = None;
-    let reopened: u32 = checkpoint_conn
-        .ensure_open(&pool)
-        .expect("dedicated checkpoint connection must reopen")
-        .wal_autocheckpoint_pages_for_test()
-        .expect("read reopened autocheckpoint setting");
-    assert_eq!(reopened, 0);
+    for phase in ["initial open", "reopen"] {
+        let connection = checkpoint_conn
+            .ensure_open(&pool)
+            .unwrap_or_else(|| panic!("{phase}: open checkpoint connection"));
+        assert_eq!(
+            connection
+                .wal_autocheckpoint_pages_for_test()
+                .expect("read autocheckpoint setting"),
+            0,
+            "{phase}"
+        );
+        assert_eq!(
+            connection
+                .journal_size_limit_bytes_for_test()
+                .expect("read journal size limit"),
+            journal_size_limit_bytes,
+            "{phase}"
+        );
+        checkpoint_conn.conn = None;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

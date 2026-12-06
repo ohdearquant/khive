@@ -22,8 +22,8 @@ pub(super) fn select_catch_up_occurrence(
         None | Some(Value::Null) => current,
         Some(value) => {
             let text = value.as_str().ok_or(INVALID_STORED_REPEAT)?;
-            let repeat = khive_pack_schedule::repeat::parse_repeat(text)?;
-            let anchor = if matches!(repeat, khive_pack_schedule::repeat::Repeat::Monthly) {
+            let repeat = crate::repeat::parse_repeat(text)?;
+            let anchor = if matches!(repeat, crate::repeat::Repeat::Monthly) {
                 let anchor = match properties.get("repeat_anchor") {
                     None => current,
                     Some(value) => value
@@ -62,7 +62,7 @@ pub(super) fn next_trigger_at(
     repeat: &Option<String>,
     current: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let repeat = khive_pack_schedule::repeat::parse_repeat(repeat.as_deref()?).ok()?;
+    let repeat = crate::repeat::parse_repeat(repeat.as_deref()?).ok()?;
     repeat.next_after(current)
 }
 
@@ -105,7 +105,7 @@ fn monthly_next_after(
     if anchor > current || (legacy && anchor != current) {
         return Err(INVALID_MONTHLY_ANCHOR);
     }
-    let next = khive_pack_schedule::repeat::Repeat::Monthly.first_after(anchor, bound);
+    let next = crate::repeat::Repeat::Monthly.first_after(anchor, bound);
     if next.is_some() && legacy {
         properties["repeat_anchor"] = json!(anchor_text);
     }
@@ -151,7 +151,7 @@ pub(super) fn advance_repeat_past_missed(
     current: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let repeat = khive_pack_schedule::repeat::parse_repeat(repeat.as_deref()?).ok()?;
+    let repeat = crate::repeat::parse_repeat(repeat.as_deref()?).ok()?;
     repeat.first_after(current, now)
 }
 
@@ -210,7 +210,7 @@ pub(super) fn reminder_subject(content: &str) -> String {
 }
 
 pub(super) async fn append_reminder_delivery_failure_event(
-    server: &KhiveMcpServer,
+    server: &dyn PendingEventReplay,
     namespace: &str,
     scheduled_event_id: uuid::Uuid,
     audit_actor: &str,

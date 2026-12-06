@@ -8,6 +8,7 @@
 pub mod handlers;
 pub mod misfire;
 mod pack;
+pub mod pending_events;
 pub mod repeat;
 mod tests;
 mod vocab;
