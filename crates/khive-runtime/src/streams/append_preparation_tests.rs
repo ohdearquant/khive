@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const MODEL: &str = "append-preparation-test";
-const KIND: &str = "prepared-append";
+const KIND: &str = "prepared_append";
 
 #[derive(Default, Debug)]
 struct Hook {
