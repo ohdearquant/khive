@@ -514,7 +514,19 @@ async fn read_only_and_secondary_hosts_never_prepare_a_pass() {
     }
     let tree = Tree::new();
     let db = tree.0.join("read-only.db");
-    drop(StorageBackend::sqlite(&db).unwrap());
+    // A live WAL pool can retain writable sidecars after its backend is dropped.
+    // The bounded copy settles a separate single-file snapshot before we open it.
+    let source = StorageBackend::sqlite(tree.0.join("snapshot-source.db")).unwrap();
+    let snapshot = source
+        .sql()
+        .copy_database(&db, Instant::now() + Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(snapshot.destination, db);
+    assert!(snapshot.size_bytes > 0);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(!tree.0.join(format!("read-only.db{suffix}")).exists());
+    }
     let read_only = KhiveRuntime::from_backend(
         Arc::new(StorageBackend::sqlite_read_only(&db).unwrap()),
         RuntimeConfig::no_embeddings(),
