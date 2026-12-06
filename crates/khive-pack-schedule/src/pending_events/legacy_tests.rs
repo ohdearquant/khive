@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::dispatch::{creator_provenance_statement, dispatch_action};
 use super::drain::run_pending_events_on_with_lease;
 use super::reclaim::{
@@ -105,7 +107,7 @@ impl khive_types::Pack for AsyncBlockingSideEffectPack {
         name: "test.async_blocking_side_effect",
         description: "wait asynchronously, then commit one marker",
         visibility: Visibility::Verb,
-        category: VerbCategory::Commissive,
+        category: VerbCategory::Assertive,
         params: &[],
     }];
 }
@@ -206,7 +208,7 @@ impl khive_types::Pack for OrdinaryHandlerFailurePack {
         name: "test.ordinary_handler_failure",
         description: "return an ordinary error after handler admission",
         visibility: Visibility::Verb,
-        category: VerbCategory::Commissive,
+        category: VerbCategory::Assertive,
         params: &[],
     }];
 }
