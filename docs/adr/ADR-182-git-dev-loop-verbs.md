@@ -2843,3 +2843,138 @@ approval step or external patch program is added.
 214. Hostile literal path names, an output over a bound and a failure at the last hunk leave refs,
      index and worktree unchanged and expose no partial tree. The receipt and reply ids and the
      blob and manifest digests are checked independently.
+
+## Amendment 41 (2026-12-06): screening text before a public repository write
+
+**Status**: Accepted 2026-12-06 (#7296), ahead of its implementation. The ADR's Accepted status and
+every amendment above stand unchanged. The policy format, empty configuration behavior and treatment
+of `internal` below are accepted choices.
+
+### A41.1 Scope and the existing receipt boundary
+
+This amendment covers the supplied `title` and `body` of `git.pr_open`, supplied changed fields
+of `git.pr_edit`, the `title` and `body` of `git.issue_open` (Amendment 36), and the `body` of
+`git.issue_comment` (Amendment 37). It changes their public-text rule together. It adds no write
+verb, caller parameter or additional approval. Existing title/body admission and the 1 MiB
+serialized mutation-input bound stand. An omitted edit field stays omitted from readback and screening. An empty body keeps the
+existing meaning for the verb that admits it.
+
+The current `handle_remote` constructs and inserts an `Unknown` receipt before the account and
+repository identity reads. Its `safe_inputs` includes supplied title and body. Consequently, a
+screen placed only before the platform POST or PATCH would still retain refused text in that
+earlier durable receipt. Renaming that row an attempt does not remove the retained text.
+
+For these four verbs, no supplied title or body becomes durable before authenticated repository
+identity and visibility have been verified, the normal verb authority checks have passed, and
+the applicable screen has passed. This includes a receipt's initial inputs and any intermediate
+intent update. The existing requirement to persist an intent before a platform mutation remains.
+
+### A41.2 Host-admin rules and bounded matching
+
+**Configuration choice.** The host administrator may supply `public_write_rules` in the
+trusted Git write startup configuration. It applies to every configured public repository.
+Repository-local automatic configuration discovery, repository contents and metadata, and request
+arguments cannot supply, replace or relax these rules. The host selects a trusted startup configuration independently of repository-local automatic
+discovery. This adds no repository or caller exemption.
+
+The list contains at most 64 rules. Each rule requires `id`, `fields` and `contains` and may
+include `ascii_case_insensitive`.
+
+- `id` is unique in the list, 1 to 64 ASCII bytes, starts with a lowercase letter, and contains
+  only lowercase letters, digits and underscore. It is the stable identifier reported on refusal.
+- `fields` is a nonempty list drawn from `title` and `body`, without duplicates.
+- `contains` is a nonempty literal UTF-8 string, at most 1,024 bytes and without NUL. Total
+  literal bytes across the list are at most 64 KiB.
+- `ascii_case_insensitive` is a boolean that defaults to `false`. When `true`, comparison
+  folds ASCII letters only. Non-ASCII characters compare as their original UTF-8 bytes.
+
+The default search is case-sensitive substring equality on the exact outgoing string, without
+trimming, normalization or rewriting. The per-rule ASCII option handles names with several case
+spellings within the 64-rule limit. A rule performs at most one substring search per supplied field
+it names. There are no regular expressions, scripts, external lookups or generated matches. The
+existing input and rule limits apply in both modes. Scan title before body and rules in configuration
+order. Report only the first match. Rules are validated before accepting calls and remain fixed
+for that server configuration. Ordinary configuration validation rejects malformed, unknown,
+duplicate or over-limit fields. Diagnostics do not echo rule literals.
+
+**Default choice.** An absent list and an explicitly empty list both mean no screening
+rules, preserving existing deployments. A configured malformed list never becomes an empty list
+through a fallback. Effective rules participate in the existing server configuration identity;
+changed rules require the corresponding server configuration to be selected before they apply.
+
+The startup configuration report includes the number of effective public-write rules as its
+only screening-specific value. Both absent and empty lists report zero. This lets operators
+detect a missing intended rule list before any public write. The count excludes rule
+identifiers and literals from the report.
+
+### A41.3 Verified visibility and order
+
+The existing Gate, closed arguments, repository allowlist, per-verb tool policy, HTTPS mapping,
+credential and account proof retain their order and refusals. Verify the platform repository's
+exact slug and visibility against the configured repository before using visibility for the
+screen. A caller's label or configured expectation without that platform proof is insufficient.
+Missing, malformed or mismatched platform identity or visibility keeps the existing refusal.
+
+Apply the normal verb-specific authority and target checks before screening: the head binding
+for PR opening, expected head and opener or existing alternate authority for PR edits, and the
+actual issue target for issue comments. Reuse that checked identity and target for the outgoing
+request. Screening does not authorize a caller or replace those checks.
+
+Only verified `public` visibility invokes the configured rules. **Visibility choice:**
+`internal` follows the existing nonpublic path, alongside `private`. Their outgoing text,
+authority, response verification and outcome handling remain
+unchanged. For a public call that passes, send the supplied text byte for byte through the existing
+POST or PATCH and preserve its verified success shape.
+
+A text-free attempt receipt may retain the existing receipt identifier and established request
+and identity metadata while those checks run. It contains no title or body. Once all checks and
+the applicable screen pass, the existing publication intent may retain the admitted text and must
+be durable before the platform mutation. A refusal finalizes the same receipt as refused. A failed receipt write retains the existing refusal-to-send behavior.
+
+### A41.4 Refusal and retained evidence
+
+A matching rule gives a definite local refusal, `public_text_refused`, with the existing typed
+`not_committed` disposition and the existing receipt identifier. Its only content-screening detail
+is `{rule_id, field}`, where `field` is `title` or `body`. The reply and receipt agree on both.
+Established identity metadata may remain: the verb, actor, repository, verified slug, target
+number or head where already established, session and receipt identifiers, and policy evidence.
+No platform publication intent containing text or platform mutation is written for this refusal.
+
+Neither the reply nor retained receipt, audit or log evidence contains submitted title/body,
+matched text, rule literals, offsets, excerpts or a transformed copy of the payload. Existing
+credential redaction remains. Amendment 30 `remote_refusal` evidence, platform status and
+network-step labels remain reserved for confirmed remote refusals. A later genuine platform refusal keeps its
+existing typed evidence. A timeout, lost response or invalid response after a request may have
+taken effect remains `unknown`, and nothing retries automatically.
+
+### Acceptance
+
+215. Each of the four verbs, against a verified public repository with an applicable synthetic
+     rule, refuses a match with the same rule ID and field in reply and receipt and no platform
+     mutation. Inspect initial and intermediate receipt writes as well as final rows, audit and
+     logs: none retains the submitted text or rule literal. The original early `safe_inputs`
+     insertion must fail this control even if a later update removes the text.
+216. Public clean text and the same matching text in verified private and internal repositories
+     preserve exact outgoing bytes and the existing success and receipt shapes. Exercise title-only
+     and body-only PR edits, omitted fields and every admitted empty-body case.
+217. A denied verb, unlisted or read-only repository, refusing tool policy, account mismatch,
+     repository or visibility mismatch, stale PR head, unauthorized edit and PR-as-issue target
+     keep their earlier refusals and make no publication. Configured-public without matching
+     platform proof cannot produce a content-screening refusal.
+218. Absent and empty rules follow the stated default. Malformed rules, duplicate IDs or fields,
+     unknown fields, empty literals and every over-limit case fail configuration validation. Exact
+     limits pass. The same differently cased ASCII text matches when the optional flag is true
+     and gives a clean result when the flag is false. With the flag true, uppercase and lowercase
+     forms of a non-ASCII letter remain distinct. Deterministic first-match selection is covered.
+219. Repository-local and request-supplied attempts to change the rule list do not alter the
+     effective host policy. A valid host rule change changes configuration identity. Matching
+     reads no repository files and makes no network calls.
+     The startup report has a zero count for absent or empty rules and the exact nonzero count
+     for a configured list. Its only screening-specific value is the count, with neither rule
+     identifiers nor literals.
+220. The durable admitted-text intent precedes the one platform mutation. A receipt-write failure
+     prevents that mutation. A lost or invalid post-send response still yields `unknown`, and a
+     definite platform refusal retains its prior status and diagnostic behavior.
+221. Two disposable controls independently bypass the screen and place it after the first
+     text-bearing intent. The first fails the public no-write assertion; the second fails the
+     intermediate durable-text assertion. Both use inert synthetic fixtures.
