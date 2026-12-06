@@ -122,8 +122,11 @@ the actor's original inbox fixture IDs.
 `--overload-admission-deadline-ms`. Use the ceiling measured for the same
 workload on the same host and an offered rate above it. The report separates
 typed store refusals, uncertain outcomes, completed writes, and client
-refusals by operation. The deadline check uses capacity wait from admitted
-writer attempts. The report separately gives p50, p99, and maximum wait
+refusals by operation. During fixture setup, a retryable writer-saturation
+refusal can retry up to five total attempts, waiting the returned retry
+delay within the worker setup deadline. The measured arrivals use the
+configured writer admission settings. The deadline check uses capacity
+wait from admitted writer attempts. The report separately gives p50, p99, and maximum wait
 excess for queue-saturation rows, along with the distinct requests that
 saturated and later completed. Client roundtrip includes routing and reply
 delivery. Missing timing, an undrained request, or loss in the sink leaves

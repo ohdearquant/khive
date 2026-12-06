@@ -317,6 +317,8 @@ SINK_HEARTBEAT_ENV = "KHIVE_WRITER_TIMEOUT_SINK_HEARTBEAT_MS"
 # A drain timeout is a load reading only if both the worker and the original scratch daemon are still running.
 # f7_sweep.py reads a failed run as a reading only when every error is this one.
 DRAIN_TIMEOUT_CRASH = "open-loop drain exceeded --worker-timeout"
+DEFAULT_WORKER_TIMEOUT_S = 120.0
+FIXTURE_WRITE_ATTEMPTS = 5
 
 # The F7 transaction shapes (ADR-135 F7, #6743), one verb each. Every one is a write.
 BULK_INGEST_MEMBERS = 100
@@ -441,13 +443,39 @@ def _page_inbox_ids(proc):
         offset = page["next_offset"]
 
 
+def _call_fixture_write(proc, verb, args, deadline):
+    """Retry only a typed pre-admission refusal before measurement starts."""
+    for attempt in range(1, FIXTURE_WRITE_ATTEMPTS + 1):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"fixture {verb} exceeded the setup deadline")
+        try:
+            return bpd._call_verb(proc, verb, args)
+        except mbc.VerbFailure as error:
+            wire = error.error
+            if not isinstance(wire, dict):
+                raise
+            delay_ms = wire.get("retry_after_ms")
+            if (wire.get("code") != "writer_queue_saturated" or wire.get("retryable") is not True
+                    or wire.get("request_state") == "side_effects_unknown"
+                    or wire.get("domain_disposition") == "unknown"
+                    or type(delay_ms) is not int or delay_ms <= 0):
+                raise
+            if attempt == FIXTURE_WRITE_ATTEMPTS:
+                raise RuntimeError(f"fixture {verb} exhausted {attempt} attempts after writer saturation") from error
+            if delay_ms >= 1000 * (deadline - time.monotonic()):
+                raise RuntimeError(f"fixture {verb} retry delay exceeds the remaining setup budget") from error
+            time.sleep(delay_ms / 1000)
+
+
 def _prepare_fixtures(proc, tenant, idx, planned, receipt_pool, update_pool=None, update_count=0,
-                      *, capture_acks=False):
+                      *, capture_acks=False, setup_deadline=None):
     """Create the rows the planned arrivals act on, before arrival zero.
 
     `planned` counts arrivals per op over the whole run. Any worker of a tenant may serve any of them, so the
     tenant's first worker fills the tenant's shared receipt pool with one unread message per planned receipt.
     """
+    if setup_deadline is None:
+        setup_deadline = time.monotonic() + DEFAULT_WORKER_TIMEOUT_S
     fixtures = {}
     actor = None
     if idx == 0 and (capture_acks or planned.get("comm.mark_read")):
@@ -461,28 +489,28 @@ def _prepare_fixtures(proc, tenant, idx, planned, receipt_pool, update_pool=None
         if idx == 0:
             for start in range(0, update_count, 100):
                 count = min(100, update_count - start)
-                batch = bpd._call_verb(proc, "create", {"items": [
+                batch = _call_fixture_write(proc, "create", {"items": [
                     {"kind": "concept", "name": f"f7-readback-t{tenant}-{i}",
                      "description": UPDATE_FIXTURE_DESCRIPTION}
                     for i in range(start, start + count)
-                ]})
+                ]}, setup_deadline)
                 ids = [row["result"]["full_id"] for row in batch["results"] if row["ok"]]
                 if len(ids) != count or len(set(ids)) != count:
                     raise RuntimeError(f"readback fixtures: expected {count} new update IDs for tenant {tenant}")
                 update_pool.extend(ids)
     elif planned.get("update"):
-        created = bpd._call_verb(proc, "create", {
+        created = _call_fixture_write(proc, "create", {
             "kind": "concept", "name": f"f7-fixture-t{tenant}-w{idx}-{uuid.uuid4().hex[:8]}",
             "description": UPDATE_FIXTURE_DESCRIPTION,
-        })
+        }, setup_deadline)
         fixtures["entity_id"] = created["id"]
     if planned.get("comm.mark_read"):
         fixtures["receipts"] = receipt_pool
         if idx == 0:
             wanted = planned["comm.mark_read"]
             for n in range(wanted):
-                bpd._call_verb(proc, "comm.send", {"to": actor, "content": f"receipt fixture {n}",
-                                                   "self_send": True})
+                _call_fixture_write(proc, "comm.send", {"to": actor, "content": f"receipt fixture {n}",
+                                                        "self_send": True}, setup_deadline)
             ids = _page_inbox_ids(proc)
             if len(ids) != wanted or len(set(ids)) != wanted:
                 raise RuntimeError(f"read-receipt fixtures: sent {wanted} messages to tenant {tenant}, "
@@ -843,7 +871,8 @@ def _drive_open_loop(workers, pool, rate, operations, drain_timeout, *,
 
 
 def _prepare_open_worker(binary, tenant, idx, base_env, log_level, tmpdir, proc_registry, stop,
-                         planned=None, receipt_pool=None, update_pool=None, update_count=0, capture_acks=False):
+                         planned=None, receipt_pool=None, update_pool=None, update_count=0, capture_acks=False,
+                         setup_deadline=None):
     result = WorkerResult(tenant, idx)
     result.capture_acks = capture_acks
     result.stderr_path = os.path.join(tmpdir, f"worker-t{tenant}-w{idx}.stderr.log")
@@ -858,7 +887,7 @@ def _prepare_open_worker(binary, tenant, idx, base_env, log_level, tmpdir, proc_
         if capture_acks or (planned and (planned.get("update") or planned.get("comm.mark_read"))):
             result.fixtures = _prepare_fixtures(
                 proc, tenant, idx, planned or {}, receipt_pool, update_pool, update_count,
-                capture_acks=capture_acks,
+                capture_acks=capture_acks, setup_deadline=setup_deadline,
             )
     except BaseException as exc:
         startup_exit = isinstance(exc, Exception) and _record_startup_exit(result, proc, exc)
@@ -957,11 +986,11 @@ def _run_open_workers(binary, jobs, base_env, log_level, tmpdir, proc_registry,
     stop = threading.Event()
     workers = []
     try:
+        setup_deadline = time.monotonic() + worker_timeout
         futures = [pool.submit(_prepare_open_worker, binary, tenant, idx, base_env,
                                log_level, tmpdir, proc_registry, stop, planned, receipt_pools[tenant],
-                               update_pools.get(tenant), update_counts[tenant], readback)
+                               update_pools.get(tenant), update_counts[tenant], readback, setup_deadline)
                    for tenant, idx in jobs]
-        setup_deadline = time.monotonic() + worker_timeout
         for future in futures:
             workers.append(future.result(timeout=max(0.0, setup_deadline - time.monotonic())))
         arrival = _drive_open_loop(workers, pool, rate, operations, worker_timeout,
@@ -1056,7 +1085,7 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=100)
     ap.add_argument("--tenants", type=int, default=20)
     ap.add_argument("--ops-per-worker", type=int, default=20)
-    ap.add_argument("--worker-timeout", type=float, default=120.0)
+    ap.add_argument("--worker-timeout", type=float, default=DEFAULT_WORKER_TIMEOUT_S)
     ap.add_argument("--arrival-rate", type=float, default=None,
                     help="open-loop total operations/second; refuses arrivals when all worker connections are busy")
     ap.add_argument("--mix", choices=sorted(MIXES), default="read-heavy",

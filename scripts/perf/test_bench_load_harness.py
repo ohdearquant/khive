@@ -591,6 +591,112 @@ class FixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "sent 2 messages to tenant 0, its inbox lists 1 distinct unread"):
                 harness._prepare_fixtures("w0", 0, 0, {"comm.mark_read": 2}, harness.deque())
 
+    def test_fixture_send_retries_typed_saturation_then_seeds_once(self):
+        calls, serve = self.fake_server(["m1"])
+        attempts = []
+        refusal = harness.mbc.VerbFailure("comm.send", {
+            "code": "writer_queue_saturated", "retryable": True, "retry_after_ms": 250,
+        })
+
+        def call(proc, verb, args, request_id=None):
+            if verb == "comm.send":
+                attempts.append(dict(args))
+                if len(attempts) == 1:
+                    raise refusal
+                sleep.assert_called_once_with(0.25)
+            return serve(proc, verb, args, request_id)
+
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=call), \
+                patch.object(harness.time, "sleep") as sleep:
+            fixtures = harness._prepare_fixtures(
+                "w0", 4, 0, {"comm.mark_read": 1}, pool, capture_acks=True,
+            )
+        self.assertEqual(attempts, [
+            {"to": "resolved-fixture-actor", "content": "receipt fixture 0", "self_send": True},
+        ] * 2)
+        self.assertEqual([verb for _, verb, _ in calls], ["whoami", "comm.send", "comm.inbox"])
+        self.assertEqual(list(pool), ["m1"])
+        self.assertIs(fixtures["receipts"], pool)
+        self.assertEqual(fixtures["readback_receipt_ids"], frozenset({"m1"}))
+        sleep.assert_called_once_with(0.25)
+
+    def test_fixture_send_persistent_saturation_stops_after_five_attempts(self):
+        calls, serve = self.fake_server([])
+        attempts = []
+        refusal = harness.mbc.VerbFailure("comm.send", {
+            "code": "writer_queue_saturated", "retryable": True, "retry_after_ms": 250,
+        })
+
+        def call(proc, verb, args, request_id=None):
+            if verb == "comm.send":
+                attempts.append(dict(args))
+                raise refusal
+            return serve(proc, verb, args, request_id)
+
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=call), \
+                patch.object(harness.time, "sleep") as sleep, \
+                self.assertRaisesRegex(RuntimeError, "fixture comm.send exhausted 5 attempts") as raised:
+            harness._prepare_fixtures("w0", 4, 0, {"comm.mark_read": 1}, pool)
+        self.assertIs(raised.exception.__cause__, refusal)
+        self.assertEqual(len(attempts), 5)
+        self.assertTrue(all(args == attempts[0] for args in attempts))
+        self.assertEqual([item.args for item in sleep.call_args_list], [(0.25,)] * 4)
+        self.assertEqual([verb for _, verb, _ in calls], ["whoami"])
+        self.assertEqual(list(pool), [])
+
+    def test_fixture_send_retry_cannot_outlive_the_shared_setup_budget(self):
+        refusal = harness.mbc.VerbFailure("comm.send", {
+            "code": "writer_queue_saturated", "retryable": True, "retry_after_ms": 250,
+        })
+        pool = harness.deque()
+        with patch.object(harness.bpd, "_call_verb", side_effect=[
+            {"actor_id": "resolved-fixture-actor"}, refusal,
+        ]) as call, patch.object(harness.time, "sleep") as sleep, \
+                patch.object(harness.time, "monotonic", return_value=9.9), \
+                self.assertRaisesRegex(RuntimeError, "retry delay exceeds the remaining setup budget") as raised:
+            harness._prepare_fixtures(
+                "w0", 4, 0, {"comm.mark_read": 1}, pool, setup_deadline=10.0,
+            )
+        self.assertIs(raised.exception.__cause__, refusal)
+        self.assertEqual([item.args[1] for item in call.call_args_list], ["whoami", "comm.send"])
+        sleep.assert_not_called()
+        self.assertEqual(list(pool), [])
+
+    def test_fixture_send_does_not_retry_malformed_nonretryable_or_ambiguous_errors(self):
+        valid = {"code": "writer_queue_saturated", "retryable": True, "retry_after_ms": 250}
+        errors = [
+            harness.mbc.VerbFailure("comm.send", value)
+            for value in [None, [], "writer_queue_saturated", {},
+                          {key: value for key, value in valid.items() if key != "retry_after_ms"}]
+        ]
+        errors.extend(harness.mbc.VerbFailure("comm.send", {**valid, "retry_after_ms": delay})
+                      for delay in (None, "250", True, 0, -1, float("nan"), float("inf")))
+        errors.extend(harness.mbc.VerbFailure("comm.send", {**valid, "retryable": retryable})
+                      for retryable in (None, False, 1, "true"))
+        errors.extend([
+            harness.mbc.VerbFailure("comm.send", {**valid, "request_state": "side_effects_unknown"}),
+            harness.mbc.VerbFailure("comm.send", {**valid, "domain_disposition": "unknown"}),
+            harness.mbc.VerbFailure("comm.send", {**valid, "code": "writer_task_terminated",
+                                                  "request_state": "side_effects_unknown"}),
+            harness.mbc.VerbFailure("comm.send", {**valid, "code": "write_outcome_unknown",
+                                                  "domain_disposition": "unknown"}),
+            RuntimeError(str(valid)),
+        ])
+        for refusal in errors:
+            with self.subTest(error=str(refusal)):
+                pool = harness.deque()
+                with patch.object(harness.bpd, "_call_verb", side_effect=[
+                    {"actor_id": "resolved-fixture-actor"}, refusal,
+                ]) as call, patch.object(harness.time, "sleep") as sleep, \
+                        self.assertRaises(type(refusal)) as raised:
+                    harness._prepare_fixtures("w0", 4, 0, {"comm.mark_read": 1}, pool)
+                self.assertIs(raised.exception, refusal)
+                self.assertEqual([item.args[1] for item in call.call_args_list], ["whoami", "comm.send"])
+                sleep.assert_not_called()
+                self.assertEqual(list(pool), [])
+
     def test_no_fixture_shape_means_no_fixture_call(self):
         calls, call = self.fake_server([])
         with patch.object(harness.bpd, "_call_verb", side_effect=call):
