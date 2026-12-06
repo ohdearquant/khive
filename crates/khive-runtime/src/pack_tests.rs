@@ -113,6 +113,7 @@ const KNOWN_ADMISSION_UNSAFE_VERBS: &[&str] = &[
     "knowledge.search",
     "knowledge.suggest",
     "memory.recall",
+    "memory.supersede_census",
     "telemetry.channels",
     "telemetry.counts",
     "telemetry.emit",
