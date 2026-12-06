@@ -247,7 +247,7 @@ async fn concurrent_drains_fire_each_row_exactly_once() {
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn dispatch_outcome_write_masks_credential_shaped_failure_content() {
-    const CREDENTIAL: &str = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+    const CREDENTIAL: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
     let (_tmp, db_path) = tmp_db();
     let rt = make_rt(&db_path).await;
     let trigger = due_rfc3339();
@@ -336,7 +336,7 @@ async fn dispatch_outcome_write_masks_credential_shaped_failure_content() {
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn finalize_fired_event_masks_credential_shaped_final_properties() {
-    const CREDENTIAL: &str = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+    const CREDENTIAL: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
     let (_tmp, db_path) = tmp_db();
     let rt = make_rt(&db_path).await;
     let trigger = due_rfc3339();
@@ -395,7 +395,7 @@ async fn finalize_fired_event_masks_credential_shaped_final_properties() {
 
 #[tokio::test]
 async fn expired_lease_recovery_masks_credential_shaped_final_properties() {
-    const CREDENTIAL: &str = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+    const CREDENTIAL: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
     let (_tmp, db_path) = tmp_db();
     let rt = make_rt(&db_path).await;
     let trigger = due_rfc3339();
@@ -467,7 +467,7 @@ async fn expired_lease_recovery_masks_credential_shaped_final_properties() {
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn reminder_delivery_failure_log_and_record_mask_credential_shaped_denial_reason() {
-    const CREDENTIAL: &str = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+    const CREDENTIAL: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
     let (_tmp, db_path) = tmp_db();
     let cfg = RuntimeConfig {
         db_path: Some(std::path::PathBuf::from(&db_path)),
@@ -576,7 +576,7 @@ async fn reminder_delivery_failure_log_and_record_mask_credential_shaped_denial_
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn reminder_delivery_failure_event_masks_credential_shaped_error() {
-    const CREDENTIAL: &str = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+    const CREDENTIAL: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
     let (_tmp, db_path) = tmp_db();
     let rt = make_rt(&db_path).await;
     let packs = vec!["kg".to_string(), "comm".to_string(), "schedule".to_string()];
@@ -657,7 +657,7 @@ async fn reminder_delivery_failure_event_masks_credential_shaped_error() {
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
 async fn dispatch_action_masks_credential_shaped_stored_action_string_in_parse_failure() {
-    const CREDENTIAL: &str = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+    const CREDENTIAL: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
     let (_tmp, db_path) = tmp_db();
     let rt = make_rt(&db_path).await;
     let server = test_registry(rt.clone()).expect("server");

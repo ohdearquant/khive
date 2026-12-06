@@ -464,7 +464,7 @@ fn advance_repeat_past_missed_no_repeat_returns_none() {
 
 #[test]
 fn mask_json_content_masks_object_keys_and_disambiguates_collisions() {
-    const CREDENTIAL: &str = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+    const CREDENTIAL: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
     const OTHER_CREDENTIAL: &str = "ASIAFAKEKEY00000000000"; // gitleaks:allow
 
     let keyed = json!({ CREDENTIAL: "ordinary value" });

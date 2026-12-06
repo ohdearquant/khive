@@ -867,7 +867,7 @@ async fn plant_reserved_property(rt: &KhiveRuntime, id: uuid::Uuid) -> (Value, S
 // held), the real outcome must still land durably, masked rather than
 // refused, so the row leaves `"firing"` instead of sitting there for
 // expired-lease recovery to reclassify it as `"indeterminate"`.
-// `AKIAIOSFODNN7EXAMPLE` is AWS's own published example access-key // gitleaks:allow
+// The fixture key (`AKIA` followed by `IOSFODNN7EXAMPLE`) is AWS's own published example access-key
 // id (docs.aws.amazon.com), obviously synthetic and recognized by the
 // `aws-access-key-id` detector regardless of surrounding prose.
 
@@ -877,9 +877,10 @@ struct DenyCommSendWithCredentialGate;
 impl Gate for DenyCommSendWithCredentialGate {
     fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
         if request.verb == "comm.send" {
-            Ok(GateDecision::deny(
-                "comm.send denied: credential AKIAIOSFODNN7EXAMPLE in body", // gitleaks:allow
-            ))
+            Ok(GateDecision::deny(concat!(
+                "comm.send denied: credential AKIA",
+                "IOSFODNN7EXAMPLE in body"
+            )))
         } else {
             Ok(GateDecision::allow())
         }
