@@ -108,7 +108,8 @@ class SetupServicePool(ImmediatePool):
 
     def submit(self, fn, *args):
         slot = min(range(len(self.slots)), key=self.slots.__getitem__)
-        ready = max(self.clock(), self.slots[slot]) + self.duration
+        duration = self.duration(args[2]) if callable(self.duration) else self.duration
+        ready = max(self.clock(), self.slots[slot]) + duration
         self.slots[slot] = ready
         self.submissions += 1
         self.pending += 1
@@ -516,6 +517,45 @@ class OpenLoopLifecycleTests(unittest.TestCase):
         self.assertEqual(pool.shutdowns, [{"wait": False, "cancel_futures": True}, {"wait": True, "cancel_futures": True}])
         prepare.assert_not_called()
         measured.assert_not_called()
+
+    def test_300_worker_setup_runs_slow_tenant_leaders_together_without_reordering_arrivals(self):
+        clock = VirtualClock()
+        pool = SetupServicePool(clock, duration=lambda idx: 12.0 if idx == 0 else 1.0)
+        jobs = [(tenant, idx) for tenant in range(60) for idx in range(5)]
+        registry, setup_completed = {}, []
+        arrival = {"counts": {"outstanding": 0}}
+
+        def prepare(_binary, tenant, idx, *_args):
+            proc = Mock()
+            proc.poll.return_value = None
+            registry[tenant, idx] = proc
+            setup_completed.append((tenant, idx))
+            return proc, harness.WorkerResult(tenant, idx)
+
+        def drive(workers, selected_pool, rate, operations, timeout, **_kwargs):
+            self.assertEqual([(row.tenant, row.idx) for _, row in workers], jobs)
+            self.assertIs(selected_pool, pool)
+            self.assertEqual((rate, operations, timeout), (500.0, 1, 30.0))
+            return arrival
+
+        with (
+            patch.object(harness.time, "monotonic", side_effect=clock),
+            patch.object(harness, "ThreadPoolExecutor", return_value=pool) as executor,
+            patch.object(harness, "_prepare_open_worker", side_effect=prepare),
+            patch.object(harness, "_drive_open_loop", side_effect=drive) as measured,
+        ):
+            results, report = harness._run_open_workers(
+                "fake", jobs, {}, "warn", "/fake", registry, 1, 500.0, 30.0, daemon_pid=321,
+            )
+
+        executor.assert_called_once_with(max_workers=300)
+        measured.assert_called_once()
+        self.assertEqual([(row.tenant, row.idx) for row in results], jobs)
+        self.assertIs(report, arrival)
+        self.assertEqual(pool.max_pending, 4)
+        # 15 waves of tenant leaders and 60 waves of followers.
+        self.assertEqual(clock(), 240.0)
+        self.assertEqual(setup_completed[:60], [(tenant, 0) for tenant in range(60)])
 
     def test_drain_timeout_requires_live_worker_and_original_daemon(self):
         def drive(*args, **kwargs):

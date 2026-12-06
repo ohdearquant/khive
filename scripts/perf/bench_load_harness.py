@@ -986,22 +986,30 @@ def _run_open_workers(binary, jobs, base_env, log_level, tmpdir, proc_registry,
     update_pools = {tenant: deque() for tenant in receipt_pools} if readback else {}
     pool = ThreadPoolExecutor(max_workers=len(jobs))
     stop = threading.Event()
-    workers = []
+    prepared = {}
     try:
         # Setup is not the measured workload: retain every connection for arrival
         # zero, but admit only one bounded wave of handshakes/fixture writers at a
-        # time. Each wave keeps the existing timeout; the whole setup budget grows
-        # with the number of waves rather than sharing one timeout across all jobs.
+        # time. Start tenant leaders together because they seed the shared fixtures.
+        # Tenant-major setup would spend most waves waiting for just one leader.
+        setup_jobs = sorted(jobs, key=lambda job: job[1])
         setup_waves = math.ceil(len(jobs) / FIXTURE_SETUP_CONCURRENCY)
         setup_deadline = time.monotonic() + worker_timeout * setup_waves
-        for start in range(0, len(jobs), FIXTURE_SETUP_CONCURRENCY):
+        for start in range(0, len(setup_jobs), FIXTURE_SETUP_CONCURRENCY):
             wave_deadline = min(setup_deadline, time.monotonic() + worker_timeout)
-            futures = [pool.submit(_prepare_open_worker, binary, tenant, idx, base_env,
-                                   log_level, tmpdir, proc_registry, stop, planned, receipt_pools[tenant],
-                                   update_pools.get(tenant), update_counts[tenant], readback, wave_deadline)
-                       for tenant, idx in jobs[start:start + FIXTURE_SETUP_CONCURRENCY]]
-            for future in futures:
-                workers.append(future.result(timeout=max(0.0, wave_deadline - time.monotonic())))
+            wave = setup_jobs[start:start + FIXTURE_SETUP_CONCURRENCY]
+            futures = {
+                (tenant, idx): pool.submit(
+                    _prepare_open_worker, binary, tenant, idx, base_env,
+                    log_level, tmpdir, proc_registry, stop, planned, receipt_pools[tenant],
+                    update_pools.get(tenant), update_counts[tenant], readback, wave_deadline,
+                )
+                for tenant, idx in wave
+            }
+            for job, future in futures.items():
+                prepared[job] = future.result(timeout=max(0.0, wave_deadline - time.monotonic()))
+        # Arrival routing still receives the original tenant-major worker list.
+        workers = [prepared[job] for job in jobs]
         arrival = _drive_open_loop(workers, pool, rate, operations, worker_timeout,
                                    request_id_prefix=new_request_id_prefix(),
                                    pick_op=iter(plan).__next__, menu=menu, schedule=schedule,
