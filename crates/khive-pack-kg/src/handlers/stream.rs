@@ -236,6 +236,16 @@ fn member_refusal(
     StreamBatchMember::Refused(error.with_details(Details::new_owned(pairs)))
 }
 
+// A whole-call proof only for the guarded single-transaction stream paths.
+// Keep typed settlement and all excluded paths unchanged; retryability alone
+// says nothing about whether an earlier domain write committed.
+fn sole_stream_write_failure(error: RuntimeError, sole_write: bool) -> RuntimeError {
+    match error {
+        RuntimeError::Storage(error) if sole_write => RuntimeError::atomic_write_failure(error),
+        other => other,
+    }
+}
+
 impl KgPack {
     pub(crate) async fn handle_stream_append(
         &self,
@@ -251,6 +261,10 @@ impl KgPack {
         }
         let p: AppendParams = deser(params)?;
         let kind = canonical_note_kind(p.note_kind.as_deref().unwrap_or("observation"), registry)?;
+        let sole_write = kind == "observation"
+            && registry.find_kind_hook(&kind).is_none()
+            && !p.embed.unwrap_or(false)
+            && p.embedding_model.is_none();
         self.runtime
             .stream_append(
                 token,
@@ -265,6 +279,7 @@ impl KgPack {
                 registry,
             )
             .await
+            .map_err(|error| sole_stream_write_failure(error, sole_write))
     }
 
     pub(crate) async fn handle_stream_read(
@@ -440,11 +455,23 @@ impl KgPack {
             .iter()
             .map(|entry| (entry.kind.clone(), entry.key.clone()))
             .collect();
+        // Append plans keep their note, FTS and ledger writes in the same
+        // transaction. Keyed writes may have post-commit effects; non-atomic
+        // batches may already have committed an earlier member.
+        let sole_write = atomic
+            && registry.find_kind_hook(&note_kind).is_none()
+            && members.iter().all(|member| {
+                matches!(member, StreamBatchMember::Append(spec)
+                    if spec.note_kind == "observation"
+                        && !spec.embed.unwrap_or(false)
+                        && spec.embedding_model.is_none())
+            });
         let results = if atomic {
             match self
                 .runtime
                 .stream_batch_atomic(token, members, fence, observed, registry)
                 .await
+                .map_err(|error| sole_stream_write_failure(error, sole_write))
                 .map_err(|error| {
                     batch_disclosure_error(error, &writes, &observed_keys, token, registry)
                 })? {
@@ -480,3 +507,7 @@ impl KgPack {
         Ok(json!({"results": results, "committed": true}))
     }
 }
+
+#[cfg(test)]
+#[path = "stream_disposition_tests.rs"]
+mod disposition_tests;

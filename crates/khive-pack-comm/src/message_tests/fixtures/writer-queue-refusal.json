@@ -1,0 +1,13 @@
+{
+  "capability": null,
+  "code": "writer_queue_saturated",
+  "domain_disposition": "unknown",
+  "kind": "unavailable",
+  "message": "storage: write queue full: timed out after 250ms waiting for writer task capacity",
+  "operation": null,
+  "retry_after_ms": 250,
+  "retryable": true,
+  "scope": "writer_admission",
+  "stage": "writer_queue_saturated",
+  "timeout_ms": 250
+}
