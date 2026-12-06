@@ -2996,10 +2996,11 @@ a push, admitted per branch by the push allowlist.
    base_sha, authority, receipt_id}`.
 2. **The platform act.** One `PUT repos/<owner>/<repo>/pulls/<N>/update-branch` with the body
    `{"expected_head_sha": <expected_head>}` and nothing else. The platform's REST reference
-   ("Update a pull request branch") documents that this merges the base branch's head into the
-   pull request's head branch, answers `202 Accepted` while the update is under way, and answers
-   `422` when `expected_head_sha` is not the pull request's head. The verb asks for no rebase and
-   names no merge method.
+   ("Update a pull request branch", API version 2022-11-28) documents that this merges the base
+   branch's head into the pull request's head branch, lists `202 Accepted`, `403 Forbidden` and
+   `422`, and answers `422` when `expected_head_sha` is not the pull request's head. It does not
+   say what a conflict between base and head answers. The verb asks for no rebase and names no
+   merge method.
 3. **Admission.** The order and gates of `git.pr_edit` (Amendment 17 item 3) apply: arguments, the
    repo-only allowlist match, `tool.check` for the verb, the repository mapping, the dispatching
    actor's credential, the platform account, the repository's name and visibility, then the pull
@@ -3025,13 +3026,18 @@ a push, admitted per branch by the push allowlist.
    parent, three, either parent different, or a commit read that fails leaves the receipt
    `unknown` with `parents_mismatch`, carrying the new head, that base commit and the parents read.
    A head moved by someone else's push between the `PUT` and the read lands here, not as a
-   success.
-6. **A refusal changes nothing.** A `422`, whether a conflict between base and head or a head that
-   moved before the platform compared it, is a definite refusal: `remote_refused`,
-   `not_committed`, with the platform's status and message carried as Amendment 30 states. Every
-   other status Amendment 30 reads as a refusal is handled the same way. A timeout, a lost reply
-   or any other answer after the `PUT` was sent is `unknown`. Nothing retries, and no second `PUT`
-   is sent.
+   success. The platform's reference does not say that the pull request's reported base is the
+   base branch's tip at the merge, so the implementation pull request carries one live trial on a
+   scratch pull request that records the new head's parents beside the reported base. If they
+   differ, this item is amended before the verb ships. Until then the check stands as written: it
+   fails toward `unknown`, never toward a false commit.
+6. **A refusal changes nothing.** Any `422`, whatever its cause, is a definite refusal:
+   `remote_refused`, `not_committed`, with the platform's status and message carried as
+   Amendment 30 states. A `403`, and every other status Amendment 30 reads as a refusal, is
+   handled the same way. A conflict the platform refuses with a `422` ends here; a conflict it
+   accepts with a `202` and never applies ends as `unknown` with `head_not_moved` under item 4. A
+   timeout, a lost reply or any other answer after the `PUT` was sent is `unknown`. Nothing
+   retries, and no second `PUT` is sent.
 7. **`git.reconcile` leaves it unknown.** A head that moves later can be anyone's push or update,
    so a later read cannot show that this receipt caused it. Reconcile returns the receipt
    unchanged without resolving a credential or touching the platform.
@@ -3062,9 +3068,10 @@ updating a head in a fork, and waiting for the checks the new head starts.
      second parent other than the reported base, and a failing commit read each leave the receipt
      `unknown` with `parents_mismatch` and the shas named. The correct two parents commit
      (control).
-227. A `422` for a conflict and a `422` for a moved head each refuse `remote_refused`,
-     `not_committed`, with the status and message carried. A lost reply after the `PUT` is
-     `unknown`. No arm sends a second `PUT`.
-228. `git.reconcile` returns an unknown receipt unchanged with no platform request and no credential
+227. A `422` carrying a conflict message, a `422` for a moved head and a `403` each refuse
+     `remote_refused`, `not_committed`, with the status and message carried.
+228. A conflict answered `202` whose head never moves is `unknown` with `head_not_moved`. A lost
+     reply after the `PUT` is `unknown`. No arm sends a second `PUT`.
+229. `git.reconcile` returns an unknown receipt unchanged with no platform request and no credential
      read. A local mapping refuses `remote_scheme` with no credential read. The classifier lists the
      verb as a write and every published verb total counts it.
