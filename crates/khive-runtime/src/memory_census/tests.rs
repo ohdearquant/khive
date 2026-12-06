@@ -262,6 +262,28 @@ async fn resume_rechecks_exact_live_carrier_version_value_and_namespace() {
 }
 
 #[tokio::test]
+async fn visible_set_swap_with_equal_primary_and_count_refuses_resume() {
+    let mut rows = vec![note(Uuid::from_u128(1), "work", Some("12345678"), false)];
+    rows.extend((1..=20).map(|number| note(target(number), "hidden", None, true)));
+    let runtime = setup(rows).await;
+    let read = token(&["work", "alpha"]);
+    let next = MemoryCensusScope::new(&runtime, &read)
+        .read_page(None, 8)
+        .await
+        .unwrap()
+        .next
+        .expect("first page must leave a continuation");
+    let swapped = token(&["work", "beta"]);
+    let resumed = MemoryCensusScope::new(&runtime, &swapped)
+        .page(Some(&next))
+        .await;
+    assert!(
+        matches!(resumed, Err(MemoryCensusError::CursorUnavailable)),
+        "a cursor minted under one visible set resumed under another"
+    );
+}
+
+#[tokio::test]
 async fn scope_and_purpose_refuse_before_any_carrier_read() {
     let (runtime, read, next) = resumable().await;
     let before = runtime
