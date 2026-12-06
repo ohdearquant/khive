@@ -75,4 +75,39 @@ transaction across a caller's later create/link requests.
 Production dependencies are shared types, serde, serde_json and thiserror. Runtime, KG,
 FormalPack and Tokio are development dependencies for the integration tests, which inspect
 stored entities and edges after real dispatch. This crate adds no pack, verb, schema, CLI,
-layout, model inference or corpus producer.
+model inference or corpus producer.
+
+## Goal overlay planning
+
+`overlay_goals` accepts goal-only `RawDecl` records, an exact territory namespace, and
+`TerritoryAnchor` values supplied by its caller. The builtin `goal` subtype and its aliases
+are accepted here; they remain outside `FormalExtractor`'s five declaration kinds. Goals
+are not subject to declaration significance or taxonomy filtering. Every output borrows
+its original goal, including its untouched statement, description and reference list.
+
+Each distinct exact reference is looked up only in the named territory namespace. The
+planner checks known targets against the existing formal `goal depends_on` endpoint rules.
+Only theorem, definition, structure and axiom concepts are allowed. It does not derive a
+restatement, proof attempt or checker verdict. Duplicate names in the selected territory
+refuse the complete plan; case changes, prefixes and foreign namespaces never select an
+anchor by fallback.
+
+A goal's position is the arithmetic mean of its sorted, distinct, known targets with
+finite stored coordinates. One target contributes one vote, regardless of repeated refs.
+The planner uses the territory's coordinates directly, without relayout, normalization,
+scatter or embeddings. Arithmetic rescales temporarily only if a sum overflows, then
+restores the original coordinate frame. Territory inputs are never changed.
+
+Every distinct reference is returned in exact-name order with an explicit status:
+`Anchored`, `Unknown`, `MissingPosition` or `NonFinitePosition`. Known targets without usable
+coordinates retain their dependency meaning but supply no geometric anchor. Unknown names
+remain source evidence and do not identify an endpoint. A goal without any usable anchor
+remains in the result with `position: None`; callers can count these goals as unplaced and
+omit their stored position. The planner never assigns an arbitrary origin or drops a goal.
+
+This is a pure planning API, not an authority or an ingest operation. A consumer must obtain
+territory rows through its normal admitted reads, retain the resulting exact target IDs,
+and submit goal creates and allowed links through ordinary registry dispatch. Goal and
+territory names need separate namespace-aware ID maps. The caller is responsible for
+separate frontier and territory namespaces, stable identity, and reporting committed work.
+No store snapshot, automatic refresh of old positions, or whole-ingest transaction is implied.
