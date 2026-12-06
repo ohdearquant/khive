@@ -21,9 +21,10 @@ gains a check.
 **Proposed qualification**, not in force until accepted: 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
 lets a verb declare that it reads the caller's default read set while it writes the named namespace; every verb
 that does not declare keeps Rule 3 as written.
-**Proposed qualification**, not in force until accepted: 2026-12-04, [namespace bindings at the enrollment gate](#qualification-namespace-bindings-at-the-enrollment-gate)
+**Qualified**: 2026-12-06, [namespace bindings at the enrollment gate](#qualification-namespace-bindings-at-the-enrollment-gate)
 lets an operator name, per namespace, the actors that may read it and the actors that may write it. A namespace
-with no binding keeps every rule as written, and by-ID resolution keeps Rule 9 as written.
+with no binding keeps every rule as written, and by-ID resolution keeps Rule 9 as written (proposed 2026-12-04;
+accepted 2026-12-06, #7527).
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -304,7 +305,7 @@ dispatches inside that call.
 
 ### Qualification: namespace bindings at the enrollment gate
 
-**Status**: proposed, dated 2026-12-04. It adds a policy to the static enrollment gate of
+**Status**: accepted 2026-12-06 (#7527), proposed 2026-12-04. It adds a policy to the static enrollment gate of
 [ADR-129](ADR-129-fail-closed-gate-default.md) and three fields to the gate request. A deployment
 that configures no binding sees no change in behaviour or in its configuration fingerprint.
 
@@ -421,13 +422,9 @@ convention between those records and every other enrolled actor.
    one. `neighbors` and `traverse` return the edges and neighbour records in the caller's read
    scope, as point 2 of the accepted qualification on `neighbors` and `traverse` decides, so an
    actor outside `N`'s `read` list, whose read set cannot hold `N` (point 3), receives no record of
-   `N` from them. The implementation today returns more: a neighbour reached through an edge in
-   the read scope is returned whatever its own namespace, and a note neighbour outside the scope
-   carries its name and kind, and under `projection="full"` its content (#7285). `get` on an edge
-   also lists the notes that annotate it, and that list is a multi-record read as well: the
-   `annotates` edges of a record named by id are listed with no namespace predicate, and each note
-   is returned with its content whatever its namespace. That departs from Rule 3b (#7286). Until
-   both are fixed, the observe rows of point 6 show how often they happen.
+   `N` from them, in any projection (#7285). `get` on an edge also lists the notes that annotate it,
+   and that list is a multi-record read as well: it holds only the notes in the caller's read scope
+   (#7286).
 
 6. **Observe mode.** With `namespace_binding_mode = "observe"` the gate admits every request a
    binding would refuse, and the dispatch audit row of that request carries `would_refuse` with the
@@ -496,8 +493,7 @@ convention between those records and every other enrolled actor.
   a record in `local`. An actor outside `N`'s `read` list calls `neighbors` on the `local` record
   in each projection: neither record of `N` is among the hits, under `enforce` and under
   `observe`. Controls: a `local` neighbour of the same record is among the hits, and the same
-  call by an actor in `N`'s `read` list returns both records of `N`. This arm fails today (#7285)
-  and passes when that fix lands.
+  call by an actor in `N`'s `read` list returns both records of `N` (#7285).
 - (xvii) Scheduled action. An actor outside `N`'s `write` list schedules an action with
   `namespace=N`: refused when it is created. An action scheduled in `N` by an actor in the list
   before a binding leaving that actor out is configured is refused when it fires. Control: an
