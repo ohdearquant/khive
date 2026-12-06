@@ -5,7 +5,9 @@ fn shared_builder_selects_demand_and_recognizes_both_launch_modes() {
     let packs = vec!["kg".to_owned(), "schedule".to_owned()];
     let command = daemon_launch_command(
         std::path::Path::new("kkernel"),
-        Some(std::path::Path::new("fixture.toml")),
+        Some(&crate::args::DaemonConfigSelection::Explicit(
+            "fixture.toml".into(),
+        )),
         Some("fixture.db"),
         Some(&packs),
     );
@@ -45,6 +47,24 @@ fn spawn_overrides_preserve_discovered_and_explicit_configuration() {
     let discovered = std::path::Path::new("discovered.toml");
     let explicit = std::path::Path::new("explicit.toml");
 
+    let (selection, _) =
+        super::select_daemon_spawn_config(None, Some("fixture.db"), Some(discovered), true);
+    assert_eq!(
+        selection,
+        Some(crate::args::DaemonConfigSelection::Discovered(
+            discovered.to_owned()
+        ))
+    );
+    let command = daemon_launch_command(
+        std::path::Path::new("kkernel"),
+        selection.as_ref(),
+        None,
+        None,
+    );
+    let args = <crate::args::Args as clap::Parser>::try_parse_from(command.get_args()).unwrap();
+    assert!(args.config_discovered);
+    assert_eq!(args.config.as_deref(), Some(discovered));
+
     assert_eq!(
         super::select_daemon_spawn_overrides(None, Some("fixture.db"), Some(discovered), true),
         (Some(discovered.to_path_buf()), None),
@@ -62,6 +82,34 @@ fn spawn_overrides_preserve_discovered_and_explicit_configuration() {
         super::select_daemon_spawn_overrides(None, Some("fixture.db"), Some(discovered), false),
         (None, Some("fixture.db".to_owned())),
     );
+}
+
+#[test]
+fn discovered_daemon_config_cannot_supply_host_screening_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("discovered.toml");
+    std::fs::write(
+        &file,
+        r#"[git_write]
+public_write_rules = [{ id = "synthetic_rule", fields = ["title"], contains = "synthetic config marker" }]
+"#,
+    )
+    .unwrap();
+    let config = crate::args::DaemonConfigSelection::Discovered(file);
+    let packs = ["kg".to_owned()];
+    let result = super::launch::preflight_daemon_launch_with_selection(
+        Some(&config),
+        Some(":memory:"),
+        Some(&packs),
+    );
+    let error = result.expect_err("forwarded config retains its discovery origin");
+    let diagnostic = format!("{error:#}");
+    assert!(
+        diagnostic.contains("git_write.public_write_rules"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("synthetic_rule"));
+    assert!(!diagnostic.contains("synthetic config marker"));
 }
 
 fn isolated_launch_environment() -> bool {
@@ -107,7 +155,9 @@ fn launch_preflight_parser_consumes_mcp_as_program_name() {
     let packs = vec!["kg".to_owned(), "schedule".to_owned()];
     let command = daemon_launch_command(
         std::path::Path::new("kkernel"),
-        Some(config),
+        Some(&crate::args::DaemonConfigSelection::Explicit(
+            config.to_owned(),
+        )),
         Some("selected.db"),
         Some(&packs),
     );

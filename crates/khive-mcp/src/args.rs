@@ -3,7 +3,7 @@
 //! These are the args the `kkernel mcp` subcommand flattens. Logging is owned by
 //! the binary's global `--log`, so it is intentionally absent here.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use khive_runtime::Namespace;
@@ -33,6 +33,30 @@ impl From<LifetimeMode> for khive_runtime::daemon::DaemonLifetime {
         match mode {
             LifetimeMode::Demand => Self::Demand,
             LifetimeMode::Persistent => Self::Persistent,
+        }
+    }
+}
+
+/// Configuration file selection carried from a daemon parent into its child.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DaemonConfigSelection {
+    /// A file explicitly selected by the host.
+    Explicit(PathBuf),
+    /// A file selected by ordinary discovery and forwarded to preserve its anchor.
+    Discovered(PathBuf),
+}
+
+impl DaemonConfigSelection {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Explicit(path) | Self::Discovered(path) => path,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn into_path(self) -> PathBuf {
+        match self {
+            Self::Explicit(path) | Self::Discovered(path) => path,
         }
     }
 }
@@ -103,6 +127,10 @@ pub struct Args {
     ///   3. ~/.khive/config.toml
     #[arg(long = "config", env = "KHIVE_CONFIG")]
     pub config: Option<PathBuf>,
+
+    /// Preserve repository-discovery provenance when a daemon parent forwards the selected file.
+    #[arg(long, hide = true, requires_all = ["config", "daemon"])]
+    pub config_discovered: bool,
 
     /// Run as a daemon over a Unix socket instead of a foreground transport.
     ///
