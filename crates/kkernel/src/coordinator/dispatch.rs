@@ -833,12 +833,15 @@ impl SubstrateCoordinator {
         extra_visible: &[Namespace],
     ) -> RuntimeResult<(Vec<SearchHit>, Vec<NoteSearchHit>, Vec<BackendSearchResult>)> {
         ensure_search_active()?;
+        self.validate_rerank_spaces(request)?;
         let started = search_profile::start();
         let (mut entity_hits, mut note_hits, per_backend) = self
             .fan_out_search_candidates_with_visibility(request, namespace, extra_visible, None)
             .await;
         ensure_search_active()?;
         search_profile::fanout(started, &entity_hits, &note_hits, &per_backend);
+        self.rerank_search_hits(request, namespace, extra_visible, &mut entity_hits)
+            .await?;
         let started = search_profile::start();
         self.finalize_search_hits(&mut entity_hits, &mut note_hits, request, namespace)
             .await?;

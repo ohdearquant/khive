@@ -216,13 +216,20 @@ pub struct HandlerDef {
 /// corrupt their response for downstream chaining — e.g. `get` returns UUIDs
 /// that callers pipe into `link`; shortening them here breaks the chain.
 ///
-/// The policy is carried as a `const` in [`HandlerDef`] so the registry can
-/// consult it before applying the presentation transform.
+/// [`HandlerDef::presentation_policy`] resolves the policy from the exact
+/// registered handler name without adding a required struct-literal field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum VerbPresentationPolicy {
     /// Apply the caller's requested `PresentationMode` unchanged.
     #[default]
     Standard,
+    /// Apply ordinary presentation while retaining declared root collections.
+    ///
+    /// A declaration applies only when the result is an object and the named
+    /// root member is an array. It never creates an absent member, preserves a
+    /// same-named nested member, or changes scalar/null presentation. Array
+    /// members still receive the ordinary Agent transform.
+    StructuralRootArrays(&'static [&'static str]),
     /// Always use `Verbose` output regardless of the caller's mode.
     ///
     /// Declared verbs: `get`, `link`, `query`, `traverse`, `neighbors`,
@@ -268,6 +275,26 @@ pub enum VerbPresentationPolicy {
     RecallCompact,
 }
 
+impl VerbPresentationPolicy {
+    /// Structural array members of a result's root object, if present.
+    ///
+    /// A renderer uses these declarations only for actual root arrays; bare
+    /// arrays, absent fields, nested fields and optional diagnostics keep their
+    /// existing behavior. This method declares no cursor or scalar policy.
+    /// Specialized modes still govern their receipt, continuation and row
+    /// transforms. `AlwaysVerbose` retains the entire result independently.
+    pub const fn structural_root_arrays(self) -> &'static [&'static str] {
+        match self {
+            Self::StructuralRootArrays(fields) => fields,
+            Self::StreamBatchReceipts | Self::RecallCompact => &["results"],
+            Self::GtdTaskPage => &["items", "tasks"],
+            Self::AgendaContinuation => &["events"],
+            Self::SessionList => &["sessions"],
+            Self::Standard | Self::AlwaysVerbose | Self::StreamAppendReceipt => &[],
+        }
+    }
+}
+
 impl HandlerDef {
     /// Resolve the presentation policy for this handler.
     ///
@@ -276,7 +303,9 @@ impl HandlerDef {
     /// of the caller's requested presentation mode.
     ///
     /// Stream writers retain exact receipt timestamps while keeping other
-    /// Agent transforms. Unlisted verbs use `Standard`.
+    /// Agent transforms. Collection handlers declare root arrays independently
+    /// of optional response modes; no absent field is synthesized. Unlisted
+    /// verbs use `Standard`.
     pub fn presentation_policy(&self) -> VerbPresentationPolicy {
         match self.name {
             "get"
@@ -298,10 +327,91 @@ impl HandlerDef {
             "schedule.agenda" => VerbPresentationPolicy::AgendaContinuation,
             "session.list" => VerbPresentationPolicy::SessionList,
             "memory.recall" => VerbPresentationPolicy::RecallCompact,
+            "verbs" => VerbPresentationPolicy::StructuralRootArrays(&["verbs"]),
+            "context" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["anchor_edges", "anchors", "edges"])
+            }
+            "brain.event_page" | "exec.events" | "telemetry.read" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["events"])
+            }
+            "brain.profiles" => VerbPresentationPolicy::StructuralRootArrays(&["profiles"]),
+            "brain.bindings" => VerbPresentationPolicy::StructuralRootArrays(&["bindings"]),
+            "comm.inbox" | "comm.thread" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["messages"])
+            }
+            "comm.suppression_list" | "code.list" | "code.search" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["items"])
+            }
+            "comm.health" | "telemetry.channels" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["channels"])
+            }
+            "comm.probe" => VerbPresentationPolicy::StructuralRootArrays(&["new_messages"]),
+            "knowledge.list" | "knowledge.search" | "knowledge.suggest" | "knowledge.topic"
+            | "web.search" => VerbPresentationPolicy::StructuralRootArrays(&["results"]),
+            "knowledge.lint" => VerbPresentationPolicy::StructuralRootArrays(&["violations"]),
+            "tool.list" => VerbPresentationPolicy::StructuralRootArrays(&["tools"]),
+            "tool.suggest" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["capabilities", "results"])
+            }
+            "tool.requests" => VerbPresentationPolicy::StructuralRootArrays(&["requests"]),
+            "tool.policies" => VerbPresentationPolicy::StructuralRootArrays(&["policies"]),
+            "code.deps" => VerbPresentationPolicy::StructuralRootArrays(&["edges"]),
+            "git.receipts" => VerbPresentationPolicy::StructuralRootArrays(&["receipts"]),
+            "git.status" | "exec.tree_get" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["entries"])
+            }
+            "git.log" => VerbPresentationPolicy::StructuralRootArrays(&["commits"]),
+            "git.pr_list" => VerbPresentationPolicy::StructuralRootArrays(&["pull_requests"]),
+            "git.issue_list" => VerbPresentationPolicy::StructuralRootArrays(&["issues"]),
+            "exec.runs" | "charter.runs" => VerbPresentationPolicy::StructuralRootArrays(&["runs"]),
+            "exec.tree_diff" => VerbPresentationPolicy::StructuralRootArrays(&["changed"]),
+            "forms.resolve" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["general", "hits", "near"])
+            }
+            "forms.neighbourhood" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "constraints",
+                "edges",
+                "nodes",
+                "outline",
+                "purposes",
+                "rules",
+                "subjects",
+            ]),
+            "forms.subjects" => VerbPresentationPolicy::StructuralRootArrays(&["subjects"]),
+            "forms.lint" => VerbPresentationPolicy::StructuralRootArrays(&[
+                "fields_without_definition",
+                "fields_without_items",
+                "forms_without_document_type",
+                "malformed_bindings",
+                "minted_document_types",
+                "missing_required",
+                "missing_source",
+                "rules_without_conclusion",
+                "rules_without_premise",
+                "shared_names",
+                "unbound_items",
+                "values_without_options",
+            ]),
+            "forms.export" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["edges", "log", "nodes"])
+            }
+            "operation.frontier" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["groups", "items"])
+            }
+            "operation.resolve" => {
+                VerbPresentationPolicy::StructuralRootArrays(&["lapsed", "subjects"])
+            }
+            "charter.waiting" => VerbPresentationPolicy::StructuralRootArrays(&["waiting"]),
+            "charter.list" => VerbPresentationPolicy::StructuralRootArrays(&["charters"]),
+            "moodboard.search" => VerbPresentationPolicy::StructuralRootArrays(&["hits"]),
             _ => VerbPresentationPolicy::Standard,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pack_presentation_policy_tests.rs"]
+mod presentation_policy_tests;
 
 /// Backward-compatible type alias.  Existing code that names `VerbDef` still
 /// compiles; new code should use `HandlerDef` directly.

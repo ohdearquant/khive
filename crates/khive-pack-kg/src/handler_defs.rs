@@ -41,6 +41,13 @@ pub(crate) static SEARCH_PARAMS: &[ParamDef] = &[
         resolution_mode: IdResolutionMode::NotApplicable,
     },
     ParamDef {
+        name: "rerank",
+        param_type: "boolean",
+        required: false,
+        description: "Opt in to cosine reranking of entity candidates in the configured default embedding engine before the rank floor and limit (default false). Requires a nonempty query and an available engine; note search refuses true. Missing vectors retain incoming scores. Explicit time ordering still takes precedence. The candidate window is bounded at min(limit × 50, 500).",
+        resolution_mode: IdResolutionMode::NotApplicable,
+    },
+    ParamDef {
         name: "text_mode",
         param_type: "string",
         required: false,
@@ -1217,7 +1224,7 @@ pub(crate) static KG_HANDLERS: [HandlerDef; 32] = [
                 name: "after",
                 param_type: "string",
                 required: false,
-                description: "Opaque cursor from a prior limited response. Pass an empty string to start a cursor walk; requires an explicit limit. Results continue in weight-descending, neighbor-id-ascending, edge-id-ascending order.",
+                description: "Opaque cursor from a prior limited response. Pass an empty string to start a cursor walk; requires an explicit limit. Results continue in weight-descending, neighbor-id-ascending, edge-id-ascending order. A capped scan can return an encrypted continuation even with no visible neighbors. Reuse the same query, limit, projection and caller/read scope. Encrypted cursors last only for the issuing process and runtime binding; neighbor_cursor_unavailable after a restart or deploy means list again from the start without after. Visible JSON cursors remain accepted.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {

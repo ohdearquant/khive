@@ -1,14 +1,24 @@
 use super::super::StorageBackend;
 use crate::sql_bridge::SqlBridge;
 use async_trait::async_trait;
-use khive_storage::{AtomicUnitOp, SqlAccess, SqlReader, SqlWriter, StorageResult};
+use khive_storage::{AtomicUnitOp, DatabaseCopy, SqlAccess, SqlReader, SqlWriter, StorageResult};
 use std::any::Any;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[async_trait]
 impl SqlAccess for StorageBackend {
     fn database_path(&self) -> Option<std::path::PathBuf> {
         self.sql().database_path()
+    }
+
+    async fn copy_database(
+        &self,
+        destination: &Path,
+        deadline: Instant,
+    ) -> StorageResult<DatabaseCopy> {
+        self.sql().copy_database(destination, deadline).await
     }
 
     async fn reader(&self) -> StorageResult<Box<dyn SqlReader>> {

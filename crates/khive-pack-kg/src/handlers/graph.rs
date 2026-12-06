@@ -6,7 +6,10 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use khive_runtime::{KgNeighborRead, NamespaceToken, Resolved, RuntimeError, VerbRegistry};
+use khive_runtime::{
+    KgNeighborRead, NamespaceToken, NeighborContinuation, NeighborCursorQuery, NeighborCursorScope,
+    Resolved, RuntimeError, VerbRegistry,
+};
 use khive_storage::types::{
     LimitReport, NeighborCursor, NeighborHit, NeighborQuery, TraversalExecutionBudget,
     TraversalOptions, TraversalRequest, DEFAULT_TRAVERSAL_LIMIT, MAX_TRAVERSAL_DEPTH,
@@ -87,12 +90,6 @@ impl KgPack {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
-        let after = p
-            .after
-            .as_deref()
-            .map(Self::parse_neighbor_cursor)
-            .transpose()?
-            .flatten();
         if p.after.is_some() && p.limit.is_none() {
             return Err(RuntimeError::InvalidInput(
                 "neighbors requires an explicit limit when `after` is supplied".into(),
@@ -132,6 +129,36 @@ impl KgPack {
             limit: effective_limit.map(|limit| limit.saturating_add(1)),
             min_weight: p.min_weight,
         };
+        let binding_query = NeighborQuery {
+            limit: effective_limit,
+            ..query.clone()
+        };
+        let cursor_scope = NeighborCursorScope::new(
+            &self.runtime,
+            token,
+            node_id,
+            NeighborCursorQuery {
+                query: &binding_query,
+                neighbor_kinds: neighbor_kinds.as_deref(),
+                projection: match projection {
+                    NeighborProjection::Record => "record",
+                    NeighborProjection::Edge => "edge",
+                    NeighborProjection::Summary => "summary",
+                    NeighborProjection::Full => "full",
+                },
+                include_entity_type: p.include_entity_type.unwrap_or(false),
+            },
+            &mailbox_view,
+        )?;
+        // Visible JSON cursors retain their existing path. An encrypted token
+        // that cannot be opened never falls back to a plaintext interpretation.
+        let (after, continuation) = match p.after.as_deref() {
+            None | Some("") => (None, None),
+            Some(raw) if raw.trim_start().starts_with('{') => {
+                (Self::parse_neighbor_cursor(raw)?, None)
+            }
+            Some(raw) => (None, Some(cursor_scope.open(raw)?)),
+        };
         let origin = match self.runtime.resolve_by_id(token, node_id).await? {
             Some(origin) => Some(origin),
             None => {
@@ -157,8 +184,8 @@ impl KgPack {
             query.limit = None;
         }
         let admitted_target = query.limit;
-        let (mut hits, scan_incomplete) = if !anchor_permitted {
-            (Vec::new(), false)
+        let (mut hits, scan_after) = if !anchor_permitted {
+            (Vec::new(), None)
         } else {
             let namespaces = if admitted_target.is_some() {
                 token
@@ -170,7 +197,7 @@ impl KgPack {
             } else {
                 vec![None]
             };
-            let mut merged = Vec::new();
+            let mut scans = Vec::new();
             let mut scan_incomplete = false;
             for namespace in namespaces {
                 let mut windows = admitted_target
@@ -184,45 +211,58 @@ impl KgPack {
                         enrich,
                         namespace: namespace.clone(),
                     };
-                    let window = if origin.is_some() {
-                        self.runtime
-                            .neighbors_for_resolved_kg_read_with_entity_kinds(
-                                token, node_id, options,
-                            )
-                            .await?
-                    } else {
-                        registry
-                            .neighbors_for_kg_read_with_entity_kinds(
-                                &self.runtime,
-                                token,
-                                node_id,
-                                options,
-                            )
-                            .await?
-                    };
-                    // Records outside the read scope are already gone from the
-                    // window (ADR-007, `neighbors` and `traverse` qualification,
-                    // point 2); ids the graph's backend holds no record for are
-                    // screened on the other backends. The scanned count, taken
-                    // before any screen, decides whether storage is exhausted.
-                    let raw_count = window.scanned;
-                    let entity_kinds = window.entity_kinds;
-                    let outside = registry
-                        .kg_ids_outside_read_scope_elsewhere(
-                            &self.runtime,
-                            token,
-                            window.unresolved.into_iter().collect(),
-                        )
-                        .await?;
-                    let mut visible_hits = Vec::with_capacity(raw_count);
-                    for hit in window.hits {
-                        if outside.contains(&hit.node_id) {
-                            continue;
+                    let scan = match (origin.is_some(), continuation.as_ref()) {
+                        (true, Some(cursor)) => {
+                            registry
+                                .neighbors_for_resolved_kg_read_continuation(
+                                    &self.runtime,
+                                    token,
+                                    node_id,
+                                    options,
+                                    &cursor_scope,
+                                    cursor,
+                                )
+                                .await?
                         }
+                        (false, Some(cursor)) => {
+                            registry
+                                .neighbors_for_kg_read_continuation(
+                                    &self.runtime,
+                                    token,
+                                    node_id,
+                                    options,
+                                    &cursor_scope,
+                                    cursor,
+                                )
+                                .await?
+                        }
+                        (true, None) => {
+                            registry
+                                .neighbor_scan_for_resolved_kg_read(
+                                    &self.runtime,
+                                    token,
+                                    node_id,
+                                    options,
+                                )
+                                .await?
+                        }
+                        (false, None) => {
+                            registry
+                                .neighbor_scan_for_kg_read(&self.runtime, token, node_id, options)
+                                .await?
+                        }
+                    };
+                    // Inspect immutable, destination-screened rows to decide
+                    // whether this namespace needs a larger physical window.
+                    let window = scan.window();
+                    let raw_count = window.scanned;
+                    let mut visible_count = 0;
+                    for hit in &window.hits {
                         let allowed = match permitted.get(&hit.node_id) {
                             Some(allowed) => *allowed,
                             None => {
-                                let allowed = if entity_kinds
+                                let allowed = if window
+                                    .entity_kinds
                                     .get(&hit.node_id)
                                     .is_some_and(|kind| kind != "message")
                                 {
@@ -233,7 +273,7 @@ impl KgPack {
                                         registry,
                                         token,
                                         &mailbox_view,
-                                        &hit,
+                                        hit,
                                     )
                                     .await?
                                 };
@@ -241,23 +281,29 @@ impl KgPack {
                                 allowed
                             }
                         };
-                        if allowed {
-                            visible_hits.push(hit);
-                        }
+                        visible_count += usize::from(allowed);
                     }
                     let Some(window) = query.limit else {
-                        merged.extend(visible_hits);
+                        scans.push(scan.retain_hits(
+                            |hit| permitted.get(&hit.node_id).copied().unwrap_or(false),
+                            admitted_target.map(|target| target as usize),
+                        ));
                         break;
                     };
-                    if visible_hits.len() >= admitted_target.unwrap_or(window) as usize
+                    if visible_count >= admitted_target.unwrap_or(window) as usize
                         || raw_count < window as usize
                     {
-                        visible_hits.truncate(admitted_target.unwrap_or(window) as usize);
-                        merged.extend(visible_hits);
+                        scans.push(scan.retain_hits(
+                            |hit| permitted.get(&hit.node_id).copied().unwrap_or(false),
+                            admitted_target.map(|target| target as usize),
+                        ));
                         break;
                     }
                     if window >= MESSAGE_NEIGHBOR_SCAN_CAP {
-                        merged.extend(visible_hits);
+                        scans.push(scan.retain_hits(
+                            |hit| permitted.get(&hit.node_id).copied().unwrap_or(false),
+                            admitted_target.map(|target| target as usize),
+                        ));
                         scan_incomplete = true;
                         break;
                     }
@@ -266,10 +312,46 @@ impl KgPack {
                     }
                 }
             }
+            // A capped namespace can have unseen rows before another
+            // namespace's watermark. Emit only the common examined prefix;
+            // retain later visible rows for the next request instead of skipping
+            // them when advancing past an empty or short screened page.
+            let mut boundary: Option<NeighborContinuation> = None;
+            if scan_incomplete {
+                for scan in &scans {
+                    if let Some(candidate) = cursor_scope.scan_boundary(scan)? {
+                        let earlier = match &boundary {
+                            Some(current) => candidate.precedes(current)?,
+                            None => true,
+                        };
+                        if earlier {
+                            boundary = Some(candidate);
+                        }
+                    }
+                }
+                if boundary.is_none() {
+                    return Err(RuntimeError::Internal(
+                        "incomplete neighbor scan has no continuation boundary".into(),
+                    ));
+                }
+            }
+            let mut merged = Vec::new();
+            for scan in scans {
+                let window = match &boundary {
+                    Some(boundary) => scan.into_prefix(&cursor_scope, boundary)?,
+                    None => scan.into_window(),
+                };
+                merged.extend(
+                    window
+                        .hits
+                        .into_iter()
+                        .filter(|hit| permitted.get(&hit.node_id).copied().unwrap_or(false)),
+                );
+            }
             merged.sort_by_key(|hit| (hit.node_id, hit.edge_id));
             merged.dedup_by_key(|hit| (hit.node_id, hit.edge_id));
             merged.sort_by(compare_neighbor_hits);
-            (merged, scan_incomplete)
+            (merged, boundary)
         };
         // entity_type is a cheap String field already fetched in the same
         // entity batch, so the clear happens handler-side rather than
@@ -289,13 +371,23 @@ impl KgPack {
             hits.truncate(limit as usize);
         }
         let next_after = if has_more {
-            hits.last().map(|hit| NeighborCursor {
-                weight: hit.weight,
-                node_id: hit.node_id,
-                edge_id: hit.edge_id,
-            })
+            hits.last()
+                .map(|hit| {
+                    serde_json::to_string(&NeighborCursor {
+                        weight: hit.weight,
+                        node_id: hit.node_id,
+                        edge_id: hit.edge_id,
+                    })
+                })
+                .transpose()
+                .map_err(|error| {
+                    RuntimeError::Internal(format!("serialize neighbor cursor: {error}"))
+                })?
         } else {
-            None
+            scan_after
+                .as_ref()
+                .map(|cursor| cursor_scope.seal(cursor))
+                .transpose()?
         };
         let edges: Vec<Option<(Uuid, Uuid, Option<Value>)>> = match projection {
             NeighborProjection::Summary => vec![None; hits.len()],
@@ -401,10 +493,9 @@ impl KgPack {
             let report = LimitReport::new(requested, effective_limit.unwrap_or(requested)).value();
             let mut response = serde_json::json!({
                 "neighbors": responses,
-                "next_after": next_after.map(|cursor| serde_json::to_string(&cursor)).transpose()
-                    .map_err(|error| RuntimeError::Internal(format!("serialize neighbor cursor: {error}")))?,
+                "next_after": next_after,
             });
-            if scan_incomplete {
+            if !has_more && scan_after.is_some() {
                 response["scan_incomplete"] = serde_json::json!(true);
             }
             if let Some(hidden) = &hidden_incoming_edges {

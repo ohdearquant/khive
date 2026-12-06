@@ -23,8 +23,9 @@ use crate::atomic_message::{
 };
 use crate::atomic_plan::{PlanStatement, PostCommitEffect};
 use crate::atomic_runner::{
-    apply_plan, run_prepared_atomic_unit, AtomicOpFailure, AtomicOpPlan,
-    CommittedPostCommitEffects, PreparedAtomicError, PreparedAtomicOp, PreparedAtomicOutcome,
+    apply_plan_preserving_storage, run_prepared_atomic_unit, AtomicOpFailure, AtomicOpPlan,
+    CommittedPostCommitEffects, PlanExecutionFailure, PreparedAtomicError, PreparedAtomicOp,
+    PreparedAtomicOutcome,
 };
 use crate::note_write::{
     NoteFence, NoteFences, NoteWriteConflict, NoteWriteGuard, NoteWriteOptions,
@@ -489,6 +490,8 @@ async fn observation_clock(writer: &mut dyn SqlWriter) -> Result<i64, StorageErr
 struct BatchFailure {
     member: Option<usize>,
     error: RuntimeError,
+    // Only a real plan storage failure is retained for the settled rollback log.
+    storage_failure: Option<AtomicOpFailure>,
 }
 
 async fn run_prepared_stream_batch(
@@ -524,6 +527,7 @@ async fn run_prepared_stream_batch(
                     failure: BatchFailure {
                         member: None,
                         error: error.into(),
+                        storage_failure: None,
                     },
                     message: "stream batch predicate refused".into(),
                 });
@@ -548,6 +552,7 @@ async fn run_prepared_stream_batch(
                             failure: BatchFailure {
                                 member: Some(member.index),
                                 error: conflict.into_error().into(),
+                                storage_failure: None,
                             },
                             message: "stream append fence refused".into(),
                         });
@@ -555,8 +560,15 @@ async fn run_prepared_stream_batch(
                 }
             }
             for member in members {
-                let result =
-                    apply_stream_member(writer, &namespace, &mut heads, member.action).await;
+                let mut storage_failure = None;
+                let result = apply_stream_member(
+                    writer,
+                    &namespace,
+                    &mut heads,
+                    member.action,
+                    &mut storage_failure,
+                )
+                .await;
                 match result {
                     Ok((value, effect)) => {
                         results.push(value);
@@ -569,6 +581,7 @@ async fn run_prepared_stream_batch(
                             failure: BatchFailure {
                                 member: Some(member.index),
                                 error,
+                                storage_failure,
                             },
                             message: "stream batch member refused".into(),
                         });
@@ -578,11 +591,21 @@ async fn run_prepared_stream_batch(
             Ok((results, effects))
         })
     });
-    match run_prepared_atomic_unit(access, op).await? {
+    let outcome = run_prepared_atomic_unit(access, op).await?;
+    if let PreparedAtomicOutcome::RolledBack(BatchFailure {
+        member: Some(failed_op_index),
+        storage_failure: Some(failure),
+        ..
+    }) = &outcome
+    {
+        tracing::warn!(failed_op_index, failure = ?failure, "atomic unit rolled back");
+    }
+    match outcome {
         PreparedAtomicOutcome::Committed { value, post_commit } => Ok(Ok((value, post_commit))),
         PreparedAtomicOutcome::RolledBack(BatchFailure {
             member: Some(member),
             error: RuntimeError::Khive(error),
+            ..
         }) => Ok(Err(StreamBatchRefusal {
             member,
             error: place_member(error, Some(member))?,
@@ -652,11 +675,41 @@ async fn insert_stream_entry(
     Ok(())
 }
 
+fn retain_plan_storage_failure(
+    failure: PlanExecutionFailure,
+    storage_failure: &mut Option<AtomicOpFailure>,
+) -> AtomicOpFailure {
+    match failure {
+        PlanExecutionFailure::Operation(failure) => failure,
+        PlanExecutionFailure::Storage {
+            statement_label,
+            source,
+        } => {
+            let failure = AtomicOpFailure::SqlError {
+                statement_label,
+                message: source.to_string(),
+            };
+            *storage_failure = Some(failure.clone());
+            failure
+        }
+    }
+}
+
+fn stream_plan_error(action: &str, failure: &AtomicOpFailure, storage: bool) -> RuntimeError {
+    let failure = if storage {
+        failure.to_string()
+    } else {
+        format!("{failure:?}")
+    };
+    RuntimeError::Internal(format!("stream {action} plan failed: {failure}"))
+}
+
 async fn apply_stream_member(
     writer: &mut dyn SqlWriter,
     namespace: &str,
     heads: &mut HashMap<String, i64>,
     action: PreparedBatchAction,
+    storage_failure: &mut Option<AtomicOpFailure>,
 ) -> RuntimeResult<(Value, Option<PostCommitEffect>)> {
     match action {
         PreparedBatchAction::Refused(error) => Err(error.into()),
@@ -688,9 +741,12 @@ async fn apply_stream_member(
                         }
                     }
                 })?;
-            let applied = apply_plan(writer, &plan, false).await.map_err(|error| {
-                RuntimeError::Internal(format!("stream append plan failed: {error:?}"))
-            })?;
+            let applied = apply_plan_preserving_storage(writer, &plan, false)
+                .await
+                .map_err(|failure| {
+                    let failure = retain_plan_storage_failure(failure, storage_failure);
+                    stream_plan_error("append", &failure, storage_failure.is_some())
+                })?;
             insert_stream_entry(writer, namespace, stream, next, note.id.to_string()).await?;
             Ok((
                 json!({"seq": next, "id": note.id, "created_at": micros_to_iso(note.created_at)}),
@@ -703,7 +759,10 @@ async fn apply_stream_member(
             id,
             plan,
             ..
-        } => match apply_plan(writer, &plan, false).await {
+        } => match apply_plan_preserving_storage(writer, &plan, false)
+            .await
+            .map_err(|failure| retain_plan_storage_failure(failure, storage_failure))
+        {
             Ok(applied) => {
                 // Read the row under this writer, before commit or any later
                 // writer. Preserve its existing timestamp/CAS semantics.
@@ -766,9 +825,11 @@ async fn apply_stream_member(
                 }
                 Err(crate::curation::stale_note_snapshot_error(id))
             }
-            Err(error) => Err(RuntimeError::Internal(format!(
-                "stream write plan failed: {error:?}"
-            ))),
+            Err(error) => Err(stream_plan_error(
+                "write",
+                &error,
+                storage_failure.is_some(),
+            )),
         },
     }
 }

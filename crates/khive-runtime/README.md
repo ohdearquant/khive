@@ -51,6 +51,14 @@ let entities = runtime.entities(&token)?; // Arc<dyn khive_storage::EntityStore>
 let graph = runtime.graph(&token)?; // Arc<dyn khive_storage::GraphStore>
 ```
 
+Async callers acquire notes with `runtime.notes_async(&token).await?`. It returns
+the same policy-enforcing store as `notes(&token)`, after schema initialization
+and any required legacy insertion-sequence repair have finished off the async
+worker. A caller may then safely run direct SQL that reads the notes tables.
+Concurrent cold acquisitions share the DB initialization gate and its bounded
+retry policy. The synchronous accessor remains eager for existing synchronous
+callers; hosts still complete the ADR-154 serving schema barrier before readiness.
+
 `KhiveRuntime::new` is suitable for fresh, exact-current, and in-memory
 databases. It deliberately refuses a legacy V20 database that needs verified
 application-assisted migration, with `RuntimeError::AttachmentCutoverRequired`;
@@ -77,6 +85,37 @@ single-column `create_entity_with_content_ref` seam is removed. Packs assigned
 to a secondary database must call `runtime.core().attachments()` because only
 the canonical main database participates in blob GC liveness.
 
+For an already resolved KG origin, a pack can use
+`VerbRegistry::neighbors_for_resolved_kg_read_with_entity_kinds` to obtain a window
+whose destinations have also been screened on the other configured backends. The
+caller verifies the origin and its record-kind scope first; the registry retains
+the original token and does not repeat that lookup for every namespace or page
+window. The returned scan count includes rows dropped by the destination screen.
+
+`neighbor_scan_for_kg_read` and `neighbor_scan_for_resolved_kg_read` retain screened
+rows in `KgNeighborScan`. Callers may inspect its window immutably, then use
+`into_prefix` to restrict those fetched rows to a common scan boundary. Arbitrary
+caller-supplied rows cannot be compared with a private boundary. A
+`NeighborCursorScope` binds the effective page/query parameters, projection,
+mailbox view, caller, read namespaces, anchor and runtime/backend instance. Its
+scan watermark includes rows dropped by the destination screen; among
+unexhausted namespace windows it is the earliest boundary, so a consumer can
+avoid skipping another namespace's unseen rows. The consumer still applies the
+current mailbox policy before returning hits.
+
+Encrypted continuations last only for the life of the issuing process and its
+runtime/backend binding. The format starts with version 1, followed by an
+XChaCha20-Poly1305 nonce, encrypted boundary and authentication tag, encoded as
+unpadded base64url. No durable key or per-cursor state is stored. A restart,
+deploy, changed scope or replaced runtime can invalidate a cursor. The named
+`neighbor_cursor_unavailable` refusal tells the client: "This neighbor cursor can
+expire when the process restarts or is replaced by a deploy. List again from the
+start without after." It is not an instruction to retry the same cursor.
+Existing finite visible JSON cursors keep their separate legacy path; encrypted
+cursor failures never fall back to interpreting their contents as plaintext.
+These Runtime APIs are a prerequisite for the KG consumer; existing `neighbors`
+responses do not yet emit the encrypted format.
+
 Packs are composed through the builder, not `KhiveRuntime` directly:
 
 ```rust
@@ -94,6 +133,23 @@ let result = registry
     .dispatch("search", serde_json::json!({"kind": "entity", "query": "LoRA"}))
     .await?;
 ```
+
+## Refusal audit provenance
+
+Failed handler dispatches retain their existing `error_class`. When the typed error
+establishes the refusing policy, the same audit payload also carries `policy.name`:
+`secret_gate`, `remote_namespace_read_only`, `compound_write_budget`,
+`storage_capacity_floor`, or `stream_member_immutable`. These identifiers survive
+the runtime's error-evidence and storage-write wrappers; they contain no rejected
+value, masked excerpt, namespace, volume path, or denial sentence. No `policy.rule`
+is emitted: the current public secret-match detector field accepts arbitrary text
+and does not establish a validated rule identifier.
+
+Generic handler permission errors, unauthorized errors and refusal receipts do not
+identify their policy issuer, so they keep their existing class without a `policy`
+field. Registry gate refusals and successful dispatches also have no such field.
+This provenance does not change authorization, error replies, write disposition or
+the audit persistence rules.
 
 ## Architecture
 
@@ -152,3 +208,20 @@ and the authorization gate
 ## License
 
 Apache-2.0.
+
+## Shared embedding models
+
+Hosts can [share model instances between stores](docs/api/shared-embedding-models.md)
+without sharing vector rows or named-vector caches. Fresh construction validates
+the destination configuration and index bindings before reusing the source's
+provider registry.
+
+## Direct atomic write failures
+
+Stream-batch append and keyed-write plan failures, and note restores that check a
+stored supersedes reference, report the failed statement label without its
+storage error text. After the transaction owner confirms rollback, one warning
+retains the storage cause and failed member index. Expected sequence, version,
+fence and namespace refusals keep their existing replies and do not produce
+these storage-failure warnings. The ordinary atomic runner retains its existing
+logging; direct ledger writes and other typed storage-error paths are unchanged.

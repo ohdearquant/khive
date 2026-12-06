@@ -94,6 +94,9 @@ pub struct KhiveMcpServer {
     /// `projects` on a graph verb is answered by these installs and never by
     /// the main store. `None` when the config registers no project.
     pub(super) projects: Option<Arc<super::project_selector::ProjectServing>>,
+    /// Configured project entries require completed project preparation before serving.
+    /// Registry-only construction may retain this requirement without opening project files.
+    pub(super) projects_configured: bool,
     /// The default-backend `KhiveRuntime` this server was built from, retained
     /// for non-wire background APIs that are genuinely default-backend scoped.
     /// Pack-routed owner operations must use their dedicated runtime handle

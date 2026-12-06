@@ -322,31 +322,13 @@ impl KhiveRuntime {
             .map(|window| window.hits)
     }
 
-    /// Expand a resolved origin and return visible live entity-kind hints for
-    /// mailbox endpoint checks. Lightweight projections obtain these hints in
-    /// the existing deletion-screen read, without enriching the returned hits.
-    /// Missing hints still require the owning message-note backend's policy read.
-    ///
-    /// The window also reports how many hits were read before records
-    /// outside the read scope were dropped, and which hit ids this backend
-    /// holds no record for, so the caller can screen those on other backends.
-    pub async fn neighbors_for_resolved_kg_read_with_entity_kinds(
-        &self,
-        token: &NamespaceToken,
-        node_id: Uuid,
-        options: crate::KgNeighborRead,
-    ) -> RuntimeResult<crate::KgNeighborWindow> {
-        self.neighbors_for_resolved_kg_window(token, node_id, options, true)
-            .await
-    }
-
     pub(crate) async fn neighbors_for_resolved_kg_window(
         &self,
         token: &NamespaceToken,
         node_id: Uuid,
         options: crate::KgNeighborRead,
         with_entity_kinds: bool,
-    ) -> RuntimeResult<crate::KgNeighborWindow> {
+    ) -> RuntimeResult<crate::kg_read::RawKgNeighborWindow> {
         let crate::KgNeighborRead {
             mut query,
             after,
@@ -355,15 +337,38 @@ impl KhiveRuntime {
             namespace,
         } = options;
         let namespaces = crate::kg_read::neighbor_read_namespaces(token, namespace.as_ref())?;
+        if query.limit == Some(0) {
+            return Err(RuntimeError::InvalidInput(
+                "neighbor scan limit must be positive".into(),
+            ));
+        }
         query.direction =
             normalize_symmetric_direction(query.direction, query.relations.as_deref());
         let mut hits = Vec::new();
+        let mut scan_boundary: Option<NeighborCursor> = None;
         for ns in namespaces {
             let temp = NamespaceToken::for_namespace(ns.clone());
             let mut ns_hits = self
                 .graph(&temp)?
                 .neighbors_page(node_id, query.clone(), after, neighbor_kinds.clone())
                 .await?;
+            if query
+                .limit
+                .is_some_and(|limit| ns_hits.len() >= limit as usize)
+            {
+                if let Some(last) = ns_hits.last() {
+                    let candidate = NeighborCursor {
+                        weight: last.weight,
+                        node_id: last.node_id,
+                        edge_id: last.edge_id,
+                    };
+                    if scan_boundary.as_ref().is_none_or(|current| {
+                        crate::neighbor_cursor::compare_cursors(&candidate, current).is_lt()
+                    }) {
+                        scan_boundary = Some(candidate);
+                    }
+                }
+            }
             hits.append(&mut ns_hits);
         }
         hits.sort_by_key(|h| (h.node_id, h.edge_id));
@@ -408,10 +413,11 @@ impl KhiveRuntime {
                 .then(a.node_id.cmp(&b.node_id))
                 .then(a.edge_id.cmp(&b.edge_id))
         });
-        Ok(crate::KgNeighborWindow {
+        Ok(crate::kg_read::RawKgNeighborWindow {
             hits,
             entity_kinds: screen.entity_kinds,
             scanned,
+            scan_boundary,
             unresolved,
         })
     }
@@ -861,7 +867,7 @@ impl KhiveRuntime {
             .collect();
 
         let note_map: HashMap<Uuid, Note> = if !residual_ids.is_empty() {
-            if let Ok(store) = self.notes(token) {
+            if let Ok(store) = self.notes_async(token).await {
                 store
                     .get_notes_batch(&residual_ids)
                     .await
@@ -939,7 +945,7 @@ impl KhiveRuntime {
             .collect();
 
         let note_map: HashMap<Uuid, Note> = if !residual_ids.is_empty() {
-            if let Ok(store) = self.notes(token) {
+            if let Ok(store) = self.notes_async(token).await {
                 store
                     .get_notes_batch(&residual_ids)
                     .await

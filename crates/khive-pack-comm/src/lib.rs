@@ -11,7 +11,9 @@ pub(crate) mod pack;
 pub(crate) mod params;
 pub(crate) mod vocab;
 
-pub use handlers::{record_outbox_scan, OutboxScan, OutboxScanOutcome};
+pub use handlers::{
+    record_outbox_scan, record_outbox_scan_with_holds, OutboxScan, OutboxScanOutcome,
+};
 pub use pack::CommPack;
 
 #[cfg(test)]

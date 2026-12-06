@@ -142,7 +142,7 @@ impl KhiveRuntime {
         let vec_tables = embedding_plan.vector_tables();
         let pack_rules = self.pack_edge_rules();
 
-        let note_store = self.notes(token)?;
+        let note_store = self.notes_async(token).await?;
         let into_note = note_store
             .get_note(into_id)
             .await?

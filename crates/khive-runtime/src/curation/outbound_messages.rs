@@ -24,7 +24,7 @@ impl KhiveRuntime {
         id: Uuid,
         external_id: String,
     ) -> RuntimeResult<khive_storage::note::Note> {
-        let store = self.notes(token)?;
+        let store = self.notes_async(token).await?;
         let note = store
             .get_note(id)
             .await?
@@ -234,7 +234,8 @@ impl KhiveRuntime {
             ..Default::default()
         };
         let page = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_notes_filtered_count_free(
                 token.namespace().as_str(),
                 &filter,
@@ -257,7 +258,8 @@ impl KhiveRuntime {
         id: Uuid,
     ) -> RuntimeResult<khive_storage::note::Note> {
         let note = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_note(id)
             .await?
             .ok_or_else(|| RuntimeError::NotFound(format!("note {id}")))?;
@@ -302,7 +304,7 @@ impl KhiveRuntime {
         );
 
         // Delivery outcomes preserve transport-owned route fields from the loaded snapshot.
-        let store = self.raw_notes(token)?;
+        let store = self.raw_notes_async(token).await?;
         let persisted = store
             .replace_note_if_unchanged(snapshot, expected_updated_at, expected_deleted_at)
             .await?;
@@ -335,7 +337,7 @@ impl KhiveRuntime {
         );
         // Owner operations preserve any transport evidence on the snapshot.
         // Re-running the public full-row guard would reject that existing evidence.
-        let store = self.raw_notes(token)?;
+        let store = self.raw_notes_async(token).await?;
         if !store
             .replace_note_if_unchanged(snapshot, expected_updated_at, expected_deleted_at)
             .await?
@@ -608,12 +610,16 @@ impl KhiveRuntime {
         crate::secret_gate::check_at(&reason, "message", "delivery_hold_reason")?;
         let snapshot = self.outbound_message(token, id).await?;
         let props = snapshot.properties.as_ref().and_then(Value::as_object);
-        if props
+        if let Some(hold) = props
             .and_then(|p| p.get("delivery_hold"))
-            .and_then(Value::as_str)
-            == Some("external_id_unverifiable")
+            .filter(|value| !value.is_null())
         {
-            return Ok(snapshot);
+            if hold.as_str() == Some("external_id_unverifiable") {
+                return Ok(snapshot);
+            }
+            return Err(RuntimeError::InvalidInput(format!(
+                "outbound message {id} already has a different delivery hold"
+            )));
         }
         if Self::outbound_delivery_is_terminal(props)
             || props
@@ -683,7 +689,8 @@ impl KhiveRuntime {
             ..Default::default()
         };
         Ok(self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .query_notes_filtered_count_free(
                 token.namespace().as_str(),
                 &filter,

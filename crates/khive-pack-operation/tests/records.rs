@@ -9,6 +9,7 @@ use khive_runtime::{
     AllowAllGate, Gate, GateDecision, GateError, GateRequest, KhiveRuntime, PackRegistry,
     RequestIdentity, RuntimeConfig, RuntimeError, VerbRegistry, VerbRegistryBuilder,
 };
+use khive_storage::{SqlStatement, SqlValue};
 use khive_types::Pack;
 use serde_json::{json, Map, Value};
 
@@ -550,16 +551,56 @@ async fn the_payload_bound_is_counted_before_each_digest() {
     assert_eq!(b.held().await["operations"], json!([]));
 }
 
-/// An export of more operations than the bound is refused naming the count.
+/// Both selection queries stop at the overflow witness, before loading every matching row.
 #[tokio::test]
 async fn an_export_of_more_operations_than_the_bound_is_refused() {
+    let source = Store::new();
+    source.define().await;
+    source.open(json!({"type": "permit"})).await;
+    let template = source.held().await["operations"][0].clone();
+    let operation = |index: usize| {
+        let mut entry = template.clone();
+        entry["operation_id"] = json!(format!("bounded-{index:05}"));
+        entry["opened_at_us"] = json!(index / 2); // pin the id tie-break, too
+        entry
+    };
     let store = Store::new();
-    for _ in 0..10_001 {
-        store.open(json!({})).await;
+    store.define().await;
+    let entries: Vec<Value> = (0..10_000).rev().map(operation).collect();
+    store
+        .import(&json!({"format": "khive.operation.records.v1", "operations": entries}))
+        .await
+        .expect("exact operation bound imports");
+    for selector in [json!({}), json!({"type": "permit"})] {
+        let exported = store.call("operation.export_records", selector).await;
+        let rows = exported["operations"].as_array().unwrap();
+        assert_eq!(rows.len(), 10_000);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row, &operation(index), "open time, then id order");
+        }
     }
-    let refused = store.refused("operation.export_records", json!({})).await;
-    assert!(refused.contains("export_too_large"), "{refused}");
-    assert!(refused.contains("10001 operations"), "{refused}");
+    store.import(&json!({"format": "khive.operation.records.v1", "operations": [operation(10_000), operation(10_001)]}))
+        .await.expect("two further operations are valid imports");
+    for selector in [json!({}), json!({"type": "permit"})] {
+        let refused = store.refused("operation.export_records", selector).await;
+        assert!(refused.contains("export_too_large"), "{refused}");
+        assert!(refused.contains("at least 10001 operations"), "{refused}");
+        assert!(
+            !refused.contains("10002"),
+            "the query must stop at bound plus one: {refused}"
+        );
+    }
+    let last = store
+        .call(
+            "operation.export_records",
+            json!({"ids": ["bounded-10001"]}),
+        )
+        .await;
+    assert_eq!(
+        last["operations"],
+        json!([operation(10_001)]),
+        "the unvisited row really exists"
+    );
 }
 
 /// A token for the type namespace reaches no operation through either verb; the office's token
@@ -811,4 +852,176 @@ async fn an_export_is_bounded_and_names_its_operations_one_way() {
         .call("operation.export_records", json!({"ids": [parent]}))
         .await;
     assert_eq!(small["operations"].as_array().expect("operations").len(), 1);
+}
+
+#[tokio::test]
+async fn import_collisions_respect_read_scope_without_replacing_global_ids() {
+    let source = Store::new();
+    let id = source.open(json!({})).await;
+    source.record(&id, json!([{"kind": "fact", "key": "private-note", "field": "note", "value": "Foreign-only value"}])).await;
+    let document = source.held().await;
+    let store = Store::new();
+    store
+        .as_actor(
+            "private-office",
+            "owner",
+            "operation.import_records",
+            json!({"namespace": "private-office", "document": document}),
+        )
+        .await
+        .expect("first import into another namespace");
+    // Identity supplies gate context; only the explicit parameter routes this write.
+    // Check storage directly so a default-local fixture cannot impersonate a hidden row.
+    {
+        let mut reader = store._runtime.sql().reader().await.expect("sql reader");
+        let row = reader
+            .query_row(SqlStatement::new(
+                "SELECT namespace FROM operations WHERE operation_id = ?1",
+                vec![SqlValue::Text(id.clone())],
+            ))
+            .await
+            .expect("stored namespace query")
+            .expect("imported operation");
+        assert_eq!(row.text("namespace").expect("namespace"), "private-office");
+    }
+    let foreign_before = store
+        .as_actor(
+            "private-office",
+            "owner",
+            "operation.export_records",
+            json!({"namespace": "private-office"}),
+        )
+        .await
+        .unwrap();
+    let mut new_entry = document["operations"][0].clone();
+    new_entry["operation_id"] = json!("new-before-hidden-collision");
+    let incoming =
+        json!({"format": document["format"], "operations": [new_entry, document["operations"][0]]});
+    let imported = store
+        .import(&incoming)
+        .await
+        .expect_err("hidden global collision");
+    let exported = store
+        .as_actor(
+            OFFICE,
+            "clerk",
+            "operation.export_records",
+            json!({"ids": [id]}),
+        )
+        .await
+        .expect_err("outside read scope");
+    assert!(
+        matches!(&imported, RuntimeError::NotFound(message) if message == &format!("operation {id}")),
+        "{imported}"
+    );
+    assert_eq!(imported.to_string(), exported.to_string());
+    for forbidden in ["private-office", "Foreign-only value", "operation_present"] {
+        assert!(!imported.to_string().contains(forbidden));
+    }
+    assert_eq!(
+        store.held().await["operations"],
+        json!([]),
+        "the earlier new operation must not commit"
+    );
+    let visible = store
+        .registry
+        .dispatch_with_identity(
+            "operation.import_records",
+            json!({"document": incoming}),
+            Some(RequestIdentity {
+                namespace: OFFICE.into(),
+                actor_id: Some("clerk".into()),
+                visible_namespaces: vec![TYPES.into(), "private-office".into()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("visible existing id");
+    assert!(
+        visible.to_string().contains("operation_present"),
+        "{visible}"
+    );
+    assert_eq!(store.held().await["operations"], json!([]));
+    assert_eq!(
+        store
+            .as_actor(
+                "private-office",
+                "owner",
+                "operation.export_records",
+                json!({"namespace": "private-office"})
+            )
+            .await
+            .unwrap(),
+        foreign_before
+    );
+
+    // New ids must remain importable; refusal parity does not make successful imports
+    // indistinguishable from occupied global ids.
+    let fresh = json!({"format": document["format"], "operations": [new_entry]});
+    store.import(&fresh).await.expect("new global id");
+    assert_eq!(store.held().await, fresh);
+    let same = store
+        .import(&fresh)
+        .await
+        .expect_err("already in this namespace");
+    assert!(same.to_string().contains("operation_present"), "{same}");
+}
+
+#[tokio::test]
+async fn imported_payload_keys_are_closed_but_known_legacy_shapes_and_values_are_exact() {
+    // Import validates stored shapes, not today's record admission against a pinned type.
+    // Optional nulls/empty lists and the separately encoded change member remain exact.
+    let payloads = [
+        json!({"kind": "binding", "slot": "applicant", "identity": {"kind": "party", "key": "a", "label": null, "entity_id": null}, "role": null, "qualifier": null}),
+        json!({"kind": "fact", "field": "note", "value": {"future_field": {"word": "opaque"}}, "identity": null}),
+        json!({"kind": "act", "step": "review", "steps": [], "identity": null, "placed": null, "document": null, "document_type": null}),
+        json!({"kind": "act", "placed": {"act_type": "stamp", "by": "office", "role": null}, "steps": ["stamp", "seal"]}),
+        json!({"kind": "variant", "variant": "paper"}),
+        json!({"kind": "observation", "word": "returned", "producer": "office", "identity": null, "check": null, "text": "review again", "about": ["act-key"]}),
+        json!({"kind": "document", "document_type": "permit", "reference": "file:permit", "digest": "held-digest", "issued_by": null, "issued_on": null, "form": "PERMIT", "revision": "r1"}),
+        json!({"kind": "goal", "goal": "issue permit"}),
+    ];
+    let records: Vec<Value> = payloads.into_iter().enumerate().map(|(index, mut payload)| {
+        payload["change"] = json!("change-1");
+        json!({"sequence": index + 1, "kind": payload["kind"], "caller_key": format!("record-{index}"), "payload_digest": digest_of(&payload, json!(1)), "payload": payload, "observed_at_us": 1, "recorded_at_us": 1, "supersedes_sequence": null, "recorded_by": null})
+    }).collect();
+    let document = json!({"format": "khive.operation.records.v1", "operations": [{"operation_id": "known-payload-shapes", "definition": null, "parent_operation_id": null, "opened_by": "original-clerk", "opened_at_us": 0, "recorded_at_us": null, "records": records}]});
+    let store = Store::new();
+    for index in 0..records.len() {
+        let mut extra = document.clone();
+        let record = &mut extra["operations"][0]["records"][index];
+        record["payload"]["future_field"] = json!("not a field of this record kind");
+        record["payload_digest"] = json!(digest_of(&record["payload"], json!(1)));
+        let refused = store
+            .import(&extra)
+            .await
+            .expect_err("unknown payload member")
+            .to_string();
+        assert!(refused.contains("invalid_document"), "{refused}");
+        assert!(refused.contains("future_field"), "{refused}");
+        assert!(
+            !refused.contains("record_integrity"),
+            "valid digest must not be the reason: {refused}"
+        );
+        assert_eq!(store.held().await["operations"], json!([]));
+    }
+    let mut wrong_kind = document.clone();
+    let record = &mut wrong_kind["operations"][0]["records"][1];
+    record["payload"]["word"] = json!("belongs only to observations");
+    record["payload_digest"] = json!(digest_of(&record["payload"], json!(1)));
+    let refused = store
+        .import(&wrong_kind)
+        .await
+        .expect_err("per-kind keys")
+        .to_string();
+    assert!(
+        refused.contains("invalid_document") && refused.contains("word"),
+        "{refused}"
+    );
+    store.import(&document).await.expect("known stored shapes");
+    assert_eq!(
+        store.held().await,
+        document,
+        "known payload bytes, digests, nulls and opaque values survive"
+    );
 }
