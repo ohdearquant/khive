@@ -1446,6 +1446,11 @@ fn disclose_resolved_database(cfg: &RuntimeConfig, khive_cfg: &KhiveConfig, forc
     let wal_line =
         khive_mcp::serve::resolved_wal_ceiling_disclosure(cfg, &khive_cfg.backends, force_memory);
     let _ = writeln!(std::io::stderr(), "{wal_line}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "public write rules: {}",
+        cfg.git_write.public_write_rules.len()
+    );
 }
 
 fn disclose_resolved_actor(cfg: &RuntimeConfig) {
@@ -1848,16 +1853,16 @@ pub(super) async fn run_exec_inline_with_forward(
         //   DISCOVERED (retained in `config_source` — e.g. via the db-dir
         //   tier-3 anchor of `KhiveConfig::load_with_home_fallback_and_source`),
         //   and the withheld override was the child's only other clue about
-        //   which database to bind. Without forwarding the resolved path as
-        //   the child's explicit `--config`, the spawned daemon re-discovers
+        //   which database to bind. Without retaining the discovered path
+        //   and its provenance, the spawned daemon re-discovers
         //   from its own cwd/HOME, fails to reach a config anchored only
         //   beside the database, binds `$HOME/.khive/khive.db`, and squats
         //   the socket with a `config_id` that never matches this frame.
-        //   Forwarding the retained path makes the child fold the identical
-        //   topology, so its fingerprint matches.
+        //   Forwarding the retained path as Discovered keeps the topology
+        //   and fingerprint aligned without granting host-selected authority.
         // - Otherwise nothing: the empty-backends child gets its database
         //   directly via the forwarded concrete override above.
-        let (spawn_config, spawn_db) = khive_mcp::daemon::select_daemon_spawn_overrides(
+        let (spawn_config, spawn_db) = khive_mcp::daemon::select_daemon_spawn_config(
             db_context.config.as_deref(),
             db_context.raw.as_deref(),
             config_source.as_deref(),
