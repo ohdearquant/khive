@@ -689,6 +689,25 @@ class OverloadTests(unittest.TestCase):
             with self.subTest(index=index), self.assertRaises(war.ReportError):
                 sweep.verify_capture_scope(changed, {})
 
+    def test_capture_rejects_unscoped_producer_rows_despite_a_matching_startup(self):
+        start = PREFIX << BITS
+        arrival = {"request_id_prefix": PREFIX, "request_id_sequence_bits": BITS,
+                   "records": [{"sequence": sequence, "request_id": start + sequence} for sequence in range(2)],
+                   "writer_capture": {"request_id_min": start, "request_id_max_exclusive": start + 2}}
+        startup = {**STARTUP, "capture_request_id_min": start, "capture_request_id_max_exclusive": start + 2}
+        for kind in ("writer_attempt", "queue_saturation"):
+            for bad_id in (None, False, str(start), start - 1, start + 2):
+                row = {"kind": kind, "request_id": bad_id}
+                with self.subTest(kind=kind, bad_id=bad_id), self.assertRaisesRegex(war.ReportError, "outside"):
+                    sweep.verify_capture_scope(arrival, {"one": [json.dumps(startup), json.dumps(row)]})
+            with self.subTest(kind=kind, missing=True), self.assertRaisesRegex(war.ReportError, "outside"):
+                sweep.verify_capture_scope(arrival, {"one": [json.dumps(startup), json.dumps({"kind": kind})]})
+        # Multiple attempts and refusals for one arrival remain visible; unrelated diagnostic kinds are unchanged.
+        rows = [startup, {"kind": "slow_write", "request_id": None}]
+        rows.extend({"kind": kind, "request_id": request_id}
+                    for kind in ("writer_attempt", "queue_saturation") for request_id in (start, start, start + 1))
+        sweep.verify_capture_scope(arrival, {"one": [json.dumps(row) for row in rows]})
+
     def test_any_measured_attempt_or_saturation_drop_prevents_a_pass_even_below_loss_limit(self):
         plan = sweep.plan_runs([100], aa=False, paired_workers=50, paired_rounds=0, overload=OVERLOAD)[1:]
         for kind in ("writer_attempt", "queue_saturation"):

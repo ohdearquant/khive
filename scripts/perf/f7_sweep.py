@@ -219,6 +219,10 @@ def verify_capture_scope(arrival, sink):
             if any(type(startup.get("capture_" + k)) is not int or startup["capture_" + k] != v
                    for k, v in expected.items()):
                 raise war.ReportError(f"overload sink {name} did not confirm the requested capture range")
+            for row in segment["attempts"] + segment["saturations"]:
+                request_id = row.get("request_id")
+                if type(request_id) is not int or not start <= request_id < start + count:
+                    raise war.ReportError(f"overload sink {name} emitted {row['kind']} outside its confirmed cohort")
 
 
 def read_sink(sink_dir):
