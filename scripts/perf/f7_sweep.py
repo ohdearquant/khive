@@ -18,8 +18,11 @@ The run order is fixed before the first run and written to plan.json in the outp
      burst run offers fewer seconds than a sweep run at the same rate.
   5. Optional overload arm: explicit worker count, total rate, measured baseline ceiling, queue capacity and
      admission deadline. It runs in another scratch daemon with strict writer routing. Its report separates store
-     refusals from harness refusals and uncertain outcomes for every class. The supplied ceiling is not measured
-     by this script. Queue-capacity admission is not total request latency: missing admission evidence stays
+     refusals from harness refusals and uncertain outcomes for every class. Harness refusals remain counted but
+     do not fail this overload-only check; actual typed queue saturation must still be observed. Unknown outcomes,
+     other failures and outstanding requests fail it. The supplied ceiling is not measured by this script, and
+     harness-refused arrivals do not prove that offered load reached the daemon. Queue-capacity admission is not
+     total request latency: missing admission evidence stays
      UNVERIFIED even when all requests drained and typed store refusals were observed.
 
 Each run gets its own directory under --out with the harness report (harness.json), the harness log and the sink
@@ -164,7 +167,9 @@ def overload_report(run, arrival, timing=None):
     if totals["submitted"] == 0:
         raise war.ReportError("overload arm offered no requests")
     failures = []
-    for key in ("refused", "outstanding", "other_failed"):
+    # This isolated arm intentionally overloads admission. Keep harness refusals
+    # visible, while requiring real store saturation independently below.
+    for key in ("outcome_unknown", "outstanding", "other_failed"):
         if totals[key]:
             failures.append(f"{key}={totals[key]}")
     if not totals["queue_saturated"]:

@@ -418,9 +418,9 @@ class OverloadHarness(FakeHarness):
                 row["op"] = op
             arrival["classes"][op] = {
                 "submitted": 2, "completed": 1, "failed": 1, "refused": 0, "outstanding": 0,
-                "store_refused": int(offset == 0), "outcome_unknown": int(offset == 2), "other_failed": 0,
-                "queue_saturated": int(offset == 0), "late_admission": None,
-                "saturation_reply_roundtrip_micros": 110000 if offset == 0 else None,
+                "store_refused": 1, "outcome_unknown": 0, "other_failed": 0,
+                "queue_saturated": 1, "late_admission": None,
+                "saturation_reply_roundtrip_micros": 110000,
             }
         if self.alter:
             self.alter(arrival)
@@ -429,14 +429,14 @@ class OverloadHarness(FakeHarness):
 
 
 class OverloadTests(unittest.TestCase):
-    def reading(self, alter=None):
+    def reading(self, alter=None, timing=None):
         run = {**OVERLOAD, "name": "overload", "role": "overload", "attempt_log": True}
         with tempfile.TemporaryDirectory() as tmp:
             directory = pathlib.Path(tmp)
             fake = OverloadHarness(alter)
             fake(sweep.harness_argv(run, directory, args(), python="py"))
             arrival = json.loads((directory / "harness.json").read_text())["arrival"]
-        return sweep.overload_report(run, arrival)
+        return sweep.overload_report(run, arrival, timing)
 
     def test_plan_and_argv_isolate_explicit_overload_from_existing_arms(self):
         old = sweep.plan_runs([100], aa=True, paired_workers=50, paired_rounds=1, burst_sizes=[10])
@@ -478,8 +478,8 @@ class OverloadTests(unittest.TestCase):
         self.assertEqual(report["verdict"], "INCOMPLETE")
         self.assertEqual(report["admission_deadline_acceptance"], "UNVERIFIED")
         self.assertIsNone(report["totals"]["late_admission"])
-        self.assertEqual(report["totals"]["store_refused"], 1)
-        self.assertEqual(report["totals"]["outcome_unknown"], 1)
+        self.assertEqual(report["totals"]["store_refused"], 2)
+        self.assertEqual(report["totals"]["outcome_unknown"], 0)
         self.assertEqual(report["classes"]["stream.append"]["saturation_reply_roundtrip_micros"], 110000)
         self.assertEqual(report["writer_admission"]["deadline_ms"], 100)
         self.assertEqual(report["baseline_source"], "caller-supplied measurement")
@@ -488,25 +488,69 @@ class OverloadTests(unittest.TestCase):
         self.assertEqual(zero["admission_deadline_acceptance"], "UNVERIFIED")
 
     def test_other_store_refusals_do_not_demonstrate_queue_saturation(self):
-        report = self.reading(lambda a: a["classes"]["stream.append"].update(queue_saturated=0,
-                                                                 saturation_reply_roundtrip_micros=None))
+        report = self.reading(lambda a: [r.update(queue_saturated=0, saturation_reply_roundtrip_micros=None)
+                                        for r in a["classes"].values()])
         self.assertEqual(report["load_acceptance"], "FAIL")
         self.assertIn("no typed queue saturation", report["load_failures"][0])
 
-    def test_harness_refusal_outstanding_and_other_failure_fail_load_acceptance(self):
-        for field in ("refused", "outstanding", "other_failed"):
+    @staticmethod
+    def harness_refusal(arrival):
+        row = arrival["classes"]["memory.remember"]
+        row.update(failed=0, refused=1, store_refused=0, queue_saturated=0,
+                   saturation_reply_roundtrip_micros=None)
+        arrival["counts"]["failed"] -= 1
+        arrival["counts"]["refused"] += 1
+        arrival["records"][3]["state"] = "refused"
+
+    def test_overload_harness_refusal_is_counted_without_inventing_store_or_timing_evidence(self):
+        complete = {"complete": True, "late_by_class": {}}
+        report = self.reading(self.harness_refusal, complete)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["load_failures"], [])
+        self.assertEqual(report["totals"]["refused"], 1)
+        self.assertEqual(report["totals"]["store_refused"], 1)
+        self.assertEqual(report["totals"]["queue_saturated"], 1)
+        self.assertEqual(report["classes"]["memory.remember"]["refused"], 1)
+        self.assertEqual(report["classes"]["memory.remember"]["store_refused"], 0)
+        incomplete = self.reading(self.harness_refusal)
+        self.assertEqual(incomplete["load_acceptance"], "PASS")
+        self.assertEqual(incomplete["verdict"], "INCOMPLETE")
+        self.assertEqual(incomplete["admission_deadline_acceptance"], "UNVERIFIED")
+
+        def no_saturation(arrival):
+            self.harness_refusal(arrival)
+            arrival["classes"]["stream.append"].update(queue_saturated=0,
+                                                       saturation_reply_roundtrip_micros=None)
+
+        unexercised = self.reading(no_saturation, complete)
+        self.assertEqual(unexercised["verdict"], "FAIL")
+        self.assertIn("no typed queue saturation", unexercised["load_failures"][0])
+
+        def wrong_echo(arrival):
+            self.harness_refusal(arrival)
+            arrival["writer_admission"]["saturation_deadline_echo_mismatches"] = [123]
+
+        self.assertEqual(self.reading(wrong_echo, complete)["verdict"], "FAIL")
+        late = self.reading(self.harness_refusal, {"complete": True, "late_by_class": {"stream.append": 1}})
+        self.assertEqual(late["load_acceptance"], "PASS")
+        self.assertEqual(late["admission_deadline_acceptance"], "FAIL")
+        self.assertEqual(late["verdict"], "FAIL")
+
+    def test_unknown_outstanding_and_other_failure_fail_load_acceptance(self):
+        for field in ("outcome_unknown", "outstanding", "other_failed"):
             def alter(arrival):
                 row = arrival["classes"]["memory.remember"]
-                row["outcome_unknown"] = 0
+                row.update(store_refused=0, queue_saturated=0, saturation_reply_roundtrip_micros=None)
                 row[field] = 1
-                if field != "other_failed":
+                if field == "outstanding":
                     row["failed"] = 0
                     arrival["counts"]["failed"] -= 1
                     arrival["counts"][field] += 1
                     arrival["records"][3]["state"] = field
             with self.subTest(field=field):
-                report = self.reading(alter)
+                report = self.reading(alter, {"complete": True, "late_by_class": {}})
                 self.assertEqual(report["load_acceptance"], "FAIL")
+                self.assertEqual(report["verdict"], "FAIL")
                 self.assertIn(f"{field}=1", report["load_failures"])
         late = self.reading(lambda a: a["classes"]["stream.append"].update(late_admission=1))
         self.assertEqual(late["admission_deadline_acceptance"], "FAIL")
@@ -544,7 +588,7 @@ class OverloadTests(unittest.TestCase):
         self.assertEqual(overloaded["point"]["verdict"], "OUTSIDE")
         self.assertEqual(overloaded["overload"]["load_acceptance"], "PASS")
         self.assertIn("deadline_acceptance=UNVERIFIED", lines[1])
-        self.assertIn("outcome_unknown=1", lines[1])
+        self.assertIn("outcome_unknown=0", lines[1])
 
     def test_overload_reports_saturation_excess_and_preserves_the_strict_admission_gate(self):
         fake = OverloadHarness()
