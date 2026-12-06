@@ -142,7 +142,7 @@ async fn run_committed_replay_case(via_mcp: bool) -> (Vec<u8>, Vec<Value>) {
         ..Default::default()
     };
     let args = json!({"namespace":"local"});
-    let (failure, summary) = if via_mcp {
+    let (mut failure, summary) = if via_mcp {
         let server = KhiveMcpServer::from_registry(registry);
         let failure = server.replay_operation(VERB, args, identity).await.unwrap();
         let summary = run_pending_events_on(&rt, &server, false).await.unwrap();
@@ -195,6 +195,12 @@ async fn run_committed_replay_case(via_mcp: bool) -> (Vec<u8>, Vec<Value>) {
         completions.push(json!({"status":status,"receipt_state":receipt_state,
             "error_payload":receipt["error_payload"]}));
     }
+
+    let usage = failure
+        .as_object_mut()
+        .expect("failure entry object")
+        .remove("usage");
+    assert_eq!(usage, via_mcp.then(|| json!({"event_rows": 1})));
 
     (
         serde_json::to_vec(&failure).expect("bounded failure entry"),
