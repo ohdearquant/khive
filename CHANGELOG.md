@@ -43,6 +43,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   authority. `forms.check` lists them in `learned_rules` with `checked:false`; they never gate
   lines or change consistency. Learned identities and evidence survive `khive.forms/2` replay,
   and a version-1 marker cannot bypass the semantic guard (#7239).
+- A persistent daemon can mirror a project directory into Workspace documents. Set
+  `KHIVE_MIRROR_WORKSPACE_ROOT` (an absolute directory) and `KHIVE_MIRROR_WORKSPACE_NAMESPACE` (a
+  namespace the daemon's actor can write); `KHIVE_MIRROR_WORKSPACE_POLL_SECS` sets the scan
+  interval, two seconds by default. The daemon starts the mirror after it binds and stops it on
+  shutdown once admitted work settles. A file that cannot be read keeps its cursor and is retried
+  on the next scan without holding back the other files. An incomplete or invalid setting turns
+  the mirror off with a log entry and the daemon keeps serving; read-only and demand daemons
+  leave it off (#7469, #7471).
+- The host-selected Git write configuration accepts `[git_write] public_write_rules`, bounded
+  literal screening rules with an `id`, the `fields` screened (`title`, `body`), a `contains`
+  literal and an optional `ascii_case_insensitive`. The Runtime validates them before opening
+  storage, embedded callers included. A configuration found by discovery cannot supply them,
+  diagnostics never print a rule value, and an absent or empty list keeps the existing Git policy
+  identity (#7495).
+- `khive-runtime` adds a bounded, resumable walk over stored memory supersede edges. Its
+  continuation is an authenticated, process-local cursor, now shared with the neighbour reader,
+  whose behaviour is unchanged (#7484).
 
 ### Changed
 
@@ -51,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its place without falling back to older revisions. `form_revisions` includes a current revision
   consulted even when it dropped the line; `as_of` and `basis` still select operation history,
   not historical Forms revisions. Explicit historical form reads remain available.
+- `kkernel exec`, `kkernel kg apply` and a daemon launched on demand keep whether their
+  configuration file was chosen by the host or found by discovery. A launched daemon receives
+  `--config-discovered` for a discovered file, so it cannot supply public write screening rules
+  across the launch. The startup disclosure and the refusal text report how many screening rules
+  are in force, never a rule value (#7497, #7498).
 
 ### Fixed
 
@@ -79,6 +101,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   boot; the failure is logged. Two live `project` entities whose names match the project's,
   ignoring case, are now seen and refused with both ids and names. Before, the lookup saw one of
   them and used it silently (#7309).
+- Creating a memory with a non-null `properties.supersedes` checks the target as `update` does:
+  a complete UUID naming a live memory in the carrier's namespace, shared `local`, or a namespace
+  the caller owns, checked in the same transaction as the write. A refusal rolls back the whole
+  unit. A memory merge applies the same check to a newly written reference against the state the
+  merge leaves, refuses a newly copied self-reference, keeps a reference the survivor already held,
+  and names the carrier and field on refusal before any write. Before, a memory could be created
+  or merged with a reference to a missing or unreadable target. The legacy `try_create_note`
+  primitive is unchanged (#7501).
+- `stream.append` and the append members of `stream.batch` run the note kind's preparation hook
+  before writer admission in both execution modes, so a batch append stores the same prepared
+  content, name, properties, salience, decay and embedding choice as a single append. Before, batch
+  members skipped the hook (#7510).
+- The read-only `kkernel exec` path boxes its continuation, so the shared exec future no longer
+  holds that state inline and the path runs on a smaller thread stack (#7509).
 
 ## [0.26.0] - 2026-12-04
 
