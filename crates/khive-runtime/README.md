@@ -227,3 +227,34 @@ retains the storage cause and failed member index. Expected sequence, version,
 fence and namespace refusals keep their existing replies and do not produce
 these storage-failure warnings. The ordinary atomic runner retains its existing
 logging; direct ledger writes and other typed storage-error paths are unchanged.
+
+## Bounded memory supersede census
+
+`MemoryCensusScope::new(runtime, token).page(cursor)` supplies the internal
+read-only consumer boundary for ADR-021 Delta 4. It uses only the token's
+resolved readable namespaces. Each page charges at most 1,000 source rows,
+endpoint probes, carrier/edge rechecks and lookahead probes. Empty findings can
+still carry a continuation. The Memory pack owns the public verb and projection.
+
+Source heads and unfinished prefix scans stay in an authenticated encrypted
+continuation bound to the process key, actual runtime/backend, effective caller
+and read set. Resume rechecks the live source in its readable namespace before
+using its captured reference or endpoints. Carrier version and exact value must
+match. The reader finishes a prefix before advancing to the next source ID.
+Targets include tombstones; hidden target IDs and namespaces never leave the
+reader. Absent and hidden source endpoints share the same `Unreadable` value.
+
+Remote-stamped edges produce `RemoteTarget` evidence containing only the readable
+edge ID and namespace. The existing coordinator represents same-backend edges
+without a stamp; any stamped route is left to that coordinator. A genuinely
+absent local primary target produces separate `LocalDangling` evidence. Present
+non-memory targets and memory targets in the edge's namespace or `local` are
+excluded. These reads never activate note stores, recall telemetry or schema
+maintenance.
+
+The row cap is fixed. State size scales with the authenticated readable namespace
+set: one paid source head per namespace and population, with an envelope bound
+of 2,048 plus 1,024 bytes per namespace. There is no new namespace-count cap or
+silent scope truncation. The process key and AEAD implementation are shared with
+neighbor continuations, whose existing version-1 bytes, bindings and restart
+refusal remain unchanged.

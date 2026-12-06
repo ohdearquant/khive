@@ -1,5 +1,4 @@
 use khive_storage::{Note, SqlAccess, SqlStatement, SqlValue, StorageError, StorageResult};
-use uuid::Uuid;
 
 use super::{KhiveRuntime, NamespaceToken, RuntimeError};
 use crate::atomic_runner::{
@@ -37,29 +36,19 @@ fn prepare_check(token: &NamespaceToken, note: &Note) -> Option<(SqlStatement, &
         return None;
     }
     let reference = stored_reference(note)?;
-    let (target, mut params, description) = if let Ok(id) = reference.parse::<Uuid>() {
-        (
-            "target.id = ?",
-            vec![SqlValue::Text(id.to_string())],
-            "the stored supersedes UUID names",
-        )
-    } else if (8..=36).contains(&reference.len())
-        && reference
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'))
-    {
-        let (prefix, last_byte) = reference.split_at(reference.len() - 1);
-        // The UTF-8 bytes here are ASCII. Incrementing the last one gives
-        // the exclusive upper bound in the UUID index's BINARY order.
-        let end = format!("{prefix}{}", char::from(last_byte.as_bytes()[0] + 1));
-        (
-            "target.id >= ? AND target.id < ?",
-            vec![SqlValue::Text(reference.to_owned()), SqlValue::Text(end)],
-            "the stored supersedes prefix can name",
-        )
-    } else {
-        return None;
-    };
+    let (target, mut params, description) =
+        match crate::supersede_reference::SupersedeReference::parse(reference)? {
+            crate::supersede_reference::SupersedeReference::Exact(id) => (
+                "target.id = ?",
+                vec![SqlValue::Text(id.to_string())],
+                "the stored supersedes UUID names",
+            ),
+            crate::supersede_reference::SupersedeReference::Prefix { start, end } => (
+                "target.id >= ? AND target.id < ?",
+                vec![SqlValue::Text(start), SqlValue::Text(end)],
+                "the stored supersedes prefix can name",
+            ),
+        };
 
     let allowed: Vec<_> =
         KhiveRuntime::supersede_allowed_target_namespaces(token, &note.namespace).collect();
@@ -201,6 +190,7 @@ mod tests {
     use super::*;
     use crate::Namespace;
     use serde_json::json;
+    use uuid::Uuid;
 
     #[test]
     fn supersede_scope_distinguishes_ownership_and_read_visibility() {

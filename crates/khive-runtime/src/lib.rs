@@ -230,7 +230,10 @@ pub use event_store_guard::EventAttribution;
 pub use fusion::FusionStrategy;
 pub use graph_traversal::PathNode;
 pub use kg_read::{KgNeighborRead, KgNeighborWindow};
+mod memory_census;
 mod neighbor_cursor;
+mod opaque_cursor;
+mod supersede_reference;
 pub use khive_db::env::{env_flag, env_parse_or};
 pub use khive_db::{
     checkpoint_once, run_checkpoint_task, run_migrations, stores::event::event_insert_statements,
@@ -246,6 +249,9 @@ pub use khive_storage::types::TraversalOptions;
 pub use khive_storage::{EventObservation, EventView, ObservationRole, ReferentKind};
 pub use khive_types::namespace::Namespace;
 pub use mailbox_view::MailboxView;
+pub use memory_census::{
+    CensusNamespace, MemoryCensusError, MemoryCensusFinding, MemoryCensusPage, MemoryCensusScope,
+};
 #[cfg(feature = "native-rerank")]
 pub use native_reranker::RuntimeRerankDocumentResolver;
 pub use neighbor_cursor::{
