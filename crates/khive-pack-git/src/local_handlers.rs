@@ -1048,10 +1048,13 @@ impl GitPack {
                     prior.verb.as_str(),
                     "git.pr_open"
                         | "git.issue_open"
+                        | "git.issue_comment"
+                        | "git.issue_close"
                         | "git.pr_review"
                         | "git.pr_edit"
                         | "git.pr_close"
                         | "git.pr_ready"
+                        | "git.pr_update_branch"
                 ) {
                     // No such platform operation has receipt-specific evidence. An absent PR or
                     // review cannot prove that the original write did not happen, and a later
@@ -1163,11 +1166,14 @@ impl GitPack {
                 | "git.fetch"
                 | "git.pr_open"
                 | "git.issue_open"
+                | "git.issue_comment"
+                | "git.issue_close"
                 | "git.pr_review"
                 | "git.pr_merge"
                 | "git.pr_edit"
                 | "git.pr_close"
                 | "git.pr_ready"
+                | "git.pr_update_branch"
         ) {
             self.emit_write_result_audit(
                 token,

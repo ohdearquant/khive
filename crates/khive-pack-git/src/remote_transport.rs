@@ -139,6 +139,19 @@ pub trait RemoteTransport: Send + Sync {
     async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
         self.api(token, request).await.map_err(ApiFailure::from)
     }
+    /// The parsed body beside the success status it came with, for a write whose meaning
+    /// depends on that status (`git.pr_update_branch` reads a 202 as accepted, never as done).
+    /// A transport that cannot report the status answers 200, which that verb reads as an
+    /// unknown outcome and never as an accepted request.
+    async fn api_status_reported(
+        &self,
+        token: &str,
+        request: ApiRequest,
+    ) -> Result<(u16, Value), ApiFailure> {
+        self.api_reported(token, request)
+            .await
+            .map(|value| (200, value))
+    }
     /// Review-decision read with the same optional refusal evidence.
     async fn review_decision_reported(
         &self,
@@ -276,6 +289,9 @@ async fn bounded(pipe: impl AsyncRead + Unpin, limit: u64) -> std::io::Result<Ve
         .ok_or_else(|| std::io::Error::other("remote output exceeded limit"))
 }
 
+/// How long one platform call may take before it is abandoned.
+pub(crate) const CALL_SECONDS: u64 = 60;
+
 async fn run(
     mut command: Command,
     input: Option<Vec<u8>>,
@@ -297,7 +313,7 @@ async fn run(
     } else {
         RemoteError::Unavailable
     };
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
+    let result = tokio::time::timeout(Duration::from_secs(CALL_SECONDS), async {
         if let Some(input) = input {
             let mut stdin = child
                 .stdin
@@ -598,6 +614,17 @@ impl GhTransport {
         request: ApiRequest,
         effect: bool,
     ) -> Result<Value, ApiFailure> {
+        self.call_api_status(token, request, effect)
+            .await
+            .map(|(_, value)| value)
+    }
+
+    async fn call_api_status(
+        &self,
+        token: &str,
+        request: ApiRequest,
+        effect: bool,
+    ) -> Result<(u16, Value), ApiFailure> {
         let dir = tempfile::tempdir().map_err(|_| RemoteError::Unavailable)?;
         let mut command = isolated("gh");
         command
@@ -625,7 +652,7 @@ impl GhTransport {
         }
         command.arg(request.path);
         let (success, bytes) = run(command, input, effect).await?;
-        parse_api_response_reported(success, bytes, token, effect)
+        parse_api_response_status(success, bytes, token, effect)
     }
 }
 
@@ -640,6 +667,15 @@ impl RemoteTransport for GhTransport {
     async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
         let effect = request.method != "GET";
         self.call_api(token, request, effect).await
+    }
+
+    async fn api_status_reported(
+        &self,
+        token: &str,
+        request: ApiRequest,
+    ) -> Result<(u16, Value), ApiFailure> {
+        let effect = request.method != "GET";
+        self.call_api_status(token, request, effect).await
     }
 
     async fn review_decision(
@@ -1252,12 +1288,24 @@ fn parse_api_response(
     parse_api_response_reported(success, bytes, token, effect).map_err(RemoteError::from)
 }
 
+#[cfg(test)]
 fn parse_api_response_reported(
     success: bool,
     bytes: Vec<u8>,
     token: &str,
     effect: bool,
 ) -> Result<Value, ApiFailure> {
+    parse_api_response_status(success, bytes, token, effect).map(|(_, value)| value)
+}
+
+/// The parsed body of a success, with its status; every other answer as the refusal or
+/// failure it proves.
+fn parse_api_response_status(
+    success: bool,
+    bytes: Vec<u8>,
+    token: &str,
+    effect: bool,
+) -> Result<(u16, Value), ApiFailure> {
     let raw = Zeroizing::new(bytes);
     let text = std::str::from_utf8(&raw).map_err(|_| {
         if effect {
@@ -1279,7 +1327,7 @@ fn parse_api_response_reported(
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok());
-    if !success || !status.is_some_and(|status| (200..300).contains(&status)) {
+    let Some(ok) = status.filter(|status| success && (200..300).contains(status)) else {
         // A spent allowance is refused before the platform acts on the request, and the
         // response says so itself: a caller told only "refused" cannot tell it from a
         // missing permission and has no reason to stop asking.
@@ -1297,7 +1345,7 @@ fn parse_api_response_reported(
             _ if effect => RemoteError::Unknown.into(),
             _ => RemoteError::Unavailable.into(),
         });
-    }
+    };
     // No native diagnostics are exposed, and echoed token material cannot
     // enter typed results or receipts even when a platform response is hostile.
     let value = serde_json::from_str(body).map_err(|_| {
@@ -1307,7 +1355,7 @@ fn parse_api_response_reported(
             RemoteError::InvalidResponse
         }
     })?;
-    Ok(redact(value, token))
+    Ok((ok, redact(value, token)))
 }
 
 /// `Some(reset)` when the response headers report a remaining allowance of zero.

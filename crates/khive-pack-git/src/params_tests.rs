@@ -174,11 +174,14 @@ async fn assert_refusal_evidence(
             | "git.fetch"
             | "git.pr_open"
             | "git.issue_open"
+            | "git.issue_comment"
+            | "git.issue_close"
             | "git.pr_review"
             | "git.pr_merge"
             | "git.pr_edit"
             | "git.pr_close"
             | "git.pr_ready"
+            | "git.pr_update_branch"
     ) || (verb == "git.commit" && params.get("tree").is_some());
     let has_audit = matches!(
         verb,
@@ -191,11 +194,14 @@ async fn assert_refusal_evidence(
             | "git.fetch"
             | "git.pr_open"
             | "git.issue_open"
+            | "git.issue_comment"
+            | "git.issue_close"
             | "git.pr_review"
             | "git.pr_merge"
             | "git.pr_edit"
             | "git.pr_close"
             | "git.pr_ready"
+            | "git.pr_update_branch"
     );
     let after = refusal_evidence(rt, actor, verb).await;
     assert!(
@@ -405,6 +411,12 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             "title",
         ),
         (
+            "git.issue_comment",
+            json!({"repo":repo,"number":1,"body":"fixture"}),
+            "body",
+        ),
+        ("git.issue_close", json!({"repo":repo,"number":1}), "number"),
+        (
             "git.check_log",
             json!({"repo":repo,"check_run":1}),
             "check_run",
@@ -423,6 +435,11 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             "git.pr_ready",
             json!({"repo":repo,"number":1,"expected_head":head}),
             "number",
+        ),
+        (
+            "git.pr_update_branch",
+            json!({"repo":repo,"number":1,"expected_head":head}),
+            "expected_head",
         ),
         (
             "git.pr_open",

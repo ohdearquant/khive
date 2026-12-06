@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **`operation.frontier` can report a step done that it did not report before.** An asked unit
+  with no act of its own counts as done when a later live act of the selected variant follows
+  it, and `steps[].units` gives it `basis: "inferred"` with `inferred_from: {step, identity?,
+  sequence}`. The same records can therefore read as further along after the upgrade. No act is
+  written for an inferred unit, and `operation.check` compares a fact against the source record
+  (#7351).
+- **`operation.frontier` replies carry new members.** Each step gives `units`, the reply gives
+  `acts: {recorded, inferred}`, and each item of a step that names a carrier gives
+  `via: {slot, identity?}`. `group_by="via"` groups items under their carrier (#7351).
+- **`operation.define` takes `via` and `approvers`.** A step type or an inline step may name
+  `via`, a non-repeating slot; an undeclared carrier is refused as `unknown_slot` and a repeating
+  one as `via_repeats`. An operation type may declare `approvers`, which must give at least one
+  role for every requirement, every performing slot and the outcome (`approver_part_unknown`,
+  `approver_part_missing`). A definition that names neither keeps its stored digest (#7351).
+
 ## [0.27.0] - 2026-12-06
 
 ### Upgrade notes

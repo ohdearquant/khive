@@ -41,20 +41,36 @@ fn recognizes_only_the_native_trigger_and_exact_message() {
     assert!(!is_attachment_blob_sweep_fence(&same_text));
 }
 
+/// The fences a migrated store actually holds, read from its schema rather than from the
+/// migration's text, so a later migration that redefines or drops one fails here.
 #[test]
-fn immutable_migration_047_uses_the_shared_message_for_all_four_fences() {
-    let migration = include_str!("../../sql/047-attachment-role-quarantine.sql");
+fn migrated_store_fences_all_four_attachment_writes_with_the_shared_message() {
+    let backend = crate::StorageBackend::memory().unwrap();
+    backend.pool().run_migrations().unwrap();
     let raise = format!("SELECT RAISE(ABORT, '{ATTACHMENT_BLOB_SWEEP_FENCE_MESSAGE}');");
-    assert_eq!(migration.matches(&raise).count(), 4);
-    for name in [
-        "attachments_reject_claimed_blob_insert",
-        "attachments_reject_claimed_blob_update",
-        "attachment_quarantine_reject_claimed_blob_insert",
-        "attachment_quarantine_reject_claimed_blob_update",
+    let writer = backend.pool().writer().unwrap();
+    for (name, table) in [
+        ("attachments_reject_claimed_blob_insert", "attachments"),
+        ("attachments_reject_claimed_blob_update", "attachments"),
+        (
+            "attachment_quarantine_reject_claimed_blob_insert",
+            "attachment_quarantine",
+        ),
+        (
+            "attachment_quarantine_reject_claimed_blob_update",
+            "attachment_quarantine",
+        ),
     ] {
-        let start = migration.find(&format!("CREATE TRIGGER {name}\n")).unwrap();
-        let body = migration[start..].split_once("END;").unwrap().0;
-        assert!(body.contains(&raise), "{name}");
+        let (tbl_name, sql): (String, String) = writer
+            .conn()
+            .query_row(
+                "SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                rusqlite::params![name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or_else(|error| panic!("{name} missing from the migrated schema: {error}"));
+        assert_eq!(tbl_name, table, "{name}");
+        assert_eq!(sql.matches(&raise).count(), 1, "{name}: {sql}");
     }
 }
 
