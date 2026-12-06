@@ -2846,9 +2846,9 @@ approval step or external patch program is added.
 
 ## Amendment 41 (2026-12-06): screening text before a public repository write
 
-**Status**: Proposed (#7296). The ADR's Accepted status and every amendment above stand unchanged.
-The policy format, empty configuration behavior and treatment of `internal` below are proposed
-choices requiring acceptance before implementation.
+**Status**: Accepted 2026-12-06 (#7296), ahead of its implementation. The ADR's Accepted status and
+every amendment above stand unchanged. The policy format, empty configuration behavior and treatment
+of `internal` below are accepted choices.
 
 ### A41.1 Scope and the existing receipt boundary
 
@@ -2871,7 +2871,7 @@ intent update. The existing requirement to persist an intent before a platform m
 
 ### A41.2 Host-admin rules and bounded matching
 
-**Proposed configuration choice.** The host administrator may supply `public_write_rules` in the
+**Configuration choice.** The host administrator may supply `public_write_rules` in the
 trusted Git write startup configuration. It applies to every configured public repository.
 Repository-local automatic configuration discovery, repository contents and metadata, and request
 arguments cannot supply, replace or relax these rules. The host selects a trusted startup configuration independently of repository-local automatic
@@ -2897,7 +2897,7 @@ order. Report only the first match. Rules are validated before accepting calls a
 for that server configuration. Ordinary configuration validation rejects malformed, unknown,
 duplicate or over-limit fields. Diagnostics do not echo rule literals.
 
-**Proposed default choice.** An absent list and an explicitly empty list both mean no screening
+**Default choice.** An absent list and an explicitly empty list both mean no screening
 rules, preserving existing deployments. A configured malformed list never becomes an empty list
 through a fallback. Effective rules participate in the existing server configuration identity;
 changed rules require the corresponding server configuration to be selected before they apply.
@@ -2920,7 +2920,7 @@ for PR opening, expected head and opener or existing alternate authority for PR 
 actual issue target for issue comments. Reuse that checked identity and target for the outgoing
 request. Screening does not authorize a caller or replace those checks.
 
-Only verified `public` visibility invokes the configured rules. **Proposed visibility choice:**
+Only verified `public` visibility invokes the configured rules. **Visibility choice:**
 `internal` follows the existing nonpublic path, alongside `private`. Their outgoing text,
 authority, response verification and outcome handling remain
 unchanged. For a public call that passes, send the supplied text byte for byte through the existing
