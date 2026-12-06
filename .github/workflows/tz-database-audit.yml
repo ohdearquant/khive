@@ -79,7 +79,7 @@ jobs:
     # Pull requests from this repository's codex/ branches skip this job; the integration/** push
     # run that merges them runs it on the merged tree.
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') && github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The sweep runs with --release, and a lockfile change invalidates the build cache, so the
     # usual run pays a cold optimized build of khive-runtime and its dependencies. Over three days
     # most runs took 10m37s to 12m31s, two succeeded at 14m52s, and four attempts were cancelled
