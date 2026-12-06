@@ -351,6 +351,51 @@ fn classify_handler_def_occurrence_reports_unclassifiable_shapes() {
     );
 }
 
+// Only a parsed, module-wide test gate exempts the entire source. An
+// item-level test module can share a file with production declarations.
+fn is_test_only_module_source(source: &str) -> bool {
+    syn::parse_file(source).is_ok_and(|file| {
+        file.attrs.iter().any(|attr| {
+            matches!(attr.style, syn::AttrStyle::Inner(_))
+                && attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Path>()
+                    .is_ok_and(|path| path.is_ident("test"))
+        })
+    })
+}
+
+#[test]
+fn assertive_census_excludes_only_an_explicit_module_test_gate() {
+    let handler = r#"const HANDLER: HandlerDef = HandlerDef {
+    name: "schedule.unclassified",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Assertive,
+};"#;
+    assert!(is_test_only_module_source(&format!(
+        "#![cfg(test)]\n{handler}"
+    )));
+    for prefix in [
+        "#[cfg(test)] mod tests {}",
+        "#![cfg(any(test, feature = \"example\"))]",
+        "#![cfg_attr(test, allow(dead_code))]",
+        "// #![cfg(test)]",
+    ] {
+        let source = format!("{prefix}\n{handler}");
+        assert!(!is_test_only_module_source(&source), "{prefix}");
+        let start = source.find("HandlerDef {").unwrap();
+        assert_eq!(
+            classify_handler_def_occurrence(&source, start, start + "HandlerDef {".len()),
+            HandlerDefOccurrence::StructLiteral {
+                name: "schedule.unclassified".to_string(),
+                visibility: "Visibility::Verb,".to_string(),
+                category: "VerbCategory::Assertive,".to_string(),
+            }
+        );
+    }
+    assert!(!is_test_only_module_source("#![cfg(test)]\n{"));
+}
+
 /// khive-runtime links no real pack crates in its own test binary (see
 /// the comment on `CommProbeFactory` below), so
 /// [`VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS`] cannot be checked
@@ -482,6 +527,9 @@ fn admission_degrade_safe_assertive_census_matches_live_pack_sources() {
         // proves the classifier itself reports `Unclassified` rather
         // than mis-slotting such a shape into one of the two branches).
         let raw_token_count = source.matches("HandlerDef {").count();
+        if raw_token_count == 0 || is_test_only_module_source(&source) {
+            continue;
+        }
         let mut signature_count = 0usize;
         let mut struct_literal_count = 0usize;
         let mut unclassified: Vec<String> = Vec::new();
