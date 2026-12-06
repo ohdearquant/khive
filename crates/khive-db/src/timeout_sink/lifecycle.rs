@@ -156,6 +156,8 @@ impl Drop for WriterOwner {
 }
 
 pub(super) fn init(dir: PathBuf, db: &str) -> Result<Option<Registration>, SqliteError> {
+    // Resolve once at boot, never by allocating environment strings per event.
+    let _ = super::capture::configured();
     let registry = REGISTRY.get_or_init(|| Arc::new(Mutex::new(Registry::default())));
     init_in(registry, dir, db)
 }

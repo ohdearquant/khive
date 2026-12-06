@@ -118,6 +118,11 @@ use std::time::{Duration, Instant};
 
 use crate::pool::{ConnectionPool, TEST_HARNESS_ENV};
 
+#[path = "timeout_sink/capture.rs"]
+mod capture;
+#[cfg(test)]
+#[path = "timeout_sink/capture_tests.rs"]
+mod capture_tests;
 #[path = "timeout_sink/lifecycle.rs"]
 mod lifecycle;
 #[path = "timeout_sink/retention.rs"]
@@ -725,6 +730,8 @@ struct EventRecord<'a> {
     sqlite: Option<SqliteIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dropped_by_kind: Option<&'a BTreeMap<&'static str, u64>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    capture: Option<capture::RequestIdRange>,
 }
 
 impl<'a> EventRecord<'a> {
@@ -747,6 +754,7 @@ impl<'a> EventRecord<'a> {
             version: None,
             sqlite: None,
             dropped_by_kind: None,
+            capture: None,
         }
     }
 
@@ -814,6 +822,7 @@ fn sqlite_identity() -> SqliteIdentity {
 fn startup_line(db_identity: &str) -> String {
     let mut record = EventRecord::for_process("startup", db_identity);
     record.sqlite = Some(sqlite_identity());
+    record.capture = capture::configured();
     record.into_line()
 }
 
@@ -1470,19 +1479,42 @@ fn sqlite_full_event(db: &str, error: &(dyn std::error::Error + 'static)) -> Que
 }
 
 /// Record a `queue_saturation` event: a caller-visible
-/// `StorageError::WriteQueueFull` — the bounded `WriterTask` channel was
-/// full for the caller's whole `send_with_timeout` deadline and the request
-/// was never accepted (ADR-136 D1 gate 6a). Before this, `WriteQueueFull`
+/// `StorageError::WriteQueueFull` — bounded `WriterTask` capacity admission
+/// missed the caller's `send_with_timeout` deadline and the request was
+/// never accepted (ADR-136 D1 gate 6a). Before this, `WriteQueueFull`
 /// reached the caller with no sink emission at all.
 pub(crate) fn emit_queue_saturation(db: &str, timeout_ms: u64, admission: Option<AdmissionTiming>) {
+    emit_queue_saturation_captured(
+        db,
+        timeout_ms,
+        admission,
+        khive_storage::current_request_id(),
+        capture::configured(),
+        || lifecycle::route(db, QueuedEventKind::QueueSaturation),
+    );
+}
+
+fn emit_queue_saturation_captured(
+    db: &str,
+    timeout_ms: u64,
+    admission: Option<AdmissionTiming>,
+    request_id: Option<u64>,
+    range: Option<capture::RequestIdRange>,
+    route: impl FnOnce() -> Option<Arc<SinkHandle>>,
+) {
+    // Filter before routing too: excluded setup must not increment routing
+    // loss counters when a registry lock happens to be held.
+    if !capture::selected(range, request_id) {
+        return;
+    }
     let kind = QueuedEventKind::QueueSaturation;
-    let Some(handle) = lifecycle::route(db, kind) else {
+    let Some(handle) = route() else {
         return;
     };
     let mut event = QueuedEvent::new(kind, db);
     event.timeout_ms = Some(timeout_ms);
     event.saturation_admission = admission.map(|admission| SaturationAdmissionFields {
-        request_id: khive_storage::current_request_id(),
+        request_id,
         admission,
     });
     handle.enqueue(event);
@@ -1670,8 +1702,23 @@ pub(crate) fn emit_writer_attempt(
     stages: &crate::writer_task::WriterStageObservation,
     attempt: WriterAttempt,
 ) {
+    emit_writer_attempt_captured(db, stages, attempt, capture::configured(), || {
+        lifecycle::route(db, QueuedEventKind::WriterAttempt)
+    });
+}
+
+fn emit_writer_attempt_captured(
+    db: &str,
+    stages: &crate::writer_task::WriterStageObservation,
+    attempt: WriterAttempt,
+    range: Option<capture::RequestIdRange>,
+    route: impl FnOnce() -> Option<Arc<SinkHandle>>,
+) {
+    if !capture::selected(range, attempt.request_id) {
+        return;
+    }
     let kind = QueuedEventKind::WriterAttempt;
-    let Some(handle) = lifecycle::route(db, kind) else {
+    let Some(handle) = route() else {
         return;
     };
     let attempt_seq = handle.attempt_seq.fetch_add(1, Ordering::Relaxed) + 1;

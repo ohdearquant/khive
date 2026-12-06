@@ -117,6 +117,24 @@ writer admission and queue routes; backends without this primitive return
 These are storage foundations for comm cleanup; comm consumers still use their
 existing queries and cleanup policy.
 
+## Bounded writer telemetry capture
+
+Ordinary writer telemetry is unchanged. An opt-in measurement may set both
+`KHIVE_WRITER_CAPTURE_REQUEST_ID_MIN` and
+`KHIVE_WRITER_CAPTURE_REQUEST_ID_MAX_EXCLUSIVE` before process startup to decimal
+u64 bounds with `min < max`. This half-open range selects `writer_attempt` and
+`queue_saturation` rows by their captured request ID. Other IDs and uncorrelated
+rows are suppressed before routing, sequence allocation, or enqueue. The range is
+read once per process; it does not enable per-attempt logging by itself.
+
+Each sink startup advertises numeric `capture_request_id_min` and
+`capture_request_id_max_exclusive`. A scoped measurement must verify both fields
+against its planned IDs in every segment. Missing, malformed, or incomplete
+environment bounds retain ordinary capture and omit these fields, so they cannot
+prove scoped completeness. Selected rows still consume the existing bounded
+queue and byte allowance, and any loss retains the ordinary sequence gaps and
+drop counters. Other diagnostic kinds, retention, and sync behavior are unchanged.
+
 ## Migrations
 
 Two migration systems coexist, both defined in `migrations.rs`:
