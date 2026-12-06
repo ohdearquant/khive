@@ -71,8 +71,34 @@ document. `premises_ns_per_leaf_node_edge` normalizes the measured premise time 
 The complete replay samples include work outside the three isolated validators. Their medians
 must not be subtracted as though they were intervals from one execution.
 
-If a later optimization is justified, rerun the unchanged fixture and commands on that exact
-revision under the same environment, saving a separate final log and summary. Every full-state
-comparison must still pass; compare the nine corresponding rows and retain the raw ranges.
-Do not declare a speedup from formatting checks, a zero-test run or a different fixture. This
-test source alone does not complete #7313: it awaits real measurements and their interpretation.
+For an optimization, rerun the unchanged fixture and commands on that exact revision under the
+same environment, saving a separate final log and summary. Every full-state comparison must still
+pass; compare the nine corresponding rows and retain the raw ranges. Do not declare a speedup
+from formatting checks, a zero-test run or a different fixture. Test source alone does not
+complete #7313: it requires real measurements and their interpretation.
+
+## Premise-index comparison
+
+The premise validator now builds one replay-local index for subject declarations, raw containing
+field edges and grouped dependency targets. It initializes only after the first grouped rule's
+format, groups and owner checks. Documents without grouped rules do not build it. Structurally
+valid inputs use one node/edge indexing pass plus the rule/leaf walk, with O(N + E) auxiliary
+storage. No index survives the call.
+
+If an index input is malformed, validation falls back to the original ordered scans. This keeps
+the prior first refusal, including conditional subject and dependency field checks, and does not
+claim linear work for malformed inputs. Containment keeps its raw JSON string comparison;
+dependency text keeps its existing trimming. Repeated grouped targets and pending summaries
+retain their order and duplicate semantics.
+
+Run the direct paired compatibility and lookup-work controls before comparing measurements:
+
+```sh
+cargo test --manifest-path crates/Cargo.toml -p khive-pack-forms --locked --lib handlers::replay_premises::tests:: -- --nocapture
+```
+
+This selector must run **two** tests. The paired oracle retains the pre-index validator and
+compares complete refusal strings. The work control counts actual premise-lookup node/edge
+visits for growing rule counts; the indexed path must visit each node and edge once, while the
+old path supplies the repeated-scan positive control. These controls do not measure elapsed time
+or replace the unchanged release-profile roundtrip and nine-shape measurement above.
