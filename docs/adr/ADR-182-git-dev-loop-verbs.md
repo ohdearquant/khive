@@ -3027,10 +3027,12 @@ a push, admitted per branch by the push allowlist.
    `unknown` with `parents_mismatch`, carrying the new head, that base commit and the parents read.
    A head moved by someone else's push between the `PUT` and the read lands here, not as a
    success. The platform's reference does not say that the pull request's reported base is the
-   base branch's tip at the merge, so the implementation pull request carries one live trial on a
-   scratch pull request that records the new head's parents beside the reported base. If they
-   differ, this item is amended before the verb ships. Until then the check stands as written: it
-   fails toward `unknown`, never toward a false commit.
+   base branch's tip at the merge. One live trial covers the case where the two were equal before
+   the call: on a scratch pull request three commits behind its base, the `PUT` answered `202`
+   with no sha, and five seconds later the new head's parents were the expected head and the
+   reported base, in that order. A base branch that moved after the pull request was opened, where
+   the reported base can lag the tip, is not covered by that trial; there the check stands as
+   written and fails toward `unknown`, never toward a false commit.
 6. **A refusal changes nothing.** Any `422`, whatever its cause, is a definite refusal:
    `remote_refused`, `not_committed`, with the platform's status and message carried as
    Amendment 30 states. A `403`, and every other status Amendment 30 reads as a refusal, is
