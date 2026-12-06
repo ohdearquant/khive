@@ -132,7 +132,8 @@ enum Failure {
 /// Failure retaining progress, file identity and the native error cause.
 #[derive(Debug)]
 pub struct MirrorPassError {
-    /// Earlier confirmed commits, including this file for a post-commit failure.
+    /// Confirmed commits in this pass, including later files after a deferred read failure.
+    /// Includes this file for a post-commit failure.
     pub progress: MirrorPassSummary,
     /// Masked diagnostic path associated with this error, if filesystem work began.
     pub file: Option<PathBuf>,
@@ -191,6 +192,28 @@ impl std::error::Error for MirrorPassError {
             Failure::Io(error) => Some(error),
         }
     }
+}
+
+/// Defer only a selected file's known local open/read failure, before storage.
+/// Resource exhaustion and other unclassified I/O errors still stop the pass.
+fn defer_file_io(
+    progress: &MirrorPassSummary,
+    path: &Path,
+    error: std::io::Error,
+    first: &mut Option<MirrorPassError>,
+) -> Result<(), MirrorPassError> {
+    let local = matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::UnexpectedEof
+    );
+    if !local {
+        return Err(MirrorPassError::io(progress, path, error));
+    }
+    first.get_or_insert_with(|| MirrorPassError::io(progress, path, error));
+    Ok(())
 }
 
 fn invalid(message: &str) -> RuntimeError {
@@ -394,7 +417,7 @@ struct DirectoryFrame {
     handle: File,
 }
 
-fn validate_root_spelling(project_root: &Path) -> std::io::Result<()> {
+pub(crate) fn validate_root_spelling(project_root: &Path) -> std::io::Result<()> {
     let raw = project_root.as_os_str().as_encoded_bytes();
     let separator = |byte| byte == b'/' || (cfg!(windows) && byte == b'\\');
     if raw.is_empty()
@@ -487,8 +510,11 @@ fn portable_names(path: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
 /// read and hashed even when mtime is unchanged.
 /// Invalid UTF-8 files are skipped and named in the summary, without writes.
 /// Paths must be Unicode and symlink entries are skipped. This does not lock the tree or
-/// promise ABA-proof history serialization. Earlier files may already commit
-/// before a later error; inspect progress and commit_state before retrying.
+/// promise ABA-proof history serialization. Known selected-file open/read errors
+/// and content changes before storage defer the first error until traversal ends,
+/// allowing healthy files to commit. Root/directory, infrastructure and storage
+/// errors still stop the pass immediately. Inspect progress and commit_state
+/// before retrying; an error never implies that the whole pass rolled back.
 pub async fn mirror_directory_once(
     runtime: &KhiveRuntime,
     registry: &VerbRegistry,
@@ -636,6 +662,7 @@ async fn mirror_directory_once_inner(
     let (root, first) = root_frame(project_root)
         .map_err(|error| MirrorPassError::io(&progress, project_root, error))?;
     let mut directories = vec![first];
+    let mut first_file_error = None;
     while let Some(frame) = directories.last_mut() {
         let Some(name) = frame.names.next() else {
             directories.pop();
@@ -681,6 +708,10 @@ async fn mirror_directory_once_inner(
                 Err(error) => {
                     if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
                         progress.skipped_entries.push(masked_diagnostic(relative));
+                        continue;
+                    }
+                    if kind == libc::S_IFREG {
+                        defer_file_io(&progress, &path, error, &mut first_file_error)?;
                         continue;
                     }
                     return Err(MirrorPassError::io(&progress, &path, error));
@@ -767,7 +798,8 @@ async fn mirror_directory_once_inner(
                     khive_fs::opened_file::ContainedOpenError::Open(error)
                     | khive_fs::opened_file::ContainedOpenError::Metadata(error),
                 ) => {
-                    return Err(MirrorPassError::io(&progress, &path, error));
+                    defer_file_io(&progress, &path, error, &mut first_file_error)?;
+                    continue;
                 }
             };
             let before = file
@@ -811,13 +843,17 @@ async fn mirror_directory_once_inner(
         };
         #[cfg(not(test))]
         let selected = read_selected_file(&mut file, progress.max_file_bytes);
-        let raw = match selected.map_err(|error| MirrorPassError::io(&progress, &path, error))? {
-            SelectedFileBytes::Complete(raw) => raw,
-            SelectedFileBytes::Oversized { observed_at_least } => {
+        let raw = match selected {
+            Ok(SelectedFileBytes::Complete(raw)) => raw,
+            Ok(SelectedFileBytes::Oversized { observed_at_least }) => {
                 progress.oversized_files.push(OversizedWorkspaceFile {
                     path: masked_diagnostic(relative),
                     observed_bytes: observed_at_least,
                 });
+                continue;
+            }
+            Err(error) => {
+                defer_file_io(&progress, &path, error, &mut first_file_error)?;
                 continue;
             }
         };
@@ -830,12 +866,15 @@ async fn mirror_directory_once_inner(
                     .modified()
                     .map_err(|error| MirrorPassError::io(&progress, &path, error))?
         {
-            return Err(MirrorPassError::runtime(
-                &progress,
-                Some(&path),
-                FileCommitState::NotAttempted,
-                invalid("workspace mirror file changed while reading"),
-            ));
+            first_file_error.get_or_insert_with(|| {
+                MirrorPassError::runtime(
+                    &progress,
+                    Some(&path),
+                    FileCommitState::NotAttempted,
+                    invalid("workspace mirror file changed while reading"),
+                )
+            });
+            continue;
         }
         let raw = match String::from_utf8(raw) {
             Ok(raw) => raw,
@@ -990,6 +1029,10 @@ async fn mirror_directory_once_inner(
             ));
         }
     }
+    if let Some(mut error) = first_file_error {
+        error.progress = progress;
+        return Err(error);
+    }
     Ok(progress)
 }
 
@@ -997,6 +1040,32 @@ async fn mirror_directory_once_inner(
 mod selected_file_bytes_tests {
     use super::{read_selected_file, SelectedFileBytes};
     use std::io::{self, Read};
+
+    #[test]
+    fn selected_file_resource_failures_are_not_deferred() {
+        use super::{defer_file_io, MirrorPassSummary};
+        let progress = MirrorPassSummary::default();
+        let mut first = None;
+        let missing = std::path::Path::new("first-missing.md");
+        defer_file_io(
+            &progress,
+            missing,
+            io::ErrorKind::NotFound.into(),
+            &mut first,
+        )
+        .expect("known local failure is deferred");
+        for kind in [
+            io::ErrorKind::OutOfMemory,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            let fatal = std::path::Path::new("later-resource-failure.md");
+            let error = defer_file_io(&progress, fatal, kind.into(), &mut first)
+                .expect_err("resource or unclassified I/O failure stops the pass");
+            assert_eq!(error.file.as_deref(), Some(fatal));
+            assert_eq!(first.as_ref().unwrap().file.as_deref(), Some(missing));
+        }
+    }
 
     struct Counted<'a> {
         remaining: &'a [u8],

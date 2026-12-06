@@ -637,6 +637,28 @@ that server's runtime carries validators or send routes.
 
 ---
 
+## Workspace mirror
+
+Enable the Workspace pack in a persistent daemon with a writable main backend.
+Set both environment variables to enable the mirror.
+
+- `KHIVE_MIRROR_WORKSPACE_ROOT` names the absolute project directory to scan.
+- `KHIVE_MIRROR_WORKSPACE_NAMESPACE` names the authorized write namespace for
+  mirrored documents. The daemon's configured actor must have write access.
+
+Leave both unset to disable the mirror. Setting only one variable, using a
+relative or unreadable root, or supplying an invalid namespace or poll interval
+disables the mirror and produces a daemon log entry. The daemon continues
+serving. Read-only and demand daemons leave the mirror off.
+
+`KHIVE_MIRROR_WORKSPACE_POLL_SECS` defaults to two seconds and accepts a positive
+integer. The Workspace include, exclude, and file-size settings also apply to
+scheduled passes. Files are read from the root and versioned as graph documents.
+The [workspace model](../crates/khive-pack-workspace/docs/workspace-model.md)
+describes path selection, versioning, and file admission.
+
+---
+
 ## References
 
 - [docs/khive-config-example.toml](khive-config-example.toml): full annotated

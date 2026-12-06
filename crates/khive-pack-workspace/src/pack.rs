@@ -10,13 +10,14 @@ use khive_runtime::{KhiveRuntime, KindHook, NamespaceToken, RuntimeError, VerbRe
 use khive_types::{EdgeEndpointRule, HandlerDef, Pack};
 
 use crate::hook::WorkspaceHook;
+use crate::service::WorkspaceMirrorHost;
 use crate::vocab::{ENTITY_KINDS, WORKSPACE_EDGE_RULES};
 
 /// Vocabulary-only workspace pack with five membership rules and no verbs.
 ///
 /// See `crates/khive-pack-workspace/docs/api/workspace-registration.md`.
 pub struct WorkspacePack {
-    runtime: KhiveRuntime,
+    mirror: Arc<WorkspaceMirrorHost>,
 }
 
 impl Pack for WorkspacePack {
@@ -40,12 +41,9 @@ impl Pack for WorkspacePack {
 impl WorkspacePack {
     /// Bind the vocabulary-only workspace pack to `runtime`.
     pub fn new(runtime: KhiveRuntime) -> Self {
-        Self { runtime }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn runtime(&self) -> &KhiveRuntime {
-        &self.runtime
+        Self {
+            mirror: Arc::new(WorkspaceMirrorHost::new(runtime)),
+        }
     }
 }
 
@@ -68,6 +66,10 @@ inventory::submit! { khive_runtime::PackRegistration(&WorkspacePackFactory) }
 #[async_trait]
 impl PackRuntime for WorkspacePack {
     khive_runtime::pack_runtime_metadata!();
+
+    fn host_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(self.mirror.clone())
+    }
 
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn KindHook>> {
         match kind {

@@ -12,7 +12,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use khive_types::Namespace;
 
+const ROOT: &str = "KHIVE_MIRROR_WORKSPACE_ROOT";
+const NAMESPACE: &str = "KHIVE_MIRROR_WORKSPACE_NAMESPACE";
 const POLL: &str = "KHIVE_MIRROR_WORKSPACE_POLL_SECS";
 const INCLUDE: &str = "KHIVE_MIRROR_WORKSPACE_INCLUDE";
 const EXCLUDE: &str = "KHIVE_MIRROR_WORKSPACE_EXCLUDE";
@@ -35,6 +38,11 @@ const DEFAULT_EXCLUDE: &[&str] = &[
 /// Invalid mirror configuration, without the contents of environment values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkspaceMirrorConfigError {
+    MissingRoot,
+    MissingNamespace,
+    InvalidRoot,
+    UnreadableRoot,
+    InvalidNamespace,
     InvalidPollInterval,
     InvalidMaxFileBytes,
     NonUnicodeValue(&'static str),
@@ -46,6 +54,11 @@ pub enum WorkspaceMirrorConfigError {
 impl fmt::Display for WorkspaceMirrorConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingRoot => write!(f, "{ROOT} is required when {NAMESPACE} is set"),
+            Self::MissingNamespace => write!(f, "{NAMESPACE} is required when {ROOT} is set"),
+            Self::InvalidRoot => write!(f, "{ROOT} must be an absolute supported directory path"),
+            Self::UnreadableRoot => write!(f, "{ROOT} must name a readable directory"),
+            Self::InvalidNamespace => write!(f, "{NAMESPACE} must be a valid namespace"),
             Self::InvalidPollInterval => {
                 write!(f, "{POLL} must be a nonzero u64 number of seconds")
             }
@@ -60,6 +73,26 @@ impl fmt::Display for WorkspaceMirrorConfigError {
     }
 }
 impl std::error::Error for WorkspaceMirrorConfigError {}
+
+pub(crate) struct ConfiguredWorkspaceMirror {
+    pub(crate) root: PathBuf,
+    pub(crate) namespace: Namespace,
+    pub(crate) files: WorkspaceMirrorConfig,
+}
+
+impl ConfiguredWorkspaceMirror {
+    /// Check access on the blocking lane before scheduling any mirror passes.
+    pub(crate) fn ensure_root_readable(&self) -> Result<(), WorkspaceMirrorConfigError> {
+        let metadata = std::fs::symlink_metadata(&self.root)
+            .map_err(|_| WorkspaceMirrorConfigError::UnreadableRoot)?;
+        if !metadata.is_dir() {
+            return Err(WorkspaceMirrorConfigError::UnreadableRoot);
+        }
+        std::fs::read_dir(&self.root)
+            .map(drop)
+            .map_err(|_| WorkspaceMirrorConfigError::UnreadableRoot)
+    }
+}
 
 /// Compiled path selection and nonzero interval; this type starts no mirror.
 ///
@@ -79,13 +112,34 @@ impl WorkspaceMirrorConfig {
     /// file-size limit means unlimited. Zero, malformed and overflowing values
     /// for either numeric setting are configuration errors.
     pub fn from_env() -> Result<Self, WorkspaceMirrorConfigError> {
-        Self::from_lookup(|key| match std::env::var(key) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                Err(WorkspaceMirrorConfigError::NonUnicodeValue(key))
-            }
-        })
+        Self::from_lookup(read_env)
+    }
+
+    pub(crate) fn configured(
+    ) -> Result<Option<ConfiguredWorkspaceMirror>, WorkspaceMirrorConfigError> {
+        Self::configured_from_lookup(read_env)
+    }
+
+    fn configured_from_lookup(
+        mut lookup: impl FnMut(&'static str) -> Result<Option<String>, WorkspaceMirrorConfigError>,
+    ) -> Result<Option<ConfiguredWorkspaceMirror>, WorkspaceMirrorConfigError> {
+        let (root, namespace) = match (lookup(ROOT)?, lookup(NAMESPACE)?) {
+            (None, None) => return Ok(None),
+            (None, Some(_)) => return Err(WorkspaceMirrorConfigError::MissingRoot),
+            (Some(_), None) => return Err(WorkspaceMirrorConfigError::MissingNamespace),
+            (Some(root), Some(namespace)) => (PathBuf::from(root), namespace),
+        };
+        if !root.is_absolute() || crate::mirror::validate_root_spelling(&root).is_err() {
+            return Err(WorkspaceMirrorConfigError::InvalidRoot);
+        }
+        let namespace = Namespace::parse(&namespace)
+            .map_err(|_| WorkspaceMirrorConfigError::InvalidNamespace)?;
+        let files = Self::from_lookup(lookup)?;
+        Ok(Some(ConfiguredWorkspaceMirror {
+            root,
+            namespace,
+            files,
+        }))
     }
 
     #[cfg(test)]
@@ -162,6 +216,16 @@ impl WorkspaceMirrorConfig {
     }
 }
 
+fn read_env(key: &'static str) -> Result<Option<String>, WorkspaceMirrorConfigError> {
+    match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(WorkspaceMirrorConfigError::NonUnicodeValue(key))
+        }
+    }
+}
+
 fn patterns(
     raw: Option<String>,
     defaults: &[&str],
@@ -196,6 +260,83 @@ fn compile(patterns: &[String], key: &'static str) -> Result<GlobSet, WorkspaceM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn configured(
+        values: &[(&str, &str)],
+    ) -> Result<Option<ConfiguredWorkspaceMirror>, WorkspaceMirrorConfigError> {
+        WorkspaceMirrorConfig::configured_from_lookup(|key| {
+            Ok(values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned()))
+        })
+    }
+
+    #[test]
+    fn polling_needs_both_operator_inputs() {
+        assert!(matches!(configured(&[(POLL, "bad")]), Ok(None)));
+        assert!(matches!(
+            configured(&[(ROOT, ".")]),
+            Err(WorkspaceMirrorConfigError::MissingNamespace)
+        ));
+        assert!(matches!(
+            configured(&[(NAMESPACE, "local")]),
+            Err(WorkspaceMirrorConfigError::MissingRoot)
+        ));
+    }
+
+    #[test]
+    fn polling_refuses_invalid_root_namespace_and_interval() {
+        assert!(matches!(
+            configured(&[(ROOT, "relative"), (NAMESPACE, "local")]),
+            Err(WorkspaceMirrorConfigError::InvalidRoot)
+        ));
+        let root = std::env::current_dir().unwrap();
+        let root = root.to_str().unwrap();
+        let parent = Path::new(root).join("..");
+        assert!(matches!(
+            configured(&[(ROOT, parent.to_str().unwrap()), (NAMESPACE, "local")]),
+            Err(WorkspaceMirrorConfigError::InvalidRoot)
+        ));
+        assert!(matches!(
+            configured(&[(ROOT, root), (NAMESPACE, "private:")]),
+            Err(WorkspaceMirrorConfigError::InvalidNamespace)
+        ));
+        assert!(matches!(
+            configured(&[(ROOT, root), (NAMESPACE, "local"), (POLL, "0")]),
+            Err(WorkspaceMirrorConfigError::InvalidPollInterval)
+        ));
+    }
+
+    #[test]
+    fn configured_polling_uses_the_explicit_root_namespace_and_interval() {
+        let root = std::env::current_dir().unwrap();
+        let configuration = configured(&[
+            (ROOT, root.to_str().unwrap()),
+            (NAMESPACE, "workspace:fixture"),
+            (POLL, "5"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(configuration.root, root);
+        assert_eq!(configuration.namespace.as_str(), "workspace:fixture");
+        assert_eq!(configuration.files.poll_interval(), Duration::from_secs(5));
+        assert!(configuration.ensure_root_readable().is_ok());
+    }
+
+    #[test]
+    fn root_access_is_checked_separately_from_configuration() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().to_string());
+        let configuration = configured(&[(ROOT, root.to_str().unwrap()), (NAMESPACE, "local")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            configuration.ensure_root_readable(),
+            Err(WorkspaceMirrorConfigError::UnreadableRoot)
+        );
+    }
 
     fn config(
         values: &[(&str, &str)],
