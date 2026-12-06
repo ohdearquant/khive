@@ -201,7 +201,7 @@ fn defer_file_io(
     path: &Path,
     error: std::io::Error,
     first: &mut Option<MirrorPassError>,
-) -> Result<(), MirrorPassError> {
+) -> Result<(), Box<MirrorPassError>> {
     let local = matches!(
         error.kind(),
         std::io::ErrorKind::NotFound
@@ -210,7 +210,7 @@ fn defer_file_io(
             | std::io::ErrorKind::UnexpectedEof
     );
     if !local {
-        return Err(MirrorPassError::io(progress, path, error));
+        return Err(Box::new(MirrorPassError::io(progress, path, error)));
     }
     first.get_or_insert_with(|| MirrorPassError::io(progress, path, error));
     Ok(())
@@ -711,7 +711,8 @@ async fn mirror_directory_once_inner(
                         continue;
                     }
                     if kind == libc::S_IFREG {
-                        defer_file_io(&progress, &path, error, &mut first_file_error)?;
+                        defer_file_io(&progress, &path, error, &mut first_file_error)
+                            .map_err(|error| *error)?;
                         continue;
                     }
                     return Err(MirrorPassError::io(&progress, &path, error));
@@ -798,7 +799,8 @@ async fn mirror_directory_once_inner(
                     khive_fs::opened_file::ContainedOpenError::Open(error)
                     | khive_fs::opened_file::ContainedOpenError::Metadata(error),
                 ) => {
-                    defer_file_io(&progress, &path, error, &mut first_file_error)?;
+                    defer_file_io(&progress, &path, error, &mut first_file_error)
+                        .map_err(|error| *error)?;
                     continue;
                 }
             };
@@ -853,7 +855,8 @@ async fn mirror_directory_once_inner(
                 continue;
             }
             Err(error) => {
-                defer_file_io(&progress, &path, error, &mut first_file_error)?;
+                defer_file_io(&progress, &path, error, &mut first_file_error)
+                    .map_err(|error| *error)?;
                 continue;
             }
         };

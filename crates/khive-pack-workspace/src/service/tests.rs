@@ -143,6 +143,14 @@ struct DocumentHook {
 }
 #[async_trait]
 impl KindHook for DocumentHook {
+    async fn prepare_create(
+        &self,
+        _runtime: &KhiveRuntime,
+        _args: &mut Value,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     fn validate_proposal_entity(&self, _: &khive_types::EntityDraft) -> Result<(), RuntimeError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if self.block_call == Some(call) {
