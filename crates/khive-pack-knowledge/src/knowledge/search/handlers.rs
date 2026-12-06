@@ -57,13 +57,28 @@ impl KnowledgeHandlers {
         params: Value,
         ann: &vamana::SharedAnn,
     ) -> Result<Value, RuntimeError> {
-        if !runtime.query_expansion_enabled() {
-            return Self::search_original(runtime, token, params, ann, None).await;
-        }
-        let expansion_params = params.clone();
+        let expansion_params = runtime.query_expansion_enabled().then(|| params.clone());
         let mut trace = None;
-        let baseline = Self::search_original(runtime, token, params, ann, Some(&mut trace)).await?;
-        super::query_expansion::expand(runtime, token, expansion_params, ann, baseline, trace).await
+        let baseline = Box::pin(Self::search_original(
+            runtime,
+            token,
+            params,
+            ann,
+            expansion_params.as_ref().map(|_| &mut trace),
+        ))
+        .await?;
+        let Some(expansion_params) = expansion_params else {
+            return Ok(baseline);
+        };
+        Box::pin(super::query_expansion::expand(
+            runtime,
+            token,
+            expansion_params,
+            ann,
+            baseline,
+            trace,
+        ))
+        .await
     }
 
     async fn search_original(
@@ -244,13 +259,13 @@ impl KnowledgeHandlers {
                 ann_initial_k: ann_k,
                 operation: "knowledge.search",
             },
-            async {
+            Box::pin(async {
                 if do_decompose && non_stop_count >= decompose_threshold {
                     search_decomposed(&ctx, &raw_query, intersection_bonus).await
                 } else {
                     search_core(&ctx, &raw_query, LexicalPass::Full).await
                 }
-            },
+            }),
             &mut stale,
         )
         .await?;

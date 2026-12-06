@@ -354,7 +354,11 @@ async fn missing_failed_empty_and_invalid_generation_return_exact_canonical_base
 
 #[tokio::test]
 async fn successful_expansion_scores_original_once_and_keeps_status_filter() {
-    let fixture = Fixture::new(Some(policy(1536)), true).await;
+    let mut limits = policy(1536);
+    // Ordinary term expansion emits both "citru" and "citrus". The
+    // generated lexical leg must still fit in a single admitted MATCH.
+    limits.limits.extra_fts_calls = 1;
+    let fixture = Fixture::new(Some(limits), true).await;
     let baseline = fixture.search().await;
     assert_baseline(&baseline);
     let generator = Generator::new(Generated::Texts(vec![

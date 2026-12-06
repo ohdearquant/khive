@@ -3,7 +3,10 @@ use khive_retrieval::query_variants::{merge_query_variants, VariantRankedList};
 use khive_runtime::{ExpansionCharge, ExpansionScope, QueryExpansionRequest};
 use tokio_util::sync::CancellationToken;
 
-use super::super::{matching, scoring::Candidate};
+use super::super::{
+    matching,
+    scoring::{load_candidates_from_atoms, Candidate},
+};
 use super::*;
 
 mod ann;
@@ -70,20 +73,19 @@ pub(super) async fn expand(
                 parent_deadline: None,
                 parent_cancel: CancellationToken::new(),
             },
-            move |scope| async move {
-                let limits = scope.limits.clone();
-                let deadline = scope.deadline;
-                let cancel = scope.cancel.clone();
-                khive_storage::scope_request_read_deadline(
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+            move |scope| {
+                // Keep the retrieval frame behind a heap boundary inside the
+                // supervisor's task-local deadline and settlement scopes.
+                Box::pin(async move {
+                    let limits = scope.limits.clone();
                     work::scope(
                         &limits,
-                        deadline,
-                        cancel,
-                        expanded(&rt, &token, &ann, p, trace, scope),
-                    ),
-                )
-                .await
+                        scope.deadline,
+                        scope.cancel.clone(),
+                        Box::pin(expanded(&rt, &token, &ann, p, trace, scope)),
+                    )
+                    .await
+                })
             },
         )
         .await;
@@ -156,15 +158,19 @@ async fn expanded(
             work::quota(scope.limits.extra_fts_rows, generated, index),
             work::quota(scope.limits.extra_ann_raw_candidates, generated, index),
         );
-        // Each generated variant gets the same lexical pipeline, but never its
-        // optional decomposition and never final policy/rerank in this loop.
-        let result = search_core(&ctx, &variant.text, LexicalPass::Full)
+        let atoms = super::lexical::fetch_expansion_fts_candidates(&ctx, &variant.text)
             .await
             .ok()?;
-        if !result.lexical_timeouts.is_empty() || !work::active() {
+        if !work::active() {
             return None;
         }
-        let mut hits = result.hits;
+        let candidates = load_candidates_from_atoms(&atoms, ctx.type_filter);
+        let mut hits = super::search_core::score_candidates(
+            &ctx,
+            &variant.text,
+            &candidates,
+            LexicalCandidateState::Matched,
+        );
         let lexical_ids = ids(&hits);
         work::charge(ExpansionCharge::EmbeddingCalls, 0).ok()?;
         let query = runtime.embed_query(&variant.text).await.ok()?;

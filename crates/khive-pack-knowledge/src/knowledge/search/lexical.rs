@@ -17,7 +17,7 @@ use super::super::util::{
 };
 #[cfg(test)]
 use super::tests;
-use super::{phase_b_hydration_statement, HYDRATION_ID_CHUNK, LEXICAL_STAGE_BUDGET_MS};
+use super::{phase_b_hydration_statement, SearchCtx, HYDRATION_ID_CHUNK, LEXICAL_STAGE_BUDGET_MS};
 
 #[path = "lexical_sql.rs"]
 mod lexical_sql;
@@ -212,6 +212,71 @@ pub(super) fn term_frequency_statement(term: &str) -> SqlStatement {
         ],
         label: Some("knowledge.fts_term_frequency".into()),
     }
+}
+
+/// One generated lexical leg uses one bounded MATCH over the ordinary term
+/// forms. The baseline's per-term rarity and widening probes cannot fit the
+/// generated call allowance. Hydration keeps the same namespace and eligibility
+/// predicates and never widens this variant's admitted row window.
+pub(super) async fn fetch_expansion_fts_candidates(
+    ctx: &SearchCtx<'_>,
+    query: &str,
+) -> Result<Vec<Atom>, khive_storage::StorageError> {
+    use super::query_expansion::work;
+    use khive_runtime::ExpansionCharge;
+
+    let terms = ctx.term_budget.admit(fts5_candidate_terms(query));
+    if terms.is_empty() {
+        return Ok(vec![]);
+    }
+    let stage_budget = lexical_stage_budget_for_terms(lexical_stage_budget(), terms.len());
+    khive_storage::scope_request_read_deadline(stage_budget, async {
+        work::charge(ExpansionCharge::NamespaceBackendCalls, 1)?;
+        let sql = ctx.runtime.sql();
+        let mut reader = work::read_phase("knowledge.expansion_fts_reader", sql.reader()).await??;
+
+        work::charge(ExpansionCharge::FtsCalls, 1)?;
+        let window = work::fts_window(ctx.fetch_limit.saturating_mul(PHASE_A_OVERFETCH_FACTOR))?;
+        let statement = phase_a_rowids_statement(&terms.join(" OR "), window);
+        work::charge(ExpansionCharge::NamespaceBackendCalls, 1)?;
+        let rows = work::read_phase(
+            "knowledge.expansion_fts_rowids",
+            reader.query_all(statement),
+        )
+        .await??;
+        let rowids: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row_i64(row, "rowid"))
+            .collect();
+        let type_clause = type_eligibility_sql(ctx.type_filter, "a");
+        let mut atoms = HashMap::with_capacity(rowids.len());
+        for chunk in rowids.chunks(HYDRATION_ID_CHUNK) {
+            work::charge(ExpansionCharge::RowHydrations, chunk.len())?;
+            work::charge(ExpansionCharge::NamespaceBackendCalls, 1)?;
+            let statement = phase_b_hydration_statement(
+                ctx.ns,
+                chunk,
+                ctx.statuses,
+                ctx.exclude_statuses,
+                &type_clause,
+            );
+            let rows = work::read_phase(
+                "knowledge.expansion_fts_hydration",
+                reader.query_all(statement),
+            )
+            .await??;
+            for row in &rows {
+                if let (Some(id), Some(atom)) = (row_i64(row, "rowid"), atom_from_row(row)) {
+                    atoms.insert(id, atom);
+                }
+            }
+        }
+        Ok(rowids
+            .into_iter()
+            .filter_map(|id| atoms.remove(&id))
+            .collect())
+    })
+    .await
 }
 
 pub(super) async fn rarest_fts_terms_first(
