@@ -113,8 +113,10 @@ expire when the process restarts or is replaced by a deploy. List again from the
 start without after." It is not an instruction to retry the same cursor.
 Existing finite visible JSON cursors keep their separate legacy path; encrypted
 cursor failures never fall back to interpreting their contents as plaintext.
-These Runtime APIs are a prerequisite for the KG consumer; existing `neighbors`
-responses do not yet emit the encrypted format.
+The kg pack's `neighbors` verb uses these APIs. A limited page that ends at its
+scan ceiling returns an encrypted `next_after`, and a full page keeps its
+visible JSON cursor; the kg pack README, "Neighbor scan continuations",
+describes both.
 
 Packs are composed through the builder, not `KhiveRuntime` directly:
 
