@@ -254,9 +254,24 @@ mod tests {
                     None,
                     "Later journal entry.",
                     None,
-                    Some(properties.clone()),
+                    None,
                     vec![],
                 )
+                .await
+                .unwrap();
+            // Creation refuses these targets; seed them as stored legacy values.
+            runtime
+                .sql()
+                .writer()
+                .await
+                .unwrap()
+                .execute(SqlStatement::new(
+                    "UPDATE notes SET properties=?1 WHERE id=?2",
+                    vec![
+                        SqlValue::Text(properties.to_string()),
+                        SqlValue::Text(note.id.to_string()),
+                    ],
+                ))
                 .await
                 .unwrap();
             assert!(runtime.delete_note(&token, note.id, false).await.unwrap());

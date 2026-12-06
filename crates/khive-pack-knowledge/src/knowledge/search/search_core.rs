@@ -47,11 +47,7 @@ pub(super) async fn search_core(
 ) -> Result<SearchCoreOutcome, RuntimeError> {
     let runtime = ctx.runtime;
     let ns = ctx.ns;
-    let role = ctx.role;
     let type_filter = ctx.type_filter;
-    let min_score = ctx.min_score;
-    let w = ctx.w;
-    let fetch_limit = ctx.fetch_limit;
     let raw_query = query.trim().to_string();
     if raw_query.is_empty() {
         return Ok(SearchCoreOutcome {
@@ -60,33 +56,6 @@ pub(super) async fn search_core(
             lexical_state: LexicalCandidateState::NoMatch,
         });
     }
-
-    let scored_query = match role {
-        Some(r) if !r.trim().is_empty() => format!("{} {}", r.trim(), raw_query),
-        _ => raw_query.clone(),
-    };
-
-    let (terms, original_terms, query_order, expanded) = {
-        let raw_tokens: Vec<String> = matching::tokenize_field(&scored_query)
-            .into_iter()
-            .filter(|w| w.len() >= MIN_TERM_LEN && !is_stop(w))
-            .collect();
-        let mut seen = HashSet::new();
-        let qo: Vec<String> = raw_tokens
-            .iter()
-            .filter(|w| seen.insert(w.as_str()))
-            .cloned()
-            .collect();
-        let mut t = raw_tokens;
-        t.sort();
-        t.dedup();
-        let originals = t.clone();
-        let exp = expand_terms(&mut t);
-        (t, originals, qo, exp)
-    };
-    // When all query tokens are shorter than MIN_TERM_LEN (e.g. "RAG", "GQA", "LoRA"),
-    // fall through to exact-name-bonus-only scoring rather than returning early.
-    let terms_only_exact = terms.is_empty();
 
     // The lexical stage owns an independent, narrower read-deadline budget
     // (issue #1930 Amendment 2): `scope_request_read_deadline` keeps
@@ -142,7 +111,54 @@ pub(super) async fn search_core(
         });
     }
 
-    let idf = compute_idf(&candidates, &terms, &expanded, w.expand_discount);
+    Ok(SearchCoreOutcome {
+        hits: score_candidates(ctx, &raw_query, &candidates, lexical_state),
+        lexical_timeouts,
+        lexical_state,
+    })
+}
+
+/// Score a bounded admitted pool against the caller's original query. Admission
+/// ranks never become relevance scores.
+pub(super) fn score_candidates(
+    ctx: &SearchCtx<'_>,
+    raw_query: &str,
+    candidates: &[Candidate],
+    lexical_state: LexicalCandidateState,
+) -> Vec<ScoredHit> {
+    let role = ctx.role;
+    let w = ctx.w;
+    let min_score = ctx.min_score;
+    let fetch_limit = ctx.fetch_limit;
+    let raw_query = raw_query.to_owned();
+    let scored_query = match role {
+        Some(r) if !r.trim().is_empty() => format!("{} {}", r.trim(), raw_query),
+        _ => raw_query.clone(),
+    };
+
+    let (terms, original_terms, query_order, expanded) = {
+        let raw_tokens: Vec<String> = matching::tokenize_field(&scored_query)
+            .into_iter()
+            .filter(|w| w.len() >= MIN_TERM_LEN && !is_stop(w))
+            .collect();
+        let mut seen = HashSet::new();
+        let qo: Vec<String> = raw_tokens
+            .iter()
+            .filter(|w| seen.insert(w.as_str()))
+            .cloned()
+            .collect();
+        let mut t = raw_tokens;
+        t.sort();
+        t.dedup();
+        let originals = t.clone();
+        let exp = expand_terms(&mut t);
+        (t, originals, qo, exp)
+    };
+    // When all query tokens are shorter than MIN_TERM_LEN (e.g. "RAG", "GQA", "LoRA"),
+    // fall through to exact-name-bonus-only scoring rather than returning early.
+    let terms_only_exact = terms.is_empty();
+
+    let idf = compute_idf(candidates, &terms, &expanded, w.expand_discount);
     let mut scored: Vec<(f32, &Candidate)> = candidates
         .iter()
         .filter_map(|cand| {
@@ -176,26 +192,22 @@ pub(super) async fn search_core(
     });
     scored.truncate(fetch_limit);
 
-    Ok(SearchCoreOutcome {
-        hits: scored
-            .into_iter()
-            .map(|(score, cand)| ScoredHit {
-                id: cand.id.clone(),
-                slug: cand.slug.clone(),
-                name: cand.name_raw.clone(),
-                content: cand.content_raw.clone(),
-                tags: cand.tags_raw.clone(),
-                atom_embed_text: cand.atom_embed_text.clone(),
-                status: cand.status_raw.clone(),
-                finalized: cand.finalized,
-                is_domain: cand.is_domain,
-                score,
-                provenance: ScoreProvenance::lexical(),
-            })
-            .collect(),
-        lexical_timeouts,
-        lexical_state,
-    })
+    scored
+        .into_iter()
+        .map(|(score, cand)| ScoredHit {
+            id: cand.id.clone(),
+            slug: cand.slug.clone(),
+            name: cand.name_raw.clone(),
+            content: cand.content_raw.clone(),
+            tags: cand.tags_raw.clone(),
+            atom_embed_text: cand.atom_embed_text.clone(),
+            status: cand.status_raw.clone(),
+            finalized: cand.finalized,
+            is_domain: cand.is_domain,
+            score,
+            provenance: ScoreProvenance::lexical(),
+        })
+        .collect()
 }
 
 // ─── decomposed search ───────────────────────────────────────────────────────

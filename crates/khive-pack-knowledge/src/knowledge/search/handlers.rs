@@ -7,20 +7,21 @@ use khive_storage::types::{SqlStatement, SqlValue};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+#[cfg(test)]
+use super::finish::apply_atom_weights;
 use super::{
-    apply_status_multipliers, atom_embed_text, atom_from_row,
-    attach_body_lines_timeout_degradation, attach_hydration_degradation,
+    atom_embed_text, atom_from_row, attach_hydration_degradation,
     attach_lexical_timeout_degradation, attach_member_sizing_timeout_degradation,
-    candidate_fallback, deprecated_allowed_by_status_policy, deser, enforce_min_score_floor,
-    filter_hits_by_status, filter_hits_by_type, format_kg_entities_markdown, fuse_ann_hits,
-    is_stop, load_atom_body_line_counts, load_domain_by_id_or_slug, load_domain_member_token_sizes,
-    pack_compose_markdown, parse_domain_members, rerank_search_with_stored_vectors,
-    rerank_text_items, rerank_with_embeddings, row_i64, run_candidate_stages, search_core,
-    search_decomposed, search_kg_entities, sql_err, status_values, trim_kg_entities_to_budget,
-    vamana, AnnAvailability, Atom, CandidateStageOptions, CandidateStageOutcome, ComposeParams,
-    Domain, FtsTermBudget, KnowledgeHandlers, LexicalPass, QueryEmbeddingCache,
-    RoleSpecificEmbedding, ScoredTextItem, SearchCoreOutcome, SearchCtx, SearchParams,
-    SuggestParams, Weights, CHARS_PER_TOKEN, D_SUGGEST_RERANK_ALPHA, KG_BLEND_CAP, MIN_TERM_LEN,
+    deprecated_allowed_by_status_policy, deser, filter_hits_by_status, filter_hits_by_type,
+    format_kg_entities_markdown, fuse_ann_hits, is_stop, load_domain_by_id_or_slug,
+    load_domain_member_token_sizes, pack_compose_markdown, parse_domain_members,
+    rerank_search_with_stored_vectors, rerank_text_items, rerank_with_embeddings, row_i64,
+    run_candidate_stages, search_core, search_decomposed, search_kg_entities, sql_err,
+    status_values, trim_kg_entities_to_budget, vamana, AnnAvailability, Atom,
+    CandidateStageOptions, CandidateStageOutcome, ComposeParams, Domain, FtsTermBudget,
+    KnowledgeHandlers, LexicalPass, QueryEmbeddingCache, RoleSpecificEmbedding, ScoredTextItem,
+    SearchCoreOutcome, SearchCtx, SearchParams, SuggestParams, Weights, CHARS_PER_TOKEN,
+    D_SUGGEST_RERANK_ALPHA, KG_BLEND_CAP, MIN_TERM_LEN,
 };
 #[cfg(test)]
 use super::{compose_read_tests, MEMBER_SIZING_READ_TIMEOUT};
@@ -30,54 +31,6 @@ const MAX_AUTO_COMPOSE_DOMAINS: usize = 20;
 enum SuggestCandidateCohort {
     RequestedLimit,
     AutoCompose,
-}
-
-async fn apply_atom_weights(
-    sql: &dyn khive_storage::SqlAccess,
-    namespace: &str,
-    hits: &mut [super::ScoredHit],
-) -> (HashMap<Uuid, f32>, Option<&'static str>) {
-    use khive_retrieval::persist::PersistError;
-    use khive_storage::{RequestReadStopReason, StorageError};
-
-    let atom_ids: Vec<_> = hits
-        .iter()
-        .filter(|hit| !hit.is_domain)
-        .filter_map(|hit| Uuid::parse_str(&hit.id).ok())
-        .collect();
-    if atom_ids.is_empty() {
-        return (HashMap::new(), None);
-    }
-    let outcome = khive_storage::await_request_read_phase(
-        "knowledge.atom_weights",
-        khive_retrieval::weights::batch_load_weights(sql, namespace, &atom_ids),
-    )
-    .await;
-    let weights = match outcome {
-        Ok(Ok(weights)) => weights,
-        refused => {
-            let reason = match khive_storage::capture_request_read_context().stop_reason() {
-                Some(RequestReadStopReason::Cancelled) => "cancelled",
-                Some(RequestReadStopReason::Deadline) => "timeout",
-                None => match refused {
-                    Err(StorageError::Timeout { .. } | StorageError::AdmissionTimeout { .. })
-                    | Ok(Err(PersistError::Storage(
-                        StorageError::Timeout { .. } | StorageError::AdmissionTimeout { .. },
-                    ))) => "timeout",
-                    _ => "storage",
-                },
-            };
-            return (HashMap::new(), Some(reason));
-        }
-    };
-    for hit in hits.iter_mut().filter(|hit| !hit.is_domain) {
-        let weight = Uuid::parse_str(&hit.id)
-            .ok()
-            .and_then(|id| weights.get(&id).copied())
-            .unwrap_or(1.0);
-        hit.score *= weight;
-    }
-    (weights, None)
 }
 
 fn query_word_count(query: &str) -> usize {
@@ -103,6 +56,37 @@ impl KnowledgeHandlers {
         token: &NamespaceToken,
         params: Value,
         ann: &vamana::SharedAnn,
+    ) -> Result<Value, RuntimeError> {
+        let expansion_params = runtime.query_expansion_enabled().then(|| params.clone());
+        let mut trace = None;
+        let baseline = Box::pin(Self::search_original(
+            runtime,
+            token,
+            params,
+            ann,
+            expansion_params.as_ref().map(|_| &mut trace),
+        ))
+        .await?;
+        let Some(expansion_params) = expansion_params else {
+            return Ok(baseline);
+        };
+        Box::pin(super::query_expansion::expand(
+            runtime,
+            token,
+            expansion_params,
+            ann,
+            baseline,
+            trace,
+        ))
+        .await
+    }
+
+    async fn search_original(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        params: Value,
+        ann: &vamana::SharedAnn,
+        mut trace: Option<&mut Option<super::query_expansion::OriginalTrace>>,
     ) -> Result<Value, RuntimeError> {
         let mut stale = super::hydration::StaleAnnDiagnostics::new("knowledge.search");
         khive_storage::ensure_request_read_active("knowledge.search")?;
@@ -275,17 +259,23 @@ impl KnowledgeHandlers {
                 ann_initial_k: ann_k,
                 operation: "knowledge.search",
             },
-            async {
+            Box::pin(async {
                 if do_decompose && non_stop_count >= decompose_threshold {
                     search_decomposed(&ctx, &raw_query, intersection_bonus).await
                 } else {
                     search_core(&ctx, &raw_query, LexicalPass::Full).await
                 }
-            },
+            }),
             &mut stale,
         )
         .await?;
 
+        let channel_trace = trace.as_ref().map(|_| {
+            (
+                super::query_expansion::ids(&hits),
+                super::query_expansion::ids(&ann_hits),
+            )
+        });
         let mut ann_unavailable = false;
         if !ann_hits.is_empty() {
             fuse_ann_hits(&mut hits, &ann_hits, admission_min_score);
@@ -306,6 +296,16 @@ impl KnowledgeHandlers {
         filter_hits_by_status(&mut hits, &requested_statuses, &effective_exclude_statuses);
         filter_hits_by_type(&mut hits, type_filter);
 
+        if let (Some(trace), Some((lexical_ids, ann_ids))) = (trace.as_mut(), channel_trace) {
+            **trace = Some(super::query_expansion::OriginalTrace {
+                raw_query: raw_query.clone(),
+                lexical_ids,
+                ann_ids,
+                hits: hits.clone(),
+                lexical_state,
+            });
+        }
+
         // The lexical stage now owns its own budget (issue #1930 Amendment
         // 2), so `lexical_timeout` no longer implies the request read
         // deadline is spent — only that stage's narrower budget is. Gate on
@@ -325,107 +325,23 @@ impl KnowledgeHandlers {
             .await?;
         }
 
-        apply_status_multipliers(&mut hits, allow_deprecated);
-        let (atom_weights, atom_weights_unavailable) =
-            apply_atom_weights(runtime.sql().as_ref(), &ns, &mut hits).await;
-        enforce_min_score_floor(&mut hits, min_score);
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.slug.cmp(&b.slug))
-        });
-        hits.truncate(limit);
-
-        let atom_ids: Vec<String> = hits
-            .iter()
-            .filter(|hit| !hit.is_domain)
-            .map(|hit| hit.id.clone())
-            .collect();
-        let mut body_lines_timed_out = false;
-        let body_line_counts = if khive_storage::request_read_is_cancelled() {
-            None
-        } else {
-            match load_atom_body_line_counts(runtime, &ns, &atom_ids).await? {
-                Some(counts) => Some(counts),
-                None => {
-                    body_lines_timed_out = true;
-                    None
-                }
-            }
-        };
-
-        let results: Vec<Value> = hits
-            .iter()
-            .map(|h| {
-                let atom_weight = if h.is_domain {
-                    1.0
-                } else {
-                    Uuid::parse_str(&h.id)
-                        .ok()
-                        .and_then(|id| atom_weights.get(&id).copied())
-                        .unwrap_or(1.0)
-                };
-                let body_lines = if h.is_domain {
-                    None
-                } else {
-                    body_line_counts
-                        .as_ref()
-                        .and_then(|counts| counts.get(&h.id).copied())
-                };
-                json!({
-                    "id": h.id,
-                    "slug": h.slug,
-                    "name": h.name,
-                    "content": h.content,
-                    "body_lines": body_lines,
-                    "tags": h.tags,
-                    "status": h.status,
-                    "finalized": h.finalized,
-                    "kind": if h.is_domain { "domain" } else { "atom" },
-                    "score": h.score,
-                    "atom_weight": atom_weight,
-                    "score_provenance": h.provenance.to_json(),
-                })
-            })
-            .collect();
-        let count = results.len();
-
-        let mut out = json!({
-            "results": results,
-            "total": count,
-            "candidate_provenance": {
-                "lexical": lexical_state.as_str(),
-                "fallback": candidate_fallback(&hits),
-                "terms_truncated": term_budget.truncated(),
+        super::finish::finish_search(
+            runtime,
+            &ns,
+            hits,
+            super::finish::SearchFinish {
+                allow_deprecated,
+                min_score,
+                limit,
+                lexical_state,
+                terms_truncated: term_budget.truncated(),
+                rerank_provenance,
+                ann_unavailable,
+                lexical_timeouts,
+                hydration_failures,
             },
-        });
-        if let Some(provenance) = rerank_provenance {
-            out["rerank_provenance"] = provenance;
-        }
-        if ann_unavailable {
-            out["ann_unavailable"] = json!(true);
-        }
-        attach_lexical_timeout_degradation(&mut out, &lexical_timeouts);
-        if body_lines_timed_out {
-            attach_body_lines_timeout_degradation(&mut out);
-        }
-        attach_hydration_degradation(&mut out, hydration_failures);
-        if let Some(reason) = atom_weights_unavailable {
-            if !out.get("degraded").is_some_and(Value::is_object) {
-                out["degraded"] = json!({});
-            }
-            out["degraded"]["atom_weights_unavailable"] = json!(reason);
-        }
-        // The lexical stage's own budget no longer implies the request
-        // deadline is spent (issue #1930 Amendment 2), so this last check
-        // re-reads the live ambient deadline rather than the stage-local
-        // flags: skip only when the request has actually stopped, never a
-        // verb-level error for a degradation already reported above.
-        if !khive_storage::request_read_is_cancelled() {
-            khive_storage::ensure_request_read_active("knowledge.search")?;
-        }
-        Ok(out)
+        )
+        .await
     }
 
     /// Suggest domains with measured compose-member costs and live member counts.

@@ -47,6 +47,7 @@ pub(crate) fn bridge_instance_id() -> uuid::Uuid {
 mod disk_policy;
 mod pack_setup;
 mod search_diagnostics;
+mod workspace_mirror;
 
 use disk_policy::disk_guard_policy_fingerprint;
 

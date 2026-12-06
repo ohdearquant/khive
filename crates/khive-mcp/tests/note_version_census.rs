@@ -795,6 +795,14 @@ const MARKERLESS_CALLERS: &[(&str, &str, &str, MarkerDisposition)] = &[
         "try_insert_note_with_attachments",
         MarkerDisposition::UnkeyedNote,
     ),
+    // A legacy create of a memory that names a supersede target writes the
+    // same unkeyed row as create_note_inner, inside one checked transaction.
+    (
+        "khive-runtime/src/operations/note_creation.rs",
+        "insert_created_memory",
+        "note_upsert_statement",
+        MarkerDisposition::UnkeyedNote,
+    ),
     (
         "khive-runtime/src/operations/quarantine_note_retention.rs",
         "try_insert_secondary_quarantine_note",

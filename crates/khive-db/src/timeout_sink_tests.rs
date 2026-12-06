@@ -68,7 +68,7 @@ fn disconnected_writer_drains_and_reports_cap_drops_before_first_heartbeat() {
 
     let (sender, receiver) = mpsc::sync_channel(3);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, Arc::clone(&dropped));
+    let handle = SinkHandle::new(sender, Arc::clone(&dropped), QUEUE_CAPACITY * 3 / 4);
     for kind in [
         QueuedEventKind::WriterAttempt,
         QueuedEventKind::WriterAttempt,
@@ -355,7 +355,7 @@ fn truncate_error_respects_utf8_char_boundaries() {
 fn enqueue_drops_and_counts_on_full_channel() {
     let (sender, _receiver) = mpsc::sync_channel(1);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, dropped.clone());
+    let handle = SinkHandle::new(sender, dropped.clone(), QUEUE_CAPACITY * 3 / 4);
     let kind = QueuedEventKind::Timeout;
     let make_event = || {
         let mut event = QueuedEvent::with_error(kind, "test-db", "boom");
@@ -377,7 +377,7 @@ fn enqueue_drops_and_counts_on_full_channel() {
     assert_eq!(dropped.snapshot()[attempt as usize], 1);
     assert_eq!(
         handle.attempt_slots.load(Ordering::Relaxed),
-        ATTEMPT_QUEUE_CAPACITY
+        QUEUE_CAPACITY * 3 / 4
     );
 }
 
@@ -393,7 +393,7 @@ fn full_attempt_share_leaves_failure_capacity_in_fifo_order() {
     let attempt_share = QUEUE_CAPACITY - 256;
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = Arc::new(DropCounts::new());
-    let handle = SinkHandle::new(sender, dropped.clone());
+    let handle = SinkHandle::new(sender, dropped.clone(), QUEUE_CAPACITY * 3 / 4);
     let attempt = QueuedEventKind::WriterAttempt;
     let timeout = QueuedEventKind::Timeout;
     let slow_write = QueuedEventKind::SlowWrite;
@@ -620,7 +620,11 @@ fn append_sink_recovers_after_transient_directory_failure() {
 fn concurrent_enqueue_then_single_threaded_drain_produces_intact_lines() {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
     let dropped = Arc::new(DropCounts::new());
-    let handle = Arc::new(SinkHandle::new(sender, dropped.clone()));
+    let handle = Arc::new(SinkHandle::new(
+        sender,
+        dropped.clone(),
+        QUEUE_CAPACITY * 3 / 4,
+    ));
     let kind = QueuedEventKind::Timeout;
 
     const THREADS: usize = 64;
@@ -754,6 +758,7 @@ fn writer_attempt_sequence_is_per_sink_and_unrouted_attempts_take_none() {
         succeeded: true,
         rows_changed: 1,
         top_level: false,
+        admission: None,
     };
     for db in [&db_a, &db_unrouted, &db_b, &db_unrouted, &db_a, &db_b] {
         emit_writer_attempt(db, &stages, attempt());
@@ -932,4 +937,67 @@ fn directory_cap_evicts_live_files_left_by_exited_writers() {
     assert!(!exited[0].exists(), "the oldest abandoned file makes room");
     assert!(exited[1].exists());
     assert_eq!(fs::read(dir.join(ndjson_file_name())).unwrap(), b"{}\n");
+}
+
+#[test]
+fn admission_fields_are_optional_and_distinct_from_accepted_queue_residence() {
+    let stages = crate::writer_task::WriterStageObservation {
+        queue_wait_micros: 7_000_000,
+        transaction_acquire_micros: 100,
+        body_micros: 200,
+        commit_micros: 300,
+        total_micros: 7_000_600,
+        queue_depth_at_entry: 4,
+        observed_at_unix_ms: 0,
+        labels: Vec::new(),
+        labels_truncated: None,
+    };
+    let timing = AdmissionTiming {
+        admission_wait_micros: 23,
+        admission_timeout_micros: 100_000,
+    };
+    let make = |admission| {
+        let mut event =
+            QueuedEvent::with_writer_stages(QueuedEventKind::WriterAttempt, "db", &stages);
+        event.ts_utc = "2026-01-01T00:00:00Z".into();
+        event.attempt = Some(WriterAttemptFields {
+            attempt_seq: 1,
+            request_id: Some(713),
+            outcome: "ok",
+            rows_changed: 1,
+            top_level: false,
+            admission,
+        });
+        serde_json::from_str::<serde_json::Value>(&event.into_line()).unwrap()
+    };
+    let old = make(None);
+    let mut observed = make(Some(timing));
+    assert_eq!(observed["queue_wait_micros"], 7_000_000);
+    assert_eq!(observed["admission_wait_micros"], 23);
+    assert_eq!(observed["admission_timeout_micros"], 100_000);
+    observed
+        .as_object_mut()
+        .unwrap()
+        .remove("admission_wait_micros");
+    observed
+        .as_object_mut()
+        .unwrap()
+        .remove("admission_timeout_micros");
+    assert_eq!(
+        observed, old,
+        "existing fields retain the same meaning and shape"
+    );
+    let mut refused = QueuedEvent::new(QueuedEventKind::QueueSaturation, "db");
+    refused.timeout_ms = Some(100);
+    refused.saturation_admission = Some(SaturationAdmissionFields {
+        request_id: None,
+        admission: timing,
+    });
+    let refused: serde_json::Value = serde_json::from_str(&refused.into_line()).unwrap();
+    assert_eq!(refused["timeout_ms"], 100);
+    assert_eq!(refused["admission_wait_micros"], 23);
+    assert!(
+        refused.get("request_id").is_none(),
+        "no request scope must not invent correlation"
+    );
 }

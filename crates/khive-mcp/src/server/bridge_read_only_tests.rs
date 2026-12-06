@@ -217,14 +217,14 @@ static FORWARDS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 #[cfg(unix)]
 fn fake_forward(
     frame: khive_runtime::DaemonRequestFrame,
-    config: Option<std::path::PathBuf>,
+    config: Option<crate::args::DaemonConfigSelection>,
     db: Option<String>,
     packs: Option<Vec<String>>,
     replay_read_only: bool,
 ) -> super::ForwardFuture {
     FORWARDS.lock().unwrap().push(json!({
         "frame": frame,
-        "config": config,
+        "config": config.as_ref().map(crate::args::DaemonConfigSelection::path),
         "db": db,
         "packs": packs,
         "replay_read_only": replay_read_only,

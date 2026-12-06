@@ -8,7 +8,7 @@ use super::*;
 /// same pack set (order-independent), same storage target and effective access
 /// mode, same primary embedder, same backend topology/routing, and same
 /// construction-baked fresh-tail, blob-hydration, outbound, caller-enrollment,
-/// quiet-operator, and git-write policies.
+/// quiet-operator, git-write, and optional query-expansion policies.
 /// Identity fields (`namespace`, `actor_id`, `visible_namespaces`) are carried
 /// per request in the daemon frame and must never enter this key. The daemon
 /// compares this against each forwarded request's `config_id` and rejects any
@@ -632,13 +632,28 @@ pub(crate) fn compute_config_id_with_runtime_policies(
             format!(";memory_fusion_strategy={:x}", hasher.finalize())
         }
     };
+    // Absent expansion preserves the pre-D9 identity. Keep this conditional
+    // policy inside the base, where the incumbent parser compares its tail.
+    let query_expansion = config
+        .query_expansion
+        .as_ref()
+        .map(|policy| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"khive.query-expansion-policy.v1");
+            hasher.update(
+                serde_json::to_vec(&(true, policy))
+                    .expect("effective query-expansion policy is JSON serializable"),
+            );
+            format!(";query_expansion={:x}", hasher.finalize())
+        })
+        .unwrap_or_default();
     let disk_guard = disk_guard_policy_fingerprint(config, khive_cfg, storage_read_only);
     // Operator policy applies with implicit main as well as declared backends.
     let disabled_verbs = khive_cfg
         .map(disabled_verb_policy_suffix)
         .unwrap_or_default();
     format!(
-        "{base}{topology}{blob_file_transfers}{knowledge_import_roots}{git_digest_sources}{code_ingest_roots}{memory_fusion_strategy}{disk_guard}{disabled_verbs}"
+        "{base}{query_expansion}{topology}{blob_file_transfers}{knowledge_import_roots}{git_digest_sources}{code_ingest_roots}{memory_fusion_strategy}{disk_guard}{disabled_verbs}"
     )
 }
 
@@ -779,5 +794,180 @@ mod ordered_peer_tests {
         canonical.embedding_model = Some(EmbeddingModel::AllMiniLmL6V2);
         canonical.additional_embedding_models = vec![EmbeddingModel::BgeSmallEnV15];
         assert_eq!(disabled_id, fingerprint(&canonical));
+    }
+}
+
+#[cfg(test)]
+mod query_expansion_tests {
+    use super::compute_config_id_with_runtime_policies;
+    use khive_runtime::{daemon::config_ids_compatible, QueryExpansionPolicy, RuntimeConfig};
+    use serde_json::{json, Value};
+
+    fn policy_json() -> Value {
+        json!({
+            "generator": {
+                "id": "fixture-expander",
+                "identity_fingerprint": "a".repeat(64),
+                "revision": "fixture-v1"
+            },
+            "limits": {
+                "cache_bytes": 4096,
+                "cache_entries": 32,
+                "cache_ttl_seconds": 60,
+                "child_deadline_ms": 1000,
+                "extra_ann_calls": 6,
+                "extra_ann_raw_candidates": 768,
+                "extra_embedding_calls": 2,
+                "extra_fts_calls": 2,
+                "extra_fts_rows": 384,
+                "extra_namespace_backend_calls": 96,
+                "extra_row_hydrations": 768,
+                "max_fused_candidates": 64,
+                "max_generated_bytes": 512,
+                "max_generated_variants": 2,
+                "max_inflight": 2,
+                "max_output_tokens": 96,
+                "max_variant_bytes": 128,
+                "return_reserve_ms": 100
+            }
+        })
+    }
+
+    fn configured() -> RuntimeConfig {
+        let mut config = RuntimeConfig::no_embeddings();
+        config.db_path = None;
+        config.blob.file_transfers = false;
+        config.query_expansion = None;
+        config
+    }
+
+    fn fingerprint(config: &RuntimeConfig) -> String {
+        compute_config_id_with_runtime_policies(config, None, true, false)
+    }
+
+    fn with_policy(config: &RuntimeConfig, value: Value) -> RuntimeConfig {
+        let mut changed = config.clone();
+        changed.query_expansion = Some(serde_json::from_value(value).unwrap());
+        changed
+    }
+
+    fn assert_cannot_share(client: &str, daemon: &str) {
+        assert_ne!(client, daemon);
+        assert!(!config_ids_compatible(client, daemon));
+        assert!(!config_ids_compatible(daemon, client));
+    }
+
+    #[test]
+    fn absent_expansion_keeps_the_existing_identity_and_enabled_policy_is_scoped() {
+        let mut config = configured();
+        let disabled = fingerprint(&config);
+        assert!(!disabled.contains(";query_expansion="));
+        let enabled = with_policy(&config, policy_json());
+        let enabled_id = fingerprint(&enabled);
+        let suffix = enabled_id.strip_prefix(&disabled).unwrap();
+        let digest = suffix.strip_prefix(";query_expansion=").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        assert!(!enabled_id.contains("fixture-expander"));
+        assert_cannot_share(&disabled, &enabled_id);
+        assert!(config_ids_compatible(&enabled_id, &fingerprint(&enabled)));
+        config.query_expansion = enabled.query_expansion;
+        config.query_expansion = None;
+        assert_eq!(fingerprint(&config), disabled);
+    }
+
+    #[test]
+    fn each_generator_field_and_effective_limit_partitions_incumbent_identity() {
+        let config = configured();
+        let original = policy_json();
+        let typed: QueryExpansionPolicy = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&typed).unwrap(), original);
+        let baseline = fingerprint(&with_policy(&config, original.clone()));
+        for (field, value) in [
+            ("id", json!("another-expander")),
+            ("revision", json!("fixture-v2")),
+            ("identity_fingerprint", json!("b".repeat(64))),
+        ] {
+            let mut changed = original.clone();
+            changed["generator"][field] = value;
+            let changed_id = fingerprint(&with_policy(&config, changed));
+            assert_cannot_share(&baseline, &changed_id);
+        }
+        let limits = original["limits"].as_object().unwrap();
+        assert_eq!(limits.len(), 18);
+        for (field, value) in limits {
+            let mut changed = original.clone();
+            changed["limits"][field] = json!(value.as_u64().unwrap() - 1);
+            let changed_id = fingerprint(&with_policy(&config, changed));
+            assert_ne!(baseline, changed_id, "limit {field} must affect identity");
+            assert_cannot_share(&baseline, &changed_id);
+        }
+    }
+
+    #[test]
+    fn expansion_policy_is_compared_on_the_parsed_incumbent_path_with_topology() {
+        use khive_runtime::{BackendConfig, BackendKind, KhiveConfig};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("unopened.db");
+        let topology = KhiveConfig {
+            backends: vec![BackendConfig {
+                name: "main".into(),
+                kind: BackendKind::Sqlite,
+                path: Some(path.clone()),
+                cache_mb: None,
+                journal_mode: None,
+                wal_ceiling_bytes: None,
+                disk_reserve_bytes: None,
+                disk_guard_deadline_ms: None,
+                served_kinds: None,
+                read_only: true,
+            }],
+            ..KhiveConfig::default()
+        };
+        let mut config = with_policy(&configured(), policy_json());
+        config.db_path = Some(path.clone());
+        let no_ring = format!(
+            ";visibility_receipts={}",
+            khive_runtime::daemon::no_receipt_ring_fingerprint()
+        );
+        for topology in [None, Some(&topology)] {
+            let client = compute_config_id_with_runtime_policies(&config, topology, true, true);
+            assert!(client.contains(&no_ring));
+            let daemon = client.replacen(
+                &no_ring,
+                &format!(";visibility_receipts={}", "f".repeat(64)),
+                1,
+            );
+            // Different ids force the real parser rather than its equality fast path.
+            assert_ne!(client, daemon);
+            assert!(config_ids_compatible(&client, &daemon));
+            let mut changed = config.clone();
+            changed
+                .query_expansion
+                .as_mut()
+                .unwrap()
+                .limits
+                .max_inflight = 1;
+            let changed = compute_config_id_with_runtime_policies(&changed, topology, true, true);
+            assert_cannot_share(&changed, &daemon);
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn disabling_only_the_cache_cannot_reuse_the_cached_incumbent() {
+        let config = configured();
+        let cached = policy_json();
+        let mut uncached = cached.clone();
+        for field in ["cache_entries", "cache_bytes", "cache_ttl_seconds"] {
+            uncached["limits"][field] = json!(0);
+        }
+        assert_cannot_share(
+            &fingerprint(&with_policy(&config, cached)),
+            &fingerprint(&with_policy(&config, uncached)),
+        );
     }
 }

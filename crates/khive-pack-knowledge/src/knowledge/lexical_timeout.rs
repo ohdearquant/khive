@@ -183,6 +183,10 @@ impl LexicalStage {
         budget: Duration,
         read: impl Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
+        super::search::query_expansion::work::charge(
+            khive_runtime::ExpansionCharge::NamespaceBackendCalls,
+            1,
+        )?;
         let operation_started = Instant::now();
         #[cfg(test)]
         if let Some(error) = tests::inject_timeout(self.pass, phase).await {

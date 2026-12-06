@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::path::PathBuf;
+use khive_mcp::daemon::DaemonConfigSelection;
 
 use anyhow::{Context, Result};
 #[cfg(unix)]
@@ -182,23 +182,23 @@ pub(super) type ForwardFuture<'a> = std::pin::Pin<
 #[cfg(unix)]
 pub(super) type ForwardFnPtr = for<'a> fn(
     &'a DaemonRequestFrame,
-    Option<PathBuf>,
+    Option<DaemonConfigSelection>,
     Option<&'a str>,
     Vec<String>,
 ) -> ForwardFuture<'a>;
 
-/// Adapts the real `forward_or_spawn_with_config_and_packs` to the `ForwardFnPtr` signature.
+/// Adapts the real `forward_or_spawn_with_config_selection_and_packs` to the `ForwardFnPtr` signature.
 #[cfg(unix)]
 pub(super) fn forward_or_spawn_boxed<'a>(
     frame: &'a DaemonRequestFrame,
-    config: Option<PathBuf>,
+    config: Option<DaemonConfigSelection>,
     db: Option<&'a str>,
     packs: Vec<String>,
 ) -> ForwardFuture<'a> {
     Box::pin(async move {
-        khive_mcp::daemon::forward_or_spawn_with_config_and_packs(
+        khive_mcp::daemon::forward_or_spawn_with_config_selection_and_packs(
             frame,
-            config.as_deref(),
+            config.as_ref(),
             db,
             Some(&packs),
         )

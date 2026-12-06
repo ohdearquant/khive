@@ -75,6 +75,7 @@ async fn amendment12_arm5_program_is_unknown_on_every_repository_verb() {
                 json!({"repo":f.repo,"branch":"work","expected_head":f.base,"base":f.base,"message":"Program control"}),
             ],
             "git.fetch" => vec![json!({"repo":f.repo,"ref":"work"})],
+            "git.is_ancestor" => vec![json!({"repo":f.repo,"base":f.base,"head":f.base})],
             "git.receipts" | "git.gates" | "git.status" | "git.log" => {
                 vec![json!({"repo":f.repo})]
             }
