@@ -37,6 +37,131 @@ impl EntityIndexMaintenanceAuthority for MoveAuthority {
 }
 
 #[tokio::test]
+async fn recovery_rejects_authorized_namespace_change_before_writer_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(ProviderState::default());
+    let rt = open(&directory.path().join("before-authorization.db"), &state).await;
+    let (entity, old_vector) = fail_update(&rt).await;
+    schema(&rt, "DROP TRIGGER fail_recovery_vector");
+    let before = pending(&rt, entity.id).await.unwrap();
+    let now = before.targets[1].next_eligible_at;
+    let authority = Arc::new(MoveAuthority {
+        store: rt.entity_index_store_identity(),
+        allow_destination: std::sync::atomic::AtomicBool::new(true),
+        checks: Mutex::new(Vec::new()),
+    });
+    let provider_pause = Arc::new(EmbeddingPause::new());
+    *state.pause.lock().unwrap() = Some(provider_pause.clone());
+    let publication_pause = Arc::new((
+        tokio::sync::Semaphore::new(0),
+        tokio::sync::Semaphore::new(0),
+    ));
+    let (_sender, cancellation) = tokio::sync::watch::channel(false);
+    let calls = state.calls.load(Ordering::SeqCst);
+    let (stale, live, expected_domain) = {
+        let clock = move || now;
+        let work = super::super::entity_pending_index::BEFORE_RECOVERY_PUBLICATION.scope(
+            publication_pause.clone(),
+            rt.recover_entity_indexes(
+                Some(authority.clone()),
+                limits(),
+                None,
+                cancellation,
+                &clock,
+            ),
+        );
+        tokio::pin!(work);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                entered = provider_pause.entered.acquire() => entered.unwrap().forget(),
+                result = &mut work => panic!("pass settled before preparing the target: {result:?}"),
+            }
+        })
+        .await
+        .expect("recovery enters the provider");
+        assert!(authority
+            .checks
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|ns| ns == NAMESPACE));
+
+        // The real mover advances the source version and refreshes the row.
+        // Change only the namespace in this scratch store so neither the
+        // version guard nor a new pending generation can mask this comparison.
+        let updated = rt
+            .backend()
+            .pool_arc()
+            .writer()
+            .unwrap()
+            .autocommit(|connection| {
+                Ok(connection.execute(
+                    "UPDATE entities SET namespace = 'recovery-moved' WHERE id = ?1",
+                    [entity.id.to_string()],
+                )?)
+            })
+            .unwrap();
+        assert_eq!(updated, 1);
+        let live = khive_db::pending_index::read_live(
+            rt.sql().reader().await.unwrap().as_mut(),
+            entity.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(live.namespace, "recovery-moved");
+        assert_eq!(live.source_version, before.source_version);
+        assert!(!live.inactive);
+        assert_eq!(pending(&rt, entity.id).await, Some(before.clone()));
+        let expected_domain = domain(&rt).await;
+        provider_pause.release.add_permits(1);
+        let stale = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = publication_pause.0.acquire() => panic!("changed namespace reached writer admission"),
+                result = &mut work => result.unwrap(),
+            }
+        })
+        .await
+        .expect("namespace comparison settles before writer admission");
+        (stale, live, expected_domain)
+    };
+    assert_eq!(
+        (
+            stale.attempted,
+            stale.superseded,
+            stale.published,
+            stale.failed,
+            stale.blocked
+        ),
+        (1, 1, 0, 0, 0)
+    );
+    assert_eq!(
+        authority.checks.lock().unwrap().last().map(String::as_str),
+        Some("recovery-moved")
+    );
+    assert_eq!(state.calls.load(Ordering::SeqCst), calls + 1);
+    assert_eq!(pending(&rt, entity.id).await, Some(before.clone()));
+    assert_eq!(vector(&rt, entity.id).await, old_vector);
+    assert_eq!(domain(&rt).await, expected_domain);
+    let refreshed =
+        super::state::refresh(&rt, before.clone(), live, limits().max_prepared_bytes / 4)
+            .await
+            .unwrap();
+    let khive_db::pending_index::PendingIndexRefresh::Refreshed(refreshed) = refreshed else {
+        panic!("namespace change must leave the target for refresh");
+    };
+    assert_eq!(refreshed.namespace, "recovery-moved");
+    assert_eq!(refreshed.source_version, before.source_version);
+    assert_ne!(refreshed.generation, before.generation);
+    assert!(refreshed.targets.iter().any(|target| !target.done));
+    assert_eq!(pending(&rt, entity.id).await, Some(refreshed));
+    assert_eq!(vector(&rt, entity.id).await, old_vector);
+    assert_eq!(domain(&rt).await, expected_domain);
+    drop(authority);
+    close(rt).await;
+}
+
+#[tokio::test]
 async fn recovery_move_after_second_authorization_is_guarded_without_gate_in_writer() {
     let directory = tempfile::tempdir().unwrap();
     let state = Arc::new(ProviderState::default());
