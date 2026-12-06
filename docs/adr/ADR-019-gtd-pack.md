@@ -1306,7 +1306,7 @@ behavior described there. A mandatory envelope and always-on total remain an ope
 
 ## Amendment 12 (2026-12-05): context entity resolves within the read set (#7406)
 
-**Status**: Proposed. Issue [#7406](https://github.com/ohdearquant/khive/issues/7406).
+**Status**: Accepted 2026-12-06. Issue [#7406](https://github.com/ohdearquant/khive/issues/7406).
 
 `context_entity_id` is taken by `gtd.assign`, by `create(kind="note", note_kind="task")` and by the task update path. It names the KG entity a task is about. Until this amendment it resolved in the caller's primary namespace only, so a caller whose entities live in a namespace it reads but does not write (a visible namespace under ADR-007 Rule 3b, or one a TenantGate mints into the read set) could not attach any of them to a task.
 
