@@ -2,6 +2,13 @@ use super::*;
 use crate::writer_admission_metrics::long_lease_holds;
 use std::sync::atomic::AtomicUsize;
 
+mod timing {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../test_support/timing.rs"
+    ));
+}
+
 /// A 100 ms lease deadline is only meaningful in the test's own lock
 /// namespace; in the shared one it queues behind other tests' writers.
 fn fixture_pool(path: &Path, volume_locks: &Path) -> ConnectionPool {
@@ -242,6 +249,11 @@ fn nested_checkout_on_one_thread_fails_at_once_naming_both_sites() {
         ..PoolConfig::for_test()
     })
     .unwrap();
+    let lease_timeout = Duration::from_millis(
+        pool.effective_disk_guard_config()
+            .expect("file-backed writer has an effective lease policy")
+            .guard_deadline_ms,
+    );
     let held = pool.writer().unwrap();
     let started = Instant::now();
     let nested = [
@@ -250,11 +262,13 @@ fn nested_checkout_on_one_thread_fails_at_once_naming_both_sites() {
             .err()
             .expect("nested write unit is refused"),
     ];
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "re-entry waited {:?} of a 5 s lease deadline",
-        started.elapsed()
-    );
+    if let Some(bound) = timing::duration_bound(lease_timeout / 5, None) {
+        assert!(
+            started.elapsed() < bound,
+            "re-entry waited {:?}, exceeding {bound:?} of the {lease_timeout:?} lease deadline",
+            started.elapsed()
+        );
+    }
     for error in nested {
         let (holder_site, requester_site) = match &error {
             SqliteError::VolumeLeaseReentry {

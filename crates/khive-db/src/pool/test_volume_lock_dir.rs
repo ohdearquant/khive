@@ -33,6 +33,13 @@ mod tests {
     use crate::pool::{ConnectionPool, PoolConfig};
     use std::time::{Duration, Instant};
 
+    mod timing {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_support/timing.rs"
+        ));
+    }
+
     #[test]
     fn each_default_test_config_names_its_own_lock_namespace() {
         let first = PoolConfig::for_test().volume_lock_dir.unwrap();
@@ -61,6 +68,9 @@ mod tests {
         };
         let holder = open("holder.db");
         let other = open("other.db");
+        // Preserve the ordinary ceiling across ambient deadline overrides.
+        let default_lease_timeout =
+            Duration::from_millis(crate::disk_guard_config::DEFAULT_DISK_GUARD_DEADLINE_MS);
         let _held = holder.writer().unwrap();
 
         let started = Instant::now();
@@ -72,9 +82,11 @@ mod tests {
         });
         let waited = started.elapsed();
         acquired.expect("another test's database must not wait on this lease");
-        assert!(
-            waited < Duration::from_millis(1_000),
-            "waited {waited:?} for a lease held by an unrelated fixture"
-        );
+        if let Some(bound) = timing::duration_bound(default_lease_timeout / 2, None) {
+            assert!(
+                waited < bound,
+                "waited {waited:?}, exceeding {bound:?} for a lease held by an unrelated fixture"
+            );
+        }
     }
 }
