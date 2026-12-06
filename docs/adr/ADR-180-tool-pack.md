@@ -1688,9 +1688,12 @@ The runtime retirement boundary validates the captured entity's namespace, regis
 then applies a version/time/deletion-marker compare-and-set and the two prepared companion UPDATEs
 inside one `atomic_unit`. A stale entity or either failed statement returns the transaction's outer
 error, rolling back all three domains. Clocks, actor labels, serialization, token validation and
-statement preparation precede writer admission. Existing grant decisions still revalidate their
-captured registration inside the applying writer, so a prepared decision cannot bind a registration
-retired before that decision commits.
+statement preparation precede writer admission. The retirement time is the later of the
+current time and one microsecond after the registration's last update. The registration,
+policy deletions and grant decisions share that time. An exhausted timestamp is refused
+before any write ([#6707](https://github.com/ohdearquant/khive/issues/6707)). Existing grant
+decisions still revalidate their captured registration inside the applying writer, so a prepared
+decision cannot bind a registration retired before that decision commits.
 
 After confirmed commit, existing entity deletion cleanup attempts FTS removal, vector removal for
 each registered model, and the lifecycle event. Failures are reported as postcommit degradations;
@@ -1731,6 +1734,10 @@ the policies or grants its retirement changed.
    degradation; the healthy path removes the text entry.
 9. The loaded verb catalog, dispatch and write classification agree. Read-only gates and malformed
    arguments refuse without changing domain rows.
+10. A last-update time ahead of the retiring host's clock makes the entity deletion, policy
+    deletion and grant decision equal that time plus one microsecond. At the largest timestamp,
+    retirement refuses with `registry retirement timestamp is exhausted` and all three sets of
+    rows remain unchanged.
 
 ## Amendment 12 (2026-11-14): tool policy matching uses the registry's name folding
 
@@ -2358,3 +2365,60 @@ correct a registration or rewriting its creation provenance.
   survive its failed append. Control: append after commit; the rollback assertions must fail.
 - Read 101 corrections across two pages without loss or repetition; isolate another namespace and
   reject its cursor. A pre-amendment row reads an empty history without fabricated authors.
+
+## Amendment 16 (2026-12-06): folded exact-label retirement
+
+**Status:** Proposed.
+
+This amendment records the consequences of Amendment 12 raised in [#6704][issue-6704]
+and covers the unpinned grant case in [#6710][issue-6710]. The pre-fix policy decision was
+established by reading `policy::decide`.
+
+1. **Existing case variants enter matching at upgrade.** Once Amendment 12 applies, existing
+   policy and grant rows whose tool patterns differ only in ASCII case can match the registered
+   name, including `allow` policies, subject to the existing eligibility and decision precedence.
+   Stored spelling and row identity remain distinct.
+2. **Repeated schema application preserves the result and evidence.** The schema batch drops and
+   recreates the trigger each time. After successful reapplication the installed schema and existing
+   grant invalidation evidence are the same.
+3. **Retirement folds exact labels.** In the atomic retirement of an owned live registration,
+   Amendment 11's byte-exact label comparison becomes full-byte equality after ASCII case
+   folding the stored label and the canonical registration name. This applies to live policies
+   in the selected namespace across actor labels, and to unpinned grants in that namespace
+   with both pin fields null and status `requested`, `granted` or `denied`. Labels containing
+   `*` anywhere remain outside this exact-label branch. Other characters remain literal, bytes
+   after an embedded NUL participate in equality, and non-ASCII bytes retain their spelling.
+   Grants pinned to the retiring registration still follow the existing ID-based rule for
+   local non-revoked grants. Foreign rows, other pins and already-revoked grants retain their
+   existing treatment.
+
+Policy deletion and grant revocation share the transaction and retirement timestamp with
+the live registration. The counts report the rows actually changed, with each matching row
+counted once. The name reservation is separate from policy cleanup. A historical tombstone
+continues to reserve its ASCII-folded name in the owning namespace while it is retired.
+Amendment 13 still governs the separate explicit restore path. A retirement retry reports
+`retired:false`, `name_retired:true` and zero companion counts. Existing legacy policy and
+grant rows beside a tombstone are outside this amendment's live retirement transaction.
+Any cleanup or backfill for those rows requires a separate decision.
+
+### Acceptance for Amendment 16
+
+1. After the fix, retire a live registration with exact-spelling and ASCII case-variant policies
+   and unpinned grants. Include a case-variant `requested` grant as well as `granted` and
+   `denied` rows. Assert the exact deleted and revoked row IDs, the shared timestamp and actor,
+   and exact `policies_retired` and `grants_revoked` counts. Inspect stored rows to verify
+   that all eligible exact-label rows were retired. A retry returns zero counts and preserves
+   the stored retirement evidence.
+2. In that post-fix fixture, assert unchanged rows for other namespaces, other pins,
+   prior revocations, deleted policies, prefix and wildcard labels, a literal punctuation
+   mismatch and a mismatch after an embedded NUL. Include a full literal match with punctuation
+   and an ASCII case variant whose matching suffix follows a NUL. Retain the local UUID-pinned
+   selection control and separate non-ASCII case pairs.
+3. On the fixed runtime, use a historical tombstone fixture. Assert that the owning namespace
+   refuses fresh registration under the stored spelling and an ASCII case variant. Retry
+   retirement by the tombstone's existing reference and assert the zero-count receipt and
+   identical legacy policy and grant rows. Also verify the same registration refusals for
+   the tombstone created by the live retirement in case 1.
+
+[issue-6704]: https://github.com/ohdearquant/khive/issues/6704
+[issue-6710]: https://github.com/ohdearquant/khive/issues/6710
