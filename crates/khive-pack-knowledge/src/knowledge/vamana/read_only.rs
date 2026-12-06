@@ -20,15 +20,8 @@ pub(crate) async fn search_loaded_read_only(
     let mut reader = sql.reader().await.ok()?;
     let row = reader
         .query_row(SqlStatement {
-            sql: format!(
-                "SELECT \
-             (SELECT watermark FROM ann_consumer_watermark \
-              WHERE namespace = ?1 AND embedding_model = ?2 AND consumer = ?4) AS own, \
-             ({minimum}) AS floor, \
-             EXISTS(SELECT 1 FROM ann_write_log \
-              WHERE namespace = ?1 AND embedding_model = ?2 \
-                AND field = 'knowledge.atom' AND seq > ?3) AS newer"
-            ),
+            sql: khive_runtime::sql!("knowledge_query_expansion_ann_guard")
+                .replace("/* min_watermark_subquery */ NULL", &minimum),
             params: vec![
                 SqlValue::Text(key.namespace.clone()),
                 SqlValue::Text(key.model.clone()),
