@@ -9,6 +9,7 @@ use khive_runtime::{
 use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
 
+use crate::args::DaemonConfigSelection;
 use crate::tools::request::RequestParams;
 
 #[cfg(not(unix))]
@@ -124,7 +125,7 @@ pub(super) type ForwardFuture = std::pin::Pin<
 #[cfg(unix)]
 pub(super) type ForwardFnPtr = fn(
     khive_runtime::DaemonRequestFrame,
-    Option<std::path::PathBuf>,
+    Option<DaemonConfigSelection>,
     Option<String>,
     Option<Vec<String>>,
     bool,
@@ -137,7 +138,7 @@ pub(super) type ForwardFnPtr = fn(
 #[cfg(unix)]
 fn forward_or_spawn_boxed(
     frame: khive_runtime::DaemonRequestFrame,
-    config: Option<std::path::PathBuf>,
+    config: Option<DaemonConfigSelection>,
     db: Option<String>,
     packs: Option<Vec<String>>,
     replay_read_only: bool,
@@ -145,7 +146,7 @@ fn forward_or_spawn_boxed(
     Box::pin(async move {
         crate::daemon::forward_or_spawn_with_replay_policy(
             &frame,
-            config.as_deref(),
+            config.as_ref(),
             db.as_deref(),
             packs.as_deref(),
             replay_read_only,
@@ -157,7 +158,7 @@ fn forward_or_spawn_boxed(
 impl KhiveMcpServer {
     pub(crate) fn with_daemon_spawn_overrides(
         mut self,
-        config: Option<std::path::PathBuf>,
+        config: Option<DaemonConfigSelection>,
         db: Option<String>,
     ) -> Self {
         self.spawn_config = config;
@@ -167,7 +168,10 @@ impl KhiveMcpServer {
 
     #[cfg(all(test, unix))]
     pub(crate) fn daemon_spawn_overrides(&self) -> (Option<&std::path::Path>, Option<&str>) {
-        (self.spawn_config.as_deref(), self.spawn_db.as_deref())
+        (
+            self.spawn_config.as_ref().map(DaemonConfigSelection::path),
+            self.spawn_db.as_deref(),
+        )
     }
 
     pub(crate) fn plan_ops(&self, ops: &str) -> String {

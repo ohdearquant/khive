@@ -1,5 +1,7 @@
 //! Daemon forwarding entrypoints, boot fencing and recovery policy.
 
+use crate::args::DaemonConfigSelection;
+
 #[cfg(test)]
 use super::spawn_daemon_with_exe;
 use super::{
@@ -133,7 +135,7 @@ async fn wait_for_boot_quiescence_then_reprobe(frame: &DaemonRequestFrame) -> Bo
 /// locally (#644). See `crates/khive-mcp/docs/api/daemon-lifecycle.md`.
 pub async fn forward_or_spawn(frame: &DaemonRequestFrame) -> Option<Result<String, McpError>> {
     forward_or_spawn_with_preflight(frame, &spawn_daemon, false, &|| {
-        super::launch::preflight_daemon_launch(None, None, None)
+        super::launch::preflight_daemon_launch_with_selection(None, None, None)
     })
     .await
 }
@@ -160,6 +162,17 @@ pub async fn forward_or_spawn_with_config_and_packs(
     db: Option<&str>,
     packs: Option<&[String]>,
 ) -> Option<Result<String, McpError>> {
+    let config = config.map(|path| DaemonConfigSelection::Explicit(path.to_owned()));
+    forward_or_spawn_with_config_selection_and_packs(frame, config.as_ref(), db, packs).await
+}
+
+/// Forward or spawn while retaining a selected configuration file's origin.
+pub async fn forward_or_spawn_with_config_selection_and_packs(
+    frame: &DaemonRequestFrame,
+    config: Option<&DaemonConfigSelection>,
+    db: Option<&str>,
+    packs: Option<&[String]>,
+) -> Option<Result<String, McpError>> {
     let replay_read_only = !frame.probe_only
         && !frame.metrics_only
         && !frame.plan
@@ -169,7 +182,7 @@ pub async fn forward_or_spawn_with_config_and_packs(
 
 pub(crate) async fn forward_or_spawn_with_replay_policy(
     frame: &DaemonRequestFrame,
-    config: Option<&std::path::Path>,
+    config: Option<&DaemonConfigSelection>,
     db: Option<&str>,
     packs: Option<&[String]>,
     replay_read_only: bool,
@@ -183,7 +196,7 @@ pub(crate) async fn forward_or_spawn_with_replay_policy(
         spawn_daemon_with_exe_and_config(&exe, config, db, packs)
     };
     forward_or_spawn_with_preflight(frame, &spawn, replay_read_only, &|| {
-        super::launch::preflight_daemon_launch(config, db, packs)
+        super::launch::preflight_daemon_launch_with_selection(config, db, packs)
     })
     .await
 }

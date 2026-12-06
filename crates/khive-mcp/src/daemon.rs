@@ -87,6 +87,7 @@ use forward_or_spawn::SupervisorDiscoveryHook;
 use forward_or_spawn::BOOT_FENCE_PROBE_TIMEOUT_MS;
 pub use forward_or_spawn::{
     forward_or_spawn, forward_or_spawn_with_config, forward_or_spawn_with_config_and_packs,
+    forward_or_spawn_with_config_selection_and_packs,
 };
 #[cfg(test)]
 use forward_or_spawn::{
@@ -94,7 +95,8 @@ use forward_or_spawn::{
     supervisor_discovery_hook, SupervisorDiscoveryPoint, SUPERVISOR_DISCOVERY_HOOK,
 };
 
-pub use launch::select_daemon_spawn_overrides;
+pub use crate::args::DaemonConfigSelection;
+pub use launch::{select_daemon_spawn_config, select_daemon_spawn_overrides};
 use launch::{spawn_daemon, spawn_daemon_with_exe_and_config};
 
 #[cfg(test)]

@@ -214,7 +214,7 @@ async fn restricted_registry_pack_list_reaches_forward_seam() {
 
     fn spy_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -281,7 +281,7 @@ mod read_replay_tests {
 
     fn capture_forward_policy(
         frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         replay_read_only: bool,
@@ -598,7 +598,7 @@ async fn forwarded_cancellation_returns_the_actual_partial_envelope() {
     // fixed delay is long enough.
     fn delayed_partial_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -678,7 +678,7 @@ async fn forwarded_cancellation_returns_the_actual_partial_envelope() {
 async fn cancelled_request_with_save_to_refuses_before_local_dispatch() {
     fn unreachable_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -749,7 +749,7 @@ async fn cancellation_visible_after_forward_returns_none_refuses_local_dispatch(
 
     fn cancel_then_none_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -837,7 +837,7 @@ async fn dropping_handler_does_not_drop_an_admitted_forward() {
     // long enough for the detached task to finish.
     fn slow_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -923,7 +923,7 @@ async fn admitted_forward_that_never_resolves_reports_unknown_outcome_after_the_
 
     fn never_resolves_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -1002,7 +1002,7 @@ async fn admitted_forward_cancelled_near_deadline_bounds_by_remaining_time_not_a
 
     fn never_resolves_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
@@ -1095,7 +1095,7 @@ async fn admitted_forward_without_installed_deadline_falls_back_to_request_read_
 
     fn never_resolves_forward(
         _frame: khive_runtime::DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         _replay_read_only: bool,
