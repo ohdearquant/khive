@@ -210,8 +210,7 @@ fn sole_message_queue_refusal_changes_only_observed_wire_disposition() {
     expected["domain_disposition"] = json!("not_committed");
     let error = message_write_failure(
         Uuid::new_v4(),
-        true,
-        false,
+        RequestedWritePhase::SoleAtomicWrite,
         StorageError::WriteQueueFull { timeout_ms: 250 }.into(),
     );
     assert_eq!(
@@ -224,14 +223,18 @@ fn sole_message_queue_refusal_changes_only_observed_wire_disposition() {
 #[test]
 fn message_write_proof_preserves_typed_settlement_and_outbound_probe() {
     for sole_write in [false, true] {
+        let phase = if sole_write {
+            RequestedWritePhase::SoleAtomicWrite
+        } else {
+            RequestedWritePhase::Unproven
+        };
         for state in [
             WriterTaskRequestState::NotStarted,
             WriterTaskRequestState::TransactionRolledBack,
         ] {
             let error = message_write_failure(
                 Uuid::new_v4(),
-                sole_write,
-                false,
+                phase,
                 StorageError::writer_task_terminated(state).into(),
             );
             assert_eq!(
@@ -246,8 +249,7 @@ fn message_write_proof_preserves_typed_settlement_and_outbound_probe() {
         let outbound = Uuid::new_v4();
         let error = message_write_failure(
             outbound,
-            sole_write,
-            false,
+            phase,
             StorageError::WriteOutcomeUnknown {
                 source: Box::new(std::io::Error::other("lost commit acknowledgement")),
             }
@@ -311,5 +313,90 @@ async fn node_and_reply_pairs_preserve_their_distinct_refusal_contracts() {
         assert_eq!(wire["retryable"], retryable);
         assert_eq!(fixture.message_count().await, 0);
         lock.execute_batch("ROLLBACK").unwrap();
+    }
+}
+
+#[test]
+fn message_write_phase_uses_the_actual_send_inputs() {
+    use RequestedWritePhase::{AfterPossibleWrite, SoleAtomicWrite, Unproven};
+
+    let attachments = [khive_storage::NewAttachment {
+        role: "document".into(),
+        content_ref: khive_storage::ContentRef::from_hex("a".repeat(64)).unwrap(),
+        media_type: None,
+        size_bytes: None,
+    }];
+    let captured: Value =
+        serde_json::from_str(include_str!("fixtures/writer-queue-refusal.json")).unwrap();
+    for (verb, from, to, attached, expected_phase) in [
+        (
+            "comm.send",
+            Some("sender"),
+            Some("recipient"),
+            false,
+            SoleAtomicWrite,
+        ),
+        ("comm.send", None, Some("recipient"), false, Unproven),
+        ("comm.send", Some("sender"), None, false, Unproven),
+        ("comm.send", None, None, false, Unproven),
+        (
+            "comm.send",
+            Some("sender"),
+            Some("recipient"),
+            true,
+            AfterPossibleWrite,
+        ),
+        (
+            "comm.send",
+            Some("sender"),
+            Some("KHIVE1:fixture"),
+            false,
+            AfterPossibleWrite,
+        ),
+        (
+            "comm.send",
+            Some("sender"),
+            Some(" KHIVE1:fixture "),
+            false,
+            AfterPossibleWrite,
+        ),
+        (
+            "comm.reply",
+            Some("sender"),
+            Some("recipient"),
+            false,
+            Unproven,
+        ),
+        (
+            "comm.reply",
+            Some("sender"),
+            Some("KHIVE1:fixture"),
+            true,
+            Unproven,
+        ),
+    ] {
+        let phase = message_write_phase(
+            verb,
+            from,
+            to,
+            if attached { &attachments } else { &[] },
+            None,
+        );
+        assert_eq!(phase, expected_phase, "{verb} {from:?} {to:?} {attached}");
+        let mut expected = captured.clone();
+        match expected_phase {
+            Unproven => {}
+            SoleAtomicWrite => expected["domain_disposition"] = json!("not_committed"),
+            AfterPossibleWrite => expected["retryable"] = json!(false),
+        }
+        let error = message_write_failure(
+            Uuid::new_v4(),
+            phase,
+            StorageError::WriteQueueFull { timeout_ms: 250 }.into(),
+        );
+        assert_eq!(
+            runtime_error_value(error, DomainDisposition::Unknown),
+            expected
+        );
     }
 }
