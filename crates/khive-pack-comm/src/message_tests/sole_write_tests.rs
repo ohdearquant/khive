@@ -156,8 +156,56 @@ async fn attachment_message_refusal_keeps_unknown_and_does_not_offer_retry() {
 
 #[test]
 fn sole_message_queue_refusal_changes_only_observed_wire_disposition() {
-    let mut expected: Value =
-        serde_json::from_str(include_str!("fixtures/harness-line-222.json")).unwrap();
+    // This captured flat mapping has only unescaped single-quoted strings, unsigned
+    // integers, and None/True/False. Reject unsupported quoting rather than treating
+    // this fixture decoder as a general Python parser.
+    fn quoted(token: &str) -> &str {
+        let text = token
+            .strip_prefix('\'')
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap();
+        assert!(!text.contains(['\'', '\\', ',']));
+        text
+    }
+
+    fn scalar(token: &str) -> Value {
+        match token {
+            "None" => Value::Null,
+            "True" => Value::Bool(true),
+            "False" => Value::Bool(false),
+            text if text.starts_with('\'') => Value::String(quoted(text).to_owned()),
+            number => {
+                assert!(!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()));
+                json!(number.parse::<u64>().unwrap())
+            }
+        }
+    }
+
+    assert_eq!(scalar("False"), json!(false));
+    assert_eq!(scalar("'True'"), json!("True"));
+    assert_eq!(scalar("'None'"), json!("None"));
+    let captured: String =
+        serde_json::from_str(include_str!("fixtures/writer-queue-refusal.txt")).unwrap();
+    let mapping = captured
+        .strip_prefix("driver-level exception: VerbFailure(\"Verb comm.send failed: {")
+        .unwrap()
+        .strip_suffix("}\")")
+        .unwrap();
+    let mut fields = serde_json::Map::new();
+    for entry in mapping.split(", ") {
+        let (key, value) = entry.split_once(": ").unwrap();
+        assert!(fields
+            .insert(quoted(key).to_owned(), scalar(value))
+            .is_none());
+    }
+    let mut expected = Value::Object(fields);
+    let canonical: Value =
+        serde_json::from_str(include_str!("fixtures/writer-queue-refusal.json")).unwrap();
+    assert_eq!(
+        expected, canonical,
+        "the captured text governs the JSON fixture"
+    );
     assert_eq!(expected["domain_disposition"], "unknown");
     expected["domain_disposition"] = json!("not_committed");
     let error = message_write_failure(
