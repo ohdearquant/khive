@@ -207,7 +207,7 @@ pub(crate) async fn handle_cleanup_expired_quarantine(
             value: SqlValue::Text(p.channel_slug.clone()),
         });
     }
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let page = store
         .query_notes_filtered_count_free(
             namespace,
@@ -510,7 +510,7 @@ pub(super) async fn persist_heartbeat(
     // `comm.health` (#877) now observes real writer state
     // instead of an empty set by construction.
     let ns = token.namespace().as_str();
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let id = heartbeat_note_id(ns, &p.channel_kind, &p.channel_slug);
 
     let stored = store
