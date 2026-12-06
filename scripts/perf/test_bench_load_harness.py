@@ -222,7 +222,8 @@ class OpenLoopLifecycleTests(unittest.TestCase):
         records = []
         for index, ident in enumerate(identifiers):
             args = {"id": ident, "description": f"acknowledged effect {index}"}
-            store[ident] = {**args, "namespace": "tenant_2"}
+            store[ident] = {**args, "full_id": ident, "kind": "concept", "namespace": "local",
+                            "name": f"f7-readback-t{tenant}-{index}"}
             outcome = harness.OpOutcome("update", True, 1)
             outcome.ack = harness.br.capture_ack(index + 1, tenant, "update", args, {"id": ident})
             worker.outcomes.append(outcome)
@@ -243,8 +244,91 @@ class OpenLoopLifecycleTests(unittest.TestCase):
         result = arrival["readback"]
         self.assertTrue(result["passed"])
         self.assertEqual(result["missing_request_ids"], [1])
+        self.assertEqual(result["missing_requests"][0]["effects"],
+                         [{"id": identifiers[0], "reason": "record description differs"}])
+        store[identifiers[0]]["description"] = "acknowledged effect 0"
+
+        def reverse_with_wrong_namespace(proc, verb, args, presentation):
+            if verb == "update":
+                store[identifiers[0]]["namespace"] = "unrelated"
+            return call(proc, verb, args, presentation)
+
+        with patch.object(harness.bpd, "_call_verb", side_effect=reverse_with_wrong_namespace):
+            harness._verify_open_loop_acks([("tenant-2-leader", worker)], ImmediatePool(), arrival, 1, True)
+        self.assertEqual(arrival["readback"]["missing_request_ids"], [1])
+        self.assertFalse(arrival["readback"]["passed"])
         self.assertEqual(result["classes"]["update"],
                          {"acknowledged": 2, "found": 1, "missing": 1, "unverified": 0})
+
+    def test_message_readback_uses_resolved_actor_and_original_receipt_pool(self):
+        actor, recipient = "resolved-fixture-actor", "tenant_2_peer"
+        inbound = "195bc608-e9ce-489b-95cf-f3be632d407b"
+        outbound = "32a5a7f2-5abe-4d7e-9208-20c888b87a40"
+        planned = {"comm.send": 1, "comm.mark_read": 1}
+        pool = harness.deque()
+        process = Mock()
+        stored = {
+            inbound: {"full_id": inbound, "kind": "message", "namespace": "local",
+                      "content": "receipt fixture 0",
+                      "properties": {"direction": "inbound", "from_actor": actor, "to_actor": actor, "read": True}},
+            outbound: {"full_id": outbound, "kind": "message", "namespace": "local",
+                       "content": "acknowledged message",
+                       "properties": {"direction": "outbound", "from_actor": actor, "to_actor": recipient}},
+        }
+        calls = []
+
+        def call(proc, verb, args, presentation=None):
+            self.assertIs(proc, process)
+            calls.append(verb)
+            if verb == "whoami":
+                return {"actor_id": actor}
+            if verb == "comm.send":
+                self.assertEqual(args, {"to": actor, "content": "receipt fixture 0", "self_send": True})
+                return {"full_id": outbound, "from": actor, "to": actor}
+            if verb == "comm.inbox":
+                return {"messages": [{"full_id": inbound}], "has_more": False}
+            self.assertEqual((verb, presentation), ("get", "verbose"))
+            return stored[args["id"]]
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(harness, "_spawn_worker_proc", return_value=process),
+            patch.object(harness.bpd, "_handshake"),
+            patch.object(harness, "_attribution_probe"),
+            patch.object(harness.bpd, "_call_verb", side_effect=call),
+        ):
+            worker = harness._prepare_open_worker(
+                "fake", 2, 0, {}, "warn", directory, {}, threading.Event(),
+                planned=planned, receipt_pool=pool, capture_acks=True,
+            )
+            self.assertEqual(calls, ["whoami", "comm.send", "comm.inbox"])
+            self.assertEqual(pool.popleft(), inbound)
+            self.assertFalse(pool)
+            arrivals = [
+                ("comm.send", {"to": recipient, "content": "acknowledged message"},
+                 {"full_id": outbound, "from": actor, "to": recipient}),
+                ("comm.mark_read", {"ids": [inbound]},
+                 {"status": "success", "marked_count": 1,
+                  "results": [{"full_id": inbound, "status": "success", "read": True}]}),
+            ]
+            records = []
+            for request_id, (verb, args, result) in enumerate(arrivals, start=1):
+                outcome = harness.OpOutcome(verb, True, 1)
+                outcome.ack = harness.br.capture_ack(request_id, 2, verb, args, result)
+                worker[1].outcomes.append(outcome)
+                records.append({"request_id": request_id, "state": "completed", "op": verb, "tenant": 2})
+            arrival = {"counts": {"outstanding": 0}, "records": records, "classes": {op: {} for op in planned}}
+            harness._verify_open_loop_acks([worker], ImmediatePool(), arrival, 1, False)
+            self.assertTrue(arrival["readback"]["passed"])
+            self.assertEqual(arrival["readback"]["found"], 2)
+
+            stored[outbound]["properties"]["from_actor"] = "unexpected-sender"
+            harness._verify_open_loop_acks([worker], ImmediatePool(), arrival, 1, False)
+            readback = arrival["readback"]
+            self.assertFalse(readback["passed"])
+            self.assertEqual(readback["missing_request_ids"], [1])
+            self.assertEqual(readback["missing_requests"][0]["effects"],
+                             [{"id": outbound, "reason": "record property from_actor differs"}])
 
     def test_readback_drain_timeout_or_uncaptured_success_cannot_pass(self):
         arrival = {"counts": {"outstanding": 1}, "classes": {"update": {}},

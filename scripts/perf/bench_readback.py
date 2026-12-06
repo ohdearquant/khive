@@ -101,7 +101,7 @@ def _effects(verb, args, result):
         if any(row.get("read") is not True or row.get("status") != "success" for row in rows):
             raise ValueError("read-mark receipt contains an unsuccessful member")
         return [{"kind": "record", "id": ident, "fields": {"kind": "message"},
-                 "properties": {"read": True, "direction": "inbound"}} for ident in ids]
+                 "properties": {"read": True}} for ident in ids]
     if verb == "update":
         ident = _uuid(args.get("id"))
         if _record_id(result) != ident:
@@ -158,7 +158,7 @@ def _read(read, tenant, verb, args, deadline, clock):
         raise _Unverified(f"read failed ({type(error).__name__})") from error
 
 
-def _record_failure(effect, value, tenant):
+def _record_failure(effect, value, expected_sender=None):
     if value is None:
         return "record not found"
     try:
@@ -167,8 +167,10 @@ def _record_failure(effect, value, tenant):
         raise _Unverified("record read has no consistent full UUID") from error
     if ident != effect["id"]:
         return "record UUID differs"
-    if value.get("namespace") != f"tenant_{tenant}":
+    if value.get("namespace") != "local":
         return "record namespace differs"
+    if expected_sender is not None and effect["properties"].get("from_actor") != expected_sender:
+        return "message receipt sender differs from the fixture actor"
     for field, expected in effect["fields"].items():
         if field not in value or not _same(value[field], expected):
             return f"record {field} differs"
@@ -227,13 +229,19 @@ def _stream_failures(effects, tenant, read, deadline, clock):
     return failures
 
 
-def verify_acknowledgements(acks, read, *, deadline=None, clock=time.monotonic):
+def verify_acknowledgements(acks, read, *, actor_by_tenant=None, receipt_ids_by_tenant=None,
+                           deadline=None, clock=time.monotonic):
     """Verify each captured success, retaining every missing/unverified request ID.
 
     The harness calls this only after arrivals stop and workers drain, before
     teardown, through same-tenant scratch connections. The callback must bound
     each call itself; deadline stops starting further calls but cannot interrupt
     a blocking callback. No request is retried or written by this module.
+
+    Actor identities come from each tenant's preparatory whoami, never from a
+    successful send receipt. Receipt pools contain the original IDs before any
+    arrival consumes them. Tenant selects that evidence and the read transport;
+    these implicit writes still have the storage namespace "local".
     """
     acks = list(acks)
     ids = Counter(ack["request_id"] for ack in acks)
@@ -249,13 +257,24 @@ def verify_acknowledgements(acks, read, *, deadline=None, clock=time.monotonic):
                 raise _Unverified(ack["capture_error"])
             if ids[ack["request_id"]] != 1:
                 raise _Unverified("duplicate acknowledged request ID")
+            expected_sender = None
+            if ack["op"] == "comm.send":
+                expected_sender = (actor_by_tenant or {}).get(ack["tenant"])
+                if not isinstance(expected_sender, str) or not expected_sender:
+                    raise _Unverified("missing fixture actor for the sending tenant")
+            if ack["op"] == "comm.mark_read":
+                receipt_ids = (receipt_ids_by_tenant or {}).get(ack["tenant"])
+                if receipt_ids is None:
+                    raise _Unverified("missing original read-receipt pool for the tenant")
+                if any(effect["id"] not in receipt_ids for effect in ack["effects"]):
+                    raise _Unverified("read-mark UUID is outside the tenant's fixture pool")
             failures, streams = [], defaultdict(list)
             for effect in ack["effects"]:
                 if effect["kind"] == "stream":
                     streams[effect["stream"]].append(effect)
                     continue
                 value = _read(read, ack["tenant"], "get", {"id": effect["id"], "parse_content": False}, deadline, clock)
-                reason = _record_failure(effect, value, ack["tenant"])
+                reason = _record_failure(effect, value, expected_sender)
                 if reason:
                     failures.append({"id": effect["id"], "reason": reason})
             for effects in streams.values():

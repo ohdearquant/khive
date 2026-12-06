@@ -32,6 +32,10 @@ client latency separately for both arms. The cost line pools clean rounds. A run
 leave no writer_attempt row in its sink: one there means the variable reached a daemon it should not have, and
 the paired arm is BROKEN.
 
+A BROKEN sweep point retains all earlier readings and stops the remaining sweep. When an earlier sweep point was
+WITHIN or OUTSIDE, the planned paired rounds still run at the highest such process count, and the sweep still exits
+2. Their actual count is recorded in summary.json. With no valid earlier point, the sweep stops immediately.
+
 Every run, both paired arms included, shortens the sink heartbeat and waits for it to settle before teardown
 (bench_load_harness.py SINK_HEARTBEAT_MS and SINK_SETTLE_S), which a default daemon does not do. The closing lines
 state the heartbeat and settle the runs recorded.
@@ -398,12 +402,22 @@ def execute(runs, out, args, *, spawn=subprocess.run, emit=print):
         record.extend(entries)
         seen.extend(observed)
         if isinstance(readings, war.ReportError):
-            return {"runs": record, "paired_cost": None}, 2
+            valid_workers = [run["workers"] for run in record
+                             if run["role"] == "sweep" and run["verdict"] in ("WITHIN", "OUTSIDE")]
+            remaining_pairs = [run for run in runs[i:] if run["role"] == "pair"]
+            if group[0]["role"] != "sweep" or not valid_workers or not remaining_pairs:
+                return {"runs": record, "paired_cost": None}, 2
+            paired_workers = max(valid_workers)
+            runs = [dict(run, workers=paired_workers) for run in remaining_pairs]
+            i, rc = 0, 2
+            emit(f"paired arm after BROKEN sweep: highest valid point workers={paired_workers} "
+                 f"rate_per_s={paired_workers * args.rate_per_worker:g}")
+            continue
         if readings is None:
             what = "round" if paired else "point"
             emit(f"[{label}] still VOID after {args.void_retries} retries; no reading at this {what}"
                  + ("; the round leaves both arms" if what == "round" else ""))
-            rc = 1
+            rc = max(rc, 1)
             continue
         if paired:
             unclean = [run["name"] for run, reading in zip(group, readings) if unfinished(reading["arrival"])]

@@ -441,13 +441,21 @@ def _page_inbox_ids(proc):
         offset = page["next_offset"]
 
 
-def _prepare_fixtures(proc, tenant, idx, planned, receipt_pool, update_pool=None, update_count=0):
+def _prepare_fixtures(proc, tenant, idx, planned, receipt_pool, update_pool=None, update_count=0,
+                      *, capture_acks=False):
     """Create the rows the planned arrivals act on, before arrival zero.
 
     `planned` counts arrivals per op over the whole run. Any worker of a tenant may serve any of them, so the
     tenant's first worker fills the tenant's shared receipt pool with one unread message per planned receipt.
     """
     fixtures = {}
+    actor = None
+    if idx == 0 and (capture_acks or planned.get("comm.mark_read")):
+        actor = bpd._call_verb(proc, "whoami", {})["actor_id"]
+        if not isinstance(actor, str) or not actor:
+            raise RuntimeError(f"read-back fixtures: tenant {tenant} has no resolved actor")
+        if capture_acks:
+            fixtures["readback_actor"] = actor
     if update_pool is not None:
         fixtures["update_ids"] = update_pool
         if idx == 0:
@@ -472,7 +480,6 @@ def _prepare_fixtures(proc, tenant, idx, planned, receipt_pool, update_pool=None
         fixtures["receipts"] = receipt_pool
         if idx == 0:
             wanted = planned["comm.mark_read"]
-            actor = bpd._call_verb(proc, "whoami", {})["actor_id"]
             for n in range(wanted):
                 bpd._call_verb(proc, "comm.send", {"to": actor, "content": f"receipt fixture {n}",
                                                    "self_send": True})
@@ -481,6 +488,8 @@ def _prepare_fixtures(proc, tenant, idx, planned, receipt_pool, update_pool=None
                 raise RuntimeError(f"read-receipt fixtures: sent {wanted} messages to tenant {tenant}, "
                                    f"its inbox lists {len(set(ids))} distinct unread")
             receipt_pool.extend(ids)
+            if capture_acks:
+                fixtures["readback_receipt_ids"] = frozenset(ids)
     return fixtures
 
 
@@ -559,6 +568,35 @@ class WorkerResult:
         self.capture_acks = False
 
 
+STARTUP_STDERR_TAIL_BYTES = 4096
+
+
+def _record_startup_exit(result, proc, error):
+    """Keep diagnostics only for a front-end observed to exit before worker readiness."""
+    if proc is None:
+        return False
+    code = proc.poll()
+    if code is None:
+        # A closed stdout pipe can be observable just before the child is reaped.
+        try:
+            code = proc.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            return False
+    try:
+        with open(result.stderr_path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - STARTUP_STDERR_TAIL_BYTES))
+            tail = stream.read(STARTUP_STDERR_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError as exc:
+        tail = f"[stderr unavailable: {exc}]"
+    result.crashed = (
+        f"{error!r}; worker exited before ready (exit={code}); "
+        f"stderr tail (last {STARTUP_STDERR_TAIL_BYTES} bytes):\n{tail}"
+    )
+    print(format_worker_error(result.tenant, result.idx, result.crashed), file=sys.stderr)
+    return True
+
+
 def _spawn_worker_proc(binary, tenant, base_env, log_level, stderr_path):
     env = {**base_env, "KHIVE_ACTOR": f"tenant_{tenant}_actor"}
     with open(stderr_path, "wb") as stderr_fh:
@@ -578,6 +616,7 @@ def _run_worker(binary, tenant, idx, base_env, log_level, tmpdir, ops_per_worker
     stderr_path = os.path.join(tmpdir, f"worker-t{tenant}-w{idx}.stderr.log")
     result.stderr_path = stderr_path
     proc = None
+    ready = False
     try:
         proc = _spawn_worker_proc(binary, tenant, base_env, log_level, stderr_path)
         proc_registry[(tenant, idx)] = proc  # so a future-timeout can kill a wedged read
@@ -586,11 +625,14 @@ def _run_worker(binary, tenant, idx, base_env, log_level, tmpdir, ops_per_worker
         if is_leader:
             result.attribution = _attribution_probe(proc, tenant)
 
+        ready = True
         for i in range(ops_per_worker):
             fn = _pick_op()
             result.outcomes.append(fn(proc, tenant, i))
     except Exception as exc:
         result.crashed = repr(exc)
+        if not ready:
+            _record_startup_exit(result, proc, exc)
     finally:
         if proc is not None:
             with contextlib.suppress(Exception):
@@ -813,12 +855,18 @@ def _prepare_open_worker(binary, tenant, idx, base_env, log_level, tmpdir, proc_
         bpd._handshake(proc)
         if idx == 0:
             result.attribution = _attribution_probe(proc, tenant)
-        if planned and (planned.get("update") or planned.get("comm.mark_read")):
-            result.fixtures = _prepare_fixtures(proc, tenant, idx, planned, receipt_pool, update_pool, update_count)
-    except BaseException:
+        if capture_acks or (planned and (planned.get("update") or planned.get("comm.mark_read"))):
+            result.fixtures = _prepare_fixtures(
+                proc, tenant, idx, planned or {}, receipt_pool, update_pool, update_count,
+                capture_acks=capture_acks,
+            )
+    except BaseException as exc:
+        startup_exit = isinstance(exc, Exception) and _record_startup_exit(result, proc, exc)
         with contextlib.suppress(Exception):
             proc.kill()
             proc.wait(timeout=5)
+        if startup_exit:
+            raise RuntimeError(format_worker_error(tenant, idx, result.crashed)) from exc
         raise
     return proc, result
 
@@ -831,13 +879,19 @@ def _verify_open_loop_acks(workers, pool, arrival, timeout, control):
             acks.append({"request_id": row["request_id"], "tenant": row["tenant"], "op": row["op"],
                          "effects": [], "capture_error": "successful arrival has no captured receipt"})
     acks.sort(key=lambda ack: ack["request_id"])
-    leaders = {worker.tenant: proc for proc, worker in workers if worker.idx == 0}
+    leaders = {worker.tenant: (proc, worker.fixtures or {}) for proc, worker in workers if worker.idx == 0}
+    fixture_context = {
+        "actor_by_tenant": {tenant: fixtures.get("readback_actor") for tenant, (_, fixtures) in leaders.items()},
+        "receipt_ids_by_tenant": {
+            tenant: fixtures.get("readback_receipt_ids") for tenant, (_, fixtures) in leaders.items()
+        },
+    }
     target = next((ack for ack in acks if ack["op"] == "update" and not ack["capture_error"]), None) if control else None
     deadline = time.monotonic() + timeout
 
     def read(tenant, verb, args):
         try:
-            return bpd._call_verb(leaders[tenant], verb, args, presentation="verbose")
+            return bpd._call_verb(leaders[tenant][0], verb, args, presentation="verbose")
         except mbc.VerbFailure as error:
             if isinstance(error.error, dict) and error.error.get("kind") == "not_found":
                 raise br.ReadbackNotFound() from error
@@ -845,13 +899,13 @@ def _verify_open_loop_acks(workers, pool, arrival, timeout, control):
 
     def verify():
         if target is not None:
-            before = br.verify_acknowledgements([target], read, deadline=deadline)
+            before = br.verify_acknowledgements([target], read, deadline=deadline, **fixture_context)
             if before["found"] != 1:
                 raise RuntimeError("negative-control update was not present before reversal")
-            bpd._call_verb(leaders[target["tenant"]], "update", {
+            bpd._call_verb(leaders[target["tenant"]][0], "update", {
                 "id": target["effects"][0]["id"], "description": UPDATE_FIXTURE_DESCRIPTION,
             }, presentation="verbose")
-        return br.verify_acknowledgements(acks, read, deadline=deadline)
+        return br.verify_acknowledgements(acks, read, deadline=deadline, **fixture_context)
 
     def incomplete(reason):
         unverified = [{**ack, "capture_error": reason} for ack in acks]
@@ -879,6 +933,10 @@ def _verify_open_loop_acks(workers, pool, arrival, timeout, control):
     report["passed"] = (
         bool(acks) and report["status"] != "incomplete" and report["missing_request_ids"] == expected_missing
     )
+    if control_id is not None and report["passed"]:
+        report["passed"] = report["missing_requests"][0]["effects"] == [
+            {"id": target["effects"][0]["id"], "reason": "record description differs"},
+        ]
     arrival["readback"] = report
 
 

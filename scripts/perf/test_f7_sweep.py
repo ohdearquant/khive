@@ -88,7 +88,10 @@ class PlanTests(unittest.TestCase):
         run_dir = pathlib.Path("/x/sweep-200")
         on = sweep.harness_argv({"workers": 200, "attempt_log": True}, run_dir, args(), python="py")
         off = sweep.harness_argv({"workers": 200, "attempt_log": False}, run_dir, args(), python="py")
-        flag = lambda argv, name: argv[argv.index(name) + 1]
+
+        def flag(argv, name):
+            return argv[argv.index(name) + 1]
+
         self.assertEqual((flag(on, "--tenants"), flag(on, "--ops-per-worker"), flag(on, "--arrival-rate")),
                          ("40", "6", "400.0"))
         self.assertEqual(flag(on, "--sink-dir"), "/x/sweep-200/sink")
@@ -264,6 +267,45 @@ class ExecuteTests(unittest.TestCase):
         self.assertIn("[sweep-100] BROKEN: sweep-100: the harness exited 1 with smoke_result=FAIL", lines[-1])
         self.assertEqual(summary["runs"][-1]["verdict"], "BROKEN")
 
+    def test_broken_later_point_retains_readings_and_pairs_at_highest_valid_point(self):
+        class BootstrapTimeout(FakeHarness):
+            def __call__(self, argv, stdout=None, stderr=None):
+                report = pathlib.Path(argv[argv.index("--report") + 1])
+                if report.parent.name == "sweep-400":
+                    self.argvs.append(argv)
+                    report.write_text(json.dumps({"smoke_result": "FAIL", "arrival": {},
+                                                  "smoke_errors": ["TimeoutError: bootstrap timed out"]}))
+                    return types.SimpleNamespace(returncode=1)
+                return super().__call__(argv, stdout, stderr)
+
+        for highest_verdict in ("WITHIN", "OUTSIDE"):
+            with self.subTest(highest_verdict=highest_verdict), tempfile.TemporaryDirectory() as tmp:
+                states = ["completed", "failed", "completed", "completed"]
+                fake = BootstrapTimeout(states={"sweep-200": states} if highest_verdict == "OUTSIDE" else {})
+                runs = sweep.plan_runs([200, 100, 400, 800], aa=False, paired_workers=400, paired_rounds=2)
+                original_plan = [dict(run) for run in runs]
+                lines = []
+                summary, rc = sweep.execute(runs, pathlib.Path(tmp), args(), spawn=fake, emit=lines.append)
+                self.assertEqual(rc, 2)
+                self.assertEqual(runs, original_plan)
+                self.assertEqual([(r["name"], r["verdict"]) for r in summary["runs"][:3]],
+                                 [("sweep-200", highest_verdict), ("sweep-100", "WITHIN"),
+                                  ("sweep-400", "BROKEN")])
+                self.assertIn("TimeoutError: bootstrap timed out", summary["runs"][2]["reason"])
+                paired = [r for r in summary["runs"] if r["role"] == "pair"]
+                self.assertEqual([r["name"] for r in paired],
+                                 ["pair-1-off", "pair-1-on", "pair-2-on", "pair-2-off"])
+                self.assertEqual([r["workers"] for r in paired], [200] * 4)
+                self.assertEqual(summary["paired_cost"]["rounds"], 2)
+                paired_argv = fake.argvs[3:]
+                self.assertEqual(len(paired_argv), 4)
+                self.assertTrue(all(argv[argv.index("--workers") + 1] == "200" and
+                                    argv[argv.index("--arrival-rate") + 1] == "400.0"
+                                    for argv in paired_argv))
+                self.assertFalse((pathlib.Path(tmp) / "sweep-800").exists())
+                self.assertIn("paired arm after BROKEN sweep: highest valid point workers=200 rate_per_s=400",
+                              lines)
+
     def test_a_harness_that_failed_otherwise_beside_a_drain_timeout_is_broken(self):
         states = ["completed", "completed", "completed", "outstanding"]
         summary, rc, lines, _ = self.run_plan(FakeHarness(states={"sweep-100": states}, failing={"sweep-100"}))
@@ -377,7 +419,10 @@ class OverloadTests(unittest.TestCase):
         self.assertEqual(plan[:-1], old)
         self.assertEqual(plan[-1]["role"], "overload")
         argv = sweep.harness_argv(plan[-1], pathlib.Path("/x/overload"), args(), python="py")
-        flag = lambda key: argv[argv.index(key) + 1]
+
+        def flag(key):
+            return argv[argv.index(key) + 1]
+
         self.assertEqual((flag("--workers"), flag("--tenants"), flag("--ops-per-worker"), flag("--arrival-rate")),
                          ("50", "10", "30", "500.0"))
         self.assertEqual((flag("--write-routing"), flag("--write-queue-capacity"),

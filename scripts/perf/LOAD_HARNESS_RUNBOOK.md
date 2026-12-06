@@ -1,7 +1,7 @@
 # Load-harness driver — runbook
 
 `bench_load_harness.py` drives many concurrent front-end connections across
-many tenant namespaces against one warm daemon, and reports what it observed
+many tenant actors against one warm daemon, and reports what it observed
 across four channels. It does **not** assert pass/fail on the underlying gate
 dimensions — it measures and reports. Read the JSON report yourself.
 
@@ -36,7 +36,7 @@ that config and whose background writes would confound the reduced-scale gauges.
 uv run scripts/perf/bench_load_harness.py --mode real --workers 20 --tenants 4 --ops-per-worker 20
 ```
 
-Full acceptance shape (100 connections × 20 tenant namespaces, the actual
+Full acceptance shape (100 connections × 20 tenant actors, the actual
 gate target). Pass `--packs` explicitly to measure the full 14-pack production
 posture, including `session`, `tool`, `exec`, `git`, `code`, `workspace`, and `blob`, against a real multi-pack
 config:
@@ -111,6 +111,12 @@ torn down on exit unless `--keep` is passed.
 
 ### F7 overload and durable read-back
 
+The four F7 actors (`tenant_0`, `tenant_1`, `tenant_2`, and `tenant_3`) share
+the `local` storage namespace. The front end's `--namespace` selects its
+actor and default read scope. The harness checks attribution using that
+connection's resolved `whoami` actor, and checks read receipts against
+the actor's original inbox fixture IDs.
+
 `f7_sweep.py` adds a scratch overload run when given `--overload-workers`,
 `--overload-rate`, `--overload-ceiling`, `--overload-queue-capacity`, and
 `--overload-admission-deadline-ms`. Use the ceiling measured for the same
@@ -129,7 +135,7 @@ and the exact missing and unverified request IDs. The harness exits nonzero
 if that check is incomplete or finds a missing effect. To validate the
 oracle, repeat with `--readback-negative-control`. The harness confirms one
 acknowledged fixture update, reverts it in the scratch store, and requires
-the report to name exactly that request ID as missing.
+the report to name exactly that request ID with a description mismatch.
 
 ## Reading the report
 
@@ -140,7 +146,9 @@ Top level:
   plumbing itself completed without a worker crashing or hanging past
   `--worker-timeout`. This is **not** a verdict on any of the nine gate
   dimensions.
-- `smoke_errors`: any worker crash/hang or driver-level exception.
+- `smoke_errors`: any worker crash/hang or driver-level exception. A front
+  end that exits before readiness adds the last 4 KiB of its stderr here and
+  to the harness's stderr.
 - `oracle_probe_t0` / `oracle_probe_post_load`: the daemon-frame snapshot
   probe result at the start and end of the run (see below).
 - `dimensions`: one entry per gate dimension, each carrying its own
