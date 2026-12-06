@@ -74,7 +74,26 @@ A refusal rolls back the entire unit, including any earlier note in that unit.
 
 The legacy conditional `try_create_note` primitive retains its existing database
 insert-or-ignore, external-ID deduplication and attachment transaction. It is a
-separate entry and does not acquire this creation guard. Merge behavior is
+separate entry and does not acquire this creation guard.
+
+## Memory merge references
+
+A memory merge validates a newly written non-null `properties.supersedes` after
+property selection and any guarded replacement. The same live-memory and namespace
+rules apply as in update. Validation uses the state the merge would leave behind,
+so a new reference to the merged-away note refuses. A newly copied reference to
+the survivor itself also refuses. A reference already on the survivor and retained
+unchanged keeps its exact value, including a legacy prefix or a reference to the
+merged-away note.
+
+The refusal names the existing carrier UUID and `properties.supersedes`, with no
+stored value or expanded target. Correct or clear the carrier with `update`, then
+retry the same merge. Explicit guarded replacements use update criteria and name
+the survivor on refusal. Their provenance remains explicit even when the supplied
+value equals the loser's stored value.
+
+Dry-run and applying merge use the same admission check before any row, revision,
+edge, index or event write. Existing incident-edge behavior and census output are
 unchanged.
 
 ## Fault-injection arm migration
