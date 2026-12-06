@@ -437,7 +437,9 @@ async fn joint_filing_rows() {
     run_source(
         &[("joint filing", include_str!("fixtures/table-6893.json"))],
         TABLE_ROWS,
-        &["6893-1", "6893-2", "6893-3", "6893-4", "6893-9"],
+        &[
+            "6893-1", "6893-2", "6893-3", "6893-4", "6893-5", "6893-6", "6893-9",
+        ],
     )
     .await;
 }
@@ -559,5 +561,51 @@ async fn invalid_validity_rejects_a_different_observation_sequence() {
         .position(|record| record["key"] == "invalid-item")
         .unwrap();
     records.swap(valid, invalid);
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-6: operation.frontier.groups length")]
+async fn joint_filing_via_rejects_supplier_grouping_for_the_carrier_read() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-6")
+        .unwrap();
+    fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.frontier" && step.args["group_by"] == "via")
+        .unwrap()
+        .args["group_by"] = json!("supplier");
+    setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "6893-5: operation.frontier.steps[1].units[1].basis is missing")]
+async fn joint_filing_inference_rejects_an_outcome_after_the_requested_time() {
+    let mut fixture: Fixture =
+        serde_json::from_str(include_str!("fixtures/table-6893.json")).unwrap();
+    let index = fixture
+        .cases
+        .iter()
+        .position(|case| case.row == "6893-5")
+        .unwrap();
+    fixture.cases[index]
+        .setup
+        .iter_mut()
+        .find(|step| step.verb == "operation.record")
+        .unwrap()
+        .args["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|record| record["key"] == "issue-1")
+        .unwrap()["observed_at"] = json!("2030-01-02T10:00:00Z");
+    fixture.cases[index].setup.last_mut().unwrap().expect = Expect::Ok {
+        ok: json!({"steps":[{}, {"units":[{}, {"basis":"inferred"}]}, {}, {}]}),
+    };
     setup_case(&Store::new(), &fixture, &fixture.cases[index]).await;
 }

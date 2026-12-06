@@ -410,6 +410,14 @@ done before a precondition held, required steps neither recorded nor inferred, a
 unmet when a later step was done. Over a population it returns the departures with counts, largest
 first, and no instance content.
 
+Conformance measures an act at its own time even when its unit was skipped, not activated or not
+bound yet: it reports unmet preconditions and firing hold and require rules without the live
+frontier's asked-unit suppression. An act whose unit was not asked then is not inference evidence
+for earlier steps; inference still traverses a skipped intermediate step. Conformance reports
+every firing hold separately, while the frontier keeps its first-declared blocker (A6.2). These
+are historical departures, not the frontier's answer about the next act owed; an earlier effective
+completion still prevents a later redundant act from being reported as done while held.
+
 `operation.propose(type, change, population?)` builds a kg change set over the working type graph,
 which is made of entities and edges and so is in reach of change sets (fact 3). It compiles the
 changed type without publishing it, replays the current and the changed version over the same
