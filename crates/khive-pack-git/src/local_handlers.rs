@@ -20,6 +20,7 @@ pub(crate) struct Failure {
     pub(crate) reason: &'static str,
     pub(crate) ambiguous: bool,
     pub(crate) detail: Option<String>,
+    pub(crate) remote_refusal: Option<crate::remote_refusal::ReportedRefusal>,
 }
 
 impl Failure {
@@ -28,6 +29,7 @@ impl Failure {
             reason: "invalid_params",
             ambiguous: false,
             detail: Some(detail.into()),
+            remote_refusal: None,
         }
     }
 
@@ -36,6 +38,7 @@ impl Failure {
             reason,
             ambiguous: false,
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -56,6 +59,7 @@ impl From<LocalGitError> for Failure {
             reason: error.code(),
             ambiguous: error.is_ambiguous(),
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -66,6 +70,7 @@ impl From<RuntimeError> for Failure {
             reason: "receipt_storage",
             ambiguous: true,
             detail: None,
+            remote_refusal: None,
         }
     }
 }
@@ -120,6 +125,7 @@ fn path_refusal(reason: &'static str, detail: String) -> Failure {
         reason,
         ambiguous: false,
         detail: Some(detail),
+        remote_refusal: None,
     }
 }
 
@@ -640,7 +646,7 @@ impl GitPack {
             Err(_) => {
                 return self
                     .finish_local(token, receipt, Err(Failure::refused("git_failed")))
-                    .await
+                    .await;
             }
         };
         let _guard = lock.lock().await;
@@ -1114,7 +1120,6 @@ impl GitPack {
         mut receipt: Receipt,
         outcome: Result<Value, Failure>,
     ) -> Result<Value, RuntimeError> {
-        let mut detail = None;
         let outcome = match outcome {
             Ok(mut result) => {
                 result["receipt_id"] = json!(receipt.id);
@@ -1124,14 +1129,25 @@ impl GitPack {
                 Ok(result)
             }
             Err(failure) => {
-                detail = failure.detail;
+                if let (false, "remote_refused", Some(refusal)) =
+                    (failure.ambiguous, failure.reason, &failure.remote_refusal)
+                {
+                    receipt.result["remote_refusal"] = json!({
+                        "status": refusal.evidence.status(),
+                        "message": refusal.evidence.message(),
+                        "message_cut": refusal.evidence.message_cut(),
+                    });
+                    if let Some(step) = refusal.step {
+                        receipt.result["remote_refusal"]["step"] = json!(step.as_str());
+                    }
+                }
                 receipt.disposition = if failure.ambiguous {
                     Disposition::Unknown
                 } else {
                     Disposition::NotCommitted
                 };
                 receipt.reason = Some(failure.reason.into());
-                Err(())
+                Err(failure)
             }
         };
         receipt.finished_at = Some(khive_storage::now_micros());
@@ -1200,13 +1216,21 @@ impl GitPack {
                 receipt.id
             )));
         }
-        outcome.map_err(|()| {
+        outcome.map_err(|failure| {
             let mut error = wire_error(&receipt);
-            if let (RuntimeError::InvalidInput(message), Some(detail)) = (&mut error, detail) {
+            if let (RuntimeError::InvalidInput(message), Some(detail)) =
+                (&mut error, failure.detail)
+            {
                 message.push_str(": ");
                 message.push_str(&detail);
             }
-            error
+            // An explicit API refusal proves that the requested remote effect did not commit.
+            if receipt.disposition == Disposition::NotCommitted && failure.remote_refusal.is_some()
+            {
+                error.before_requested_write()
+            } else {
+                error
+            }
         })
     }
 
