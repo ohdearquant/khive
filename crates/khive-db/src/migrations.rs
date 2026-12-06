@@ -2502,6 +2502,10 @@ fn finalize_attachment_cutover_for_test(conn: &mut Connection) -> Result<(), Sql
 mod entity_version_measurement;
 
 #[cfg(test)]
+#[path = "graph_index_migration_measurement.rs"]
+mod graph_index_measurement;
+
+#[cfg(test)]
 #[path = "migrations_tests.rs"]
 mod tests;
 
