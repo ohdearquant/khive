@@ -977,7 +977,7 @@ Property-only and tag-only patches skip reindexing but advance the entity versio
 
 ### Clarification of rule 8: current maintenance authority (#4755)
 
-**Status**: Proposed 2026-12-06. It clarifies rule 8 only and does not change the status of this amendment or of any other rule.
+**Status**: Accepted 2026-12-06 (#7470). It clarifies rule 8 only and does not change the status of this amendment or of any other rule.
 
 1. **One seam.** Recovery uses one maintenance-authority seam that answers allow or refuse for the resolved domain store's identity and the live entity's namespace at the time of use. Recovery holds the seam, never a principal, token or saved identity.
 2. **Host-installed binding.** The first implementation is a binding the host installs explicitly at composition, naming a dedicated maintenance principal and the domain store's identity (an identity, not a path). Each check goes through the installed Gate with that principal and the live entity's namespace. The ambient daemon identity and any creator or caller identity recorded on the entity, its event or its pending record never satisfy it.
