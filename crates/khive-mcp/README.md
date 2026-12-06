@@ -20,7 +20,9 @@ lifetime.
   plus captured serving policy (packs, db target, embedders, fresh-tail policy,
   backend routing, outbound policy) so a thin client only forwards to a warm daemon
   (ADR-049) when the fingerprints match;
-  otherwise it falls back to local dispatch
+  otherwise it falls back to local dispatch when non-strict. In strict mode, a
+  confirmed pack mismatch refuses Unix stdio startup before MCP initialization
+  and tools discovery, with the daemon configuration remedy
 - **Result sinking** — `RequestParams::save_to` writes results as JSONL and returns a
   manifest (`path`, `rows`, `per_column_null_counts`, `schema_fingerprint`, `checksum`,
   `summary`, optional `failures`) instead of inlining a large result set

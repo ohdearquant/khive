@@ -41,6 +41,13 @@ pub(crate) static SEARCH_PARAMS: &[ParamDef] = &[
         resolution_mode: IdResolutionMode::NotApplicable,
     },
     ParamDef {
+        name: "rerank",
+        param_type: "boolean",
+        required: false,
+        description: "Opt in to cosine reranking of entity candidates in the configured default embedding engine before the rank floor and limit (default false). Requires a nonempty query and an available engine; note search refuses true. Missing vectors retain incoming scores. Explicit time ordering still takes precedence. The candidate window is bounded at min(limit × 50, 500).",
+        resolution_mode: IdResolutionMode::NotApplicable,
+    },
+    ParamDef {
         name: "text_mode",
         param_type: "string",
         required: false,
