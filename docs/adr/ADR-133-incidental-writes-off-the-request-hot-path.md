@@ -1403,9 +1403,10 @@ first and only domain write. The handler maps its typed storage failure through
 therefore reports `domain_disposition: "not_committed"` and retains its typed
 writer-admission diagnostics. An unknown settlement remains unknown.
 
-- `comm.send` to an actor, without attachments or node transport. The outbound and
-  inbound records enter one atomic request after recipient resolution and thread
-  lookup. Acceptance A13-1 compares the exact recorded writer-queue refusal.
+- `comm.send` from an actor (`from_actor` set) to a local actor recipient, without
+  attachments or node transport. The outbound and inbound records enter one atomic
+  request after recipient resolution and thread lookup. Acceptance A13-1 compares
+  the exact recorded writer-queue refusal.
 - `stream.append` for a hook-free `observation` with embedding disabled or omitted
   and no embedding model. The note and stream ledger enter one prepared writer
   transaction. Acceptance A13-2 checks refusal before writer admission and one
@@ -1419,6 +1420,12 @@ The message writer's refusal remains `unknown` for `comm.send` with attachments
 or a node recipient. Attachment preparation validates existing blob references
 before the message transaction. Node sealing or recovery can also precede that
 transaction. A later queue refusal on these paths reports `retryable: false`.
+This narrows the `writer_queue_saturated` retry promise in
+[ADR-131, Bounded admission deadline, with one deadline authority and a deterministic saturation hint](ADR-131-batch-write-admission-control.md#2-bounded-admission-deadline-with-one-deadline-authority-and-a-deterministic-saturation-hint)
+on those two paths, where the refusal does not establish that the writer request
+is the dispatch's first domain write. A later amendment will specify the general
+retry rule and update ADR-131's wording.
+
 Other fixture routes retain their existing settlement. A legacy entity `create`
 and unkeyed `memory.remember` can write indexes in a later request. An entity
 `update` can write its event or pending index publication after the row transaction.
