@@ -7,76 +7,269 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [0.27.0] - 2026-12-06
 
-- `git.log` returns ordered parent ids and optional complete commit bodies, preserving Unicode,
-  newlines and NUL characters and marking replies with bodies as untrusted. `git.is_ancestor`
-  compares two resolved commits under the repository
-  read allowlist and its own policy, with explicit refusals for missing objects and process failures
-  (#7005).
-- `git.diff(inline=true)` adds a cleaned diff preview of at most 16 KiB, with complete byte
-  counts and alteration/truncation flags, beside its unchanged full diff blob (#7004).
-- Git can open an issue with verified identity, an exact response check and a durable receipt, without retrying an uncertain result (#7060).
-- The audit row of a successful `update` carries `resource.record = {kind, text_bytes}`: the kind of the record updated and the UTF-8 byte length of its name, content and description after the update. It carries no id and no text, sits beside `resource.units` rather than inside it, and leaves the response's `usage` unchanged. A failed or refused update's row has no `resource.record`.
-- `forms.add_item` keeps the complete validated field proposal as passive `proposed_field`
-  evidence in its reply, item views and exports. Explicit binding/splitting preserves the original
-  proposal, and replay validates it atomically without changing the Forms v1 export format.
-- Forms rule conclusions accept an item selector with `label` and `order`, resolving repeated
-  labels to exactly one printed item in the rule's own form revision. Existing unambiguous
-  string labels and export/replay identities remain compatible; malformed, ambiguous or missing
-  targets refuse the whole load. Object selectors refuse fractional orders while item loading
-  keeps accepting them; exact textual item-key matching is unchanged (#7239).
-- Forms accepts explicit `necessity:"not_stated"` on asking and requiring lines, preserving
-  existing omission/null defaults. Such lines create no necessity-derived missing requirement;
-  the Operation frontier counts unmet requiring lines under `no_necessity`. Exports with this
-  semantic extension use `khive.forms/2`, and replay refuses a version-1 payload carrying it
-  (#7239).
-- Forms rules accept subject-scoped premises and bounded positive alternatives through
-  `when: {any: [{all: [...]}]}`. Scope stays within the rule's own form revision, unresolved
-  vocabulary keeps the entire rule unchecked, and export/replay preserves grouping and scope
-  using `khive.forms/2` (#7239). Existing unscoped conjunctions and answer placement keep
-  their behavior. Every binary serving that store must be upgraded before the first rule using
-  these features is loaded.
-- Forms rules can retain learned provenance and bounded evidence without acquiring printed-rule
-  authority. `forms.check` lists them in `learned_rules` with `checked:false`; they never gate
-  lines or change consistency. Learned identities and evidence survive `khive.forms/2` replay,
-  and a version-1 marker cannot bypass the semantic guard (#7239).
+### Upgrade notes
 
-### Changed
+- **Upgrade every binary that serves a store before loading the new Forms rule features.** Lines
+  with `necessity:"not_stated"`, subject-scoped or grouped premises and learned rules are exported
+  as `khive.forms/2`, and replay refuses a version-1 document that carries them. An older reader
+  evaluates a grouped rule as one conjunction (#7302).
+- **The first start after the upgrade runs migrations 071 and 072.** Migration 071 adds an
+  ordering index for pending entity index work (#7477). Migration 072 installs the three partial
+  indexes the memory supersede census reads through; on a large store that first start takes
+  longer while it builds them (#7481).
+- **Graph reads follow the caller's read scope.** `neighbors` and `traverse` omit records outside
+  it, and `get` on an edge lists only the annotating notes the caller can read. A caller that saw
+  such records before now gets shorter results (#7301).
+- **Some writes that succeeded before are now refused:**
+  - `operation.open` and `operation.import_records`, with or without a type, in a namespace that
+    publishes any operation definition, with `instance_in_type_namespace` (#7301, #7322);
+  - `operation.define` with a goal or word list over 1,024 entries or 262,144 bytes of compact JSON
+    (#7334);
+  - a task write whose `context_entity_id` names nothing or an entity outside the caller's readable
+    namespaces, both with `context_entity_id <id> is not a readable entity` (#7425, #7427, #7429);
+  - creating or merging a memory whose `properties.supersedes` names a missing or unreadable memory
+    (#7501);
+  - `text_export` with a `repo:` path that is absolute or climbs out of the repository (#7301).
+- **A strict daemon refuses to start beside a running daemon with different packs.** Strict Unix
+  stdio startup stops when a bounded probe confirms another pack fingerprint, and names the
+  mismatch with the restart remedy (#7393).
+- **`[embed].auto_embed` is honoured at MCP host startup and by `kkernel`.** Check the setting if a
+  host relies on embedding at create (#7384, #7386).
+- **Rust crates:** `khive-runtime` no longer exports the partially screened neighbour window or its
+  raw-window method; the `Vec`-returning neighbour reads are unchanged (#7359). The storage trait
+  gains a deadline-bounded database copy method whose default reports it unsupported, so existing
+  implementations still compile (#7421).
 
-- Operation frontier places and partial places use only each form's current revision, selected
-  by stored creation time with revision-string tie-breaking. Removing a stating line can remove
-  its place without falling back to older revisions. `form_revisions` includes a current revision
-  consulted even when it dropped the line; `as_of` and `basis` still select operation history,
-  not historical Forms revisions. Explicit historical form reads remain available.
+### Git
 
-### Fixed
+- **`git.log` returns parents and bodies, and `git.is_ancestor` compares two commits.** Parent ids
+  come in order and complete commit bodies are optional, preserving Unicode, newlines and NUL
+  characters; a reply with bodies is marked untrusted. `git.is_ancestor` runs under the repository
+  read allowlist and its own policy, with explicit refusals for missing objects and process
+  failures (#7324).
+- **`git.diff(inline=true)` adds a cleaned preview** of at most 16 KiB, with complete byte counts
+  and alteration and truncation flags, beside the unchanged full diff blob (#7319).
+- **`git.issue_open` opens an issue** with verified identity, an exact response check and a durable
+  receipt, and never retries an uncertain result (#7323).
+- **Checkout and commit replies name the root tree.** `git.checkout` and `git.commit` return the
+  root Git tree id of the commit they name, reused receipts included. A failed `git.fetch` names its
+  transport class and, when one was observed, the HTTP status, without native error text (#7339).
+- **A successful commit keeps its result when the read after it fails.** A paths-form `git.commit`
+  whose metadata read fails names the branch when the commit id is unavailable, keeps a verified
+  sha when the tree read fails, and gives a reason for each missing field (#7405).
+- **Platform refusals keep their status and message.** A refused platform API call carries its HTTP
+  status and a cleaned platform message in the reply and the receipt. Pull request open, review
+  and merge refusals also name the call that was refused, as `step=<name>` in the reply and
+  `remote_refusal.step` in the receipt (#7440).
+- **Public write screening rules can be configured.** The host-selected Git write configuration
+  accepts `[git_write] public_write_rules`: bounded literal rules with an `id`, the `fields`
+  screened (`title`, `body`), a `contains` literal and an optional `ascii_case_insensitive`. The
+  Runtime validates them before opening storage, embedded callers included. A configuration found
+  by discovery cannot supply them, diagnostics never print a rule value, and an absent or empty
+  list keeps the existing Git policy identity. The rules are accepted and validated; no Git write
+  is screened by them yet (#7495).
 
-- `forms.check` validates grouped premises only for the requested form revisions. A malformed
-  rule or deleted premise target belonging to another form no longer refuses an unrelated check;
-  selecting the affected form still refuses.
-- `operation.open` with no type, and `operation.import_records` of an operation with no type, are
-  refused with `instance_in_type_namespace` and write nothing when the namespace written publishes
-  any operation definition, as a typed open and a typed import already were in the namespace holding
-  their type. Before, an operation with no type could be opened or imported there. The
-  `operation.export_records` description now states the rule the refusal enforces.
-- `operation.open` and `operation.import_records` of a typed operation are refused with
-  `instance_in_type_namespace` and write nothing when the namespace written publishes any
-  operation definition, as an operation with no type already was. Before, a namespace that
-  published one type could open or import an operation of a type published in another namespace
-  (#7289).
-- Forms writes (`forms.load`, `forms.add_item`, `forms.same`, `forms.split`, `forms.replay`)
-  decide what is already there from the namespace they write. A request that also reads another
-  namespace holding the same form revision now loads the form into its own namespace, where it
-  failed in storage before (`entity-key-add-live affected 0 row(s)`). Forms reads still see every
-  namespace the request reads.
-- `forms.same` with `new_field` now logs its decision on the new field, as its description says
-  and as binding to an existing field already did. Before, it wrote no decision note, so the
-  export's `log` had no entry for it.
-- A registered project is served even when its store cannot be given its own `project` entity at
-  boot; the failure is logged. Two live `project` entities whose names match the project's,
-  ignoring case, are now seen and refused with both ids and names. Before, the lookup saw one of
-  them and used it silently (#7309).
+### Memory
+
+- **`memory.supersede_census(cursor?)` reports supersedes that cross namespaces.** A read-only
+  verb that pages through stored supersedes and reports those whose local memory target sits in a
+  namespace other than the carrier's or the edge's own and other than `local`. Each page charges at
+  most 1,000 rows or probes and returns `findings` (`property`, `edge`, `remote_target`,
+  `local_dangling`), `examined`, `next_cursor` and `notice`; pass `next_cursor` back until it is
+  null. A namespace the caller cannot read is reported as `unreadable`, and the cursor is bound to
+  the issuing process, backend, caller and read scope. The verb writes nothing (#7492, #7481,
+  #7484).
+- **Supersede references are checked on create and merge.** Creating a memory with a non-null
+  `properties.supersedes` checks the target as `update` does: a complete UUID naming a live memory
+  in the carrier's namespace, shared `local`, or a namespace the caller owns, checked in the same
+  transaction as the write; a refusal rolls back the whole unit. A memory merge applies the same
+  check to a newly written reference against the state the merge leaves, refuses a newly copied
+  self-reference, keeps a reference the survivor already held, and names the carrier and field on
+  refusal before any write. The legacy `try_create_note` primitive is unchanged (#7501).
+- **`memory.recall` takes `exclude_ids`** to fetch the next eligible memories. Exclusions are
+  removed before ranking and the reply refills within the existing candidate and round limits; an
+  invalid UUID is refused before retrieval (#7399).
+- **`memory.remember` reports its annotation edge across namespaces.** When the source is held in
+  another namespace the reply still lists the note's own `annotates` edge, and a replay reports the
+  same edge (#7301).
+- **Superseding a memory the caller cannot read** gets the same refusal as a missing target
+  (#7342).
+- **A memory batch screens its targets before reporting on them.** A target outside the caller's
+  write, shared and owned scopes gets the same row refusal as an absent id, in preview and in
+  execution, before its kind or namespace is reported; readable targets keep their diagnostics
+  (#7403).
+- **`khive-runtime` adds a bounded, resumable walk over stored memory supersede edges.** Its
+  continuation is an authenticated, process-local cursor, now shared with the neighbour reader,
+  whose behaviour is unchanged (#7484).
+
+### Search and graph reads
+
+- **Neighbour reads are screened before they are returned.** Neighbours of an already resolved
+  origin are screened without resolving it again, reads go through the screened registry window,
+  a read that reaches a screened scan cap continues where it stopped, and the continuation is
+  sealed by the runtime (#7348, #7353, #7369, #7373).
+- **Entity search can rerank fused candidates by cosine.** Opt in with `rerank: true`; omission and
+  `false` keep the existing ranking. It works in the pack and across coordinated backends that
+  share one embedding space (#7395, #7397).
+- **Knowledge search can run opt-in query expansion** through the Runtime's `query_expansion`
+  policy and a registered generator, under fixed call, row, embedding and time limits. It needs the
+  rerank option and an embedding model, and any refusal returns the saved original reply unchanged.
+  The effective policy is part of the MCP configuration fingerprint (#7473, #7474, #7475).
+- **Isolated backends and project installs share embedding models already loaded** with a matching
+  configuration, while each backend keeps its own vector stores (#7378, #7380).
+
+### Forms
+
+- **`necessity:"not_stated"`** may be stated on asking and requiring lines; omission and null keep
+  their defaults. Such a line creates no necessity-derived missing requirement, and the Operation
+  frontier counts unmet requiring lines under `no_necessity` (#7302).
+- **Rules accept subject-scoped premises and bounded alternatives** through
+  `when: {any: [{all: [...]}]}`: 1 to 16 alternatives and at most 128 leaves. Scope stays inside
+  the rule's own form revision, and an unresolved leaf keeps the whole rule unchecked. Existing
+  unscoped conjunctions and answer placement keep their behaviour (#7302).
+- **Learned rules** keep their provenance and 1 to 16 evidence references without gaining
+  printed-rule authority: `forms.check` lists them in `learned_rules` with `checked:false`, and they
+  gate no line and do not change consistency (#7302).
+- **Rule conclusions can name an item by `{"label", "order"}`** when a label repeats on the form.
+  The selector resolves only among the items of the rule's own form revision and refuses a
+  fractional order; unambiguous string labels and export and replay identities are unchanged
+  (#7301).
+- **`forms.add_item` keeps the complete validated field proposal** as `proposed_field` evidence in
+  its reply, item views and exports. Binding or splitting keeps the original proposal, and the
+  Forms v1 export format is unchanged (#7301).
+- **`forms.check` validates grouped rules only on the requested forms.** A malformed rule or a
+  deleted premise target on another form no longer refuses an unrelated check; selecting that form
+  still refuses (#7302).
+- **Forms writes decide what is already there from the namespace they write.** `forms.load`,
+  `forms.add_item`, `forms.same`, `forms.split` and `forms.replay` in a request that also reads
+  another namespace holding the same form revision now load the form into their own namespace,
+  where they failed in storage before (#7301).
+- **`forms.same` with `new_field` logs its decision** on the new field, as binding to an existing
+  field already did (#7301).
+- **A printed rule stores no origin property** (#7318).
+- **`forms.subjects` help and README** state the revision it reads by default (#7340).
+
+### Operations
+
+- **Frontier places use only each form's current revision,** selected by stored creation time
+  with the revision string as tie-break. Removing a stating line can remove its place without
+  falling back to older revisions; `form_revisions` still lists a current revision that dropped the
+  line, and `as_of` and `basis` still select operation history (#7301).
+- **Typed and untyped operations follow one namespace rule;** see the upgrade notes. The
+  `operation.export_records` description states the rule (#7301, #7322).
+- **Record exports are bounded and imports validated.** Export bounds its namespace and type
+  selections; import checks conflicts before writing any row, refuses an existing operation outside
+  the caller's read scope as export does, and checks the keys of each record payload (#7350).
+- **Recording several acts in one call** builds one placement read instead of replaying history
+  per act (#7341).
+- **Operation help says how the current form revision is chosen.** `operation.frontier`,
+  `operation.resolve` and `operation.decide` read the revision with the greatest stored creation
+  time, with ties broken by the greater revision string in byte order (#7333).
+
+### Projects
+
+- **The projects pack.** A new `khive-pack-projects` crate with two read verbs, `projects.list` and
+  `projects.describe`. The server records the projects it serves once at boot, and a project anchor
+  that was deleted stays deleted (#7301).
+- **A registered project is served even when its store cannot be given its own `project` entity**
+  at boot; the failure is logged. Two live `project` entities whose names match the project's,
+  ignoring case, are refused with both ids and names, where one was used silently before (#7317).
+
+### Server, configuration and CLI
+
+- **Workspace mirror.** A persistent daemon can mirror a project directory into Workspace
+  documents. Set `KHIVE_MIRROR_WORKSPACE_ROOT` (an absolute directory) and
+  `KHIVE_MIRROR_WORKSPACE_NAMESPACE` (a namespace the daemon's actor can write);
+  `KHIVE_MIRROR_WORKSPACE_POLL_SECS` sets the scan interval, two seconds by default. The daemon
+  starts the mirror after it binds and stops it on shutdown once admitted work settles. A file that
+  cannot be read keeps its cursor and is retried on the next scan without holding back the others.
+  An incomplete or invalid setting turns the mirror off with a log entry and the daemon keeps
+  serving; read-only and demand daemons leave it off (#7469, #7471).
+- **Configuration origin survives a launch.** `kkernel exec`, `kkernel kg apply` and a daemon
+  launched on demand keep whether their configuration file was chosen by the host or found by
+  discovery; a launched daemon receives `--config-discovered` for a discovered file, so it cannot
+  supply public write screening rules across the launch. The startup disclosure and the refusal
+  text report how many screening rules are in force, never a rule value (#7497, #7498).
+- **Writer queue refusals report `not_committed` where nothing was written.** At boundaries where
+  the refused write is the request's only domain write, the reply says `not_committed` instead of
+  `unknown`: `comm.send` from an actor to a local actor with no attachments (#7451), and
+  `stream.append` and atomic `stream.batch` of hook-free observations without embedding (#7450).
+  The runtime carries the refusal's typed cause without allowing the whole operation to be replayed
+  (#7449).
+- **`kkernel db check` reports every selected backend,** including live WAL databases and backends
+  that need recovery. A refused backend gets a row with its reason and does not hide a readable one
+  (#7343, #7354).
+- **`brain.event_counts` can group failed audits by verb and error class** with
+  `group_by=["verb","error_class"]` (#7364, #7368).
+- **Audit rows say more.** The row of a successful `update` carries `resource.record` with the kind
+  of the record updated, the UTF-8 byte length of its name, content and description, and
+  `properties_bytes`; it carries no id and no text, and a failed or refused update's row has none
+  (#7301, #7491). Audits name typed handler policy refusals (#7388).
+- **Writer attempt logs can time capacity waits.** With attempt logging on, writer attempt and queue
+  saturation rows carry the wait for channel capacity, and saturation rows carry the caller's
+  request id (#7426).
+- **Storage failures stay out of replies.** Atomic storage details stay in kernel diagnostics while
+  fixed GTD cycle refusals stay available to core-only atomic callers (#7377, #7417); a direct
+  atomic rollback logs its storage cause with the reply still redacted (#7382); entity restore logs
+  a storage failure once, as a rolled-back unit (#7482).
+- **Agent replies keep declared structural root arrays,** including declared empty ones (#7360,
+  #7362, #7363).
+- **The read-only `kkernel exec` path boxes its continuation,** so it runs on a smaller thread
+  stack (#7509).
+
+### Storage and durability
+
+- **SQLite gains a deadline-bounded database copy** that returns the completed destination and its
+  byte size (#7421, #7422).
+- **Note-store initialization is asynchronous and bounded.** Concurrent callers share it and a
+  bounded retry, and retryable failures do not use up its attempts (#7344, #7355).
+- **Pending entity index work is recovered through bounded, guarded reads** (#7477, #7478).
+- **Vector provenance is read in batches** on one SQLite reader, and reindex uses the batch read
+  when it skips current vectors (#7418, #7419, #7420).
+- **An interrupted SQLite read can stay joined** until its blocking worker has settled, as an
+  opt-in scope (#7472).
+- **A pack table rebuild verifies its rows** by a streamed count and digest (#7346).
+- **Directory walks open ancestors as search-only handles,** so a store below a directory the
+  process can traverse but not list opens and reloads (#7345, #7352).
+- **The writer timeout sink warns with its drop counts** when it cannot append its final summary
+  at close (#7335).
+- **The dedicated checkpoint connection verifies its WAL settings** (#7461).
+
+### Comm, schedule and tasks
+
+- **Held outbound email is reported.** Held rows keep their hold, `comm.health` shows both hold
+  counts, and supervised scans carry them into the channel heartbeat (#7385, #7389, #7390).
+- **A quarantined message reports accurately whether its original was retained** (#7376).
+- **Concurrent first sends to one Telegram topic** share its creation instead of creating two
+  topics (#7415).
+- **`stream.append` and `stream.batch` appends run the note kind's preparation hook** before writer
+  admission in both execution modes, so a batch append stores what a single append stores (#7510).
+- **Scheduled-event claim, replay, recovery and finalization live in the Schedule pack.** An
+  embedding host can drain its schedule store through the registry it already uses; the MCP server
+  keeps its tick loop and replays through the same drain (#7401, #7402).
+
+### Documentation
+
+- **Design records:** ADR-222 `steps[].units`, Amendments 17, 18, 20 and 21, A21.2 on what a
+  contract part covers, and acceptance fixtures that carry their own Forms documents (#7300, #7304,
+  #7326, #7327, #7328, #7396, #7301); ADR-222 Amendment 15 accepted, with A15.11 reading places
+  from the current form revision (#7295, #7297); ADR-223 Amendment 2, A2.1 to A2.7 accepted
+  (#7293); ADR-182 Amendments 26, 30 and 31 accepted, Amendments 32 to 40 for the next Git verbs,
+  and Amendment 41 on screening text before public Git writes (#7301, #7315, #7490); ADR-103
+  Amendment 8 (#7489); ADR-021 Delta 4, memory reference validation during note merges and remote
+  and dangling edge findings (#7499, #7506); ADR-133 Amendment 13 (#7451); ADR-019 Amendment 12
+  accepted (#7479); ADR-014 Amendment 7 rule 8 clarified, so index recovery checks one
+  host-installed maintenance authority with no default allow (#7470); ADR-007, namespace bindings
+  at the enrollment gate and the default namespace as gate context (#7301).
+- **Proposed design records:** ADR-008 Amendment 5, ordering variable-length GQL results by
+  `_depth` and `_total_weight`; ADR-180 Amendments 4 and 15; and the retention class of tool
+  registration correction events in ADR-168 (#7361, #7365, #7366, #7367).
+- **Pack READMEs:** the Runtime README says the kg pack's `neighbors` now returns encrypted scan
+  continuations (#7443), and the comm README says actor-addressed copies land in the request's
+  write namespace, `local` unless `namespace=` is passed (#7444).
+- **The documented SPARQL example runs** (#7338).
 
 ## [0.26.0] - 2026-12-04
 
