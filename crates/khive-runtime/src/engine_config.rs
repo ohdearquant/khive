@@ -1062,8 +1062,13 @@ impl GitWriteSectionConfig {
         self.program.as_deref().unwrap_or_else(|| Path::new("git"))
     }
 
+    /// Validate only the public text policy, without filesystem or credential work.
+    pub fn validate_public_write_rules(&self) -> Result<(), ConfigError> {
+        git_public_write::validate(&self.public_write_rules)
+    }
+
     pub fn validate_dev_loop(&self) -> Result<(), ConfigError> {
-        git_public_write::validate(&self.public_write_rules)?;
+        self.validate_public_write_rules()?;
         let invalid = |key: &str, reason: &str| ConfigError::InvalidGitWriteConfig {
             key: key.to_string(),
             reason: reason.to_string(),
