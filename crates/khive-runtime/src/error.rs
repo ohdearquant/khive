@@ -9,6 +9,17 @@ use uuid::Uuid;
 /// Convenience alias for `Result<T, RuntimeError>`.
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
 
+/// What the handler knows about writes before the failed storage call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedWritePhase {
+    /// The handler has no additional proof about the requested write.
+    Unproven,
+    /// The failed call was the operation's only possible domain write.
+    SoleAtomicWrite,
+    /// An earlier step may already have written, so a later refusal cannot authorize replay.
+    AfterPossibleWrite,
+}
+
 /// What this dispatch boundary can establish about its own domain operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1161,6 +1172,23 @@ impl RuntimeError {
     pub fn after_possible_domain_write(self) -> Self {
         Self::AfterPossibleDomainWrite {
             source: Box::new(self),
+        }
+    }
+
+    /// Project a bare storage refusal using the handler's proof about prior writes.
+    ///
+    /// Existing runtime error contexts already carry their own proof and pass through.
+    pub fn with_requested_write_phase(self, phase: RequestedWritePhase) -> Self {
+        match (phase, self) {
+            (RequestedWritePhase::SoleAtomicWrite, Self::Storage(error)) => {
+                Self::atomic_write_failure(error)
+            }
+            (RequestedWritePhase::AfterPossibleWrite, error @ Self::Storage(_))
+                if error.retryable_failure_context().is_some() =>
+            {
+                error.after_possible_domain_write()
+            }
+            (_, error) => error,
         }
     }
 
