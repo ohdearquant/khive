@@ -67,6 +67,9 @@ impl Fixture {
     async fn properties(&self, id: Uuid, value: Option<Value>) {
         self.rt
             .sql()
+            .writer()
+            .await
+            .unwrap()
             .execute(SqlStatement::new(
                 "UPDATE notes SET properties=?1 WHERE id=?2",
                 vec![
@@ -161,6 +164,9 @@ impl Fixture {
             let rows = self
                 .rt
                 .sql()
+                .reader()
+                .await
+                .unwrap()
                 .query_all(SqlStatement::new(
                     format!("SELECT rowid,* FROM {table} ORDER BY rowid"),
                     vec![],
@@ -236,6 +242,9 @@ async fn copied_invalid_references_refuse_without_any_merge_effect() {
     let live = f.note("carrier", "memory", None).await;
     let deleted = f.note("carrier", "memory", None).await;
     f.rt.sql()
+        .writer()
+        .await
+        .unwrap()
         .execute(SqlStatement::new(
             "UPDATE notes SET deleted_at=1 WHERE id=?1",
             vec![SqlValue::Text(deleted.id.to_string())],

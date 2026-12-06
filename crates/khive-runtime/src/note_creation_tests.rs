@@ -24,6 +24,9 @@ async fn snapshot(rt: &KhiveRuntime) -> Vec<Value> {
     ] {
         let rows = rt
             .sql()
+            .reader()
+            .await
+            .unwrap()
             .query_all(SqlStatement::new(
                 format!("SELECT * FROM {table} ORDER BY rowid"),
                 vec![],
@@ -82,6 +85,9 @@ async fn memory_creation_refuses_invalid_targets_without_changing_store() {
     let wrong_kind = seed(&rt, "local", "observation").await;
     let tombstone = seed(&rt, "local", "memory").await;
     rt.sql()
+        .writer()
+        .await
+        .unwrap()
         .execute(SqlStatement::new(
             "UPDATE notes SET deleted_at=1 WHERE id=?1",
             vec![SqlValue::Text(tombstone.id.to_string())],
@@ -156,6 +162,9 @@ async fn memory_creation_uses_carrier_shared_and_owned_scope() {
         assert_eq!(stored.properties.unwrap()["supersedes"], json!(target.id));
         let sequence = rt
             .sql()
+            .reader()
+            .await
+            .unwrap()
             .query_scalar(SqlStatement::new(
                 "SELECT count(*) FROM notes_seq WHERE note_id=?1",
                 vec![SqlValue::Text(note.id.to_string())],
@@ -241,6 +250,9 @@ async fn prepared_creation_checks_current_target_and_rolls_back_earlier_sibling(
     .await
     .unwrap();
     rt.sql()
+        .writer()
+        .await
+        .unwrap()
         .execute(SqlStatement::new(
             "UPDATE notes SET deleted_at=1 WHERE id=?1",
             vec![SqlValue::Text(target.id.to_string())],
@@ -331,6 +343,9 @@ async fn keyed_creation_classifies_new_holder_before_creation_only_target() {
         holder.key = Some(key.into());
         store.upsert_note(holder.clone()).await.unwrap();
         rt.sql()
+            .writer()
+            .await
+            .unwrap()
             .execute(SqlStatement::new(
                 "UPDATE notes SET deleted_at=1 WHERE id=?1",
                 vec![SqlValue::Text(target.id.to_string())],
