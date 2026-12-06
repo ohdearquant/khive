@@ -4,8 +4,8 @@
 
 use crate::receipts::{self, Disposition, Receipt};
 use crate::remote_transport::{
-    ApiRequest, Download, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest,
-    RemoteError, RemoteTransport,
+    ApiFailure, ApiRefusal, ApiRequest, Download, FetchRequest, Fetched, PushFailure, PushRefusal,
+    PushRequest, RemoteError, RemoteTransport,
 };
 use crate::GitPack;
 use async_trait::async_trait;
@@ -103,6 +103,7 @@ struct State {
     merge_race: Option<String>,
     lost_ack: bool,
     api_failure: bool,
+    reported_failures: BTreeMap<(&'static str, String), ApiFailure>,
     rate_limited: Option<u64>,
     malformed_merge_reply: bool,
     patch_reply: Option<Value>,
@@ -171,6 +172,13 @@ impl Recording {
     fn writes(&self) -> usize {
         self.state.lock().unwrap().writes
     }
+    fn take_reported_failure(&self, method: &'static str, path: &str) -> Option<ApiFailure> {
+        self.state
+            .lock()
+            .unwrap()
+            .reported_failures
+            .remove(&(method, path.to_owned()))
+    }
 }
 #[async_trait]
 impl RemoteTransport for Recording {
@@ -202,6 +210,28 @@ impl RemoteTransport for Recording {
             return Err(RemoteError::Unavailable);
         }
         Ok(json!({"login":Self::login(token)}))
+    }
+    async fn viewer_reported(&self, token: &str) -> Result<Value, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure("GRAPHQL", "viewer") {
+            return Err(failure);
+        }
+        self.viewer(token).await.map_err(ApiFailure::Remote)
+    }
+    async fn review_decision_reported(
+        &self,
+        token: &str,
+        slug: &str,
+        number: u64,
+    ) -> Result<Value, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure(
+            "GRAPHQL",
+            &format!("repos/{slug}/pulls/{number}/review-decision"),
+        ) {
+            return Err(failure);
+        }
+        self.review_decision(token, slug, number)
+            .await
+            .map_err(ApiFailure::Remote)
     }
     async fn remote_ref(
         &self,
@@ -587,6 +617,25 @@ impl RemoteTransport for Recording {
         }
         s.prs.get(&n).cloned().ok_or(RemoteError::Refused)
     }
+    async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure(request.method, &request.path) {
+            return Err(failure);
+        }
+        self.api(token, request).await.map_err(ApiFailure::Remote)
+    }
+    async fn download_reported(
+        &self,
+        token: &str,
+        path: String,
+        limit: u64,
+    ) -> Result<Download, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure("DOWNLOAD", &path) {
+            return Err(failure);
+        }
+        self.download(token, path, limit)
+            .await
+            .map_err(ApiFailure::Remote)
+    }
     async fn download(
         &self,
         token: &str,
@@ -801,6 +850,7 @@ impl Fixture {
                 merge_race: None,
                 lost_ack: false,
                 api_failure: false,
+                reported_failures: BTreeMap::new(),
                 rate_limited: None,
                 malformed_merge_reply: false,
                 patch_reply: None,
@@ -1004,3 +1054,7 @@ include!("remote_tests/identity_proof_tests.rs");
 include!("remote_tests/branch_delete_tests.rs");
 
 include!("remote_tests/issue_open_tests.rs");
+
+include!("remote_tests/api_refusal_tests.rs");
+
+include!("remote_tests/api_refusal_step_tests.rs");
