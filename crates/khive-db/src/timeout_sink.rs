@@ -75,8 +75,10 @@
 //! can still be written. Graceful close drains the queue, then attempts to
 //! write a summary of any drops since the last summary.
 //!
-//! Attempt rows can occupy at most 768 of the 1024 FIFO slots. Other rows
-//! can use the whole queue. Each loss summary gives the total and counts
+//! Attempt rows can occupy at most three quarters of the FIFO. Ordinary
+//! telemetry has 1,024 slots. An explicit measurement cohort has 32,768
+//! slots, sized to retain a 300-worker burst even while the writer stalls.
+//! Other rows can use the whole queue. Each loss summary gives the total and counts
 //! by row kind in `dropped_by_kind` since the last successful summary write.
 //! If that final write fails, the drain reports the same counts in a tracing warning.
 //!
@@ -118,6 +120,11 @@ use std::time::{Duration, Instant};
 
 use crate::pool::{ConnectionPool, TEST_HARNESS_ENV};
 
+#[path = "timeout_sink/capture.rs"]
+mod capture;
+#[cfg(test)]
+#[path = "timeout_sink/capture_tests.rs"]
+mod capture_tests;
 #[path = "timeout_sink/lifecycle.rs"]
 mod lifecycle;
 #[path = "timeout_sink/retention.rs"]
@@ -137,7 +144,7 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// Bounded capacity of the caller → writer-thread event channel. A caller
 /// never blocks on this: a full channel just drops the event (counted).
 const QUEUE_CAPACITY: usize = 1024;
-const ATTEMPT_QUEUE_CAPACITY: usize = QUEUE_CAPACITY * 3 / 4;
+const CAPTURE_QUEUE_CAPACITY: usize = 32 * 1024;
 
 const WRITER_ATTEMPT_BYTES_PER_OPEN: usize = 64 * 1024 * 1024;
 
@@ -462,6 +469,7 @@ struct QueuedEvent {
     writer_stages: Option<WriterStageFields>,
     labels: Option<SlowWriteLabels>,
     attempt: Option<WriterAttemptFields>,
+    saturation_admission: Option<SaturationAdmissionFields>,
 }
 
 impl QueuedEvent {
@@ -479,6 +487,7 @@ impl QueuedEvent {
             writer_stages: None,
             labels: None,
             attempt: None,
+            saturation_admission: None,
         }
     }
 
@@ -521,6 +530,7 @@ impl QueuedEvent {
             writer_stages,
             labels,
             attempt,
+            saturation_admission,
         } = self;
         EventRecord {
             site,
@@ -532,6 +542,7 @@ impl QueuedEvent {
             writer_stages,
             labels,
             attempt,
+            saturation_admission,
             ..EventRecord::new(ts_utc, kind.as_str(), &db)
         }
         .into_line()
@@ -563,6 +574,24 @@ struct WriterAttemptFields {
     outcome: &'static str,
     rows_changed: u64,
     top_level: bool,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    admission: Option<AdmissionTiming>,
+}
+
+/// The bounded enqueue future's elapsed time, sampled at reservation or timeout,
+/// before any accepted queue residence, SQLite work, or reply wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct AdmissionTiming {
+    pub(crate) admission_wait_micros: u64,
+    pub(crate) admission_timeout_micros: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct SaturationAdmissionFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<u64>,
+    #[serde(flatten)]
+    admission: AdmissionTiming,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -619,10 +648,25 @@ struct SinkHandle {
 }
 
 impl SinkHandle {
-    fn new(sender: SyncSender<QueueEntry>, dropped: Arc<DropCounts>) -> Self {
+    fn channel(range: Option<capture::RequestIdRange>) -> (Arc<Self>, Receiver<QueueEntry>) {
+        let capacity = if range.is_some() {
+            CAPTURE_QUEUE_CAPACITY
+        } else {
+            QUEUE_CAPACITY
+        };
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let handle = Self::new(sender, Arc::new(DropCounts::new()), capacity * 3 / 4);
+        (Arc::new(handle), receiver)
+    }
+
+    fn new(
+        sender: SyncSender<QueueEntry>,
+        dropped: Arc<DropCounts>,
+        attempt_capacity: usize,
+    ) -> Self {
         Self {
             sender,
-            attempt_slots: Arc::new(AtomicUsize::new(ATTEMPT_QUEUE_CAPACITY)),
+            attempt_slots: Arc::new(AtomicUsize::new(attempt_capacity)),
             dropped,
             attempt_seq: AtomicU64::new(0),
         }
@@ -693,6 +737,8 @@ struct EventRecord<'a> {
     labels: Option<SlowWriteLabels>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     attempt: Option<WriterAttemptFields>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    saturation_admission: Option<SaturationAdmissionFields>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -701,6 +747,8 @@ struct EventRecord<'a> {
     sqlite: Option<SqliteIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dropped_by_kind: Option<&'a BTreeMap<&'static str, u64>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    capture: Option<capture::RequestIdRange>,
 }
 
 impl<'a> EventRecord<'a> {
@@ -718,10 +766,12 @@ impl<'a> EventRecord<'a> {
             writer_stages: None,
             labels: None,
             attempt: None,
+            saturation_admission: None,
             pid: None,
             version: None,
             sqlite: None,
             dropped_by_kind: None,
+            capture: None,
         }
     }
 
@@ -789,6 +839,7 @@ fn sqlite_identity() -> SqliteIdentity {
 fn startup_line(db_identity: &str) -> String {
     let mut record = EventRecord::for_process("startup", db_identity);
     record.sqlite = Some(sqlite_identity());
+    record.capture = capture::configured();
     record.into_line()
 }
 
@@ -1445,17 +1496,44 @@ fn sqlite_full_event(db: &str, error: &(dyn std::error::Error + 'static)) -> Que
 }
 
 /// Record a `queue_saturation` event: a caller-visible
-/// `StorageError::WriteQueueFull` — the bounded `WriterTask` channel was
-/// full for the caller's whole `send_with_timeout` deadline and the request
-/// was never accepted (ADR-136 D1 gate 6a). Before this, `WriteQueueFull`
+/// `StorageError::WriteQueueFull` — bounded `WriterTask` capacity admission
+/// missed the caller's `send_with_timeout` deadline and the request was
+/// never accepted (ADR-136 D1 gate 6a). Before this, `WriteQueueFull`
 /// reached the caller with no sink emission at all.
-pub(crate) fn emit_queue_saturation(db: &str, timeout_ms: u64) {
+pub(crate) fn emit_queue_saturation(db: &str, timeout_ms: u64, admission: Option<AdmissionTiming>) {
+    emit_queue_saturation_captured(
+        db,
+        timeout_ms,
+        admission,
+        khive_storage::current_request_id(),
+        capture::configured(),
+        || lifecycle::route(db, QueuedEventKind::QueueSaturation),
+    );
+}
+
+fn emit_queue_saturation_captured(
+    db: &str,
+    timeout_ms: u64,
+    admission: Option<AdmissionTiming>,
+    request_id: Option<u64>,
+    range: Option<capture::RequestIdRange>,
+    route: impl FnOnce() -> Option<Arc<SinkHandle>>,
+) {
+    // Filter before routing too: excluded setup must not increment routing
+    // loss counters when a registry lock happens to be held.
+    if !capture::selected(range, request_id) {
+        return;
+    }
     let kind = QueuedEventKind::QueueSaturation;
-    let Some(handle) = lifecycle::route(db, kind) else {
+    let Some(handle) = route() else {
         return;
     };
     let mut event = QueuedEvent::new(kind, db);
     event.timeout_ms = Some(timeout_ms);
+    event.saturation_admission = admission.map(|admission| SaturationAdmissionFields {
+        request_id,
+        admission,
+    });
     handle.enqueue(event);
 }
 
@@ -1629,6 +1707,7 @@ pub(crate) struct WriterAttempt {
     pub(crate) succeeded: bool,
     pub(crate) rows_changed: u64,
     pub(crate) top_level: bool,
+    pub(crate) admission: Option<AdmissionTiming>,
 }
 
 /// Record a `writer_attempt` row for one completed writer-task attempt, in
@@ -1640,8 +1719,23 @@ pub(crate) fn emit_writer_attempt(
     stages: &crate::writer_task::WriterStageObservation,
     attempt: WriterAttempt,
 ) {
+    emit_writer_attempt_captured(db, stages, attempt, capture::configured(), || {
+        lifecycle::route(db, QueuedEventKind::WriterAttempt)
+    });
+}
+
+fn emit_writer_attempt_captured(
+    db: &str,
+    stages: &crate::writer_task::WriterStageObservation,
+    attempt: WriterAttempt,
+    range: Option<capture::RequestIdRange>,
+    route: impl FnOnce() -> Option<Arc<SinkHandle>>,
+) {
+    if !capture::selected(range, attempt.request_id) {
+        return;
+    }
     let kind = QueuedEventKind::WriterAttempt;
-    let Some(handle) = lifecycle::route(db, kind) else {
+    let Some(handle) = route() else {
         return;
     };
     let attempt_seq = handle.attempt_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1652,6 +1746,7 @@ pub(crate) fn emit_writer_attempt(
         outcome: if attempt.succeeded { "ok" } else { "error" },
         rows_changed: attempt.rows_changed,
         top_level: attempt.top_level,
+        admission: attempt.admission,
     });
     handle.enqueue(event);
 }
