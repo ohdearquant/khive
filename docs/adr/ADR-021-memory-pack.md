@@ -1399,9 +1399,9 @@ run is what lists it.
   with target namespace `unreadable`, and the unreadable namespace's name appears nowhere in the output.
 - A page over a fixture with more than 1,000 rows and no listed supersede returns no rows and a cursor.
 
-#### Proposed amendment to Delta 4: memory references copied by a merge (2026-12-06)
+#### Amendment to Delta 4: memory references copied by a merge (2026-12-06)
 
-**Status**: Proposed 2026-12-06 (#7494).
+**Status**: Accepted 2026-12-06 (Proposed 2026-12-06), to be implemented by #7494.
 
 This amendment supersedes the merge exemption in rule 2 for `properties.supersedes` on memory rows.
 The merge's property-selection rules determine which value it would write. A non-null reference the merge
@@ -1433,7 +1433,8 @@ still applies, including preservation of each moved edge's stored namespace.
   survivor also retains its exact value when the referenced row is unaffected by the merge.
 - Select a legacy prefix for copying from the loser and verify the merge refuses. Use `update` to replace
   it with an admitted complete UUID or clear it, then repeat the same merge and verify it succeeds.
-  Retain the census control that reports one `Unreadable` finding for a carrier with a legacy prefix.
+  Retain the census control that reports exactly one `Unreadable` finding for a carrier with a legacy prefix,
+  however many hidden rows match the prefix.
 
 ### Amendment: opt-in structural memory-list filtering (2026-11-13)
 
