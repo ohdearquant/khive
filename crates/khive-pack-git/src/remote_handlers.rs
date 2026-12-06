@@ -90,6 +90,8 @@ fn fetch_failure(receipt: &mut Receipt, failure: FetchFailure) -> Failure {
 fn keys(verb: &str) -> &'static [&'static str] {
     match verb {
         "git.issue_open" => &["repo", "title", "body", "session_id"],
+        "git.issue_comment" => &["repo", "number", "body", "session_id"],
+        "git.issue_close" => &["repo", "number", "session_id"],
         "git.push" => &[
             "repo",
             "branch",
@@ -210,6 +212,8 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
         }
     } else if verb == "git.issue_open" {
         issue_open::validate(params)?;
+    } else if matches!(verb, "git.issue_comment" | "git.issue_close") {
+        issue_write::validate(verb, params)?;
     } else if matches!(verb, "git.pr_edit" | "git.pr_close" | "git.pr_ready") {
         oid(required(params, "expected_head")?)?;
         pr_edit::validate(verb, params)?;
@@ -633,6 +637,16 @@ impl GitPack {
         if verb == "git.issue_open" {
             return self
                 .open_issue(secret, &target, login, params, receipt)
+                .await;
+        }
+        if matches!(verb, "git.issue_comment" | "git.issue_close") {
+            let caller = issue_write::Caller {
+                secret,
+                target: &target,
+                login,
+            };
+            return self
+                .change_issue(token, registry, verb, params, receipt, caller)
                 .await;
         }
         if verb == "git.pr_open" {
@@ -1331,6 +1345,8 @@ mod listing;
 
 #[path = "issue_open.rs"]
 mod issue_open;
+#[path = "issue_write.rs"]
+mod issue_write;
 #[path = "pr_edit.rs"]
 mod pr_edit;
 
