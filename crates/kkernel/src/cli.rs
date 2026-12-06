@@ -1797,6 +1797,7 @@ mod tests {
             pack: Vec::new(),
             catalog_verbosity: khive_mcp::args::CatalogVerbosity::Full,
             config: Some(config_path.clone()),
+            config_discovered: false,
             daemon: false,
             read_only: false,
             lifetime: None,

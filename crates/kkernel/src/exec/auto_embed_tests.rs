@@ -59,12 +59,12 @@ fn exec_serving_policy_preserves_actor_and_explicit_maintenance_engines() {
 }
 
 thread_local! {
-    static FORWARDED: RefCell<Option<(String, Option<PathBuf>)>> = const { RefCell::new(None) };
+    static FORWARDED: RefCell<Option<(String, Option<khive_mcp::daemon::DaemonConfigSelection>)>> = const { RefCell::new(None) };
 }
 
 fn forwarded<'a>(
     frame: &'a DaemonRequestFrame,
-    config: Option<PathBuf>,
+    config: Option<khive_mcp::daemon::DaemonConfigSelection>,
     _: Option<&'a str>,
     _: Vec<String>,
 ) -> super::super::refusal::ForwardFuture<'a> {
@@ -78,7 +78,7 @@ fn forwarded<'a>(
 
 fn no_daemon<'a>(
     _: &'a DaemonRequestFrame,
-    _: Option<PathBuf>,
+    _: Option<khive_mcp::daemon::DaemonConfigSelection>,
     _: Option<&'a str>,
     _: Vec<String>,
 ) -> super::super::refusal::ForwardFuture<'a> {
@@ -128,7 +128,12 @@ async fn actual_exec_forward_and_fallback_share_the_serving_policy() {
     .unwrap();
     assert_eq!(
         FORWARDED.with(|capture| capture.borrow_mut().take()),
-        Some((expected, Some(path.clone())))
+        Some((
+            expected,
+            Some(khive_mcp::daemon::DaemonConfigSelection::Explicit(
+                path.clone()
+            ))
+        ))
     );
 
     // This is the real local construction and dispatch path, not a successful
