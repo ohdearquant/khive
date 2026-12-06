@@ -86,9 +86,9 @@ jobs:
   changes:
     name: Select changed benchmark components
     needs: draft
-    # Pull requests from this repository's codex/ branches skip this job, and with it every
-    # component job; the push of the merge train that carries them benchmarks their closure.
-    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') && github.event.pull_request.head.repo.full_name == github.repository) }}
+    # Pull requests from this repository's work/ branches skip this job, and with it every
+    # component job. Combined train/ pull requests run the normal component selection.
+    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'work/') && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     # The train step fetches a binary and ingests the workspace map; its own steps are bounded below it.
     timeout-minutes: 10

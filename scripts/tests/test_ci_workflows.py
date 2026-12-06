@@ -822,7 +822,7 @@ class CiMatrixWorkflowTests(unittest.TestCase):
     """
 
     UBUNTU = [{"os": "ubuntu-latest", "shard": 1}, {"os": "ubuntu-latest", "shard": 2}]
-    LINUX_ONLY_PREFIXES = ("codex/", "split/", "app/", "docs" + "/")
+    LINUX_ONLY_PREFIXES = ("work/", "split/", "app/", "docs" + "/")
 
     def matrix_for(self, event_name, head_ref="", head_repo=None, repository="ohdearquant/khive",
                    ref="refs/heads/main", macos_required="false"):
@@ -892,7 +892,8 @@ class CiMatrixWorkflowTests(unittest.TestCase):
         expected = self.UBUNTU + [{"os": "macos-latest", "shard": 1}]
         for head_ref, head_repo in [
             ("batch/125", "ohdearquant/khive"),
-            ("feature/codex/x", "ohdearquant/khive"),
+            ("train/combined", "ohdearquant/khive"),
+            ("feature/work/x", "ohdearquant/khive"),
             ("feature/split/x", "ohdearquant/khive"),
             ("splitter/x", "ohdearquant/khive"),
             ("application/x", "ohdearquant/khive"),
@@ -3476,10 +3477,10 @@ class DocsOnlyClassifierTests(unittest.TestCase):
                 required, log = self.macos_path_verdict("not-a-revision", event=event)
                 self.assertEqual(required, "false", log)
 
-    def test_job_own_codex_pull_request_with_crate_source_is_not_a_lane(self):
+    def test_job_own_work_pull_request_with_crate_source_is_not_a_lane(self):
         # The integration-only lane is retired (ADR-205 D7): the branch name changes nothing.
         head = self.merge_ref("crates/k/src/lib.rs", "pub fn h() {}\n")
-        verdict, log = self.classify_job("pull_request", head, head_ref="codex/change", head_repository="o/r")
+        verdict, log = self.classify_job("pull_request", head, head_ref="work/change", head_repository="o/r")
         self.assertEqual(verdict, "docs_only=false", log)
 
     def gh_listing(self, run_sha, shard_conclusion, conclusion="success", record="test-scope-full"):
@@ -5099,10 +5100,10 @@ class InertDocumentationDataTests(unittest.TestCase):
 
 
 
-class OptionalWorkflowCodexSkipTests(unittest.TestCase):
-    """Optional pull-request workflows skip own codex/ pull requests and still run on the merged tree."""
+class OptionalWorkflowWorkSkipTests(unittest.TestCase):
+    """Optional pull-request workflows skip own work/ pull requests and still run on the merged tree."""
 
-    SKIP = ("${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/') "
+    SKIP = ("${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'work/') "
             "&& github.event.pull_request.head.repo.full_name == github.repository) }}")
     JOBS = {
         "bench-pipeline.yml": "pipeline-gate",
@@ -5142,20 +5143,21 @@ class OptionalWorkflowCodexSkipTests(unittest.TestCase):
         return [line.strip() for line in indented_block(block, "paths", 4).splitlines()
                 if line.strip().startswith("- ")]
 
-    def test_each_optional_job_carries_the_codex_skip(self):
+    def test_each_optional_job_carries_the_work_skip(self):
         for workflow, job in self.JOBS.items():
             with self.subTest(workflow=workflow):
                 block = indented_block(workflow_text(workflow), job, 2)
                 self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [self.SKIP])
 
-    def test_the_skip_applies_to_own_codex_pull_requests_only(self):
-        self.assertFalse(self.evaluate("pull_request", "codex/change", "ohdearquant/khive"))
-        self.assertFalse(self.evaluate("pull_request", "Codex/change", "ohdearquant/khive"))
+    def test_the_skip_applies_to_own_work_pull_requests_only(self):
+        self.assertFalse(self.evaluate("pull_request", "work/change", "ohdearquant/khive"))
+        self.assertFalse(self.evaluate("pull_request", "Work/change", "ohdearquant/khive"))
         for event_name, head_ref, head_repo in (
-                ("pull_request", "codex/change", "contributor/khive"),
-                ("pull_request", "codex/change", None),
-                ("pull_request", "feature/codex/x", "ohdearquant/khive"),
+                ("pull_request", "work/change", "contributor/khive"),
+                ("pull_request", "work/change", None),
+                ("pull_request", "feature/work/x", "ohdearquant/khive"),
                 ("pull_request", "batch/1", "ohdearquant/khive"),
+                ("pull_request", "train/combined", "ohdearquant/khive"),
                 ("push", "", None), ("workflow_dispatch", "", None)):
             with self.subTest(event_name=event_name, head_ref=head_ref, head_repo=head_repo):
                 self.assertTrue(self.evaluate(event_name, head_ref, head_repo))
