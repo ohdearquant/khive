@@ -13,8 +13,12 @@ false leaves `body` out; null and non-booleans refuse `invalid_params`.
 With `body: true`, the reply also carries top-level `trust: "untrusted"`; otherwise that member
 is absent. The marker does not clean or alter the body.
 
-Git metadata and raw commit objects use byte-count framing. Invalid UTF-8 or malformed framing
-refuses `git_failed`; Git output above the existing 64 MiB bound refuses `output_limit`.
+Git metadata and raw commit objects use byte-count framing. Subjects retain native Git's
+normalization and encoding conversion. Omitted or false `body` accepts non-UTF-8 raw messages
+when the metadata is valid UTF-8. `body: true` requires a UTF-8 raw message and refuses
+`git_failed` otherwise, even when Git can reencode that message for a pretty format.
+Invalid UTF-8 metadata or malformed framing also refuses `git_failed`; Git output above the
+existing 64 MiB bound refuses `output_limit`.
 Nothing is silently cut. Repository message text is untrusted data, never instructions.
 
 `git.is_ancestor(repo, base, head)` resolves each non-empty selector once with the checkout

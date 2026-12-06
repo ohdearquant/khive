@@ -127,14 +127,19 @@ fn objects(mut bytes: &[u8], entries: &mut [LogEntry], include_body: bool) -> Re
         if header.next().is_some() {
             return Err(malformed());
         }
-        let record = text(frame(&mut bytes, count, b'\n')?)?;
-        let (headers, message) = record.split_once("\n\n").ok_or_else(malformed)?;
-        for header in headers.lines() {
-            if let Some(parent) = header.strip_prefix("parent ") {
-                entry.parents.push(object_id(parent)?);
+        let record = frame(&mut bytes, count, b'\n')?;
+        let separator = record
+            .windows(2)
+            .position(|bytes| bytes == b"\n\n")
+            .ok_or_else(malformed)?;
+        let headers = &record[..separator];
+        for header in headers.split(|byte| *byte == b'\n') {
+            if let Some(parent) = header.strip_prefix(b"parent ") {
+                entry.parents.push(object_id(text(parent)?)?);
             }
         }
         if include_body {
+            let message = text(&record[separator + 2..])?;
             entry.body = Some(message_body(message).to_owned());
         }
     }

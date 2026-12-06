@@ -1,10 +1,23 @@
 fn a35_commit(f: &Fixture, parents: &[&str], message: &[u8]) -> String {
+    a35_encoded_commit(f, parents, None, message)
+}
+
+fn a35_encoded_commit(
+    f: &Fixture,
+    parents: &[&str],
+    encoding: Option<&str>,
+    message: &[u8],
+) -> String {
     let tree = f.git_text(&["rev-parse", "HEAD^{tree}"]);
     let mut content = format!("tree {}\n", tree.trim());
     for parent in parents {
         content.push_str(&format!("parent {parent}\n"));
     }
-    content.push_str("author Log Author <log@example.invalid> 1700000000 +0130\ncommitter Log Committer <commit@example.invalid> 1700000100 -0700\n\n");
+    content.push_str("author Log Author <log@example.invalid> 1700000000 +0130\ncommitter Log Committer <commit@example.invalid> 1700000100 -0700\n");
+    if let Some(encoding) = encoding {
+        content.push_str(&format!("encoding {encoding}\n"));
+    }
+    content.push('\n');
     let mut content = content.into_bytes();
     content.extend_from_slice(message);
     String::from_utf8(
@@ -356,12 +369,40 @@ async fn a35_log_refuses_bad_framing_invalid_utf8_and_actual_output_overflow() {
         assert!(f.err("git.log", json!({"repo":f.repo,"body":true})).await.contains(expected));
     }
     a35_program(&f, "");
-    let bad = a35_commit(&f, &[&f.base], b"subject\n\ninvalid \xff body\n");
-    for body in [true, false] {
+    for (encoding, message, expected_subject) in [
+        (
+            None,
+            b"subject\n\ninvalid \xff body\n".as_slice(),
+            "subject",
+        ),
+        (
+            Some("ISO-8859-1"),
+            b"caf\xe9\n\nm\xe9moire\n".as_slice(),
+            "café",
+        ),
+    ] {
+        let sha = a35_encoded_commit(&f, &[&f.base], encoding, message);
+        let native = f.git_text(&["show", "-s", "--format=format:%s", &sha]);
+        assert_eq!(native, expected_subject, "native Git subject conversion");
+        let omitted = f
+            .call("git.log", json!({"repo":f.repo,"ref":sha,"limit":1}))
+            .await;
+        let explicit = f
+            .call(
+                "git.log",
+                json!({"repo":f.repo,"ref":sha,"body":false,"limit":1}),
+            )
+            .await;
+        assert_eq!(omitted, explicit);
+        assert_eq!(omitted["commits"][0]["sha"], sha);
+        assert_eq!(omitted["commits"][0]["subject"], native);
+        assert_eq!(omitted["commits"][0]["parents"], json!([f.base]));
+        assert!(omitted["commits"][0].get("body").is_none());
+        assert!(omitted.get("trust").is_none());
         assert!(f
             .err(
                 "git.log",
-                json!({"repo":f.repo,"ref":bad,"body":body,"limit":1})
+                json!({"repo":f.repo,"ref":sha,"body":true,"limit":1})
             )
             .await
             .contains("git_failed"));

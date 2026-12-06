@@ -93,28 +93,22 @@ fn malformed_metadata_never_becomes_a_partial_page() {
 }
 
 #[test]
-fn malformed_object_frames_and_invalid_utf8_refuse_even_without_bodies() {
+fn malformed_object_frames_refuse_even_without_bodies() {
     let good = object(
         FIRST,
         format!("tree {FIRST}\n\nsubject\n\nbody\n").as_bytes(),
     );
     let mut control = metadata(&pretty(FIRST, "subject"), 1).unwrap();
     objects(&good, &mut control, false).unwrap();
-    let mut invalid_utf8 = good.clone();
-    let pos = invalid_utf8
-        .windows(4)
-        .position(|bytes| bytes == b"body")
-        .unwrap();
-    invalid_utf8[pos] = 0xff;
     for bytes in [
         object(SECOND, b"tree ignored\n\nbody"),
         format!("{FIRST} blob 0\n\n").into_bytes(),
         format!("{FIRST} commit 2 extra\n\n\n\n").into_bytes(),
         good[..good.len() - 1].to_vec(),
         [good.as_slice(), b"extra"].concat(),
-        invalid_utf8,
         object(FIRST, b"no header delimiter"),
         object(FIRST, b"parent not-an-id\n\nsubject"),
+        object(FIRST, b"parent \xff\n\nsubject"),
     ] {
         let mut entries = metadata(&pretty(FIRST, "subject"), 1).unwrap();
         assert_eq!(
@@ -129,4 +123,33 @@ fn malformed_object_frames_and_invalid_utf8_refuse_even_without_bodies() {
             .code(),
         "output_limit"
     );
+}
+
+#[test]
+fn omitted_raw_non_utf8_messages_preserve_pretty_subjects_and_parent_ids() {
+    for (encoding, subject, message) in [
+        ("", "subject", b"subject\n\ninvalid \xff body\n".as_slice()),
+        (
+            "encoding ISO-8859-1\n",
+            "café",
+            b"caf\xe9\n\nm\xe9moire\n".as_slice(),
+        ),
+    ] {
+        let mut content = format!("tree {FIRST}\nparent {SECOND}\n{encoding}\n").into_bytes();
+        content.extend_from_slice(message);
+        let raw = object(FIRST, &content);
+        let page = pretty(FIRST, subject);
+        let mut omitted = metadata(&page, 1).unwrap();
+        objects(&raw, &mut omitted, false).unwrap();
+        assert_eq!(omitted[0].subject, subject);
+        assert_eq!(omitted[0].parents, [SECOND]);
+        assert!(serde_json::to_value(&omitted).unwrap()[0]
+            .get("body")
+            .is_none());
+        let mut included = metadata(&page, 1).unwrap();
+        assert_eq!(
+            objects(&raw, &mut included, true).unwrap_err().code(),
+            "git_failed"
+        );
+    }
 }
