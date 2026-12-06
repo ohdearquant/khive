@@ -16,6 +16,31 @@ fn lost_commit_reply() -> StorageError {
 }
 
 #[test]
+fn later_writer_refusal_keeps_typed_cause_without_whole_operation_retry() {
+    let queue_full = || StorageError::WriteQueueFull { timeout_ms: 250 };
+    let mut expected = runtime_error_value(queue_full().into(), DomainDisposition::Unknown);
+    assert_eq!(expected["domain_disposition"], "unknown");
+    assert_eq!(expected["retryable"], true);
+    assert_eq!(expected["code"], "writer_queue_saturated");
+    expected["retryable"] = json!(false);
+
+    let error = RuntimeError::atomic_write_failure(queue_full()).after_possible_domain_write();
+    assert_eq!(
+        error.batch_write_disposition(),
+        Some(DomainDisposition::Unknown)
+    );
+    assert!(error.retryable_failure_context().is_none());
+    assert!(matches!(
+        error.refusal_source(),
+        RuntimeError::Storage(StorageError::WriteQueueFull { timeout_ms: 250 })
+    ));
+    assert_eq!(
+        runtime_error_value(error, DomainDisposition::Unknown),
+        expected
+    );
+}
+
+#[test]
 fn issued_commit_unknown_projects_without_claiming_task_termination() {
     for error in [
         RuntimeError::Storage(lost_commit_reply()),
