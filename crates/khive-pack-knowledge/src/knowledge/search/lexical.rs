@@ -232,6 +232,10 @@ pub(super) async fn rarest_fts_terms_first(
         // above the cap tie by spelling, without scanning their whole lists.
         // Aggregating inside SQLite avoids materializing up to 501 owned
         // SqlRows just to discard their rowids and count them in Rust.
+        super::query_expansion::work::charge(khive_runtime::ExpansionCharge::FtsCalls, 1)?;
+        let window = super::query_expansion::work::fts_window(FTS_TERM_LIMIT + 1)?;
+        let mut statement = term_frequency_statement(&term);
+        statement.params[1] = SqlValue::Integer(window as i64);
         let rows = stage
             .read_bounded(
                 LexicalPhase::TermFrequency,
@@ -242,7 +246,7 @@ pub(super) async fn rarest_fts_terms_first(
                 // record name the 500 ms that governed the read instead of
                 // the stage's 2000 ms (issue #2879).
                 rarity_probe_budget(),
-                reader.query_all(term_frequency_statement(&term)),
+                reader.query_all(statement),
             )
             .await?;
         let frequency = rows
@@ -675,6 +679,9 @@ pub(super) async fn fetch_fts_candidates(
         per_term_limit
     };
 
+    let base_probe_limit =
+        super::query_expansion::work::initial_fts_window(base_probe_limit, terms.len());
+
     // Set when the ordering probe below is cut off by its own deadline. The
     // per-term fetch has `term_query_timed_out` for the same purpose; this is a
     // second, independent way for the stage to have degraded, and the classifier
@@ -735,6 +742,8 @@ pub(super) async fn fetch_fts_candidates(
         let mut probe_limit = base_probe_limit;
 
         let (mut eligible, probed_rowids, exhausted): (Vec<Atom>, Vec<i64>, bool) = loop {
+            super::query_expansion::work::charge(khive_runtime::ExpansionCharge::FtsCalls, 1)?;
+            probe_limit = super::query_expansion::work::fts_window(probe_limit)?;
             let phase_a_rows = match stage
                 .read(
                     LexicalPhase::PhaseARowids,
@@ -760,6 +769,10 @@ pub(super) async fn fetch_fts_candidates(
 
             let mut atoms_by_rowid: HashMap<i64, Atom> = HashMap::with_capacity(rowids.len());
             for chunk in rowids.chunks(HYDRATION_ID_CHUNK) {
+                super::query_expansion::work::charge(
+                    khive_runtime::ExpansionCharge::RowHydrations,
+                    chunk.len(),
+                )?;
                 let statement = phase_b_hydration_statement(
                     ns,
                     chunk,
@@ -834,10 +847,16 @@ pub(super) async fn fetch_fts_candidates(
                     } else {
                         (scoped_sql, scoped_term)
                     };
+                super::query_expansion::work::charge(khive_runtime::ExpansionCharge::FtsCalls, 1)?;
+                let bounded_limit = super::query_expansion::work::fts_window(per_term_limit)?;
+                super::query_expansion::work::charge(
+                    khive_runtime::ExpansionCharge::RowHydrations,
+                    bounded_limit,
+                )?;
                 let mut scoped_params = vec![
                     SqlValue::Text(scoped_term),
                     SqlValue::Text(ns.to_owned()),
-                    SqlValue::Integer(per_term_limit as i64),
+                    SqlValue::Integer(bounded_limit as i64),
                 ];
                 scoped_params.extend(scoped_status_params);
                 let scoped_rows = match stage
@@ -974,6 +993,8 @@ pub(super) async fn fetch_fts_candidates(
     // terms before exposing no_match, within the same lexical deadline.
     if !namespace_has_match {
         for term in unexhausted_terms {
+            super::query_expansion::work::charge(khive_runtime::ExpansionCharge::FtsCalls, 1)?;
+            super::query_expansion::work::fts_window(1)?;
             let statement = SqlStatement {
                 sql: khive_runtime::sql!("knowledge_search_fts_namespace_present").into(),
                 params: vec![SqlValue::Text(term.clone()), SqlValue::Text(ns.to_owned())],
@@ -1116,6 +1137,7 @@ pub(super) async fn fetch_exact_name_candidate(
     if slug.is_empty() {
         return Ok(ExactNameProbe::Miss);
     }
+    super::query_expansion::work::charge(khive_runtime::ExpansionCharge::RowHydrations, 1)?;
     let row = stage
         .read(
             LexicalPhase::ExactNameProbe,

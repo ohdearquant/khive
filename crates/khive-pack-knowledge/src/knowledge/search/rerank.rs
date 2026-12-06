@@ -95,7 +95,7 @@ pub(super) async fn embed_cosine_scores(
     // to spare now reaches this call normally, and the ordinary
     // async-scheduling race — the deadline elapsing while this embed_batch
     // is in flight — is reachable and must degrade, not hard-error.
-    let embeddings = match khive_storage::await_request_read_phase(
+    let embeddings = match query_expansion::work::read_phase(
         "knowledge.embedding_rerank",
         runtime.embed_batch(&texts),
     )
@@ -126,7 +126,11 @@ pub(super) async fn embed_cosine_scores(
     ))
 }
 
-fn blend_and_rank(hits: &mut [ScoredHit], cosines: impl IntoIterator<Item = f32>, alpha: f32) {
+pub(super) fn blend_and_rank(
+    hits: &mut [ScoredHit],
+    cosines: impl IntoIterator<Item = f32>,
+    alpha: f32,
+) {
     let max_score = hits
         .iter()
         .map(|hit| hit.score)
