@@ -590,6 +590,10 @@ impl KhiveRuntime {
         create_parent: bool,
         open_file: impl FnOnce(&std::path::Path) -> Result<StorageBackend, khive_db::SqliteError>,
     ) -> RuntimeResult<Self> {
+        config
+            .git_write
+            .validate_public_write_rules()
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
@@ -698,6 +702,10 @@ impl KhiveRuntime {
         mut config: RuntimeConfig,
         open_file: impl FnOnce(&std::path::Path) -> Result<StorageBackend, khive_db::SqliteError>,
     ) -> RuntimeResult<Self> {
+        config
+            .git_write
+            .validate_public_write_rules()
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
@@ -800,6 +808,10 @@ impl KhiveRuntime {
         background: Option<crate::resource_admission::BackgroundRoot>,
         shared_embedders: Option<&Self>,
     ) -> RuntimeResult<Self> {
+        config
+            .git_write
+            .validate_public_write_rules()
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         let limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         if background
@@ -849,6 +861,10 @@ impl KhiveRuntime {
         backend: Arc<StorageBackend>,
         mut config: RuntimeConfig,
     ) -> RuntimeResult<Self> {
+        config
+            .git_write
+            .validate_public_write_rules()
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
@@ -2880,6 +2896,10 @@ impl KhiveRuntime {
             .collect())
     }
 }
+
+#[cfg(test)]
+#[path = "runtime/git_public_write_tests.rs"]
+mod git_public_write_tests;
 
 // IN-CRATE TEST JUSTIFICATION: tests here cover KhiveRuntime construction helpers
 // (in-memory backend wiring, NamespaceToken::for_namespace) that are

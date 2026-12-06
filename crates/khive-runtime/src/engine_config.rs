@@ -46,6 +46,13 @@ pub use share::{
 mod exec_network;
 pub use exec_network::{is_macos_build, ExecNetworkConfig};
 
+#[path = "engine_config_git_public_write.rs"]
+mod git_public_write;
+pub use git_public_write::{GitPublicWriteField, GitPublicWriteRule};
+
+#[path = "engine_config_load.rs"]
+mod load;
+
 // ---- Error type ----
 
 /// Errors produced while loading or validating a `KhiveConfig`.
@@ -953,6 +960,10 @@ pub struct GitWriteSectionConfig {
     pub contract_faults: bool,
     #[serde(default)]
     pub fault: Option<String>,
+    /// Host-selected public repository text rules (ADR-182 Amendment 41).
+    /// Empty rules preserve the pre-screening serialized policy identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_write_rules: Vec<GitPublicWriteRule>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1041,6 +1052,7 @@ impl Default for GitWriteSectionConfig {
             credential_resolver: default_git_credential_resolver(),
             contract_faults: false,
             fault: None,
+            public_write_rules: Vec::new(),
         }
     }
 }
@@ -1050,7 +1062,13 @@ impl GitWriteSectionConfig {
         self.program.as_deref().unwrap_or_else(|| Path::new("git"))
     }
 
+    /// Validate only the public text policy, without filesystem or credential work.
+    pub fn validate_public_write_rules(&self) -> Result<(), ConfigError> {
+        git_public_write::validate(&self.public_write_rules)
+    }
+
     pub fn validate_dev_loop(&self) -> Result<(), ConfigError> {
+        self.validate_public_write_rules()?;
         let invalid = |key: &str, reason: &str| ConfigError::InvalidGitWriteConfig {
             key: key.to_string(),
             reason: reason.to_string(),
@@ -1993,102 +2011,6 @@ pub struct DisplaySectionConfig {
 }
 
 impl KhiveConfig {
-    /// Load and validate a `KhiveConfig` from an explicit path.
-    ///
-    /// Search order:
-    /// 1. `path` argument (explicit override — e.g. from `--config` / `KHIVE_CONFIG`)
-    /// 2. `./.khive/config.toml` (project-local config, relative to the MCP server cwd)
-    ///
-    /// The project-local default collocates config with the `khive-test.db` that already
-    /// lives under `.khive/` in each project directory. `~/.khive/config.toml` is searched
-    /// by [`KhiveConfig::load_with_home_fallback`] when the project-local file is absent.
-    ///
-    /// If the resolved file does **not exist**, returns `Ok(None)`.
-    /// A missing config is not an error — callers fall back to the env-var path.
-    ///
-    /// If the file exists but cannot be parsed, returns a `ConfigError`.
-    /// After parsing, `validate()` runs and any logical errors are returned.
-    pub fn load(path: Option<&Path>) -> Result<Option<Self>, ConfigError> {
-        let resolved = match path {
-            Some(p) => p.to_path_buf(),
-            None => PathBuf::from(".khive/config.toml"),
-        };
-
-        if !resolved.exists() {
-            return Ok(None);
-        }
-
-        // Diagnostics name the canonical path so an error is actionable from
-        // any cwd; resolution keeps using `resolved` as given.
-        let diagnostic_path = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-        let raw = std::fs::read_to_string(&resolved)
-            .map_err(|source| ConfigError::from(source).in_file(&diagnostic_path))?;
-        let mut document: toml::Value =
-            toml::from_str(&raw).map_err(|source| ConfigError::Parse {
-                path: diagnostic_path.clone(),
-                source,
-            })?;
-        let schema_probe: SchemaSyntaxProbe =
-            toml::from_str(&raw).map_err(|source| ConfigError::SchemaParse {
-                path: diagnostic_path.clone(),
-                key: if document
-                    .get("schema")
-                    .is_some_and(|value| !value.is_table())
-                {
-                    "schema"
-                } else {
-                    "schema.strict"
-                },
-                source: Box::new(source),
-            })?;
-        let unknown_schema_keys: Vec<String> = document
-            .get("schema")
-            .and_then(toml::Value::as_table)
-            .map(|table| {
-                table
-                    .keys()
-                    .filter(|key| key.as_str() != "strict")
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (embed, unknown_embed_keys) = embed_batch::parse(&raw, &document, &diagnostic_path)?;
-        let engines_declared = peers::normalize_engine_input(&mut document, &diagnostic_path)
-            .map_err(|error| error.in_file(&diagnostic_path))?;
-        // Keep the validated original-order embed parse. Detached TOML tables
-        // can reorder unknown keys into the reserved datetime-marker position.
-        if let Some(table) = document.as_table_mut() {
-            table.remove("embed");
-        }
-        let mut cfg: KhiveConfig = document.try_into().map_err(|source| ConfigError::Parse {
-            path: diagnostic_path.clone(),
-            source,
-        })?;
-        cfg.schema = schema_probe.schema;
-        cfg.embed = embed;
-        cfg.engines_declared = engines_declared;
-        crate::credentials::read_tables(&raw, &mut cfg)
-            .map_err(|error| ConfigError::from(error).in_file(&diagnostic_path))?;
-        cfg.validate()
-            .map_err(|error| error.in_file(&diagnostic_path))?;
-        for engine in &mut cfg.engines {
-            engine.name = canonical_engine_name(&engine.name);
-        }
-        for key in unknown_schema_keys {
-            tracing::warn!(target: "khive.config.schema",
-                key = %crate::secret_gate::bounded_masked_log_text(&key),
-                file = %crate::secret_gate::bounded_masked_log_text(&diagnostic_path.to_string_lossy()),
-                "ignoring unknown schema configuration key");
-        }
-        for key in unknown_embed_keys {
-            tracing::warn!(target: "khive.config.embed",
-                key = %crate::secret_gate::bounded_masked_log_text(&key),
-                file = %crate::secret_gate::bounded_masked_log_text(&diagnostic_path.to_string_lossy()),
-                "ignoring unknown embed configuration key");
-        }
-        Ok(Some(cfg))
-    }
-
     /// Load config with the full resolution order:
     ///
     /// 1. Explicit `path` (from `--config` / `KHIVE_CONFIG`)
@@ -2184,7 +2106,7 @@ impl KhiveConfig {
         // Tier 2: project root khive.toml.
         let tier2 = project_root.join("khive.toml");
         if tier2.exists() {
-            return Ok(Self::load(Some(&tier2))?
+            return Ok(Self::load_discovered(&tier2)?
                 .map(|config| (config, Self::diagnostic_config_path(&tier2))));
         }
 
@@ -2192,7 +2114,7 @@ impl KhiveConfig {
         // own directory instead of the process cwd.
         let tier3 = Self::project_config_anchor_dir(db_path, project_root).join("config.toml");
         if tier3.exists() {
-            return Ok(Self::load(Some(&tier3))?
+            return Ok(Self::load_discovered(&tier3)?
                 .map(|config| (config, Self::diagnostic_config_path(&tier3))));
         }
 
@@ -2200,7 +2122,7 @@ impl KhiveConfig {
         if let Some(home) = home_root {
             let tier4 = home.join(".khive/config.toml");
             if tier4.exists() {
-                return Ok(Self::load(Some(&tier4))?
+                return Ok(Self::load_discovered(&tier4)?
                     .map(|config| (config, Self::diagnostic_config_path(&tier4))));
             }
         }
@@ -2250,7 +2172,7 @@ impl KhiveConfig {
         files.extend(home_file);
         files.dedup();
         for file in files.iter().filter(|file| file.exists()) {
-            let loaded = Self::load(Some(file)).map_err(|source| match &in_use {
+            let loaded = Self::load_discovered(file).map_err(|source| match &in_use {
                 Some(used) if used == file => source,
                 _ => ConfigError::ShadowedTier {
                     path: Self::diagnostic_config_path(file),
