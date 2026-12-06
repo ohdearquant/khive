@@ -187,6 +187,14 @@ pub(crate) const PR_READY: HandlerDef = HandlerDef {
     params: &[REPO, NUMBER, HEAD, SESSION],
 };
 
+pub(crate) const PR_UPDATE_BRANCH: HandlerDef = HandlerDef {
+    name: "git.pr_update_branch",
+    description: "Ask the platform to merge the base into an open pull request's head branch, bound to expected_head. A closed or merged pull request refuses pull_request_closed, a head other than expected_head refuses expected_head_mismatch and a head branch in another repository refuses head_in_fork, each before any write. The caller must have opened the pull request (the same platform account, or a git.pr_open receipt of this actor or credential reference); anyone else needs git.pr_update_branch.others, and without it the act refuses not_opener before any platform write. No branch grant is required. The write is one PUT naming expected_head as the expected head; the platform's 202 means accepted, not applied, so the pull request is read again at 1, 2, 4, 8 and 15 seconds after the reply, stopping at the first moved head. The receipt is committed only when that new head has exactly two parents, expected_head first and the base commit the same read reports second; otherwise it stays unknown with parents_mismatch, or with head_not_moved when no read shows a moved head. A platform refusal such as 422 or 403 is not committed and carries the platform's status and message. Nothing retries, and git.reconcile leaves an unknown receipt unknown. Local mappings refuse remote_scheme before any credential read; PR verbs require HTTPS. Returns repo, slug, number, previous_head, head_sha, base_sha, authority and receipt_id.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Commissive,
+    params: &[REPO, NUMBER, HEAD, SESSION],
+};
+
 pub(crate) const PR_STATE: HandlerDef = HandlerDef {
     name: "git.pr_state",
     description: "Read what the platform says about one pull request: state, merged, draft, opener, head and base, the platform's own mergeable and mergeable_state, the check runs and commit statuses at the head, and each reviewer's latest decisive review with whether it is at the head. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. Writes no receipt and returns no verdict: a required-check ruling is the caller's read of the rows. Check runs are the platform's latest per name, at most 500, with total and truncated. Optional conclusions filters only checks.runs; checks.counts, total and truncated still describe all fetched runs. checks.conclusions reports the requested filter, null when omitted; an empty list refuses invalid_params before any platform request. A combined status with total 0 says pending and means no status was posted. Names are returned with control and format characters removed and bounded in length; text_altered says when that changed one.",

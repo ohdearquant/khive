@@ -40,6 +40,7 @@
 //! | `git.pr_edit` | `repo`, `number`, `title?`, `body?`, `expected_head` | Change a pull request's title or body; its opener, or a caller `git.pr_edit.others` allows |
 //! | `git.pr_close` | `repo`, `number`, `expected_head` | Close an open pull request without merging; its opener, or a caller `git.pr_close.others` allows |
 //! | `git.pr_ready` | `repo`, `number`, `expected_head` | Mark a draft pull request ready for review; its opener, or a caller `git.pr_ready.others` allows |
+//! | `git.pr_update_branch` | `repo`, `number`, `expected_head` | Ask the platform to merge the base into an open pull request's head; committed only when a re-read shows the merge; its opener, or a caller `git.pr_update_branch.others` allows |
 //! | `git.branch_delete` | `repo`, `name`, `expected` | Delete one local branch at an expected tip when no worktree has it checked out and no open pull request has it as its head |
 //! | `git.check_log` | `repo`, `check_run`, `tail_lines?` | Read one completed runner job's log into the blob store, bounded by its end, with its last lines inline |
 //! | `git.log` | `repo`, `ref?`, `path?`, `limit?`, `body?` | Read commit history with ordered parent ids and opt-in complete bodies |

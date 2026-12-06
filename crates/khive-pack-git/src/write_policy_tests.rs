@@ -227,6 +227,7 @@ fn every_git_verb_is_classified_for_repository_access() {
         ("git.pr_ready", Some(Write)),
         ("git.pr_review", Some(Write)),
         ("git.pr_state", Some(Read)),
+        ("git.pr_update_branch", Some(Write)),
         ("git.push", Some(Write)),
         ("git.receipts", None),
         ("git.reconcile", Some(Read)),

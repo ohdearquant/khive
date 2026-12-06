@@ -136,7 +136,9 @@ fn keys(verb: &str) -> &'static [&'static str] {
             "expected_head",
             "session_id",
         ],
-        "git.pr_close" | "git.pr_ready" => &["repo", "number", "expected_head", "session_id"],
+        "git.pr_close" | "git.pr_ready" | "git.pr_update_branch" => {
+            &["repo", "number", "expected_head", "session_id"]
+        }
         _ => &[],
     }
 }
@@ -214,7 +216,10 @@ fn validate(verb: &str, params: &Value) -> Result<(), Failure> {
         issue_open::validate(params)?;
     } else if matches!(verb, "git.issue_comment" | "git.issue_close") {
         issue_write::validate(verb, params)?;
-    } else if matches!(verb, "git.pr_edit" | "git.pr_close" | "git.pr_ready") {
+    } else if matches!(
+        verb,
+        "git.pr_edit" | "git.pr_close" | "git.pr_ready" | "git.pr_update_branch"
+    ) {
         oid(required(params, "expected_head")?)?;
         pr_edit::validate(verb, params)?;
     } else {
@@ -678,7 +683,10 @@ impl GitPack {
         if observed_string(&pr, "/base/repo/full_name")? != target.slug {
             return Err(Failure::refused("repository_identity_mismatch"));
         }
-        if matches!(verb, "git.pr_edit" | "git.pr_close" | "git.pr_ready") {
+        if matches!(
+            verb,
+            "git.pr_edit" | "git.pr_close" | "git.pr_ready" | "git.pr_update_branch"
+        ) {
             let opened = pr_edit::Opened {
                 secret,
                 target: &target,
@@ -1349,6 +1357,8 @@ mod issue_open;
 mod issue_write;
 #[path = "pr_edit.rs"]
 mod pr_edit;
+#[path = "pr_update_branch.rs"]
+pub(crate) mod pr_update_branch;
 
 #[path = "check_log.rs"]
 mod check_log;

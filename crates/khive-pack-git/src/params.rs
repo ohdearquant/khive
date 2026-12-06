@@ -200,6 +200,12 @@ arguments!(PrReady {
     expected_head,
     session_id
 });
+arguments!(PrUpdateBranch {
+    repo,
+    number,
+    expected_head,
+    session_id
+});
 arguments!(Fetch {
     repo,
     r#ref,
@@ -287,6 +293,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.pr_edit" => decode::<PrEdit>(verb, params),
         "git.pr_close" => decode::<PrClose>(verb, params),
         "git.pr_ready" => decode::<PrReady>(verb, params),
+        "git.pr_update_branch" => decode::<PrUpdateBranch>(verb, params),
         "git.fetch" => decode::<Fetch>(verb, params),
         "git.init" => decode::<Init>(verb, params),
         "git.checkout" => decode::<Checkout>(verb, params),

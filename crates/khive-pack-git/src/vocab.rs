@@ -72,7 +72,7 @@ pub(crate) static GIT_ENTITY_TYPES: [EntityTypeDef; 1] = [EntityTypeDef {
 /// still `Commissive` — the speaker commits a persistent change, exactly the
 /// same illocutionary force as `create`/`link`, just against a different
 /// substrate (a git repo instead of khive's own storage).
-pub(crate) static GIT_HANDLERS: [HandlerDef; 32] = [
+pub(crate) static GIT_HANDLERS: [HandlerDef; 33] = [
     crate::local_vocab::INIT,
     crate::local_vocab::CHECKOUT,
     crate::local_vocab::DIFF,
@@ -250,4 +250,5 @@ pub(crate) static GIT_HANDLERS: [HandlerDef; 32] = [
     crate::local_vocab::BRANCH_DELETE,
     crate::local_vocab::MERGE,
     crate::remote_vocab::PR_READY,
+    crate::remote_vocab::PR_UPDATE_BRANCH,
 ];

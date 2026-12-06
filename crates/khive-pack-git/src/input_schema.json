@@ -656,6 +656,33 @@
     ],
     "additionalProperties": false
   },
+  "git.pr_update_branch": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "number": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "expected_head": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "session_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "required": [
+      "repo",
+      "number",
+      "expected_head"
+    ],
+    "additionalProperties": false
+  },
   "git.check_log": {
     "type": "object",
     "properties": {

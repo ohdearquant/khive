@@ -1054,6 +1054,7 @@ impl GitPack {
                         | "git.pr_edit"
                         | "git.pr_close"
                         | "git.pr_ready"
+                        | "git.pr_update_branch"
                 ) {
                     // No such platform operation has receipt-specific evidence. An absent PR or
                     // review cannot prove that the original write did not happen, and a later
@@ -1172,6 +1173,7 @@ impl GitPack {
                 | "git.pr_edit"
                 | "git.pr_close"
                 | "git.pr_ready"
+                | "git.pr_update_branch"
         ) {
             self.emit_write_result_audit(
                 token,
