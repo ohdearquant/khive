@@ -34,6 +34,7 @@ reqwest = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["bundled", "hooks"] }
 khive-db = { version = "0.26.0", path = "../khive-db", features = ["test-support"] }
 khive-pack-kg = { version = "0.26.0", path = "../khive-pack-kg" }
 lattice-embed = { workspace = true }

@@ -63,7 +63,7 @@ async fn latest_receipt(
     let Some(id) = latest else {
         return Ok(None);
     };
-    let note = runtime.notes(token)?.get_note(id).await?;
+    let note = runtime.notes_async(token).await?.get_note(id).await?;
     Ok(note
         .as_ref()
         .filter(|note| crate::receipt::has_receipt_provenance(note.properties.as_ref()))
@@ -2188,3 +2188,7 @@ mod query_tests;
 #[cfg(test)]
 #[path = "refresh_metadata_tests.rs"]
 mod metadata_tests;
+
+#[cfg(test)]
+#[path = "refresh_note_initialization_tests.rs"]
+mod note_initialization_tests;
