@@ -880,10 +880,11 @@ fn cli_actor_flag_populates_actor_id() {
         Some("lambda:agent-x"),
         "--actor flag must populate actor_id (flag==env parity), not just default_namespace"
     );
+    // Implicit writes use local. An explicit namespace argument selects a different write scope.
     assert_eq!(
         resolved.default_namespace.as_str(),
         "lambda:agent-x",
-        "the flag still sets the write namespace"
+        "the flag also sets the default read namespace"
     );
 }
 
