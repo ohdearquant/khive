@@ -968,6 +968,8 @@ mod events_wal_policy_tests;
 #[cfg(test)]
 mod request_read_cancellation_tests;
 #[cfg(test)]
+mod stdio_wal_progress_tests;
+#[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
 
