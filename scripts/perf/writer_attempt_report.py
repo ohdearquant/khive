@@ -160,7 +160,11 @@ def service_micros(row):
 
 
 def admission_deadline_evidence(arrivals, sink_lines_by_file, *, deadline_ms, dropped):
-    """Join actual capacity wait, never client roundtrip or admitted queue age."""
+    """Join actual capacity wait, never client roundtrip or admitted queue age.
+
+    Only writer_attempt rows prove late admission. Saturation rows describe timer firing instead; their wait
+    excess is summarized per valid matched row, while request counts and final completion states are distinct.
+    """
     requested = {}
     for arrival in arrivals:
         request_id = arrival.get("request_id")
@@ -169,6 +173,7 @@ def admission_deadline_evidence(arrivals, sink_lines_by_file, *, deadline_ms, dr
         requested[request_id] = arrival
 
     measured, saturated, late, missing = set(), set(), set(), set()
+    saturation_excess = []
     incomplete_sink = dropped != 0
     for lines in sink_lines_by_file.values():
         for segment in parse_sink_lines(lines):
@@ -187,7 +192,8 @@ def admission_deadline_evidence(arrivals, sink_lines_by_file, *, deadline_ms, dr
                 measured.add(request_id)
                 if row["kind"] == "queue_saturation":
                     saturated.add(request_id)
-                if waited > deadline_ms * 1000:
+                    saturation_excess.append(max(0, waited - deadline_ms * 1000))
+                elif waited > deadline_ms * 1000:
                     late.add(request_id)
 
     for request_id, arrival in requested.items():
@@ -198,6 +204,8 @@ def admission_deadline_evidence(arrivals, sink_lines_by_file, *, deadline_ms, dr
             missing.add(request_id)
         if arrival.get("error_code") == "writer_queue_saturated" and request_id not in saturated:
             missing.add(request_id)
+    saturated_then_completed = sorted(request_id for request_id in saturated
+                                      if requested[request_id]["state"] == "completed")
     return {
         "complete": not missing and not incomplete_sink and bool(measured),
         "sink_incomplete": incomplete_sink,
@@ -205,6 +213,10 @@ def admission_deadline_evidence(arrivals, sink_lines_by_file, *, deadline_ms, dr
         "missing_request_ids": sorted(missing),
         "late_request_ids": sorted(late),
         "late_by_class": dict(Counter(requested[request_id]["op"] for request_id in late)),
+        "saturated_request_ids": sorted(saturated),
+        "saturation_wait_excess_micros": summarize(saturation_excess),
+        "saturated_then_completed": len(saturated_then_completed),
+        "saturated_then_completed_request_ids": saturated_then_completed,
     }
 
 
@@ -383,7 +395,7 @@ def build_point_report(arrival_report, sink_lines_by_file, *, loss_limit=0.01, u
             raise ReportError(f"sink segment in {segment['file']} has no heartbeat after the run window ends, so its "
                               "drop counter does not cover the run")
     losses = [dict(segment_loss(s), file=s["file"]) for s in segments]
-    total = {key: sum(l[key] for l in losses) for key in ("expected", "written", "gaps", "dropped")}
+    total = {key: sum(loss[key] for loss in losses) for key in ("expected", "written", "gaps", "dropped")}
     denominator = total["written"] + total["dropped"]
     total["loss_upper"] = total["dropped"] / denominator if denominator else 0.0
     attempts = [row for s in segments for row in s["attempts"]]

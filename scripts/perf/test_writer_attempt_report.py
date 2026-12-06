@@ -55,8 +55,57 @@ class AdmissionDeadlineEvidenceTests(unittest.TestCase):
         saturation["admission_wait_micros"] += 1
         sink["one"][2] = line(saturation)
         report = war.admission_deadline_evidence(arrivals, sink, deadline_ms=100, dropped=0)
-        self.assertEqual(report["late_request_ids"], [rid(1)])
-        self.assertEqual(report["late_by_class"], {"stream.append": 1})
+        self.assertEqual(report["late_request_ids"], [])
+        self.assertEqual(report["late_by_class"], {})
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["saturated_request_ids"], [rid(1)])
+        excess = report["saturation_wait_excess_micros"]
+        self.assertEqual({key: excess[key] for key in ("n", "p50", "p99", "max")},
+                         {"n": 1, "p50": 1, "p99": 1, "max": 1})
+        self.assertEqual(report["saturated_then_completed"], 0)
+        self.assertEqual(report["saturated_then_completed_request_ids"], [])
+
+    def test_admitted_one_microsecond_past_deadline_counts_without_tolerance(self):
+        arrivals = [arrival(0, "update"), arrival(1, "stream.append")]
+        rows = [dict(attempt(1, rid(0)), admission_wait_micros=100_001, admission_timeout_micros=100_000),
+                dict(attempt(2, rid(1)), admission_wait_micros=100_000, admission_timeout_micros=100_000)]
+        sink = {"one": [line(row) for row in (STARTUP, *rows, CLOSING_BEAT)]}
+        report = war.admission_deadline_evidence(arrivals, sink, deadline_ms=100, dropped=0)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["late_request_ids"], [rid(0)])
+        self.assertEqual(report["late_by_class"], {"update": 1})
+        self.assertEqual(report["saturated_request_ids"], [])
+        self.assertEqual(report["saturation_wait_excess_micros"], {"n": 0})
+
+    def test_mixed_rows_keep_admission_lateness_and_distinct_saturated_completions(self):
+        arrivals = [arrival(0, "update"), arrival(1, "stream.append"),
+                    dict(arrival(2, "update", "failed"), error_code="writer_queue_saturated")]
+
+        def saturation(sequence, waited):
+            return {"kind": "queue_saturation", "request_id": rid(sequence), "ts_utc": INSIDE,
+                    "admission_wait_micros": waited, "admission_timeout_micros": 100_000}
+
+        # Request 0 has two saturation rows and two admitted attempts; it counts once in each request set.
+        # Request 1 has a late-firing saturation timer but an on-time admitted attempt; it is not late.
+        rows = [saturation(0, 100_005), saturation(1, 100_001), saturation(0, 100_009),
+                saturation(2, 100_000),
+                dict(attempt(1, rid(0)), admission_wait_micros=100_001, admission_timeout_micros=100_000),
+                dict(attempt(2, rid(0)), admission_wait_micros=100_002, admission_timeout_micros=100_000),
+                dict(attempt(3, rid(1)), admission_wait_micros=50, admission_timeout_micros=100_000)]
+        for ordered_rows in (rows, list(reversed(rows))):
+            with self.subTest(reversed=ordered_rows is not rows):
+                sink = {"one": [line(row) for row in (STARTUP, *ordered_rows, CLOSING_BEAT)]}
+                report = war.admission_deadline_evidence(arrivals, sink, deadline_ms=100, dropped=0)
+                self.assertTrue(report["complete"])
+                self.assertEqual(report["measured_requests"], 3)
+                self.assertEqual(report["late_request_ids"], [rid(0)])
+                self.assertEqual(report["late_by_class"], {"update": 1})
+                self.assertEqual(report["saturated_request_ids"], [rid(0), rid(1), rid(2)])
+                self.assertEqual(report["saturated_then_completed"], 2)
+                self.assertEqual(report["saturated_then_completed_request_ids"], [rid(0), rid(1)])
+                excess = report["saturation_wait_excess_micros"]
+                self.assertEqual({key: excess[key] for key in ("n", "p50", "p99", "max")},
+                                 {"n": 4, "p50": 5, "p99": 9, "max": 9})
 
     def test_loss_or_missing_saturation_evidence_cannot_prove_all_requests(self):
         refused = dict(arrival(0, "stream.append", "failed"), error_code="writer_queue_saturated")

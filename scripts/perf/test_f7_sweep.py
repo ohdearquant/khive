@@ -175,11 +175,37 @@ class ExecuteTests(unittest.TestCase):
         self.assertIn("[sweep-100] workers=100 attempts expected=4 written=4 gaps=0 dropped=0 loss_upper=0.0000",
                       lines[0])
         self.assertIn("verdict=WITHIN", lines[0])
-        self.assertTrue(lines[1].startswith("[pair-1-off] workers=100 attempt log off"))
+        self.assertIn("refused=0", lines[0])
+        self.assertEqual(lines[1], "[pair-1-off] workers=100 attempt log off; arrivals 4 completed 4 "
+                         "failed 0 refused 0 outstanding 0")
         self.assertTrue(lines[-1].startswith("attempt-log cost, on minus off, pooled over 2 rounds: stream.append"))
         self.assertEqual(summary["paired_cost"]["classes"]["stream.append"]["off"]["n"], 8)
         self.assertEqual(lines[-2], "sink heartbeat 1000 ms and settle 3.0 s on every run, both paired arms included")
         self.assertEqual(summary["sink_conditions"], [(1000, 3.0)])
+
+    def test_closing_lines_include_refused_arrivals_without_changing_counts(self):
+        states = ["completed", "completed", "completed", "refused"]
+        _, rc, lines, _ = self.run_plan(FakeHarness(states={"pair-1-off": states}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines[1], "[pair-1-off] workers=100 attempt log off; arrivals 4 completed 3 "
+                         "failed 0 refused 1 outstanding 0")
+        reading = {"verdict": "OFF", "arrival": {"counts": {
+            "submitted": 6000, "completed": 5980, "failed": 0, "refused": 20, "outstanding": 0,
+        }}}
+        before = json.dumps(reading, sort_keys=True)
+        self.assertEqual(sweep.run_line({"name": "pair-1-off", "workers": 100}, reading),
+                         "[pair-1-off] workers=100 attempt log off; arrivals 6000 completed 5980 "
+                         "failed 0 refused 20 outstanding 0")
+        self.assertEqual(json.dumps(reading, sort_keys=True), before)
+        reading.update(verdict="WITHIN", point={
+            "loss": {"expected": 5980, "written": 5980, "gaps": 0, "dropped": 0, "loss_upper": 0.0},
+            "utilization": 0.5, "queue_wait_micros": {"p99": 5}, "verdict": "WITHIN", "verdict_reason": None,
+        })
+        before = json.dumps(reading, sort_keys=True)
+        self.assertEqual(sweep.run_line({"name": "pair-1-on", "workers": 100}, reading),
+                         "[pair-1-on] workers=100 attempts expected=5980 written=5980 gaps=0 dropped=0 "
+                         "loss_upper=0.0000 utilization=0.500 queue_wait_p99_us=5 refused=20 verdict=WITHIN")
+        self.assertEqual(json.dumps(reading, sort_keys=True), before)
 
     def test_void_point_runs_again_and_keeps_the_void_run_on_record(self):
         summary, rc, lines, names = self.run_plan(FakeHarness(drops={"sweep-100": 1}))
@@ -519,6 +545,36 @@ class OverloadTests(unittest.TestCase):
         self.assertEqual(overloaded["overload"]["load_acceptance"], "PASS")
         self.assertIn("deadline_acceptance=UNVERIFIED", lines[1])
         self.assertIn("outcome_unknown=1", lines[1])
+
+    def test_overload_reports_saturation_excess_and_preserves_the_strict_admission_gate(self):
+        fake = OverloadHarness()
+        plan = sweep.plan_runs([100], aa=False, paired_workers=50, paired_rounds=0, overload=OVERLOAD)[1:]
+        for excess, deadline_status, expected_rc in ((0, "PASS", 0), (1, "FAIL", 1)):
+            def spawn(argv, stdout=None, stderr=None):
+                result = fake(argv, stdout, stderr)
+                directory = pathlib.Path(argv[argv.index("--report") + 1]).parent
+                sink = directory / "sink" / "writer_timeouts.1.ndjson"
+                rows = [json.loads(line) for line in sink.read_text().splitlines()]
+                for row in rows:
+                    if row["kind"] == "writer_attempt":
+                        row["admission_timeout_micros"] = 100_000
+                        row["admission_wait_micros"] = 100_000 + excess if row["attempt_seq"] == 1 else 10
+                for seq, wait in ((0, 100_001), (1, 100_009)):
+                    rows.append({"kind": "queue_saturation", "request_id": (PREFIX << BITS) | seq,
+                                 "admission_wait_micros": wait, "admission_timeout_micros": 100_000})
+                sink.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                return result
+
+            lines = []
+            with self.subTest(excess=excess), tempfile.TemporaryDirectory() as tmp:
+                summary, rc = sweep.execute(plan, pathlib.Path(tmp), args(), spawn=spawn, emit=lines.append)
+                self.assertEqual(rc, expected_rc)
+                report = summary["runs"][0]["overload"]
+                self.assertEqual(report["admission_deadline_acceptance"], deadline_status)
+                self.assertEqual(report["totals"]["late_admission"], excess)
+                self.assertEqual(report["admission_timing"]["saturated_then_completed"], 1)
+                self.assertIn("saturated_requests=2 saturated_then_completed=1", lines[0])
+                self.assertIn("saturation_wait_excess_us p50=9 p99=9 max=9", lines[0])
 
     def test_overload_preserves_loss_retry_and_daemon_crash_refusal(self):
         plan = sweep.plan_runs([100], aa=False, paired_workers=50, paired_rounds=0, overload=OVERLOAD)[1:]

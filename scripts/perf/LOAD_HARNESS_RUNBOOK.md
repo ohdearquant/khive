@@ -122,10 +122,12 @@ the actor's original inbox fixture IDs.
 `--overload-admission-deadline-ms`. Use the ceiling measured for the same
 workload on the same host and an offered rate above it. The report separates
 typed store refusals, uncertain outcomes, completed writes, and client
-refusals by operation. It checks the configured bound against measured
-capacity wait in the writer sink. Client roundtrip includes routing and
-reply delivery. Missing timing, an undrained request, or loss in the sink
-leaves the deadline unverified.
+refusals by operation. The deadline check uses capacity wait from admitted
+writer attempts. The report separately gives p50, p99, and maximum wait
+excess for queue-saturation rows, along with the distinct requests that
+saturated and later completed. Client roundtrip includes routing and reply
+delivery. Missing timing, an undrained request, or loss in the sink leaves
+the deadline unverified.
 
 Add `--verify-acks` to an open-loop F7 harness run to read every acknowledged
 write after drain. Use `--mix f7` to exercise all five classes. Each update in

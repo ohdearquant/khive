@@ -259,7 +259,8 @@ def run_line(run, reading):
     if reading["verdict"] == "OFF":
         counts = reading["arrival"].get("counts", {})
         return (f"{head} attempt log off; arrivals {counts.get('submitted')} completed {counts.get('completed')} "
-                f"failed {counts.get('failed', 0)} outstanding {counts.get('outstanding', 0)}")
+                f"failed {counts.get('failed', 0)} refused {counts.get('refused', 0)} "
+                f"outstanding {counts.get('outstanding', 0)}")
     point = reading["point"]
     loss = point["loss"]
     if "overload" in reading:
@@ -267,14 +268,24 @@ def run_line(run, reading):
         counts = "; ".join(f"{op}: " + ", ".join(f"{k}={row[k]}" for k in
                             ("completed", "store_refused", "queue_saturated", "outcome_unknown", "other_failed", "refused",
                              "outstanding", "late_admission")) for op, row in report["classes"].items())
+        timing = report["admission_timing"]
+        saturation = ""
+        if timing is not None:
+            saturation = (f"; saturated_requests={len(timing['saturated_request_ids'])} "
+                          f"saturated_then_completed={timing['saturated_then_completed']}")
+            excess = timing["saturation_wait_excess_micros"]
+            if excess["n"]:
+                saturation += (f" saturation_wait_excess_us p50={excess['p50']} "
+                               f"p99={excess['p99']} max={excess['max']}")
         return (f"{head} overload verdict={reading['verdict']} load={report['load_acceptance']} "
                 f"admission_deadline_ms={report['writer_admission']['deadline_ms']} "
                 f"deadline_acceptance={report['admission_deadline_acceptance']} "
-                f"loss_upper={loss['loss_upper']:.4f}; {counts}"
+                f"loss_upper={loss['loss_upper']:.4f}; {counts}{saturation}"
                 + (f"; {report['admission_evidence_gap']}" if report["admission_evidence_gap"] else ""))
     return (f"{head} attempts expected={loss['expected']} written={loss['written']} gaps={loss['gaps']} "
             f"dropped={loss['dropped']} loss_upper={loss['loss_upper']:.4f} utilization={point['utilization']:.3f} "
-            f"queue_wait_p99_us={point['queue_wait_micros'].get('p99')} verdict={point['verdict']}"
+            f"queue_wait_p99_us={point['queue_wait_micros'].get('p99')} "
+            f"refused={reading['arrival'].get('counts', {}).get('refused', 0)} verdict={point['verdict']}"
             + (f" ({point['verdict_reason']})" if point["verdict_reason"] else "")
             + (burst_text(point["burst_drain"]) if point.get("burst_drain") else ""))
 
