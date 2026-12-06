@@ -1932,27 +1932,33 @@ pub(super) async fn run_exec_inline_with_forward(
 /// bulk-apply paths). See
 /// `crates/kkernel/docs/design.md#exec-local-dispatch-fallback-server-adr-067-adr-028-8`
 /// for why this must agree with the daemon's own multi-backend boot logic.
-pub(super) async fn build_local_fallback_server(
+// Keep the complete boot state machine behind a pointer in both exec
+// continuations. Configuration and registry state otherwise enlarge every
+// enclosing inline/ops-file future, even when its other branches stay idle.
+pub(super) fn build_local_fallback_server<'a>(
     cfg: RuntimeConfig,
-    khive_cfg: &KhiveConfig,
-    cli_db_override: Option<&str>,
-    db_anchor: Option<&std::path::Path>,
-) -> Result<KhiveMcpServer> {
-    // Held across the real-host async schema/application coordinator and pack
-    // assembly; dropped only after the fully wired server is ready.
-    let _boot_guard = acquire_local_construction_guard(&cfg)?;
-    if khive_cfg.backends.is_empty() {
-        let rt = build_single_backend_runtime(cfg, khive_cfg).await?;
-        let env_fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
-        Ok(
-            KhiveMcpServer::new_with_mounts_and_config(rt, Some(khive_cfg))
+    khive_cfg: &'a KhiveConfig,
+    cli_db_override: Option<&'a str>,
+    db_anchor: Option<&'a std::path::Path>,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<KhiveMcpServer>> + 'a>> {
+    Box::pin(async move {
+        // Held across the real-host async schema/application coordinator and pack
+        // assembly; dropped only after the fully wired server is ready.
+        let _boot_guard = acquire_local_construction_guard(&cfg)?;
+        if khive_cfg.backends.is_empty() {
+            let rt = build_single_backend_runtime(cfg, khive_cfg).await?;
+            let env_fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
+            Ok(
+                KhiveMcpServer::new_with_mounts_and_config(rt, Some(khive_cfg))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .with_default_output_format(env_fmt),
+            )
+        } else {
+            build_server_multi_backend_with_db_anchor(cfg, khive_cfg, cli_db_override, db_anchor)
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_default_output_format(env_fmt),
-        )
-    } else {
-        build_server_multi_backend_with_db_anchor(cfg, khive_cfg, cli_db_override, db_anchor).await
-    }
+        }
+    })
 }
 
 pub(super) struct AtomicSavePublishFailure {
