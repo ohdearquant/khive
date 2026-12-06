@@ -182,6 +182,68 @@ async fn a37_issue_close_names_the_opener_evidence_it_used() {
 }
 
 #[tokio::test]
+async fn a37_an_issue_open_receipt_for_another_platform_repository_is_no_evidence() {
+    let f = Fixture::new(true, None).await;
+    let mut numbers = Vec::new();
+    for _ in 0..2 {
+        let opened = f
+            .call(
+                &f.actor,
+                "git.issue_open",
+                json!({"title":"Issue title", "body":""}),
+            )
+            .await
+            .unwrap();
+        let n = opened["number"].as_u64().unwrap();
+        // The platform names an author other than the caller's account, so only the receipt
+        // can prove the opener.
+        f.remote
+            .state
+            .lock()
+            .unwrap()
+            .issues
+            .get_mut(&n)
+            .unwrap()["user"]["login"] = json!("someone-else");
+        numbers.push(n);
+    }
+    let (moved, kept) = (numbers[0], numbers[1]);
+    // The first receipt reads as one recorded while this repository mapped to another platform
+    // repository with an issue of the same number.
+    let mut writer = f.rt.sql().writer().await.unwrap();
+    let changed = writer
+        .execute(SqlStatement {
+            sql: "UPDATE git_receipts SET result=json_set(result,'$.slug','fixture/elsewhere') \
+                  WHERE actor=?1 AND verb='git.issue_open' AND json_extract(result,'$.number')=?2"
+                .into(),
+            params: vec![
+                SqlValue::Text(f.actor.clone()),
+                SqlValue::Integer(i64::try_from(moved).unwrap()),
+            ],
+            label: Some("fixture_receipt_other_slug".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(writer);
+
+    let receipt = f
+        .refusal(&f.actor, "git.issue_close", json!({"number":moved}), "not_opener")
+        .await;
+    assert_eq!(receipt.result["authority"]["source"], "policy");
+    assert_ne!(receipt.result["authority"]["policy"]["decision"], "allow");
+    assert!(issue_calls(&f, "PATCH").is_empty());
+    assert_eq!(f.remote.state.lock().unwrap().issues[&moved]["state"], "open");
+
+    // Control: the receipt still recorded against this platform repository proves the opener.
+    let result = f
+        .call(&f.actor, "git.issue_close", json!({"number":kept}))
+        .await
+        .unwrap();
+    assert_eq!(result["authority"], json!({"source":"issue_open_receipt"}));
+    assert_eq!(issue_calls(&f, "PATCH").len(), 1);
+}
+
+#[tokio::test]
 async fn a37_malformed_issue_write_arguments_refuse_before_policy_and_network() {
     let f = Fixture::new(true, None).await;
     seeded_issue(&f, 1, "author", "open");
