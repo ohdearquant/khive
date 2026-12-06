@@ -182,10 +182,13 @@ copies without affecting routing or authorization.
 Two addressing modes govern where the inbound copy lands:
 
 - **Actor-addressed** ([ADR-057](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-057-comm-actor-addressed-delivery.md)) —
-  `to` carries an actor label (e.g. `"lambda:leo"`) stamped into
-  `to_actor`/`from_actor` properties. Both copies land in the caller's
-  namespace; recall is actor-filtered, not namespace-filtered. This is the
-  common case.
+  `to` carries the recipient's actor label (e.g. `"lambda:leo"`); `to_actor`
+  and `from_actor` record the recipient and sender. Both copies use the
+  request's write namespace, which defaults to `local`. The flag in
+  `mcp --namespace tenant_0` sets the actor and default read scope. Pass
+  `namespace="tenant_0"` explicitly to `comm.send` to write both copies there
+  when the caller has write access. Inbox reads apply actor filtering within
+  the selected read scope. This is the common case.
 - **Cross-namespace** (original [ADR-040](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-040-communication-and-schedule-packs.md) model) —
   when `to` is a bare namespace different from the sender's and no actor label
   is supplied, delivery is gated by the sender's
