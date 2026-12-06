@@ -529,7 +529,7 @@ jobs:
       # so every branch names every job it produces.
       matrix:
         include: ${{ fromJSON(github.event_name == 'pull_request'
-          && (startsWith(github.head_ref, 'codex/')
+          && (startsWith(github.head_ref, 'work/')
           || startsWith(github.head_ref, 'split/')
           || startsWith(github.head_ref, 'app/')
           || startsWith(github.head_ref, 'docs/'))
