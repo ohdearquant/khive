@@ -77,7 +77,9 @@ async fn registered_observation_hook_keeps_append_and_atomic_batch_refusals_unkn
                     {"op":"append", "stream":"hooked", "record":{}},
                     {"op":"append", "stream":"hooked", "record":{}, "embed":false}
                 ]}),
-                2,
+                // Atomic append members use direct note plans, not prepare_create.
+                // Registry presence still conservatively excludes sole-write proof.
+                0,
             ),
         ] {
             let directory = tempfile::tempdir().unwrap();
