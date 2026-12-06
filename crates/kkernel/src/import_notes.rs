@@ -157,7 +157,8 @@ pub async fn run(args: ImportNotesArgs) -> Result<()> {
     let backend = khive_db::StorageBackend::sqlite(&args.db)
         .with_context(|| format!("open {}", args.db.display()))?;
     let notes = backend
-        .notes()
+        .notes_async()
+        .await
         .map_err(|e| anyhow!("open the note store: {e}"))?;
 
     let mut total = Tally::default();
