@@ -75,6 +75,7 @@ pub mod reconcile;
 mod recovery_tests;
 pub mod refs;
 mod remote_handlers;
+mod remote_refusal;
 #[cfg(all(test, unix))]
 mod remote_tests;
 pub mod remote_transport;

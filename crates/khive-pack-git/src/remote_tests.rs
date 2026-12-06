@@ -211,6 +211,28 @@ impl RemoteTransport for Recording {
         }
         Ok(json!({"login":Self::login(token)}))
     }
+    async fn viewer_reported(&self, token: &str) -> Result<Value, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure("GRAPHQL", "viewer") {
+            return Err(failure);
+        }
+        self.viewer(token).await.map_err(ApiFailure::Remote)
+    }
+    async fn review_decision_reported(
+        &self,
+        token: &str,
+        slug: &str,
+        number: u64,
+    ) -> Result<Value, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure(
+            "GRAPHQL",
+            &format!("repos/{slug}/pulls/{number}/review-decision"),
+        ) {
+            return Err(failure);
+        }
+        self.review_decision(token, slug, number)
+            .await
+            .map_err(ApiFailure::Remote)
+    }
     async fn remote_ref(
         &self,
         token: Option<&str>,
@@ -1033,3 +1055,5 @@ include!("remote_tests/branch_delete_tests.rs");
 include!("remote_tests/issue_open_tests.rs");
 
 include!("remote_tests/api_refusal_tests.rs");
+
+include!("remote_tests/api_refusal_step_tests.rs");

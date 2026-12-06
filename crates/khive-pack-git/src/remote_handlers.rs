@@ -12,9 +12,10 @@ use crate::local_handlers::{
     checked_policy, denied, gate_reason, oid, optional, required, validate_keys, Failure,
 };
 use crate::receipts::{self, Disposition, Receipt};
+use crate::remote_refusal::RefusalStep;
 use crate::remote_transport::{
-    ApiFailure, ApiRequest, FetchFailure, FetchRequest, Fetched, PushFailure, PushRefusal,
-    PushRequest, RemoteError,
+    ApiRequest, FetchFailure, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest,
+    RemoteError,
 };
 use crate::sql::sql;
 use crate::write_argv::{reject_force, validate_ref_name, validate_repo_path};
@@ -44,30 +45,6 @@ impl From<RemoteError> for Failure {
             RemoteError::Unavailable => Self::refused("remote_unavailable"),
             RemoteError::InvalidResponse => Self::refused("remote_response"),
             RemoteError::Unknown => Self::unknown("remote_unknown"),
-        }
-    }
-}
-
-impl From<ApiFailure> for Failure {
-    fn from(error: ApiFailure) -> Self {
-        match error {
-            ApiFailure::Remote(error) => error.into(),
-            ApiFailure::Refused(refusal) => {
-                let mut detail = format!("status {}", refusal.status());
-                if let Some(message) = refusal.message() {
-                    detail.push_str(": ");
-                    detail.push_str(message);
-                }
-                if refusal.message_cut() {
-                    detail.push_str(" [cut at 1000 characters]");
-                }
-                Self {
-                    reason: "remote_refused",
-                    ambiguous: false,
-                    detail: Some(detail),
-                    remote_refusal: Some(refusal),
-                }
-            }
         }
     }
 }
@@ -628,12 +605,17 @@ impl GitPack {
             return Err(Failure::refused("repository_identity"));
         }
         let account = match identity.identity_proof {
-            GitIdentityProof::User => self.api(secret, "GET", "user".into(), None).await?,
+            GitIdentityProof::User => self
+                .api(secret, "GET", "user".into(), None)
+                .await
+                .map_err(|error| error.at_pr_step(verb, RefusalStep::IdentityRead))?,
             GitIdentityProof::Installation => self
                 .remote_transport()
                 .viewer_reported(secret)
                 .await
-                .map_err(Failure::from)?,
+                .map_err(|error| {
+                    Failure::from(error).at_pr_step(verb, RefusalStep::IdentityRead)
+                })?,
         };
         let login = observed_string(&account, "/login")?;
         if !login.eq_ignore_ascii_case(&identity.platform_identity) {
@@ -641,7 +623,8 @@ impl GitPack {
         }
         let remote = self
             .api(secret, "GET", format!("repos/{}", target.slug), None)
-            .await?;
+            .await
+            .map_err(|error| error.at_pr_step(verb, RefusalStep::RepositoryRead))?;
         if observed_string(&remote, "/full_name")? != target.slug
             || observed_string(&remote, "/visibility")? != target.visibility
         {
@@ -663,7 +646,8 @@ impl GitPack {
                 endpoint(&target.slug, &format!("pulls/{n}")),
                 None,
             )
-            .await?;
+            .await
+            .map_err(|error| error.at_pr_step(verb, RefusalStep::PullRequestRead))?;
         let head = observed_sha(&pr, "/head/sha")?;
         let expected = required(params, "expected_head")?.to_ascii_lowercase();
         if head != expected {
@@ -746,7 +730,8 @@ impl GitPack {
                         json!({"event":verdict, "body":text(params,"body")?, "commit_id":expected}),
                     ),
                 )
-                .await?;
+                .await
+                .map_err(|error| error.at_step(RefusalStep::ReviewSubmit))?;
             let sha = observed_sha(&reply, "/commit_id").map_err(after_effect)?;
             let state = observed_string(&reply, "/state")
                 .map_err(after_effect)?
@@ -801,7 +786,8 @@ impl GitPack {
         let review = self
             .remote_transport()
             .review_decision_reported(secret, &target.slug, n)
-            .await?;
+            .await
+            .map_err(|error| Failure::from(error).at_step(RefusalStep::ReviewDecisionRead))?;
         receipt.result["review_decision"] = json!({
             "source":"github.pullRequest.reviewDecision",
             "value":review.get("reviewDecision"),
@@ -819,7 +805,7 @@ impl GitPack {
         receipt.result["slug"] = json!(target.slug);
         receipt.result["remote"] = json!(target.remote);
         receipts::persist(self.runtime(), receipt).await?;
-        let merged = self.api(secret, "PUT", endpoint(&target.slug, &format!("pulls/{n}/merge")), Some(json!({"merge_method":params["method"], "commit_title":params["subject"], "commit_message":params["body"], "sha":expected}))).await?;
+        let merged = self.api(secret, "PUT", endpoint(&target.slug, &format!("pulls/{n}/merge")), Some(json!({"merge_method":params["method"], "commit_title":params["subject"], "commit_message":params["body"], "sha":expected}))).await.map_err(|error| error.at_step(RefusalStep::Merge))?;
         match merged.get("merged").and_then(Value::as_bool) {
             Some(true) => {}
             Some(false) => return Err(Failure::refused("merge_refused")),
@@ -1002,7 +988,8 @@ impl GitPack {
                 endpoint(&target.slug, &format!("git/ref/heads/{}", segment(head))),
                 None,
             )
-            .await?;
+            .await
+            .map_err(|error| error.at_step(RefusalStep::HeadRefRead))?;
         if observed_sha(&branch, "/object/sha")? != expected {
             return Err(Failure::refused("expected_head_mismatch"));
         }
@@ -1019,7 +1006,8 @@ impl GitPack {
                 endpoint(&target.slug, "pulls"),
                 Some(request),
             )
-            .await?;
+            .await
+            .map_err(|error| error.at_step(RefusalStep::Create))?;
         let sha = observed_sha(&reply, "/head/sha").map_err(after_effect)?;
         let n = reply
             .get("number")
@@ -1183,7 +1171,8 @@ impl GitPack {
                     ),
                     None,
                 )
-                .await?;
+                .await
+                .map_err(|error| error.at_step(RefusalStep::ReviewListRead))?;
             let rows = rows
                 .as_array()
                 .ok_or_else(|| Failure::refused("remote_response"))?;

@@ -20,7 +20,7 @@ pub(crate) struct Failure {
     pub(crate) reason: &'static str,
     pub(crate) ambiguous: bool,
     pub(crate) detail: Option<String>,
-    pub(crate) remote_refusal: Option<crate::remote_transport::ApiRefusal>,
+    pub(crate) remote_refusal: Option<crate::remote_refusal::ReportedRefusal>,
 }
 
 impl Failure {
@@ -1133,10 +1133,13 @@ impl GitPack {
                     (failure.ambiguous, failure.reason, &failure.remote_refusal)
                 {
                     receipt.result["remote_refusal"] = json!({
-                        "status": refusal.status(),
-                        "message": refusal.message(),
-                        "message_cut": refusal.message_cut(),
+                        "status": refusal.evidence.status(),
+                        "message": refusal.evidence.message(),
+                        "message_cut": refusal.evidence.message_cut(),
                     });
+                    if let Some(step) = refusal.step {
+                        receipt.result["remote_refusal"]["step"] = json!(step.as_str());
+                    }
                 }
                 receipt.disposition = if failure.ambiguous {
                     Disposition::Unknown

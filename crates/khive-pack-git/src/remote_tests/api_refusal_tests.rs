@@ -60,7 +60,7 @@ async fn api_pr_open_distinguishes_refusals_and_preserves_the_receipt() {
         let receipt = f.last(&f.actor).await;
         assert!(
             error.ends_with(&format!(
-                "remote_refused; receipt_id={}: status 422: {message}",
+                "remote_refused; receipt_id={}: step=create; status 422: {message}",
                 receipt.id
             )),
             "{error}"
@@ -70,7 +70,7 @@ async fn api_pr_open_distinguishes_refusals_and_preserves_the_receipt() {
         assert_eq!(receipt.reason.as_deref(), Some("remote_refused"));
         assert_eq!(
             receipt.result["remote_refusal"],
-            json!({"status":422,"message":message,"message_cut":false}),
+            json!({"status":422,"message":message,"message_cut":false,"step":"create"}),
         );
         assert_eq!(f.remote.writes(), writes);
         replies.push(error);
@@ -183,6 +183,21 @@ async fn legacy_and_ambiguous_failures_do_not_gain_api_refusal_records() {
             Disposition::NotCommitted,
         ),
         (RemoteError::Unknown, "remote_unknown", Disposition::Unknown),
+        (
+            RemoteError::Unavailable,
+            "remote_unavailable",
+            Disposition::NotCommitted,
+        ),
+        (
+            RemoteError::InvalidResponse,
+            "remote_response",
+            Disposition::NotCommitted,
+        ),
+        (
+            RemoteError::RateLimited { reset: None },
+            "remote_rate_limited",
+            Disposition::NotCommitted,
+        ),
     ] {
         set_reported_failure(
             &f,
@@ -242,6 +257,6 @@ async fn api_refusal_cut_marker_is_reported_separately_from_the_message() {
     );
     assert_eq!(
         receipt.result["remote_refusal"],
-        json!({"status":422,"message":message,"message_cut":true}),
+        json!({"status":422,"message":message,"message_cut":true,"step":"create"}),
     );
 }
