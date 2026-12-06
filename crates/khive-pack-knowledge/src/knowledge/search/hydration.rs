@@ -169,7 +169,7 @@ pub(super) async fn hydrate_empty_hits(
     hydrate_empty_hits_recording(runtime, ns, hits, &mut HashSet::new()).await
 }
 
-async fn hydrate_empty_hits_recording(
+pub(super) async fn hydrate_empty_hits_recording(
     runtime: &KhiveRuntime,
     ns: &str,
     hits: &mut Vec<ScoredHit>,
@@ -203,6 +203,20 @@ async fn hydrate_empty_hits_recording(
     let mut uncertain_ids = HashSet::new();
     let mut atom_rows = Vec::new();
     for chunk in ids.chunks(HYDRATION_ID_CHUNK) {
+        if super::query_expansion::work::charge(
+            khive_runtime::ExpansionCharge::RowHydrations,
+            chunk.len(),
+        )
+        .and_then(|()| {
+            super::query_expansion::work::charge(
+                khive_runtime::ExpansionCharge::NamespaceBackendCalls,
+                1,
+            )
+        })
+        .is_err()
+        {
+            return ids.len();
+        }
         match reader.query_all(hydrate_atoms_statement(ns, chunk)).await {
             Ok(rows) => {
                 if rows.iter().any(|row| row_str(row, "id").is_none()) {
@@ -258,6 +272,20 @@ async fn hydrate_empty_hits_recording(
 
     let mut domain_rows = Vec::new();
     for chunk in missing_ids.chunks(HYDRATION_ID_CHUNK) {
+        if super::query_expansion::work::charge(
+            khive_runtime::ExpansionCharge::RowHydrations,
+            chunk.len(),
+        )
+        .and_then(|()| {
+            super::query_expansion::work::charge(
+                khive_runtime::ExpansionCharge::NamespaceBackendCalls,
+                1,
+            )
+        })
+        .is_err()
+        {
+            return ids.len();
+        }
         match reader.query_all(hydrate_domains_statement(ns, chunk)).await {
             Ok(rows) => {
                 if rows.iter().any(|row| row_str(row, "id").is_none()) {
@@ -307,6 +335,20 @@ async fn hydrate_empty_hits_recording(
         .collect();
     let mut absent = HashSet::new();
     for chunk in unresolved.chunks(HYDRATION_ID_CHUNK) {
+        if super::query_expansion::work::charge(
+            khive_runtime::ExpansionCharge::RowHydrations,
+            chunk.len(),
+        )
+        .and_then(|()| {
+            super::query_expansion::work::charge(
+                khive_runtime::ExpansionCharge::NamespaceBackendCalls,
+                1,
+            )
+        })
+        .is_err()
+        {
+            return ids.len();
+        }
         // Failed or malformed evidence is not absence. Preserve degradation and
         // do not expose the presence query or its IDs through an error payload.
         if let Ok(rows) = reader
