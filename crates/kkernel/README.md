@@ -191,3 +191,9 @@ Governed by [ADR-016](https://github.com/ohdearquant/khive/blob/main/docs/adr/AD
 ## License
 
 Apache-2.0.
+
+See [coordinated entity reranking](docs/cosine-rerank.md) for opt-in cosine scoring
+across compatible backend vector spaces.
+
+See [automatic embedding](docs/automatic-embedding.md) for serving policy across
+MCP, exec, and explicit reindexing.

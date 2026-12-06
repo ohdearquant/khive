@@ -26,6 +26,7 @@ pub mod checkpoint;
 #[allow(dead_code)]
 mod code_map_vfs;
 mod connection_settlement;
+mod database_copy;
 /// Durable database owner identity paired with the opened physical file.
 pub mod database_owner_identity;
 /// Read-only-by-intent database-integrity and WAL/checkpoint diagnostics.

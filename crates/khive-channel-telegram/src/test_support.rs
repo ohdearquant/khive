@@ -19,10 +19,6 @@ impl TelegramConnector for ReadyConnector {
         panic!("inbound timing fixture must not send");
     }
 
-    async fn create_forum_topic(&self, _: i64, _: &str) -> Result<i64, ChannelError> {
-        panic!("inbound timing fixture must not create a topic");
-    }
-
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>, ChannelError> {
         self.requested.lock().unwrap().push(offset);
         self.pages

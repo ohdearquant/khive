@@ -1358,6 +1358,11 @@ const EXTERNAL_ERROR_MODULES: &[(&str, &str, &str)] = &[
         "khive-mcp/src/daemon/recovery.rs",
     ),
     (
+        "khive-mcp/src/daemon.rs",
+        "startup_pack",
+        "khive-mcp/src/daemon/startup_pack.rs",
+    ),
+    (
         "khive-runtime/src/daemon.rs",
         "load_limits",
         "khive-runtime/src/daemon/load_limits.rs",
