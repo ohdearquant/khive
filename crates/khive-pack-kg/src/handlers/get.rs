@@ -266,7 +266,8 @@ impl KgPack {
         // Visible-set gating removed here; list/search keep their namespace filter (PR-B scope).
         if let Some(note) = self
             .runtime
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_note(id)
             .await
             .map_err(RuntimeError::Storage)?
@@ -416,7 +417,8 @@ impl KgPack {
         let note_ids: Vec<Uuid> = hits.iter().map(|h| h.node_id).collect();
         let notes = self
             .runtime
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_notes_batch(&note_ids)
             .await
             .map_err(RuntimeError::Storage)?;

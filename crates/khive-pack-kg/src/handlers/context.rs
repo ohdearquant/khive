@@ -521,7 +521,8 @@ async fn readable_notes(
     }
     let local = reader
         .runtime
-        .notes(reader.token)?
+        .notes_async(reader.token)
+        .await?
         .get_notes_batch(ids)
         .await
         .map_err(RuntimeError::Storage)?;
@@ -1071,7 +1072,8 @@ impl KgPack {
             .collect();
         let local_notes = self
             .runtime
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_notes_batch(&unresolved)
             .await
             .map_err(RuntimeError::Storage)?;
