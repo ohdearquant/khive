@@ -1284,6 +1284,11 @@ const EXTERNAL_ERROR_MODULES: &[(&str, &str, &str)] = &[
     ),
     (
         "khive-mcp/src/server.rs",
+        "workspace_mirror",
+        "khive-mcp/src/server/workspace_mirror.rs",
+    ),
+    (
+        "khive-mcp/src/server.rs",
         "bridge_share",
         "khive-mcp/src/server/bridge_share.rs",
     ),
