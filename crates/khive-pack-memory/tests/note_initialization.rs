@@ -12,6 +12,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 fn legacy_memory(backend: &StorageBackend) -> Uuid {
+    backend.prepare_core_schema().unwrap();
     backend.prepare_serving_store_schemas().unwrap();
     let id = Uuid::new_v4();
     backend
