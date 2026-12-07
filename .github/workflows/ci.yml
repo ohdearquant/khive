@@ -2218,6 +2218,12 @@ jobs:
       current: ${{ steps.compute_coverage.outputs.current }}
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # The test profile inherits the dev profile's debug setting; naming it
+      # keeps the instrumented test binaries at line tables if that changes.
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # The target dir is not cached between runs, so the incremental caches of
+      # the workspace crates are disk this job writes and never reads again.
+      CARGO_INCREMENTAL: "0"
       # See the model cache steps below: with this set the cache is load-bearing.
       LATTICE_OFFLINE: "1"
     steps:
@@ -2230,12 +2236,12 @@ jobs:
       # `No space left on device`. The matrix `ci` job already purges the unused
       # preinstalled toolchains to reclaim ~25GB; this gate needs the same purge.
       #
-      # Even after the purge, the instrumented target dir left the root volume
-      # near 1 GiB free, so the store's own free-space floor refused test writes
-      # under /tmp. The build output therefore goes to the runner's second
-      # volume at /mnt when one is mounted, which leaves the root volume, and
-      # the tests' temporary directories on it, the space the target used. The
-      # floor itself is not changed.
+      # Even after the purge, the measurement took the root volume, the only
+      # volume on this runner, from 112 GiB free to about 1 GiB, and the store's
+      # own free-space floor refused test writes under /tmp. The job env above
+      # and the profile file name on the measurement step reduce what the step
+      # writes; the step after it records how the rest splits. The floor itself
+      # is not changed.
       - name: Free runner disk (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -2243,14 +2249,6 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force || true
           df -h /
-          if mountpoint -q /mnt; then
-            sudo mkdir -p /mnt/cargo-target
-            sudo chown "$(id -u):$(id -g)" /mnt/cargo-target
-            echo "CARGO_TARGET_DIR=/mnt/cargo-target" >> "$GITHUB_ENV"
-            df -h /mnt
-          else
-            echo "::warning title=No second volume::/mnt is not a mount point, so the coverage build stays on the root volume."
-          fi
           # Runner speed varies between runs; name the machine so a slow coverage run can be read.
           nproc
           grep -m1 'model name' /proc/cpuinfo || true
@@ -2333,6 +2331,12 @@ jobs:
         # under contention (#2367), consuming the measurement budget.
         env:
           KHIVE_TEST_REPLAY_CHECKOUT_TIMEOUT_SECS: "300"
+          # One raw profile per instrumented binary rather than one per process:
+          # with no %p in the name, processes of the same binary merge their
+          # counters into one file as they exit. cargo-llvm-cov uses this name in
+          # place of its default, which carries %p; the step after the
+          # measurement lists the profile names, so a run shows whether it did.
+          LLVM_PROFILE_FILE_NAME: crates-%m.profraw
         run: |
           # Extract TOTAL *line* coverage from the structured JSON export, not by
           # column position. In `--summary-only` text the TOTAL row has Regions%
@@ -2361,17 +2365,29 @@ jobs:
           else
             echo "coverage profile diagnostics unavailable; running the original coverage command" >&2
           fi
-          # The free space on both volumes before the measurement; the step
-          # below prints it again after, so every run's margin is in its log.
-          df -h / /mnt || df -h /
+          # The free space before the measurement; the step below prints it
+          # again after, so every run's margin is in its log.
+          df -h /
           cargo llvm-cov --workspace --summary-only --json > /tmp/cov.json
           CURRENT=$(jq -r '.data[0].totals.lines.percent' /tmp/cov.json)
           echo "Current line coverage: ${CURRENT}%"
           echo "current=${CURRENT}" >> "$GITHUB_OUTPUT"
+      # What the measurement left on the root volume, split three ways: the
+      # instrumented build, the raw profiles and the temporary files. The ten
+      # largest profiles are listed by name, which shows whether profiles are
+      # pooled per binary or written per process.
       - name: Disk after coverage
         if: always()
         continue-on-error: true
-        run: df -h / /mnt || df -h /
+        timeout-minutes: 10
+        working-directory: crates
+        run: |
+          df -h /
+          target="${CARGO_LLVM_COV_TARGET_DIR-${CARGO_TARGET_DIR-$PWD/target}/llvm-cov-target}"
+          du -sh "$target" "$target/debug" "$target/debug/deps" "$target/debug/incremental" || true
+          find "$target" -maxdepth 1 -name '*.profraw' -printf '%s\n' | awk '{n += 1; s += $1} END {printf "raw profiles: %d files, %.1f GiB\n", n, s / 1073741824}'
+          find "$target" -maxdepth 1 -name '*.profraw' -printf '%s %f\n' | sort -rn | head -10
+          du -sxh /tmp 2>/dev/null || true
       - name: Collect failed coverage profiles
         if: always() && steps.compute_coverage.outcome == 'failure' && steps.compute_coverage.outputs.profile_diagnostics != ''
         continue-on-error: true

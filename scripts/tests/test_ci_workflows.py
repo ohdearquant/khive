@@ -512,23 +512,33 @@ class CoverageRatchetWorkflowTests(unittest.TestCase):
         # reporting and failing steps above to run at all.
         self.assertLess(int(step[0]), int(job[0]))
 
-    def test_measurement_builds_off_the_root_volume_and_logs_the_margin(self):
+    def test_measurement_limits_what_it_writes_and_logs_the_split(self):
         measurement = indented_block(workflow_text("ci.yml"), "coverage-measurement", 2)
-        # The instrumented target dir left the root volume near 1 GiB free and
+        # The measurement took the runner's only volume to about 1 GiB free and
         # the store's free-space floor refused test writes under /tmp. The
-        # build output moves to the second volume when it is mounted.
-        free = step_block(measurement, "Free runner disk (Linux)")
-        self.assertIn("if mountpoint -q /mnt; then", free)
-        self.assertIn('echo "CARGO_TARGET_DIR=/mnt/cargo-target" >> "$GITHUB_ENV"', free)
+        # target dir is not cached, so incremental caches are dropped and the
+        # test profile is held at line tables.
+        env = mapping_entries(indented_block(measurement, "env", 4))
+        self.assertIn("CARGO_PROFILE_TEST_DEBUG: line-tables-only", env)
+        self.assertIn('CARGO_INCREMENTAL: "0"', env)
         self.assertNotIn("TMPDIR", measurement)
-        # The free space before and after the measurement is in every log,
-        # including a run whose measurement failed.
+        self.assertNotIn("/mnt", measurement)
+        # Raw profiles are pooled per instrumented binary: no %p in the name.
         compute = step_block(measurement, "Compute coverage")
-        self.assertLess(compute.index("df -h / /mnt"), compute.index("cargo llvm-cov"))
+        names = re.findall(r"(?m)^          LLVM_PROFILE_FILE_NAME: (\S+)$", compute)
+        self.assertEqual(len(names), 1)
+        self.assertRegex(names[0], r"^crates-%\d?m\.profraw$")
+        # The free space before and after the measurement is in every log,
+        # including a run whose measurement failed, beside how the target,
+        # the raw profiles and the temporary files split the space used.
+        self.assertLess(compute.index("df -h /"), compute.index("cargo llvm-cov"))
         after = step_block(measurement, "Disk after coverage")
         self.assertIn("if: always()", after)
         self.assertIn("continue-on-error: true", after)
-        self.assertIn("df -h / /mnt", after)
+        self.assertIn("df -h /", after)
+        self.assertIn('du -sh "$target"', after)
+        self.assertIn("-name '*.profraw'", after)
+        self.assertIn("du -sxh /tmp", after)
 
 
 class AutoMergeGuardWorkflowTests(unittest.TestCase):
