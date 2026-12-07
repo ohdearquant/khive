@@ -460,7 +460,7 @@ mod automatic_embedding {
             "comm",
         ]);
         assert!(!args.no_embed);
-        let prepared = prepare_multi_backend_mcp_command(&args)
+        let prepared = prepare_multi_backend_mcp_command(&args, &khive_mcp::serve::ServeRegistrations::default())
             .await
             .unwrap()
             .expect("two declared backends use the actual coordinator boot arm");
@@ -481,7 +481,7 @@ mod automatic_embedding {
         drop(prepared);
 
         selected(&path, true);
-        let error = match prepare_multi_backend_mcp_command(&args).await {
+        let error = match prepare_multi_backend_mcp_command(&args, &khive_mcp::serve::ServeRegistrations::default()).await {
             Ok(_) => {
                 panic!("enabled coordinator boot must still construct its configured provider")
             }

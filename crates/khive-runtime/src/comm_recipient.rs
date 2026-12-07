@@ -418,6 +418,28 @@ impl VerifiedInboundContent {
     }
 }
 
+/// Why [`KhiveRuntime::ingest_verified_recipient`] refused a handle that can
+/// never commit again ([`RuntimeError::StaleRecipientIngress`]).
+///
+/// A refusal of the delivery itself, such as a ticket naming another
+/// recipient, is [`RuntimeError::InvalidInput`] and leaves the handle usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleIngressHandle {
+    /// The handle was minted by another runtime instance.
+    AnotherInstance,
+    /// The channel was registered again or unregistered after the handle was minted.
+    NoLongerRegistered,
+}
+
+impl std::fmt::Display for StaleIngressHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::AnotherInstance => "recipient ingress handle belongs to another runtime instance",
+            Self::NoLongerRegistered => "recipient ingress handle is no longer registered",
+        })
+    }
+}
+
 fn invalid(message: &str) -> RuntimeError {
     RuntimeError::InvalidInput(message.into())
 }
@@ -558,7 +580,10 @@ impl KhiveRuntime {
     /// namespace come from the handle, never from the ticket or the content.
     ///
     /// A stale handle, one minted on another runtime instance, or a ticket that
-    /// names another recipient, device or key epoch commits nothing.
+    /// names another recipient, device or key epoch commits nothing. The first
+    /// two refuse as [`RuntimeError::StaleRecipientIngress`], which no later
+    /// call with that handle can pass; the ticket checks refuse as
+    /// [`RuntimeError::InvalidInput`].
     ///
     /// For quarantine, delivery_item is the exact original JSON object, bounded
     /// at 98,304 bytes by the protocol request limit. No blob store is involved.
@@ -575,15 +600,17 @@ impl KhiveRuntime {
         delivery_item: Vec<u8>,
     ) -> RuntimeResult<RecipientCommitResult> {
         if ingress.instance != self.recipient_ingress.instance {
-            return Err(invalid(
-                "recipient ingress handle belongs to another runtime instance",
+            return Err(RuntimeError::StaleRecipientIngress(
+                StaleIngressHandle::AnotherInstance,
             ));
         }
         let registrations = self.recipient_ingress.registrations.read().await;
         if registrations.get(&(ingress.kind.clone(), ingress.slug.clone()))
             != Some(&ingress.generation)
         {
-            return Err(invalid("recipient ingress handle is no longer registered"));
+            return Err(RuntimeError::StaleRecipientIngress(
+                StaleIngressHandle::NoLongerRegistered,
+            ));
         }
         let enrollment = &ingress.enrollment;
         let binding = ticket.binding();

@@ -93,7 +93,14 @@ impl ServeRegistrations {
         Ok(())
     }
 
-    pub(super) fn require_prebuilt_compatible(&self) -> anyhow::Result<()> {
+    /// Refuse what only a boot through [`super::run_with_registrations`] can carry.
+    ///
+    /// Configuration validators, send routes and the node send route reach the
+    /// runtime configuration before the server is built, and a resident with
+    /// recipient ingress needs the ingress authority claimed before packs load.
+    /// A host that builds its server first and serves it afterwards can call this
+    /// before building, so it refuses before opening any store.
+    pub fn require_prebuilt_compatible(&self) -> anyhow::Result<()> {
         if !self.config_validators.is_empty() || !self.send_routes.is_empty() {
             anyhow::bail!(
                 "configuration validators and send routes must be installed before server construction; \
