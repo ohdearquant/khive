@@ -370,7 +370,7 @@ where
             }
         }
 
-        let notes = runtime.notes(&token).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let notes = runtime.notes_async(&token).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         for note in &batch.notes {
             let existing = notes
                 .get_note_including_deleted(note.id)
@@ -700,7 +700,10 @@ async fn dry_run_report(
             report.entities_created += 1;
         }
     }
-    let notes = backend.notes().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let notes = backend
+        .notes_async()
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     for note in &batch.notes {
         let existing = notes
             .get_note_including_deleted(note.id)

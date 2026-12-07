@@ -182,7 +182,7 @@ pub(crate) async fn handle_thread(
         .ok_or_else(|| RuntimeError::NotFound("thread: message not found".into()))?;
 
     let (canonical_thread_id, selected_raw_thread_id, root_note): (String, Option<String>, Note) = {
-        let store = runtime.notes(token)?;
+        let store = runtime.notes_async(token).await?;
         let note = store
             .get_note(passed_uuid)
             .await
@@ -227,7 +227,7 @@ pub(crate) async fn handle_thread(
     // Push every exact pre-v1 UUID spelling into one indexed IN predicate. This
     // keeps a mixed legacy/v1 conversation whole regardless of whether lookup
     // starts from its canonical root, a new v1 child, or a legacy child.
-    let thread_store = runtime.notes(token)?;
+    let thread_store = runtime.notes_async(token).await?;
     const PAGE_SIZE: u32 = 200;
     let mut canonical_order: Vec<Uuid> = Vec::new();
     let mut canonical: HashMap<Uuid, ThreadRow> = HashMap::new();
@@ -344,7 +344,7 @@ pub(crate) async fn handle_thread(
                 let cursor_uuid = resolve_thread_id(runtime, token, raw)
                     .await?
                     .ok_or_else(|| invalid_after_cursor(raw))?;
-                let cursor_store = runtime.notes(token)?;
+                let cursor_store = runtime.notes_async(token).await?;
                 let cursor_note = cursor_store
                     .get_note(cursor_uuid)
                     .await
