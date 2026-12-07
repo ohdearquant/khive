@@ -31,7 +31,7 @@ std::thread_local! {
 #[cfg(unix)]
 fn spy_forward_records_call<'a>(
     _frame: &'a DaemonRequestFrame,
-    _config: Option<PathBuf>,
+    _config: Option<khive_mcp::daemon::DaemonConfigSelection>,
     _db: Option<&'a str>,
     _packs: Vec<String>,
 ) -> super::ForwardFuture<'a> {

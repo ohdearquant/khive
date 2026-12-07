@@ -20,12 +20,32 @@ lifetime.
   plus captured serving policy (packs, db target, embedders, fresh-tail policy,
   backend routing, outbound policy) so a thin client only forwards to a warm daemon
   (ADR-049) when the fingerprints match;
-  otherwise it falls back to local dispatch
+  otherwise it falls back to local dispatch when non-strict. In strict mode, a
+  confirmed pack mismatch refuses Unix stdio startup before MCP initialization
+  and tools discovery, with the daemon configuration remedy
 - **Result sinking** — `RequestParams::save_to` writes results as JSONL and returns a
   manifest (`path`, `rows`, `per_column_null_counts`, `schema_fingerprint`, `checksum`,
   `summary`, optional `failures`) instead of inlining a large result set
 - **Cross-backend coordinator seam** — `CoordinatorService` is a trait khive-mcp defines
   and `kkernel` implements, avoiding a dependency cycle for multi-backend link/traverse
+
+## Project serving at boot
+
+Configured serving builders prepare project stores once, after the existing main-store
+boot work and admission checks. The runtime owns the prepared project serving; both
+single- and multi-backend servers attach it automatically. A second preparation on that
+runtime refuses before opening another project or writing another anchor.
+
+Registry-only constructors remain available without opening project files. A server
+constructed with project entries configured must complete project preparation before
+starting a transport; otherwise boot refuses instead of silently serving every selector
+as unknown. The same check guards direct MCP initialization and tool requests. Forwarding clients skip project preparation and this local-serving check.
+A project root without entries needs no installs. Rejected entries remain logged and
+omitted, and failed installs remain listed as unserved.
+
+An explicitly supplied `with_projects` selector is preserved when `with_runtime` later
+attaches a runtime. Ordinary serving builders use the runtime's prepared serving for both
+the graph selector and the projects pack.
 
 ## Usage
 
@@ -94,3 +114,13 @@ Governed by [ADR-016](https://github.com/ohdearquant/khive/blob/main/docs/adr/AD
 ## License
 
 Apache-2.0.
+
+The selected configuration can disable built-in automatic embedding during MCP serving;
+see [automatic embedding](docs/api/automatic-embedding.md) for serving and maintenance
+resolver behavior.
+
+## Project embeddings
+
+[Project embedding configuration](docs/api/project-embeddings.md) explains model
+sharing for `embed = true`, independent vector storage, and the memory cost of
+older installations. Every project must state its embedding setting.

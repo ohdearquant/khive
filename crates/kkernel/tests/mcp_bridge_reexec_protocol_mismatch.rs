@@ -70,21 +70,38 @@ fn kkernel_bin() -> &'static str {
 /// Serve exactly one request/response exchange over `listener`, decoding the
 /// inbound frame only far enough to read `config_id` (so the response can
 /// echo it back), then encoding and writing `response` with that value.
+///
+/// Each bridge generation sends a startup compatibility probe before its MCP
+/// handshake. A probe gets the stale daemon's answer, as a real stale daemon
+/// would give it, and does not count as the exchange: only a request frame
+/// advances this fake daemon from its stale answer to its healed one. The probe
+/// may give up before reading the answer, so a failed probe write is ignored.
 async fn serve_one(listener: &UnixListener, mut response: DaemonResponseFrame) {
-    let (mut stream, _) = listener
-        .accept()
-        .await
-        .expect("accept fake-daemon connection");
-    let req_bytes = read_frame(&mut stream)
-        .await
-        .expect("read request frame from bridge");
-    let req: DaemonRequestFrame =
-        serde_json::from_slice(&req_bytes).expect("decode bridge request frame");
-    response.served_config_id = Some(req.config_id);
-    let payload = serde_json::to_vec(&response).expect("serialize fake-daemon response");
-    write_frame(&mut stream, &payload)
-        .await
-        .expect("write fake-daemon response");
+    loop {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .expect("accept fake-daemon connection");
+        let req_bytes = read_frame(&mut stream)
+            .await
+            .expect("read request frame from bridge");
+        let req: DaemonRequestFrame =
+            serde_json::from_slice(&req_bytes).expect("decode bridge request frame");
+        if req.probe_only {
+            let mut probe_answer = stale_daemon_response();
+            probe_answer.served_config_id = Some(req.config_id);
+            let payload =
+                serde_json::to_vec(&probe_answer).expect("serialize fake-daemon probe answer");
+            let _ = write_frame(&mut stream, &payload).await;
+            continue;
+        }
+        response.served_config_id = Some(req.config_id);
+        let payload = serde_json::to_vec(&response).expect("serialize fake-daemon response");
+        write_frame(&mut stream, &payload)
+            .await
+            .expect("write fake-daemon response");
+        return;
+    }
 }
 
 fn stale_daemon_response() -> DaemonResponseFrame {

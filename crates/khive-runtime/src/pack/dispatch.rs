@@ -14,7 +14,7 @@ use crate::runtime::NamespaceToken;
 
 use super::audit::{
     enrich_brain_feedback_batch_success, enrich_search_success, enrich_stream_truncate_success,
-    enrich_update_record_success, stamp_client_cwd, stamp_error_class,
+    enrich_update_record_success, stamp_client_cwd, stamp_error_class, stamp_handler_error,
 };
 use super::request_identity::edge_endpoint_table;
 #[cfg(doc)]
@@ -499,7 +499,7 @@ impl VerbRegistry {
                 enrich_search_success(&mut event, gate_req, value, search_arms);
                 enrich_update_record_success(&mut event, gate_req, value);
             }
-            Err(error) => stamp_error_class(&mut event, error.audit_error_class()),
+            Err(error) => stamp_handler_error(&mut event, error),
         }
         let producer = if result.is_ok() {
             crate::audit_batch::AuditProducer::DispatchSucceeded
@@ -961,7 +961,9 @@ impl VerbRegistry {
         // The default read set is computed on both paths. The explicit escape
         // reads only `ns` and keeps the default set beside it, so a handler can
         // tell a record the request narrowed away from one the caller cannot
-        // read at all. Nothing is read through it (ADR-048 section 9).
+        // read at all. Nothing is read through it (ADR-048 section 9), except
+        // context_entity_id on the gtd task writes, which resolves within this set
+        // (ADR-019 Amendment 12).
         let default_extra = {
             let mut extra_visible: Vec<Namespace> = match identity.as_ref() {
                 Some(id) => id
@@ -1337,10 +1339,7 @@ impl VerbRegistry {
                                     );
                                 }
                                 if let Err(error) = &result {
-                                    stamp_error_class(
-                                        &mut storage_event,
-                                        error.audit_error_class(),
-                                    );
+                                    stamp_handler_error(&mut storage_event, error);
                                 }
                                 if let Some(diagnostic) =
                                     gtd_evidence.diagnostic(&gate_req.namespace)

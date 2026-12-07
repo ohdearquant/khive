@@ -280,6 +280,15 @@ impl khive_storage::SqlAccess for SqlBridge {
         self.pool.canonical_path().map(std::path::Path::to_path_buf)
     }
 
+    async fn copy_database(
+        &self,
+        destination: &std::path::Path,
+        deadline: std::time::Instant,
+    ) -> khive_storage::StorageResult<khive_storage::DatabaseCopy> {
+        crate::database_copy::copy(Arc::clone(&self.pool), destination.to_path_buf(), deadline)
+            .await
+    }
+
     async fn reader(
         &self,
     ) -> khive_storage::types::StorageResult<Box<dyn khive_storage::SqlReader>> {

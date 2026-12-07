@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use khive_runtime::curation::OutboundHealthSummary;
+use khive_runtime::curation::{OutboundHealthSummary, OutboundHoldCounts};
 use khive_runtime::{KhiveRuntime, NamespaceToken, RuntimeError};
 use serde_json::{json, Value};
 
@@ -35,6 +35,21 @@ pub async fn record_outbox_scan(
     channel_slug: &str,
     scan: OutboxScan,
 ) -> Result<Value, RuntimeError> {
+    record_outbox_scan_with_holds(runtime, token, channel_kind, channel_slug, scan, None).await
+}
+
+/// Record hold counts from the same successful snapshot as the scan's backlog.
+/// `None` leaves the new successful snapshot's hold counts unknown. A failed
+/// scan preserves the previous observation, including its hold counts and date.
+/// This trusted Rust-only helper is not registered as an MCP verb.
+pub async fn record_outbox_scan_with_holds(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    channel_kind: &str,
+    channel_slug: &str,
+    scan: OutboxScan,
+    holds: Option<OutboundHoldCounts>,
+) -> Result<Value, RuntimeError> {
     let (outcome, error_class, error_message) = match &scan.outcome {
         OutboxScanOutcome::Success { .. } => ("success", None, None),
         OutboxScanOutcome::Failure { error_message } => (
@@ -60,10 +75,15 @@ pub async fn record_outbox_scan(
         notices_failed: None,
         notice_config_error: None,
     };
-    super::quarantine_heartbeat::persist_heartbeat(runtime, token, params, Some(scan)).await
+    super::quarantine_heartbeat::persist_heartbeat(runtime, token, params, Some((scan, holds)))
+        .await
 }
 
-pub(super) fn update_properties(props: &mut Value, scan: OutboxScan) -> Result<(), RuntimeError> {
+pub(super) fn update_properties(
+    props: &mut Value,
+    scan: OutboxScan,
+    holds: Option<OutboundHoldCounts>,
+) -> Result<(), RuntimeError> {
     let mut outbox = props
         .get("outbox")
         .filter(|value| value.is_object())
@@ -97,6 +117,10 @@ pub(super) fn update_properties(props: &mut Value, scan: OutboxScan) -> Result<(
             outbox["oldest_pending_created_at"] =
                 json!(oldest_pending_created_at.map(|time| time.to_rfc3339()));
             outbox["backlog_observed_at"] = json!(backlog.observed_at.to_rfc3339());
+            outbox["held_external_id_unverifiable_rows"] =
+                json!(holds.as_ref().map(|counts| counts.external_id_unverifiable));
+            outbox["held_delivery_unknown_rows"] =
+                json!(holds.as_ref().map(|counts| counts.delivery_unknown));
             outbox["undelivered_rows"] = json!(backlog.undelivered_rows);
             outbox["backoff_rows"] = json!(backlog.backoff_rows);
             outbox["oldest_undelivered_created_at"] = json!(backlog

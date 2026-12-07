@@ -4,8 +4,8 @@
 /// DISCOVERED (here via the db-dir tier-3 anchor of
 /// `KhiveConfig::load_with_home_fallback_and_source`), and the withheld
 /// override was the child's only other clue about which database to
-/// bind. The spawn seam must receive that retained resolved path as the
-/// child's explicit `--config`, or the spawned daemon re-discovers from
+/// bind. The spawn seam must retain the path with Discovered provenance,
+/// or the spawned daemon re-discovers from
 /// its own cwd/HOME, cannot reach a config anchored only beside the
 /// database, binds `$HOME/.khive/khive.db`, and squats the socket with a
 /// `config_id` that never matches the normalized frame.
@@ -102,9 +102,10 @@ path = "{}"
     );
     assert_eq!(
         SPY_CAPTURED_CONFIG_PATH.with(|captured| captured.borrow_mut().take()),
-        Some(canonical_config_path.clone()),
-        "the spawn seam must receive the retained resolved config path as the \
-             child's explicit --config when the redundant override is withheld"
+        Some(khive_mcp::daemon::DaemonConfigSelection::Discovered(
+            canonical_config_path.clone(),
+        )),
+        "the spawn seam must preserve discovered provenance when the redundant override is withheld"
     );
 
     // ── control: explicit config wins, discovered path is not substituted ──
@@ -133,7 +134,9 @@ path = "{}"
     );
     assert_eq!(
         SPY_CAPTURED_CONFIG_PATH.with(|captured| captured.borrow_mut().take()),
-        Some(explicit_config_path),
+        Some(khive_mcp::daemon::DaemonConfigSelection::Explicit(
+            explicit_config_path,
+        )),
         "with an explicit config the seam receives the operator's path, never a discovered one"
     );
 

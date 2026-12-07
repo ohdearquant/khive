@@ -428,6 +428,11 @@ impl ConnectionPool {
         self.writer_task_join_stored.load(Ordering::SeqCst)
     }
 
+    /// Whether resolving the next writer handle can open its lifetime connection.
+    pub(crate) fn writer_task_needs_initialization(&self) -> bool {
+        self.config.write_queue_enabled.unwrap_or(false) && self.writer_task.get().is_none()
+    }
+
     /// Return the pool-wide ADR-067 Component A writer task, spawning it
     /// lazily on first access if `PoolConfig::write_queue_enabled` is set.
     /// Exactly one writer task exists per `ConnectionPool` (per DB file); see
@@ -1013,7 +1018,24 @@ impl ConnectionPool {
         &self,
         purpose: StandaloneReaderPurpose,
     ) -> Result<Connection, SqliteError> {
-        let path = self.read_connection_path()?;
+        let path = if purpose == StandaloneReaderPurpose::DatabaseCopy {
+            if self.config.code_map_vfs.is_some() {
+                return Err(SqliteError::InvalidConfig(
+                    "governed code maps are excluded from database copies".into(),
+                ));
+            }
+            self.canonical_path().ok_or_else(|| {
+                SqliteError::InvalidConfig("database copy requires a file-backed source".into())
+            })?
+        } else {
+            self.read_connection_path()?
+        };
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        if purpose == StandaloneReaderPurpose::DatabaseCopy {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
 
         #[cfg(any(unix, windows))]
         if let Some(identity_path) = self.identity_path.as_deref() {
@@ -1023,9 +1045,7 @@ impl ConnectionPool {
         let conn = claimed_file_identity::open_connection(
             &self.config,
             path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
+            flags,
             self.identity_path.as_deref(),
         )?;
         #[cfg(any(unix, windows))]

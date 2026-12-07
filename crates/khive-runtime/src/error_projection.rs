@@ -304,6 +304,12 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
             value["retryable"] = json!(false);
             return value;
         }
+        RuntimeError::AfterPossibleDomainWrite { source } => {
+            let mut value = runtime_error_value_inner(*source, disposition);
+            value["domain_disposition"] = json!(disposition.as_str());
+            value["retryable"] = json!(false);
+            return value;
+        }
 
         RuntimeError::WithResolution { context } => {
             let crate::error::ResolutionFailureContext { source, resolution } = context;
@@ -419,6 +425,12 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
                 && k.details().and_then(|d| d.get("reason")) == Some("external_id_unverifiable")
             {
                 value["code"] = json!("external_id_unverifiable");
+            }
+            if k.kind() == khive_types::ErrorKind::Unavailable
+                && k.details().and_then(|d| d.get("reason")) == Some("neighbor_cursor_unavailable")
+            {
+                value["code"] = json!("neighbor_cursor_unavailable");
+                value["retryable"] = json!(false);
             }
             value
         }

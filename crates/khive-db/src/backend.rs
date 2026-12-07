@@ -31,6 +31,7 @@ pub use schema_barrier::ForcedIndexCheck;
 mod filter_builder_tests;
 
 mod namespace_listing;
+mod notes_init;
 pub use namespace_listing::NamespaceLiveness;
 
 #[cfg(test)]
@@ -323,13 +324,14 @@ pub struct StorageBackend {
     /// takes no write unit. As with `vector_tables_ready`, a table dropped
     /// behind a live backend is not recreated until the backend is reopened.
     sparse_tables_ready: parking_lot::Mutex<std::collections::HashSet<String>>,
-    /// How many times the lazy `notes_seq` anti-join repair has actually
-    /// executed against this backend's pool. Gates `notes_for_namespace` so
-    /// the repair (a full `notes` scan) runs at most once per backend for
-    /// the process's lifetime instead of on every store acquisition (khive
-    /// #827). Also exposed via
-    /// `notes_seq_repair_run_count` for regression tests.
-    notes_seq_repair_runs: AtomicUsize,
+    /// Successful `notes_seq` repairs on this backend's pool. A successful
+    /// repair suppresses later lazy scans across handles and namespaces.
+    /// The async worker and explicit startup barrier share this counter;
+    /// `notes_seq_repair_run_count` exposes it for regression tests.
+    notes_seq_repair_runs: Arc<AtomicUsize>,
+    /// Nonretryable lazy initialization failures get one retry across factory handles.
+    notes_init_attempts: Arc<parking_lot::Mutex<notes_init::Attempts>>,
+    notes_init_admission: Arc<tokio::sync::Semaphore>,
     store_schemas: [Arc<StoreSchemaGate>; 5],
 }
 
@@ -456,7 +458,9 @@ impl StorageBackend {
             vector_tables_ready: Default::default(),
             text_tables_ready: Default::default(),
             sparse_tables_ready: Default::default(),
-            notes_seq_repair_runs: AtomicUsize::new(0),
+            notes_seq_repair_runs: Arc::new(AtomicUsize::new(0)),
+            notes_init_attempts: Default::default(),
+            notes_init_admission: Arc::new(tokio::sync::Semaphore::new(1)),
             store_schemas: std::array::from_fn(|_| Arc::new(StoreSchemaGate::default())),
         })
     }
@@ -569,7 +573,9 @@ impl StorageBackend {
             vector_tables_ready: Default::default(),
             text_tables_ready: Default::default(),
             sparse_tables_ready: Default::default(),
-            notes_seq_repair_runs: AtomicUsize::new(0),
+            notes_seq_repair_runs: Arc::new(AtomicUsize::new(0)),
+            notes_init_attempts: Default::default(),
+            notes_init_admission: Arc::new(tokio::sync::Semaphore::new(1)),
             store_schemas: std::array::from_fn(|_| Arc::new(StoreSchemaGate::default())),
         })
     }
@@ -593,7 +599,9 @@ impl StorageBackend {
             vector_tables_ready: Default::default(),
             text_tables_ready: Default::default(),
             sparse_tables_ready: Default::default(),
-            notes_seq_repair_runs: AtomicUsize::new(0),
+            notes_seq_repair_runs: Arc::new(AtomicUsize::new(0)),
+            notes_init_attempts: Default::default(),
+            notes_init_admission: Arc::new(tokio::sync::Semaphore::new(1)),
             store_schemas: std::array::from_fn(|_| Arc::new(StoreSchemaGate::default())),
         })
     }
@@ -980,25 +988,13 @@ impl StorageBackend {
                 "notes namespace must be non-empty".to_string(),
             ));
         }
-        if !self.is_read_only()
-            && (!self.store_schemas[StoreSchemaKind::Notes as usize]
-                .ready
-                .load(Ordering::Acquire)
-                || self.notes_seq_repair_runs.load(Ordering::Relaxed) == 0)
-        {
-            let writer = self.constructor_writer()?;
-            self.ensure_store_schema_with_writer(StoreSchemaKind::Notes, writer.conn())?;
+        self.notes_initialization().ensure_sync()?;
 
-            // The anti-join repair is a full `notes` scan -- gate it to run at
-            // most once per backend/pool. `try_writer()` blocks for exclusive
-            // access to the single writer connection for this whole function,
-            // so this load-then-run-then-store is race-free: no other caller on
-            // this pool can observe or advance `notes_seq_repair_runs` while we
-            // hold the writer guard (khive #827).
-            self.repair_notes_seq_with_writer(writer.conn())?;
-        }
+        Ok(self.notes_store())
+    }
 
-        Ok(Arc::new(
+    fn notes_store(&self) -> Arc<dyn khive_storage::NoteStore> {
+        Arc::new(
             note::SqlNoteStore::new(Arc::clone(&self.pool), self.is_file_backed).with_index_repair(
                 crate::stores::index_repair::IndexRepairContext::new(
                     Arc::clone(&self.pool),
@@ -1006,11 +1002,46 @@ impl StorageBackend {
                     crate::stores::index_repair::IndexReadKind::Notes,
                 ),
             ),
-        ))
+        )
     }
 
-    /// How many times the lazy `notes_seq` anti-join repair has actually
-    /// executed against this backend's pool. Exposed for regression tests
+    /// Acquire a ready NoteStore without running schema/repair work on the async worker.
+    ///
+    /// Shares the eager accessor's readiness and two-attempt lazy retry budget.
+    /// Cancellation before admission stops initialization without consuming an
+    /// attempt; after admission, the blocking unit finishes even if the await is dropped.
+    pub async fn notes_for_namespace_async(
+        &self,
+        namespace: &str,
+    ) -> Result<Arc<dyn khive_storage::NoteStore>, SqliteError> {
+        if namespace.trim().is_empty() {
+            return Err(SqliteError::InvalidData(
+                "notes namespace must be non-empty".to_string(),
+            ));
+        }
+        self.notes_initialization().ensure_async().await?;
+        // Do not re-enter the synchronous initializer here: another reader's
+        // forced-index repair may invalidate readiness between these two calls.
+        Ok(self.notes_store())
+    }
+
+    /// The explicitly async notes accessor for the default namespace.
+    pub async fn notes_async(&self) -> Result<Arc<dyn khive_storage::NoteStore>, SqliteError> {
+        self.notes_for_namespace_async("local").await
+    }
+
+    fn notes_initialization(&self) -> notes_init::NotesInit {
+        notes_init::NotesInit {
+            pool: Arc::clone(&self.pool),
+            schema: Arc::clone(&self.store_schemas[StoreSchemaKind::Notes as usize]),
+            successes: Arc::clone(&self.notes_seq_repair_runs),
+            attempts: Arc::clone(&self.notes_init_attempts),
+            admission: Arc::clone(&self.notes_init_admission),
+        }
+    }
+
+    /// How many times the `notes_seq` anti-join repair has succeeded
+    /// against this backend's pool. Exposed for regression tests
     /// asserting the repair runs at most once per backend for the process's
     /// lifetime, not once per `notes_for_namespace` call (khive #827).
     pub fn notes_seq_repair_run_count(&self) -> usize {

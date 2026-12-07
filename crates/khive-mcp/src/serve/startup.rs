@@ -25,9 +25,6 @@ pub struct MultiBackendRegistry {
     /// loading. Only `run_with_registrations` keeps it, for a resident with
     /// recipient ingress; every other server built from this registry drops it.
     pub(crate) recipient_ingress: Option<Arc<crate::components::RecipientIngressHost>>,
-    /// The projects this boot serves (ADR-226), the same record the default
-    /// runtime holds. `None` when the config registers no project.
-    pub(crate) projects: Option<Arc<khive_runtime::ProjectServing>>,
 }
 
 /// Stable machine code for a concrete database override that conflicts with
@@ -316,6 +313,7 @@ pub(super) async fn prepare_host_background_tasks_with_registrations(
     _server: &KhiveMcpServer,
     registrations: &ServeRegistrations,
 ) -> anyhow::Result<PreparedHostBackgroundTasks> {
+    _server.ensure_projects_ready()?;
     let residents = registrations.resident_roster()?;
     let persistent = is_persistent_daemon(args);
     #[allow(unused_mut)]
@@ -386,6 +384,7 @@ pub(super) fn start_host_background_tasks(
     // Its own dispatch/runtime policy remains authoritative; only host lifetime
     // determines whether this supervisor starts.
     if prepared.persistent {
+        server.start_workspace_mirror();
         crate::components::start_resident_components(
             &prepared.residents,
             prepared.channels,
@@ -687,3 +686,7 @@ pub(super) fn start_daemon_components_if_daemon(
 pub(super) fn writable_schedule_runtime(runtime: Option<KhiveRuntime>) -> Option<KhiveRuntime> {
     runtime.filter(|runtime| !runtime.is_read_only())
 }
+
+#[cfg(all(test, unix))]
+#[path = "workspace_mirror_tests.rs"]
+mod workspace_mirror_tests;

@@ -440,6 +440,8 @@ pub const ENTITY_ALIASES_DDL: &str = V68_UP;
 
 const V69_UP: &str = include_str!("../sql/069-entity-key-kind-guard.sql");
 const V70_UP: &str = include_str!("../sql/070-brain-serve-ledger-observation.sql");
+const V71_UP: &str = include_str!("../sql/071-pending-entity-index-order.sql");
+const V72_UP: &str = include_str!("../sql/072-memory-supersede-census-indexes.sql");
 
 /// DDL for the trigger on `entities` that refuses a kind change of a live
 /// entity holding keys, and a restore under a kind other than the one its keys
@@ -968,6 +970,16 @@ pub const MIGRATIONS: &[VersionedMigration] = &[
         version: 70,
         name: "brain_serve_ledger_observation",
         up: V70_UP,
+    },
+    VersionedMigration {
+        version: 71,
+        name: "pending_entity_index_order",
+        up: V71_UP,
+    },
+    VersionedMigration {
+        version: 72,
+        name: "memory_supersede_census_indexes",
+        up: V72_UP,
     },
 ];
 
@@ -1776,6 +1788,10 @@ pub struct PageAccounting {
 /// migrating or walking the file. The caller must ensure `path` exists.
 pub fn inspect_page_accounting(path: &std::path::Path) -> Result<PageAccounting, SqliteError> {
     let conn = crate::pool::open_read_only_snapshot_connection(path)?;
+    read_page_accounting(&conn)
+}
+
+pub(crate) fn read_page_accounting(conn: &Connection) -> Result<PageAccounting, SqliteError> {
     let read = |pragma: &str| -> Result<u64, SqliteError> {
         let value: i64 = conn.query_row(pragma, [], |row| row.get(0))?;
         u64::try_from(value)
@@ -1795,6 +1811,10 @@ pub fn inspect_page_accounting(path: &std::path::Path) -> Result<PageAccounting,
 /// accepts is passed instead.
 pub fn inspect_integrity(path: &std::path::Path) -> Result<Vec<String>, SqliteError> {
     let conn = crate::pool::open_read_only_snapshot_connection(path)?;
+    read_integrity(&conn)
+}
+
+pub(crate) fn read_integrity(conn: &Connection) -> Result<Vec<String>, SqliteError> {
     let mut statement = conn.prepare(&format!("PRAGMA integrity_check({})", i32::MAX))?;
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))?

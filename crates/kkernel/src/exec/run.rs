@@ -1,5 +1,7 @@
+use std::future::Future;
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use anyhow::{Context, Result};
 
@@ -36,6 +38,13 @@ use super::{plan, ExecArgs};
 // cannot depend back on `kkernel`).
 use khive_mcp::pending_events;
 
+// Keep both the size and the construction of each continuation out of the
+// shared exec future. Only the selected continuation is built or polled.
+#[inline(never)]
+fn box_exec_continuation<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// Execute the DSL expression, routing through the warm daemon when available.
 ///
 /// Strategy:
@@ -71,7 +80,7 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
         }
     }
     if args.plan {
-        let result = plan::run(&args).await?;
+        let result = box_exec_continuation(|| plan::run(&args)).await?;
         writeln!(std::io::stdout().lock(), "{result}")?;
         return Ok(());
     }
@@ -86,12 +95,14 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
 
     // ── pending-events drain ─────────────────────────────────────────────────
     if args.pending_events {
-        let summary = pending_events::run_pending_events_with_config(
-            args.db.as_deref(),
-            args.config.as_deref(),
-            &args.namespace,
-            args.verbose,
-        )
+        let summary = box_exec_continuation(|| {
+            pending_events::run_pending_events_with_config(
+                args.db.as_deref(),
+                args.config.as_deref(),
+                &args.namespace,
+                args.verbose,
+            )
+        })
         .await?;
         pending_events::print_summary(&summary);
         return Ok(());
@@ -124,8 +135,8 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
         }
     }
 
-    // Resolve through the SAME TOML-aware path `kkernel mcp` and `kkernel reindex`
-    // use (`resolve_runtime_config`), so `kkernel exec`'s config_id and actor
+    // Resolve through the same TOML-aware serving path as `kkernel mcp`,
+    // including automatic embedding policy, so exec's config_id and actor
     // identity agree with the daemon's. Previously this built `cfg` from
     // `RuntimeConfig::default()` (env-only) plus an env-only db override and
     // never called `KhiveConfig::load_with_home_fallback` at all, so a project's
@@ -172,31 +183,35 @@ pub async fn run_exec(args: ExecArgs) -> Result<()> {
                 )
                 .await;
             }
-            run_exec_inline(
-                ops,
-                cfg,
-                args.presentation,
-                args.output_format,
-                args.save_file,
-                db_context,
-                args.strict,
-            )
+            box_exec_continuation(|| {
+                run_exec_inline(
+                    ops,
+                    cfg,
+                    args.presentation,
+                    args.output_format,
+                    args.save_file,
+                    db_context,
+                    args.strict,
+                )
+            })
             .await
         }
         ExecMode::OpsFile(path) => {
-            run_exec_ops_file(
-                path,
-                cfg,
-                args.presentation,
-                args.output_format,
-                args.save_file,
-                args.dry_run,
-                db_context,
-                args.serial,
-                args.atomic,
-                args.atomic_max_ops,
-                args.strict,
-            )
+            box_exec_continuation(|| {
+                run_exec_ops_file(
+                    path,
+                    cfg,
+                    args.presentation,
+                    args.output_format,
+                    args.save_file,
+                    args.dry_run,
+                    db_context,
+                    args.serial,
+                    args.atomic,
+                    args.atomic_max_ops,
+                    args.strict,
+                )
+            })
             .await
         }
     }
@@ -370,13 +385,20 @@ mod read_only_policy_tests {
         runtime
     }
 
-    async fn seed_runtime(runtime: khive_runtime::KhiveRuntime, name: &str) -> String {
-        let server = super::KhiveMcpServer::new_with_mounts_and_config(runtime, None)
-            .await
-            .expect("prepare current production pack schema");
-        let id = create_and_read_back(&server, name).await;
-        super::settle_exec_storage_before_return(server).await;
-        id
+    fn seed_runtime(
+        runtime: khive_runtime::KhiveRuntime,
+        name: &str,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = String> + '_>> {
+        // The child seeds two writable stores before exercising read-only boot.
+        // Keep that boot and dispatch state out of the child test future.
+        super::box_exec_continuation(move || async move {
+            let server = super::KhiveMcpServer::new_with_mounts_and_config(runtime, None)
+                .await
+                .expect("prepare current production pack schema");
+            let id = create_and_read_back(&server, name).await;
+            super::settle_exec_storage_before_return(server).await;
+            id
+        })
     }
 
     async fn seed_file(path: &Path, name: &str, packs: &[&str]) -> String {
@@ -1036,7 +1058,8 @@ mod read_only_policy_tests {
     }
 }
 
-async fn run_exec_inline_read_only(
+// Keep read-only dispatch state behind a pointer in the shared exec future.
+fn run_exec_inline_read_only(
     ops: String,
     cfg: RuntimeConfig,
     presentation: Option<String>,
@@ -1044,109 +1067,113 @@ async fn run_exec_inline_read_only(
     save_file: Option<String>,
     db_context: ExecDbContext,
     strict: bool,
-) -> Result<()> {
-    if let Err(error) = enforce_strict_actor_mode(
-        cfg.actor_id.as_deref(),
-        &cfg.packs,
-        cfg.require_attributed_actor,
-    ) {
-        return Err(report_invocation_refusal(
-            Some(&ops),
-            RefusalReason::AnonymousActor,
-            error,
-        ));
-    }
-    let (khive_cfg, _) = load_exec_config(&db_context)?;
-    if !khive_cfg.backends.is_empty() {
-        anyhow::bail!("--read-only does not support declared backends");
-    }
-    if !cfg.mounts.is_empty() {
-        anyhow::bail!("--read-only does not support configured mounts");
-    }
-    if cfg.db_path.is_none() {
-        anyhow::bail!("--read-only requires an existing file-backed database");
-    }
-    validate_wal_ceiling_topology(&cfg, &khive_cfg.backends, false)?;
-    let path = cfg
-        .db_path
-        .as_deref()
-        .expect("file-backed path checked above");
-    if !path.is_file() {
-        anyhow::bail!(
-            "--read-only requires an existing file-backed database: {}",
-            path.display()
-        );
-    }
-    disclose_resolved_database(&cfg, &khive_cfg, false);
-    disclose_resolved_actor(&cfg);
-    // This path never takes the writable construction guard, prepares host
-    // schema/cutover state or forwards to a daemon. The runtime validates the
-    // existing schema and the registry validates pack columns without DDL.
-    let runtime = khive_runtime::KhiveRuntime::new_readonly(cfg)?;
-    if !runtime.is_read_only() {
-        anyhow::bail!("--read-only requires a read-only file-backed runtime");
-    }
-    let env_fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
-    let server = KhiveMcpServer::new_with_mounts_and_config(runtime, Some(&khive_cfg))
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?
-        .with_default_output_format(env_fmt);
-    let params = RequestParams {
-        plan: None,
-        ops,
-        presentation,
-        presentation_per_op: None,
-        save_to: save_file,
-        format: output_format,
-        format_per_op: None,
-        request_id: None,
-    };
-    let result = server
-        .dispatch_request_local_for_exec(params, strict)
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"));
-    let result = match result {
-        Ok(raw_output) => {
-            let output = prepare_exec_output(&raw_output, strict);
-            println!("{output}");
-            enforce_strict_batch_result(&output, strict)
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>>>> {
+    Box::pin(async move {
+        if let Err(error) = enforce_strict_actor_mode(
+            cfg.actor_id.as_deref(),
+            &cfg.packs,
+            cfg.require_attributed_actor,
+        ) {
+            return Err(report_invocation_refusal(
+                Some(&ops),
+                RefusalReason::AnonymousActor,
+                error,
+            ));
         }
-        Err(error) => Err(error),
-    };
-    settle_exec_storage_before_return(server).await;
-    result
+        let (khive_cfg, _) = load_exec_config(&db_context)?;
+        if !khive_cfg.backends.is_empty() {
+            anyhow::bail!("--read-only does not support declared backends");
+        }
+        if !cfg.mounts.is_empty() {
+            anyhow::bail!("--read-only does not support configured mounts");
+        }
+        if cfg.db_path.is_none() {
+            anyhow::bail!("--read-only requires an existing file-backed database");
+        }
+        validate_wal_ceiling_topology(&cfg, &khive_cfg.backends, false)?;
+        let path = cfg
+            .db_path
+            .as_deref()
+            .expect("file-backed path checked above");
+        if !path.is_file() {
+            anyhow::bail!(
+                "--read-only requires an existing file-backed database: {}",
+                path.display()
+            );
+        }
+        disclose_resolved_database(&cfg, &khive_cfg, false);
+        disclose_resolved_actor(&cfg);
+        // This path never takes the writable construction guard, prepares host
+        // schema/cutover state or forwards to a daemon. The runtime validates the
+        // existing schema and the registry validates pack columns without DDL.
+        let runtime = khive_runtime::KhiveRuntime::new_readonly(cfg)?;
+        if !runtime.is_read_only() {
+            anyhow::bail!("--read-only requires a read-only file-backed runtime");
+        }
+        let env_fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
+        let server = KhiveMcpServer::new_with_mounts_and_config(runtime, Some(&khive_cfg))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .with_default_output_format(env_fmt);
+        let params = RequestParams {
+            plan: None,
+            ops,
+            presentation,
+            presentation_per_op: None,
+            save_to: save_file,
+            format: output_format,
+            format_per_op: None,
+            request_id: None,
+        };
+        let result = server
+            .dispatch_request_local_for_exec(params, strict)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"));
+        let result = match result {
+            Ok(raw_output) => {
+                let output = prepare_exec_output(&raw_output, strict);
+                println!("{output}");
+                enforce_strict_batch_result(&output, strict)
+            }
+            Err(error) => Err(error),
+        };
+        settle_exec_storage_before_return(server).await;
+        result
+    })
 }
 
 fn resolve_exec_runtime_config(args: &ExecArgs) -> Result<(RuntimeConfig, Option<PathBuf>)> {
     let namespace =
         Namespace::parse(&args.namespace).map_err(|error| anyhow::anyhow!("{error}"))?;
     let (mut config, db_anchor, ownership) =
-        khive_mcp::serve::resolve_runtime_config_with_actor_ownership(RuntimeConfigInputs {
-            db: args.db.as_deref(),
-            config: args.config.as_deref(),
-            namespace,
-            // `--namespace` has a clap `default_value = "local"`, so it is always
-            // present: there is no way to distinguish "operator typed --namespace
-            // local" from "operator didn't pass --namespace at all". `true` is the
-            // conservative, behavior-preserving choice: it keeps exec's pre-existing
-            // semantics (the CLI/default value always becomes `default_namespace`,
-            // matching what `resolve_runtime_config`'s embed path already did
-            // unconditionally). It is also empirically inert for config_id parity:
-            // in the embed path (`no_embed: false`, exec's only mode), this flag
-            // gates only the actor_id fill-when-None guard in `resolve_runtime_config`
-            // and `compute_config_id` never reads identity fields (`actor_id` or
-            // `visible_namespaces`; namespace is carried separately per its own doc
-            // comment). See the
-            // `namespace_explicit_changes_actor_id_fill_but_not_config_id` and
-            // `exec_config_id_matches_serve_config_id_for_project_toml_actor` tests
-            // in `exec_tests/config_identity_tests.rs`, which construct both arms and
-            // assert this directly rather than assuming it.
-            namespace_explicit: true,
-            actor_explicit: false,
-            no_embed: false,
-            packs: None,
-            brain_profile: None,
-        })?;
+        khive_mcp::serve::resolve_serving_runtime_config_with_actor_ownership(
+            RuntimeConfigInputs {
+                db: args.db.as_deref(),
+                config: args.config.as_deref(),
+                namespace,
+                // `--namespace` has a clap `default_value = "local"`, so it is always
+                // present: there is no way to distinguish "operator typed --namespace
+                // local" from "operator didn't pass --namespace at all". `true` is the
+                // conservative, behavior-preserving choice: it keeps exec's pre-existing
+                // semantics (the CLI/default value always becomes `default_namespace`,
+                // matching what `resolve_runtime_config`'s embed path already did
+                // unconditionally). It is also empirically inert for config_id parity:
+                // in the embed path (`no_embed: false`, exec's only mode), this flag
+                // gates only the actor_id fill-when-None guard in `resolve_runtime_config`
+                // and `compute_config_id` never reads identity fields (`actor_id` or
+                // `visible_namespaces`; namespace is carried separately per its own doc
+                // comment). See the
+                // `namespace_explicit_changes_actor_id_fill_but_not_config_id` and
+                // `exec_config_id_matches_serve_config_id_for_project_toml_actor` tests
+                // in `exec_tests/config_identity_tests.rs`, which construct both arms and
+                // assert this directly rather than assuming it.
+                namespace_explicit: true,
+                actor_explicit: false,
+                no_embed: false,
+                packs: None,
+                brain_profile: None,
+            },
+        )?;
 
     // ADR-170 embedded mode: `kkernel exec`'s in-process fallback is a
     // one-shot: a socket forwarder would be reaped at process exit before
@@ -1444,6 +1471,11 @@ fn disclose_resolved_database(cfg: &RuntimeConfig, khive_cfg: &KhiveConfig, forc
     let wal_line =
         khive_mcp::serve::resolved_wal_ceiling_disclosure(cfg, &khive_cfg.backends, force_memory);
     let _ = writeln!(std::io::stderr(), "{wal_line}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "public write rules: {}",
+        cfg.git_write.public_write_rules.len()
+    );
 }
 
 fn disclose_resolved_actor(cfg: &RuntimeConfig) {
@@ -1846,16 +1878,16 @@ pub(super) async fn run_exec_inline_with_forward(
         //   DISCOVERED (retained in `config_source` — e.g. via the db-dir
         //   tier-3 anchor of `KhiveConfig::load_with_home_fallback_and_source`),
         //   and the withheld override was the child's only other clue about
-        //   which database to bind. Without forwarding the resolved path as
-        //   the child's explicit `--config`, the spawned daemon re-discovers
+        //   which database to bind. Without retaining the discovered path
+        //   and its provenance, the spawned daemon re-discovers
         //   from its own cwd/HOME, fails to reach a config anchored only
         //   beside the database, binds `$HOME/.khive/khive.db`, and squats
         //   the socket with a `config_id` that never matches this frame.
-        //   Forwarding the retained path makes the child fold the identical
-        //   topology, so its fingerprint matches.
+        //   Forwarding the retained path as Discovered keeps the topology
+        //   and fingerprint aligned without granting host-selected authority.
         // - Otherwise nothing: the empty-backends child gets its database
         //   directly via the forwarded concrete override above.
-        let (spawn_config, spawn_db) = khive_mcp::daemon::select_daemon_spawn_overrides(
+        let (spawn_config, spawn_db) = khive_mcp::daemon::select_daemon_spawn_config(
             db_context.config.as_deref(),
             db_context.raw.as_deref(),
             config_source.as_deref(),
@@ -1930,27 +1962,33 @@ pub(super) async fn run_exec_inline_with_forward(
 /// bulk-apply paths). See
 /// `crates/kkernel/docs/design.md#exec-local-dispatch-fallback-server-adr-067-adr-028-8`
 /// for why this must agree with the daemon's own multi-backend boot logic.
-pub(super) async fn build_local_fallback_server(
+// Keep the complete boot state machine behind a pointer in both exec
+// continuations. Configuration and registry state otherwise enlarge every
+// enclosing inline/ops-file future, even when its other branches stay idle.
+pub(super) fn build_local_fallback_server<'a>(
     cfg: RuntimeConfig,
-    khive_cfg: &KhiveConfig,
-    cli_db_override: Option<&str>,
-    db_anchor: Option<&std::path::Path>,
-) -> Result<KhiveMcpServer> {
-    // Held across the real-host async schema/application coordinator and pack
-    // assembly; dropped only after the fully wired server is ready.
-    let _boot_guard = acquire_local_construction_guard(&cfg)?;
-    if khive_cfg.backends.is_empty() {
-        let rt = build_single_backend_runtime(cfg, khive_cfg).await?;
-        let env_fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
-        Ok(
-            KhiveMcpServer::new_with_mounts_and_config(rt, Some(khive_cfg))
+    khive_cfg: &'a KhiveConfig,
+    cli_db_override: Option<&'a str>,
+    db_anchor: Option<&'a std::path::Path>,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<KhiveMcpServer>> + 'a>> {
+    Box::pin(async move {
+        // Held across the real-host async schema/application coordinator and pack
+        // assembly; dropped only after the fully wired server is ready.
+        let _boot_guard = acquire_local_construction_guard(&cfg)?;
+        if khive_cfg.backends.is_empty() {
+            let rt = build_single_backend_runtime(cfg, khive_cfg).await?;
+            let env_fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
+            Ok(
+                KhiveMcpServer::new_with_mounts_and_config(rt, Some(khive_cfg))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .with_default_output_format(env_fmt),
+            )
+        } else {
+            build_server_multi_backend_with_db_anchor(cfg, khive_cfg, cli_db_override, db_anchor)
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_default_output_format(env_fmt),
-        )
-    } else {
-        build_server_multi_backend_with_db_anchor(cfg, khive_cfg, cli_db_override, db_anchor).await
-    }
+        }
+    })
 }
 
 pub(super) struct AtomicSavePublishFailure {
@@ -2422,3 +2460,7 @@ mod settle_exec_stages_tests {
 #[cfg(test)]
 #[path = "actor_pin_tests.rs"]
 mod actor_pin_tests;
+
+#[cfg(all(test, unix))]
+#[path = "auto_embed_tests.rs"]
+mod automatic_embedding;

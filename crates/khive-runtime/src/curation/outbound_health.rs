@@ -16,6 +16,20 @@ pub struct OutboundHealthSummary {
     pub max_backoff_delivery_attempts: Option<u64>,
 }
 
+/// Counts of the outbound hold kinds written by the email transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundHoldCounts {
+    pub external_id_unverifiable: u64,
+    pub delivery_unknown: u64,
+}
+
+/// Backlog and hold counts read from the same channel snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundChannelHealth {
+    pub backlog: OutboundHealthSummary,
+    pub holds: OutboundHoldCounts,
+}
+
 impl KhiveRuntime {
     /// Read backlog metadata on the runtime that owns comm's notes.
     /// Missing-slug rows belong here only when the caller has one adapter of this kind.
@@ -26,24 +40,32 @@ impl KhiveRuntime {
         channel_slug: &str,
         include_legacy: bool,
     ) -> RuntimeResult<OutboundHealthSummary> {
-        self.outbound_health_for_channel_at(
-            token,
-            to_prefix,
-            channel_slug,
-            include_legacy,
-            Utc::now(),
-        )
-        .await
+        Ok(self
+            .outbound_channel_health(token, to_prefix, channel_slug, include_legacy)
+            .await?
+            .backlog)
     }
 
-    async fn outbound_health_for_channel_at(
+    /// Read pending and held rows under one channel and namespace filter.
+    pub async fn outbound_channel_health(
+        &self,
+        token: &NamespaceToken,
+        to_prefix: &str,
+        channel_slug: &str,
+        include_legacy: bool,
+    ) -> RuntimeResult<OutboundChannelHealth> {
+        self.outbound_channel_health_at(token, to_prefix, channel_slug, include_legacy, Utc::now())
+            .await
+    }
+
+    async fn outbound_channel_health_at(
         &self,
         token: &NamespaceToken,
         to_prefix: &str,
         channel_slug: &str,
         include_legacy: bool,
         observed_at: DateTime<Utc>,
-    ) -> RuntimeResult<OutboundHealthSummary> {
+    ) -> RuntimeResult<OutboundChannelHealth> {
         if !to_prefix
             .strip_suffix(':')
             .is_some_and(|head| !head.is_empty() && !head.contains(':'))
@@ -52,7 +74,7 @@ impl KhiveRuntime {
                 "outbox health requires a complete channel prefix ending in one colon".into(),
             ));
         }
-        let _ = self.notes(token)?;
+        let _ = self.notes_async(token).await?;
         // Match delivery's microsecond comparison, including the rest of this microsecond.
         let due_through = DateTime::from_timestamp_micros(observed_at.timestamp_micros())
             .and_then(|at| at.checked_add_signed(chrono::Duration::nanoseconds(999)))
@@ -91,14 +113,20 @@ impl KhiveRuntime {
             ),
             _ => return Err(invalid_summary("earliest_backoff_next_attempt_at")),
         };
-        Ok(OutboundHealthSummary {
-            observed_at,
-            undelivered_rows: count(&row, "undelivered_rows")?,
-            backoff_rows: count(&row, "backoff_rows")?,
-            oldest_undelivered_created_at: timestamp(&row, "oldest_undelivered_created_at")?,
-            oldest_backoff_created_at: timestamp(&row, "oldest_backoff_created_at")?,
-            earliest_backoff_next_attempt_at,
-            max_backoff_delivery_attempts,
+        Ok(OutboundChannelHealth {
+            backlog: OutboundHealthSummary {
+                observed_at,
+                undelivered_rows: count(&row, "undelivered_rows")?,
+                backoff_rows: count(&row, "backoff_rows")?,
+                oldest_undelivered_created_at: timestamp(&row, "oldest_undelivered_created_at")?,
+                oldest_backoff_created_at: timestamp(&row, "oldest_backoff_created_at")?,
+                earliest_backoff_next_attempt_at,
+                max_backoff_delivery_attempts,
+            },
+            holds: OutboundHoldCounts {
+                external_id_unverifiable: count(&row, "held_external_id_unverifiable_rows")?,
+                delivery_unknown: count(&row, "held_delivery_unknown_rows")?,
+            },
         })
     }
 }
@@ -172,7 +200,7 @@ mod tests {
         legacy: bool,
     ) -> OutboundHealthSummary {
         runtime
-            .outbound_health_for_channel_at(
+            .outbound_channel_health_at(
                 token,
                 "email:",
                 "sender@example.com",
@@ -181,6 +209,85 @@ mod tests {
             )
             .await
             .unwrap()
+            .backlog
+    }
+
+    #[tokio::test]
+    async fn backlog_observes_both_hold_kinds_without_counting_them_as_pending() {
+        let (runtime, token) = fixture();
+        seed(&runtime, "local", pending()).await;
+        for kind in ["external_id_unverifiable", "delivery_unknown"] {
+            let mut held = pending();
+            held["delivery_hold"] = json!(kind);
+            held["delivery_attempts"] = json!(100);
+            held["next_attempt_at"] = json!("2032-01-01T00:00:00Z");
+            seed(&runtime, "local", held.clone()).await;
+            seed(&runtime, "tenant-other", held.clone()).await;
+            let mut legacy = held.clone();
+            legacy.as_object_mut().unwrap().remove("channel_slug");
+            seed(&runtime, "local", legacy).await;
+            let mut terminal = held.clone();
+            terminal["delivery"] = json!("failed");
+            seed(&runtime, "local", terminal).await;
+            held["channel_slug"] = json!("other@example.com");
+            seed(&runtime, "local", held).await;
+        }
+        let mut malformed = pending();
+        malformed["delivery_hold"] = json!({"kind": "delivery_unknown"});
+        seed(&runtime, "local", malformed).await;
+
+        for (include_legacy, expected) in [(false, 1), (true, 2)] {
+            let health = runtime
+                .outbound_channel_health_at(
+                    &token,
+                    "email:",
+                    "sender@example.com",
+                    include_legacy,
+                    at("2030-01-01T00:00:00Z"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(health.holds.external_id_unverifiable, expected);
+            assert_eq!(health.holds.delivery_unknown, expected);
+            assert_eq!(health.backlog.undelivered_rows, 1);
+            assert_eq!(health.backlog.backoff_rows, 1);
+            assert_eq!(health.backlog.max_backoff_delivery_attempts, Some(9));
+            assert_eq!(
+                health.backlog.earliest_backoff_next_attempt_at,
+                Some(at("2035-01-01T00:00:00Z"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn external_id_hold_does_not_overwrite_existing_hold() {
+        let (runtime, token) = fixture();
+        let mut properties = pending();
+        properties["delivery_hold"] = json!("delivery_unknown");
+        properties["delivery_hold_at"] = json!("2025-06-01T12:00:00Z");
+        properties["delivery_hold_reason"] = json!("SMTP result was not confirmed");
+        properties["external_id"] = json!("<stored-id@example.com>");
+        let held = seed(&runtime, "local", properties).await;
+
+        let error = runtime
+            .hold_outbound_message_external_id_unverifiable(
+                &token,
+                held.id,
+                "stored Message-ID could not be verified".into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::InvalidInput(ref detail)
+            if detail.ends_with("already has a different delivery hold")));
+        let current = runtime
+            .backend()
+            .notes_for_namespace("local")
+            .unwrap()
+            .get_note(held.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current, held);
     }
 
     #[tokio::test]
@@ -306,9 +413,10 @@ mod tests {
             .await
             .unwrap();
         let summary = runtime
-            .outbound_health_for_channel_at(&token, "email:", "sender@example.com", false, observed)
+            .outbound_channel_health_at(&token, "email:", "sender@example.com", false, observed)
             .await
-            .unwrap();
+            .unwrap()
+            .backlog;
         assert_eq!((summary.undelivered_rows, summary.backoff_rows), (4, 2));
         assert_eq!(
             summary.earliest_backoff_next_attempt_at,

@@ -38,7 +38,7 @@ impl KhiveRuntime {
     ) -> RuntimeResult<Value> {
         validate_stream(stream)?;
         // Open stores before entering the suspend-free applying transaction.
-        self.notes(token)?;
+        self.notes_async(token).await?;
         self.graph(token)?;
         self.text_for_notes(token)?;
         self.events(token)?;

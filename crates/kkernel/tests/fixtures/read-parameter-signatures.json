@@ -254,23 +254,31 @@
     ["project", "uuid", true],
     ["source_kind", "string", true]
   ],
+  "git.is_ancestor": [
+    ["base", "string", true],
+    ["head", "string", true],
+    ["repo", "string", true]
+  ],
   "git.issue": [
     ["comments_from", "integer", false],
     ["number", "integer", true],
     ["repo", "string", true]
   ],
   "git.issue_list": [
+    ["label", "string", false],
     ["limit", "integer", false],
     ["repo", "string", true],
     ["state", "string", false]
   ],
   "git.log": [
+    ["body", "boolean", false],
     ["limit", "integer", false],
     ["path", "string", false],
     ["ref", "string", false],
     ["repo", "string", true]
   ],
   "git.pr_list": [
+    ["head", "string", false],
     ["limit", "integer", false],
     ["repo", "string", true],
     ["state", "string", false]
@@ -439,6 +447,7 @@
     ["created_before", "string", false],
     ["embedding_model", "string", false],
     ["entity_names", "array", false],
+    ["exclude_ids", "array", false],
     ["exclude_tags", "array", false],
     ["fields", "array of string", false],
     ["full_content", "boolean", false],
@@ -470,6 +479,9 @@
   "memory.recall_fuse": [],
   "memory.recall_rerank": [],
   "memory.recall_score": [],
+  "memory.supersede_census": [
+    ["cursor", "string", false]
+  ],
   "moodboard.model": [],
   "moodboard.preference": [
     ["board_entity_id", "string", true],
@@ -565,6 +577,7 @@
     ["order_by", "string", false],
     ["properties", "object", false],
     ["query", "string", true],
+    ["rerank", "boolean", false],
     ["source", "string", false],
     ["tags", "array", false],
     ["text_mode", "string", false]

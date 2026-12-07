@@ -75,7 +75,7 @@ fn st_refusal(result: Result<Value, RuntimeError>) -> String {
 }
 
 #[tokio::test]
-async fn link_supersedes_onto_foreign_memory_is_refused_like_apply_batch() {
+async fn link_and_apply_batch_refuse_unreadable_supersede_targets_as_unresolved() {
     let rt = make_runtime();
     let alice = make_registry_with_actor(rt.clone(), "alice");
     let bob = make_registry_with_actor(rt.clone(), "bob");
@@ -86,8 +86,8 @@ async fn link_supersedes_onto_foreign_memory_is_refused_like_apply_batch() {
 
     assert_eq!(
         ab_refusal_code(&rt, &alice, ab_supersede(bob_old, "heron revised")).await,
-        "old-namespace",
-        "apply_batch refuses the same old row"
+        "old-unresolved",
+        "apply_batch reports an unreadable old row as unresolved"
     );
     st_link(&alice, alice_new, alice_old, "supersedes", "alice")
         .await
@@ -99,10 +99,14 @@ async fn link_supersedes_onto_foreign_memory_is_refused_like_apply_batch() {
         1
     );
 
+    // A target the caller cannot read is refused exactly like an absent row,
+    // so the refusal gives no evidence that the row exists.
     let message = st_refusal(st_link(&alice, alice_new, bob_old, "supersedes", "alice").await);
-    assert!(
-        message.contains("is in a namespace the caller cannot read")
-            && message.contains("as memory.apply_batch requires"),
+    let absent = Uuid::new_v4();
+    let missing = st_refusal(st_link(&alice, alice_new, absent, "supersedes", "alice").await);
+    assert_eq!(
+        message.replace(&bob_old.to_string(), "<target>"),
+        missing.replace(&absent.to_string(), "<target>"),
         "{message}"
     );
     assert!(
@@ -217,9 +221,13 @@ async fn supersede_refusal_names_the_target_namespace_only_when_readable() {
     let bob_old = ab_seed(&bob, "plover nesting count bob original").await;
 
     let hidden = st_refusal(st_link(&blind, alice_new, bob_old, "supersedes", "alice").await);
-    assert!(
-        hidden.contains("cannot read") && !hidden.contains("namespace bob"),
-        "{hidden}"
+    let absent = Uuid::new_v4();
+    let missing = st_refusal(st_link(&blind, alice_new, absent, "supersedes", "alice").await);
+    assert!(!hidden.contains("namespace bob"), "{hidden}");
+    assert_eq!(
+        hidden.replace(&bob_old.to_string(), "<target>"),
+        missing.replace(&absent.to_string(), "<target>"),
+        "an unreadable target is refused like an absent one: {hidden}"
     );
     // An explicit `namespace` argument narrows the request's visible set to
     // that namespace, so the readable case omits it and writes in `local`. Its
@@ -265,4 +273,85 @@ async fn other_relations_onto_foreign_memory_keep_their_current_rule() {
             .unwrap_or_else(|error| panic!("{relation} onto a foreign memory: {error}"));
     }
     st_refusal(st_link(&alice, alice_src, bob_tgt, "supersedes", "alice").await);
+}
+
+#[tokio::test]
+async fn apply_batch_screens_old_rows_before_reporting_namespace_or_kind() {
+    let rt = make_runtime();
+    let alice = st_registry(rt.clone(), "alice", &[], &[]);
+    let reader = st_registry(rt.clone(), "alice", &["bob"], &[]);
+    let bob = make_registry_with_actor(rt.clone(), "bob");
+    let memory_id = ab_seed(&bob, "tern colony tally").await;
+    let token = rt
+        .authorize(Namespace::parse("bob").unwrap())
+        .expect("authorize fixture namespace");
+    let note = khive_storage::Note::new("bob", "observation", "tern colony note");
+    let note_id = note.id;
+    rt.notes(&token)
+        .unwrap()
+        .upsert_note(note)
+        .await
+        .expect("seed observation");
+    let entity = bob
+        .dispatch(
+            "create",
+            json!({"kind": "concept", "name": "tern nesting", "namespace": "bob"}),
+        )
+        .await
+        .expect("seed concept");
+    let entity_id = ab_uuid(&entity["id"]);
+    assert_eq!(
+        rt.entities(&token)
+            .unwrap()
+            .get_entity(entity_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .namespace,
+        "bob"
+    );
+    let absent = Uuid::new_v4();
+    let ids = [absent, memory_id, note_id, entity_id];
+    let rows = || {
+        ids.iter()
+            .map(|&id| ab_supersede(id, "tern colony revised"))
+            .collect()
+    };
+
+    let note_count = ab_note_count(&rt, "alice").await;
+    for dry_run in [true, false] {
+        let result = ab_apply(&alice, "hidden-targets", rows(), dry_run).await;
+        let entries = result["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), ids.len());
+        let absent_entry = &entries[0];
+        assert_eq!(absent_entry["reason"]["code"], "old-unresolved");
+        for (entry, id) in entries.iter().zip(ids) {
+            let mut expected = absent_entry.clone();
+            expected["id"] = json!(id);
+            expected["reason"]["message"] = json!(format!("no row resolves from id {id}"));
+            assert_eq!(entry, &expected);
+            assert!(entry["old_namespace"].is_null());
+            assert!(entry["new_id"].is_null());
+        }
+        assert_eq!(result["counts"]["refused"], ids.len());
+        assert_eq!(result["counts"]["written"], 0);
+    }
+    assert_eq!(ab_note_count(&rt, "alice").await, note_count);
+    assert!(ab_source_namespace_edges(&rt, "alice", ids.to_vec(), EdgeRelation::Supersedes)
+        .await
+        .is_empty());
+
+    let result = ab_apply(&reader, "visible-targets", rows(), true).await;
+    let entries = result["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["reason"]["code"], "old-unresolved");
+    assert_eq!(entries[1]["reason"]["code"], "old-namespace");
+    assert_eq!(entries[1]["old_namespace"], "bob");
+    assert_eq!(entries[1]["reason"]["message"], "old row is in namespace bob");
+    assert_eq!(entries[2]["reason"]["code"], "old-not-memory");
+    assert_eq!(entries[2]["old_namespace"], "bob");
+    assert!(entries[2]["reason"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("observation")));
+    assert_eq!(entries[3]["reason"]["code"], "old-not-memory");
+    assert_eq!(result["counts"]["refused"], ids.len());
 }

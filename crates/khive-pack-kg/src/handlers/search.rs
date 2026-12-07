@@ -157,6 +157,7 @@ pub struct ValidatedSearchRequest {
     min_score: f64,
     min_rank_score: DeterministicScore,
     order_by: SearchOrder,
+    rerank: bool,
     created_after: Option<DateTime<Utc>>,
     created_before: Option<DateTime<Utc>>,
     follow: Option<EdgeRelation>,
@@ -204,6 +205,12 @@ impl ValidatedSearchRequest {
         };
         let note_status_present = params.get("note_status").is_some();
         let p: SearchParams = deser(params)?;
+        let rerank = p.rerank.unwrap_or(false);
+        if rerank && p.query.trim().is_empty() {
+            return Err(RuntimeError::InvalidInput(
+                "rerank requires a nonempty query".into(),
+            ));
+        }
         let created_after = parse_created_bound(p.created_after.as_deref(), "created_after")?;
         let created_before = parse_created_bound(p.created_before.as_deref(), "created_before")?;
         if created_after
@@ -331,12 +338,18 @@ impl ValidatedSearchRequest {
                     min_score,
                     min_rank_score,
                     order_by,
+                    rerank,
                     created_after,
                     created_before,
                     follow,
                 })
             }
             KindSpec::Note { specific } => {
+                if rerank {
+                    return Err(RuntimeError::InvalidInput(
+                        "rerank is only supported for entity search".into(),
+                    ));
+                }
                 reject_search_field_for_substrate(
                     p.entity_kind.as_ref(),
                     "entity_kind",
@@ -368,6 +381,7 @@ impl ValidatedSearchRequest {
                     min_score,
                     min_rank_score,
                     order_by,
+                    rerank,
                     created_after,
                     created_before,
                     follow,
@@ -489,13 +503,19 @@ impl ValidatedSearchRequest {
         })
     }
 
+    /// Whether to score entity candidates in the configured default vector space.
+    pub fn rerank(&self) -> bool {
+        self.rerank
+    }
+
     /// Bounded backend candidate window used to preserve filtered-result recall.
     pub fn candidate_limit(&self) -> u32 {
         // A time order widens the window for the same reason a filter does: it
         // selects a different subset than the score order, so re-ranking only
         // the top `limit` scored hits would answer "the most recent of the most
         // relevant few" instead of the question asked.
-        if self.properties.is_some()
+        if self.rerank
+            || self.properties.is_some()
             || self.has_created_range()
             || !self.tags.is_empty()
             || self.source.is_some()
@@ -573,7 +593,9 @@ impl KgPack {
                         request.text_mode(),
                     )
                     .await?;
-                hits.retain(|hit| hit.score >= request.min_rank_score());
+                if !request.rerank() {
+                    hits.retain(|hit| hit.score >= request.min_rank_score());
+                }
 
                 let candidate_ids: Vec<Uuid> = hits.iter().map(|h| h.entity_id).collect();
                 #[cfg(test)]
@@ -642,7 +664,7 @@ impl KgPack {
                                 .is_none_or(|pf| props_match(meta.properties.as_ref(), pf))
                             && tag_filter.is_none_or(|wanted| tags_match_any(&meta.tags, wanted))
                     });
-                    if request.order_by() == SearchOrder::Score {
+                    if request.order_by() == SearchOrder::Score && !request.rerank() {
                         // Score order imposes the caller limit as candidates
                         // stream past the filters, as it always has.
                         kept.take(request.limit() as usize).collect::<Vec<_>>()
@@ -654,6 +676,20 @@ impl KgPack {
                 } else {
                     hits
                 };
+
+                if request.rerank() {
+                    super::search_rerank::rerank_entity_candidates(
+                        &self.runtime,
+                        token,
+                        request.query(),
+                        &mut filtered_hits,
+                    )
+                    .await?;
+                    filtered_hits.retain(|hit| hit.score >= request.min_rank_score());
+                    if request.order_by() == SearchOrder::Score {
+                        filtered_hits.truncate(request.limit() as usize);
+                    }
+                }
 
                 if request.order_by() != SearchOrder::Score {
                     apply_time_order(&mut filtered_hits, request.limit() as usize, |h| {

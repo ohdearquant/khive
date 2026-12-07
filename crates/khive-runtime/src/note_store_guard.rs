@@ -335,6 +335,19 @@ pub(crate) struct PolicyEnforcingNoteStore {
     inner: Arc<dyn NoteStore>,
 }
 
+/// The ordinary upsert prechecks, shared with Runtime's guarded memory insertion.
+pub(crate) async fn validate_note_upsert(store: &dyn NoteStore, note: &Note) -> StorageResult<()> {
+    const OPERATION: &str = "upsert_note";
+    reject_reserved_note_properties(note.properties.as_ref(), OPERATION)?;
+    reject_if_forged_message_note(note, OPERATION)?;
+    reject_forged_web_receipt_note(note, OPERATION)?;
+    if let Some(existing) = store.get_note_including_deleted(note.id).await? {
+        reject_reserved_note_properties(existing.properties.as_ref(), OPERATION)?;
+        reject_changed_identity_note(&existing, note, OPERATION)?;
+    }
+    Ok(())
+}
+
 impl PolicyEnforcingNoteStore {
     pub(crate) fn wrap(inner: Arc<dyn NoteStore>) -> Arc<dyn NoteStore> {
         Arc::new(Self { inner })
@@ -412,10 +425,7 @@ impl NoteStore for PolicyEnforcingNoteStore {
     }
 
     async fn upsert_note(&self, note: Note) -> StorageResult<()> {
-        reject_reserved_note_properties(note.properties.as_ref(), "upsert_note")?;
-        reject_if_forged_message_note(&note, "upsert_note")?;
-        reject_forged_web_receipt_note(&note, "upsert_note")?;
-        self.reject_identity_change(&note, "upsert_note").await?;
+        validate_note_upsert(self.inner.as_ref(), &note).await?;
         self.inner.upsert_note(note).await
     }
 

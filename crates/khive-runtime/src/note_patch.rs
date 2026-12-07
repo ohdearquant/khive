@@ -61,7 +61,7 @@ impl KhiveRuntime {
             }
             .into());
         }
-        let store = self.raw_notes(token)?;
+        let store = self.raw_notes_async(token).await?;
         crate::note_store_guard::check_property_patch_targets(
             store.as_ref(),
             &ids,

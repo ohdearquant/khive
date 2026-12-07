@@ -9,8 +9,12 @@ use khive_runtime::{
     OutputFormat, RuntimeConfig, StorageBackend,
 };
 
+#[cfg(not(unix))]
+use crate::args::DaemonConfigSelection;
 use crate::args::{resolve_cli_namespace, Args, CatalogVerbosity};
 use crate::server::KhiveMcpServer;
+
+use super::runtime_config::resolve_serving_runtime_config_from_selection;
 
 #[cfg(unix)]
 use super::validate_effective_backend_alias_modes;
@@ -20,9 +24,8 @@ use super::{
     build_registry_for_multi_backend_with_db_anchor_and_max_readers_and_claims,
     build_single_backend_runtime_with_max_readers, config_discovery_db_anchor,
     enable_events_forwarding_for_daemon, reject_conflicting_db_override_with_source,
-    resolve_runtime_config_with_db_anchor, resolved_database_disclosure,
-    resolved_volume_lock_disclosure, resolved_wal_ceiling_disclosure, writable_schedule_runtime,
-    MultiBackendRegistry, RuntimeConfigInputs,
+    resolved_database_disclosure, resolved_volume_lock_disclosure, resolved_wal_ceiling_disclosure,
+    writable_schedule_runtime, MultiBackendRegistry, RuntimeConfigInputs,
 };
 #[cfg(feature = "channel-email")]
 use super::{ingest_namespace_from_env, preflight_ingest_namespace};
@@ -267,20 +270,23 @@ pub(super) fn prepare_server_boot(
     actor_explicit: bool,
 ) -> anyhow::Result<PreparedServerBoot> {
     args.resolve_bridge_read_only(false)?;
-    let (config, db_anchor) = resolve_runtime_config_with_db_anchor(RuntimeConfigInputs {
-        db: args.db.as_deref(),
-        config: args.config.as_deref(),
-        namespace,
-        namespace_explicit,
-        actor_explicit,
-        no_embed: args.no_embed,
-        packs: if args.pack.is_empty() {
-            None
-        } else {
-            Some(args.pack.clone())
+    let (config, db_anchor) = resolve_serving_runtime_config_from_selection(
+        RuntimeConfigInputs {
+            db: args.db.as_deref(),
+            config: args.config.as_deref(),
+            namespace,
+            namespace_explicit,
+            actor_explicit,
+            no_embed: args.no_embed,
+            packs: if args.pack.is_empty() {
+                None
+            } else {
+                Some(args.pack.clone())
+            },
+            brain_profile: args.brain_profile.clone(),
         },
-        brain_profile: args.brain_profile.clone(),
-    })?;
+        args.config_discovered,
+    )?;
     let config = {
         let mut config = config;
         if args.daemon {
@@ -310,11 +316,11 @@ pub(super) fn prepare_server_boot(
     // agreement with the discovery anchor `resolve_runtime_config` already used
     // to produce `config` above.
     let db_path_for_config = config_discovery_db_anchor(args.db.as_deref());
-    let loaded_config = KhiveConfig::load_with_home_fallback_and_source(
+    let loaded_config = super::gate_boot_disclosure::load_selected(
         args.config.as_deref(),
         db_path_for_config.as_deref(),
-    )
-    .map_err(|e| anyhow::anyhow!("config error: {e}"))?;
+        args.config_discovered,
+    )?;
     let config_source = loaded_config.as_ref().map(|(_, source)| source.as_path());
     let khive_cfg = loaded_config
         .as_ref()
@@ -357,8 +363,8 @@ pub(super) async fn build_server_from_prepared(
     let bridge_read_only = mcp_host && bridge_read_only;
 
     #[cfg(unix)]
-    let (spawn_config, spawn_db) = crate::daemon::select_daemon_spawn_overrides(
-        args.config.as_deref().map(std::path::Path::new),
+    let (spawn_config, spawn_db) = crate::daemon::select_daemon_spawn_config(
+        args.config.as_deref().filter(|_| !args.config_discovered),
         args.db.as_deref(),
         config_source.as_deref(),
         !khive_cfg.backends.is_empty(),
@@ -366,7 +372,7 @@ pub(super) async fn build_server_from_prepared(
     #[cfg(not(unix))]
     let _ = config_source;
     #[cfg(not(unix))]
-    let (spawn_config, spawn_db): (Option<PathBuf>, Option<String>) = (None, None);
+    let (spawn_config, spawn_db): (Option<DaemonConfigSelection>, Option<String>) = (None, None);
 
     let max_readers = if mcp_host {
         mcp_max_readers(args, &config, &khive_cfg.backends, None)
@@ -432,14 +438,10 @@ pub(super) async fn build_server_from_prepared(
         } else {
             None
         };
-        let projects = super::project_serving_for(&khive_cfg, &runtime).await?;
+        super::prepare_projects_for_server(&khive_cfg, &runtime).await?;
         let server = KhiveMcpServer::new_with_mounts_and_config(runtime, Some(&khive_cfg))
             .await
             .map(|s| {
-                let s = match projects {
-                    Some(projects) => s.with_projects(projects),
-                    None => s,
-                };
                 s.with_default_output_format(fmt)
                     .with_catalog_verbosity(args.catalog_verbosity)
                     .with_bridge_read_only(bridge_read_only)
@@ -1032,7 +1034,6 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
     let secondary_pools = secondary_file_backed_pools(&multi);
     let fmt = apply_env_output_format(khive_cfg.runtime.default_output_format);
     let default_runtime = multi.default_runtime.clone();
-    let projects = multi.projects;
 
     let server = KhiveMcpServer::from_registry_with_meta(
         multi.registry,
@@ -1042,7 +1043,8 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
     .with_default_output_format(fmt)
     .with_catalog_verbosity(catalog_verbosity)
     .with_secondary_pools(secondary_pools)
-    .with_runtime(default_runtime);
+    .with_runtime(default_runtime)
+    .with_project_configuration(khive_cfg);
 
     #[cfg(unix)]
     let server =
@@ -1054,10 +1056,6 @@ pub fn build_server_from_multi_backend_registry_with_catalog_verbosity(
 
     let server = match coordinator {
         Some(c) => server.with_coordinator(c),
-        None => server,
-    };
-    let server = match projects {
-        Some(projects) => server.with_projects(projects),
         None => server,
     };
 
@@ -1611,3 +1609,7 @@ mod catalog_tests {
 #[cfg(test)]
 #[path = "bridge_read_only_startup_tests.rs"]
 mod bridge_read_only_startup_tests;
+
+#[cfg(all(test, any(unix, windows)))]
+#[path = "project_boot_tests.rs"]
+mod project_boot_tests;

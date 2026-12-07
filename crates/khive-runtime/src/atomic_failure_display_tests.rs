@@ -30,6 +30,31 @@ fn a_storage_error_names_its_statement_and_drops_the_message() {
 }
 
 #[test]
+fn schema_guard_refusal_returns_only_fixed_dependency_cycle_phrases() {
+    for phrase in [
+        "task properties.depends_on dependency cycle",
+        "task depends_on edge dependency cycle",
+    ] {
+        let storage = AtomicOpFailure::SqlError {
+            statement_label: Some("task-insert".into()),
+            message: format!("constraint failed: {phrase} while committing task-insert"),
+        };
+        assert_eq!(storage.schema_guard_refusal(), Some(phrase));
+    }
+    let unrelated = AtomicOpFailure::SqlError {
+        statement_label: Some("task-insert".into()),
+        message: "unrelated constraint details".into(),
+    };
+    assert_eq!(unrelated.schema_guard_refusal(), None);
+    let affected_row_guard = AtomicOpFailure::GuardFailed {
+        statement_label: Some("task depends_on edge dependency cycle".into()),
+        expected: AffectedRowGuard::exactly(1),
+        observed: 0,
+    };
+    assert_eq!(affected_row_guard.schema_guard_refusal(), None);
+}
+
+#[test]
 fn a_failed_guard_names_its_statement_and_the_rows_it_expected() {
     let held = AtomicOpFailure::GuardFailed {
         statement_label: Some("entity-key-add-held".into()),

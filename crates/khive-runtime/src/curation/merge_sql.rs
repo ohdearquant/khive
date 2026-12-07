@@ -1,5 +1,70 @@
 use super::*;
+use crate::sql;
 use khive_storage::entity::{EntityAlias, EntityAliasOrigin};
+
+// Check the final folded/overridden value before any edge, row, index or audit write.
+// Unchanged survivor values retain the update contract's legacy exemption.
+fn check_memory_merge_reference(
+    conn: &rusqlite::Connection,
+    scope: &NamespaceToken,
+    survivor: &khive_storage::Note,
+    loser: &khive_storage::Note,
+    merged_properties: Option<&Value>,
+    explicit_override: bool,
+    budget: &mut MergeTxBudget,
+) -> Result<(), MergeSqlError> {
+    if survivor.kind != "memory" {
+        return Ok(());
+    }
+    let old = survivor
+        .properties
+        .as_ref()
+        .and_then(|p| p.get("supersedes"));
+    let Some(value) = merged_properties
+        .and_then(|p| p.get("supersedes"))
+        .filter(|value| !value.is_null() && Some(*value) != old)
+    else {
+        return Ok(());
+    };
+    let carrier = if explicit_override {
+        survivor.id
+    } else {
+        loser.id
+    };
+    let refusal = || {
+        MergeSqlError::Refusal(RuntimeError::InvalidInput(format!(
+            "note {carrier}: properties.supersedes must be corrected or cleared before this merge"
+        )))
+    };
+    let target = value
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(refusal)?;
+    // The loser will be deleted by this unit. Only a copied source value has
+    // the merge-specific self-reference restriction; explicit replacements use update rules.
+    if target == loser.id || (!explicit_override && target == survivor.id) {
+        return Err(refusal());
+    }
+    budget.charge(1, 0, "checking memory supersede target")?;
+    let mut statement = conn.prepare_cached(sql!("note-supersede-target-namespace"))?;
+    let mut rows = statement.query(rusqlite::params![target.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Err(refusal());
+    };
+    let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)? else {
+        return Err(SqliteError::InvalidData("invalid memory namespace".into()).into());
+    };
+    budget.charge(0, bytes.len(), "checking memory supersede target")?;
+    let namespace = std::str::from_utf8(bytes)
+        .map_err(|_| SqliteError::InvalidData("invalid memory namespace".into()))?;
+    if KhiveRuntime::supersede_target_is_hidden(scope, &survivor.namespace, namespace)
+        || KhiveRuntime::supersede_target_namespace_refusal(scope, &survivor.namespace, namespace)
+            .is_some()
+    {
+        return Err(refusal());
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Transactional merge SQL helpers
@@ -1008,7 +1073,7 @@ fn append_merge_history(props: Option<Value>, entry: Value) -> Result<Option<Val
 #[allow(clippy::too_many_arguments)]
 pub(super) fn merge_note_sql(
     conn: &rusqlite::Connection,
-    namespace: String,
+    target_scope: NamespaceToken,
     fts_table: String,
     vec_tables: Vec<String>,
     into_id: Uuid,
@@ -1022,6 +1087,7 @@ pub(super) fn merge_note_sql(
     event_context: Option<MergeEventContext>,
     guard: Option<NoteMergeGuard>,
 ) -> Result<(MergeSummary, khive_storage::note::Note), MergeSqlError> {
+    let namespace = target_scope.namespace().as_str().to_owned();
     let mut budget = MergeTxBudget::new(limits);
     // Same accounting as `merge_entity_sql`: config-scaled fanout in bytes only.
     budget.charge(
@@ -1156,6 +1222,17 @@ pub(super) fn merge_note_sql(
     let merged_props = append_merge_history(merged_props, merge_history_entry)?;
     crate::secret_gate::reject_reserved_secret_gate_property(merged_props.as_ref())
         .map_err(MergeSqlError::Refusal)?;
+    check_memory_merge_reference(
+        conn,
+        &target_scope,
+        &into_note,
+        &from_note,
+        merged_props.as_ref(),
+        guard
+            .as_ref()
+            .is_some_and(|guard| guard.survivor_properties.contains_key("supersedes")),
+        &mut budget,
+    )?;
 
     let merged_salience = max_option_f64(into_note.salience, from_note.salience);
     let merged_expires_at = match (into_note.expires_at, from_note.expires_at) {
@@ -1486,3 +1563,7 @@ pub(super) fn merge_note_sql(
     }
     Ok((summary, updated_note))
 }
+
+#[cfg(test)]
+#[path = "note_merge_reference_tests.rs"]
+mod memory_reference_tests;

@@ -234,7 +234,7 @@ impl KhiveRuntime {
         // statements instead of one per candidate. Notes whose `kind` doesn't
         // match `note_kind` are dropped post-fetch — they're a small set
         // bounded by the text∪vector union (≤ 2×candidates), so the read is cheap.
-        let note_store = self.notes(token)?;
+        let note_store = self.notes_async(token).await?;
         let search_pool = self.backend().pool_arc();
         let mailbox_view = crate::MailboxView {
             actor_id: token.actor().id.clone(),

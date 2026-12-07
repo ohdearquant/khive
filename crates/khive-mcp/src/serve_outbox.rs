@@ -361,30 +361,39 @@ pub(super) async fn outbox_once(
             SCAN_PAGE_LIMIT,
         )
         .await;
-    let outcome = match &scan_result {
+    let (outcome, holds) = match &scan_result {
         Ok(notes) => match runtime
-            .outbound_health_for_channel(&token, policy.prefix(), &channel_slug, include_legacy)
+            .outbound_channel_health(&token, policy.prefix(), &channel_slug, include_legacy)
             .await
         {
-            Ok(backlog) => khive_pack_comm::OutboxScanOutcome::Success {
-                pending_rows_seen: notes.len() as u64,
-                pending_rows_limit: SCAN_PAGE_LIMIT,
-                oldest_pending_created_at: notes
-                    .iter()
-                    .map(|note| note.created_at)
-                    .min()
-                    .and_then(chrono::DateTime::from_timestamp_micros),
-                backlog,
-            },
-            Err(error) => khive_pack_comm::OutboxScanOutcome::Failure {
+            Ok(health) => (
+                khive_pack_comm::OutboxScanOutcome::Success {
+                    pending_rows_seen: notes.len() as u64,
+                    pending_rows_limit: SCAN_PAGE_LIMIT,
+                    oldest_pending_created_at: notes
+                        .iter()
+                        .map(|note| note.created_at)
+                        .min()
+                        .and_then(chrono::DateTime::from_timestamp_micros),
+                    backlog: health.backlog,
+                },
+                Some(health.holds),
+            ),
+            Err(error) => (
+                khive_pack_comm::OutboxScanOutcome::Failure {
+                    error_message: error.to_string(),
+                },
+                None,
+            ),
+        },
+        Err(error) => (
+            khive_pack_comm::OutboxScanOutcome::Failure {
                 error_message: error.to_string(),
             },
-        },
-        Err(error) => khive_pack_comm::OutboxScanOutcome::Failure {
-            error_message: error.to_string(),
-        },
+            None,
+        ),
     };
-    if let Err(error) = khive_pack_comm::record_outbox_scan(
+    if let Err(error) = khive_pack_comm::record_outbox_scan_with_holds(
         runtime,
         &token,
         policy.kind(),
@@ -394,6 +403,7 @@ pub(super) async fn outbox_once(
             interval_secs: OUTBOUND_RETRY_BASE.as_secs(),
             outcome,
         },
+        holds,
     )
     .await
     {

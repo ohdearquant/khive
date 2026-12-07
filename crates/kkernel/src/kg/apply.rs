@@ -77,12 +77,12 @@ fn require_tier_one(
 async fn submit_delta(args: &ApplyArgs, delta: &str) -> Result<String> {
     use khive_mcp::serve::{
         config_discovery_db_anchor, enforce_strict_actor_mode,
-        normalize_redundant_db_override_with_source, resolve_runtime_config_with_db_anchor,
+        normalize_redundant_db_override_with_source, resolve_serving_runtime_config_with_db_anchor,
         validate_declared_backend_access_modes, validate_wal_ceiling_topology, RuntimeConfigInputs,
     };
     use khive_runtime::{DaemonRequestFrame, KhiveConfig, Namespace};
 
-    let (mut config, _) = resolve_runtime_config_with_db_anchor(RuntimeConfigInputs {
+    let (mut config, _) = resolve_serving_runtime_config_with_db_anchor(RuntimeConfigInputs {
         db: args.db.as_deref(),
         config: args.config.as_deref(),
         namespace: Namespace::parse(&args.namespace).context("invalid namespace")?,
@@ -150,10 +150,10 @@ async fn submit_delta(args: &ApplyArgs, delta: &str) -> Result<String> {
         Some(value) if khive_config.backends.is_empty() => Some(value),
         _ => None,
     };
-    let spawn_config = args.config.as_deref().or(source.as_deref());
-    match khive_mcp::daemon::forward_or_spawn_with_config_and_packs(
+    let spawn_config = daemon_config_selection(args.config.as_deref(), source.as_deref());
+    match khive_mcp::daemon::forward_or_spawn_with_config_selection_and_packs(
         &frame,
-        spawn_config,
+        spawn_config.as_ref(),
         spawn_db,
         Some(&config.packs),
     )
@@ -166,6 +166,18 @@ async fn submit_delta(args: &ApplyArgs, delta: &str) -> Result<String> {
         ),
         None => bail!("canonical apply requires the daemon; local dispatch is unavailable"),
     }
+}
+
+#[cfg(unix)]
+fn daemon_config_selection(
+    explicit: Option<&std::path::Path>,
+    discovered: Option<&std::path::Path>,
+) -> Option<khive_mcp::daemon::DaemonConfigSelection> {
+    use khive_mcp::daemon::DaemonConfigSelection;
+
+    explicit
+        .map(|path| DaemonConfigSelection::Explicit(path.to_owned()))
+        .or_else(|| discovered.map(|path| DaemonConfigSelection::Discovered(path.to_owned())))
 }
 
 #[cfg(not(unix))]
@@ -210,6 +222,27 @@ mod tests {
     use super::*;
     use clap::Parser;
     use serde_json::{json, Value};
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_daemon_config_preserves_discovery_and_explicit_precedence() {
+        use khive_mcp::daemon::DaemonConfigSelection;
+        use std::path::Path;
+
+        let selected = Path::new("selected.toml");
+        let other = Path::new("other.toml");
+        assert_eq!(daemon_config_selection(None, None), None);
+        assert_eq!(
+            daemon_config_selection(None, Some(selected)),
+            Some(DaemonConfigSelection::Discovered(selected.to_owned()))
+        );
+        for discovered in [None, Some(selected), Some(other)] {
+            assert_eq!(
+                daemon_config_selection(Some(selected), discovered),
+                Some(DaemonConfigSelection::Explicit(selected.to_owned()))
+            );
+        }
+    }
 
     fn changeset(ops: &[Value]) -> khive_changeset::ChangeSet {
         let envelope = json!({"schema_version":khive_changeset::CURRENT_SCHEMA_VERSION,"producer":"fixture",
@@ -297,3 +330,7 @@ mod tests {
         assert!(successful_apply_result("{truncated").is_err());
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "apply_auto_embed_tests.rs"]
+mod auto_embed_tests;

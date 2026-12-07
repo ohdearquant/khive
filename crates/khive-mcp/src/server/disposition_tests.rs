@@ -1284,6 +1284,11 @@ const EXTERNAL_ERROR_MODULES: &[(&str, &str, &str)] = &[
     ),
     (
         "khive-mcp/src/server.rs",
+        "workspace_mirror",
+        "khive-mcp/src/server/workspace_mirror.rs",
+    ),
+    (
+        "khive-mcp/src/server.rs",
         "bridge_share",
         "khive-mcp/src/server/bridge_share.rs",
     ),
@@ -1356,6 +1361,11 @@ const EXTERNAL_ERROR_MODULES: &[(&str, &str, &str)] = &[
         "khive-mcp/src/daemon.rs",
         "recovery",
         "khive-mcp/src/daemon/recovery.rs",
+    ),
+    (
+        "khive-mcp/src/daemon.rs",
+        "startup_pack",
+        "khive-mcp/src/daemon/startup_pack.rs",
     ),
     (
         "khive-runtime/src/daemon.rs",
@@ -2004,7 +2014,7 @@ async fn a3_same_committed_failure_crosses_mcp_request_and_native_frame_once() {
     }
     fn native_forward(
         frame: DaemonRequestFrame,
-        _config: Option<std::path::PathBuf>,
+        _config: Option<crate::args::DaemonConfigSelection>,
         _db: Option<String>,
         _packs: Option<Vec<String>>,
         replay_read_only: bool,

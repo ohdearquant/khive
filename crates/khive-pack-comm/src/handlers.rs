@@ -71,7 +71,9 @@ pub(crate) use topic::{
 #[cfg(test)]
 use health::channel_stalled;
 pub(crate) use health::handle_health;
-pub use outbox_scan::{record_outbox_scan, OutboxScan, OutboxScanOutcome};
+pub use outbox_scan::{
+    record_outbox_scan, record_outbox_scan_with_holds, OutboxScan, OutboxScanOutcome,
+};
 pub(crate) use quiet::handle_quiet;
 
 #[cfg(test)]

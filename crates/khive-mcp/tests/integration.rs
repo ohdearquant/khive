@@ -211,6 +211,8 @@ include!("integration_tests/config_identity_and_routing_tests.rs");
 
 include!("integration_tests/format_and_presentation_tests.rs");
 
+include!("integration_tests/structural_collections_tests.rs");
+
 #[path = "streams/contract.rs"]
 mod stream_contract;
 

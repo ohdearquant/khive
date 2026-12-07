@@ -5,11 +5,11 @@ use super::{
     delete_vector_provenance, delete_vector_statement, delete_vector_subjects_dml,
     log_vector_deletes, map_err, non_finite_index, non_finite_vector_error, orphan_sweep_dml,
     provenance_read_sql, provenance_sidecar_exists, replace_vector_row_dml, sqlite_cosine_score,
-    vec_upsert_atomic_dml, BatchWriteSummary, ContentRef, DateTime, HashSet, IndexRebuildScope,
-    OnceLock, OptionalExtension, OrphanSweepConfig, OrphanSweepResult, SqliteVecStore,
-    StorageCapability, StorageError, StorageResult, SubstrateKind, Utc, Uuid, VectorIndexKind,
-    VectorProvenance, VectorRecord, VectorRowRef, VectorSearchHit, VectorSearchRequest,
-    VectorStore, VectorStoreCapabilities, VectorStoreInfo,
+    vec_upsert_atomic_dml, BatchWriteSummary, HashSet, IndexRebuildScope, OnceLock,
+    OptionalExtension, OrphanSweepConfig, OrphanSweepResult, SqliteVecStore, StorageCapability,
+    StorageError, StorageResult, SubstrateKind, Uuid, VectorIndexKind, VectorProvenance,
+    VectorRecord, VectorRowRef, VectorSearchHit, VectorSearchRequest, VectorStore,
+    VectorStoreCapabilities, VectorStoreInfo,
 };
 use khive_storage::{
     decode_f32_native, encode_f32_native, VectorScanEntry, VectorScanPage, VectorScanRequest,
@@ -365,59 +365,48 @@ impl VectorStore for SqliteVecStore {
             } else {
                 &without_sidecar
             };
-            conn.query_row(&sql, params, |row| {
-                let embedding_model = row.get(0)?;
-                let field = row.get(1)?;
-                let live_embedding: Vec<u8> = row.get(2)?;
-                let stored_digest: Option<String> = row.get(3)?;
-                if !super::provenance::matches_embedding_digest(
-                    &live_embedding,
-                    stored_digest.as_deref(),
-                ) {
-                    return Ok(VectorProvenance {
-                        embedding_model,
-                        field,
-                        text_fingerprint: None,
-                        updated_at: None,
-                    });
+            conn.query_row(&sql, params, super::provenance::read_row)
+                .optional()
+        })
+        .await
+    }
+
+    async fn provenance_batch(
+        &self,
+        ids: &[Uuid],
+    ) -> StorageResult<std::collections::HashMap<Uuid, VectorProvenance>> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut seen = HashSet::with_capacity(ids.len());
+        let ids: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let table = self.table_name.clone();
+        let model_key = self.model_key.clone();
+        let namespace = self.namespace.clone();
+        self.with_reader("vec_provenance_batch", move |conn| {
+            // Keep vec0's indexed point plan, with one sidecar probe and one
+            // prepared statement for the complete caller-supplied ID group.
+            let has_sidecar = provenance_sidecar_exists(conn)?;
+            let sql = provenance_read_sql(&table, has_sidecar);
+            let mut statement = conn.prepare(&sql)?;
+            let mut found = std::collections::HashMap::new();
+            for id in ids {
+                let subject_id = id.to_string();
+                let with_sidecar: [&dyn rusqlite::ToSql; 3] = [&model_key, &subject_id, &namespace];
+                let without_sidecar: [&dyn rusqlite::ToSql; 2] = [&subject_id, &namespace];
+                let params: &[&dyn rusqlite::ToSql] = if has_sidecar {
+                    &with_sidecar
+                } else {
+                    &without_sidecar
+                };
+                if let Some(provenance) = statement
+                    .query_row(params, super::provenance::read_row)
+                    .optional()?
+                {
+                    found.insert(id, provenance);
                 }
-                let fingerprint: Option<String> = row.get(4)?;
-                let text_fingerprint = fingerprint
-                    .map(|raw| {
-                        ContentRef::from_hex(raw).map_err(|message| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                4,
-                                rusqlite::types::Type::Text,
-                                Box::new(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    message,
-                                )),
-                            )
-                        })
-                    })
-                    .transpose()?;
-                let timestamp: Option<String> = row.get(5)?;
-                let updated_at = timestamp
-                    .map(|raw| {
-                        DateTime::parse_from_rfc3339(&raw)
-                            .map(|value| value.with_timezone(&Utc))
-                            .map_err(|error| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    5,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(error),
-                                )
-                            })
-                    })
-                    .transpose()?;
-                Ok(VectorProvenance {
-                    embedding_model,
-                    field,
-                    text_fingerprint,
-                    updated_at,
-                })
-            })
-            .optional()
+            }
+            Ok(found)
         })
         .await
     }

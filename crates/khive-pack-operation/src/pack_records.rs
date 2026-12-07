@@ -4,9 +4,9 @@
 use serde_json::json;
 
 use super::{
-    boxed, col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt,
-    text, unit_value, AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params, Payload,
-    Refusal, RuntimeError, SqlRow, SqlValue, StorageResult, Value,
+    col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text,
+    AtomicUnitOp, BTreeSet, Map, NamespaceToken, OperationPack, Params, Payload, Refusal,
+    RuntimeError, SqlRow, SqlValue, StorageResult, Value,
 };
 use crate::definition::canonical_json;
 
@@ -64,6 +64,12 @@ struct ImportedRecord {
     recorded_at_us: i64,
     supersedes_sequence: Option<i64>,
     recorded_by: Option<String>,
+}
+
+/// A collision outside the read scope is returned only before the unit writes anything.
+enum ImportOutcome {
+    Written,
+    NotFound(String),
 }
 
 /// One operation of a records document, read and checked.
@@ -212,6 +218,55 @@ fn record_digests(payload: &Value, observed_at_us: i64) -> serde_json::Result<[S
     ])
 }
 
+/// Keep the stored format closed without changing how older stored payloads are read.
+/// `change` is deliberately outside Payload; optional fields retain their exact representation,
+/// and a fact's value is opaque JSON rather than another record-shaped object.
+fn known_payload_keys(
+    params: &Params,
+    what: &str,
+    payload: &Value,
+    parsed: &Payload,
+) -> Result<(), RuntimeError> {
+    let fields: &[&str] = match parsed {
+        Payload::Binding { .. } => &["slot", "identity", "role", "qualifier"],
+        Payload::Fact { .. } => &["field", "value", "identity"],
+        Payload::Act { .. } => &[
+            "step",
+            "steps",
+            "identity",
+            "placed",
+            "document",
+            "document_type",
+        ],
+        Payload::Variant { .. } => &["variant"],
+        Payload::Observation { .. } => &["word", "producer", "identity", "check", "text", "about"],
+        Payload::Document { .. } => &[
+            "document_type",
+            "reference",
+            "digest",
+            "issued_by",
+            "issued_on",
+            "form",
+            "revision",
+        ],
+        Payload::Goal { .. } => &["goal"],
+    };
+    let object = object_of(params, what, payload)?;
+    match object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "kind" | "change") && !fields.contains(&key.as_str()))
+    {
+        Some(key) => Err(invalid_document(
+            params,
+            format!(
+                "{what} has the key {key:?}, which a {} payload does not have in {RECORDS_FORMAT}",
+                parsed.kind()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn parse_definition(
     params: &Params,
     what: &str,
@@ -288,6 +343,7 @@ fn parse_record(
             &format!("its kind is {kind} and its payload is a {}", parsed.kind()),
         ));
     }
+    known_payload_keys(params, &format!("{what}.payload"), payload, &parsed)?;
     let encode_error = |e: serde_json::Error| params.invalid(format!("{what}: {e}"));
     let bytes = canonical_json(payload).map_err(encode_error)?.into_bytes();
     // Counted before the digest, so a document over the payload bound costs no further digest.
@@ -532,7 +588,11 @@ impl OperationPack {
                 reader
                     .query_all(stmt(
                         include_str!("../sql/operations-of-type.sql"),
-                        vec![text(&namespace), text(&type_id)],
+                        vec![
+                            text(&namespace),
+                            text(&type_id),
+                            SqlValue::Integer((MAX_DOCUMENT_OPERATIONS + 1) as i64),
+                        ],
                     ))
                     .await?
             }
@@ -552,7 +612,10 @@ impl OperationPack {
                 reader
                     .query_all(stmt(
                         include_str!("../sql/operations-in-namespace.sql"),
-                        vec![text(&namespace)],
+                        vec![
+                            text(&namespace),
+                            SqlValue::Integer((MAX_DOCUMENT_OPERATIONS + 1) as i64),
+                        ],
                     ))
                     .await?
             }
@@ -569,7 +632,7 @@ impl OperationPack {
         if keyed.len() > MAX_DOCUMENT_OPERATIONS {
             return Err(export_too_large(
                 &params,
-                format!("{} operations", keyed.len()),
+                format!("at least {} operations", keyed.len()),
             ));
         }
 
@@ -642,7 +705,11 @@ impl OperationPack {
         let document = params.object("document")?;
         let operations = parse_document(&params, &document)?;
         let namespace = token.namespace().as_str().to_owned();
-        let visible = token.visible_namespace_strs();
+        let visible: BTreeSet<String> = token
+            .visible_namespace_strs()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let mut reader = self.runtime.sql().reader().await?;
         // A namespace that publishes types holds no operation, typed or not (ADR-222 A10.5,
         // Amendment 19).
@@ -681,7 +748,7 @@ impl OperationPack {
                     format!("operation {} pins {name}, published in {}, and {namespace}, the namespace this call writes, publishes operation definitions; import it into a namespace that publishes no types", operation.operation_id, pinned.namespace),
                 ));
             }
-            let held = if visible.contains(&pinned.namespace.as_str()) {
+            let held = if visible.contains(pinned.namespace.as_str()) {
                 reader
                     .query_row(stmt(
                         include_str!("../sql/definition-get.sql"),
@@ -725,12 +792,17 @@ impl OperationPack {
             .sum();
         let op: AtomicUnitOp = Box::new(move |writer| {
             Box::pin(async move {
-                let mut written: BTreeSet<&str> = BTreeSet::new();
+                let get = |id: &str| stmt(include_str!("../sql/operation-get.sql"), vec![text(id)]);
+                // Check every global id before the first insert. A hidden collision returns
+                // the same NotFound as export, without committing an earlier imported row.
+                // Global identity stays unique; a genuinely new id can still be imported.
                 for operation in &operations {
                     let id = operation.operation_id.as_str();
-                    let get =
-                        |id: &str| stmt(include_str!("../sql/operation-get.sql"), vec![text(id)]);
-                    if writer.query_row(get(id)).await?.is_some() {
+                    if let Some(row) = writer.query_row(get(id)).await? {
+                        if !visible.contains(&col_text(&row, "namespace")?) {
+                            return Ok(Box::new(ImportOutcome::NotFound(id.to_owned()))
+                                as Box<dyn std::any::Any + Send>);
+                        }
                         return Err(refuse(
                             &verb,
                             Refusal::new(
@@ -739,6 +811,10 @@ impl OperationPack {
                             ),
                         ));
                     }
+                }
+                let mut written: BTreeSet<&str> = BTreeSet::new();
+                for operation in &operations {
+                    let id = operation.operation_id.as_str();
                     if let Some(parent) = &operation.parent {
                         let present = written.contains(parent.as_str())
                             || match writer.query_row(get(parent)).await? {
@@ -820,11 +896,15 @@ impl OperationPack {
                     }
                     written.insert(id);
                 }
-                Ok(boxed(Value::Null))
+                Ok(Box::new(ImportOutcome::Written) as Box<dyn std::any::Any + Send>)
             })
         });
         let out = self.runtime.sql().atomic_unit(op).await?;
-        unit_value(out, &params.verb)?;
-        Ok(json!({"operations": ids, "records": records}))
+        match *out.downcast::<ImportOutcome>().map_err(|_| {
+            RuntimeError::Internal(format!("{}: invalid transaction outcome", params.verb))
+        })? {
+            ImportOutcome::Written => Ok(json!({"operations": ids, "records": records})),
+            ImportOutcome::NotFound(id) => Err(RuntimeError::NotFound(format!("operation {id}"))),
+        }
     }
 }

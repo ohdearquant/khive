@@ -589,10 +589,18 @@ of pages that later writes can reuse but that stay in the file until a `VACUUM`.
 every row it returns, with no row limit (`["ok"]` for a sound file); it reads
 every page, so its time grows with the file. With `--strict`, an integrity
 problem fails the command the same way a behind schema does. These fields are
-`null` for an absent file or a memory backend. The read-only open refuses a WAL
-database whose `-shm` is writable, which is the case whenever a daemon or any
-other writer holds it open, so `db check` reads a stopped database or a frozen
-copy that includes its read-only `-wal` and `-shm`.
+`null` for an absent file or a memory backend. `db check` can read committed
+live-WAL schema state through a read-only connection. It reports
+`inspection_mode: "wal_reader"` for that access mode. The database and WAL stay
+read-only. SQLite may update shared-memory reader slots.
+
+A nonempty WAL without usable shared memory is reported as `recovery_required`.
+Other inspection failures are `unavailable`. An unreadable backend has null
+`current_version` and `pending`, plus an `inspection_error`. Every selected backend is reported in JSON and `--human`
+output. An incomplete inspection sets JSON `complete: false` and exits nonzero
+after printing the report, even without `--strict`. A genuinely absent database
+keeps its V0 report without being created. Frozen-snapshot inspection remains
+available for a complete copy of the database and its sidecars.
 
 Before either command opens a database, the planner rejects physical SQLite
 aliases that disagree on `read_only`; a named target cannot bypass that topology

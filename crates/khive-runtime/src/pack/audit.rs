@@ -4,6 +4,9 @@ use super::{
     VerbRegistry,
 };
 
+#[path = "audit_policy.rs"]
+mod policy;
+
 /// Audit target in the submitted args; only `link` also accepts `target` for `target_id`.
 fn target_id_from_args(verb: &str, args: &serde_json::Value) -> Option<uuid::Uuid> {
     let alias = args.get("target").filter(|_| verb == "link");
@@ -261,6 +264,20 @@ pub(super) fn stamp_error_class(event: &mut Event, class: crate::audit_error::Au
     }
 }
 
+/// Handler failures may carry a typed policy issuer; gate rows use their own path.
+pub(super) fn stamp_handler_error(event: &mut Event, error: &RuntimeError) {
+    let class = error.audit_error_class();
+    stamp_error_class(event, class);
+    if event.outcome != EventOutcome::Error
+        || class != crate::audit_error::AuditErrorClass::PolicyRefusal
+    {
+        return;
+    }
+    if let (Value::Object(payload), Some(policy)) = (&mut event.payload, policy::evidence(error)) {
+        payload.insert("policy".into(), policy);
+    }
+}
+
 /// Add the three ADR-174 truncation facts to the existing successful audit.
 /// Other verbs, the resource payload and the event envelope are untouched.
 pub(super) fn enrich_stream_truncate_success(
@@ -320,12 +337,12 @@ pub(super) fn enrich_search_success(
     }
 }
 
-/// ADR-103 Decision (b): a successful `update` row names the kind of the record
-/// it updated and the UTF-8 byte length of the record's text after the update,
-/// counting its `name`, `content` and `description` as the update returned
-/// them. The object sits in `resource` beside `units`, never inside it, so the
-/// response's `usage` is unchanged; it carries no id and no text. A failed or
-/// refused update has no result to read and gets no object.
+/// ADR-103 Decision (b) and A8: a successful `update` row names the kind and
+/// sizes of the resulting record. Text counts `name`, `content` and `description`.
+/// Properties count compact UTF-8 JSON, with absent/null measuring zero.
+/// Both measurements use the successful returned record. The audit object
+/// contains kind and both counts alongside units. Failed/refused updates have
+/// no successful result and keep their existing audit shape.
 pub(super) fn enrich_update_record_success(
     event: &mut Event,
     gate_req: &GateRequest,
@@ -343,9 +360,17 @@ pub(super) fn enrich_update_record_success(
         .map(str::len)
         .sum();
     if let Some(Value::Object(resource)) = event.payload.get_mut("resource") {
+        let properties_bytes = result
+            .get("properties")
+            .filter(|value| !value.is_null())
+            .map_or(0, |value| value.to_string().len());
         resource.insert(
             "record".into(),
-            serde_json::json!({"kind": kind, "text_bytes": text_bytes}),
+            serde_json::json!({
+                "kind": kind,
+                "text_bytes": text_bytes,
+                "properties_bytes": properties_bytes,
+            }),
         );
     }
 }
@@ -1011,3 +1036,7 @@ mod retention_tests;
 #[cfg(test)]
 #[path = "client_cwd_audit_tests.rs"]
 mod client_cwd_tests;
+
+#[cfg(test)]
+#[path = "update_record_audit_tests.rs"]
+mod update_record_tests;

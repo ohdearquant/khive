@@ -972,3 +972,60 @@ async fn goal_and_word_lists_publish_like_a_source_order() {
         .expect("version 1 holds the term");
     assert_eq!(opened["goal_list"]["version"], 1, "{opened}");
 }
+
+#[tokio::test]
+async fn namespace_lists_accept_the_limits_and_refuse_oversized_publications() {
+    const MAX_ENTRIES: usize = 1024;
+    const MAX_BYTES: usize = 262_144;
+    let store = Store::new().await;
+    for (kind, entries, name) in [
+        ("goal_list", "goals", "term"),
+        ("word_list", "words", "word"),
+    ] {
+        let entry = |text: String| {
+            if kind == "goal_list" {
+                json!({(name): text})
+            } else {
+                json!({(name): text, "means": "none"})
+            }
+        };
+        let list = |version, rows| json!({(kind): {"version": version, (entries): rows}});
+        let published = format!("{kind}_published");
+
+        let mut rows: Vec<_> = (0..MAX_ENTRIES)
+            .map(|i| entry(format!("item-{i}")))
+            .collect();
+        let at_count = store
+            .define(clerk(), list(1, rows.clone()))
+            .await
+            .expect("entry limit is inclusive");
+        assert_eq!(at_count[&published]["version"], 1);
+        rows.push(entry("one-more-item".to_owned()));
+        let refused = store
+            .define(clerk(), list(2, rows))
+            .await
+            .expect_err("entry limit enforced");
+        assert!(
+            refused.contains("namespace_list_too_many_entries"),
+            "{refused}"
+        );
+        assert!(refused.contains("1024"), "{refused}");
+
+        let empty = list(2, vec![entry(String::new())]);
+        let overhead = serde_json::to_vec(&empty[kind]).unwrap().len();
+        let text = "x".repeat(MAX_BYTES - overhead);
+        let refused = store
+            .define(clerk(), list(2, vec![entry(format!("{text}x"))]))
+            .await
+            .expect_err("byte limit enforced");
+        assert!(refused.contains("namespace_list_too_large"), "{refused}");
+        assert!(refused.contains("262144 bytes"), "{refused}");
+
+        // Both refusals targeted this version. Publishing it now proves neither took the key.
+        let at_size = store
+            .define(clerk(), list(2, vec![entry(text)]))
+            .await
+            .expect("byte limit is inclusive and refused versions were not written");
+        assert_eq!(at_size[&published]["version"], 2);
+    }
+}

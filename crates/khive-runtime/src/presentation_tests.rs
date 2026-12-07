@@ -5,6 +5,63 @@ use serde_json::json;
 const NOW: i64 = 1_748_016_480;
 
 #[test]
+fn registered_root_arrays_keep_empty_collections_and_transform_other_fields_normally() {
+    let handler = khive_types::HandlerDef {
+        name: "forms.neighbourhood",
+        description: "Forms neighborhood",
+        visibility: khive_types::Visibility::Verb,
+        category: khive_types::VerbCategory::Assertive,
+        params: &[],
+    };
+    let policy = handler.presentation_policy();
+    let input = json!({
+        "edges": [],
+        "nodes": [{"id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "edges": []}],
+        "other": [],
+        "diagnostics": {"subjects": [], "state": "retained"}
+    });
+    assert_eq!(
+        present_with_policy(input.clone(), PresentationMode::Agent, NOW, policy),
+        json!({
+            "edges": [],
+            "nodes": [{"id": "a1b2c3d4"}],
+            "diagnostics": {"state": "retained"}
+        })
+    );
+    for mode in [PresentationMode::Verbose, PresentationMode::Human] {
+        assert_eq!(present_with_policy(input.clone(), mode, NOW, policy), input);
+    }
+    assert_eq!(
+        present_with_policy(
+            json!({"edges": null, "nodes": "", "subjects": []}),
+            PresentationMode::Agent,
+            NOW,
+            policy,
+        ),
+        json!({"subjects": []})
+    );
+}
+
+#[test]
+fn declared_wrapped_collections_retain_existing_gtd_and_recall_modes() {
+    for (policy, input) in [
+        (
+            VerbPresentationPolicy::GtdTaskPage,
+            json!({"tasks": [], "filter_excluded": 1}),
+        ),
+        (
+            VerbPresentationPolicy::RecallCompact,
+            json!({"results": [], "timings": {"elapsed_ms": 1}}),
+        ),
+    ] {
+        assert_eq!(
+            present_with_policy(input.clone(), PresentationMode::Agent, NOW, policy),
+            input
+        );
+    }
+}
+
+#[test]
 fn explicit_row_projection_preserves_values_and_only_declared_property_aliases() {
     let row = json!({
         "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "title": null,

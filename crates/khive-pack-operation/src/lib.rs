@@ -14,3 +14,6 @@ mod resolve;
 mod schema;
 
 pub use pack::OperationPack;
+
+#[cfg(test)]
+mod placement_work_tests;

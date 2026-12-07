@@ -72,7 +72,7 @@ pub(crate) static GIT_ENTITY_TYPES: [EntityTypeDef; 1] = [EntityTypeDef {
 /// still `Commissive` — the speaker commits a persistent change, exactly the
 /// same illocutionary force as `create`/`link`, just against a different
 /// substrate (a git repo instead of khive's own storage).
-pub(crate) static GIT_HANDLERS: [HandlerDef; 29] = [
+pub(crate) static GIT_HANDLERS: [HandlerDef; 33] = [
     crate::local_vocab::INIT,
     crate::local_vocab::CHECKOUT,
     crate::local_vocab::DIFF,
@@ -81,6 +81,7 @@ pub(crate) static GIT_HANDLERS: [HandlerDef; 29] = [
     crate::local_vocab::RECONCILE,
     crate::local_vocab::STATUS,
     crate::local_vocab::LOG,
+    crate::local_vocab::IS_ANCESTOR,
     HandlerDef {
         name: "git.ingest_cursor",
         description: "Read the stored ingest cursor and checkpoint for a project and source kind in one snapshot. Values are exact opaque strings, not a completion receipt or a guarantee of resumability; oversized values are explicitly omitted. No ingest, remote access, or cursor writes.",
@@ -156,7 +157,7 @@ pub(crate) static GIT_HANDLERS: [HandlerDef; 29] = [
     },
     HandlerDef {
         name: "git.commit",
-        description: "Commit a complete tree manifest with actor identity and an atomic expected-head compare, or use the legacy paths form. Tree commits require the tool pack and actor mapping, preserve the index/worktree, and return receipt_id with the SHA. A scoped tree, including one edited from a scoped tree, refuses scoped_tree naming its scope before any git command runs. Paths retain their legacy behavior.",
+        description: "Commit a complete tree manifest with actor identity and an atomic expected-head compare, or use the legacy paths form. Tree commits require the tool pack and actor mapping, preserve the index/worktree, and return receipt_id with the SHA. A scoped tree, including one edited from a scoped tree, refuses scoped_tree naming its scope before any git command runs. Paths retain their legacy behavior. Both forms normally return git_tree, the root Git tree object id of sha; tree still names a khive manifest. If a paths commit succeeds but a following read fails, it returns disposition=committed and unavailable field reasons, omitting only the unread metadata; do not retry the commit.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[
@@ -234,6 +235,8 @@ pub(crate) static GIT_HANDLERS: [HandlerDef; 29] = [
     crate::remote_vocab::PUSH,
     crate::remote_vocab::PR_OPEN,
     crate::remote_vocab::ISSUE_OPEN,
+    crate::remote_vocab::ISSUE_COMMENT,
+    crate::remote_vocab::ISSUE_CLOSE,
     crate::remote_vocab::PR_REVIEW,
     crate::remote_vocab::PR_MERGE,
     crate::remote_vocab::PR_STATE,
@@ -247,4 +250,5 @@ pub(crate) static GIT_HANDLERS: [HandlerDef; 29] = [
     crate::local_vocab::BRANCH_DELETE,
     crate::local_vocab::MERGE,
     crate::remote_vocab::PR_READY,
+    crate::remote_vocab::PR_UPDATE_BRANCH,
 ];

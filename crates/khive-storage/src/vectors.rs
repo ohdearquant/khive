@@ -75,6 +75,31 @@ pub trait VectorStore: Send + Sync + 'static {
             message: "backend has no vector provenance read seam".into(),
         })
     }
+    /// Read provenance for unique subjects in this handle's existing model and
+    /// namespace scope. Missing vectors are omitted; present vectors with unknown
+    /// provenance remain present with their optional fields unset.
+    ///
+    /// The default visits each unique ID once in first-occurrence order through
+    /// [`Self::provenance`]. It propagates the first error, including Unsupported,
+    /// without returning partial results. It promises no shared snapshot. Empty
+    /// input returns an empty map without calling the backend. Implementations
+    /// may override this to share admission, a sidecar probe and prepared reads.
+    async fn provenance_batch(
+        &self,
+        ids: &[Uuid],
+    ) -> StorageResult<HashMap<Uuid, VectorProvenance>> {
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut found = HashMap::new();
+        for id in ids {
+            if !seen.insert(*id) {
+                continue;
+            }
+            if let Some(provenance) = self.provenance(*id).await? {
+                found.insert(*id, provenance);
+            }
+        }
+        Ok(found)
+    }
     /// Delete all vectors associated with the given subject ID.
     async fn delete(&self, subject_id: Uuid) -> StorageResult<bool>;
     /// Return the total number of vector entries in this store.

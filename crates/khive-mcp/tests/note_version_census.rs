@@ -37,8 +37,8 @@ const APPLICATION_SQL_WRITERS: &[(&str, &str, &str)] = &[
 const DB: &str = "khive-db/src/stores/note.rs";
 const PROPERTY_CAS: &str = "khive-db/src/statement_lists.rs";
 const MIGRATIONS: &str = "khive-db/src/migrations.rs";
-const RECLAIM: &str = "khive-mcp/src/pending_events/reclaim.rs";
-const RECEIPTS: &str = "khive-mcp/src/pending_events/receipt.rs";
+const RECLAIM: &str = "khive-pack-schedule/src/pending_events/reclaim.rs";
+const RECEIPTS: &str = "khive-pack-schedule/src/pending_events/receipt.rs";
 const GTD: &str = "khive-pack-gtd/src/handlers.rs";
 const GTD_REPAIR: &str = "khive-pack-gtd/src/repair.rs";
 const CURATION: &str = "khive-runtime/src/curation/merge_sql.rs";
@@ -793,6 +793,14 @@ const MARKERLESS_CALLERS: &[(&str, &str, &str, MarkerDisposition)] = &[
         OPERATIONS,
         "try_create_note_impl",
         "try_insert_note_with_attachments",
+        MarkerDisposition::UnkeyedNote,
+    ),
+    // A legacy create of a memory that names a supersede target writes the
+    // same unkeyed row as create_note_inner, inside one checked transaction.
+    (
+        "khive-runtime/src/operations/note_creation.rs",
+        "insert_created_memory",
+        "note_upsert_statement",
         MarkerDisposition::UnkeyedNote,
     ),
     (

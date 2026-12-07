@@ -156,6 +156,8 @@ fn outbox_health_to_json(props: &Value, as_of: &DateTime<Utc>) -> Option<Value> 
         "pending_rows_limit",
         "oldest_pending_created_at",
         "backlog_observed_at",
+        "held_external_id_unverifiable_rows",
+        "held_delivery_unknown_rows",
         "undelivered_rows",
         "backoff_rows",
         "oldest_undelivered_created_at",
@@ -283,6 +285,10 @@ fn quarantine_only_channel_to_json(
 #[cfg(test)]
 #[path = "outbox_health_tests.rs"]
 mod outbox_health_tests;
+
+#[cfg(test)]
+#[path = "outbox_hold_health_tests.rs"]
+mod outbox_hold_health_tests;
 
 /// `health` — read-only per-channel health snapshot (khive #606). Reads
 /// `channel_health` rows from `token.namespace()` (khive #877 namespace

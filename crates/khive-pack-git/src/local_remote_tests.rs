@@ -186,6 +186,7 @@ impl Fixture {
                 "git.pr_edit",
                 "git.pr_close",
                 "git.pr_ready",
+                "git.pr_update_branch",
                 "git.gates",
                 "git.reconcile",
             ] {
@@ -584,6 +585,10 @@ async fn local_pr_verbs_refuse_remote_scheme_before_credentials() {
         ),
         ("git.pr_close", json!({"number":1,"expected_head":f.head})),
         ("git.pr_ready", json!({"number":1,"expected_head":f.head})),
+        (
+            "git.pr_update_branch",
+            json!({"number":1,"expected_head":f.head}),
+        ),
     ] {
         let receipt = f.refusal(verb, params, "remote_scheme").await;
         assert_eq!(receipt.credential, json!({"source":"none"}));
@@ -891,6 +896,7 @@ async fn local_push_reconcile_requires_marker_and_exact_remote_without_credentia
 }
 
 include!("local_remote_fetch_tests.rs");
+include!("local_remote_fetch_diagnostic_tests.rs");
 
 #[tokio::test]
 async fn local_file_url_rejects_decoded_controls_slashes_and_invalid_encoding() {

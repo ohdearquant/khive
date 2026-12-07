@@ -2,7 +2,9 @@
 
 use std::any::Any;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::time::Instant;
 
 use async_trait::async_trait;
 
@@ -51,6 +53,16 @@ impl TopLevelMaintenance {
             Self::WalCheckpointTruncate => "PRAGMA wal_checkpoint(TRUNCATE);",
         }
     }
+}
+
+/// A completed storage-layer copy (ADR-100, 2026-10-24 amendment).
+///
+/// Only a successful return establishes completeness; an interrupted process
+/// can leave an incomplete destination that must not be reused automatically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseCopy {
+    pub destination: PathBuf,
+    pub size_bytes: u64,
 }
 
 /// Owned state for consuming one SQL result in statement order.
@@ -230,6 +242,31 @@ pub trait SqlAccess: Send + Sync + 'static {
     /// silently degrade. The method performs no I/O.
     fn database_path(&self) -> Option<std::path::PathBuf> {
         None
+    }
+
+    /// Copy a file-backed database to an exclusively owned destination.
+    ///
+    /// ADR-100's 2026-10-24 amendment requires an absolute destination with an
+    /// existing parent and an explicit monotonic deadline. The implementation
+    /// owns a separate read connection, registers a named source-database WAL
+    /// holder for its lifetime, and never acquires a writer or pooled reader.
+    /// It refuses existing destination/sidecar entries and source aliases,
+    /// cleans only its own partial output on failure, and bounds the copy's
+    /// snapshot lifetime. In-memory and unsupported backends refuse this call.
+    ///
+    /// Governed code maps remain excluded under the 2026-11-16 amendment;
+    /// this primitive does not replace the backup configuration-load refusal.
+    /// Scheduling, retention and off-host transfer are outside this capability.
+    async fn copy_database(
+        &self,
+        _destination: &Path,
+        _deadline: Instant,
+    ) -> StorageResult<DatabaseCopy> {
+        Err(StorageError::Unsupported {
+            capability: crate::StorageCapability::Sql,
+            operation: "copy_database".into(),
+            message: "this backend does not support database copies".into(),
+        })
     }
 
     /// Acquire a read-only connection from the pool.

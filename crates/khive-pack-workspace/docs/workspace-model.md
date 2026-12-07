@@ -19,6 +19,16 @@ their type or identity changes. Diagnostic paths are masked and are not stable i
 different paths may produce the same masked value. A skipped file does not advance its cursor.
 A previously mirrored file with a retained cursor and no live current document is not recreated.
 
+A selected regular file that disappears, cannot be opened for reading, returns a local data/read
+error, or changes during reading is left for a later pass. Healthy files later in the tree can
+still commit. A completed traversal returns its first deferred error and its final confirmed
+progress. Failed files retain their cursor for the next pass. Only `NotFound`,
+`PermissionDenied`, `InvalidData` and `UnexpectedEof` from a selected-file open/read are deferred,
+along with the explicit file-changed-while-reading check. Root and directory failures, resource
+exhaustion or unclassified I/O failures, authorization and storage errors still stop the pass.
+A storage error with an unconfirmed commit is never treated as a retryable file-read failure.
+No retry runs within the same pass.
+
 Set `KHIVE_MIRROR_WORKSPACE_MAX_FILE_BYTES` to a positive integer byte count to limit each
 selected file. When unset, no per-file limit is applied; there is no built-in hard cap. Zero,
 non-numeric values, and values outside the unsigned 64-bit range are rejected. The pass result's

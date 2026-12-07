@@ -56,10 +56,6 @@ impl TelegramConnector for MockConnector {
         Ok(())
     }
 
-    async fn create_forum_topic(&self, _: i64, _: &str) -> Result<i64, ChannelError> {
-        panic!("this fixture sends no topic message");
-    }
-
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>, ChannelError> {
         self.offsets_seen.lock().unwrap().push(offset);
         let mut pages = self.updates.lock().unwrap();
@@ -102,9 +98,6 @@ async fn dropping_inflight_poll_preserves_confirmed_and_pending_offsets() {
     impl TelegramConnector for ParkFirst {
         async fn send_message(&self, _: i64, _: Option<i64>, _: &str) -> Result<(), ChannelError> {
             panic!("poll fixture never sends");
-        }
-        async fn create_forum_topic(&self, _: i64, _: &str) -> Result<i64, ChannelError> {
-            panic!("poll fixture never creates a topic");
         }
         async fn get_updates(
             &self,
@@ -359,5 +352,7 @@ async fn send_propagates_connector_error() {
     assert!(matches!(err, ChannelError::Transport(_)));
 }
 
-include!("tests/channel_values_tests.rs");
-include!("tests/topic_tests.rs");
+#[path = "tests/channel_values_tests.rs"]
+mod channel_values_tests;
+#[path = "tests/topic_tests.rs"]
+mod topic_tests;

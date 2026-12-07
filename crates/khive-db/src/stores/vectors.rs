@@ -612,6 +612,9 @@ mod write_queue_tests;
 #[cfg(all(test, feature = "vectors"))]
 mod provenance_tests;
 
+#[cfg(all(test, feature = "vectors"))]
+mod provenance_batch_tests;
+
 #[cfg(test)]
 #[path = "vectors_busy_tests.rs"]
 mod direct_busy_tests;

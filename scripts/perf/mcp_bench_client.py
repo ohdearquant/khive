@@ -123,7 +123,7 @@ def recv(proc):
     return json.loads(line)
 
 
-def call_request(proc, ops_string, request_id=None):
+def call_request(proc, ops_string, request_id=None, *, allow_failed_operation=False, presentation=None):
     """Send one `request(ops=ops_string)` `tools/call` and return the decoded body.
 
     `request_id`, when given, rides in the tool arguments; the front end
@@ -133,24 +133,45 @@ def call_request(proc, ops_string, request_id=None):
     arguments = {"ops": ops_string}
     if request_id is not None:
         arguments["request_id"] = request_id
+    if presentation is not None:
+        arguments["presentation"] = presentation
     send(proc, "tools/call", {"name": "request", "arguments": arguments})
     resp = recv(proc)
     if "error" in resp:
         raise RuntimeError(f"MCP RPC error: {resp['error']}")
     result = resp.get("result", {})
-    if result.get("isError"):
-        content = result.get("content", [])
-        text = content[0]["text"] if content else "(no text)"
-        raise RuntimeError(f"request returned protocol error: {text}")
     content = result.get("content", [])
     text = content[0]["text"] if content else ""
+    if result.get("isError"):
+        # The MCP server also marks an all-failed request as isError while
+        # preserving its per-operation results. Keep that typed write error.
+        if allow_failed_operation:
+            try:
+                body = json.loads(text)
+            except ValueError:
+                pass
+            else:
+                entries = body.get("results") if isinstance(body, dict) else None
+                if (isinstance(entries, list) and len(entries) == 1
+                        and isinstance(entries[0], dict) and entries[0].get("ok") is False
+                        and "error" in entries[0]):
+                    return body
+        raise RuntimeError(f"request returned protocol error: {text if content else '(no text)'}")
     return json.loads(text) if text else None
 
 
-def call_verb(proc, verb, args, request_id=None):
+class VerbFailure(RuntimeError):
+    """An operation failed and returned a remote wire error."""
+
+    def __init__(self, verb, error):
+        super().__init__(f"Verb {verb} failed: {error}")
+        self.error = error
+
+
+def call_verb(proc, verb, args, request_id=None, *, presentation=None):
     """Call a single verb through `request` and return its unwrapped result."""
     ops = json.dumps([{"tool": verb, "args": args}])
-    body = call_request(proc, ops, request_id=request_id)
+    body = call_request(proc, ops, request_id=request_id, allow_failed_operation=True, presentation=presentation)
     if body is None:
         raise RuntimeError(f"Empty response for verb {verb}")
     results = body.get("results") or []
@@ -158,7 +179,7 @@ def call_verb(proc, verb, args, request_id=None):
         raise RuntimeError(f"No results in response for verb {verb}: {body}")
     first = results[0]
     if not first.get("ok", False):
-        raise RuntimeError(f"Verb {verb} failed: {first.get('error', '<no error>')}")
+        raise VerbFailure(verb, first.get("error", "<no error>"))
     return first.get("result")
 
 

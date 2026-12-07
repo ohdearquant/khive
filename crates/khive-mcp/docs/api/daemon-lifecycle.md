@@ -338,6 +338,29 @@ echoes. Strict-mode refusal still records the existing fallback reason exactly
 once, and explicit non-strict mode does not add a strict violation. This remedy
 does not change the compatibility decision or authorize a new recovery attempt.
 
+## Strict pack compatibility at stdio startup (#6662)
+
+Before opening its Unix stdio transport, a strict server sends one probe-only
+identity frame to the existing daemon, with a 500ms ceiling for the whole
+exchange. An explicit configuration refusal with a valid current fingerprint
+whose first differing field is `packs` refuses startup before MCP initialization,
+tools discovery or the first request. Pack equality and the public configuration
+fingerprint are unchanged; a narrower client cannot forward through a broader
+daemon.
+
+The refusal names the pack mismatch and tells the operator to use the daemon's
+pack set, or a separate daemon with its own configuration and store for the
+narrower set. It reuses the configuration-mismatch PID and stop/restart remedy
+above. It copies no peer-provided text or configuration values. The probe runs no
+verb and performs no daemon launch, signal, recovery or rendezvous-file cleanup.
+
+Only positive pack-mismatch evidence adds a startup refusal. A missing, slow or
+unreadable peer, an incompatible protocol, an unparseable fingerprint, and other
+configuration differences retain the existing request-time checks. Explicit
+non-strict mode and `KHIVE_NO_DAEMON` bypass this preflight. The existing strict
+default based on an on-disk rendezvous still applies. This startup check is not a
+per-operation fallback and does not increment fallback counters.
+
 ## Bridge executable replacement
 
 The Unix stdio bridge snapshots its resolved executable path and device/inode

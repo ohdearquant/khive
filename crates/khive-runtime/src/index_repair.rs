@@ -151,7 +151,8 @@ impl KhiveRuntime {
             .await?
             .filter(|entity| entity.namespace == namespace);
         let note = self
-            .notes(token)?
+            .notes_async(token)
+            .await?
             .get_note(id)
             .await?
             .filter(|note| note.namespace == namespace);

@@ -329,13 +329,18 @@ pub async fn prepare_canonical_changeset(
                             (Record::Entity(row), plan)
                         }
                         CreateTarget::Note(_) => {
-                            let (row, plan) = crate::atomic_prepare::prepare_add_note_record(
+                            let (row, mut plan) = crate::atomic_prepare::prepare_add_note_record(
                                 runtime,
                                 &op_token,
                                 &args,
                                 Some(id),
                             )
                             .await?;
+                            if let AtomicOpPlan::AddNote(plan) = &mut plan {
+                                if let Some(guard) = &mut plan.note_guard {
+                                    guard.use_supersede_read_scope(&request_scope);
+                                }
+                            }
                             projection::note(&row)?;
                             (Record::Note(row), plan)
                         }

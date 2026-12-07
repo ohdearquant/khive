@@ -1,3 +1,5 @@
+use super::*;
+
 #[tokio::test]
 async fn poll_message_without_text_is_dropped() {
     let update = TelegramUpdate {

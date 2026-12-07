@@ -3,9 +3,10 @@
 // are independent of the recording platform's request ledger.
 
 use crate::receipts::{self, Disposition, Receipt};
+use crate::remote_handlers::pr_update_branch::clock;
 use crate::remote_transport::{
-    ApiRequest, Download, FetchRequest, Fetched, PushFailure, PushRefusal, PushRequest,
-    RemoteError, RemoteTransport,
+    ApiFailure, ApiRefusal, ApiRequest, Download, FetchRequest, Fetched, PushFailure, PushRefusal,
+    PushRequest, RemoteError, RemoteTransport,
 };
 use crate::GitPack;
 use async_trait::async_trait;
@@ -103,6 +104,7 @@ struct State {
     merge_race: Option<String>,
     lost_ack: bool,
     api_failure: bool,
+    reported_failures: BTreeMap<(&'static str, String), ApiFailure>,
     rate_limited: Option<u64>,
     malformed_merge_reply: bool,
     patch_reply: Option<Value>,
@@ -118,10 +120,35 @@ struct State {
     issue_list_reply: Option<Value>,
     issue_open_reply: Option<Value>,
     issue_open_error: Option<RemoteError>,
+    /// A reply to an issue comment in place of the comment the platform stored.
+    issue_comment_reply: Option<Value>,
+    /// A reply to an issue close in place of the issue the platform stored.
+    issue_close_reply: Option<Value>,
     /// The draft state an open reports in place of the one asked for.
     open_draft_reply: Option<bool>,
     /// A reply to the ready mutation in place of the platform's own.
     graphql_reply: Option<Value>,
+    /// The success status an accepted branch update answers with.
+    update_status: u16,
+    /// Which read of the pull request after an accepted update first shows the new head;
+    /// `None` leaves the head where it was, as an update the platform accepted and never applied.
+    update_move_on_read: Option<usize>,
+    /// The parents the new head is given in place of the expected head and the reported base.
+    update_parents: Option<Vec<String>>,
+    /// The read of the new head's commit fails.
+    update_commit_read_fails: bool,
+    /// Reads left before the pending new head shows, and that head.
+    pending_update: Option<(usize, String)>,
+    /// Commits the platform answers a plain commit read with, by sha.
+    commits: BTreeMap<String, Value>,
+    /// How long each read of the pull request after an accepted update takes on the update's
+    /// clock, in seconds and in order; a read past the list takes none.
+    update_read_secs: Vec<u64>,
+    /// When the update request arrived on that clock, and when each read after it started.
+    update_sent_at: Option<std::time::Duration>,
+    update_read_at: Vec<std::time::Duration>,
+    /// A read after an accepted update never answers.
+    update_read_hangs: bool,
 }
 /// Whether a query is the one the listing verbs send. The branch delete asks the same
 /// resource for open pull requests filtered by head, which this must not answer.
@@ -168,8 +195,29 @@ impl Recording {
     fn pr(&self, n: u64) -> Value {
         self.state.lock().unwrap().prs[&n].clone()
     }
+    /// Whether this is a read after an accepted update that never answers. It is recorded as
+    /// every call is, and the caller waits outside the state lock.
+    fn read_hangs(&self, token: &str, request: &ApiRequest) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let Some(sent) = s
+            .update_sent_at
+            .filter(|_| s.update_read_hangs && request.method == "GET")
+        else {
+            return false;
+        };
+        s.calls.push(json!({"method":request.method,"path":request.path,"body":request.body,"token_hash":blake3::hash(token.as_bytes()).to_hex().to_string()}));
+        s.update_read_at.push(clock::now() - sent);
+        true
+    }
     fn writes(&self) -> usize {
         self.state.lock().unwrap().writes
+    }
+    fn take_reported_failure(&self, method: &'static str, path: &str) -> Option<ApiFailure> {
+        self.state
+            .lock()
+            .unwrap()
+            .reported_failures
+            .remove(&(method, path.to_owned()))
     }
 }
 #[async_trait]
@@ -202,6 +250,28 @@ impl RemoteTransport for Recording {
             return Err(RemoteError::Unavailable);
         }
         Ok(json!({"login":Self::login(token)}))
+    }
+    async fn viewer_reported(&self, token: &str) -> Result<Value, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure("GRAPHQL", "viewer") {
+            return Err(failure);
+        }
+        self.viewer(token).await.map_err(ApiFailure::Remote)
+    }
+    async fn review_decision_reported(
+        &self,
+        token: &str,
+        slug: &str,
+        number: u64,
+    ) -> Result<Value, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure(
+            "GRAPHQL",
+            &format!("repos/{slug}/pulls/{number}/review-decision"),
+        ) {
+            return Err(failure);
+        }
+        self.review_decision(token, slug, number)
+            .await
+            .map_err(ApiFailure::Remote)
     }
     async fn remote_ref(
         &self,
@@ -269,6 +339,9 @@ impl RemoteTransport for Recording {
         crate::remote_transport::fetch_native(Path::new("git"), None, request, true).await
     }
     async fn api(&self, token: &str, request: ApiRequest) -> Result<Value, RemoteError> {
+        if self.read_hangs(token, &request) {
+            return std::future::pending().await;
+        }
         if request.method == "POST" && request.path == format!("repos/{SLUG}/issues") {
             // Independent SQL read before the stand-in effects the write: the intent must
             // already be durable, not inferred later from the successful reply.
@@ -374,6 +447,43 @@ impl RemoteTransport for Recording {
             }
         }
         if let Some(rest) = path.strip_prefix(&format!("repos/{SLUG}/issues/")) {
+            if request.method == "POST" {
+                let number = rest
+                    .strip_suffix("/comments")
+                    .and_then(|number| number.parse::<u64>().ok())
+                    .ok_or(RemoteError::Refused)?;
+                if !s.issues.contains_key(&number) && !s.prs.contains_key(&number) {
+                    return Err(RemoteError::Refused);
+                }
+                let id = 9000 + s.issue_comments.values().map(Vec::len).sum::<usize>() as u64 + 1;
+                let comment = json!({"id":id,
+                    "html_url":format!("https://github.com/{SLUG}/issues/{number}#issuecomment-{id}"),
+                    "body":request.body.as_ref().unwrap()["body"],
+                    "user":{"login":Self::login(token)},
+                    "created_at":"2026-11-21T15:00:00Z", "updated_at":"2026-11-21T15:00:00Z"});
+                s.issue_comments
+                    .entry(number)
+                    .or_default()
+                    .push(comment.clone());
+                s.writes += 1;
+                if s.lost_ack {
+                    return Err(RemoteError::Unknown);
+                }
+                return Ok(s.issue_comment_reply.take().unwrap_or(comment));
+            }
+            if request.method == "PATCH" {
+                let number = rest.parse::<u64>().map_err(|_| RemoteError::Refused)?;
+                let body = request.body.clone().unwrap_or(Value::Null);
+                let issue = s.issues.get_mut(&number).ok_or(RemoteError::Refused)?;
+                issue["state"] = body["state"].clone();
+                issue["state_reason"] = body["state_reason"].clone();
+                let issue = issue.clone();
+                s.writes += 1;
+                if s.lost_ack {
+                    return Err(RemoteError::Unknown);
+                }
+                return Ok(s.issue_close_reply.take().unwrap_or(issue));
+            }
             // The platform pages one hundred comments at a time.
             if let Some((number, page)) = rest.split_once("/comments?per_page=100&page=") {
                 let number = number
@@ -458,6 +568,12 @@ impl RemoteTransport for Recording {
             return Ok(json!(s.reviews));
         }
         if let Some(rest) = path.strip_prefix(&format!("repos/{SLUG}/commits/")) {
+            if !rest.contains('/') {
+                if s.update_commit_read_fails {
+                    return Err(RemoteError::Unavailable);
+                }
+                return s.commits.get(rest).cloned().ok_or(RemoteError::Refused);
+            }
             if rest.contains("/status?") {
                 return Ok(s.combined.clone());
             }
@@ -539,6 +655,33 @@ impl RemoteTransport for Recording {
             s.writes += 1;
             return Ok(review);
         }
+        if part.ends_with("/update-branch") && request.method == "PUT" {
+            let body = request.body.unwrap();
+            let pr = s.prs.get(&n).ok_or(RemoteError::Refused)?;
+            // The platform refuses an expected head that is not the pull request's head.
+            if pr["head"]["sha"] != body["expected_head_sha"] {
+                return Err(RemoteError::Refused);
+            }
+            let expected = body["expected_head_sha"].as_str().unwrap().to_string();
+            let base = pr["base"]["sha"].as_str().unwrap_or_default().to_string();
+            let head = "e".repeat(40);
+            let parents = s
+                .update_parents
+                .clone()
+                .unwrap_or_else(|| vec![expected, base]);
+            s.commits.insert(
+                head.clone(),
+                json!({"sha":head, "parents":parents.iter().map(|sha| json!({"sha":sha})).collect::<Vec<_>>()}),
+            );
+            s.pending_update = s.update_move_on_read.map(|reads| (reads, head));
+            s.update_sent_at = Some(clock::now());
+            s.writes += 1;
+            if s.lost_ack {
+                return Err(RemoteError::Unknown);
+            }
+            return Ok(json!({"message":"Updating pull request branch.",
+                "url":format!("https://api.github.com/repos/{SLUG}/pulls/{n}")}));
+        }
         if part.ends_with("/merge") {
             if let Some(sha) = s.merge_race.take() {
                 s.prs.get_mut(&n).unwrap()["head"]["sha"] = json!(sha);
@@ -585,7 +728,54 @@ impl RemoteTransport for Recording {
             }
             return Ok(s.patch_reply.take().unwrap_or(pr));
         }
+        if let Some(sent) = s.update_sent_at.filter(|_| request.method == "GET") {
+            let index = s.update_read_at.len();
+            s.update_read_at.push(clock::now() - sent);
+            let spent = s.update_read_secs.get(index).copied().unwrap_or(0);
+            clock::spend(std::time::Duration::from_secs(spent));
+        }
+        // An accepted update shows its new head from the read the fixture names.
+        if let Some((reads, head)) = s.pending_update.take() {
+            if reads <= 1 {
+                s.prs.get_mut(&n).ok_or(RemoteError::Refused)?["head"]["sha"] = json!(head);
+            } else {
+                s.pending_update = Some((reads - 1, head));
+            }
+        }
         s.prs.get(&n).cloned().ok_or(RemoteError::Refused)
+    }
+    async fn api_reported(&self, token: &str, request: ApiRequest) -> Result<Value, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure(request.method, &request.path) {
+            return Err(failure);
+        }
+        self.api(token, request).await.map_err(ApiFailure::Remote)
+    }
+    async fn api_status_reported(
+        &self,
+        token: &str,
+        request: ApiRequest,
+    ) -> Result<(u16, Value), ApiFailure> {
+        let update = request.method == "PUT" && request.path.ends_with("/update-branch");
+        let value = self.api_reported(token, request).await?;
+        let status = if update {
+            self.state.lock().unwrap().update_status
+        } else {
+            200
+        };
+        Ok((status, value))
+    }
+    async fn download_reported(
+        &self,
+        token: &str,
+        path: String,
+        limit: u64,
+    ) -> Result<Download, ApiFailure> {
+        if let Some(failure) = self.take_reported_failure("DOWNLOAD", &path) {
+            return Err(failure);
+        }
+        self.download(token, path, limit)
+            .await
+            .map_err(ApiFailure::Remote)
     }
     async fn download(
         &self,
@@ -775,6 +965,7 @@ impl Fixture {
                 credential_resolver: vec![resolver.display().to_string(), "{ref}".into()],
                 contract_faults: fault.is_some(),
                 fault: fault.map(str::to_string),
+                ..Default::default()
             },
             ..RuntimeConfig::no_embeddings()
         };
@@ -800,6 +991,7 @@ impl Fixture {
                 merge_race: None,
                 lost_ack: false,
                 api_failure: false,
+                reported_failures: BTreeMap::new(),
                 rate_limited: None,
                 malformed_merge_reply: false,
                 patch_reply: None,
@@ -815,8 +1007,20 @@ impl Fixture {
                 issue_list_reply: None,
                 issue_open_reply: None,
                 issue_open_error: None,
+                issue_comment_reply: None,
+                issue_close_reply: None,
                 open_draft_reply: None,
                 graphql_reply: None,
+                update_status: 202,
+                update_move_on_read: Some(1),
+                update_parents: None,
+                update_commit_read_fails: false,
+                pending_update: None,
+                commits: BTreeMap::new(),
+                update_read_secs: Vec::new(),
+                update_sent_at: None,
+                update_read_at: Vec::new(),
+                update_read_hangs: false,
             }),
         });
         let mut builder = VerbRegistryBuilder::new();
@@ -853,11 +1057,14 @@ impl Fixture {
                 "git.push",
                 "git.pr_open",
                 "git.issue_open",
+                "git.issue_comment",
+                "git.issue_close",
                 "git.pr_review",
                 "git.pr_merge",
                 "git.pr_edit",
                 "git.pr_close",
                 "git.pr_ready",
+                "git.pr_update_branch",
                 "git.reconcile",
             ] {
                 f.policy(actor, verb, "allow").await;
@@ -994,6 +1201,8 @@ include!("remote_tests/pull_request_change_tests.rs");
 
 include!("remote_tests/pull_request_ready_tests.rs");
 
+include!("remote_tests/pull_request_update_branch_tests.rs");
+
 include!("remote_tests/fetch_credential_tests.rs");
 
 include!("remote_tests/check_log_tests.rs");
@@ -1003,3 +1212,9 @@ include!("remote_tests/identity_proof_tests.rs");
 include!("remote_tests/branch_delete_tests.rs");
 
 include!("remote_tests/issue_open_tests.rs");
+
+include!("remote_tests/issue_write_tests.rs");
+
+include!("remote_tests/api_refusal_tests.rs");
+
+include!("remote_tests/api_refusal_step_tests.rs");

@@ -152,8 +152,29 @@ arguments!(IssueOpen {
     body,
     session_id
 });
-arguments!(PrList { repo, state, limit });
-arguments!(IssueList { repo, state, limit });
+arguments!(IssueComment {
+    repo,
+    number,
+    body,
+    session_id
+});
+arguments!(IssueClose {
+    repo,
+    number,
+    session_id
+});
+arguments!(PrList {
+    repo,
+    state,
+    limit,
+    head
+});
+arguments!(IssueList {
+    repo,
+    state,
+    limit,
+    label
+});
 arguments!(CheckLog {
     repo,
     check_run,
@@ -174,6 +195,12 @@ arguments!(PrClose {
     session_id
 });
 arguments!(PrReady {
+    repo,
+    number,
+    expected_head,
+    session_id
+});
+arguments!(PrUpdateBranch {
     repo,
     number,
     expected_head,
@@ -222,8 +249,10 @@ arguments!(Log {
     repo,
     r#ref,
     limit,
-    path
+    path,
+    body
 });
+arguments!(IsAncestor { repo, base, head });
 
 fn decode<T: DeserializeOwned + Serialize>(
     verb: &str,
@@ -257,11 +286,14 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.pr_list" => decode::<PrList>(verb, params),
         "git.issue" => decode::<Issue>(verb, params),
         "git.issue_open" => decode::<IssueOpen>(verb, params),
+        "git.issue_comment" => decode::<IssueComment>(verb, params),
+        "git.issue_close" => decode::<IssueClose>(verb, params),
         "git.issue_list" => decode::<IssueList>(verb, params),
         "git.check_log" => decode::<CheckLog>(verb, params),
         "git.pr_edit" => decode::<PrEdit>(verb, params),
         "git.pr_close" => decode::<PrClose>(verb, params),
         "git.pr_ready" => decode::<PrReady>(verb, params),
+        "git.pr_update_branch" => decode::<PrUpdateBranch>(verb, params),
         "git.fetch" => decode::<Fetch>(verb, params),
         "git.init" => decode::<Init>(verb, params),
         "git.checkout" => decode::<Checkout>(verb, params),
@@ -271,6 +303,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.gates" => decode::<Gates>(verb, params),
         "git.status" => decode::<Status>(verb, params),
         "git.log" => decode::<Log>(verb, params),
+        "git.is_ancestor" => decode::<IsAncestor>(verb, params),
         _ => Err(RuntimeError::InvalidInput(format!(
             "git pack does not handle verb {verb:?}"
         ))),

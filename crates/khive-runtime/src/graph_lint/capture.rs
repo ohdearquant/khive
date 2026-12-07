@@ -225,7 +225,7 @@ impl VerbRegistry {
                     Some(next) => after = Some(next),
                 }
             }
-            let store = runtime.notes(token)?;
+            let store = runtime.notes_async(token).await?;
             let filter = khive_storage::note::NoteFilter {
                 namespaces: token
                     .visible_namespaces()

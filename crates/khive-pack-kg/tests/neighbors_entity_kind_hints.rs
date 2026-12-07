@@ -1,5 +1,5 @@
 use chrono::Utc;
-use khive_runtime::{KhiveRuntime, Namespace, RuntimeConfig};
+use khive_runtime::{KhiveRuntime, Namespace, RuntimeConfig, VerbRegistryBuilder};
 use khive_storage::types::{Direction, LinkId, NeighborQuery};
 use khive_storage::{Edge, EdgeRelation, Entity, Note};
 use uuid::Uuid;
@@ -12,6 +12,7 @@ async fn entity_kind_hints_preserve_lightweight_hits_and_visible_scope() {
         ..RuntimeConfig::no_embeddings()
     })
     .unwrap();
+    let registry = VerbRegistryBuilder::new().build().unwrap();
     let token = runtime.authorize(Namespace::local()).unwrap();
     let anchor = Entity::new("local", "concept", "Neighbor kind anchor");
     let visible = Entity::new("local", "concept", "Visible neighbor");
@@ -96,8 +97,8 @@ async fn entity_kind_hints_preserve_lightweight_hits_and_visible_scope() {
         .pool()
         .reader_acquisition_snapshot()
         .pooled_checkouts;
-    let window = runtime
-        .neighbors_for_resolved_kg_read_with_entity_kinds(&token, anchor.id, options())
+    let window = registry
+        .neighbors_for_resolved_kg_read_with_entity_kinds(&runtime, &token, anchor.id, options())
         .await
         .unwrap();
     let new_reads = runtime
@@ -110,7 +111,6 @@ async fn entity_kind_hints_preserve_lightweight_hits_and_visible_scope() {
     // foreign neighbor is then dropped: its record is outside the caller's
     // read scope.
     assert_eq!(window.scanned, 4);
-    assert!(window.unresolved.is_empty());
     let (hits, kinds) = (window.hits, window.entity_kinds);
     assert_eq!(
         serde_json::to_value(&hits).unwrap(),

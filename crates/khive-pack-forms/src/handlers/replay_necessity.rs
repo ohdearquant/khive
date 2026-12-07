@@ -3,33 +3,21 @@
 use khive_runtime::RuntimeError;
 use serde_json::Value;
 
+use super::super::document_format::{self, SEMANTIC_FORMAT};
 use super::{params, FORMAT};
 use crate::store::invalid;
-use crate::vocab::{self, FORM_ITEM, FORM_RULE, LINE_RELATIONS, NECESSITIES};
-
-const NECESSITY_FORMAT: &str = "khive.forms/2";
-
-pub(crate) fn export_format(nodes: &[Value]) -> &'static str {
-    if nodes.iter().any(|node| {
-        (node["type"] == FORM_ITEM && node["properties"]["necessity"] == "not_stated")
-            || node["properties"].get("premise_groups").is_some()
-            || (node["type"] == FORM_RULE && node["properties"]["origin"] == "learned")
-    }) {
-        NECESSITY_FORMAT
-    } else {
-        FORMAT
-    }
-}
+use crate::vocab::{self, FORM_ITEM, LINE_RELATIONS, NECESSITIES};
 
 /// All checks precede staging/committing nodes. Replay keeps a value, never supplies defaults.
 pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
     let format = params::text(doc, "format")?;
-    if format != FORMAT && format != NECESSITY_FORMAT {
+    if format != FORMAT && format != SEMANTIC_FORMAT {
         return Err(invalid(format!(
-            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\" or \"{NECESSITY_FORMAT}\""
+            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\" or \"{SEMANTIC_FORMAT}\""
         )));
     }
     for node in params::list(doc, "nodes")? {
+        document_format::check_node(&format, node)?;
         let node = params::entry(node, "node")?;
         // Match replay's own type parser: a padded spelling must not bypass the format guard.
         if params::text(node, "type")? != FORM_ITEM {
@@ -49,11 +37,6 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
                 ))
             }
         };
-        if necessity == Some("not_stated") && format == FORMAT {
-            return Err(invalid(
-                "explicit not_stated requires document format khive.forms/2",
-            ));
-        }
         let relation = params::one_of(
             params::opt_text(properties, "relation")?.unwrap_or_else(|| "asks".to_owned()),
             "relation",
@@ -81,3 +64,7 @@ pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "document_format_tests.rs"]
+mod tests;
