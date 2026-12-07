@@ -111,7 +111,11 @@ async fn cold_health_dispatch_keeps_heartbeat_running_during_notes_repair() {
     assert_eq!(backend.notes_seq_repair_run_count(), 0);
 
     let reader = registry.clone();
-    let pending = tokio::spawn(async move { reader.dispatch("comm.health", json!({})).await });
+    let pending = tokio::spawn(async move {
+        reader
+            .dispatch("comm.health", json!({"namespace": "work"}))
+            .await
+    });
     tokio::time::timeout(Duration::from_secs(5), async {
         while inserts.load(Ordering::Acquire) == 0 {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -148,7 +152,10 @@ async fn cold_health_dispatch_keeps_heartbeat_running_during_notes_repair() {
         .unwrap();
     check_health(&result);
     for _ in 0..3 {
-        let repeated = registry.dispatch("comm.health", json!({})).await.unwrap();
+        let repeated = registry
+            .dispatch("comm.health", json!({"namespace": "work"}))
+            .await
+            .unwrap();
         check_health(&repeated);
         assert_eq!(repeated["channels"], result["channels"]);
     }
