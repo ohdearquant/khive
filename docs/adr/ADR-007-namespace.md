@@ -110,8 +110,8 @@ callers to `memory.remember`. New `stream.batch` memory writes also refuse throu
 the memory-owned creation hook, as specified in ADR-021.
 
 This qualification changes admission, not namespace routing or storage isolation.
-`memory.remember` retains episodic actor attribution, semantic token-namespace
-attribution, and its explicit namespace override. Existing-memory operations and
+`memory.remember` by an attributed caller writes the actor's id, for episodic and
+semantic memories alike, and keeps its explicit namespace override. Existing-memory operations and
 internal note constructors keep their prior behavior. There is no new actor-based
 authorization rule, by-ID namespace check, data migration or change to Rule 8.
 The qualification requires acceptance before its dependent implementation merges.
@@ -403,6 +403,13 @@ convention between those records and every other enrolled actor.
    namespace, so on such a call it reads namespaces outside the request's `read_set`, which holds
    the named namespace alone. That change either checks the default read set on that call or
    declares `memory.recall` under the qualification above.
+
+   Also open for that change: every dispatched call carries a `write_namespace`, a verb that writes
+   nothing included, so `list(namespace=N)` reaches the gate with `write_namespace` `N`. Point 3
+   as written would then refuse that list for an actor in `N`'s `read` list and outside its `write`
+   list, and the control of arm (i) would fail for such an actor. The enforcing change either gives
+   a verb that writes nothing no `write_namespace`, or applies the write test of point 3 only to
+   verbs that write, and the arms gain a read without write, with its control.
 
 3. **What a binding refuses.** For a bound namespace `N`, a request is a read of `N` when `N` is in
    its `read_set`, and a write of `N` when `N` is its `write_namespace`. A read by an actor not in
