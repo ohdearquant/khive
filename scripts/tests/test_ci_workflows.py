@@ -516,18 +516,15 @@ class CoverageRatchetWorkflowTests(unittest.TestCase):
         measurement = indented_block(workflow_text("ci.yml"), "coverage-measurement", 2)
         # The measurement took the runner's only volume to about 1 GiB free and
         # the store's free-space floor refused test writes under /tmp. The
-        # target dir is not cached, so incremental caches are dropped and the
-        # test profile is held at line tables.
+        # space was the instrumented build tree, so it is built with no debug
+        # info and no incremental caches.
         env = mapping_entries(indented_block(measurement, "env", 4))
-        self.assertIn("CARGO_PROFILE_TEST_DEBUG: line-tables-only", env)
+        self.assertIn('CARGO_PROFILE_DEV_DEBUG: "0"', env)
+        self.assertIn('CARGO_PROFILE_TEST_DEBUG: "0"', env)
         self.assertIn('CARGO_INCREMENTAL: "0"', env)
         self.assertNotIn("TMPDIR", measurement)
         self.assertNotIn("/mnt", measurement)
-        # Raw profiles are pooled per instrumented binary: no %p in the name.
         compute = step_block(measurement, "Compute coverage")
-        names = re.findall(r"(?m)^          LLVM_PROFILE_FILE_NAME: (\S+)$", compute)
-        self.assertEqual(len(names), 1)
-        self.assertRegex(names[0], r"^crates-%\d?m\.profraw$")
         # The free space before and after the measurement is in every log,
         # including a run whose measurement failed, beside how the target,
         # the raw profiles and the temporary files split the space used.
@@ -536,7 +533,7 @@ class CoverageRatchetWorkflowTests(unittest.TestCase):
         self.assertIn("if: always()", after)
         self.assertIn("continue-on-error: true", after)
         self.assertIn("df -h /", after)
-        self.assertIn('du -sh "$target"', after)
+        self.assertIn('du -sh "$target"/debug/*', after)
         self.assertIn("-name '*.profraw'", after)
         self.assertIn("du -sxh /tmp", after)
 
