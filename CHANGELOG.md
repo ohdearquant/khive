@@ -18,6 +18,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Rust crates: `NamespaceBindingMode` gains `Enforce`, so an exhaustive `match` needs the arm;
   `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
 
+### Server, configuration and CLI
+
+- **The MCP client no longer waits without a bound for a daemon that is booting.** After its
+  five-second readiness window, a client that finds a boot in progress waits for the daemon's
+  boot lock until the request's deadline, and never longer than 30 seconds. A lock still held
+  then returns `daemon_slow` with `phase: "before_dispatch"` and `domain_disposition:
+  "not_committed"`, so the request can be retried. The client still never falls back to local
+  dispatch while a boot may be in progress (#7546).
+
+### Python client
+
+- **The Python client's socket timeout now bounds the whole request.** `SocketTransport` gave
+  each connect, send and read the full timeout, so a daemon that sent part of a reply inside
+  every window could hold a request open without limit. The timeout is now one deadline for
+  the round trip, and a request that passes it raises `TransportError` naming the timeout
+  (#7547).
+
 ## [0.27.0] - 2026-12-07
 
 ### Upgrade notes
