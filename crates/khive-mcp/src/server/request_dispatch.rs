@@ -34,6 +34,7 @@ impl KhiveMcpServer {
                 .map(|ns| ns.as_str().to_string())
                 .collect(),
             request_id: Some(request_id),
+            scope: None,
         })
     }
 
@@ -228,6 +229,7 @@ impl KhiveMcpServer {
             // read from the configured caller, not from an event's namespace.
             owned_namespaces: Vec::new(),
             request_id: None,
+            scope: None,
         };
         self.dispatch_scheduled_request(p, identity).await
     }

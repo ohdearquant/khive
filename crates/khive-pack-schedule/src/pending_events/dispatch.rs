@@ -437,6 +437,7 @@ pub(super) async fn dispatch_action(
         visible_namespaces: Vec::new(),
         owned_namespaces: Vec::new(),
         request_id: None,
+        scope: None,
     };
     let [operation] = ops_json.as_mut_slice() else {
         return Err(DispatchActionError::known(DispatchFailure::plain(

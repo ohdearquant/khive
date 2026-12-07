@@ -57,15 +57,15 @@ impl VerbRegistry {
                 params,
                 identity,
                 move |gate_token| async move {
-                    let token = if gate_token.gate_explicit_namespace().is_some() {
+                    // A call under a request scope already reads exactly that
+                    // scope's set (ADR-007).
+                    let token = if gate_token.gate_explicit_namespace().is_some()
+                        || gate_token.request_scope().is_some()
+                    {
                         gate_token
                     } else {
                         let mut visible = match identity {
-                            Some(identity) => identity
-                                .visible_namespaces
-                                .iter()
-                                .filter_map(|namespace| Namespace::parse(namespace).ok())
-                                .collect(),
+                            Some(identity) => identity.parsed_visible_namespaces()?,
                             None => self.visible_namespaces.clone(),
                         };
                         if let Some(namespace) = gate_token
