@@ -34,14 +34,14 @@ inventory::submit! { khive_runtime::PackRegistration(&KgPackFactory) }
 
 type HandlerFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, RuntimeError>> + Send + 'a>>;
 
-/// Build one verb's handler future inside this function and box it.
+/// Build the requested verb's handler future inside this function and box it.
 ///
 /// An unoptimized build reserves room in an async function's poll frame for every
 /// future that function constructs. `dispatch` names a handler for every verb, so
 /// building each handler's future in its own body reserved room for all of them at
 /// once, on every call, below the whole request path. Each monomorphization of this
-/// function builds one handler's future in a frame that returns before the handler
-/// is first polled.
+/// function builds the future of the handler it is given, in a frame that returns
+/// before that handler is first polled.
 fn boxed_handler<'a, F, Fut>(build: F) -> HandlerFuture<'a>
 where
     F: FnOnce() -> Fut,
