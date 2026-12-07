@@ -1,4 +1,8 @@
+use super::dispatch::dispatch_action;
+use super::legacy_tests::test_registry;
+use super::run_pending_events_with_replay as run_pending_events_on;
 use super::*;
+
 use khive_runtime::RuntimeConfig;
 
 fn at(value: &str) -> DateTime<Utc> {
@@ -35,14 +39,14 @@ async fn create_event(rt: &KhiveRuntime, properties: Value) -> uuid::Uuid {
         .expect("create fixture");
     let provenance = khive_storage::Event::new(
         "local",
-        khive_pack_schedule::CREATOR_PROVENANCE_VERB,
+        crate::CREATOR_PROVENANCE_VERB,
         EventKind::Audit,
         SubstrateKind::Note,
         format!("{}:{}", token.actor().kind, token.actor().id),
     )
     .with_target(note.id)
     .with_payload(json!({
-        "provenance": khive_pack_schedule::CREATOR_PROVENANCE_MARKER_V1,
+        "provenance": crate::CREATOR_PROVENANCE_MARKER_V1,
         "event_type": "schedule",
     }));
     rt.events(&token)
@@ -160,7 +164,7 @@ async fn effects(rt: &KhiveRuntime) -> usize {
 }
 
 async fn drain_at(rt: &KhiveRuntime, now: DateTime<Utc>) -> DrainSummary {
-    let server = KhiveMcpServer::new(rt.clone()).expect("server");
+    let server = test_registry(rt.clone()).expect("server");
     MISFIRE_NOW
         .scope(now, run_pending_events_on(rt, &server, false))
         .await
@@ -369,7 +373,7 @@ async fn claim_catch_up(rt: &KhiveRuntime, id: uuid::Uuid, now: DateTime<Utc>) -
 #[serial_test::serial(config_ledger)]
 async fn durable_success_recovers_same_selected_occurrence_without_second_action() {
     let (_dir, rt) = fixture().await;
-    let server = KhiveMcpServer::new(rt.clone()).expect("server");
+    let server = test_registry(rt.clone()).expect("server");
     let now = clock();
     let source = (now - Duration::days(3) - Duration::minutes(10)).to_rfc3339();
     let initial = catch_up_properties(&source, Some("daily"), 3600);
@@ -611,7 +615,7 @@ async fn catch_up_preserves_cancel_reschedule_and_finalize_fences() {
         let now = clock();
         let source = (now - Duration::days(2) - Duration::minutes(10)).to_rfc3339();
         let id = create_event(&rt, catch_up_properties(&source, Some("daily"), 3600)).await;
-        let server = KhiveMcpServer::new(rt.clone()).expect("server");
+        let server = test_registry(rt.clone()).expect("server");
         let gate = PauseGate {
             at: if scenario == "reschedule-before-finalize" {
                 PausePoint::BeforeFinalizeRead

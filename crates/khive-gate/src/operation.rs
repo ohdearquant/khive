@@ -5,7 +5,7 @@
 
 /// Revision of the reviewed classification contract, included in policy identity.
 /// Bump whenever a classification or the allowed-read contract changes.
-pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v47";
+pub const OPERATION_CLASSIFIER_VERSION: &str = "domain-effects-v51";
 
 /// Strongest caller-requested effect of a reviewed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +139,10 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("git.gates", OperationAccess::Read),
     ("git.ingest_cursor", OperationAccess::Read),
     ("git.init", OperationAccess::Write),
+    ("git.is_ancestor", OperationAccess::Read),
     ("git.issue", OperationAccess::Read),
+    ("git.issue_close", OperationAccess::Write),
+    ("git.issue_comment", OperationAccess::Write),
     ("git.issue_list", OperationAccess::Read),
     ("git.issue_open", OperationAccess::Write),
     ("git.log", OperationAccess::Read),
@@ -152,6 +155,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("git.pr_ready", OperationAccess::Write),
     ("git.pr_review", OperationAccess::Write),
     ("git.pr_state", OperationAccess::Read),
+    ("git.pr_update_branch", OperationAccess::Write),
     ("git.push", OperationAccess::Write),
     ("git.receipts", OperationAccess::Read),
     ("git.reconcile", OperationAccess::Write),
@@ -201,6 +205,7 @@ pub const CLASSIFIED_OPERATIONS: &[(&str, OperationAccess)] = &[
     ("memory.recall_rerank", OperationAccess::Read),
     ("memory.recall_score", OperationAccess::Read),
     ("memory.remember", OperationAccess::Write),
+    ("memory.supersede_census", OperationAccess::Read),
     ("memory.vacuum", OperationAccess::Write),
     ("merge", OperationAccess::Write),
     ("moodboard.ingest", OperationAccess::Write),

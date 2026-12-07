@@ -44,9 +44,9 @@ pub(super) fn creator_provenance_statement(
             .to_string(),
         params: vec![
             SqlValue::Text(namespace.to_string()),
-            SqlValue::Text(khive_pack_schedule::CREATOR_PROVENANCE_VERB.to_string()),
+            SqlValue::Text(crate::CREATOR_PROVENANCE_VERB.to_string()),
             SqlValue::Text(scheduled_event_id.to_string()),
-            SqlValue::Text(khive_pack_schedule::CREATOR_PROVENANCE_MARKER_V1.to_string()),
+            SqlValue::Text(crate::CREATOR_PROVENANCE_MARKER_V1.to_string()),
             SqlValue::Text(event_type.to_string()),
         ],
         label: Some("pending_events_creator_provenance".into()),
@@ -146,7 +146,7 @@ pub(super) async fn dispatch_with_renewable_lease(
     action_dsl: &str,
     namespace_injection: NamespaceInjection,
     creator_actor: Option<VerifiedActor>,
-    server: &KhiveMcpServer,
+    server: &dyn PendingEventReplay,
     verbose: bool,
 ) -> (DispatchCompletion, Result<Option<Value>>) {
     let DispatchLeaseTarget {
@@ -372,7 +372,7 @@ pub(super) async fn dispatch_action(
     action_dsl: &str,
     namespace: &str,
     creator_actor: Option<VerifiedActor>,
-    server: &KhiveMcpServer,
+    server: &dyn PendingEventReplay,
     verbose: bool,
     namespace_injection: NamespaceInjection,
 ) -> std::result::Result<(), DispatchActionError> {
@@ -417,69 +417,44 @@ pub(super) async fn dispatch_action(
         ops_json.push(json!({ "tool": op.tool, "args": Value::Object(args) }));
     }
 
-    let ops_str = serde_json::to_string(&ops_json).map_err(|error| {
-        DispatchActionError::known(DispatchFailure::plain(format!(
-            "pending-events: serialize ops: {error}"
-        )))
-    })?;
-
     let replay_namespace = match namespace_injection {
         NamespaceInjection::DefaultPath => "local",
         NamespaceInjection::EventNamespace => namespace,
     };
     if verbose {
+        let ops_str = serde_json::to_string(&ops_json).map_err(|error| {
+            DispatchActionError::known(DispatchFailure::plain(format!(
+                "pending-events: serialize ops: {error}"
+            )))
+        })?;
         eprintln!("[pending-events] dispatch event_ns={namespace} replay_ns={replay_namespace}: {ops_str}");
     }
 
+    let identity = khive_runtime::RequestIdentity {
+        namespace: replay_namespace.to_string(),
+        actor_id: creator_actor.map(|actor| actor.as_str().to_string()),
+        process_ref: khive_runtime::process_ref_from_env(),
+        visible_namespaces: Vec::new(),
+        owned_namespaces: Vec::new(),
+        request_id: None,
+    };
+    let [operation] = ops_json.as_mut_slice() else {
+        return Err(DispatchActionError::known(DispatchFailure::plain(
+            "pending-events: scheduled action must contain exactly one operation",
+        )));
+    };
     let result = server
-        .dispatch_request_replay_as(
-            RequestParams {
-                plan: None,
-                ops: ops_str,
-                presentation: None,
-                presentation_per_op: None,
-                save_to: None,
-                format: None,
-                format_per_op: None,
-                request_id: None,
-            },
-            replay_namespace,
-            creator_actor,
-        )
+        .replay_operation(&parsed.ops[0].tool, operation["args"].take(), identity)
         .await
         .map_err(|error| {
-            // The replay request was accepted by the in-process host, but no
-            // per-op envelope came back. Conservatively retain at-most-once
-            // behavior because the action may already have run.
-            DispatchActionError::uncertain(DispatchFailure::plain(format!(
-                "pending-events: dispatch outcome unavailable: {error}"
-            )))
+            // No per-operation entry proves the outcome; never replay blindly.
+            DispatchActionError::uncertain(DispatchFailure {
+                message: error.message,
+                payload: error.payload,
+            })
         })?;
-
-    // The MCP response is a JSON string. Check for per-op failures.
-    let parsed_result: Value = serde_json::from_str(&result).map_err(|error| {
-        DispatchActionError::uncertain(DispatchFailure::with_payload(
-            format!("pending-events: dispatch returned invalid JSON: {error}"),
-            json!({"raw_response": result.clone()}),
-        ))
-    })?;
-    let results = parsed_result
-        .get("results")
-        .and_then(Value::as_array)
-        .filter(|results| !results.is_empty())
-        .ok_or_else(|| {
-            DispatchActionError::uncertain(DispatchFailure::with_payload(
-                "pending-events: dispatch response omitted per-op results",
-                parsed_result.clone(),
-            ))
-        })?;
-    let failures: Vec<_> = results
-        .iter()
-        .filter(|result| result.get("ok").and_then(Value::as_bool) != Some(true))
-        .collect();
-    if !failures.is_empty() {
-        return Err(action_failures(&failures));
+    if result.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(action_failures(&[&result]));
     }
-
     Ok(())
 }

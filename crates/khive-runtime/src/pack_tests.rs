@@ -100,6 +100,7 @@ const KNOWN_ADMISSION_UNSAFE_VERBS: &[&str] = &[
     "git.checkout",
     "git.diff",
     "git.gates",
+    "git.is_ancestor",
     "git.issue",
     "git.issue_list",
     "git.log",
@@ -112,6 +113,7 @@ const KNOWN_ADMISSION_UNSAFE_VERBS: &[&str] = &[
     "knowledge.search",
     "knowledge.suggest",
     "memory.recall",
+    "memory.supersede_census",
     "telemetry.channels",
     "telemetry.counts",
     "telemetry.emit",
@@ -351,6 +353,51 @@ fn classify_handler_def_occurrence_reports_unclassifiable_shapes() {
     );
 }
 
+// Only a parsed, module-wide test gate exempts the entire source. An
+// item-level test module can share a file with production declarations.
+fn is_test_only_module_source(source: &str) -> bool {
+    syn::parse_file(source).is_ok_and(|file| {
+        file.attrs.iter().any(|attr| {
+            matches!(attr.style, syn::AttrStyle::Inner(_))
+                && attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Path>()
+                    .is_ok_and(|path| path.is_ident("test"))
+        })
+    })
+}
+
+#[test]
+fn assertive_census_excludes_only_an_explicit_module_test_gate() {
+    let handler = r#"const HANDLER: HandlerDef = HandlerDef {
+    name: "schedule.unclassified",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Assertive,
+};"#;
+    assert!(is_test_only_module_source(&format!(
+        "#![cfg(test)]\n{handler}"
+    )));
+    for prefix in [
+        "#[cfg(test)] mod tests {}",
+        "#![cfg(any(test, feature = \"example\"))]",
+        "#![cfg_attr(test, allow(dead_code))]",
+        "// #![cfg(test)]",
+    ] {
+        let source = format!("{prefix}\n{handler}");
+        assert!(!is_test_only_module_source(&source), "{prefix}");
+        let start = source.find("HandlerDef {").unwrap();
+        assert_eq!(
+            classify_handler_def_occurrence(&source, start, start + "HandlerDef {".len()),
+            HandlerDefOccurrence::StructLiteral {
+                name: "schedule.unclassified".to_string(),
+                visibility: "Visibility::Verb,".to_string(),
+                category: "VerbCategory::Assertive,".to_string(),
+            }
+        );
+    }
+    assert!(!is_test_only_module_source("#![cfg(test)]\n{"));
+}
+
 /// khive-runtime links no real pack crates in its own test binary (see
 /// the comment on `CommProbeFactory` below), so
 /// [`VerbRegistry::ADMISSION_DEGRADE_SAFE_VERBS`] cannot be checked
@@ -482,6 +529,9 @@ fn admission_degrade_safe_assertive_census_matches_live_pack_sources() {
         // proves the classifier itself reports `Unclassified` rather
         // than mis-slotting such a shape into one of the two branches).
         let raw_token_count = source.matches("HandlerDef {").count();
+        if raw_token_count == 0 || is_test_only_module_source(&source) {
+            continue;
+        }
         let mut signature_count = 0usize;
         let mut struct_literal_count = 0usize;
         let mut unclassified: Vec<String> = Vec::new();
@@ -693,11 +743,12 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         }
     }
     static TOOL_HANDLERS: [HandlerDef; 2] = [handler("tool.check"), handler("tool.describe")];
-    static GIT_HANDLERS: [HandlerDef; 9] = [
+    static GIT_HANDLERS: [HandlerDef; 10] = [
         handler("git.receipts"),
         handler("git.gates"),
         handler("git.status"),
         handler("git.log"),
+        handler("git.is_ancestor"),
         handler("git.pr_state"),
         handler("git.pr_list"),
         handler("git.issue"),
@@ -727,6 +778,7 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         "git.gates",
         "git.status",
         "git.log",
+        "git.is_ancestor",
         "git.pr_state",
         "git.pr_list",
         "git.issue",
@@ -3932,7 +3984,7 @@ fn dispatch_verb_handlers(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (index, (verb, _quote_start, arrow_end)) in arms.iter().enumerate() {
         let next_arm_start = arms.get(index + 1).map(|arm| arm.1).unwrap_or(bytes.len());
-        let window_end = next_arm_start.min(arrow_end + 400).min(bytes.len());
+        let window_end = text.floor_char_boundary(next_arm_start.min(arrow_end + 400));
         if window_end <= *arrow_end {
             continue;
         }
@@ -3941,6 +3993,20 @@ fn dispatch_verb_handlers(text: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[test]
+fn dispatch_census_keeps_handlers_before_a_partial_utf8_character() {
+    let handler = " self.handle_probe(),";
+    let padding = " ".repeat(399 - handler.len());
+    let source = format!("\"probe\" =>{handler}{padding}\u{2500}\n\"list\" => self.handle_list(),");
+    assert_eq!(
+        dispatch_verb_handlers(&source),
+        [
+            ("probe".to_owned(), "handle_probe".to_owned()),
+            ("list".to_owned(), "handle_list".to_owned()),
+        ],
+    );
 }
 
 #[derive(Debug)]

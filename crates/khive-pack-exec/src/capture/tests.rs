@@ -295,7 +295,9 @@ fn reopened_parent_refuses_replaced_directory() {
     );
 }
 
-#[tokio::test]
+// Advance the deadline only after the buffered bytes have been read and the
+// held stream is pending, independently of host scheduling delays.
+#[tokio::test(start_paused = true)]
 async fn deadline_closes_a_held_stream() {
     use tokio::io::AsyncWriteExt;
 

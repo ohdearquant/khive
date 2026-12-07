@@ -47,6 +47,7 @@ pub(crate) fn bridge_instance_id() -> uuid::Uuid {
 mod disk_policy;
 mod pack_setup;
 mod search_diagnostics;
+mod workspace_mirror;
 
 use disk_policy::disk_guard_policy_fingerprint;
 
@@ -967,6 +968,8 @@ mod events_wal_policy_tests;
 
 #[cfg(test)]
 mod request_read_cancellation_tests;
+#[cfg(test)]
+mod stdio_wal_progress_tests;
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;

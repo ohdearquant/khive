@@ -59,6 +59,29 @@ Concurrent cold acquisitions share the DB initialization gate and its bounded
 retry policy. The synchronous accessor remains eager for existing synchronous
 callers; hosts still complete the ADR-154 serving schema barrier before readiness.
 
+`recover_entity_indexes` is an explicit Rust maintenance pass for durable unfinished
+entity indexes (ADR-014 A7). Its caller supplies an optional synchronous
+`EntityIndexMaintenanceAuthority`, finite pass limits, a UTC retry clock, and a
+cancellation receiver. The host has selected the actual domain store. The checker
+receives its opaque backend-instance identity and the live namespace before
+preparation and again after preparation, immediately before the publication
+transaction. The writer performs no Gate work: it revalidates equality with the
+second authorized namespace, plus source version and pending generation. Recovery
+holds no principal or token. Missing binding, denial, and Gate error remain distinct blocked
+states; there is no built-in binding or automatic recovery loop.
+
+The pass uses the existing guarded index publisher, preserves per-target retry
+state, and returns a continuation even when a bounded page contains only deferred
+work. Carry that continuation to the next pass; an empty page is not a completed
+backlog. Oversized or unauthorized work remains pending. Unknown writer outcomes
+remain typed errors rather than retry or completion claims. Cancellation and the
+elapsed budget stop new work while already admitted reads, providers, and writers
+settle. Hosts must retain the pass future and resolve providers and derived-index
+schemas within their drain contract before enabling a supervised loop. Recovery
+uses only an already cached service and never starts cold ambient initialization.
+The declared payload budget bounds
+pending/source hydration and prepared statements; it is not a provider RSS limit.
+
 `KhiveRuntime::new` is suitable for fresh, exact-current, and in-memory
 databases. It deliberately refuses a legacy V20 database that needs verified
 application-assisted migration, with `RuntimeError::AttachmentCutoverRequired`;
@@ -113,8 +136,10 @@ expire when the process restarts or is replaced by a deploy. List again from the
 start without after." It is not an instruction to retry the same cursor.
 Existing finite visible JSON cursors keep their separate legacy path; encrypted
 cursor failures never fall back to interpreting their contents as plaintext.
-These Runtime APIs are a prerequisite for the KG consumer; existing `neighbors`
-responses do not yet emit the encrypted format.
+The kg pack's `neighbors` verb uses these APIs. A limited page that ends at its
+scan ceiling returns an encrypted `next_after`, and a full page keeps its
+visible JSON cursor; the kg pack README, "Neighbor scan continuations",
+describes both.
 
 Packs are composed through the builder, not `KhiveRuntime` directly:
 
@@ -225,3 +250,34 @@ retains the storage cause and failed member index. Expected sequence, version,
 fence and namespace refusals keep their existing replies and do not produce
 these storage-failure warnings. The ordinary atomic runner retains its existing
 logging; direct ledger writes and other typed storage-error paths are unchanged.
+
+## Bounded memory supersede census
+
+`MemoryCensusScope::new(runtime, token).page(cursor)` supplies the internal
+read-only consumer boundary for ADR-021 Delta 4. It uses only the token's
+resolved readable namespaces. Each page charges at most 1,000 source rows,
+endpoint probes, carrier/edge rechecks and lookahead probes. Empty findings can
+still carry a continuation. The Memory pack owns the public verb and projection.
+
+Source heads and unfinished prefix scans stay in an authenticated encrypted
+continuation bound to the process key, actual runtime/backend, effective caller
+and read set. Resume rechecks the live source in its readable namespace before
+using its captured reference or endpoints. Carrier version and exact value must
+match. The reader finishes a prefix before advancing to the next source ID.
+Targets include tombstones; hidden target IDs and namespaces never leave the
+reader. Absent and hidden source endpoints share the same `Unreadable` value.
+
+Remote-stamped edges produce `RemoteTarget` evidence containing only the readable
+edge ID and namespace. The existing coordinator represents same-backend edges
+without a stamp; any stamped route is left to that coordinator. A genuinely
+absent local primary target produces separate `LocalDangling` evidence. Present
+non-memory targets and memory targets in the edge's namespace or `local` are
+excluded. These reads never activate note stores, recall telemetry or schema
+maintenance.
+
+The row cap is fixed. State size scales with the authenticated readable namespace
+set: one paid source head per namespace and population, with an envelope bound
+of 2,048 plus 1,024 bytes per namespace. There is no new namespace-count cap or
+silent scope truncation. The process key and AEAD implementation are shared with
+neighbor continuations, whose existing version-1 bytes, bindings and restart
+refusal remain unchanged.

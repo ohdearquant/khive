@@ -304,6 +304,12 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
             value["retryable"] = json!(false);
             return value;
         }
+        RuntimeError::AfterPossibleDomainWrite { source } => {
+            let mut value = runtime_error_value_inner(*source, disposition);
+            value["domain_disposition"] = json!(disposition.as_str());
+            value["retryable"] = json!(false);
+            return value;
+        }
 
         RuntimeError::WithResolution { context } => {
             let crate::error::ResolutionFailureContext { source, resolution } = context;

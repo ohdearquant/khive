@@ -46,6 +46,22 @@ Each `knowledge.search` result includes `score_provenance`: the contributing
 `partial_timeout`, and `timed_out`. Its `fallback` is `ann` only when returned
 results have ANN evidence and none has lexical evidence; otherwise it is `none`.
 A genuine lexical miss contributes no candidates from unrelated recent rows.
+
+An operator can opt into ADR-160 D9 query expansion through the Runtime's explicit
+`query_expansion` policy and registered generator. Search first saves its complete
+original reply. Generated variants run serially under fixed call, row, embedding,
+and candidate limits; any refusal returns that saved reply unchanged. Expansion
+requires the existing rerank option and an embedding model. Its ANN leg only reads
+an already-loaded index whose registry and write-log state are current, and falls
+back without warming or rebuilding when that condition is not met.
+
+A successful expanded reply adds `query_expansion` (generator identity and ordered
+variants) and `variant_attribution` on each result (variant ID, lexical/ANN source,
+and one-based source rank). These are candidate-origin facts. Scores still use the
+original query and existing final eligibility, cosine blend, status and atom-weight
+rules. The final embedding call is one batch of the original query and at most 127
+candidate texts. Query expansion has no implicit enabled settings and should be
+benchmarked before choosing production limits.
 Queries with no scoreable terms, such as `AI`, can recover an atom through an
 indexed lookup of the query's normalized slug when FTS finds no match. The probe
 shares the lexical pass's remaining deadline and eligibility rules; custom slugs

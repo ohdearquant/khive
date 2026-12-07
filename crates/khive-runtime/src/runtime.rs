@@ -362,6 +362,7 @@ pub struct KhiveRuntime {
     /// External lifetime ownership; absent only on background job views.
     background_root: Option<crate::resource_admission::BackgroundRoot>,
     config: RuntimeConfig,
+    pub(crate) query_expansion: Arc<crate::query_expansion::QueryExpansionState>,
     pub(crate) code_map_registry: Arc<crate::CodeMapRegistry>,
     /// The projects this server serves (ADR-226), set once at boot and shared
     /// by every clone and view of the runtime.
@@ -589,6 +590,10 @@ impl KhiveRuntime {
         create_parent: bool,
         open_file: impl FnOnce(&std::path::Path) -> Result<StorageBackend, khive_db::SqliteError>,
     ) -> RuntimeResult<Self> {
+        config
+            .git_write
+            .validate_public_write_rules()
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
@@ -697,6 +702,10 @@ impl KhiveRuntime {
         mut config: RuntimeConfig,
         open_file: impl FnOnce(&std::path::Path) -> Result<StorageBackend, khive_db::SqliteError>,
     ) -> RuntimeResult<Self> {
+        config
+            .git_write
+            .validate_public_write_rules()
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
@@ -799,6 +808,10 @@ impl KhiveRuntime {
         background: Option<crate::resource_admission::BackgroundRoot>,
         shared_embedders: Option<&Self>,
     ) -> RuntimeResult<Self> {
+        config
+            .git_write
+            .validate_public_write_rules()
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         let limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         if background
@@ -848,6 +861,10 @@ impl KhiveRuntime {
         backend: Arc<StorageBackend>,
         mut config: RuntimeConfig,
     ) -> RuntimeResult<Self> {
+        config
+            .git_write
+            .validate_public_write_rules()
+            .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?;
         let background_limits = Self::validated_background_limits(&config)?;
         let gql_match_tuple_limit = crate::query_tuple_limit::validate_setting()?;
         config.prepare_engines()?;
@@ -936,6 +953,14 @@ impl KhiveRuntime {
             backend.clone(),
             cutover_validated,
         ));
+        let query_expansion = shared_embedders
+            .filter(|source| source.config.query_expansion == config.query_expansion)
+            .map(|source| source.query_expansion.clone())
+            .unwrap_or_else(|| {
+                Arc::new(crate::query_expansion::QueryExpansionState::new(
+                    config.query_expansion.clone(),
+                ))
+            });
         Self {
             neighbor_cursor_domain: uuid::Uuid::new_v4(),
             core_neighbor_cursor_domain: None,
@@ -951,6 +976,7 @@ impl KhiveRuntime {
             background_domain: background.handle(),
             background_root: Some(background),
             config,
+            query_expansion,
             code_map_registry,
             project_serving: Default::default(),
             outbound_email_policy: Default::default(),
@@ -1166,6 +1192,7 @@ impl KhiveRuntime {
                     background_domain: self.background_domain.clone(),
                     background_root: self.background_root.clone(),
                     config: core_config,
+                    query_expansion: self.query_expansion.clone(),
                     code_map_registry: self.code_map_registry.clone(),
                     project_serving: self.project_serving.clone(),
                     outbound_email_policy: self.outbound_email_policy.clone(),
@@ -2869,6 +2896,10 @@ impl KhiveRuntime {
             .collect())
     }
 }
+
+#[cfg(test)]
+#[path = "runtime/git_public_write_tests.rs"]
+mod git_public_write_tests;
 
 // IN-CRATE TEST JUSTIFICATION: tests here cover KhiveRuntime construction helpers
 // (in-memory backend wiring, NamespaceToken::for_namespace) that are

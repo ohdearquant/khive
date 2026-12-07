@@ -183,9 +183,11 @@ Two addressing modes govern where the inbound copy lands:
 
 - **Actor-addressed** ([ADR-057](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-057-comm-actor-addressed-delivery.md)) —
   `to` carries an actor label (e.g. `"lambda:leo"`) stamped into
-  `to_actor`/`from_actor` properties. Both copies land in the caller's
-  namespace; recall is actor-filtered, not namespace-filtered. This is the
-  common case.
+  `to_actor`/`from_actor` properties. Both copies land in the request's
+  write namespace, which is `local` unless the request passes an explicit
+  `namespace=` argument: a caller's configured namespace or actor widens what
+  it reads and stamps attribution, but does not move its writes. Recall is
+  actor-filtered, not namespace-filtered. This is the common case.
 - **Cross-namespace** (original [ADR-040](https://github.com/ohdearquant/khive/blob/main/docs/adr/ADR-040-communication-and-schedule-packs.md) model) —
   when `to` is a bare namespace different from the sender's and no actor label
   is supplied, delivery is gated by the sender's

@@ -221,7 +221,7 @@ static FRAMES: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
 /// with no daemon: no outcome, so the request runs on this process's store.
 fn spy_forward(
     frame: DaemonRequestFrame,
-    _config: Option<PathBuf>,
+    _config: Option<crate::args::DaemonConfigSelection>,
     _db: Option<String>,
     _packs: Option<Vec<String>>,
     _replay_read_only: bool,

@@ -521,6 +521,17 @@ pub trait KindHook: Send + Sync + std::fmt::Debug {
         args: &mut Value,
     ) -> Result<(), RuntimeError>;
 
+    /// Prepare shared create fields using the already-authorized caller token.
+    /// Hooks that do not inspect caller visibility retain their existing behavior.
+    async fn prepare_create_with_token(
+        &self,
+        runtime: &KhiveRuntime,
+        _token: &NamespaceToken,
+        args: &mut Value,
+    ) -> Result<(), RuntimeError> {
+        self.prepare_create(runtime, args).await
+    }
+
     /// Fire side effects after a successful storage write — graph edges,
     /// derived observations, etc. The newly created record's UUID is passed
     /// so the hook can attach metadata referencing it.

@@ -21,13 +21,13 @@ An always-machine-readable copy of this page is at
 | ----------- | ----- | ------------------------------------------ | ------------------- |
 | `kg`        | 31    | `KHIVE_PACKS=kg`                           | No — base substrate |
 | `gtd`       | 9     | `KHIVE_PACKS=kg,gtd`                       | Yes                 |
-| `memory`    | 6     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
+| `memory`    | 7     | `KHIVE_PACKS=kg,memory`                    | Yes                 |
 | `brain`     | 17    | `KHIVE_PACKS=kg,brain`                     | Yes                 |
 | `comm`      | 20    | `KHIVE_PACKS=kg,comm`                      | Yes                 |
 | `schedule`  | 4     | `KHIVE_PACKS=kg,schedule`                  | Yes                 |
 | `knowledge` | 21    | `KHIVE_PACKS=kg,knowledge`                 | Yes                 |
 | `session`   | 7     | `KHIVE_PACKS=kg,session`                   | Yes                 |
-| `git`       | 29    | `KHIVE_PACKS=kg,git`                       | Yes                 |
+| `git`       | 33    | `KHIVE_PACKS=kg,git`                       | Yes                 |
 | `code`      | 4     | `KHIVE_PACKS=kg,code`                      | Yes                 |
 | `workspace` | 0     | `KHIVE_PACKS=kg,git,gtd,session,workspace` | Yes                 |
 | `blob`      | 9     | `KHIVE_PACKS=kg,blob`                      | Yes                 |
@@ -36,14 +36,14 @@ An always-machine-readable copy of this page is at
 
 `git` also registers the `commit` / `issue` / `pull_request` note kinds and the shared
 `run_ingest` core (`crates/khive-pack-git/src/ingest.rs`) that both `git.digest` and the
-`kkernel git-ingest` CLI drive. Its 29 verbs are `git.digest` (read/ingest), `git.ingest_cursor` (a read of the
+`kkernel git-ingest` CLI drive. Its 33 verbs are `git.digest` (read/ingest), `git.ingest_cursor` (a read of the
 stored ingest cursor and checkpoint for one project and source kind), the four
 write verbs `git.commit` / `git.branch` / `git.update_ref` / `git.push` (ADR-108) that shell to system git
-with hardened, allowlisted argv construction, the three read verbs `git.status` /
-`git.log` / `git.init`, and the dev-loop verbs `git.checkout` /
+with hardened, allowlisted argv construction, the four read verbs `git.status` /
+`git.log` / `git.is_ancestor` / `git.init`, and the dev-loop verbs `git.checkout` /
 `git.diff` / `git.gates` / `git.receipts` / `git.reconcile` / `git.pr_open` / `git.pr_review` /
-`git.pr_merge` / `git.pr_state` / `git.pr_list` / `git.issue` / `git.issue_list` / `git.issue_open` / `git.fetch` / `git.pr_edit` / `git.pr_close` /
-`git.pr_ready` / `git.merge` / `git.check_log` / `git.branch_delete` (ADR-182). Initial remote cache setup failures and terminal refetch/reclone
+`git.pr_merge` / `git.pr_state` / `git.pr_list` / `git.issue` / `git.issue_list` / `git.issue_open` / `git.issue_comment` / `git.issue_close` / `git.fetch` / `git.pr_edit` / `git.pr_close` /
+`git.pr_ready` / `git.pr_update_branch` / `git.merge` / `git.check_log` / `git.branch_delete` (ADR-182). Initial remote cache setup failures and terminal refetch/reclone
 cache failures in `git.digest` return `RemoteFetchError` in-process. On the MCP `request`
 wire, the failed `tool: "git.digest"` result carries
 `error: {kind: "remote_fetch_error", remote, message, domain_disposition}`. `remote`
@@ -1780,7 +1780,7 @@ for the request shape, refusal reasons, and preserved evidence.
 
 ---
 
-## `memory` pack — 6 verbs
+## `memory` pack — 7 verbs
 
 Salience- and decay-weighted memory notes. Optional; load with
 `KHIVE_PACKS=kg,memory`.
@@ -1950,6 +1950,23 @@ Soft-delete memories below a salience threshold and/or past `expires_at`
 
 ```
 request(ops="memory.prune(min_salience=0.2, dry_run=true)")
+```
+
+### `memory.supersede_census` — Assertive
+
+Inspect stored supersedes in the caller's readable namespaces. Rows targeting a
+different non-local namespace are reported, including writes to declared owned
+namespaces. Locally dangling edges and remote edges have separate findings.
+The census checks the selected local store and reports remote targets without a
+lookup.
+
+Each page examines at most 1,000 rows or probes. The reply carries `findings`,
+`examined`, `next_cursor` and `notice`. Repeat the same request with the returned
+cursor while it is non-null, even after a page with empty findings. A changed
+read scope or stale continuation requires a fresh census.
+
+```
+request(ops="memory.supersede_census()")
 ```
 
 ### `memory.vacuum` — Commissive
@@ -3578,11 +3595,11 @@ This does not change the separate `git.checkout` symlink-refusal contract.
 
 ---
 
-## `git` pack — 29 verbs
+## `git` pack — 33 verbs
 
 The entries below cover the ingest and write surface; the dev-loop verbs
 (`git.checkout`, `git.diff`, `git.gates`, `git.receipts`, `git.reconcile`, `git.status`,
-`git.log`, `git.init`, `git.pr_open`, `git.pr_review`, `git.pr_merge`, `git.pr_state`, `git.pr_list`, `git.issue`, `git.issue_list`, `git.issue_open`, `git.fetch`, `git.pr_edit`, `git.pr_close`, `git.pr_ready`, `git.merge`, `git.check_log`, `git.branch_delete`) are specified in
+`git.log`, `git.is_ancestor`, `git.init`, `git.pr_open`, `git.pr_review`, `git.pr_merge`, `git.pr_state`, `git.pr_list`, `git.issue`, `git.issue_list`, `git.issue_open`, `git.issue_comment`, `git.issue_close`, `git.fetch`, `git.pr_edit`, `git.pr_close`, `git.pr_ready`, `git.pr_update_branch`, `git.merge`, `git.check_log`, `git.branch_delete`) are specified in
 ADR-182 and its amendments.
 
 Git-history ingester plus a hardened write surface (ADR-088,

@@ -192,6 +192,25 @@ proposals and inbox notes; neither writes.
 Revision `domain-effects-v47` classifies `git.issue_open` as `Write`: it creates
 an issue on the configured remote and records the durable outcome.
 
+Revision `domain-effects-v48` classifies `git.is_ancestor` as `Read`. It compares
+two resolved commits without changing a repository or writing an operation receipt.
+Like `git.log`, it still requires the existing `tool.check` policy decision write,
+so its dispatch audit is not eligible for admission degradation.
+
+Revision `domain-effects-v49` classifies `memory.supersede_census` as `Read`. It
+pages stored supersede links in the caller's readable namespaces and changes no
+record; its continuation is sealed in the response, not stored. It is not on the
+admission degrade-safe list, so its dispatch audit is not eligible for admission
+degradation.
+
+Revision `domain-effects-v50` classifies `git.issue_comment` and `git.issue_close`
+as `Write`: each changes an issue on the configured remote and records the durable
+outcome.
+
+Revision `domain-effects-v51` classifies `git.pr_update_branch` as `Write`: it
+asks the configured remote to merge a pull request's base into its head branch
+and records the durable outcome.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -310,7 +329,10 @@ an issue on the configured remote and records the durable outcome.
 | `git.fetch`                       | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.gates`                       | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.ingest_cursor`               | Read   | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |
+| `git.is_ancestor`                 | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.issue`                       | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.issue_close`                 | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.issue_comment`               | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.issue_list`                  | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.issue_open`                  | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.init`                        | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
@@ -324,6 +346,7 @@ an issue on the configured remote and records the durable outcome.
 | `git.pr_ready`                    | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.pr_review`                   | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.pr_state`                    | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.pr_update_branch`            | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.push`                        | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.receipts`                    | Read   | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.reconcile`                   | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
@@ -373,6 +396,7 @@ an issue on the configured remote and records the durable outcome.
 | `memory.recall_rerank`            | Read   | Subhandler | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.recall_score`             | Read   | Subhandler | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.remember`                 | Write  | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
+| `memory.supersede_census`         | Read   | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `memory.vacuum`                   | Write  | Verb       | [khive-pack-memory/src/pack.rs](../../../khive-pack-memory/src/pack.rs)                             |
 | `merge`                           | Write  | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs)                     |
 | `moodboard.ingest`                | Write  | Verb       | [khive-pack-moodboard/src/vocab.rs](../../../khive-pack-moodboard/src/vocab.rs)                     |

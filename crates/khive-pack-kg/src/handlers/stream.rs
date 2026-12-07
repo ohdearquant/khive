@@ -1,5 +1,6 @@
 //! Thin adapters: the runtime owns stream semantics on every transport.
 use khive_runtime::{
+    error::RequestedWritePhase,
     note_write::{NoteFence, NoteWriteOptions},
     NamespaceToken, RuntimeError, StreamAppendSpec, StreamBatchMember, StreamObservation,
     StreamWriteSpec, VerbRegistry,
@@ -236,6 +237,26 @@ fn member_refusal(
     StreamBatchMember::Refused(error.with_details(Details::new_owned(pairs)))
 }
 
+// A whole-call proof only for the guarded single-transaction stream paths.
+// Keep typed settlement and all excluded paths unchanged; retryability alone
+// says nothing about whether an earlier domain write committed.
+fn sole_stream_write_failure(error: RuntimeError, sole_write: bool) -> RuntimeError {
+    error.with_requested_write_phase(if sole_write {
+        RequestedWritePhase::SoleAtomicWrite
+    } else {
+        RequestedWritePhase::Unproven
+    })
+}
+
+fn sole_stream_append(
+    kind: &str,
+    has_kind_hook: bool,
+    embed: Option<bool>,
+    embedding_model: Option<&str>,
+) -> bool {
+    kind == "observation" && !has_kind_hook && !embed.unwrap_or(false) && embedding_model.is_none()
+}
+
 impl KgPack {
     pub(crate) async fn handle_stream_append(
         &self,
@@ -251,6 +272,9 @@ impl KgPack {
         }
         let p: AppendParams = deser(params)?;
         let kind = canonical_note_kind(p.note_kind.as_deref().unwrap_or("observation"), registry)?;
+        let has_kind_hook = kind == "observation" && registry.find_kind_hook(&kind).is_some();
+        let sole_write =
+            sole_stream_append(&kind, has_kind_hook, p.embed, p.embedding_model.as_deref());
         self.runtime
             .stream_append(
                 token,
@@ -265,6 +289,7 @@ impl KgPack {
                 registry,
             )
             .await
+            .map_err(|error| sole_stream_write_failure(error, sole_write))
     }
 
     pub(crate) async fn handle_stream_read(
@@ -440,11 +465,27 @@ impl KgPack {
             .iter()
             .map(|entry| (entry.kind.clone(), entry.key.clone()))
             .collect();
+        // Append plans keep their note, FTS and ledger writes in the same
+        // transaction. Keyed writes may have post-commit effects; non-atomic
+        // batches may already have committed an earlier member.
+        let has_kind_hook = atomic && registry.find_kind_hook(&note_kind).is_some();
+        let sole_write = atomic
+            && !members.is_empty()
+            && members.iter().all(|member| {
+                matches!(member, StreamBatchMember::Append(spec)
+                if sole_stream_append(
+                    &spec.note_kind,
+                    has_kind_hook,
+                    spec.embed,
+                    spec.embedding_model.as_deref(),
+                ))
+            });
         let results = if atomic {
             match self
                 .runtime
                 .stream_batch_atomic(token, members, fence, observed, registry)
                 .await
+                .map_err(|error| sole_stream_write_failure(error, sole_write))
                 .map_err(|error| {
                     batch_disclosure_error(error, &writes, &observed_keys, token, registry)
                 })? {
@@ -480,3 +521,7 @@ impl KgPack {
         Ok(json!({"results": results, "committed": true}))
     }
 }
+
+#[cfg(test)]
+#[path = "stream_disposition_tests.rs"]
+mod disposition_tests;

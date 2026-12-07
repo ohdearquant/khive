@@ -205,9 +205,9 @@ fn validate_catch_up_occurrence(
         .and_then(Value::as_i64)
         .filter(|value| *value > 0 && Duration::try_seconds(*value).is_some())
         .ok_or("catch-up receipt effective_max_lateness is missing or invalid")?;
-    let policy = khive_pack_schedule::misfire::parse_misfire_policy(properties)?;
+    let policy = crate::misfire::parse_misfire_policy(properties)?;
     if policy
-        != (khive_pack_schedule::misfire::MisfirePolicy::CatchUpOnce {
+        != (crate::misfire::MisfirePolicy::CatchUpOnce {
             max_lateness: bound,
         })
     {
