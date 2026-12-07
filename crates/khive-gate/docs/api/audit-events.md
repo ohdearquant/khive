@@ -16,7 +16,6 @@ tracing and, when configured, to the runtime event store.
 | `session_id`                 | request-context correlation token when present                           |
 | `op_index`                   | zero-based parser position within the request, or `null` when unknown    |
 | `ref_resolution`             | `"literal"` or `"resolved"`, or `null` together with an unknown position |
-| `would_refuse`               | namespace bindings an allowed request would break; absent when none      |
 
 Field names are a public wire contract. Adding a field is compatible; removing or renaming one
 requires an architectural compatibility decision. `obligations` is always serialized so non-Rust
@@ -59,7 +58,9 @@ No argument values or argument digests are added by these fields.
 ## Namespace binding observations
 
 With `[gate].namespace_binding_mode = "observe"` (see the crate README), an allowed request
-that a namespace binding would refuse is still allowed, and its audit row says so:
+that a namespace binding would refuse is still allowed, and the audit row the runtime's verb
+dispatcher persists for it says so in a top-level payload field. `AuditEvent` and its
+`gate.check` tracing line do not carry this field:
 
 ```json
 { "would_refuse": [{ "actor": "lambda:b", "namespace": "lambda:a", "access": "write" }] }
@@ -67,8 +68,9 @@ that a namespace binding would refuse is still allowed, and its audit row says s
 
 - `actor` is the caller's label (`ActorRef::label`), `namespace` the bound namespace, and `access` is `"read"`
   for a namespace of the request's read set or `"write"` for its write namespace.
-- `would_refuse` is computed from the request alone, before the operation runs. It is
-  omitted when empty, so a deployment without bindings writes the same rows as before.
+- `would_refuse` is computed from the request alone and does not depend on what the
+  operation returned. It is omitted when empty, so a deployment without bindings writes the
+  same rows as before.
 
 The runtime's verb dispatcher adds one more top-level payload field after a successful
 call, for records the request did not name:

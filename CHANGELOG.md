@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `namespace_binding_mode = "observe"` record on an allowed request's audit row the reads
   and writes a binding would refuse (`would_refuse`, `would_refuse_by_id`); nothing is refused.
   A configuration without the keys keeps its behavior and fingerprint. Direct struct literals
-  of `khive_gate::AuditEvent` and `khive_runtime::GateSectionConfig` must set the new fields.
+  of `khive_runtime::GateSectionConfig` must set the new fields.
 
 ### Server, configuration and CLI
 

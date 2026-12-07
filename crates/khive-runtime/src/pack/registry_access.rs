@@ -14,7 +14,8 @@ use super::{
     audit_admission_refused_obligation_last_at_ms, audit_admission_unresolved_obligation_count,
     audit_admission_unresolved_obligation_last_at_ms, audit_retry_exhausted_obligation_count,
     audit_retry_exhausted_obligation_last_at_ms, build_audit_storage_event, fold_audit_obligation,
-    masked_audit_event, observed_audit_event, VerbRegistry, AUDIT_PERSISTENCE_SKIPPED_READ_ONLY,
+    masked_audit_event, observe_bindings, stamp_observed_bindings, VerbRegistry,
+    AUDIT_PERSISTENCE_SKIPPED_READ_ONLY,
 };
 #[cfg(doc)]
 use super::{PackRegistry, RequestIdentity, VerbCategory, VerbRegistryBuilder};
@@ -341,7 +342,7 @@ impl VerbRegistry {
         let decision = khive_gate::check_with_mailbox_policy(self.gate.as_ref(), &gate_req);
         match decision {
             Ok(decision) => {
-                let audit = observed_audit_event(self.gate.as_ref(), &gate_req, &decision);
+                let audit = masked_audit_event(&gate_req, &decision, self.gate.impl_name());
                 tracing::info!(
                     audit_event = %serde_json::to_string(&audit)
                         .unwrap_or_else(|_| "{\"error\":\"serialize\"}".into()),
@@ -362,6 +363,12 @@ impl VerbRegistry {
                     );
                     if let Some(id) = effective_id {
                         event = event.with_target(id);
+                    }
+                    if !denied {
+                        stamp_observed_bindings(
+                            &mut event,
+                            observe_bindings(self.gate.as_ref(), &gate_req, None).as_deref(),
+                        );
                     }
                     if denied {
                         self.append_gate_denied_row(store, event, verb).await

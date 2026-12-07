@@ -85,27 +85,60 @@ pub(super) fn masked_audit_event(
     audit
 }
 
-/// [`masked_audit_event`] carrying, on an allow, the namespace bindings the
-/// request crosses in observe mode (ADR-007).
-pub(super) fn observed_audit_event(
-    gate: &dyn khive_gate::Gate,
-    gate_req: &GateRequest,
-    decision: &GateDecision,
-) -> AuditEvent {
-    let mut audit = masked_audit_event(gate_req, decision, gate.impl_name());
-    if decision.is_allow() {
-        audit.would_refuse = gate.would_refuse(gate_req);
-    }
-    audit
+/// What observe mode (ADR-007) records on an allowed request's audit row.
+pub(super) struct ObservedBindings {
+    would_refuse: Vec<khive_gate::WouldRefuse>,
+    would_refuse_by_id: Vec<khive_gate::WouldRefuseById>,
 }
 
-/// Stamp `would_refuse_by_id` (ADR-007 observe mode) on a dispatch audit row.
-pub(super) fn stamp_would_refuse_by_id(event: &mut Event, by_id: &[khive_gate::WouldRefuseById]) {
-    if by_id.is_empty() {
-        return;
+/// The namespace bindings an allowed request crosses in observe mode
+/// (ADR-007) and, given its `result`, the records of bound namespaces it did
+/// not name; `None` when there is nothing to record.
+///
+/// Call it only for a request the gate allowed, after the operation ran. It
+/// stays out of line and returns one pointer so the dispatch futures that
+/// call it hold no more than that across their awaits: those futures run on
+/// the caller's stack, which has little room left in an unoptimized build.
+#[inline(never)]
+pub(super) fn observe_bindings(
+    gate: &dyn khive_gate::Gate,
+    gate_req: &GateRequest,
+    result: Option<&Value>,
+) -> Option<Box<ObservedBindings>> {
+    let would_refuse = gate.would_refuse(gate_req);
+    let would_refuse_by_id = result
+        .map(|value| gate.would_refuse_by_id(gate_req, value))
+        .unwrap_or_default();
+    if would_refuse.is_empty() && would_refuse_by_id.is_empty() {
+        return None;
     }
+    Some(Box::new(ObservedBindings {
+        would_refuse,
+        would_refuse_by_id,
+    }))
+}
+
+/// Add what [`observe_bindings`] found to an audit row as the top-level
+/// payload fields `would_refuse` and `would_refuse_by_id`, each omitted when
+/// empty.
+#[inline(never)]
+pub(super) fn stamp_observed_bindings(event: &mut Event, observed: Option<&ObservedBindings>) {
+    let Some(observed) = observed else {
+        return;
+    };
     if let Value::Object(ref mut payload) = event.payload {
-        payload.insert("would_refuse_by_id".into(), serde_json::json!(by_id));
+        if !observed.would_refuse.is_empty() {
+            payload.insert(
+                "would_refuse".into(),
+                serde_json::json!(observed.would_refuse),
+            );
+        }
+        if !observed.would_refuse_by_id.is_empty() {
+            payload.insert(
+                "would_refuse_by_id".into(),
+                serde_json::json!(observed.would_refuse_by_id),
+            );
+        }
     }
 }
 
@@ -613,9 +646,11 @@ fn fail_git_digest_receipt(
 /// failure therefore replaces the handler success with a stable safe error.
 /// The error does not expose storage paths, source URLs, or command stderr and
 /// explicitly warns that ingest writes may already have committed.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_git_digest_receipt(
     store: Option<&Arc<dyn EventStore>>,
     audit_batch: Option<&Arc<crate::audit_batch::AuditBatch>>,
+    gate: &dyn khive_gate::Gate,
     gate_req: &GateRequest,
     audit: Option<&AuditEvent>,
     result: &mut Result<Value, RuntimeError>,
@@ -719,6 +754,10 @@ pub(super) async fn persist_git_digest_receipt(
     payload_object.insert("result".to_string(), report.clone());
     event.payload = payload;
     stamp_client_cwd(&mut event, gate_req);
+    stamp_observed_bindings(
+        &mut event,
+        observe_bindings(gate, gate_req, None).as_deref(),
+    );
 
     // Strict path (ADR-133): a git.digest success receipt must still commit
     // exactly once before the caller can see success, so this row waits on

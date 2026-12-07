@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{ActorRef, GateDecision, Obligation, WouldRefuse};
+use crate::{ActorRef, GateDecision, Obligation};
 
 /// Structured audit record emitted once per gate consultation.
 ///
@@ -37,10 +37,6 @@ pub struct AuditEvent {
     /// Reference provenance; absent together with `op_index` when unknown.
     #[serde(default)]
     pub ref_resolution: Option<khive_types::RefResolution>,
-    /// Namespace bindings this admitted request crossed in observe mode
-    /// (ADR-007); omitted when there are none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub would_refuse: Vec<WouldRefuse>,
 }
 
 /// The outcome field of an [`AuditEvent`].
@@ -88,7 +84,6 @@ impl AuditEvent {
             session_id: req.context.session_id.clone(),
             op_index: None,
             ref_resolution: None,
-            would_refuse: Vec::new(),
         }
     }
 
@@ -106,7 +101,6 @@ impl AuditEvent {
             session_id: req.context.session_id.clone(),
             op_index: None,
             ref_resolution: None,
-            would_refuse: Vec::new(),
         }
     }
 }
