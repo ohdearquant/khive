@@ -57,7 +57,7 @@ pub async fn resolve_ingest_correlation(
     thread_uuid_proof: ThreadUuidProof,
 ) -> Result<Option<ResolvedInboundThread>, RuntimeError> {
     let ns = token.namespace().as_str();
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let resolved: Option<(String, String)> = if !corr.is_empty() {
         // Pass 1: match by $.external_id (RFC 822 Message-ID, standard In-Reply-To path).
         let mut pass1 = None;
