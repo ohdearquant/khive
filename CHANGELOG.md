@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Python client
+
+- **The Python client's socket timeout now bounds the whole request.** `SocketTransport` gave
+  each connect, send and read the full timeout, so a daemon that sent part of a reply inside
+  every window could hold a request open without limit. The timeout is now one deadline for
+  the round trip, and a request that passes it raises `TransportError` naming the timeout
+  (#7547).
+
 ## [0.27.0] - 2026-12-07
 
 ### Upgrade notes

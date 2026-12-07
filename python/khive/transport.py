@@ -29,6 +29,7 @@ import json
 import os
 import socket
 import struct
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Self
@@ -83,30 +84,47 @@ class SocketTransport(Transport):
         payload = json.dumps(frame).encode("utf-8")
         if len(payload) > MAX_FRAME_BYTES:
             raise FrameTooLarge(f"request frame is {len(payload)} bytes; cap is {MAX_FRAME_BYTES}")
+        # One deadline for the whole exchange. A socket timeout alone bounds each
+        # call separately, so a peer that sends a byte inside every window would
+        # hold the request open far past `timeout`.
+        deadline = time.monotonic() + timeout
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(timeout)
+                self._arm(sock, deadline)
                 sock.connect(str(self.path))
+                self._arm(sock, deadline)
                 sock.sendall(struct.pack(">I", len(payload)) + payload)
-                raw = self._read_frame(sock)
-        except (TimeoutError, OSError) as exc:
+                raw = self._read_frame(sock, deadline)
+        except TimeoutError as exc:
+            raise TransportError(f"khived at {self.path}: timed out after {timeout}s") from exc
+        except OSError as exc:
             raise TransportError(f"khived at {self.path}: {exc}") from exc
         try:
             return json.loads(raw.decode("utf-8"))
         except ValueError as exc:
             raise TransportError(f"undecodable response frame ({len(raw)} bytes)") from exc
 
-    def _read_frame(self, sock: socket.socket) -> bytes:
-        header = self._read_exact(sock, 4)
+    def _read_frame(self, sock: socket.socket, deadline: float | None = None) -> bytes:
+        header = self._read_exact(sock, 4, deadline)
         (length,) = struct.unpack(">I", header)
         if length > MAX_FRAME_BYTES:
             raise FrameTooLarge(f"response frame of {length} bytes exceeds {MAX_FRAME_BYTES}")
-        return self._read_exact(sock, length)
+        return self._read_exact(sock, length, deadline)
 
     @staticmethod
-    def _read_exact(sock: socket.socket, n: int) -> bytes:
+    def _arm(sock: socket.socket, deadline: float) -> None:
+        """Set the socket timeout to what is left of `deadline` (a `time.monotonic` value)."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        sock.settimeout(remaining)
+
+    @staticmethod
+    def _read_exact(sock: socket.socket, n: int, deadline: float | None = None) -> bytes:
         buf = bytearray()
         while len(buf) < n:
+            if deadline is not None:
+                SocketTransport._arm(sock, deadline)
             chunk = sock.recv(n - len(buf))
             if not chunk:
                 raise TransportError(f"connection closed after {len(buf)} of {n} bytes")
