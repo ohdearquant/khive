@@ -150,7 +150,9 @@ pub struct NamespaceToken {
     /// Read only through [`NamespaceToken::owns`]; it never widens visibility.
     owned: Vec<Namespace>,
     /// The host-chosen scope of the call that minted this token (ADR-007).
-    request_scope: Option<crate::pack::RequestScope>,
+    /// Shared, so a token, which search and dispatch futures hold across their
+    /// await points, grows by one pointer rather than by the scope's lists.
+    request_scope: Option<Arc<crate::pack::RequestScope>>,
     _sealed: private::Sealed,
 }
 
@@ -375,16 +377,16 @@ impl NamespaceToken {
     /// through `VerbRegistry::dispatch_as_with_scope` or dispatched from a token
     /// minted inside such a call (ADR-007). A call under a scope reads exactly
     /// [`crate::RequestScope::read`] and writes [`crate::RequestScope::write`] when it
-    /// names no namespace. A token reminted by [`Self::with_namespace`] carries none.
+    /// names no namespace. A token reminted by [`Self::with_namespace`] keeps it.
     pub fn request_scope(&self) -> Option<&crate::pack::RequestScope> {
-        self.request_scope.as_ref()
+        self.request_scope.as_deref()
     }
 
     pub(crate) fn with_request_scope(
         mut self,
         request_scope: Option<crate::pack::RequestScope>,
     ) -> Self {
-        self.request_scope = request_scope;
+        self.request_scope = request_scope.map(Arc::new);
         self
     }
 
@@ -413,10 +415,11 @@ impl NamespaceToken {
     /// scope's read set, and is refused as naming a namespace outside the set
     /// when it is not, so it never runs with a wider read set than the call.
     pub fn with_namespace(&self, ns: Namespace) -> Self {
-        Self::mint_authorized(ns, self.actor.clone())
+        let mut token = Self::mint_authorized(ns, self.actor.clone())
             .with_process_ref(self.process_ref.clone())
-            .with_owned_namespaces(self.owned.clone())
-            .with_request_scope(self.request_scope.clone())
+            .with_owned_namespaces(self.owned.clone());
+        token.request_scope = self.request_scope.clone();
+        token
     }
 }
 
