@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Preventive coverage: today's concrete BrainPack still shares the omitted defaults.
 use super::BrainPackRuntime;
 use khive_runtime::mounted_verb::MountedVerb;
