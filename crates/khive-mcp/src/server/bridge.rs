@@ -502,6 +502,19 @@ impl KhiveMcpServer {
         Ok(Some(plan))
     }
 
+    /// Build [`Self::request_with_cancellation`] inside this plain function and
+    /// box it.
+    ///
+    /// `request` hands this future by value to the read-scope wrappers, and an
+    /// unoptimized build reserves room for the whole future in the poll frame of
+    /// each wrapper it passes through. Boxed here, each of them holds a pointer.
+    pub(super) fn request_with_cancellation_boxed(
+        &self,
+        p: RequestParams,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, McpError>> + Send + '_>> {
+        Box::pin(self.request_with_cancellation(p))
+    }
+
     pub(super) async fn request_with_cancellation(
         &self,
         p: RequestParams,
