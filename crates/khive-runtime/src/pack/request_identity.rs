@@ -206,7 +206,7 @@ impl RequestIdentity {
                 .collect(),
             process_ref: token.process_ref().map(str::to_owned),
             request_id: None,
-            scope: token.request_scope().cloned().map(CallScope),
+            scope: token.request_scope().cloned().map(CallScope::new),
         }
     }
 
@@ -361,16 +361,16 @@ impl RequestScope {
 /// constructor and no serialized form: no daemon frame or other wire input can
 /// produce a scoped call.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallScope(RequestScope);
+pub struct CallScope(std::sync::Arc<RequestScope>);
 
 impl CallScope {
     pub(super) fn new(scope: RequestScope) -> Self {
-        Self(scope)
+        Self(std::sync::Arc::new(scope))
     }
 
     /// The scope carried.
     pub fn scope(&self) -> &RequestScope {
-        &self.0
+        self.0.as_ref()
     }
 }
 
