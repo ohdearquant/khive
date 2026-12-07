@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exhaustive `match` needs the arm. `ingest_verified_recipient` returns it, where it returned
   `InvalidInput`, for a handle minted by another runtime instance or one whose channel was
   registered again or unregistered since. The text and the wire projection are unchanged, and a
-  ticket naming another recipient still refuses as `InvalidInput`.
+  ticket naming another recipient still refuses as `InvalidInput` (#7533).
 
 ### Server, configuration and CLI
 
@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declares more than one `[[backends]]` entry carries channels and plain residents, and refuses
   configuration validators, send routes, the node send route and residents with recipient
   ingress before it opens a store. `ServeRegistrations::require_prebuilt_compatible` is public
-  for hosts that build their server before serving it.
+  for hosts that build their server before serving it (#7533).
 
 ## [0.27.0] - 2026-12-06
 
