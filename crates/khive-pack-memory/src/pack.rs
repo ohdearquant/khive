@@ -605,6 +605,27 @@ impl PackRuntime for MemoryPack {
         Ok(())
     }
 
+    /// `memory.remember` and `memory.apply_batch` write the caller's own namespace
+    /// rather than the dispatch token's; each handler finds its target through the
+    /// function answered with here.
+    fn write_namespace(
+        &self,
+        verb: &str,
+        params: &Value,
+        token: &NamespaceToken,
+    ) -> Option<khive_runtime::Namespace> {
+        match verb {
+            "memory.remember" => crate::handlers::remember_write_namespace(
+                token,
+                params.get("namespace").and_then(Value::as_str),
+            )
+            .ok()
+            .flatten(),
+            "memory.apply_batch" => crate::handlers::actor_namespace(token).ok(),
+            _ => None,
+        }
+    }
+
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn KindHook>> {
         match kind {
             "memory" => Some(Arc::new(crate::hook::MemoryHook)),

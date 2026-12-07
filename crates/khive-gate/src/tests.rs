@@ -85,6 +85,7 @@ fn caller_enrollment_gate_fingerprint_is_order_independent() {
 }
 
 include!("tests/actor_and_value_contract_tests.rs");
+include!("tests/scope_fields_tests.rs");
 
 // `Obligation::Custom` must carry arbitrary JSON. The struct-like variant shape
 // is mandatory here because an internally-tagged newtype variant cannot merge

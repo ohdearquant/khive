@@ -2023,7 +2023,8 @@ impl KhiveRuntime {
             ns.clone(),
             "authorize",
             serde_json::Value::Null,
-        );
+        )
+        .with_scope(Some(ns.clone()), vec![ns.clone()]);
         match self.config.gate.check(&req) {
             Ok(ref decision) if decision.is_allow() => {
                 if let khive_gate::GateDecision::Allow { ref obligations } = decision {
@@ -2078,12 +2079,14 @@ impl KhiveRuntime {
         extra_visible: Vec<Namespace>,
     ) -> RuntimeResult<NamespaceToken> {
         let actor = crate::actor_identity::resolve_actor(self.config.actor_id.as_deref());
+        // Primary: a write and a read; each extra namespace below: a read (ADR-007).
         let req = GateRequest::new(
             actor.clone(),
             primary.clone(),
             "authorize",
             serde_json::Value::Null,
-        );
+        )
+        .with_scope(Some(primary.clone()), vec![primary.clone()]);
         match self.config.gate.check(&req) {
             Ok(ref decision) if decision.is_allow() => {
                 if let khive_gate::GateDecision::Allow { ref obligations } = decision {
@@ -2107,7 +2110,8 @@ impl KhiveRuntime {
                         extra.clone(),
                         "authorize.visible",
                         serde_json::Value::Null,
-                    );
+                    )
+                    .with_scope(None, vec![extra.clone()]);
                     match self.config.gate.check(&extra_req) {
                         Ok(ref extra_decision) if extra_decision.is_allow() => {}
                         Ok(khive_gate::GateDecision::Deny { reason }) => {
