@@ -169,7 +169,10 @@ impl GitPack {
         {
             return Ok(json!({"source":"platform_login"}));
         }
-        if self.issue_opened_by_actor(receipt, n).await? {
+        if self
+            .issue_opened_by_actor(receipt, n, &caller.target.slug)
+            .await?
+        {
             return Ok(json!({"source":"issue_open_receipt"}));
         }
         let policy = checked_policy(registry, token, "git.issue_close.others")
@@ -185,7 +188,15 @@ impl GitPack {
         Ok(json!({"source":"policy", "policy":policy}))
     }
 
-    async fn issue_opened_by_actor(&self, receipt: &Receipt, n: u64) -> Result<bool, Failure> {
+    /// Whether this actor holds a committed `git.issue_open` receipt for issue `n` of this local
+    /// repository, recorded against `slug`, the platform repository this call resolves to. A
+    /// receipt recorded against another platform repository is no evidence.
+    async fn issue_opened_by_actor(
+        &self,
+        receipt: &Receipt,
+        n: u64,
+        slug: &str,
+    ) -> Result<bool, Failure> {
         let mut reader = self
             .runtime()
             .sql()
@@ -202,6 +213,7 @@ impl GitPack {
                     SqlValue::Integer(
                         i64::try_from(n).map_err(|_| Failure::invalid("number too large"))?,
                     ),
+                    SqlValue::Text(slug.to_string()),
                 ],
                 label: Some("git_issue_opener".into()),
             })

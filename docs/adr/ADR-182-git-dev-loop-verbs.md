@@ -2595,7 +2595,8 @@ issue: a pull request's number refuses `target_is_pull_request`, and an issue al
 refuses `issue_closed` with no PATCH. The caller must be the verified opener, or be allowed by the
 separate policy row `git.issue_close.others`; otherwise the call refuses `not_opener`. Evidence of
 the opener is the platform's author, or this actor's own successful `git.issue_open` receipt for
-the same repository and number when there is one. One PATCH sends `state: "closed"` and
+the same repository and number when there is one, recorded against the platform repository
+(`slug`) the close resolves to. One PATCH sends `state: "closed"` and
 `state_reason: "completed"`. The reply is `{repo, slug, number, state: "closed", state_reason:
 "completed", authority, receipt_id}`. `authority` is exactly one of `{source: "platform_login"}`,
 `{source: "issue_open_receipt"}` and `{source: "policy", policy: <the tool policy decision>}`.
@@ -2621,7 +2622,9 @@ rate-limit reporting stand.
      with pull requests, and Amendment 31's exact bound and peek controls hold.
 203. An issue target is accepted and a pull request target refused for both writes. The opener may
      close, another actor is refused, and the `others` policy row admits it. An issue already
-     closed is not written.
+     closed is not written. An `issue_open` receipt recorded against another platform repository
+     is no evidence of the opener, while the same actor's receipt recorded against this one is
+     (control).
 204. A comment's returned body equals the one sent, and its identity is verified. A mismatched or
      lost response leaves one change and an `unknown` receipt. Listing, the issue read and the pull
      request writes are unchanged.
