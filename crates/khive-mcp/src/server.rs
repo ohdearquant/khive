@@ -802,7 +802,7 @@ result (e.g. create then link with the new entity's id)."#)]
         scope_mcp_request_read_cancellation_with_timeout(
             cancellation,
             timeout,
-            self.request_with_cancellation(p),
+            self.request_with_cancellation_boxed(p),
         )
         .await
     }

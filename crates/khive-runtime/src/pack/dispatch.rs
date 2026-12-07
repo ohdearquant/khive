@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -764,7 +766,7 @@ impl VerbRegistry {
         scope: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
         let identity = RequestIdentity::from_token(scope);
-        self.dispatch_with_authority(verb, params, Some(identity), false, Some(scope))
+        self.dispatch_with_authority_boxed(verb, params, Some(identity), false, Some(scope))
             .await
             .map_err(DispatchError::into_source)
     }
@@ -777,8 +779,28 @@ impl VerbRegistry {
         params: Value,
         identity: Option<RequestIdentity>,
     ) -> Result<Value, DispatchError> {
-        self.dispatch_with_authority(verb, params, identity, false, None)
+        self.dispatch_with_authority_boxed(verb, params, identity, false, None)
             .await
+    }
+
+    /// Build the dispatch future inside this plain function and box it.
+    ///
+    /// An unoptimized build reserves room in an async function's poll frame for
+    /// every future that function constructs, and a future that holds another
+    /// inline is at least as large as the one it holds. The dispatch future is
+    /// large, so constructed inline in each `dispatch_*` entry point it was
+    /// copied into every frame between the request layer and the pack handler.
+    /// Built here, it is constructed in a frame that returns before the first
+    /// poll, and every caller holds one pointer.
+    fn dispatch_with_authority_boxed<'a>(
+        &'a self,
+        verb: &'a str,
+        params: Value,
+        identity: Option<RequestIdentity>,
+        actor_verified: bool,
+        scope: Option<&'a NamespaceToken>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, DispatchError>> + Send + 'a>> {
+        Box::pin(self.dispatch_with_authority(verb, params, identity, actor_verified, scope))
     }
 
     async fn dispatch_with_authority(
@@ -1565,7 +1587,7 @@ impl VerbRegistry {
             process_ref: crate::config::process_ref_from_env(),
             request_id: None,
         };
-        self.dispatch_with_authority(verb, params, Some(identity), true, None)
+        self.dispatch_with_authority_boxed(verb, params, Some(identity), true, None)
             .await
             .map_err(DispatchError::into_source)
     }
