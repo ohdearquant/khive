@@ -797,6 +797,12 @@ pub enum RuntimeError {
     #[error("invalid input: {0}")]
     UnknownVerb(String),
 
+    /// A recipient ingress handle that can never commit again: minted by
+    /// another runtime instance, or for a channel registered again or
+    /// unregistered since. Its text is the invalid-input refusal it replaces.
+    #[error("invalid input: {0}")]
+    StaleRecipientIngress(crate::comm_recipient::StaleIngressHandle),
+
     #[error("unconfigured: {0} is not set")]
     Unconfigured(String),
 
@@ -1349,6 +1355,7 @@ impl RuntimeError {
             Self::NotFound(_) => "NotFound",
             Self::InvalidInput(_) => "InvalidInput",
             Self::UnknownVerb(_) => "UnknownVerb",
+            Self::StaleRecipientIngress(_) => "StaleRecipientIngress",
             Self::Unconfigured(_) => "Unconfigured",
             Self::UnknownModel(_) => "UnknownModel",
             Self::Embedding(_) => "Embedding",

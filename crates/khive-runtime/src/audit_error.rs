@@ -88,6 +88,7 @@ impl RuntimeError {
             | Self::NamespaceMismatch { .. }
             | Self::RemoteCacheMissing { .. } => C::NotFoundOrNotAddressed,
             Self::InvalidInput(_)
+            | Self::StaleRecipientIngress(_)
             | Self::UnknownVerb(_)
             | Self::UnknownModel(_)
             | Self::Ambiguous(_)

@@ -449,6 +449,7 @@ fn runtime_error_value_inner(error: RuntimeError, disposition: DomainDisposition
         | RuntimeError::Query(_)
         | RuntimeError::InvalidInput(_)
         | RuntimeError::UnknownVerb(_)
+        | RuntimeError::StaleRecipientIngress(_)
         | RuntimeError::Unconfigured(_)
         | RuntimeError::UnknownModel(_)
         | RuntimeError::Embedding(_)

@@ -23,6 +23,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one as `via_repeats`. An operation type may declare `approvers`, which must give at least one
   role for every requirement, every performing slot and the outcome (`approver_part_unknown`,
   `approver_part_missing`). A definition that names neither keeps its stored digest (#7351).
+- **Rust crates:** `RuntimeError` gains `StaleRecipientIngress(StaleIngressHandle)`, so an
+  exhaustive `match` needs the arm. `ingest_verified_recipient` returns it, where it returned
+  `InvalidInput`, for a handle minted by another runtime instance or one whose channel was
+  registered again or unregistered since. The text and the wire projection are unchanged, and a
+  ticket naming another recipient still refuses as `InvalidInput` (#7533).
+
+### Server, configuration and CLI
+
+- **An embedding binary can hand registrations to `kkernel mcp`.**
+  `kkernel::cli::cli_main_with_registrations` is `cli_main` with the given `ServeRegistrations`
+  passed to `run_with_registrations`; `cli_main` is that call with none. A configuration that
+  declares more than one `[[backends]]` entry carries channels and plain residents, and refuses
+  configuration validators, send routes, the node send route and residents with recipient
+  ingress before it opens a store. `ServeRegistrations::require_prebuilt_compatible` is public
+  for hosts that build their server before serving it (#7533).
 
 ## [0.27.0] - 2026-12-06
 
