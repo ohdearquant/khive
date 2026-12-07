@@ -16,7 +16,6 @@ khive-pack-charter
 khive-pack-exec
 khive-pack-moodboard
 khive-pack-operation
-khive-pack-projects
 khive-pack-telemetry
 khive-pack-tool
 khive-pack-web
