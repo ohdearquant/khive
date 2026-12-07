@@ -314,6 +314,16 @@ impl VerbRegistry {
             Some(_) => return Err(RuntimeError::InvalidInput("invalid namespace".into())),
             None => token.gate_namespace().clone(),
         };
+        // A constituent of a call under a request scope names a namespace of the
+        // scope's read set, as a direct call does (ADR-007).
+        if let Some(request_scope) = token.request_scope() {
+            if !request_scope.read().contains(&namespace) {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "namespace {:?} is not in this call's read set",
+                    namespace.as_str()
+                )));
+            }
+        }
         // The constituent runs on the token returned below, which writes and reads
         // `namespace` alone.
         let request =

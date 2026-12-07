@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `VerbRegistry::dispatch_as_with_scope(verb, params, verified_actor, scope)` dispatches as
   `dispatch_as` does and reads exactly the namespaces of a `RequestScope`, with no `local` and no
   actor namespace added. A call that names no namespace writes the scope's write namespace, and a
-  call that names one outside the set is refused before the gate. Nested dispatch from a
+  call that names one outside the set is refused before the gate, and a change set with an
+  operation naming one is refused whole. Nested dispatch from a
   handler's token keeps the scope. Reach by id is unchanged.
 - **A visible namespace that does not parse refuses the call.** An entry of
   `RequestIdentity.visible_namespaces` that is not a valid namespace was dropped with a warning,

@@ -588,7 +588,9 @@ project costs one warm registry per project.
 
 4. **A named namespace must be in the set.** A call under a scope that names `namespace` reads and
    writes that namespace (Rule 3) only when it is a member of `scope.read`. Otherwise it is refused
-   before the gate check as invalid input naming the namespace, and nothing is read or written. A
+   before the gate check as invalid input naming the namespace, and nothing is read or written. An
+   operation of a canonical change set names its namespace the same way and is held to the same
+   rule: one outside `scope.read` refuses the whole change set, and none of its operations is applied. A
    declared verb (the qualification on a verb that writes the named namespace and reads the
    default read set) reads the named namespace and `scope.read`.
 
@@ -599,9 +601,11 @@ project costs one warm registry per project.
    namespace or else `scope.write`, and is a member of `scope.read` either way. Without this copy a
    nested `dispatch_with_identity` would re-add `local` and the actor's namespace and write
    `local`. The scope is set only by `dispatch_as_with_scope` and copied by `from_token`;
-   `NamespaceToken::with_namespace` keeps it when the new namespace is a member of `scope.read`
-   (`memory.recall` re-mints its token for a named namespace before its nested `brain.profile` and
-   `brain.record_serve`) and drops it otherwise. It is
+   `NamespaceToken::with_namespace` keeps it whatever the new namespace. A nested dispatch from a
+   token re-minted inside `scope.read` runs under the scope (`memory.recall` re-mints its token
+   for a named namespace before its nested `brain.profile` and `brain.record_serve`); one from a
+   token re-minted outside it, as a by-id act does for a record's own namespace, has that
+   namespace as its own and is refused under point 4, so it never reads a wider set. It is
    never read from a daemon frame or from any other wire form: the daemon builds each call's
    identity from its frame with no scope (`daemon/connection.rs` lines 419-428), so a frame cannot
    produce a scoped call. The nested sites at the base, and what each does under a scope whose set

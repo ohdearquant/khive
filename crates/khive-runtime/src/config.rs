@@ -408,19 +408,15 @@ impl NamespaceToken {
     /// The owned-namespace declaration describes the caller, not the target
     /// namespace, so it is kept on the new token.
     ///
-    /// A request scope (ADR-007) is kept when `ns` is a member of its read set,
-    /// so a nested dispatch made from the new token still runs under the call's
-    /// scope; a token minted for a namespace outside the set carries none.
+    /// A request scope (ADR-007) is kept whatever `ns` is. A nested dispatch
+    /// made from the new token runs under the call's scope when `ns` is in the
+    /// scope's read set, and is refused as naming a namespace outside the set
+    /// when it is not, so it never runs with a wider read set than the call.
     pub fn with_namespace(&self, ns: Namespace) -> Self {
-        let request_scope = self
-            .request_scope
-            .as_ref()
-            .filter(|scope| scope.read().contains(&ns))
-            .cloned();
         Self::mint_authorized(ns, self.actor.clone())
             .with_process_ref(self.process_ref.clone())
             .with_owned_namespaces(self.owned.clone())
-            .with_request_scope(request_scope)
+            .with_request_scope(self.request_scope.clone())
     }
 }
 

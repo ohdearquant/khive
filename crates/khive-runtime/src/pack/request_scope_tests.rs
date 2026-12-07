@@ -94,7 +94,12 @@ impl PackRuntime for ProbePack {
             // As `memory.recall` does for a named namespace: re-mint the token for its own
             // namespace, then dispatch from the re-minted token.
             REMINTED => {
-                let reminted = token.with_namespace(token.namespace().clone());
+                let namespace = match params.get("remint").and_then(Value::as_str) {
+                    Some(name) => Namespace::parse(name)
+                        .map_err(|error| RuntimeError::InvalidInput(error.to_string()))?,
+                    None => token.namespace().clone(),
+                };
+                let reminted = token.with_namespace(namespace);
                 registry
                     .dispatch_with_identity(
                         PROBE,
@@ -433,6 +438,27 @@ async fn a_nested_call_from_a_reminted_token_keeps_the_scope() {
         assert_eq!(read, [SIBLING, PROJECT], "{verb}");
     }
 
+    // A token reminted for a namespace outside the set keeps the scope too, so the nested
+    // call made from it is refused naming that namespace instead of running unscoped.
+    let message = invalid_input(
+        registry
+            .dispatch_as_with_scope(
+                REMINTED,
+                json!({"remint": OUTSIDE}),
+                actor(),
+                project_scope(),
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert!(message.contains(OUTSIDE), "{message}");
+    let seen = gate.take();
+    assert_eq!(
+        seen.len(),
+        1,
+        "only the outer call reached the Gate: {seen:?}"
+    );
+
     // Control: with no scope the same nested call reads the default set.
     let unscoped = registry
         .dispatch_as(REMINTED, json!({}), actor())
@@ -484,9 +510,10 @@ fn only_the_scoped_entry_and_from_token_carry_a_scope() {
         Some(&project_scope()),
         "a token reminted for a namespace in the set keeps the scope"
     );
-    assert!(
-        scoped.with_namespace(ns(OUTSIDE)).request_scope().is_none(),
-        "a token reminted for a namespace outside the set carries no scope"
+    assert_eq!(
+        scoped.with_namespace(ns(OUTSIDE)).request_scope(),
+        Some(&project_scope()),
+        "a token reminted for a namespace outside the set keeps the scope"
     );
     let unscoped = NamespaceToken::mint_with_visibility(
         ns(PROJECT),

@@ -225,8 +225,11 @@ read only its own project's namespaces. It dispatches as `dispatch_as` does, wit
   `scope.read()` is refused as invalid input before the Gate is asked.
 - `scope.owned()` replaces the registry's `owned_namespaces` for the call.
 - A nested dispatch made with `RequestIdentity::from_token` keeps the scope, also from a token
-  re-minted with `NamespaceToken::with_namespace` for a namespace in `scope.read()`; a token
-  re-minted for a namespace outside the set carries no scope.
+  re-minted with `NamespaceToken::with_namespace` for a namespace in `scope.read()`. A token
+  re-minted for a namespace outside the set keeps the scope too, so a nested dispatch from it is
+  refused as naming a namespace outside the set.
+- An operation of a canonical change set that names a namespace outside `scope.read()` refuses
+  the whole change set, and none of its operations is applied.
 - The Gate request carries `scope.read()` as its read set and the namespace the call writes as
   its write namespace.
 
