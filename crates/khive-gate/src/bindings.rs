@@ -2,7 +2,8 @@
 //!
 //! A binding names one namespace and two lists of actor ids. In `observe` mode a
 //! request a binding would refuse is admitted, and what it would have been refused
-//! for is handed to the dispatcher to record on the request's audit row.
+//! for is handed to the dispatcher to record on the request's audit row. In
+//! `enforce` mode the gate refuses that request whole as `namespace_not_bound`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -14,11 +15,12 @@ use thiserror::Error;
 use crate::{classify_operation, ActorRef, GateRequest, OperationAccess};
 
 /// How bindings apply. `observe` admits every request and records the ones a
-/// binding would refuse.
+/// binding would refuse; `enforce` refuses them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NamespaceBindingMode {
     Observe,
+    Enforce,
 }
 
 impl NamespaceBindingMode {
@@ -26,6 +28,7 @@ impl NamespaceBindingMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Observe => "observe",
+            Self::Enforce => "enforce",
         }
     }
 }
@@ -45,6 +48,16 @@ pub struct NamespaceBinding {
 pub enum BindingAccess {
     Read,
     Write,
+}
+
+impl BindingAccess {
+    /// The access as one word: `read` or `write`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
 }
 
 /// A read or write of a bound namespace by an actor outside the matching list.
@@ -190,6 +203,26 @@ impl NamespaceBindings {
             }
         }
         out
+    }
+
+    /// The reason `enforce` refuses `req`: `namespace_not_bound`, naming the
+    /// actor and each bound namespace it reads or writes outside the matching
+    /// list, with the access. `None` in `observe` mode, and when no binding
+    /// refuses the request.
+    pub fn refusal(&self, req: &GateRequest) -> Option<String> {
+        if self.mode != NamespaceBindingMode::Enforce {
+            return None;
+        }
+        let refused = self.would_refuse(req);
+        let actor = &refused.first()?.actor;
+        let accesses: Vec<String> = refused
+            .iter()
+            .map(|entry| format!("{} {:?}", entry.access.as_str(), entry.namespace))
+            .collect();
+        Some(format!(
+            "namespace_not_bound: {actor} may not {}",
+            accesses.join(", ")
+        ))
     }
 
     /// The records of bound namespaces in an admitted call's result that the

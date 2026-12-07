@@ -2572,6 +2572,10 @@ impl KhiveConfig {
                     reason: error.to_string(),
                 })?;
             gate.validate_namespace_bindings()?;
+            gate.validate_enforced_default_read_set(
+                self.actor.id.as_deref(),
+                self.actor.visible_namespaces.as_deref().unwrap_or_default(),
+            )?;
             for id in &gate.granted_actors {
                 if id.is_empty() {
                     return Err(ConfigError::InvalidGrantedActorId {

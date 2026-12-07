@@ -53,4 +53,43 @@ impl GateSectionConfig {
         }
         Ok(())
     }
+
+    /// Under `enforce`, refuse a configuration whose default read set (the
+    /// actor's own id and `[actor] visible_namespaces`) holds a bound namespace
+    /// whose `read` list leaves the actor out, naming the actor, the namespace
+    /// and the access. Under `observe` the boot disclosure reports the same
+    /// reads and the daemon starts.
+    pub(super) fn validate_enforced_default_read_set(
+        &self,
+        actor_id: Option<&str>,
+        visible_namespaces: &[String],
+    ) -> Result<(), ConfigError> {
+        let Ok(Some(table)) = self.namespace_binding_table() else {
+            return Ok(());
+        };
+        if table.mode() != khive_gate::NamespaceBindingMode::Enforce {
+            return Ok(());
+        }
+        let refusals: Vec<String> = table
+            .default_read_set_refusals(actor_id, visible_namespaces)
+            .into_iter()
+            .map(|refusal| {
+                format!(
+                    "{} may not {} {:?}",
+                    refusal.actor,
+                    refusal.access.as_str(),
+                    refusal.namespace
+                )
+            })
+            .collect();
+        if refusals.is_empty() {
+            return Ok(());
+        }
+        Err(ConfigError::InvalidNamespaceBindings {
+            reason: format!(
+                "namespace_not_bound: the configured default read set reaches a bound namespace: {}",
+                refusals.join("; ")
+            ),
+        })
+    }
 }

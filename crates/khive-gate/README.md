@@ -101,7 +101,7 @@ this setting does not authenticate a label or prevent a same-UID operator from
 changing configuration or identity. `help=true` retains its existing pure
 introspection path before the operation gate.
 
-## Namespace bindings (observe mode)
+## Namespace bindings
 
 The same table can bind a namespace to the exact actors that may read it and
 write it (ADR-007):
@@ -121,7 +121,8 @@ Each row names one namespace exactly and two independent lists of actor ids.
 Both lists are required and any other key is refused. A row may not name
 `local`, two rows may not name one namespace, and every namespace and actor id
 must parse as a namespace. Rows without `namespace_binding_mode`, or the mode
-without rows, fail configuration load. `observe` is the only accepted mode.
+without rows, fail configuration load. The mode is `observe` or `enforce`; any
+other value fails configuration load.
 
 In `observe` mode a binding refuses nothing. For each request the gate allows,
 every bound namespace of the request's read set is a read, and its write
@@ -132,11 +133,23 @@ returned or written by id that the request did not name are recorded as
 `would_refuse_by_id` ([audit events](docs/api/audit-events.md)). The anonymous
 caller is in no list. Bindings do not enroll an actor.
 
+In `enforce` mode the same reads and writes are refused. The call is denied
+before its handler runs, the audit row records the denial, and the reason is
+`namespace_not_bound: <actor> may not read "N"`, or `write`, listing every
+refused access. A refused read is never answered by dropping `N` from the read
+set. A call that reads the caller's whole default read set (`memory.recall` with
+`include_source_id`, `knowledge.lint`) is checked against that set. Each member
+of a `brain.auto_feedback` batch is checked with the call's read set and write
+namespace, and a refused member is named by its index (`items[0]: ...`). A read or write that names a record by id and no namespace is not
+checked by a binding, in either mode. If an enforced table reaches the gate
+unbuilt, every check fails closed as an unavailable gate.
+
 Omitting both keys preserves the gate's behavior and its fingerprint. A table
 changes the fingerprint, which then covers the mode and every row. At startup
 the MCP server logs one warning for each bound namespace that the configured
 `[actor] id` and `visible_namespaces` reach without that id in the row's `read`
-list, and starts.
+list, and starts. Under `enforce`, configuration load refuses that configuration
+instead, naming the actor and the namespace.
 
 ## Runtime placement
 

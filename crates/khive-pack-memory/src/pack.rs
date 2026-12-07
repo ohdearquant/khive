@@ -626,6 +626,14 @@ impl PackRuntime for MemoryPack {
         }
     }
 
+    /// `memory.recall` with `include_source_id` names a hit's source when the
+    /// source is stored anywhere in the caller's whole read set, the default
+    /// read set beside a named namespace included, so that is the set it reads.
+    fn reads_default_read_set(&self, verb: &str, params: &Value) -> bool {
+        verb == "memory.recall"
+            && params.get("include_source_id").and_then(Value::as_bool) == Some(true)
+    }
+
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn KindHook>> {
         match kind {
             "memory" => Some(Arc::new(crate::hook::MemoryHook)),

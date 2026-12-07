@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
+  read of a bound namespace by an actor outside its `read` list, or a write by an actor outside
+  its `write` list, is refused as `namespace_not_bound: <actor> may not read "N"`. Configuration
+  load refuses an enforced table that the configured `[actor] id` and `visible_namespaces` reach
+  outside its `read` list. `memory.recall` with `include_source_id` and `knowledge.lint` are
+  checked against the caller's whole default read set. Reads and writes by id are not covered.
+  Rust crates: `NamespaceBindingMode` gains `Enforce`, so an exhaustive `match` needs the arm;
+  `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
+
 ## [0.27.0] - 2026-12-07
 
 ### Upgrade notes

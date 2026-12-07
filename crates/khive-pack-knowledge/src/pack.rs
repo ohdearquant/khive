@@ -255,6 +255,13 @@ async fn run_knowledge_embedder_warm(
 impl PackRuntime for KnowledgePack {
     khive_runtime::pack_runtime_metadata!();
 
+    /// `knowledge.lint` resolves each edge endpoint it captured and reports one
+    /// stored in the caller's default read set apart from one it cannot read, so
+    /// that set is part of what it reads when a namespace is named.
+    fn reads_default_read_set(&self, verb: &str, _params: &Value) -> bool {
+        verb == "knowledge.lint"
+    }
+
     async fn warm(&self) {
         // Vamana warm may register a missing ANN consumer or publish a rebuilt
         // checkpoint. A snapshot runtime keeps only the pure embedder warm

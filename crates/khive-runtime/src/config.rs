@@ -1407,20 +1407,33 @@ pub fn runtime_config_from_khive_config(
         .gate
         .as_ref()
         .map(|gate| {
-            let bindings = gate.namespace_binding_table().unwrap_or_else(|error| {
-                // Config load refuses this table; a config changed after load
-                // serves without bindings and says so.
-                tracing::error!(%error, "[gate].namespace_bindings ignored");
-                None
-            });
-            Arc::new(
-                khive_gate::CallerEnrollmentGate::with_write_denials(
-                    gate.granted_actors.clone(),
-                    gate.grant_unattributed,
-                    gate.deny_writes_for.clone(),
-                )
-                .with_namespace_bindings(bindings),
-            ) as GateRef
+            let enrollment = khive_gate::CallerEnrollmentGate::with_write_denials(
+                gate.granted_actors.clone(),
+                gate.grant_unattributed,
+                gate.deny_writes_for.clone(),
+            );
+            // Config load refuses a table that cannot be built; a config that
+            // reaches this point without that check says so here. Under
+            // `enforce` the gate then refuses every call rather than serve with
+            // no binding; under `observe` it serves without bindings.
+            let enrollment = match gate.namespace_binding_table() {
+                Ok(bindings) => enrollment.with_namespace_bindings(bindings),
+                Err(error)
+                    if gate.namespace_binding_mode
+                        == Some(khive_gate::NamespaceBindingMode::Enforce) =>
+                {
+                    tracing::error!(
+                        %error,
+                        "[gate].namespace_bindings cannot be served under enforce; every call is refused"
+                    );
+                    enrollment.with_unservable_namespace_bindings()
+                }
+                Err(error) => {
+                    tracing::error!(%error, "[gate].namespace_bindings ignored");
+                    enrollment
+                }
+            };
+            Arc::new(enrollment) as GateRef
         })
         .unwrap_or_else(|| base.gate.clone());
     let gate = crate::mailbox_view::configured_mailbox_gate(&khive_cfg.actor, gate);
