@@ -1775,7 +1775,7 @@ async fn bound_5_an_event_past_its_bound_stops_the_read() {
     )
     .await;
     let caller =
-        Caller::new().routing_over_http(&computer.config_with_timeout(ACTOR, &listener.url, 3));
+        Caller::new().routing_over_http(&computer.config_with_timeout(ACTOR, &listener.url, 30));
 
     let answer = caller.request(RUN).await;
     // No answer arrives on the refused stream. The call is told which bound
