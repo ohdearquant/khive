@@ -104,7 +104,11 @@ async fn scope_note_search_hits(
     let hydration_phase = khive_storage::request_context::enter_search_phase(
         khive_storage::request_context::SearchPhase::MailboxScopeHydration,
     );
-    let notes = runtime.notes(token)?.get_notes_batch(&ids).await?;
+    let notes = runtime
+        .notes_async(token)
+        .await?
+        .get_notes_batch(&ids)
+        .await?;
     drop(hydration_phase);
     let _authorization_phase = khive_storage::request_context::enter_search_phase(
         khive_storage::request_context::SearchPhase::MailboxAuthorization,

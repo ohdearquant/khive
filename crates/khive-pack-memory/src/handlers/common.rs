@@ -1936,7 +1936,7 @@ impl MemoryPack {
             ids
         };
 
-        let note_store = self.runtime.notes(token)?;
+        let note_store = self.runtime.notes_async(token).await?;
         let batch = note_store.get_notes_batch(&candidate_ids).await?;
         khive_storage::ensure_request_read_active("memory.recall")?;
         let mut memory_ids = HashSet::new();

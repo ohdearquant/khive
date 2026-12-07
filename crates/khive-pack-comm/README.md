@@ -4,6 +4,11 @@ The communication pack for khive — inter-agent messaging over a dedicated
 `message` note kind, with dual-write, actor-addressed delivery, sender-side
 delivery confirmation, and channel polling observability.
 
+Health, topic, reply, delivery-confirmation, keyed-replay, inbound-processing,
+withheld-body and heartbeat helpers await cold note-store initialization before
+reading. Legacy sequence repair runs off the async worker while preserving the
+caller's namespace and the existing note-store policy checks.
+
 ## Verbs
 
 | Verb                    | What it does                                                                                                                                                  |

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use khive_db::StorageBackend;
 pub use khive_db::WalCeilingSource;
-use khive_gate::{ActorRef, AllowAllGate, GateRef};
+use khive_gate::{ActorRef, AllowAllGate, GateRef, GateRequest};
 use khive_types::Namespace;
 use lattice_embed::{EmbeddingModel, ModelConfig};
 
@@ -269,6 +269,26 @@ impl NamespaceToken {
     /// The GTD context reference also resolves within this set (ADR-019 Amendment 12).
     pub fn default_visible_namespaces(&self) -> &[Namespace] {
         &self.default_visible
+    }
+
+    /// The caller's whole read set: [`Self::visible_namespaces`], then each
+    /// namespace of [`Self::default_visible_namespaces`] not already in it. On an
+    /// explicit-namespace call this is wider than the set the token reads, which
+    /// is what the Gate request's `read_set` holds.
+    pub fn caller_read_set(&self) -> Vec<Namespace> {
+        let mut set = self.visible.clone();
+        for namespace in &self.default_visible {
+            if !set.contains(namespace) {
+                set.push(namespace.clone());
+            }
+        }
+        set
+    }
+
+    /// `request` with this token's scope attached: it writes the token's
+    /// namespace and reads its visible set (ADR-007).
+    pub(crate) fn scope_gate_request(&self, request: GateRequest) -> GateRequest {
+        request.with_scope(Some(self.namespace.clone()), self.visible.clone())
     }
 
     pub(crate) fn with_default_visible(mut self, default_visible: Vec<Namespace>) -> Self {

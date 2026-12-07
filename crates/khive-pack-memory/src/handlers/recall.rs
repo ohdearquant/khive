@@ -379,16 +379,9 @@ impl MemoryPack {
         // default read set dispatch keeps beside an explicit `namespace`. A
         // hit's `source_id` names a record only when it is stored in this set,
         // so narrowing the request to one namespace does not hide a source the
-        // caller can read.
-        let read_set: Vec<Namespace> = {
-            let mut set = token.visible_namespaces().to_vec();
-            for ns in token.default_visible_namespaces() {
-                if !set.contains(ns) {
-                    set.push(ns.clone());
-                }
-            }
-            set
-        };
+        // caller can read. Taken before the `with_namespace` re-mint below, which
+        // drops the default read set.
+        let read_set: Vec<Namespace> = token.caller_read_set();
 
         // Registry dispatch already supplies an exact token for an explicit
         // namespace. Direct callers must present a token authorized for the

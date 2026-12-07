@@ -193,12 +193,12 @@ impl VerbRegistry {
         if let Some(namespace) = token.gate_explicit_namespace() {
             effective_args["namespace"] = Value::String(namespace.to_owned());
         }
-        let gate_req = GateRequest::new(
+        let gate_req = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.gate_namespace().clone(),
             verb,
             effective_args,
-        );
+        ));
         self.authorize_secondary_kg_operation(token, gate_req, Some(effective_id))
             .await
     }
@@ -218,12 +218,12 @@ impl VerbRegistry {
         if let Some(namespace) = token.gate_explicit_namespace() {
             object.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
         }
-        let request = GateRequest::new(
+        let request = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.gate_namespace().clone(),
             verb,
             args,
-        );
+        ));
         match khive_gate::check_with_mailbox_policy(self.gate.as_ref(), &request) {
             Ok(GateDecision::Allow { .. }) => Ok(()),
             Ok(decision @ GateDecision::Deny { .. }) => {
@@ -277,12 +277,12 @@ impl VerbRegistry {
         if let Some(namespace) = token.gate_explicit_namespace() {
             args["namespace"] = Value::String(namespace.to_owned());
         }
-        let request = GateRequest::new(
+        let request = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.gate_namespace().clone(),
             verb,
             args,
-        );
+        ));
         self.authorize_secondary_kg_operation(token, request, None)
             .await
     }
@@ -313,8 +313,11 @@ impl VerbRegistry {
             Some(_) => return Err(RuntimeError::InvalidInput("invalid namespace".into())),
             None => token.gate_namespace().clone(),
         };
+        // The constituent runs on the token returned below, which writes and reads
+        // `namespace` alone.
         let request =
-            GateRequest::new(token.actor().clone(), namespace.clone(), verb, args.clone());
+            GateRequest::new(token.actor().clone(), namespace.clone(), verb, args.clone())
+                .with_scope(Some(namespace.clone()), vec![namespace.clone()]);
         self.authorize_secondary_kg_operation(token, request, Some(target_id))
             .await?;
         Ok(token

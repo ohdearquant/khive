@@ -787,3 +787,5 @@ include!("integration_tests/final_mmr_score_floor_tests.rs");
 include!("integration_tests/hidden_incoming_edges_tests.rs");
 
 include!("integration_tests/supersede_target_namespace_tests.rs");
+
+include!("integration_tests/gate_write_namespace_tests.rs");
