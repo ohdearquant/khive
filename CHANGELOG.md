@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Rust crates: `NamespaceBindingMode` gains `Enforce`, so an exhaustive `match` needs the arm;
   `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
 
+### Comm, schedule and tasks
+
+- **Due acknowledgements can be read per recipient.**
+  `RecipientTransportStore::list_due_acknowledgements_for_recipient` and
+  `KhiveRuntime::due_acknowledgements_for_recipient` return only the due entries whose binding
+  names the given `recipient_agent_id`, oldest first, with the same 1,000-entry page bound. A
+  store-wide read could fill every page with other recipients' older pending entries, so a
+  recipient's own acknowledgements were never reached. Migration V73 adds the index the new read
+  uses (#7543).
+
 ## [0.27.0] - 2026-12-07
 
 ### Upgrade notes

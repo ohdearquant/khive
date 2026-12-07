@@ -189,6 +189,24 @@ impl KhiveRuntime {
             .collect())
     }
 
+    /// Read the due acknowledgements of one recipient agent, oldest first.
+    /// Entries whose binding names another `recipient_agent_id` are not read,
+    /// so they cannot fill the page ahead of this recipient's entries.
+    pub async fn due_acknowledgements_for_recipient(
+        &self,
+        recipient_agent_id: &str,
+        now: i64,
+        limit: usize,
+    ) -> RuntimeResult<Vec<DueAcknowledgementEntry>> {
+        let store = RecipientTransportStore::new(self.backend().pool_arc());
+        Ok(store
+            .list_due_acknowledgements_for_recipient(recipient_agent_id, now, limit)
+            .await?
+            .into_iter()
+            .map(|journal| DueAcknowledgementEntry { journal })
+            .collect())
+    }
+
     /// Finish a pending journal entry. Returns false for an absent or terminal
     /// attempt, including an entry already finished by an earlier call.
     pub async fn finish_acknowledgement(&self, delivery_attempt_id: Uuid) -> RuntimeResult<bool> {

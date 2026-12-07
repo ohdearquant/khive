@@ -1,0 +1,1 @@
+SELECT delivery_attempt_id,binding,disposition,attempt_count,not_before,created_at,updated_at FROM comm_ack_work WHERE state='pending' AND json_extract(binding, '$.recipient_agent_id')=?1 AND (not_before IS NULL OR not_before<=?2) ORDER BY created_at,delivery_attempt_id LIMIT ?3
