@@ -6317,6 +6317,100 @@ async fn forward_or_spawn_blocks_on_boot_quiescence_before_local_fallback() {
     std::env::remove_var("KHIVE_LOCK");
 }
 
+// #7546: the boot fence above waits for the boot/recovery lock, and that wait
+// is bounded by the request's deadline. The same setup as the previous test,
+// except the holder keeps the lock well past a request deadline that falls
+// after the five-second readiness window: the call must end near that
+// deadline with the not-committed `daemon_slow` refusal, long before the
+// holder releases. `Some(Err)` is also the no-local-dispatch oracle: `None`
+// would let the caller dispatch locally. Reverting to the unbounded `flock`
+// makes the call wait out the whole hold and fails the elapsed assertion.
+#[tokio::test]
+#[serial]
+async fn forward_or_spawn_boot_fence_wait_ends_at_the_request_deadline() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+
+    clear_daemon_env();
+    reset_counters();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("khived.sock");
+    let pid_file = dir.path().join("khived.pid");
+    let lock_file = dir.path().join("khived.recovery.lock");
+
+    std::env::set_var("KHIVE_SOCKET", &sock);
+    std::env::set_var("KHIVE_PID", &pid_file);
+    std::env::set_var("KHIVE_LOCK", &lock_file);
+    std::env::remove_var("KHIVE_NO_DAEMON");
+
+    let config_id = "packs=[kg];db=:memory:;embed=none;extra=[];backend=main";
+
+    const GUARD_HOLD: std::time::Duration = std::time::Duration::from_secs(15);
+    const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+    let boot_thread = std::thread::spawn(|| {
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while SPAWN_COUNT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "kill_and_respawn never reached spawn_daemon() within 5s; \
+                     the boot-holder thread has nothing to queue behind"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let guard = khive_runtime::daemon::acquire_daemon_boot_guard()
+            .expect("test boot holder must acquire the recovery lock");
+        std::thread::sleep(GUARD_HOLD);
+        drop(guard);
+    });
+
+    let frame = DaemonRequestFrame {
+        ops: "stats()".to_string(),
+        namespace: "test".to_string(),
+        config_id: config_id.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        from_wire: false,
+        ..Default::default()
+    };
+
+    let started = std::time::Instant::now();
+    let result =
+        khive_storage::scope_request_read_deadline(REQUEST_DEADLINE, forward_or_spawn(&frame))
+            .await;
+    let elapsed = started.elapsed();
+
+    boot_thread
+        .join()
+        .expect("boot-holder thread must not panic");
+
+    match &result {
+        Some(Err(error)) => {
+            assert!(
+                error.message.contains("boot/recovery lock was still held"),
+                "the bounded boot-fence wait must name the held lock: {}",
+                error.message
+            );
+            let data = error.data.as_ref().expect("boot fence error data");
+            assert_eq!(data["reason"], "daemon_slow", "{data}");
+            assert_eq!(data["phase"], "before_dispatch", "{data}");
+            assert_eq!(data["domain_disposition"], "not_committed", "{data}");
+        }
+        other => panic!(
+            "a boot lock held past the request deadline must end in a \
+                 not-committed refusal, never a local fallback, got {other:?}"
+        ),
+    }
+    assert!(
+        elapsed < GUARD_HOLD - std::time::Duration::from_secs(4),
+        "the boot fence must stop waiting at the {REQUEST_DEADLINE:?} request deadline, \
+             not when the {GUARD_HOLD:?} hold ends; returned after {elapsed:?}"
+    );
+
+    reset_counters();
+    clear_daemon_env();
+    std::env::remove_var("KHIVE_LOCK");
+}
+
 // ── daemon stderr log-file helpers (no process spawned) ───────────────────
 
 #[test]
