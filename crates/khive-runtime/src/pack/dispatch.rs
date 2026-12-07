@@ -25,8 +25,8 @@ use super::{
     append_audit_event_best_effort, fold_audit_obligation, identifier_resolution_help_for,
     link_audit_success_from_result, masked_audit_event, observe_bindings,
     persist_git_digest_receipt, resolution_mode_contract, resolve_explicit_namespace,
-    stamp_observed_bindings, GitDigestReceiptOutcome, InterceptedDispatchResult, RequestIdentity,
-    VerbRegistry, VerifiedActor,
+    stamp_observed_bindings, CallScope, GitDigestReceiptOutcome, InterceptedDispatchResult,
+    RequestIdentity, RequestScope, VerbRegistry, VerifiedActor,
 };
 
 impl VerbRegistry {
@@ -308,7 +308,9 @@ impl VerbRegistry {
             .gate_request_with_identity(verb, params, identity)
             .map_err(DispatchError::before_dispatch)?;
         // The token is minted before the check so the Gate request carries its scope.
-        let token = self.mint_intercepted_read_token(&gate_req, params, identity);
+        let token = self
+            .mint_intercepted_read_token(&gate_req, params, identity)
+            .map_err(DispatchError::before_dispatch)?;
         let gate_req = self.scope_for_call(gate_req, verb, params, &token);
         let gate_decision = khive_gate::check_with_mailbox_policy(self.gate.as_ref(), &gate_req);
         let mut deferred_audit = match gate_decision {
@@ -581,24 +583,24 @@ impl VerbRegistry {
         gate_req: &GateRequest,
         params: &Value,
         identity: Option<&RequestIdentity>,
-    ) -> NamespaceToken {
+    ) -> Result<NamespaceToken, RuntimeError> {
+        let request_scope = identity.and_then(RequestIdentity::request_scope);
         // Preserve the coordinator's existing namespace selection: the gate
         // namespace is primary, and explicit namespace input stays narrow.
         let visible = if params.get("namespace").is_some() {
             Vec::new()
+        } else if let Some(request_scope) = request_scope {
+            // A request scope's read set is exact (ADR-007): no `local` beside it.
+            request_scope.read().to_vec()
         } else {
             let mut visible = match identity {
-                Some(identity) => identity
-                    .visible_namespaces
-                    .iter()
-                    .filter_map(|namespace| Namespace::parse(namespace).ok())
-                    .collect(),
+                Some(identity) => identity.parsed_visible_namespaces()?,
                 None => self.visible_namespaces.clone(),
             };
             visible.push(Namespace::local());
             visible
         };
-        NamespaceToken::mint_with_visibility(
+        let token = NamespaceToken::mint_with_visibility(
             gate_req.namespace.clone(),
             visible,
             gate_req.actor.clone(),
@@ -611,17 +613,26 @@ impl VerbRegistry {
                 .map(str::to_owned),
         )
         .with_request_id(identity.and_then(|identity| identity.request_id))
-        .with_owned_namespaces(self.owned_namespaces_for(identity))
+        .with_owned_namespaces(match request_scope {
+            Some(request_scope) => request_scope.owned().to_vec(),
+            None => self.owned_namespaces_for(identity),
+        })
         .with_process_ref(match identity {
             Some(identity) => identity.process_ref.clone(),
             None => crate::config::process_ref_from_env(),
+        })
+        .with_request_scope(request_scope.cloned());
+        Ok(match request_scope {
+            Some(request_scope) => token.with_default_visible(request_scope.read().to_vec()),
+            None => token,
         })
     }
 
     /// `gate_req` with the scope of a call made with `token` (ADR-007): the namespace
     /// it writes, as the pack owning `verb` reports it or else the token's own, and
     /// the token's visible set, or the caller's whole read set when the owning pack
-    /// reports that the call reads its default read set too.
+    /// reports that the call reads its default read set too. A call under a request
+    /// scope reads that scope's read set, whichever namespace it names.
     fn scope_for_call(
         &self,
         gate_req: GateRequest,
@@ -636,7 +647,9 @@ impl VerbRegistry {
         let write_namespace = pack
             .and_then(|pack| pack.write_namespace(verb, params, token))
             .unwrap_or_else(|| token.namespace().clone());
-        let read_set = if pack.is_some_and(|pack| pack.reads_default_read_set(verb, params)) {
+        let read_set = if let Some(request_scope) = token.request_scope() {
+            request_scope.read().to_vec()
+        } else if pack.is_some_and(|pack| pack.reads_default_read_set(verb, params)) {
             token.caller_read_set()
         } else {
             token.visible_namespaces().to_vec()
@@ -650,10 +663,24 @@ impl VerbRegistry {
         params: &Value,
         identity: Option<&RequestIdentity>,
     ) -> Result<GateRequest, RuntimeError> {
+        if let Some(identity) = identity {
+            identity.parsed_visible_namespaces()?;
+        }
         let default_namespace = identity
             .map(|id| id.namespace.as_str())
             .unwrap_or(self.default_namespace.as_str());
         let namespace = resolve_explicit_namespace(params, default_namespace)?;
+        // A call under a request scope reads and writes only namespaces of the
+        // scope's read set (ADR-007): one outside it is refused before the Gate,
+        // and nothing is read or written.
+        if let Some(request_scope) = identity.and_then(RequestIdentity::request_scope) {
+            if !request_scope.read().contains(&namespace) {
+                return Err(RuntimeError::InvalidInput(format!(
+                    "namespace {:?} is not in this call's read set",
+                    namespace.as_str()
+                )));
+            }
+        }
         let actor_id = identity
             .map(|id| id.actor_id.as_deref())
             .unwrap_or(self.actor_id.as_deref());
@@ -903,24 +930,23 @@ impl VerbRegistry {
         // read at all. Nothing is read through it (ADR-048 section 9), except
         // context_entity_id on the gtd task writes, which resolves within this set
         // (ADR-019 Amendment 12).
-        let default_extra = {
+        //
+        // A call under a request scope (`dispatch_as_with_scope`, ADR-007) reads
+        // exactly the scope's read set on every path, with neither `local` nor the
+        // actor's namespace added, and a call that names no namespace writes the
+        // namespace its Gate request names: the scope's write namespace, or the
+        // namespace of the token a nested dispatch was made from.
+        let request_scope = identity
+            .as_ref()
+            .and_then(RequestIdentity::request_scope)
+            .cloned();
+        let default_extra = if let Some(request_scope) = &request_scope {
+            request_scope.read().to_vec()
+        } else {
             let mut extra_visible: Vec<Namespace> = match identity.as_ref() {
                 Some(id) => id
-                    .visible_namespaces
-                    .iter()
-                    .filter_map(|s| match Namespace::parse(s) {
-                        Ok(parsed) => Some(parsed),
-                        Err(e) => {
-                            tracing::warn!(
-                                namespace = %s,
-                                error = %e,
-                                "dispatch_with_identity: skipping invalid visible_namespace \
-                                 entry from per-request identity"
-                            );
-                            None
-                        }
-                    })
-                    .collect(),
+                    .parsed_visible_namespaces()
+                    .map_err(DispatchError::before_dispatch)?,
                 None => self.visible_namespaces.clone(),
             };
             // ADR-007 Rev 4 Rule 3b, applied once at the seam every identity
@@ -940,13 +966,16 @@ impl VerbRegistry {
         };
         let token = if explicit_namespace {
             // Explicit escape: precise single-namespace scope, read+write. NOT widened.
-            let default_visible = NamespaceToken::mint_with_visibility(
-                Namespace::local(),
-                default_extra.clone(),
-                resolved_actor.clone(),
-            )
-            .visible_namespaces()
-            .to_vec();
+            let default_visible = match &request_scope {
+                Some(request_scope) => request_scope.read().to_vec(),
+                None => NamespaceToken::mint_with_visibility(
+                    Namespace::local(),
+                    default_extra.clone(),
+                    resolved_actor.clone(),
+                )
+                .visible_namespaces()
+                .to_vec(),
+            };
             // A declared verb writes `ns` and reads the default set beside it (ADR-007).
             let read_extra = if declared_default_read {
                 default_extra
@@ -964,6 +993,9 @@ impl VerbRegistry {
                 resolved_actor,
             )
             .with_default_visible(scope.default_visible_namespaces().to_vec())
+        } else if request_scope.is_some() {
+            // Under a request scope: write the Gate request's namespace, read the scope's set.
+            NamespaceToken::mint_with_visibility(ns.clone(), default_extra, resolved_actor)
         } else {
             // Default path: write namespace = local; read scope = ['local'] ∪ visible_namespaces.
             NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
@@ -983,11 +1015,15 @@ impl VerbRegistry {
         )
         .with_request_id(request_id)
         .with_actor_verified(actor_verified)
-        .with_owned_namespaces(self.owned_namespaces_for(identity.as_ref()))
+        .with_owned_namespaces(match &request_scope {
+            Some(request_scope) => request_scope.owned().to_vec(),
+            None => self.owned_namespaces_for(identity.as_ref()),
+        })
         .with_process_ref(match identity.as_ref() {
             Some(id) => id.process_ref.clone(),
             None => crate::config::process_ref_from_env(),
-        });
+        })
+        .with_request_scope(request_scope);
         gate_req = self.scope_for_call(gate_req, verb, &params, &token);
 
         // Consult the gate.
@@ -1593,6 +1629,66 @@ impl VerbRegistry {
                 .collect(),
             process_ref: crate::config::process_ref_from_env(),
             request_id: None,
+            scope: None,
+        };
+        self.dispatch_with_authority(verb, params, Some(identity), true, None)
+            .await
+            .map_err(DispatchError::into_source)
+    }
+
+    /// Dispatch a verb under an out-of-band verified actor identity, with the
+    /// namespaces of `scope` in place of the registry's baked lists (ADR-007, a
+    /// read set chosen per request by a verified host).
+    ///
+    /// The call is made as [`Self::dispatch_as`] makes it, the actor marked as
+    /// verified. It reads exactly `scope.read()`: dispatch adds neither `local`
+    /// nor the actor's own namespace, and the handler token's default read set is
+    /// `scope.read()` too. A call that names no `namespace` writes
+    /// `scope.write()`. A call that names one outside `scope.read()` is refused as
+    /// invalid input naming it, before the Gate check, and nothing is read or
+    /// written. `scope.owned()` replaces the registry's owned namespaces. A nested
+    /// dispatch made from the handler's token through
+    /// [`RequestIdentity::from_token`] keeps the scope. The scope bounds what a
+    /// call lists, searches, recalls and traverses and where it writes by
+    /// default, not what it reaches by id.
+    ///
+    /// The host is trusted for the scope as it is for the actor: only code
+    /// holding a `VerbRegistry` can pass either, and the runtime compares neither
+    /// with a baked list. The Gate still decides whether the call proceeds, and
+    /// its request carries `scope.read()` as the read set.
+    ///
+    /// Returns `RuntimeError::InvalidInput`, before anything runs, when
+    /// `scope.owned()` lists the verified actor's own id.
+    pub async fn dispatch_as_with_scope(
+        &self,
+        verb: &str,
+        params: Value,
+        verified_actor: VerifiedActor,
+        scope: RequestScope,
+    ) -> Result<Value, RuntimeError> {
+        if scope
+            .owned()
+            .iter()
+            .any(|namespace| namespace.as_str() == verified_actor.as_str())
+        {
+            return Err(RuntimeError::InvalidInput(
+                "RequestScope: owned must not list the verified actor's own id".to_string(),
+            ));
+        }
+        let as_strings = |namespaces: &[Namespace]| {
+            namespaces
+                .iter()
+                .map(|namespace| namespace.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        let identity = RequestIdentity {
+            namespace: scope.write().as_str().to_string(),
+            actor_id: Some(verified_actor.into_inner()),
+            visible_namespaces: as_strings(scope.read()),
+            owned_namespaces: as_strings(scope.owned()),
+            process_ref: crate::config::process_ref_from_env(),
+            request_id: None,
+            scope: Some(CallScope::new(scope)),
         };
         self.dispatch_with_authority_boxed(verb, params, Some(identity), true, None)
             .await
