@@ -224,7 +224,9 @@ read only its own project's namespaces. It dispatches as `dispatch_as` does, wit
 - A call that names no `namespace` writes `scope.write()`. A call that names a namespace outside
   `scope.read()` is refused as invalid input before the Gate is asked.
 - `scope.owned()` replaces the registry's `owned_namespaces` for the call.
-- A nested dispatch made with `RequestIdentity::from_token` keeps the scope.
+- A nested dispatch made with `RequestIdentity::from_token` keeps the scope, also from a token
+  re-minted with `NamespaceToken::with_namespace` for a namespace in `scope.read()`; a token
+  re-minted for a namespace outside the set carries no scope.
 - The Gate request carries `scope.read()` as its read set and the namespace the call writes as
   its write namespace.
 
@@ -234,7 +236,7 @@ listed twice. `dispatch_as_with_scope` also refuses a scope whose owned list hol
 actor's id. Records named by id are reached as on any other path (ADR-007 Rule 9): a host that
 treats a project as an access boundary checks the ids a request carries.
 
-The scope is set only by this entry and copied only by `from_token`. No wire form carries it: a
+The scope is set only by this entry. No wire form carries it: a
 daemon frame always dispatches with no scope.
 
 **Host trust.** `dispatch_as`, `dispatch_with_identity` and `dispatch_as_with_scope` take the

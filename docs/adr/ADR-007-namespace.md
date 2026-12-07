@@ -598,7 +598,10 @@ project costs one warm registry per project.
    namespace, and when it names none writes its token's namespace, which is the outer call's named
    namespace or else `scope.write`, and is a member of `scope.read` either way. Without this copy a
    nested `dispatch_with_identity` would re-add `local` and the actor's namespace and write
-   `local`. The scope is set only by `dispatch_as_with_scope` and copied only by `from_token`. It is
+   `local`. The scope is set only by `dispatch_as_with_scope` and copied by `from_token`;
+   `NamespaceToken::with_namespace` keeps it when the new namespace is a member of `scope.read`
+   (`memory.recall` re-mints its token for a named namespace before its nested `brain.profile` and
+   `brain.record_serve`) and drops it otherwise. It is
    never read from a daemon frame or from any other wire form: the daemon builds each call's
    identity from its frame with no scope (`daemon/connection.rs` lines 419-428), so a frame cannot
    produce a scoped call. The nested sites at the base, and what each does under a scope whose set

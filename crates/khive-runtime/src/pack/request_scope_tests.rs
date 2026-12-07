@@ -11,6 +11,7 @@ use std::sync::Mutex;
 const PROBE: &str = "rs.probe";
 const NESTED: &str = "rs.nested";
 const IN_SCOPE: &str = "rs.in_scope";
+const REMINTED: &str = "rs.reminted";
 const SEARCH: &str = "search";
 const HOST_ACTOR: &str = "host-actor";
 const PROJECT: &str = "project-mem";
@@ -28,7 +29,12 @@ const fn handler(name: &'static str) -> HandlerDef {
     }
 }
 
-const HANDLERS: &[HandlerDef] = &[handler(PROBE), handler(NESTED), handler(IN_SCOPE)];
+const HANDLERS: &[HandlerDef] = &[
+    handler(PROBE),
+    handler(NESTED),
+    handler(IN_SCOPE),
+    handler(REMINTED),
+];
 const SEARCH_HANDLERS: &[HandlerDef] = &[handler(SEARCH)];
 
 fn ns(name: &str) -> Namespace {
@@ -85,6 +91,18 @@ impl PackRuntime for ProbePack {
                     .await
             }
             IN_SCOPE => registry.dispatch_in_scope(PROBE, target, token).await,
+            // As `memory.recall` does for a named namespace: re-mint the token for its own
+            // namespace, then dispatch from the re-minted token.
+            REMINTED => {
+                let reminted = token.with_namespace(token.namespace().clone());
+                registry
+                    .dispatch_with_identity(
+                        PROBE,
+                        target,
+                        Some(RequestIdentity::from_token(&reminted)),
+                    )
+                    .await
+            }
             _ => Ok(report(token)),
         }
     }
@@ -374,7 +392,11 @@ async fn nested_dispatch_keeps_the_scope() {
         assert_eq!(named["namespace"], SIBLING, "{verb}");
         assert_eq!(named["default"], json!([SIBLING, PROJECT]), "{verb}");
     }
-    for (verb, namespace, write, read) in gate.take() {
+    // Per verb: the unnamed call and its nested call, the refused call's outer call (the
+    // nested one is refused before the Gate), and the named call and its nested call.
+    let seen = gate.take();
+    assert_eq!(seen.len(), 10, "{seen:?}");
+    for (verb, namespace, write, read) in seen {
         assert!(
             [PROJECT, SIBLING].contains(&namespace.as_str()),
             "{verb} asked the Gate about {namespace}"
@@ -385,6 +407,45 @@ async fn nested_dispatch_keeps_the_scope() {
         );
         assert_eq!(read, [SIBLING, PROJECT], "{verb}");
     }
+}
+
+#[tokio::test]
+async fn a_nested_call_from_a_reminted_token_keeps_the_scope() {
+    let gate = Arc::new(CapturingGate::default());
+    let registry = registry(gate.clone());
+    for named in [None, Some(SIBLING)] {
+        let params = match named {
+            Some(namespace) => json!({"namespace": namespace}),
+            None => json!({}),
+        };
+        let inner = registry
+            .dispatch_as_with_scope(REMINTED, params, actor(), project_scope())
+            .await
+            .expect("nested dispatch from a reminted token");
+        let expected = named.unwrap_or(PROJECT);
+        assert_eq!(inner["namespace"], expected, "{expected}");
+        assert_eq!(inner["scoped"], true, "{expected}");
+        assert_eq!(inner["default"], json!([SIBLING, PROJECT]), "{expected}");
+    }
+    let seen = gate.take();
+    assert_eq!(seen.len(), 4, "two outer and two nested calls: {seen:?}");
+    for (verb, _, _, read) in seen {
+        assert_eq!(read, [SIBLING, PROJECT], "{verb}");
+    }
+
+    // Control: with no scope the same nested call reads the default set.
+    let unscoped = registry
+        .dispatch_as(REMINTED, json!({}), actor())
+        .await
+        .expect("unscoped nested dispatch");
+    assert_eq!(unscoped["scoped"], false);
+    assert!(
+        unscoped["read"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("local")),
+        "{unscoped}"
+    );
 }
 
 #[tokio::test]
@@ -418,9 +479,14 @@ fn only_the_scoped_entry_and_from_token_carry_a_scope() {
         RequestIdentity::from_token(&scoped).request_scope(),
         Some(&project_scope())
     );
+    assert_eq!(
+        scoped.with_namespace(ns(SIBLING)).request_scope(),
+        Some(&project_scope()),
+        "a token reminted for a namespace in the set keeps the scope"
+    );
     assert!(
         scoped.with_namespace(ns(OUTSIDE)).request_scope().is_none(),
-        "a token reminted for another namespace carries no scope"
+        "a token reminted for a namespace outside the set carries no scope"
     );
     let unscoped = NamespaceToken::mint_with_visibility(
         ns(PROJECT),

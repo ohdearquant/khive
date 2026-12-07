@@ -206,6 +206,53 @@ async fn a_scoped_list_returns_exactly_the_rows_of_its_set() {
     assert!(!with_local.contains(&in_q), "{with_local}");
 }
 
+/// Arm (iii) against the real packs: a `create` naming a namespace outside the set
+/// is refused naming it, and no watched namespace gains a row. Control: the same
+/// create naming a member of the set writes one row there.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_scoped_create_naming_a_namespace_outside_the_set_writes_nothing() {
+    let runtime = runtime();
+    let registry = registry(&runtime);
+    let watched = [P, P_KG, Q, "local", HOST, BAKED];
+    let in_scope = || scope(P, &[P, P_KG]);
+
+    let before = note_counts(&runtime, &watched).await;
+    let error = scoped(
+        &registry,
+        "create",
+        json!({"kind": "observation", "content": "outside the set", "namespace": Q}),
+        in_scope(),
+    )
+    .await
+    .expect_err("a create naming a namespace outside the set is refused");
+    assert!(error.to_string().contains(Q), "{error}");
+    let after_refusal = note_counts(&runtime, &watched).await;
+    for namespace in watched {
+        assert_eq!(
+            grew(&before, &after_refusal, namespace),
+            0,
+            "{namespace}: {after_refusal:?}"
+        );
+    }
+
+    // Control: the same create naming a member of the set writes there.
+    scoped(
+        &registry,
+        "create",
+        json!({"kind": "observation", "content": "inside the set", "namespace": P_KG}),
+        in_scope(),
+    )
+    .await
+    .expect("a create naming a member of the set");
+    let after_control = note_counts(&runtime, &watched).await;
+    assert_eq!(
+        grew(&after_refusal, &after_control, P_KG),
+        1,
+        "{after_control:?}"
+    );
+}
+
 /// Arm (iv): with no namespace named, every default write of a scoped call lands
 /// in `scope.write` and none in `local` or the actor's namespace; the call's
 /// audit row is in `scope.write`; a task created with `depends_on`, through

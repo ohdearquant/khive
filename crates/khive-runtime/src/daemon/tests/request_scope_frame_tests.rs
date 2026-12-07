@@ -127,6 +127,11 @@ async fn a_frame_with_an_unparseable_visible_namespace_is_refused_and_the_next_f
     );
 }
 
+/// The guarantee is structural, not this one key: the connection handler builds each call's
+/// `RequestIdentity` with `scope: None` whatever the frame holds, `DaemonRequestFrame` has no
+/// scope field, and `CallScope` has no serialized form, so no frame key of any name produces a
+/// scope. This test sends one such key (`scope`) end to end through the handler as an example,
+/// not as coverage of every key name.
 #[tokio::test]
 async fn a_frame_cannot_produce_a_scoped_call() {
     let mut raw = serde_json::to_value(frame(&["frame-shared"])).expect("encode frame");
