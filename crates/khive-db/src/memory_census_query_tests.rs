@@ -123,13 +123,14 @@ fn v72_upgrade_and_replay_preserve_rows_ledgers_and_existing_indexes() {
         ];
         let before = snapshots.map(|sql| stored_rows(&conn, sql));
         // Reconstruct the predecessor ledger with or without an already-installed index set.
-        conn.execute("DELETE FROM _schema_migrations WHERE version=72", [])
+        // Later versions go too: the runner replays only a contiguous tail.
+        conn.execute("DELETE FROM _schema_migrations WHERE version>=72", [])
             .unwrap();
         if !preexisting {
             drop_census_indexes(&conn);
         }
         let prior_indexes = catalog(&conn);
-        let ledger_sql = "SELECT * FROM _schema_migrations WHERE version<>72 ORDER BY version";
+        let ledger_sql = "SELECT * FROM _schema_migrations WHERE version<72 ORDER BY version";
         let prior_ledger = stored_rows(&conn, ledger_sql);
         assert_eq!(
             run_migrations_for_test(&mut conn).unwrap(),

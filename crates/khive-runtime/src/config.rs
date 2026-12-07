@@ -149,6 +149,8 @@ pub struct NamespaceToken {
     /// Namespaces the caller declared it owns (`[actor] owned_namespaces`).
     /// Read only through [`NamespaceToken::owns`]; it never widens visibility.
     owned: Vec<Namespace>,
+    /// The host-chosen scope of the call that minted this token (ADR-007).
+    request_scope: Option<crate::pack::RequestScope>,
     _sealed: private::Sealed,
 }
 
@@ -182,6 +184,7 @@ impl NamespaceToken {
             actor_verified: false,
             process_ref: None,
             owned: Vec::new(),
+            request_scope: None,
             _sealed: private::Sealed,
         }
     }
@@ -368,6 +371,23 @@ impl NamespaceToken {
         self
     }
 
+    /// The scope a host chose for the call that minted this token, when it was made
+    /// through `VerbRegistry::dispatch_as_with_scope` or dispatched from a token
+    /// minted inside such a call (ADR-007). A call under a scope reads exactly
+    /// [`crate::RequestScope::read`] and writes [`crate::RequestScope::write`] when it
+    /// names no namespace. A token reminted by [`Self::with_namespace`] carries none.
+    pub fn request_scope(&self) -> Option<&crate::pack::RequestScope> {
+        self.request_scope.as_ref()
+    }
+
+    pub(crate) fn with_request_scope(
+        mut self,
+        request_scope: Option<crate::pack::RequestScope>,
+    ) -> Self {
+        self.request_scope = request_scope;
+        self
+    }
+
     /// Keep the request identity and scope while discarding its ownership declarations.
     /// Approved proposal preparation needs this attenuation under ADR-021 Delta 4.
     pub fn without_declared_ownership(&self) -> Self {
@@ -387,10 +407,16 @@ impl NamespaceToken {
     ///
     /// The owned-namespace declaration describes the caller, not the target
     /// namespace, so it is kept on the new token.
+    ///
+    /// A request scope (ADR-007) is kept whatever `ns` is. A nested dispatch
+    /// made from the new token runs under the call's scope when `ns` is in the
+    /// scope's read set, and is refused as naming a namespace outside the set
+    /// when it is not, so it never runs with a wider read set than the call.
     pub fn with_namespace(&self, ns: Namespace) -> Self {
         Self::mint_authorized(ns, self.actor.clone())
             .with_process_ref(self.process_ref.clone())
             .with_owned_namespaces(self.owned.clone())
+            .with_request_scope(self.request_scope.clone())
     }
 }
 

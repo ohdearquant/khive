@@ -215,8 +215,8 @@ pub(crate) use graph_lint::registry_with_lint_owners;
 mod request_identity;
 pub(crate) use request_identity::is_special_relation;
 pub use request_identity::{
-    InterceptedDispatchResult, PackSchemaCollisionError, RequestIdentity, VerbRegistry,
-    VerifiedActor,
+    CallScope, InterceptedDispatchResult, PackSchemaCollisionError, RequestIdentity, RequestScope,
+    VerbRegistry, VerifiedActor,
 };
 
 /// Relations `validate_edge_relation_endpoints`
@@ -281,6 +281,10 @@ mod declared_read_verbs_tests;
 #[cfg(test)]
 #[path = "pack/gate_scope_tests.rs"]
 mod gate_scope_tests;
+
+#[cfg(test)]
+#[path = "pack/request_scope_tests.rs"]
+mod request_scope_tests;
 
 // ── Note-update hook sequencing tests ───────────────────────────
 //

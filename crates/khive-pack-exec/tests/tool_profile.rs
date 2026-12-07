@@ -36,6 +36,7 @@ fn identity(actor: &str) -> RequestIdentity {
         owned_namespaces: Vec::new(),
         process_ref: None,
         request_id: None,
+        scope: None,
     }
 }
 

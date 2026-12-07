@@ -423,6 +423,9 @@ pub(super) async fn handle_conn_with_lifecycle<D: DaemonDispatch>(
             owned_namespaces: frame.owned_namespaces.clone(),
             process_ref: frame.process_ref.clone(),
             request_id: frame.request_id,
+            // A frame never carries a request scope (ADR-007): only a host's
+            // `dispatch_as_with_scope` call sets one.
+            scope: None,
         };
         tracing::debug!(
             request_id = frame.request_id,
