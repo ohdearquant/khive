@@ -391,3 +391,223 @@ fn a_mailbox_gate_reports_what_its_inner_gate_observes() {
     assert_eq!(found[0].record_id, RECORD);
     assert_eq!(found[0].parameter.as_deref(), Some("id"));
 }
+
+fn enforcing_gate(granted: &[&str], grant_unattributed: bool) -> crate::CallerEnrollmentGate {
+    let enforced = NamespaceBindings::new(
+        Some(NamespaceBindingMode::Enforce),
+        vec![NamespaceBinding {
+            namespace: N.into(),
+            read: vec!["reader".into(), "owner".into()],
+            write: vec!["writer".into(), "owner".into()],
+        }],
+    )
+    .unwrap();
+    crate::CallerEnrollmentGate::new(
+        granted.iter().map(|id| id.to_string()).collect(),
+        grant_unattributed,
+    )
+    .with_namespace_bindings(enforced)
+}
+
+const ENROLLED: [&str; 4] = ["stranger", "reader", "writer", "owner"];
+
+fn denial(gate: &crate::CallerEnrollmentGate, req: &GateRequest) -> Option<String> {
+    use crate::Gate;
+    match gate.check(req).expect("the gate decides") {
+        crate::GateDecision::Allow { .. } => None,
+        crate::GateDecision::Deny { reason } => Some(reason),
+    }
+}
+
+#[test]
+fn the_mode_is_spelled_enforce() {
+    let mode: NamespaceBindingMode = serde_json::from_value(json!("enforce")).unwrap();
+    assert_eq!(mode, NamespaceBindingMode::Enforce);
+    assert_eq!(mode.as_str(), "enforce");
+    let observe: NamespaceBindingMode = serde_json::from_value(json!("observe")).unwrap();
+    assert_eq!(observe, NamespaceBindingMode::Observe);
+    assert!(serde_json::from_value::<NamespaceBindingMode>(json!("refuse")).is_err());
+}
+
+#[test]
+fn enforce_refuses_a_named_read_outside_the_read_list() {
+    let gate = enforcing_gate(&ENROLLED, false);
+    let list = |who| request(actor(who), "list", json!({"namespace": N}), Some(N), &[N]);
+    assert_eq!(
+        denial(&gate, &list("stranger")).as_deref(),
+        Some("namespace_not_bound: stranger may not read \"private-a\"")
+    );
+    // A writer outside the read list is refused the read.
+    assert_eq!(
+        denial(&gate, &list("writer")).as_deref(),
+        Some("namespace_not_bound: writer may not read \"private-a\"")
+    );
+    // Controls: a verb that writes nothing is not a write, so an actor in the
+    // read list and outside the write list lists the namespace.
+    assert_eq!(denial(&gate, &list("reader")), None);
+    assert_eq!(denial(&gate, &list("owner")), None);
+}
+
+#[test]
+fn enforce_refuses_a_named_write_outside_the_write_list() {
+    let gate = enforcing_gate(&ENROLLED, false);
+    let create = |who| request(actor(who), "create", json!({"namespace": N}), Some(N), &[N]);
+    assert_eq!(
+        denial(&gate, &create("reader")).as_deref(),
+        Some("namespace_not_bound: reader may not write \"private-a\"")
+    );
+    assert_eq!(
+        denial(&gate, &create("stranger")).as_deref(),
+        Some("namespace_not_bound: stranger may not read \"private-a\", write \"private-a\"")
+    );
+    assert_eq!(denial(&gate, &create("owner")), None);
+}
+
+#[test]
+fn enforce_refuses_a_default_read_set_holding_a_bound_namespace() {
+    let gate = enforcing_gate(&ENROLLED, false);
+    let list = |who| request(actor(who), "list", json!({}), Some("local"), &["local", N]);
+    assert_eq!(
+        denial(&gate, &list("stranger")).as_deref(),
+        Some("namespace_not_bound: stranger may not read \"private-a\"")
+    );
+    assert_eq!(denial(&gate, &list("reader")), None);
+    // Control: the same caller without the bound namespace in its set reads `local`.
+    let plain = request(
+        actor("stranger"),
+        "list",
+        json!({}),
+        Some("local"),
+        &["local"],
+    );
+    assert_eq!(denial(&gate, &plain), None);
+}
+
+#[test]
+fn enforce_refuses_the_unattributed_caller_a_read_and_a_write() {
+    let gate = enforcing_gate(&ENROLLED, true);
+    let anonymous = |verb| {
+        request(
+            ActorRef::anonymous(),
+            verb,
+            json!({"namespace": N}),
+            Some(N),
+            &[N],
+        )
+    };
+    assert_eq!(
+        denial(&gate, &anonymous("list")).as_deref(),
+        Some("namespace_not_bound: anonymous:local may not read \"private-a\"")
+    );
+    assert_eq!(
+        denial(&gate, &anonymous("create")).as_deref(),
+        Some(
+            "namespace_not_bound: anonymous:local may not read \"private-a\", write \"private-a\""
+        )
+    );
+    // Control: admitted by `grant_unattributed` where no binding applies.
+    let local = request(
+        ActorRef::anonymous(),
+        "create",
+        json!({}),
+        Some("local"),
+        &["local"],
+    );
+    assert_eq!(denial(&gate, &local), None);
+}
+
+#[test]
+fn enforce_keeps_enrollment_ahead_of_bindings() {
+    let gate = enforcing_gate(&["reader"], false);
+    let list = request(
+        actor("stranger"),
+        "list",
+        json!({"namespace": N}),
+        Some(N),
+        &[N],
+    );
+    assert_eq!(
+        denial(&gate, &list).as_deref(),
+        Some("actor is not enrolled")
+    );
+}
+
+#[test]
+fn enforce_admits_by_id_and_reports_nothing() {
+    use crate::Gate;
+    let gate = enforcing_gate(&ENROLLED, false);
+    let get = request(
+        actor("stranger"),
+        "get",
+        json!({"id": RECORD}),
+        Some("local"),
+        &["local"],
+    );
+    assert_eq!(denial(&gate, &get), None, "reads by id are admitted");
+    let update = request(
+        actor("reader"),
+        "update",
+        json!({"id": RECORD}),
+        Some("local"),
+        &["local"],
+    );
+    assert_eq!(denial(&gate, &update), None, "writes by id are admitted");
+    let result = json!({"id": RECORD, "namespace": N});
+    assert!(gate.would_refuse_by_id(&get, &result).is_empty());
+    assert!(gate.would_refuse_by_id(&update, &result).is_empty());
+    let named = request(
+        actor("stranger"),
+        "list",
+        json!({"namespace": N}),
+        Some(N),
+        &[N],
+    );
+    assert!(gate.would_refuse(&named).is_empty());
+    // Control: the same table in observe mode reports both.
+    let observed = crate::CallerEnrollmentGate::new(ENROLLED.map(String::from).to_vec(), false)
+        .with_namespace_bindings(Some(bindings()));
+    assert_eq!(observed.would_refuse(&named).len(), 1);
+    assert_eq!(observed.would_refuse_by_id(&get, &result).len(), 1);
+    assert_eq!(denial(&observed, &named), None);
+}
+
+#[test]
+fn enforce_and_observe_tables_have_different_fingerprints() {
+    use crate::Gate;
+    let observed = crate::CallerEnrollmentGate::new(ENROLLED.map(String::from).to_vec(), false)
+        .with_namespace_bindings(Some(bindings()));
+    let enforced = enforcing_gate(&ENROLLED, false);
+    assert_ne!(
+        observed.configuration_fingerprint(),
+        enforced.configuration_fingerprint()
+    );
+}
+
+#[test]
+fn an_unservable_enforced_table_fails_every_check_closed() {
+    use crate::Gate;
+    let plain = || crate::CallerEnrollmentGate::new(ENROLLED.map(String::from).to_vec(), true);
+    let gate = plain().with_unservable_namespace_bindings();
+    for req in [
+        request(actor("owner"), "list", json!({}), Some("local"), &["local"]),
+        request(
+            ActorRef::anonymous(),
+            "get",
+            json!({"id": RECORD}),
+            Some("local"),
+            &["local"],
+        ),
+    ] {
+        assert!(
+            matches!(gate.check(&req), Err(crate::GateError::Policy(reason)) if reason.contains("namespace_bindings")),
+            "{:?}",
+            gate.check(&req)
+        );
+        // Control: the same gate without the flag admits the request.
+        assert!(plain().check(&req).unwrap().is_allow());
+    }
+    assert_ne!(
+        gate.configuration_fingerprint(),
+        plain().configuration_fingerprint()
+    );
+}

@@ -9,6 +9,7 @@ const DECLARED: &str = "scope.declared";
 const PLAIN: &str = "scope.plain";
 const NESTED: &str = "scope.nested";
 const ELSEWHERE: &str = "scope.elsewhere";
+const WIDE: &str = "scope.wide";
 const ACTOR: &str = "fixture-actor";
 
 const fn handler(name: &'static str) -> HandlerDef {
@@ -26,6 +27,7 @@ const HANDLERS: &[HandlerDef] = &[
     handler(PLAIN),
     handler(NESTED),
     handler(ELSEWHERE),
+    handler(WIDE),
 ];
 
 fn ns(name: &str) -> Namespace {
@@ -59,6 +61,9 @@ impl PackRuntime for ScopePack {
     }
     fn write_namespace(&self, verb: &str, _: &Value, _: &NamespaceToken) -> Option<Namespace> {
         (verb == ELSEWHERE).then(|| ns("fixture-elsewhere"))
+    }
+    fn reads_default_read_set(&self, verb: &str, params: &Value) -> bool {
+        verb == WIDE && params.get("wide") == Some(&json!(true))
     }
     async fn dispatch(
         &self,
@@ -195,6 +200,36 @@ async fn a_pack_that_writes_elsewhere_names_that_namespace_to_the_gate() {
             seen(ELSEWHERE, Some("fixture-elsewhere"), &["team"])
         ]
     );
+}
+
+#[tokio::test]
+async fn a_call_that_reads_the_default_set_names_it_to_the_gate() {
+    let gate = Arc::new(ScopeGate::default());
+    let registry = registry(gate.clone());
+    let result = registry
+        .dispatch(WIDE, json!({"namespace": "team", "wide": true}))
+        .await
+        .expect("dispatch");
+    // Control: the same verb with arguments that read only the named namespace.
+    registry
+        .dispatch(WIDE, json!({"namespace": "team"}))
+        .await
+        .expect("dispatch");
+    assert_eq!(
+        gate.take(),
+        vec![
+            seen(WIDE, Some("team"), &[ACTOR, "local", "shared", "team"]),
+            seen(WIDE, Some("team"), &["team"]),
+        ]
+    );
+    // The handler's token still lists the named namespace alone.
+    assert_eq!(result["read"], json!(["team"]));
+    // On the default path the whole read set is the visible set already.
+    registry
+        .dispatch(WIDE, json!({"wide": true}))
+        .await
+        .expect("dispatch");
+    assert_eq!(gate.take(), vec![seen(WIDE, Some("local"), DEFAULT_SET)]);
 }
 
 #[tokio::test]

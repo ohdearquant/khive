@@ -1093,6 +1093,9 @@ pub fn resolve_explicit_namespace(
 mod stream_truncate_tests;
 
 #[cfg(test)]
+#[path = "binding_enforce_tests.rs"]
+mod binding_enforce_tests;
+#[cfg(test)]
 #[path = "binding_observe_tests.rs"]
 mod binding_observe_tests;
 #[cfg(test)]

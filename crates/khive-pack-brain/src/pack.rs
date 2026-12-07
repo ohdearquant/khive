@@ -516,6 +516,10 @@ impl<P: khive_runtime::pack::PackRuntime> khive_runtime::pack::PackRuntime for B
         self.0.write_namespace(verb, params, token)
     }
 
+    fn reads_default_read_set(&self, verb: &str, params: &serde_json::Value) -> bool {
+        self.0.reads_default_read_set(verb, params)
+    }
+
     fn note_kind_specs(&self) -> &'static [khive_runtime::NoteKindSpec] {
         self.0.note_kind_specs()
     }

@@ -257,6 +257,11 @@ impl PackRuntime for Probe<'_> {
         assert_eq!(params, &json!({"argument": 7}));
         (verb == "probe.elsewhere").then(|| Namespace::parse("probe-elsewhere").unwrap())
     }
+    fn reads_default_read_set(&self, verb: &str, params: &Value) -> bool {
+        self.hit("reads_default_read_set");
+        assert_eq!(params, &json!({"argument": 7}));
+        verb == "probe.elsewhere"
+    }
     fn kind_hook(&self, kind: &str) -> Option<Arc<dyn khive_runtime::KindHook>> {
         self.hit("kind_hook");
         assert_eq!(kind, "probe-kind");
@@ -575,6 +580,14 @@ async fn forwards_every_runtime_method_to_the_same_inner_instance() {
         wrapper.write_namespace("probe.verb", &json!({"argument": 7}), &token)
     )
     .is_none());
+    assert!(called!(
+        reads_default_read_set,
+        wrapper.reads_default_read_set("probe.elsewhere", &json!({"argument": 7}))
+    ));
+    assert!(!called!(
+        reads_default_read_set,
+        wrapper.reads_default_read_set("probe.verb", &json!({"argument": 7}))
+    ));
     let capability = called!(context_contributor, wrapper.context_contributor())
         .expect("the wrapper preserves the inner Some capability");
     assert!(Arc::ptr_eq(&capability, &stored_capability));

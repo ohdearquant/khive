@@ -142,3 +142,70 @@ async fn apply_batch_tells_the_gate_it_writes_the_callers_namespace_even_when_an
         assert_eq!(wn_stored_namespace(&registry, id).await, "fixture-writer", "{batch}");
     }
 }
+
+/// Records the read set of every `memory.recall` the Gate is asked about.
+#[derive(Debug, Default)]
+struct RecallReadSetGate {
+    told: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl khive_runtime::Gate for RecallReadSetGate {
+    fn check(
+        &self,
+        req: &khive_runtime::GateRequest,
+    ) -> Result<khive_runtime::GateDecision, khive_runtime::GateError> {
+        if req.verb == "memory.recall" {
+            let mut read: Vec<String> = req
+                .read_set
+                .iter()
+                .map(|namespace| namespace.as_str().to_owned())
+                .collect();
+            read.sort();
+            self.told.lock().unwrap().push(read);
+        }
+        Ok(khive_runtime::GateDecision::allow())
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn recall_naming_its_sources_tells_the_gate_the_whole_read_set() {
+    let rt = make_runtime();
+    let gate = Arc::new(RecallReadSetGate::default());
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_actor_id(Some("fixture-reader".to_owned()));
+    builder.with_visible_namespaces(vec![khive_runtime::Namespace::parse("fixture-shared").unwrap()]);
+    builder.with_gate(gate.clone());
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(MemoryPack::new(
+        receipt_credentials::with_receipt_credentials(rt),
+    ));
+    let registry = builder.build().expect("registry builds");
+
+    for include_source_id in [true, false] {
+        // The recall's own outcome does not matter here: the Gate decides first.
+        let _ = registry
+            .dispatch(
+                "memory.recall",
+                json!({
+                    "query": "gate read set",
+                    "namespace": "fixture-named",
+                    "include_source_id": include_source_id,
+                }),
+            )
+            .await;
+    }
+    assert_eq!(
+        *gate.told.lock().unwrap(),
+        vec![
+            vec![
+                "fixture-named".to_owned(),
+                "fixture-reader".to_owned(),
+                "fixture-shared".to_owned(),
+                "local".to_owned(),
+            ],
+            // Control: without source ids the recall reads the named namespace alone.
+            vec!["fixture-named".to_owned()],
+        ]
+    );
+}

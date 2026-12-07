@@ -618,7 +618,8 @@ impl VerbRegistry {
 
     /// `gate_req` with the scope of a call made with `token` (ADR-007): the namespace
     /// it writes, as the pack owning `verb` reports it or else the token's own, and
-    /// the token's visible set.
+    /// the token's visible set, or the caller's whole read set when the owning pack
+    /// reports that the call reads its default read set too.
     fn scope_for_call(
         &self,
         gate_req: GateRequest,
@@ -626,13 +627,19 @@ impl VerbRegistry {
         params: &Value,
         token: &NamespaceToken,
     ) -> GateRequest {
-        let write_namespace = self
+        let pack = self
             .packs
             .iter()
-            .find(|pack| pack.handlers().iter().any(|handler| handler.name == verb))
+            .find(|pack| pack.handlers().iter().any(|handler| handler.name == verb));
+        let write_namespace = pack
             .and_then(|pack| pack.write_namespace(verb, params, token))
             .unwrap_or_else(|| token.namespace().clone());
-        gate_req.with_scope(Some(write_namespace), token.visible_namespaces().to_vec())
+        let read_set = if pack.is_some_and(|pack| pack.reads_default_read_set(verb, params)) {
+            token.caller_read_set()
+        } else {
+            token.visible_namespaces().to_vec()
+        };
+        gate_req.with_scope(Some(write_namespace), read_set)
     }
 
     fn gate_request_with_identity(

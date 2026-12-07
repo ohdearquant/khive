@@ -183,6 +183,16 @@ pub trait PackRuntime: Send + Sync {
         None
     }
 
+    /// Whether a call of `verb` with `params` reads the caller's default read set
+    /// beside the namespace it names (the token's default-visible namespaces), so
+    /// dispatch puts that whole set in the Gate request's `read_set` before the
+    /// check (ADR-007). Answer `true` only for the arguments that make the
+    /// handler read there. `params` are the submitted arguments. Defaults to
+    /// `false`.
+    fn reads_default_read_set(&self, _verb: &str, _params: &Value) -> bool {
+        false
+    }
+
     /// NoteKindSpec declarations for note kinds this pack owns.
     ///
     /// Packs that introduce note kinds with explicit lifecycle semantics

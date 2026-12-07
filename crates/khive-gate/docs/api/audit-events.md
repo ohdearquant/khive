@@ -71,6 +71,9 @@ dispatcher persists for it says so in a top-level payload field. `AuditEvent` an
 - `would_refuse` is computed from the request alone and does not depend on what the
   operation returned. It is omitted when empty, so a deployment without bindings writes the
   same rows as before.
+- Under `namespace_binding_mode = "enforce"` such a request is refused as
+  `namespace_not_bound` and its audit row is a denial. Neither `would_refuse` nor
+  `would_refuse_by_id` is written in that mode.
 
 The runtime's verb dispatcher adds one more top-level payload field after a successful
 call, for records the request did not name:

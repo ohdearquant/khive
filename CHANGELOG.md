@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and writes a binding would refuse (`would_refuse`, `would_refuse_by_id`); nothing is refused.
   A configuration without the keys keeps its behavior and fingerprint. Direct struct literals
   of `khive_runtime::GateSectionConfig` must set the new fields.
+- **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
+  read of a bound namespace by an actor outside its `read` list, or a write by an actor outside
+  its `write` list, is refused as `namespace_not_bound: <actor> may not read "N"`. Configuration
+  load refuses an enforced table that the configured `[actor] id` and `visible_namespaces` reach
+  outside its `read` list. `memory.recall` with `include_source_id` and `knowledge.lint` are
+  checked against the caller's whole default read set. Reads and writes by id are not covered.
+  Rust crates: `NamespaceBindingMode` gains `Enforce`, so an exhaustive `match` needs the arm;
+  `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
 
 ### Server, configuration and CLI
 
