@@ -330,7 +330,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **serde_json is updated to 1.0.157** for RUSTSEC-2026-0649, which affects 1.0.150 (#7541).
+- **serde_json is updated to 1.0.157** for two advisories against 1.0.150 (#7541): RUSTSEC-2026-0649, where
+  deserializing a `RawValue` from a map skips JSON validation, and RUSTSEC-2026-0650, where parsing a `Value`
+  from untrusted input can overflow the stack.
 
 ## [0.26.0] - 2026-12-04
 
