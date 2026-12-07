@@ -435,7 +435,7 @@ static MEMORY_HANDLERS: [HandlerDef; 12] = [
                 name: "include_source_id",
                 param_type: "boolean",
                 required: false,
-                description: "When true every hit carries source_id: the UUID the memory annotates (its source_id at remember time), or null when it has none. Default false.",
+                description: "When true every hit carries source_id: the UUID of the record the memory annotates (its source_id at remember time). source_id is null when the memory annotates nothing, or when that record is deleted or stored outside every namespace the caller can read (an explicit namespace argument does not narrow that set). Default false.",
                 resolution_mode: IdResolutionMode::NotApplicable,
             },
             ParamDef {
