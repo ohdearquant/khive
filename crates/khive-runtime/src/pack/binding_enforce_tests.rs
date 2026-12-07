@@ -8,7 +8,8 @@ use khive_types::{HandlerDef, Pack, VerbCategory, Visibility};
 use serde_json::json;
 
 use crate::pack::{
-    AuditSuccessRowsMode, PackRuntime, RequestIdentity, VerbRegistry, VerbRegistryBuilder,
+    AuditSuccessRowsMode, PackRuntime, RequestIdentity, RequestScope, VerbRegistry,
+    VerbRegistryBuilder,
 };
 use crate::runtime::NamespaceToken;
 use crate::{KhiveRuntime, RuntimeConfig};
@@ -416,4 +417,45 @@ async fn a_feedback_member_is_checked_against_the_bindings() {
             .any(|entry| entry["namespace"] == N && entry["access"] == "read"),
         "{observed:?}"
     );
+}
+
+/// A call under a request scope is checked like any other: a bound namespace in
+/// `scope.read` is a read of it, and `scope.write` is the write.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_scoped_call_is_checked_against_the_bindings_of_its_set() {
+    let rig = make_rig(NamespaceBindingMode::Enforce);
+    let ns = |name: &str| Namespace::parse(name).unwrap();
+    let reads_n = || RequestScope::new(ns("project"), vec![ns("project"), ns(N)], vec![]).unwrap();
+    let writes_n = || RequestScope::new(ns(N), vec![ns(N)], vec![]).unwrap();
+    let call = |verb: &'static str, actor: &'static str, scope: RequestScope| {
+        rig.registry.dispatch_as_with_scope(
+            verb,
+            json!({}),
+            crate::VerifiedActor::new(actor).unwrap(),
+            scope,
+        )
+    };
+
+    let error = call("list", "stranger", reads_n()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("namespace_not_bound: stranger may not read \"private-a\""),
+        "{error}"
+    );
+    let error = call("create", "reader", writes_n()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("namespace_not_bound: reader may not write \"private-a\""),
+        "{error}"
+    );
+    // Controls: actors in the lists make the same calls.
+    call("list", "reader", reads_n())
+        .await
+        .expect("an actor in the read list reads the set");
+    call("create", "owner", writes_n())
+        .await
+        .expect("an actor in both lists writes the namespace");
 }

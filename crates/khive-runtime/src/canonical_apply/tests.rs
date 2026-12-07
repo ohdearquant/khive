@@ -2873,3 +2873,75 @@ mod note_delete_hook {
         }
     }
 }
+
+fn create_in(namespace: &Namespace, name: &str) -> Op {
+    let mut op = entity_create(Uuid::new_v4(), name);
+    if let Op::Create(create) = &mut op {
+        create.namespace = namespace.clone();
+    }
+    op
+}
+
+/// ADR-007, a read set chosen per request: a canonical operation that names a namespace
+/// outside the caller's request scope refuses the whole change set, as a direct call naming
+/// it is refused, also when it follows an operation inside the scope. Control: the same
+/// create naming a member of the scope is prepared.
+#[tokio::test]
+async fn a_canonical_operation_outside_the_request_scope_is_refused() {
+    let f = fixture();
+    let rt = &f.runtime;
+    let project = Namespace::parse("project-mem").unwrap();
+    let outside = Namespace::parse("other-project").unwrap();
+    let scope = crate::RequestScope::new(project.clone(), vec![project.clone()], vec![]).unwrap();
+    let token = rt
+        .authorize(project.clone())
+        .unwrap()
+        .with_request_scope(Some(scope));
+
+    let refused = prepare_canonical_changeset(
+        rt,
+        &registry(),
+        &token,
+        &changeset(vec![create_in(&outside, "outside")]),
+    )
+    .await;
+    let source = match refused {
+        Ok(_) => panic!("a create naming a namespace outside the scope was prepared"),
+        Err(RuntimeError::CanonicalAdmission {
+            op_index: 0,
+            source,
+        }) => *source,
+        Err(other) => panic!("expected a refusal of operation 0, got {other:?}"),
+    };
+    assert!(
+        matches!(&source, RuntimeError::InvalidInput(message) if message.contains(outside.as_str())),
+        "{source:?}"
+    );
+
+    let refused = prepare_canonical_changeset(
+        rt,
+        &registry(),
+        &token,
+        &changeset(vec![
+            create_in(&project, "first"),
+            create_in(&outside, "second"),
+        ]),
+    )
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(RuntimeError::CanonicalAdmission { op_index: 1, .. })
+        ),
+        "the change set is refused at its second operation"
+    );
+
+    prepare_canonical_changeset(
+        rt,
+        &registry(),
+        &token,
+        &changeset(vec![create_in(&project, "inside")]),
+    )
+    .await
+    .expect("a create naming a member of the scope");
+}

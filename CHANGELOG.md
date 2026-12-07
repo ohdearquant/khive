@@ -17,6 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checked against the caller's whole default read set. Reads and writes by id are not covered.
   Rust crates: `NamespaceBindingMode` gains `Enforce`, so an exhaustive `match` needs the arm;
   `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
+- **An embedding host can dispatch a call with a read set it names.**
+  `VerbRegistry::dispatch_as_with_scope(verb, params, verified_actor, scope)` dispatches as
+  `dispatch_as` does and reads exactly the namespaces of a `RequestScope`, with no `local` and no
+  actor namespace added. A call that names no namespace writes the scope's write namespace. A
+  call that names one outside the set is refused before the gate, and a change set with an
+  operation naming one is refused whole. Nested dispatch from a handler's token keeps the
+  scope. Reach by id is unchanged.
+- **A visible namespace that does not parse refuses the call.** An entry of
+  `RequestIdentity.visible_namespaces` that is not a valid namespace was dropped with a warning,
+  so the call read a smaller set. It now refuses the call as invalid input naming the entry, on
+  ordinary dispatch, intercepted reads and registry search, and a daemon frame carrying one is
+  refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
+  struct literal that names every field must set it (`scope: None`).
 
 ### Server, configuration and CLI
 
@@ -34,6 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every window could hold a request open without limit. The timeout is now one deadline for
   the round trip, and a request that passes it raises `TransportError` naming the timeout
   (#7547).
+
+### Comm, schedule and tasks
+
+- **Due acknowledgements can be read per recipient.**
+  `RecipientTransportStore::list_due_acknowledgements_for_recipient` and
+  `KhiveRuntime::due_acknowledgements_for_recipient` return only the due entries whose binding
+  names the given `recipient_agent_id`, oldest first, with the same 1,000-entry page bound. A
+  store-wide read could fill every page with other recipients' older pending entries, so a
+  recipient's own acknowledgements were never reached. Migration V73 adds the index the new read
+  uses (#7543).
 
 ## [0.27.0] - 2026-12-07
 

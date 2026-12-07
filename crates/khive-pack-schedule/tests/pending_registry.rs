@@ -23,6 +23,7 @@ fn identity(namespace: &str) -> RequestIdentity {
         owned_namespaces: vec![],
         process_ref: None,
         request_id: None,
+        scope: None,
     }
 }
 
