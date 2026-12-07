@@ -512,6 +512,24 @@ class CoverageRatchetWorkflowTests(unittest.TestCase):
         # reporting and failing steps above to run at all.
         self.assertLess(int(step[0]), int(job[0]))
 
+    def test_measurement_builds_off_the_root_volume_and_logs_the_margin(self):
+        measurement = indented_block(workflow_text("ci.yml"), "coverage-measurement", 2)
+        # The instrumented target dir left the root volume near 1 GiB free and
+        # the store's free-space floor refused test writes under /tmp. The
+        # build output moves to the second volume when it is mounted.
+        free = step_block(measurement, "Free runner disk (Linux)")
+        self.assertIn("if mountpoint -q /mnt; then", free)
+        self.assertIn('echo "CARGO_TARGET_DIR=/mnt/cargo-target" >> "$GITHUB_ENV"', free)
+        self.assertNotIn("TMPDIR", measurement)
+        # The free space before and after the measurement is in every log,
+        # including a run whose measurement failed.
+        compute = step_block(measurement, "Compute coverage")
+        self.assertLess(compute.index("df -h / /mnt"), compute.index("cargo llvm-cov"))
+        after = step_block(measurement, "Disk after coverage")
+        self.assertIn("if: always()", after)
+        self.assertIn("continue-on-error: true", after)
+        self.assertIn("df -h / /mnt", after)
+
 
 class AutoMergeGuardWorkflowTests(unittest.TestCase):
     def test_push_guard_has_only_required_write_permissions(self):

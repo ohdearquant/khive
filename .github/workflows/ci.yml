@@ -2229,6 +2229,13 @@ jobs:
       # normal target dir, overflowing the ubuntu runner's ~21GB and surfacing as
       # `No space left on device`. The matrix `ci` job already purges the unused
       # preinstalled toolchains to reclaim ~25GB; this gate needs the same purge.
+      #
+      # Even after the purge, the instrumented target dir left the root volume
+      # near 1 GiB free, so the store's own free-space floor refused test writes
+      # under /tmp. The build output therefore goes to the runner's second
+      # volume at /mnt when one is mounted, which leaves the root volume, and
+      # the tests' temporary directories on it, the space the target used. The
+      # floor itself is not changed.
       - name: Free runner disk (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -2236,6 +2243,14 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force || true
           df -h /
+          if mountpoint -q /mnt; then
+            sudo mkdir -p /mnt/cargo-target
+            sudo chown "$(id -u):$(id -g)" /mnt/cargo-target
+            echo "CARGO_TARGET_DIR=/mnt/cargo-target" >> "$GITHUB_ENV"
+            df -h /mnt
+          else
+            echo "::warning title=No second volume::/mnt is not a mount point, so the coverage build stays on the root volume."
+          fi
           # Runner speed varies between runs; name the machine so a slow coverage run can be read.
           nproc
           grep -m1 'model name' /proc/cpuinfo || true
@@ -2346,10 +2361,17 @@ jobs:
           else
             echo "coverage profile diagnostics unavailable; running the original coverage command" >&2
           fi
+          # The free space on both volumes before the measurement; the step
+          # below prints it again after, so every run's margin is in its log.
+          df -h / /mnt || df -h /
           cargo llvm-cov --workspace --summary-only --json > /tmp/cov.json
           CURRENT=$(jq -r '.data[0].totals.lines.percent' /tmp/cov.json)
           echo "Current line coverage: ${CURRENT}%"
           echo "current=${CURRENT}" >> "$GITHUB_OUTPUT"
+      - name: Disk after coverage
+        if: always()
+        continue-on-error: true
+        run: df -h / /mnt || df -h /
       - name: Collect failed coverage profiles
         if: always() && steps.compute_coverage.outcome == 'failure' && steps.compute_coverage.outputs.profile_diagnostics != ''
         continue-on-error: true
