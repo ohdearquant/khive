@@ -85,6 +85,30 @@ pub(super) fn masked_audit_event(
     audit
 }
 
+/// [`masked_audit_event`] carrying, on an allow, the namespace bindings the
+/// request crosses in observe mode (ADR-007).
+pub(super) fn observed_audit_event(
+    gate: &dyn khive_gate::Gate,
+    gate_req: &GateRequest,
+    decision: &GateDecision,
+) -> AuditEvent {
+    let mut audit = masked_audit_event(gate_req, decision, gate.impl_name());
+    if decision.is_allow() {
+        audit.would_refuse = gate.would_refuse(gate_req);
+    }
+    audit
+}
+
+/// Stamp `would_refuse_by_id` (ADR-007 observe mode) on a dispatch audit row.
+pub(super) fn stamp_would_refuse_by_id(event: &mut Event, by_id: &[khive_gate::WouldRefuseById]) {
+    if by_id.is_empty() {
+        return;
+    }
+    if let Value::Object(ref mut payload) = event.payload {
+        payload.insert("would_refuse_by_id".into(), serde_json::json!(by_id));
+    }
+}
+
 /// Closed retention assignment for the generic dispatch producer only.
 fn expendable_dispatch_audit(kind: EventKind, verb: &str) -> bool {
     kind == EventKind::Audit
@@ -1029,6 +1053,9 @@ pub fn resolve_explicit_namespace(
 #[path = "stream_truncate_audit_tests.rs"]
 mod stream_truncate_tests;
 
+#[cfg(test)]
+#[path = "binding_observe_tests.rs"]
+mod binding_observe_tests;
 #[cfg(test)]
 #[path = "audit_retention_tests.rs"]
 mod retention_tests;

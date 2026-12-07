@@ -53,6 +53,10 @@ pub use git_public_write::{GitPublicWriteField, GitPublicWriteRule};
 #[path = "engine_config_load.rs"]
 mod load;
 
+#[path = "engine_config_gate_bindings.rs"]
+mod gate_bindings;
+pub use gate_bindings::NamespaceBindingRow;
+
 // ---- Error type ----
 
 /// Errors produced while loading or validating a `KhiveConfig`.
@@ -162,6 +166,8 @@ pub enum ConfigError {
     InvalidGrantedActorId { id: String, reason: String },
     #[error("[gate].deny_writes_for is invalid: {reason}")]
     InvalidWriteDenyPatterns { reason: String },
+    #[error("[gate].namespace_bindings is invalid: {reason}")]
+    InvalidNamespaceBindings { reason: String },
 
     #[error("duplicate backend name: {name:?}")]
     DuplicateBackendName { name: String },
@@ -476,6 +482,16 @@ pub struct GateSectionConfig {
     /// Case-sensitive; only `*` is a wildcard. Does not enroll a caller.
     #[serde(default)]
     pub deny_writes_for: Vec<String>,
+
+    /// Namespace bindings (ADR-007): one row per namespace with the exact actor
+    /// ids that may read and write it. Rows need `namespace_binding_mode`.
+    #[serde(default)]
+    pub namespace_bindings: Vec<NamespaceBindingRow>,
+
+    /// How bindings apply. Only `observe` is accepted: a request a binding
+    /// would refuse is admitted and recorded on its audit row.
+    #[serde(default)]
+    pub namespace_binding_mode: Option<khive_gate::NamespaceBindingMode>,
 }
 
 // ---- Per-pack backend config (ADR-028) ----
@@ -2555,6 +2571,7 @@ impl KhiveConfig {
                 .map_err(|error| ConfigError::InvalidWriteDenyPatterns {
                     reason: error.to_string(),
                 })?;
+            gate.validate_namespace_bindings()?;
             for id in &gate.granted_actors {
                 if id.is_empty() {
                     return Err(ConfigError::InvalidGrantedActorId {

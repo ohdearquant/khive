@@ -310,6 +310,88 @@ fn gate_config_disclosure_counts_anonymous_separately_from_attributed_local() {
     }
 }
 
+struct BindingCapture(Arc<Mutex<Vec<CapturedEvent>>>);
+
+impl tracing::Subscriber for BindingCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "khive.boot" {
+            return;
+        }
+        let mut captured = CapturedEvent::default();
+        event.record(&mut captured);
+        if captured
+            .fields
+            .get("message")
+            .is_some_and(|message| message.starts_with("namespace binding"))
+        {
+            self.0.lock().unwrap().push(captured);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn a_default_read_set_reaching_a_bound_namespace_starts_and_is_named_in_observe_mode() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let bindings = "namespace_binding_mode = 'observe'\n[[gate.namespace_bindings]]\nnamespace = 'private-a'\nread = ['actor:reader']\nwrite = ['actor:reader']\n";
+    for (actor, named) in [("actor:stranger", true), ("actor:reader", false)] {
+        let path = write_config(
+            dir.path(),
+            &format!(
+                "[actor]\nid = '{actor}'\nvisible_namespaces = ['private-a']\n[gate]\ngranted_actors = ['{actor}']\n{bindings}"
+            ),
+        );
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(BindingCapture(Arc::clone(&captured)), || {
+            resolve_runtime_config(RuntimeConfigInputs {
+                db: Some(":memory:"),
+                config: Some(&path),
+                namespace: Namespace::local(),
+                namespace_explicit: true,
+                actor_explicit: true,
+                no_embed: true,
+                packs: Some(vec!["kg".to_string()]),
+                brain_profile: None,
+            })
+            .expect("observe mode starts")
+        });
+        let events = captured.lock().unwrap();
+        let configured: Vec<_> = events
+            .iter()
+            .filter(|event| event.fields["message"] == "namespace bindings configured")
+            .collect();
+        assert_eq!(configured.len(), 1, "{events:?}");
+        assert_eq!(configured[0].fields["namespace_binding_count"], "1");
+        assert_eq!(configured[0].fields["namespace_binding_mode"], "observe");
+        let reaches: Vec<_> = events
+            .iter()
+            .filter(|event| event.fields["message"].starts_with("namespace binding:"))
+            .collect();
+        assert_eq!(reaches.len(), usize::from(named), "{actor}: {events:?}");
+        if named {
+            assert_eq!(reaches[0].fields["actor"], actor);
+            assert_eq!(reaches[0].fields["namespace"], "private-a");
+            assert_eq!(reaches[0].fields["access"], "read");
+        }
+    }
+}
+
 struct RestoreCwd(PathBuf);
 impl Drop for RestoreCwd {
     fn drop(&mut self) {

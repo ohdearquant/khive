@@ -95,6 +95,7 @@ fn config_error_root(err: &ConfigError) -> &ConfigError {
 }
 
 include!("engine_config_env_additional_tests.rs");
+include!("engine_config_gate_binding_tests.rs");
 
 #[test]
 fn test_load_minimal_config() {

@@ -21,9 +21,10 @@ use super::request_identity::edge_endpoint_table;
 use super::IdResolutionMode;
 use super::{
     append_audit_event_best_effort, fold_audit_obligation, identifier_resolution_help_for,
-    link_audit_success_from_result, masked_audit_event, persist_git_digest_receipt,
-    resolution_mode_contract, resolve_explicit_namespace, GitDigestReceiptOutcome,
-    InterceptedDispatchResult, RequestIdentity, VerbRegistry, VerifiedActor,
+    link_audit_success_from_result, observed_audit_event, persist_git_digest_receipt,
+    resolution_mode_contract, resolve_explicit_namespace, stamp_would_refuse_by_id,
+    GitDigestReceiptOutcome, InterceptedDispatchResult, RequestIdentity, VerbRegistry,
+    VerifiedActor,
 };
 
 impl VerbRegistry {
@@ -310,7 +311,7 @@ impl VerbRegistry {
         let gate_decision = khive_gate::check_with_mailbox_policy(self.gate.as_ref(), &gate_req);
         let mut deferred_audit = match gate_decision {
             Ok(decision) => {
-                let audit = masked_audit_event(&gate_req, &decision, self.gate.impl_name());
+                let audit = observed_audit_event(self.gate.as_ref(), &gate_req, &decision);
                 tracing::info!(
                     audit_event = %serde_json::to_string(&audit)
                         .unwrap_or_else(|_| "{\"error\":\"serialize\"}".into()),
@@ -431,7 +432,12 @@ impl VerbRegistry {
         let Some(store) = &self.event_store else {
             return Ok(());
         };
-        let success_row = self.audit_success_row_action(verb, result.ok());
+        let by_id = result
+            .ok()
+            .map(|value| self.gate.would_refuse_by_id(gate_req, value))
+            .unwrap_or_default();
+        let observed = !audit.would_refuse.is_empty() || !by_id.is_empty();
+        let success_row = self.audit_success_row_action_observed(verb, result.ok(), observed);
         if success_row.is_skipped() {
             return Ok(());
         }
@@ -506,6 +512,7 @@ impl VerbRegistry {
             }
             Err(error) => stamp_handler_error(&mut event, error),
         }
+        stamp_would_refuse_by_id(&mut event, &by_id);
         let producer = if result.is_ok() {
             crate::audit_batch::AuditProducer::DispatchSucceeded
         } else {
@@ -967,7 +974,7 @@ impl VerbRegistry {
                 let is_deny = matches!(decision, GateDecision::Deny { .. });
 
                 // Emit audit event via tracing.
-                let audit = masked_audit_event(&gate_req, &decision, self.gate.impl_name());
+                let audit = observed_audit_event(self.gate.as_ref(), &gate_req, &decision);
                 tracing::info!(
                     audit_event = %serde_json::to_string(&audit)
                         .unwrap_or_else(|_| "{\"error\":\"serialize\"}".into()),
@@ -1206,7 +1213,16 @@ impl VerbRegistry {
                     || git_digest_receipt_outcome == Some(GitDigestReceiptOutcome::BuildRejected);
                 if let (true, Some(audit)) = (needs_generic_audit, deferred_audit.take()) {
                     if let Some(store) = &self.event_store {
-                        let success_row = self.audit_success_row_action(verb, result.as_ref().ok());
+                        let by_id = result
+                            .as_ref()
+                            .map(|value| self.gate.would_refuse_by_id(&gate_req, value))
+                            .unwrap_or_default();
+                        let observed = !audit.would_refuse.is_empty() || !by_id.is_empty();
+                        let success_row = self.audit_success_row_action_observed(
+                            verb,
+                            result.as_ref().ok(),
+                            observed,
+                        );
                         let is_link_singleton =
                             verb == "link" && gate_req.args.get("links").is_none();
                         // Read-only pass over `result` first: every arm below
@@ -1369,6 +1385,7 @@ impl VerbRegistry {
                                 if let Err(error) = &result {
                                     stamp_handler_error(&mut storage_event, error);
                                 }
+                                stamp_would_refuse_by_id(&mut storage_event, &by_id);
                                 if let Some(diagnostic) =
                                     gtd_evidence.diagnostic(&gate_req.namespace)
                                 {

@@ -59,4 +59,37 @@ fn emit(config: Option<&KhiveConfig>, source: Option<&Path>) {
         public_write_rule_count,
         "gate configuration selection resolved"
     );
+    if let (Some(config), Some(table)) = (
+        config,
+        gate.and_then(|gate| gate.namespace_binding_table().ok().flatten()),
+    ) {
+        disclose_namespace_bindings(config, &table);
+    }
+}
+
+/// Report a binding table, and each bound namespace the configured default read
+/// set puts in reach of an actor outside its `read` list (ADR-007 point 4). In
+/// observe mode the daemon starts and records each such read on its audit row.
+fn disclose_namespace_bindings(config: &KhiveConfig, table: &khive_runtime::NamespaceBindings) {
+    tracing::info!(
+        target: "khive.boot",
+        namespace_binding_count = table.len(),
+        namespace_binding_mode = table.mode().as_str(),
+        "namespace bindings configured"
+    );
+    let visible = config
+        .actor
+        .visible_namespaces
+        .as_deref()
+        .unwrap_or_default();
+    for refusal in table.default_read_set_refusals(config.actor.id.as_deref(), visible) {
+        tracing::warn!(
+            target: "khive.boot",
+            actor = %refusal.actor,
+            namespace = %refusal.namespace,
+            access = "read",
+            mode = table.mode().as_str(),
+            "namespace binding: the configured default read set reaches a bound namespace"
+        );
+    }
 }

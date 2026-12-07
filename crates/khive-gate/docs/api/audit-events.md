@@ -16,6 +16,7 @@ tracing and, when configured, to the runtime event store.
 | `session_id`                 | request-context correlation token when present                           |
 | `op_index`                   | zero-based parser position within the request, or `null` when unknown    |
 | `ref_resolution`             | `"literal"` or `"resolved"`, or `null` together with an unknown position |
+| `would_refuse`               | namespace bindings an allowed request would break; absent when none      |
 
 Field names are a public wire contract. Adding a field is compatible; removing or renaming one
 requires an architectural compatibility decision. `obligations` is always serialized so non-Rust
@@ -54,6 +55,37 @@ retains the originating operation; spawned background tasks do not inherit the s
 Explicitly deferred transactional producers can carry an owned attribution snapshot.
 Reusable token-scoped event stores do not retain an operation position between calls.
 No argument values or argument digests are added by these fields.
+
+## Namespace binding observations
+
+With `[gate].namespace_binding_mode = "observe"` (see the crate README), an allowed request
+that a namespace binding would refuse is still allowed, and its audit row says so:
+
+```json
+{ "would_refuse": [{ "actor": "lambda:b", "namespace": "lambda:a", "access": "write" }] }
+```
+
+- `actor` is the caller's label (`ActorRef::label`), `namespace` the bound namespace, and `access` is `"read"`
+  for a namespace of the request's read set or `"write"` for its write namespace.
+- `would_refuse` is computed from the request alone, before the operation runs. It is
+  omitted when empty, so a deployment without bindings writes the same rows as before.
+
+The runtime's verb dispatcher adds one more top-level payload field after a successful
+call, for records the request did not name:
+
+```json
+{ "would_refuse_by_id": [{ "actor": "lambda:b", "namespace": "lambda:a", "access": "read", "record_id": "6f1c...", "parameter": "id" }] }
+```
+
+- A record is any object of the call's result that carries a string `id` and a string
+  `namespace`. A record of a bound namespace outside the request's read set is a read.
+  For an operation that writes, a record an argument named (the whole id, or a prefix of
+  at least 8 characters) outside the request's write namespace is a write.
+- `parameter` names the argument that named the record, and is absent when none did.
+- A record whose result object omits its namespace is not seen.
+
+A row carrying either field is always written, also where successful rows of that verb
+are otherwise omitted or sampled.
 
 ## Client working directory (anonymous rows)
 
