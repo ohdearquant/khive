@@ -149,6 +149,8 @@ pub struct NamespaceToken {
     /// Namespaces the caller declared it owns (`[actor] owned_namespaces`).
     /// Read only through [`NamespaceToken::owns`]; it never widens visibility.
     owned: Vec<Namespace>,
+    /// The host-chosen scope of the call that minted this token (ADR-007).
+    request_scope: Option<crate::pack::RequestScope>,
     _sealed: private::Sealed,
 }
 
@@ -182,6 +184,7 @@ impl NamespaceToken {
             actor_verified: false,
             process_ref: None,
             owned: Vec::new(),
+            request_scope: None,
             _sealed: private::Sealed,
         }
     }
@@ -365,6 +368,23 @@ impl NamespaceToken {
 
     pub(crate) fn with_owned_namespaces(mut self, owned: Vec<Namespace>) -> Self {
         self.owned = owned;
+        self
+    }
+
+    /// The scope a host chose for the call that minted this token, when it was made
+    /// through `VerbRegistry::dispatch_as_with_scope` or dispatched from a token
+    /// minted inside such a call (ADR-007). A call under a scope reads exactly
+    /// [`crate::RequestScope::read`] and writes [`crate::RequestScope::write`] when it
+    /// names no namespace. A token reminted by [`Self::with_namespace`] carries none.
+    pub fn request_scope(&self) -> Option<&crate::pack::RequestScope> {
+        self.request_scope.as_ref()
+    }
+
+    pub(crate) fn with_request_scope(
+        mut self,
+        request_scope: Option<crate::pack::RequestScope>,
+    ) -> Self {
+        self.request_scope = request_scope;
         self
     }
 

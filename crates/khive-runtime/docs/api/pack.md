@@ -212,6 +212,37 @@ A shared host sets `RuntimeConfig::quiet_operator` on each runtime serving Comm 
 `comm.quiet` through `dispatch_as` after authenticating that operator. The ordinary Gate also
 applies to operator requests.
 
+## dispatch_as_with_scope
+
+For an embedding host that serves several projects from one registry and needs each request to
+read only its own project's namespaces. It dispatches as `dispatch_as` does, with
+`verified_actor` as the verified effective actor, and takes the call's namespaces from a
+`RequestScope` instead of the registry's baked lists (ADR-007):
+
+- The call reads exactly `scope.read()`. Dispatch adds neither `local` nor the actor's own
+  namespace; a host that wants either read puts it in the set.
+- A call that names no `namespace` writes `scope.write()`. A call that names a namespace outside
+  `scope.read()` is refused as invalid input before the Gate is asked.
+- `scope.owned()` replaces the registry's `owned_namespaces` for the call.
+- A nested dispatch made with `RequestIdentity::from_token` keeps the scope.
+- The Gate request carries `scope.read()` as its read set and the namespace the call writes as
+  its write namespace.
+
+`RequestScope::new(write, read, owned)` refuses an empty read set, a write namespace outside the
+read set, an owned namespace outside it, `local` as an owned namespace, and an owned namespace
+listed twice. `dispatch_as_with_scope` also refuses a scope whose owned list holds the verified
+actor's id. Records named by id are reached as on any other path (ADR-007 Rule 9): a host that
+treats a project as an access boundary checks the ids a request carries.
+
+The scope is set only by this entry and copied only by `from_token`. No wire form carries it: a
+daemon frame always dispatches with no scope.
+
+**Host trust.** `dispatch_as`, `dispatch_with_identity` and `dispatch_as_with_scope` take the
+acting principal and the read set as Rust-side arguments that only code holding a `VerbRegistry`
+can pass, and the runtime compares neither with a baked list. The host is trusted for both. The
+runtime-side bound is the Gate: with namespace bindings in `enforce` mode, a call whose read set
+or write namespace breaks a binding is refused whole.
+
 ## dispatch_with_identity
 
 `identity = None` behaves exactly like `VerbRegistry::dispatch`. `identity = Some(id)` uses

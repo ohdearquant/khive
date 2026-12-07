@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checked against the caller's whole default read set. Reads and writes by id are not covered.
   Rust crates: `NamespaceBindingMode` gains `Enforce`, so an exhaustive `match` needs the arm;
   `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
+- **An embedding host can dispatch a call with a read set it names.**
+  `VerbRegistry::dispatch_as_with_scope(verb, params, verified_actor, scope)` dispatches as
+  `dispatch_as` does and reads exactly the namespaces of a `RequestScope`, with no `local` and no
+  actor namespace added. A call that names no namespace writes the scope's write namespace, and a
+  call that names one outside the set is refused before the gate. Nested dispatch from a
+  handler's token keeps the scope. Reach by id is unchanged.
+- **A visible namespace that does not parse refuses the call.** An entry of
+  `RequestIdentity.visible_namespaces` that is not a valid namespace was dropped with a warning,
+  so the call read a smaller set. It now refuses the call as invalid input naming the entry, on
+  ordinary dispatch, intercepted reads and registry search, and a daemon frame carrying one is
+  refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
+  struct literal that names every field must set it (`scope: None`).
 
 ## [0.27.0] - 2026-12-07
 

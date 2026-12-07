@@ -208,10 +208,14 @@ pub(super) fn check_remember_fields<'a>(
     Ok((memory_type, extra_properties))
 }
 
-/// The namespace a caller's own writes land in: the namespace spelled by the
-/// actor id. `memory.apply_batch` uses it to look up keyed rows and to write
+/// The namespace a caller's own writes land in: the request scope's write
+/// namespace when the call carries one (ADR-007), else the namespace spelled by
+/// the actor id. `memory.apply_batch` uses it to look up keyed rows and to write
 /// edges where `memory.remember` writes the rows.
 pub(crate) fn actor_namespace(token: &NamespaceToken) -> Result<Namespace, RuntimeError> {
+    if let Some(request_scope) = token.request_scope() {
+        return Ok(request_scope.write().clone());
+    }
     let actor_id = token.actor().id.as_str();
     Namespace::parse(actor_id).map_err(|e| {
         RuntimeError::InvalidInput(format!(
@@ -221,8 +225,9 @@ pub(crate) fn actor_namespace(token: &NamespaceToken) -> Result<Namespace, Runti
 }
 
 /// Where `memory.remember` writes when no internal target is set: the named
-/// namespace, else the actor's own namespace for an attributed caller, else `None`,
-/// the token's own namespace. Dispatch gives the Gate the same answer as the call's
+/// namespace, else the request scope's write namespace when the call carries one,
+/// else the actor's own namespace for an attributed caller, else `None`, the
+/// token's own namespace. Dispatch gives the Gate the same answer as the call's
 /// write namespace (ADR-007).
 pub(crate) fn remember_write_namespace(
     token: &NamespaceToken,
@@ -233,7 +238,7 @@ pub(crate) fn remember_write_namespace(
             .map(Some)
             .map_err(|e| RuntimeError::InvalidInput(format!("invalid namespace {ns_str:?}: {e}")));
     }
-    if token.actor().is_anonymous() {
+    if token.actor().is_anonymous() && token.request_scope().is_none() {
         return Ok(None);
     }
     actor_namespace(token).map(Some)
