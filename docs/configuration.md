@@ -88,6 +88,14 @@ or its own backend through the multi-backend mounts), or install a programmatic
 `Gate` that refuses by namespace. See
 [Namespace is not isolation](multi-backend.md#namespace-is-not-isolation).
 
+`[[gate.namespace_bindings]]` rows with `namespace_binding_mode = "observe"`
+name, for each bound namespace, the exact actors that may read it and write it.
+Observe mode refuses nothing: it records on each request's audit row the reads
+and writes a binding would have refused. The keys, their validation and the
+audit fields are in the khive-gate
+[README](../crates/khive-gate/README.md#namespace-bindings-observe-mode) and
+[audit events](../crates/khive-gate/docs/api/audit-events.md#namespace-binding-observations).
+
 ### Brain read scope
 
 Brain event counts, profile resolution, and binding listing default to the

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::{ActorRef, GateDecision, GateError, GateRequest};
+use crate::{ActorRef, GateDecision, GateError, GateRequest, WouldRefuse, WouldRefuseById};
 
 /// Authorization gate consulted before each verb dispatch.
 ///
@@ -39,6 +39,23 @@ pub trait Gate: Send + Sync + std::fmt::Debug {
     /// serve requests under a different policy.
     fn configuration_fingerprint(&self) -> Option<&str> {
         None
+    }
+
+    /// The namespace bindings an admitted `req` crosses in observe mode
+    /// (ADR-007). The dispatcher records them on the request's audit row. The
+    /// default, for a gate with no bindings, is none.
+    fn would_refuse(&self, _req: &GateRequest) -> Vec<WouldRefuse> {
+        Vec::new()
+    }
+
+    /// The records of bound namespaces in an admitted call's `result` that the
+    /// request did not name, in observe mode (ADR-007). The default is none.
+    fn would_refuse_by_id(
+        &self,
+        _req: &GateRequest,
+        _result: &serde_json::Value,
+    ) -> Vec<WouldRefuseById> {
+        Vec::new()
     }
 }
 

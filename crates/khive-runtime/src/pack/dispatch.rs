@@ -21,9 +21,10 @@ use super::request_identity::edge_endpoint_table;
 use super::IdResolutionMode;
 use super::{
     append_audit_event_best_effort, fold_audit_obligation, identifier_resolution_help_for,
-    link_audit_success_from_result, masked_audit_event, persist_git_digest_receipt,
-    resolution_mode_contract, resolve_explicit_namespace, GitDigestReceiptOutcome,
-    InterceptedDispatchResult, RequestIdentity, VerbRegistry, VerifiedActor,
+    link_audit_success_from_result, masked_audit_event, observe_bindings,
+    persist_git_digest_receipt, resolution_mode_contract, resolve_explicit_namespace,
+    stamp_observed_bindings, GitDigestReceiptOutcome, InterceptedDispatchResult, RequestIdentity,
+    VerbRegistry, VerifiedActor,
 };
 
 impl VerbRegistry {
@@ -379,6 +380,7 @@ impl VerbRegistry {
             let outcome = persist_git_digest_receipt(
                 self.event_store.as_ref(),
                 self.audit_batch.as_ref(),
+                self.gate.as_ref(),
                 &gate_req,
                 deferred_audit.as_ref(),
                 &mut receipt_result,
@@ -431,7 +433,9 @@ impl VerbRegistry {
         let Some(store) = &self.event_store else {
             return Ok(());
         };
-        let success_row = self.audit_success_row_action(verb, result.ok());
+        let observed = observe_bindings(self.gate.as_ref(), gate_req, result.ok());
+        let success_row =
+            self.audit_success_row_action_observed(verb, result.ok(), observed.is_some());
         if success_row.is_skipped() {
             return Ok(());
         }
@@ -506,6 +510,7 @@ impl VerbRegistry {
             }
             Err(error) => stamp_handler_error(&mut event, error),
         }
+        stamp_observed_bindings(&mut event, observed.as_deref());
         let producer = if result.is_ok() {
             crate::audit_batch::AuditProducer::DispatchSucceeded
         } else {
@@ -1182,6 +1187,7 @@ impl VerbRegistry {
                         persist_git_digest_receipt(
                             self.event_store.as_ref(),
                             self.audit_batch.as_ref(),
+                            self.gate.as_ref(),
                             &gate_req,
                             deferred_audit.as_ref(),
                             &mut result,
@@ -1206,7 +1212,13 @@ impl VerbRegistry {
                     || git_digest_receipt_outcome == Some(GitDigestReceiptOutcome::BuildRejected);
                 if let (true, Some(audit)) = (needs_generic_audit, deferred_audit.take()) {
                     if let Some(store) = &self.event_store {
-                        let success_row = self.audit_success_row_action(verb, result.as_ref().ok());
+                        let observed =
+                            observe_bindings(self.gate.as_ref(), &gate_req, result.as_ref().ok());
+                        let success_row = self.audit_success_row_action_observed(
+                            verb,
+                            result.as_ref().ok(),
+                            observed.is_some(),
+                        );
                         let is_link_singleton =
                             verb == "link" && gate_req.args.get("links").is_none();
                         // Read-only pass over `result` first: every arm below
@@ -1251,6 +1263,10 @@ impl VerbRegistry {
                                         .with_payload_schema_version(2)
                                         .with_duration_us(dispatch_us);
                                         stamp_client_cwd(&mut storage_event, &gate_req);
+                                        stamp_observed_bindings(
+                                            &mut storage_event,
+                                            observed.as_deref(),
+                                        );
                                         append_audit_event_best_effort(
                                             self.audit_batch.as_ref(),
                                             store,
@@ -1267,7 +1283,7 @@ impl VerbRegistry {
                                             "link audit v2 enrichment parse failed; \
                                              falling back to v1 audit shape"
                                         );
-                                        let storage_event = self
+                                        let mut storage_event = self
                                             .build_dispatch_audit_event(
                                                 &gate_req,
                                                 &audit,
@@ -1275,6 +1291,10 @@ impl VerbRegistry {
                                                 Some(resource),
                                             )
                                             .with_duration_us(dispatch_us);
+                                        stamp_observed_bindings(
+                                            &mut storage_event,
+                                            observed.as_deref(),
+                                        );
                                         append_audit_event_best_effort(
                                             self.audit_batch.as_ref(),
                                             store,
@@ -1369,6 +1389,7 @@ impl VerbRegistry {
                                 if let Err(error) = &result {
                                     stamp_handler_error(&mut storage_event, error);
                                 }
+                                stamp_observed_bindings(&mut storage_event, observed.as_deref());
                                 if let Some(diagnostic) =
                                     gtd_evidence.diagnostic(&gate_req.namespace)
                                 {
@@ -1481,6 +1502,10 @@ impl VerbRegistry {
                     Some(crate::cost_unit::base_resource_payload(request_id)),
                 );
                 stamp_error_class(&mut storage_event, failure.audit_error_class());
+                stamp_observed_bindings(
+                    &mut storage_event,
+                    observe_bindings(self.gate.as_ref(), &gate_req, None).as_deref(),
+                );
                 // Dispatch already returns `UnknownVerb` below regardless, so
                 // — as with the deny paths above — there is no success
                 // outcome to fold a commit failure into.

@@ -101,6 +101,43 @@ this setting does not authenticate a label or prevent a same-UID operator from
 changing configuration or identity. `help=true` retains its existing pure
 introspection path before the operation gate.
 
+## Namespace bindings (observe mode)
+
+The same table can bind a namespace to the exact actors that may read it and
+write it (ADR-007):
+
+```toml
+[gate]
+granted_actors = ["lambda:a", "lambda:b"]
+namespace_binding_mode = "observe"
+
+[[gate.namespace_bindings]]
+namespace = "lambda:a"
+read = ["lambda:a", "lambda:b"]
+write = ["lambda:a"]
+```
+
+Each row names one namespace exactly and two independent lists of actor ids.
+Both lists are required and any other key is refused. A row may not name
+`local`, two rows may not name one namespace, and every namespace and actor id
+must parse as a namespace. Rows without `namespace_binding_mode`, or the mode
+without rows, fail configuration load. `observe` is the only accepted mode.
+
+In `observe` mode a binding refuses nothing. For each request the gate allows,
+every bound namespace of the request's read set is a read, and its write
+namespace is a write when the verb is anything but a reviewed `Read` operation
+of the [operation table](docs/api/operation-access.md). An actor outside the
+matching list is recorded on the request's audit row as `would_refuse`; records
+returned or written by id that the request did not name are recorded as
+`would_refuse_by_id` ([audit events](docs/api/audit-events.md)). The anonymous
+caller is in no list. Bindings do not enroll an actor.
+
+Omitting both keys preserves the gate's behavior and its fingerprint. A table
+changes the fingerprint, which then covers the mode and every row. At startup
+the MCP server logs one warning for each bound namespace that the configured
+`[actor] id` and `visible_namespaces` reach without that id in the row's `read`
+list, and starts.
+
 ## Runtime placement
 
 `khive-gate` sits below `khive-runtime`, which holds the `RuntimeConfig.gate: GateRef`

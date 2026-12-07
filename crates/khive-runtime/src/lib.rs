@@ -205,11 +205,12 @@ pub use engine_config::{
     BlobConfig, BrainSectionConfig, CodeIngestSectionConfig, CodeMapConfig, ComputerEndpoint,
     ComputerKey, ComputerKeyError, ComputerKeyRefusal, ComputerSectionConfig, ConfigError,
     EngineConfig, GateSectionConfig, GitDigestSectionConfig, GitRepoAccess, GitWriteEntryConfig,
-    GitWriteSectionConfig, KhiveConfig, KnowledgeSectionConfig, MemorySectionConfig, PackConfig,
-    ResolvedWalCeiling, ShareSectionConfig, ShareTargetConfig, StorageSectionConfig,
-    COMMAND_RUNNING_PACKS, COMPUTER_ROUTABLE_PACKS, DEFAULT_COMPUTER_CALL_TIMEOUT_S,
-    DEFAULT_SHARE_FILES, DEFAULT_SHARE_TOTAL_BYTES, MAX_COMPUTER_CALL_TIMEOUT_S,
-    MAX_COMPUTER_KEY_BYTES, MAX_SHARE_FILES, MAX_SHARE_FILE_BYTES, MAX_SHARE_TOTAL_BYTES,
+    GitWriteSectionConfig, KhiveConfig, KnowledgeSectionConfig, MemorySectionConfig,
+    NamespaceBindingRow, PackConfig, ResolvedWalCeiling, ShareSectionConfig, ShareTargetConfig,
+    StorageSectionConfig, COMMAND_RUNNING_PACKS, COMPUTER_ROUTABLE_PACKS,
+    DEFAULT_COMPUTER_CALL_TIMEOUT_S, DEFAULT_SHARE_FILES, DEFAULT_SHARE_TOTAL_BYTES,
+    MAX_COMPUTER_CALL_TIMEOUT_S, MAX_COMPUTER_KEY_BYTES, MAX_SHARE_FILES, MAX_SHARE_FILE_BYTES,
+    MAX_SHARE_TOTAL_BYTES,
 };
 pub use error::{
     fts_text_leg_or_err, AdmissionFailureContext, AuditObligationFailure, AuditObligationReason,
@@ -249,7 +250,8 @@ pub use khive_db::{
 pub use khive_gate::{
     classify_operation, is_valid_mailbox_actor_label, split_stamped_label, ActorRef, AllowAllGate,
     AuditDecision, AuditEvent, CallerEnrollmentGate, Gate, GateContext, GateDecision, GateError,
-    GateRef, GateRequest, MailboxPolicyError, MailboxReadGate, Obligation, OperationAccess,
+    GateRef, GateRequest, MailboxPolicyError, MailboxReadGate, NamespaceBindingMode,
+    NamespaceBindings, Obligation, OperationAccess, WouldRefuse, WouldRefuseById,
     CLASSIFIED_OPERATIONS, OPERATION_CLASSIFIER_VERSION, RUNTIME_STAMPED_ACTOR_KINDS,
 };
 pub use khive_storage::types::TraversalOptions;

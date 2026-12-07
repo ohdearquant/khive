@@ -1,0 +1,393 @@
+use khive_types::Namespace;
+use serde_json::json;
+
+use super::*;
+use crate::{ActorRef, GateRequest};
+
+const N: &str = "private-a";
+const RECORD: &str = "0d3c9a52-1f4e-4b7a-9a21-6c2f0e8b4d17";
+
+fn ns(value: &str) -> Namespace {
+    Namespace::parse(value).unwrap()
+}
+
+fn bindings() -> NamespaceBindings {
+    NamespaceBindings::new(
+        Some(NamespaceBindingMode::Observe),
+        vec![NamespaceBinding {
+            namespace: N.into(),
+            read: vec!["reader".into(), "owner".into()],
+            write: vec!["writer".into(), "owner".into()],
+        }],
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn actor(id: &str) -> ActorRef {
+    ActorRef::new("actor", id)
+}
+
+fn request(
+    actor: ActorRef,
+    verb: &str,
+    args: serde_json::Value,
+    write: Option<&str>,
+    read: &[&str],
+) -> GateRequest {
+    let namespace = write.unwrap_or("local");
+    GateRequest::new(actor, ns(namespace), verb, args)
+        .with_scope(write.map(ns), read.iter().map(|value| ns(value)).collect())
+}
+
+fn refused(actor: &str, access: BindingAccess) -> WouldRefuse {
+    WouldRefuse {
+        actor: actor.into(),
+        namespace: N.into(),
+        access,
+    }
+}
+
+fn row(namespace: &str) -> NamespaceBinding {
+    NamespaceBinding {
+        namespace: namespace.into(),
+        read: vec!["reader".into()],
+        write: vec!["writer".into()],
+    }
+}
+
+#[test]
+fn a_table_without_mode_or_rows_is_no_bindings() {
+    assert_eq!(NamespaceBindings::new(None, vec![]), Ok(None));
+}
+
+#[test]
+fn a_table_that_cannot_be_served_is_refused() {
+    let observe = Some(NamespaceBindingMode::Observe);
+    let cases = [
+        (None, vec![row(N)], NamespaceBindingError::RowsWithoutMode),
+        (observe, vec![], NamespaceBindingError::ModeWithoutRows),
+        (
+            observe,
+            vec![row("local")],
+            NamespaceBindingError::LocalNamespace,
+        ),
+        (
+            observe,
+            vec![row("")],
+            NamespaceBindingError::EmptyNamespace,
+        ),
+        (
+            observe,
+            vec![row(N), row(N)],
+            NamespaceBindingError::DuplicateNamespace(N.into()),
+        ),
+        (
+            observe,
+            vec![NamespaceBinding {
+                namespace: N.into(),
+                read: vec![String::new()],
+                write: vec![],
+            }],
+            NamespaceBindingError::EmptyActorId(N.into()),
+        ),
+    ];
+    for (mode, rows, expected) in cases {
+        assert_eq!(NamespaceBindings::new(mode, rows), Err(expected));
+    }
+}
+
+#[test]
+fn a_named_read_outside_the_read_list_is_one_read_and_no_write() {
+    let b = bindings();
+    let list = |who| request(actor(who), "list", json!({"namespace": N}), Some(N), &[N]);
+    assert_eq!(
+        b.would_refuse(&list("stranger")),
+        vec![refused("stranger", BindingAccess::Read)]
+    );
+    // A read-only verb naming the namespace is not a write of it.
+    assert_eq!(
+        b.would_refuse(&list("writer")),
+        vec![refused("writer", BindingAccess::Read)]
+    );
+    assert!(b.would_refuse(&list("reader")).is_empty());
+}
+
+#[test]
+fn a_named_write_outside_the_write_list_is_a_write() {
+    let b = bindings();
+    let create = |who| request(actor(who), "create", json!({"namespace": N}), Some(N), &[N]);
+    assert_eq!(
+        b.would_refuse(&create("reader")),
+        vec![refused("reader", BindingAccess::Write)]
+    );
+    assert!(b.would_refuse(&create("owner")).is_empty());
+}
+
+#[test]
+fn a_writer_outside_the_read_list_writes_and_is_refused_the_read() {
+    let b = bindings();
+    let create = request(
+        actor("writer"),
+        "create",
+        json!({"namespace": N}),
+        Some(N),
+        &[N],
+    );
+    assert_eq!(
+        b.would_refuse(&create),
+        vec![refused("writer", BindingAccess::Read)]
+    );
+}
+
+#[test]
+fn a_default_remember_into_a_bound_actor_namespace_is_a_write_of_it() {
+    let b = NamespaceBindings::new(
+        Some(NamespaceBindingMode::Observe),
+        vec![NamespaceBinding {
+            namespace: "actor-a".into(),
+            read: vec!["owner".into()],
+            write: vec!["owner".into()],
+        }],
+    )
+    .unwrap()
+    .unwrap();
+    let remember = request(
+        actor("actor-a"),
+        "memory.remember",
+        json!({"content": "x"}),
+        Some("actor-a"),
+        &["local", "actor-a"],
+    );
+    let entries = b.would_refuse(&remember);
+    assert!(entries.iter().any(|e| e.namespace == "actor-a"
+        && e.access == BindingAccess::Write
+        && e.actor == "actor-a"));
+    // Control: the unattributed caller's remember writes `local`.
+    let anonymous = request(
+        ActorRef::anonymous(),
+        "memory.remember",
+        json!({"content": "x"}),
+        Some("local"),
+        &["local"],
+    );
+    assert!(b.would_refuse(&anonymous).is_empty());
+}
+
+#[test]
+fn the_unattributed_caller_never_matches_a_list() {
+    let b = NamespaceBindings::new(
+        Some(NamespaceBindingMode::Observe),
+        vec![NamespaceBinding {
+            namespace: N.into(),
+            read: vec!["local".into()],
+            write: vec!["local".into()],
+        }],
+    )
+    .unwrap()
+    .unwrap();
+    let create = request(
+        ActorRef::anonymous(),
+        "create",
+        json!({"namespace": N}),
+        Some(N),
+        &[N],
+    );
+    assert_eq!(
+        b.would_refuse(&create),
+        vec![
+            refused("anonymous:local", BindingAccess::Read),
+            refused("anonymous:local", BindingAccess::Write)
+        ]
+    );
+    // Control: an attributed actor whose id is `local` is in the lists.
+    let attributed = request(
+        actor("local"),
+        "create",
+        json!({"namespace": N}),
+        Some(N),
+        &[N],
+    );
+    assert!(b.would_refuse(&attributed).is_empty());
+}
+
+#[test]
+fn a_record_returned_by_id_outside_the_read_set_is_reported_with_its_parameter() {
+    let b = bindings();
+    let get = |who| {
+        request(
+            actor(who),
+            "get",
+            json!({"id": RECORD}),
+            Some("local"),
+            &["local", who],
+        )
+    };
+    let result = json!({"id": RECORD, "namespace": N, "content": "x"});
+    assert_eq!(
+        b.would_refuse_by_id(&get("stranger"), &result),
+        vec![WouldRefuseById {
+            actor: "stranger".into(),
+            namespace: N.into(),
+            access: BindingAccess::Read,
+            record_id: RECORD.into(),
+            parameter: Some("id".into()),
+        }]
+    );
+    assert!(b.would_refuse_by_id(&get("reader"), &result).is_empty());
+    // A record of a namespace the request read is covered by `would_refuse`.
+    let named = request(
+        actor("stranger"),
+        "get",
+        json!({"id": RECORD}),
+        Some(N),
+        &[N],
+    );
+    assert!(b.would_refuse_by_id(&named, &result).is_empty());
+    // A record of an unbound namespace is never reported.
+    let unbound = json!({"id": RECORD, "namespace": "other"});
+    assert!(b.would_refuse_by_id(&get("stranger"), &unbound).is_empty());
+}
+
+#[test]
+fn a_short_id_argument_names_the_record() {
+    let b = bindings();
+    let get = request(
+        actor("stranger"),
+        "get",
+        json!({"id": &RECORD[..8]}),
+        Some("local"),
+        &["local"],
+    );
+    let entries = b.would_refuse_by_id(&get, &json!({"id": RECORD, "namespace": N}));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].parameter.as_deref(), Some("id"));
+}
+
+#[test]
+fn a_write_by_id_outside_the_write_list_is_reported_as_a_write() {
+    let b = bindings();
+    let update = |who| {
+        request(
+            actor(who),
+            "update",
+            json!({"id": RECORD, "content": "y"}),
+            Some("local"),
+            &["local"],
+        )
+    };
+    let result = json!({"id": RECORD, "namespace": N});
+    let entries = b.would_refuse_by_id(&update("reader"), &result);
+    assert_eq!(
+        entries,
+        vec![WouldRefuseById {
+            actor: "reader".into(),
+            namespace: N.into(),
+            access: BindingAccess::Write,
+            record_id: RECORD.into(),
+            parameter: Some("id".into()),
+        },]
+    );
+    assert!(b.would_refuse_by_id(&update("owner"), &result).is_empty());
+}
+
+#[test]
+fn a_record_reached_by_traversal_has_no_parameter() {
+    let b = bindings();
+    let neighbors = request(
+        actor("stranger"),
+        "neighbors",
+        json!({"id": "a8f1b2c3-0000-4000-8000-000000000001"}),
+        Some("local"),
+        &["local"],
+    );
+    let result = json!({"hits": [
+        {"id": "a8f1b2c3-0000-4000-8000-000000000002", "namespace": "local"},
+        {"edge": {"target": {"id": RECORD, "namespace": N}}},
+        {"id": RECORD, "namespace": N},
+    ]});
+    assert_eq!(
+        b.would_refuse_by_id(&neighbors, &result),
+        vec![WouldRefuseById {
+            actor: "stranger".into(),
+            namespace: N.into(),
+            access: BindingAccess::Read,
+            record_id: RECORD.into(),
+            parameter: None,
+        }]
+    );
+}
+
+#[test]
+fn a_configured_default_read_set_reaching_a_bound_namespace_is_named() {
+    let b = bindings();
+    assert_eq!(
+        b.default_read_set_refusals(Some("stranger"), &[N.to_owned()]),
+        vec![refused("stranger", BindingAccess::Read)]
+    );
+    assert_eq!(
+        b.default_read_set_refusals(Some(N), &[]),
+        vec![refused(N, BindingAccess::Read)]
+    );
+    assert_eq!(
+        b.default_read_set_refusals(None, &[N.to_owned()]),
+        vec![refused("anonymous:local", BindingAccess::Read)]
+    );
+    assert!(b
+        .default_read_set_refusals(Some("reader"), &[N.to_owned()])
+        .is_empty());
+    assert!(b
+        .default_read_set_refusals(Some("stranger"), &[])
+        .is_empty());
+}
+
+#[test]
+fn the_fingerprint_moves_with_every_row_and_list() {
+    let base = "sha256:base";
+    let with = |read: &[&str], write: &[&str]| {
+        NamespaceBindings::new(
+            Some(NamespaceBindingMode::Observe),
+            vec![NamespaceBinding {
+                namespace: N.into(),
+                read: read.iter().map(|s| s.to_string()).collect(),
+                write: write.iter().map(|s| s.to_string()).collect(),
+            }],
+        )
+        .unwrap()
+        .unwrap()
+        .fingerprint(base)
+    };
+    assert_eq!(with(&["a"], &["b"]), with(&["a"], &["b"]));
+    assert_ne!(with(&["a"], &["b"]), with(&["b"], &["a"]));
+    assert_ne!(with(&["a"], &[]), with(&[], &["a"]));
+    assert_ne!(with(&["a"], &["b"]), base);
+}
+
+#[test]
+fn a_mailbox_gate_reports_what_its_inner_gate_observes() {
+    use crate::Gate;
+    let inner = crate::CallerEnrollmentGate::new(vec!["stranger".into()], false)
+        .with_namespace_bindings(Some(bindings()));
+    let gate = crate::MailboxReadGate::new(
+        std::sync::Arc::new(inner),
+        actor("owner"),
+        vec![actor("reader")],
+    )
+    .unwrap();
+    let named = request(actor("stranger"), "list", json!({}), None, &[N]);
+    assert_eq!(
+        gate.would_refuse(&named),
+        vec![refused("stranger", BindingAccess::Read)]
+    );
+    let by_id = request(
+        actor("stranger"),
+        "get",
+        json!({"id": RECORD}),
+        None,
+        &["local"],
+    );
+    let found = gate.would_refuse_by_id(&by_id, &json!({"id": RECORD, "namespace": N}));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].record_id, RECORD);
+    assert_eq!(found[0].parameter.as_deref(), Some("id"));
+}

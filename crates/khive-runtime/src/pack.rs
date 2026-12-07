@@ -244,8 +244,8 @@ pub(crate) const CHANNEL_INGEST_CAPABLE_PACKS: &[&str] = &["comm"];
 mod audit;
 use audit::{
     append_audit_event_best_effort, build_audit_storage_event, fold_audit_obligation,
-    link_audit_success_from_result, masked_audit_event, persist_git_digest_receipt,
-    GitDigestReceiptOutcome,
+    link_audit_success_from_result, masked_audit_event, observe_bindings,
+    persist_git_digest_receipt, stamp_observed_bindings, GitDigestReceiptOutcome,
 };
 pub use audit::{
     audit_admission_refused_obligation_count, audit_admission_refused_obligation_last_at_ms,

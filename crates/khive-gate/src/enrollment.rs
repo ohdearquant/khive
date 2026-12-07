@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     classify_operation, Gate, GateDecision, GateError, GateRequest, GateValidationError,
-    OperationAccess, OPERATION_CLASSIFIER_VERSION,
+    NamespaceBindings, OperationAccess, WouldRefuse, WouldRefuseById, OPERATION_CLASSIFIER_VERSION,
 };
 
 /// Immutable caller-enrollment policy for the built-in configuration gate.
@@ -19,6 +19,7 @@ pub struct CallerEnrollmentGate {
     grant_unattributed: bool,
     deny_writes_for: BTreeSet<String>,
     invalid_write_policy: bool,
+    bindings: Option<NamespaceBindings>,
     configuration_fingerprint: String,
 }
 
@@ -40,8 +41,21 @@ impl CallerEnrollmentGate {
             grant_unattributed,
             deny_writes_for: BTreeSet::new(),
             invalid_write_policy: false,
+            bindings: None,
             configuration_fingerprint,
         }
+    }
+
+    /// Attach a validated namespace binding table (ADR-007). `None`, a
+    /// deployment with no bindings, leaves the gate and its fingerprint as they
+    /// were. Observe mode never changes a decision: it reports through
+    /// [`Gate::would_refuse`] and [`Gate::would_refuse_by_id`].
+    pub fn with_namespace_bindings(mut self, bindings: Option<NamespaceBindings>) -> Self {
+        if let Some(bindings) = &bindings {
+            self.configuration_fingerprint = bindings.fingerprint(&self.configuration_fingerprint);
+        }
+        self.bindings = bindings;
+        self
     }
 
     /// Add whole-ID, case-sensitive write restrictions after enrollment.
@@ -129,6 +143,7 @@ impl fmt::Debug for CallerEnrollmentGate {
             .field("grant_unattributed", &self.grant_unattributed)
             .field("write_denial_pattern_count", &self.deny_writes_for.len())
             .field("invalid_write_policy", &self.invalid_write_policy)
+            .field("bindings", &self.bindings)
             .finish_non_exhaustive()
     }
 }
@@ -167,6 +182,24 @@ impl Gate for CallerEnrollmentGate {
 
     fn configuration_fingerprint(&self) -> Option<&str> {
         Some(&self.configuration_fingerprint)
+    }
+
+    fn would_refuse(&self, req: &GateRequest) -> Vec<WouldRefuse> {
+        self.bindings
+            .as_ref()
+            .map(|bindings| bindings.would_refuse(req))
+            .unwrap_or_default()
+    }
+
+    fn would_refuse_by_id(
+        &self,
+        req: &GateRequest,
+        result: &serde_json::Value,
+    ) -> Vec<WouldRefuseById> {
+        self.bindings
+            .as_ref()
+            .map(|bindings| bindings.would_refuse_by_id(req, result))
+            .unwrap_or_default()
     }
 }
 
