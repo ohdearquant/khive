@@ -549,7 +549,13 @@ impl KgPack {
             .filter(|id| !bodies.contains_key(id))
             .collect();
         if !notes.is_empty() {
-            for note in self.runtime.notes(token)?.get_notes_batch(&notes).await? {
+            for note in self
+                .runtime
+                .notes_async(token)
+                .await?
+                .get_notes_batch(&notes)
+                .await?
+            {
                 bodies.insert(
                     note.id,
                     NeighborBody {

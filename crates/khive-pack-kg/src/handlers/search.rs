@@ -783,7 +783,7 @@ impl KgPack {
                     HashMap::new()
                 } else {
                     let candidate_ids: Vec<Uuid> = hits.iter().map(|h| h.note_id).collect();
-                    let note_store = self.runtime.notes(token)?;
+                    let note_store = self.runtime.notes_async(token).await?;
                     note_store
                         .get_notes_batch(&candidate_ids)
                         .await
