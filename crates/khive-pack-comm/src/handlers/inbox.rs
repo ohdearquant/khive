@@ -117,7 +117,7 @@ pub(crate) async fn handle_inbox(
 
     if raw_limit == 0 {
         let unread = if mailbox == "inbox" {
-            let store = runtime.notes(token)?;
+            let store = runtime.notes_async(token).await?;
             count_unread_messages(
                 store.as_ref(),
                 token.namespace().as_str(),
@@ -232,7 +232,7 @@ pub(crate) async fn handle_inbox(
         ..Default::default()
     }
     .with_default_note_status(khive_storage::note::NoteStatusSelector::Active);
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let deadline = (wait_ms > 0)
         .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms));
     let subject_needle = p
@@ -451,7 +451,7 @@ pub(crate) async fn handle_unread(
 ) -> Result<Value, RuntimeError> {
     let _: UnreadParams = deser(params)?;
     let caller_actor = token.actor().id.clone();
-    let store = runtime.notes(token)?;
+    let store = runtime.notes_async(token).await?;
     let view = MailboxView {
         actor_id: caller_actor.clone(),
         delegated: false,
