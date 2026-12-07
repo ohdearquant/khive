@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-07
+
 ### Upgrade notes
 
 - **`operation.frontier` can report a step done that it did not report before.** An asked unit
@@ -23,31 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one as `via_repeats`. An operation type may declare `approvers`, which must give at least one
   role for every requirement, every performing slot and the outcome (`approver_part_unknown`,
   `approver_part_missing`). A definition that names neither keeps its stored digest (#7351).
-- **Rust crates:** `RuntimeError` gains `StaleRecipientIngress(StaleIngressHandle)`, so an
-  exhaustive `match` needs the arm. `ingest_verified_recipient` returns it, where it returned
-  `InvalidInput`, for a handle minted by another runtime instance or one whose channel was
-  registered again or unregistered since. The text and the wire projection are unchanged, and a
-  ticket naming another recipient still refuses as `InvalidInput` (#7533).
 - **`[gate]` accepts namespace bindings in observe mode.** `[[gate.namespace_bindings]]` rows
   with `namespace_binding_mode = "observe"` record on an allowed request's audit row the reads
   and writes a binding would refuse (`would_refuse`, `would_refuse_by_id`); nothing is refused.
   A configuration without the keys keeps its behavior and fingerprint. Direct struct literals
-  of `khive_runtime::GateSectionConfig` must set the new fields.
-
-### Server, configuration and CLI
-
-- **An embedding binary can hand registrations to `kkernel mcp`.**
-  `kkernel::cli::cli_main_with_registrations` is `cli_main` with the given `ServeRegistrations`
-  passed to `run_with_registrations`; `cli_main` is that call with none. A configuration that
-  declares more than one `[[backends]]` entry carries channels and plain residents, and refuses
-  configuration validators, send routes, the node send route and residents with recipient
-  ingress before it opens a store. `ServeRegistrations::require_prebuilt_compatible` is public
-  for hosts that build their server before serving it (#7533).
-
-## [0.27.0] - 2026-12-06
-
-### Upgrade notes
-
+  of `khive_runtime::GateSectionConfig` must set the new fields (#7537).
+- **Gate requests name what a call writes and what it reads.** Each request a gate checks carries
+  `write_namespace` and `read_set`, filled from the namespace the call writes and the namespaces it
+  reads. Both are omitted when unset, so an older request parses and serializes as before, and no
+  gate decision or configuration fingerprint changes (#7532).
 - **Upgrade every binary that serves a store before loading the new Forms rule features.** Lines
   with `necessity:"not_stated"`, subject-scoped or grouped premises and learned rules are exported
   as `khive.forms/2`, and replay refuses a version-1 document that carries them. An older reader
@@ -77,7 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Rust crates:** `khive-runtime` no longer exports the partially screened neighbour window or its
   raw-window method; the `Vec`-returning neighbour reads are unchanged (#7359). The storage trait
   gains a deadline-bounded database copy method whose default reports it unsupported, so existing
-  implementations still compile (#7421).
+  implementations still compile (#7421). `RuntimeError` gains
+  `StaleRecipientIngress(StaleIngressHandle)`, so an exhaustive `match` needs the arm:
+  `ingest_verified_recipient` returns it, where it returned `InvalidInput`, for a handle minted by
+  another runtime instance or one whose channel was registered again or unregistered since. The
+  text and the wire projection are unchanged, and a ticket naming another recipient still refuses
+  as `InvalidInput` (#7533). `PackRuntime` gains `write_namespace`, for a pack whose write lands
+  outside the namespace of the token it was given (#7532).
 
 ### Git
 
@@ -107,6 +99,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by discovery cannot supply them, diagnostics never print a rule value, and an absent or empty
   list keeps the existing Git policy identity. The rules are accepted and validated; no Git write
   is screened by them yet (#7495).
+- **`git.pr_list` selects by head branch and `git.issue_list` by label.** `head` names one branch
+  of the configured repository and `label` one literal label. The selector goes to the platform on
+  every page, and a returned row that does not match it refuses `remote_response` (#7518).
+- **`git.issue_comment` and `git.issue_close` write to issues.** A comment is verified byte for
+  byte against the body sent. A close is allowed to the opener, known by the platform's author or
+  by the caller's own `git.issue_open` receipt for that platform repository and issue, and to
+  anyone else only under the `git.issue_close.others` policy. A pull request's number is refused
+  with `target_is_pull_request` (#7520, #7528).
+- **`git.pr_update_branch` brings an open pull request's branch up to date with its base,** bound
+  to the head the caller read. The platform merges later, so the verb reads the pull request again
+  and reports the update only when the head moved to a merge of the previous head and the current
+  base; anything else is an unknown outcome that says what was read (#7524).
 
 ### Memory
 
@@ -140,6 +144,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`khive-runtime` adds a bounded, resumable walk over stored memory supersede edges.** Its
   continuation is an authenticated, process-local cursor, now shared with the neighbour reader,
   whose behaviour is unchanged (#7484).
+- **`memory.recall(include_source_id=true)` names a source in any namespace the caller reads.** A
+  call with an explicit `namespace` no longer returns null for a source stored in another readable
+  namespace; a source outside the caller's read set is still null (#7531).
 
 ### Search and graph reads
 
@@ -255,6 +262,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   #7362, #7363).
 - **The read-only `kkernel exec` path boxes its continuation,** so it runs on a smaller thread
   stack (#7509).
+- **An embedding binary can hand registrations to `kkernel mcp`.**
+  `kkernel::cli::cli_main_with_registrations` is `cli_main` with the given `ServeRegistrations`
+  passed to `run_with_registrations`; `cli_main` is that call with none. A configuration that
+  declares more than one `[[backends]]` entry carries channels and plain residents, and refuses
+  configuration validators, send routes, the node send route and residents with recipient
+  ingress before it opens a store. `ServeRegistrations::require_prebuilt_compatible` is public
+  for hosts that build their server before serving it (#7533).
+- **Requests need less stack in debug builds.** The kg pack's handlers, the runtime dispatch entry
+  points and the MCP request handler box their futures, so the deepest measured request needs about
+  half the thread stack it needed before (#7539).
 
 ### Storage and durability
 
@@ -273,6 +290,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The writer timeout sink warns with its drop counts** when it cannot append its final summary
   at close (#7335).
 - **The dedicated checkpoint connection verifies its WAL settings** (#7461).
+- **Cold note-store initialization no longer blocks the async worker.** Memory, Comm, GTD and KG
+  handlers, kernel operations and code ingest await the note store, so a legacy sequence repair on
+  first use runs off the worker (#7455, #7456, #7457, #7459, #7534, #7535).
 
 ### Comm, schedule and tasks
 
@@ -307,6 +327,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   continuations (#7443), and the comm README says actor-addressed copies land in the request's
   write namespace, `local` unless `namespace=` is passed (#7444).
 - **The documented SPARQL example runs** (#7338).
+
+### Security
+
+- **serde_json is updated to 1.0.157** for two advisories against 1.0.150 (#7541): RUSTSEC-2026-0649, where
+  deserializing a `RawValue` from a map skips JSON validation, and RUSTSEC-2026-0650, where parsing a `Value`
+  from untrusted input can overflow the stack.
 
 ## [0.26.0] - 2026-12-04
 
