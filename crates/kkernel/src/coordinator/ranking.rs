@@ -87,7 +87,11 @@ impl SubstrateCoordinator {
                             .runtime
                             .authorize(namespace.clone())
                             .map_err(contextualize)?;
-                        let store = entry.runtime.notes(&token).map_err(contextualize)?;
+                        let store = entry
+                            .runtime
+                            .notes_async(&token)
+                            .await
+                            .map_err(contextualize)?;
                         #[cfg(test)]
                         super::before_search_metadata_read(
                             super::SearchMetadataPhase::Finalize,
