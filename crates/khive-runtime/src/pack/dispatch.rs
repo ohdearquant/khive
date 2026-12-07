@@ -149,7 +149,9 @@ impl VerbRegistry {
     /// callers log the returned error.
     pub fn authorize_namespace(&self, ns: Namespace) -> Result<(), RuntimeError> {
         let actor = crate::actor_identity::resolve_actor(self.actor_id.as_deref());
-        let req = GateRequest::new(actor, ns, "authorize", serde_json::Value::Null);
+        // A namespace authorized for writes is also read (ADR-007).
+        let req = GateRequest::new(actor, ns.clone(), "authorize", serde_json::Value::Null)
+            .with_scope(Some(ns.clone()), vec![ns]);
         match self.gate.check(&req) {
             Ok(decision) if decision.is_allow() => Ok(()),
             Ok(GateDecision::Deny { reason }) => {
@@ -274,8 +276,9 @@ impl VerbRegistry {
         .await
     }
 
-    /// Intercept an operation with the sealed caller token minted after the
-    /// gate decision. Coordinated reads retain the resolved actor and their
+    /// Intercept an operation with the sealed caller token, minted before the
+    /// gate decision so the Gate request carries its scope, and handed to
+    /// `dispatch` only once the gate admits the call. Coordinated reads retain the resolved actor and their
     /// existing namespace selection without reconstructing identity from args.
     pub async fn dispatch_intercepted_with_token_and_disposition<M, F, Fut>(
         &self,
@@ -301,6 +304,9 @@ impl VerbRegistry {
         let gate_req = self
             .gate_request_with_identity(verb, params, identity)
             .map_err(DispatchError::before_dispatch)?;
+        // The token is minted before the check so the Gate request carries its scope.
+        let token = self.mint_intercepted_read_token(&gate_req, params, identity);
+        let gate_req = self.scope_for_call(gate_req, verb, params, &token);
         let gate_decision = khive_gate::check_with_mailbox_policy(self.gate.as_ref(), &gate_req);
         let mut deferred_audit = match gate_decision {
             Ok(decision) => {
@@ -348,7 +354,6 @@ impl VerbRegistry {
         };
 
         let started = Instant::now();
-        let token = self.mint_intercepted_read_token(&gate_req, params, identity);
         let (mut result, search_arms) =
             crate::search_audit::capture(verb == "search", async { dispatch(token).await }).await;
         let domain_succeeded = result.is_ok();
@@ -524,12 +529,12 @@ impl VerbRegistry {
         kind: &str,
         key: &str,
     ) -> bool {
-        let request = GateRequest::new(
+        let request = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.namespace().clone(),
             "list",
             serde_json::json!({"kind":"note", "note_kind":kind, "key_prefix":key}),
-        );
+        ));
         self.gate
             .check(&request)
             .is_ok_and(|decision| decision.is_allow())
@@ -538,12 +543,12 @@ impl VerbRegistry {
     /// A keyed entity create may reveal the key's holder only when the same
     /// caller can list entities of that kind (ADR-221 section 1).
     pub fn allows_entity_key_disclosure(&self, token: &NamespaceToken, kind: &str) -> bool {
-        let request = GateRequest::new(
+        let request = token.scope_gate_request(GateRequest::new(
             token.actor().clone(),
             token.namespace().clone(),
             "list",
             serde_json::json!({"kind": kind}),
-        );
+        ));
         self.gate
             .check(&request)
             .is_ok_and(|decision| decision.is_allow())
@@ -604,6 +609,25 @@ impl VerbRegistry {
             Some(identity) => identity.process_ref.clone(),
             None => crate::config::process_ref_from_env(),
         })
+    }
+
+    /// `gate_req` with the scope of a call made with `token` (ADR-007): the namespace
+    /// it writes, as the pack owning `verb` reports it or else the token's own, and
+    /// the token's visible set.
+    fn scope_for_call(
+        &self,
+        gate_req: GateRequest,
+        verb: &str,
+        params: &Value,
+        token: &NamespaceToken,
+    ) -> GateRequest {
+        let write_namespace = self
+            .packs
+            .iter()
+            .find(|pack| pack.handlers().iter().any(|handler| handler.name == verb))
+            .and_then(|pack| pack.write_namespace(verb, params, token))
+            .unwrap_or_else(|| token.namespace().clone());
+        gate_req.with_scope(Some(write_namespace), token.visible_namespaces().to_vec())
     }
 
     fn gate_request_with_identity(
@@ -810,6 +834,128 @@ impl VerbRegistry {
         };
         gate_req.context.declared_default_read = declared_default_read;
 
+        // Mint the authorized storage token at the dispatch boundary, before the
+        // Gate is consulted: the Gate request carries the namespace this token
+        // writes and the set it reads (ADR-007), taken from the token itself. A
+        // denied call drops the token unused.
+        //
+        // Writes pin to `local` by default. Actor identity and config
+        // `[actor] id` are attribution and gate-context inputs only: they
+        // never route storage. The explicit `namespace=` request param is a
+        // precise single-namespace escape: the caller deliberately
+        // reads/writes exactly that one set; it is NOT widened by `visible_namespaces`.
+        //
+        // When actor_id is configured, mint a token carrying that actor
+        // label so that comm.inbox applies the to_actor filter for directed delivery.
+        // Otherwise, use ActorRef::anonymous() and inbox falls back to party-line.
+        // `actor_id_str` already reflects the per-request identity override
+        // when supplied (resolved above into `resolved_actor`, mirrored into
+        // the gate request). Reusing the same value here guarantees the
+        // gate's actor and the storage token's actor can never diverge.
+        //
+        // On the default (no explicit `namespace=`) path, the read scope
+        // widens to `['local'] ∪ visible_namespaces` (baked, or the
+        // per-request override). `'local'` is always included
+        // (mint_with_visibility deduplicates). Writes remain pinned to
+        // `'local'`. Per-actor distinctions use view-layer tag filters
+        // (assignee, actor_id, from/to), not namespace partitions. `ns`/
+        // `explicit_namespace` were already validated above: reuse them
+        // instead of re-reading `params["namespace"]` with `as_str()`, which
+        // would silently drop malformed non-string values again.
+        //
+        // The default read set is computed on both paths. The explicit escape
+        // reads only `ns` and keeps the default set beside it, so a handler can
+        // tell a record the request narrowed away from one the caller cannot
+        // read at all. Nothing is read through it (ADR-048 section 9), except
+        // context_entity_id on the gtd task writes, which resolves within this set
+        // (ADR-019 Amendment 12).
+        let default_extra = {
+            let mut extra_visible: Vec<Namespace> = match identity.as_ref() {
+                Some(id) => id
+                    .visible_namespaces
+                    .iter()
+                    .filter_map(|s| match Namespace::parse(s) {
+                        Ok(parsed) => Some(parsed),
+                        Err(e) => {
+                            tracing::warn!(
+                                namespace = %s,
+                                error = %e,
+                                "dispatch_with_identity: skipping invalid visible_namespace \
+                                 entry from per-request identity"
+                            );
+                            None
+                        }
+                    })
+                    .collect(),
+                None => self.visible_namespaces.clone(),
+            };
+            // ADR-007 Rev 4 Rule 3b, applied once at the seam every identity
+            // path shares: a non-`local` actor reads its own namespace by
+            // default (its episodic memories land there), whether the identity
+            // came from the config loader, a daemon frame, a scheduled replay
+            // or an embedding host. Writes stay pinned to `local` (Rule 0).
+            if let Some(actor_namespace) = resolved_actor
+                .binding_id()
+                .filter(|id| *id != Namespace::LOCAL)
+                .and_then(|id| Namespace::parse(id).ok())
+            {
+                extra_visible.push(actor_namespace);
+            }
+            extra_visible.push(Namespace::local()); // 'local' always readable; mint dedups
+            extra_visible
+        };
+        let token = if explicit_namespace {
+            // Explicit escape: precise single-namespace scope, read+write. NOT widened.
+            let default_visible = NamespaceToken::mint_with_visibility(
+                Namespace::local(),
+                default_extra.clone(),
+                resolved_actor.clone(),
+            )
+            .visible_namespaces()
+            .to_vec();
+            // A declared verb writes `ns` and reads the default set beside it (ADR-007).
+            let read_extra = if declared_default_read {
+                default_extra
+            } else {
+                Vec::new()
+            };
+            NamespaceToken::mint_with_visibility(ns.clone(), read_extra, resolved_actor)
+                .with_default_visible(default_visible)
+        } else if let Some(scope) = scope {
+            // A nested dispatch with no namespace of its own keeps the outer
+            // token's storage scope (`dispatch_in_scope`).
+            NamespaceToken::mint_with_visibility(
+                scope.namespace().clone(),
+                scope.visible_namespaces().to_vec(),
+                resolved_actor,
+            )
+            .with_default_visible(scope.default_visible_namespaces().to_vec())
+        } else {
+            // Default path: write namespace = local; read scope = ['local'] ∪ visible_namespaces.
+            NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
+        }
+        .with_gate_namespace(ns.clone())
+        .with_declared_default_read(declared_default_read)
+        .with_gate_explicit_namespace(
+            params
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    scope
+                        .and_then(NamespaceToken::gate_explicit_namespace)
+                        .map(str::to_owned)
+                }),
+        )
+        .with_request_id(request_id)
+        .with_actor_verified(actor_verified)
+        .with_owned_namespaces(self.owned_namespaces_for(identity.as_ref()))
+        .with_process_ref(match identity.as_ref() {
+            Some(id) => id.process_ref.clone(),
+            None => crate::config::process_ref_from_env(),
+        });
+        gate_req = self.scope_for_call(gate_req, verb, &params, &token);
+
         // Consult the gate.
         //
         // - Ok(Allow) → proceed to pack dispatch (tracing + optional EventStore).
@@ -931,124 +1077,6 @@ impl VerbRegistry {
                 },
             ));
         }
-
-        // Mint the authorized storage token at the dispatch boundary.
-        //
-        // Writes pin to `local` by default. Actor identity and config
-        // `[actor] id` are attribution and gate-context inputs only: they
-        // never route storage. The explicit `namespace=` request param is a
-        // precise single-namespace escape: the caller deliberately
-        // reads/writes exactly that one set; it is NOT widened by `visible_namespaces`.
-        //
-        // When actor_id is configured, mint a token carrying that actor
-        // label so that comm.inbox applies the to_actor filter for directed delivery.
-        // Otherwise, use ActorRef::anonymous() and inbox falls back to party-line.
-        // `actor_id_str` already reflects the per-request identity override
-        // when supplied (resolved above into `resolved_actor`, mirrored into
-        // the gate request). Reusing the same value here guarantees the
-        // gate's actor and the storage token's actor can never diverge.
-        //
-        // On the default (no explicit `namespace=`) path, the read scope
-        // widens to `['local'] ∪ visible_namespaces` (baked, or the
-        // per-request override). `'local'` is always included
-        // (mint_with_visibility deduplicates). Writes remain pinned to
-        // `'local'`. Per-actor distinctions use view-layer tag filters
-        // (assignee, actor_id, from/to), not namespace partitions. `ns`/
-        // `explicit_namespace` were already validated above: reuse them
-        // instead of re-reading `params["namespace"]` with `as_str()`, which
-        // would silently drop malformed non-string values again.
-        //
-        // The default read set is computed on both paths. The explicit escape
-        // reads only `ns` and keeps the default set beside it, so a handler can
-        // tell a record the request narrowed away from one the caller cannot
-        // read at all. Nothing is read through it (ADR-048 section 9), except
-        // context_entity_id on the gtd task writes, which resolves within this set
-        // (ADR-019 Amendment 12).
-        let default_extra = {
-            let mut extra_visible: Vec<Namespace> = match identity.as_ref() {
-                Some(id) => id
-                    .visible_namespaces
-                    .iter()
-                    .filter_map(|s| match Namespace::parse(s) {
-                        Ok(parsed) => Some(parsed),
-                        Err(e) => {
-                            tracing::warn!(
-                                namespace = %s,
-                                error = %e,
-                                "dispatch_with_identity: skipping invalid visible_namespace \
-                                 entry from per-request identity"
-                            );
-                            None
-                        }
-                    })
-                    .collect(),
-                None => self.visible_namespaces.clone(),
-            };
-            // ADR-007 Rev 4 Rule 3b, applied once at the seam every identity
-            // path shares: a non-`local` actor reads its own namespace by
-            // default (its episodic memories land there), whether the identity
-            // came from the config loader, a daemon frame, a scheduled replay
-            // or an embedding host. Writes stay pinned to `local` (Rule 0).
-            if let Some(actor_namespace) = resolved_actor
-                .binding_id()
-                .filter(|id| *id != Namespace::LOCAL)
-                .and_then(|id| Namespace::parse(id).ok())
-            {
-                extra_visible.push(actor_namespace);
-            }
-            extra_visible.push(Namespace::local()); // 'local' always readable; mint dedups
-            extra_visible
-        };
-        let token = if explicit_namespace {
-            // Explicit escape: precise single-namespace scope, read+write. NOT widened.
-            let default_visible = NamespaceToken::mint_with_visibility(
-                Namespace::local(),
-                default_extra.clone(),
-                resolved_actor.clone(),
-            )
-            .visible_namespaces()
-            .to_vec();
-            // A declared verb writes `ns` and reads the default set beside it (ADR-007).
-            let read_extra = if declared_default_read {
-                default_extra
-            } else {
-                Vec::new()
-            };
-            NamespaceToken::mint_with_visibility(ns.clone(), read_extra, resolved_actor)
-                .with_default_visible(default_visible)
-        } else if let Some(scope) = scope {
-            // A nested dispatch with no namespace of its own keeps the outer
-            // token's storage scope (`dispatch_in_scope`).
-            NamespaceToken::mint_with_visibility(
-                scope.namespace().clone(),
-                scope.visible_namespaces().to_vec(),
-                resolved_actor,
-            )
-            .with_default_visible(scope.default_visible_namespaces().to_vec())
-        } else {
-            // Default path: write namespace = local; read scope = ['local'] ∪ visible_namespaces.
-            NamespaceToken::mint_with_visibility(Namespace::local(), default_extra, resolved_actor)
-        }
-        .with_gate_namespace(ns.clone())
-        .with_declared_default_read(declared_default_read)
-        .with_gate_explicit_namespace(
-            params
-                .get("namespace")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    scope
-                        .and_then(NamespaceToken::gate_explicit_namespace)
-                        .map(str::to_owned)
-                }),
-        )
-        .with_request_id(request_id)
-        .with_actor_verified(actor_verified)
-        .with_owned_namespaces(self.owned_namespaces_for(identity.as_ref()))
-        .with_process_ref(match identity.as_ref() {
-            Some(id) => id.process_ref.clone(),
-            None => crate::config::process_ref_from_env(),
-        });
 
         for pack in self.packs.iter().filter(|_| !self.is_verb_disabled(verb)) {
             let handler_def = pack.handlers().iter().find(|v| v.name == verb);

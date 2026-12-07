@@ -168,6 +168,21 @@ pub trait PackRuntime: Send + Sync {
         &[]
     }
 
+    /// The namespace a call of `verb` writes when its handler writes somewhere other
+    /// than the dispatch token's namespace, or `None` for the token's namespace.
+    /// Dispatch puts the answer in the Gate request's `write_namespace` before the
+    /// check (ADR-007), so a handler that redirects its write computes the target
+    /// through the function it answers with here. `params` are the submitted
+    /// arguments. Defaults to `None`.
+    fn write_namespace(
+        &self,
+        _verb: &str,
+        _params: &Value,
+        _token: &NamespaceToken,
+    ) -> Option<khive_types::Namespace> {
+        None
+    }
+
     /// NoteKindSpec declarations for note kinds this pack owns.
     ///
     /// Packs that introduce note kinds with explicit lifecycle semantics

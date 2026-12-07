@@ -278,6 +278,10 @@ mod declaration_validation_tests;
 #[path = "pack/declared_read_verbs_tests.rs"]
 mod declared_read_verbs_tests;
 
+#[cfg(test)]
+#[path = "pack/gate_scope_tests.rs"]
+mod gate_scope_tests;
+
 // ── Note-update hook sequencing tests ───────────────────────────
 //
 // These tests exercise the DISPATCHER (`VerbRegistry::prepare_note_update_hook`),

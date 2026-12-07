@@ -306,7 +306,7 @@ dispatches inside that call.
 ### Qualification: namespace bindings at the enrollment gate
 
 **Status**: accepted 2026-12-06 (#7527), proposed 2026-12-04. It adds a policy to the static enrollment gate of
-[ADR-129](ADR-129-fail-closed-gate-default.md) and three fields to the gate request. A deployment
+[ADR-129](ADR-129-fail-closed-gate-default.md) and three values to the gate request. A deployment
 that configures no binding sees no change in behaviour or in its configuration fingerprint.
 
 **What this is and what it is not.** A binding prevents accidental reads and writes. It is not a
@@ -354,18 +354,23 @@ convention between those records and every other enrolled actor.
    [ADR-143](ADR-143-store-held-caller-grants.md) section 5 when that ships. They are not records in
    the store, so no verb an enrolled actor can call writes them.
 
-2. **The gate request says what the call reads and writes.** `GateRequest` gains three fields,
-   each defaulted when absent so that a policy written against the current fields keeps parsing:
+2. **The gate request says what the call reads and writes.** The gate request carries three values,
+   each defaulted when absent so that a policy written against the current fields keeps parsing.
+   `write_namespace` and `read_set` are new fields of `GateRequest`; `declared_default_read` is the
+   key of the same name in the request's `context`, where dispatch already sets it, serialized only
+   when true:
 
    - `write_namespace`: the namespace the call writes. It is the named namespace when the call names
-     one, and otherwise the namespace the default path writes: `local` (Rule 0), or the actor's id for
-     an episodic memory (Rev 6).
+     one, and otherwise the namespace the default path writes: `local` (Rule 0), or the actor's id
+     for a `memory.remember` by an attributed caller, whatever its memory type. An unattributed
+     caller's `memory.remember` writes `local`.
    - `read_set`: the namespaces the call's token will read, computed before the check by the same
      code that mints them: the named namespace alone (Rule 3); for a declared verb, the named
      namespace and the default read set (the qualification above); with no namespace named, `local`,
      the actor's own id and `visible_namespaces` (Rule 3b); for a nested dispatch, the outer token's
      set.
-   - `declared_default_read`: whether the verb is declared under the qualification above.
+   - `declared_default_read`: whether the verb is declared under the qualification above, read
+     from `context.declared_default_read`.
 
    The `namespace` field keeps its meaning (Rule 9 point 1). Computing `read_set` reads no record.
 
@@ -385,10 +390,19 @@ convention between those records and every other enrolled actor.
      namespace injected as the named namespace, and a reminder is delivered on the default path
      with `local` as its namespace. Each firing is a dispatched call with its own three fields, so
      a binding added after the action was created refuses it when it fires.
+   - `memory.apply_batch` by an attributed caller writes every row it creates, and the edges
+     between them, in the actor's id, whether or not the call names a namespace. Its
+     `write_namespace` is the actor's id.
    - A write by id, for example an update, delete or restore of a record, an edge update or delete,
      or an entity merge, resolves the record after the check and writes it in the record's stored
      namespace. Its `write_namespace` is the named or default namespace, never the record's; point
      5 says what follows.
+
+   Open for the change that enforces bindings: `memory.recall` with `include_source_id` resolves
+   each hit's source among the caller's whole default read set even when the call names one
+   namespace, so on such a call it reads namespaces outside the request's `read_set`, which holds
+   the named namespace alone. That change either checks the default read set on that call or
+   declares `memory.recall` under the qualification above.
 
 3. **What a binding refuses.** For a bound namespace `N`, a request is a read of `N` when `N` is in
    its `read_set`, and a write of `N` when `N` is its `write_namespace`. A read by an actor not in
@@ -454,9 +468,10 @@ convention between those records and every other enrolled actor.
   the same identity without `N` passes and reads `local`.
 - (iv) Named write. An actor outside `N`'s `write` list calls `create(namespace=N)`: refused, and the
   count of rows in `N` is the same before and after. Control: an actor in the list writes one row.
-- (v) Default write. With `N` equal to actor A's id and A outside `N`'s `write` list, A's episodic
-  `memory.remember` is refused naming `N` and write. Control: A's semantic `memory.remember`, which
-  writes `local`, passes.
+- (v) Default write. With `N` equal to actor A's id and A outside `N`'s `write` list, A's
+  `memory.remember` with no namespace named is refused naming `N` and write, for an episodic and a
+  semantic memory alike. Control: the unattributed caller's `memory.remember`, admitted by
+  `grant_unattributed`, writes `local` and passes.
 - (vi) Write without read. An actor in `write` and not in `read` writes `N` and is refused a read
   of `N`.
 - (vii) Nested dispatch. A declared verb called with `namespace=X` by an actor outside `N`'s `read`

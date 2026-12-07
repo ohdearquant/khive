@@ -26,3 +26,4 @@ pub(crate) use common::{
     DEFAULT_SALIENCE_SEMANTIC,
 };
 pub use common::{recall_text_terms, TextSnippetPolicy};
+pub(crate) use remember::{actor_namespace, remember_write_namespace};

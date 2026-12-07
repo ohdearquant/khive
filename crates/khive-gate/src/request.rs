@@ -19,6 +19,15 @@ pub struct GateRequest {
     pub args: serde_json::Value,
     #[serde(default)]
     pub context: GateContext,
+    /// The namespace the call's token writes (ADR-007). `None` for a check that
+    /// authorizes a read only, and for a request that arrived without the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_namespace: Option<Namespace>,
+    /// The namespaces the call's token reads, taken from the token the runtime
+    /// mints before it asks the gate (ADR-007). Empty only for a request that
+    /// arrived without the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_set: Vec<Namespace>,
 }
 
 /// Raw deserialization target for [`GateRequest`] — validated via `TryFrom`.
@@ -30,6 +39,10 @@ struct RawGateRequest {
     args: serde_json::Value,
     #[serde(default)]
     context: GateContext,
+    #[serde(default)]
+    write_namespace: Option<Namespace>,
+    #[serde(default)]
+    read_set: Vec<Namespace>,
 }
 
 impl TryFrom<RawGateRequest> for GateRequest {
@@ -45,6 +58,8 @@ impl TryFrom<RawGateRequest> for GateRequest {
             verb: raw.verb,
             args: raw.args,
             context: raw.context,
+            write_namespace: raw.write_namespace,
+            read_set: raw.read_set,
         })
     }
 }
@@ -77,6 +92,8 @@ impl GateRequest {
             verb,
             args,
             context: GateContext::default(),
+            write_namespace: None,
+            read_set: Vec::new(),
         })
     }
 
@@ -94,6 +111,18 @@ impl GateRequest {
     /// Attaches a `GateContext` (session, timestamp, source) to this request.
     pub fn with_context(mut self, context: GateContext) -> Self {
         self.context = context;
+        self
+    }
+
+    /// Records what the call writes and reads: `write_namespace` is `None` for a
+    /// check that authorizes a read only.
+    pub fn with_scope(
+        mut self,
+        write_namespace: Option<Namespace>,
+        read_set: Vec<Namespace>,
+    ) -> Self {
+        self.write_namespace = write_namespace;
+        self.read_set = read_set;
         self
     }
 }
