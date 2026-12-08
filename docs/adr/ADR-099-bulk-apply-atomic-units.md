@@ -991,7 +991,7 @@ Acceptance:
 
 ## Amendment 8 (2026-12-08): a read deadline per serial op
 
-Status: Accepted (2026-12-08). Refs #7558.
+Status: Accepted 2026-12-08 (#7562). Refs #7558.
 
 ### Context
 
