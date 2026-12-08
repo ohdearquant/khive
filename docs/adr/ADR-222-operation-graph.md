@@ -4419,8 +4419,10 @@ measure or change them.
   with that name as `node` gives, in the order given, a repeated name at each place; `node` and
   `nodes` together, neither, an empty list and a list of 1,001 names are refused, and a `depth` out
   of range refuses the whole call.
-- `define` with 60 produced fields beside 100 loaded forms of 74 lines each publishes in under a
-  third of the default request deadline, where it took past the deadline before.
+- `define` with 60 produced fields beside 100 loaded forms of 74 lines each loads the forms graph at
+  most three times for these checks, counted at the forms graph loader, where it loaded it once per
+  name it checked before. The test prints the time `define` took as a measurement and does not assert it: a
+  wall-clock bound fails on a loaded machine for reasons that are not this code.
 - The existing `define` refusals for an unknown field, a non-canonical field name, a node that is not
   a field, a value type mismatch, an unknown place, a place naming a form revision and an unknown
   document type keep their codes and messages; a document with two of these faults is refused with
