@@ -46,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by a cancellation or by a shorter budget inside the request reads as before. `kkernel exec`
   help now says that each `--ops-file` chunk of up to 100 ops, `--serial` or not, runs under one
   such deadline from the chunk's start, and an `--ops-file` run in which any op failed or aborted
-  ends by printing those counts on stderr, with or without `--strict`. (#7563)
+  ends by printing those counts on stderr, with or without `--strict` (#7563).
 
 ### Python client
 
