@@ -555,6 +555,7 @@ impl VerbRegistryBuilder {
         let default_read_verbs: HashSet<&'static str> = ordered_packs
             .iter()
             .flat_map(|pack| pack.default_read_verbs().iter().copied())
+            .filter(|verb| !disabled_verbs.contains(verb))
             .collect();
         let note_property_policies = collect_note_property_policies(&ordered_packs)?;
         if activate {
