@@ -19,6 +19,71 @@ pub(crate) async fn forms_read(
         .await
 }
 
+/// The most names one `forms.neighbourhood` call takes (ADR-222 A22.1).
+const NODES_PER_READ: usize = 1_000;
+
+/// What `forms.neighbourhood` answers for each of `names`, read with `nodes` (ADR-222 A22.1) in
+/// `namespace` when given and else in the caller's, as the caller, in calls of at most 1,000
+/// names: in the order given, each name's reply, or the refusal a call with that name as `node`
+/// gives. A call refused as a whole stands as the refusal of the first name it carried, and the
+/// list ends there, where reading those names one at a time would have stopped.
+pub(crate) async fn neighbourhoods(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: Option<&str>,
+    names: &[String],
+) -> Vec<Result<Value, RuntimeError>> {
+    let mut read = Vec::with_capacity(names.len());
+    for chunk in names.chunks(NODES_PER_READ) {
+        let mut args = json!({ "nodes": chunk });
+        if let Some(namespace) = namespace {
+            args["namespace"] = json!(namespace);
+        }
+        let mut reply = match forms_read(registry, token, "forms.neighbourhood", args).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                read.push(Err(error));
+                return read;
+            }
+        };
+        let entries = match reply["replies"].take() {
+            Value::Array(entries) if entries.len() == chunk.len() => entries,
+            entries => {
+                read.push(Err(RuntimeError::Internal(format!(
+                    "forms.neighbourhood answered {} entries for {} names",
+                    entries.as_array().map_or(0, Vec::len),
+                    chunk.len()
+                ))));
+                return read;
+            }
+        };
+        for (name, mut entry) in chunk.iter().zip(entries) {
+            if entry["node"].as_str() != Some(name.as_str()) {
+                read.push(Err(RuntimeError::Internal(format!(
+                    "forms.neighbourhood answered {} where \"{name}\" was asked",
+                    entry["node"]
+                ))));
+                return read;
+            }
+            let refused = entry["refused"].as_str().map(str::to_owned);
+            read.push(match (entry.get_mut("reply").map(Value::take), refused) {
+                (Some(reply), None) => Ok(reply),
+                (None, Some(message)) => Err(RuntimeError::InvalidInput(message)),
+                _ => Err(RuntimeError::Internal(format!(
+                    "forms.neighbourhood answered \"{name}\" with neither one reply nor one refusal"
+                ))),
+            });
+        }
+    }
+    read
+}
+
+/// The error for a name `neighbourhoods` gave no entry, which happens only after an entry that
+/// every caller stops at.
+fn unanswered(name: &str) -> RuntimeError {
+    RuntimeError::Internal(format!("forms.neighbourhood gave no answer for \"{name}\""))
+}
+
 /// A document type's `forms.neighbourhood` reply, read in `namespace` when given and else in
 /// the caller's, or none when the forms pack holds no document type by that id there. Every
 /// caller refuses on none, so a type it cannot read is never taken as one with no lines; a reply
@@ -35,7 +100,21 @@ pub(super) async fn document_type_node(
     if let Some(namespace) = namespace {
         args["namespace"] = json!(namespace);
     }
-    match forms_read(registry, token, "forms.neighbourhood", args).await {
+    document_type_read(
+        forms_read(registry, token, "forms.neighbourhood", args).await,
+        namespace,
+        id,
+    )
+}
+
+/// What one read of `document_type:<id>` means, as `document_type_node` takes it: the node,
+/// none when the forms pack holds no document type by that id, or an error.
+fn document_type_read(
+    read: Result<Value, RuntimeError>,
+    namespace: Option<&str>,
+    id: &str,
+) -> Result<Option<Value>, RuntimeError> {
+    match read {
         Ok(reply) if reply["node"]["type"].as_str() == Some("document_type") => Ok(Some(reply)),
         Ok(reply) => Err(RuntimeError::Internal(format!(
             "forms.neighbourhood on document_type:{id} answered a node of type {}",
@@ -274,9 +353,11 @@ pub(super) fn summary(type_: &Compiled) -> Value {
 }
 
 /// Refuse a requirement or product that names a field the forms pack does not hold, or names
-/// it by anything but its canonical name in some case and spacing. Each distinct name is read
-/// once, through `forms.neighbourhood`. Returns each field by its folded name: its canonical
-/// name and its value type.
+/// it by anything but its canonical name in some case and spacing. The distinct names are read
+/// in one `forms.neighbourhood` call (ADR-222 A22.2) and decided in order, each as its own read
+/// was decided. A blank name is read alone, in its place: a `nodes` list holding one is refused
+/// as a whole, which would refuse it with another message and in the place of the list's first
+/// name. Returns each field by its folded name: its canonical name and its value type.
 pub(super) async fn read_fields(
     params: &Params,
     named: &BTreeSet<String>,
@@ -284,6 +365,17 @@ pub(super) async fn read_fields(
     token: &NamespaceToken,
 ) -> Result<BTreeMap<String, (String, String)>, RuntimeError> {
     let mut fields = BTreeMap::new();
+    let names: Vec<String> = named
+        .iter()
+        .filter(|name| !name.trim().is_empty())
+        .cloned()
+        .collect();
+    let mut read = if names.is_empty() {
+        Vec::new()
+    } else {
+        neighbourhoods(registry, token, None, &names).await
+    }
+    .into_iter();
     for field in named {
         let unknown = |why: &str| {
             params.refused(Refusal::new(
@@ -291,14 +383,18 @@ pub(super) async fn read_fields(
                 format!("field \"{field}\" {why}; load it with forms.load"),
             ))
         };
-        let reply = match forms_read(
-            registry,
-            token,
-            "forms.neighbourhood",
-            json!({ "node": field }),
-        )
-        .await
-        {
+        let answer = if field.trim().is_empty() {
+            forms_read(
+                registry,
+                token,
+                "forms.neighbourhood",
+                json!({ "node": field }),
+            )
+            .await
+        } else {
+            read.next().unwrap_or_else(|| Err(unanswered(field)))
+        };
+        let reply = match answer {
             Ok(reply) => reply,
             Err(RuntimeError::InvalidInput(message)) => {
                 return Err(unknown(&format!(
@@ -361,8 +457,9 @@ pub(super) fn check_value_types(
 }
 
 /// Refuse a source order that names a place the forms pack has not loaded (ADR-222 A2.6). A
-/// place is a document type or system, named by its id; each is read once, through
-/// `forms.neighbourhood` as `document_type:<id>`, as the caller.
+/// place is a document type or system, named by its id; the places are read in one
+/// `forms.neighbourhood` call as `document_type:<id>`, as the caller (ADR-222 A22.2), and
+/// decided in order, each as its own read was decided.
 pub(super) async fn check_places(
     params: &Params,
     document: &Document,
@@ -372,6 +469,18 @@ pub(super) async fn check_places(
     let Some((_, order)) = &document.source_order else {
         return Ok(());
     };
+    let names: Vec<String> = order
+        .places
+        .iter()
+        .filter(|place| !place.contains('@'))
+        .map(|place| format!("document_type:{place}"))
+        .collect();
+    let mut read = if names.is_empty() {
+        Vec::new()
+    } else {
+        neighbourhoods(registry, token, None, &names).await
+    }
+    .into_iter();
     for place in &order.places {
         let unknown = |why: &str| {
             params.refused(Refusal::new(
@@ -384,14 +493,7 @@ pub(super) async fn check_places(
                 "names a form revision, and a place is a document type",
             ));
         }
-        let reply = match forms_read(
-            registry,
-            token,
-            "forms.neighbourhood",
-            json!({ "node": format!("document_type:{place}") }),
-        )
-        .await
-        {
+        let reply = match read.next().unwrap_or_else(|| Err(unanswered(place))) {
             Ok(reply) => reply,
             Err(RuntimeError::InvalidInput(message)) => {
                 return Err(unknown(&format!(
@@ -408,8 +510,9 @@ pub(super) async fn check_places(
 }
 
 /// Refuse a step type, or a step given inside a type, whose document type the forms pack has
-/// not loaded in the publishing namespace (ADR-222 A8.1a). Each type is read once, through
-/// `forms.neighbourhood` as `document_type:<id>`, as the caller.
+/// not loaded in the publishing namespace (ADR-222 A8.1a). The types are read in one
+/// `forms.neighbourhood` call as `document_type:<id>`, as the caller (ADR-222 A22.2), and
+/// decided in order, each as its own read was decided.
 pub(super) async fn check_document_types(
     params: &Params,
     document: &Document,
@@ -431,11 +534,21 @@ pub(super) async fn check_document_types(
                 .or_insert_with(|| stored.id.clone());
         }
     }
+    if named.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = named
+        .keys()
+        .map(|document_type| format!("document_type:{document_type}"))
+        .collect();
+    let mut read = neighbourhoods(registry, token, None, &names)
+        .await
+        .into_iter();
     for (document_type, step_type) in &named {
-        if document_type_node(registry, token, None, document_type)
-            .await?
-            .is_none()
-        {
+        let reply = read
+            .next()
+            .unwrap_or_else(|| Err(unanswered(document_type)));
+        if document_type_read(reply, None, document_type)?.is_none() {
             return Err(params.refused(Refusal::new(
                 "unknown_document_type",
                 format!(

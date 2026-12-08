@@ -707,6 +707,45 @@
     ],
     "additionalProperties": false
   },
+  "git.check_runs": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string",
+        "minLength": 1
+      },
+      "commit": {
+        "type": "string",
+        "pattern": "^[a-fA-F0-9]{40}$"
+      },
+      "branch": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255
+      },
+      "conclusions": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "action_required",
+            "cancelled",
+            "failure",
+            "neutral",
+            "success",
+            "skipped",
+            "stale",
+            "timed_out"
+          ]
+        },
+        "minItems": 1
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "additionalProperties": false
+  },
   "git.pr_state": {
     "type": "object",
     "properties": {

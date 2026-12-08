@@ -436,6 +436,8 @@ pub(super) async fn handle_conn_with_lifecycle<D: DaemonDispatch>(
         // nested scope keeps the earlier deadline, so the allowance must be
         // granted here or a long poll times out at the operator ceiling.
         let read_timeout = dispatcher.request_read_timeout(&frame.ops);
+        // The setting the allowance widens, so a refusal can say when it was widened.
+        let read_setting = khive_storage::request_read_timeout_from_env();
         let excluded_embedder_names =
             config_id_extra_embedder_exclusions(&frame.config_id, dispatcher.config_id())
                 .expect("compatible configuration ids must expose their extra embedder sets");
@@ -445,7 +447,8 @@ pub(super) async fn handle_conn_with_lifecycle<D: DaemonDispatch>(
                 shutdown,
                 khive_storage::scope_request_read_cancellation(
                     read_cancel_rx,
-                    khive_storage::scope_request_read_deadline(
+                    khive_storage::scope_request_read_ceiling(
+                        read_setting,
                         read_timeout,
                         khive_storage::scope_request_id(
                             frame.request_id,

@@ -422,6 +422,11 @@ async fn every_registered_git_verb_rejects_named_unknowns_preserving_refusal_evi
             "check_run",
         ),
         (
+            "git.check_runs",
+            json!({"repo":repo,"branch":"main"}),
+            "commit",
+        ),
+        (
             "git.pr_edit",
             json!({"repo":repo,"number":1,"title":"fixture","expected_head":head}),
             "title",

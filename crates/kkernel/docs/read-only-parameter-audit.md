@@ -2,7 +2,7 @@
 
 The `gate_operation_census` test pins the declared parameter names, type hints and
 required flags of every registered operation classified as `Read`. The baseline
-in `tests/fixtures/read-parameter-signatures.json` contains 114 handlers and 489
+in `tests/fixtures/read-parameter-signatures.json` contains 114 handlers and 490
 parameters, derived from the literal `HandlerDef` and `ParamDef` declarations at
 `a4d5ca7b3715cdf7f0bcb4f7dae0e4acc92e00c1` and brought up to date at
 `08293b5f52f81a37da94310938a5abac4c3d5467` (see the section below on later
@@ -78,7 +78,13 @@ read in its handler before its entry was added:
   in the kg pack rescore the fused candidates by embedding cosine inside
   `await_request_read_phase`.
 
-The git, memory and kg paths are within the correspondingly named pack crates.
+One declaration changed after the second revision:
+
+- `forms.neighbourhood` `nodes`, with `node` no longer required: `handlers/read.rs::neighbourhood`
+  loads the forms graph once and answers each listed name with the reply or refusal a call naming
+  it as `node` gives. It writes nothing.
+
+The git, memory, kg and forms paths are within the correspondingly named pack crates.
 
 ## Validation
 

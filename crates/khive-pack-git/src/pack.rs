@@ -147,6 +147,7 @@ impl PackRuntime for GitPack {
             "git.issue" => self.handle_issue(token, registry, params).await,
             "git.issue_list" => self.handle_issue_list(token, registry, params).await,
             "git.check_log" => self.handle_check_log(token, registry, params).await,
+            "git.check_runs" => self.handle_check_runs(token, registry, params).await,
             "git.receipts" => self.handle_receipts(token, registry, params).await,
             "git.gates" => self.handle_gates(token, registry, params).await,
             "git.status" => self.handle_status(token, registry, params).await,
