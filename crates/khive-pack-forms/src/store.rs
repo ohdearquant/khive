@@ -2,7 +2,8 @@
 //! and one transaction for every write.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use khive_changeset::{
     ChangeSet, CreateOp, CreateTarget, EntityCreateFields, EntityPatch, EntityPreimage, Envelope,
@@ -371,9 +372,9 @@ impl DocumentReads {
         reads
     }
 
-    /// Whether the document names `field`, by its id or by a wording it answers to. Every
-    /// field the load looks a wording up for is one of these, since each wording it looks up
-    /// is a text of the document.
+    /// Whether the document names `field`, by its id or by a wording it answers to. A field
+    /// the load reaches some other way has no edges in the graph read for the document; an
+    /// edge query on it is recorded as a miss (see [`Graph::load_for_document`]).
     fn names(&self, field: &Entity) -> bool {
         self.ids.contains(&field.id)
             || wordings(field)
@@ -423,11 +424,39 @@ async fn read_written(
     }
 }
 
+/// Whether an edge query went past the edges its graph read. A write holds a clone while the
+/// graph is moved into an attempt, and reads it when the attempt ends.
+#[derive(Clone, Default)]
+pub(crate) struct EdgeMiss(Arc<AtomicBool>);
+
+impl EdgeMiss {
+    /// Whether a query on the graph asked for edges the graph did not read.
+    pub(crate) fn happened(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn record(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The edges [`Graph::load_for_document`] read, by the fields they were read for.
+struct EdgeReads {
+    /// Fields whose outgoing `contains` edges were read: the fields the document names.
+    outgoing: HashSet<Uuid>,
+    /// Fields whose incoming `contains` edges were read: those, and each ordinary field up
+    /// the chain of narrows from one.
+    incoming: HashSet<Uuid>,
+}
+
 /// Every live forms node of a namespace and the forms edges between them.
 pub(crate) struct Graph {
     nodes: HashMap<Uuid, Entity>,
     edges: Vec<(Uuid, EdgeRelation, Uuid)>,
     edge_positions: HashMap<Uuid, Vec<usize>>,
+    /// On a graph read for one document, which edges were read; absent on a whole graph.
+    edge_reads: Option<EdgeReads>,
+    edge_miss: EdgeMiss,
 }
 
 impl Graph {
@@ -443,7 +472,22 @@ impl Graph {
             nodes,
             edges,
             edge_positions,
+            edge_reads: None,
+            edge_miss: EdgeMiss::default(),
         }
+    }
+
+    /// A graph of `nodes` and `edges` that answers edge queries only as far as `reads` goes,
+    /// recording every query past it.
+    fn read_for_document(
+        nodes: HashMap<Uuid, Entity>,
+        edges: Vec<(Uuid, EdgeRelation, Uuid)>,
+        outgoing: HashSet<Uuid>,
+        incoming: HashSet<Uuid>,
+    ) -> Self {
+        let mut graph = Self::from_parts(nodes, edges);
+        graph.edge_reads = Some(EdgeReads { outgoing, incoming });
+        graph
     }
 
     pub(crate) async fn load(
@@ -538,6 +582,11 @@ impl Graph {
     /// the fields the document names: the values each holds and how those compete, the fields
     /// it contains, and the fields that contain it, up its chain of narrows. No section, item,
     /// rule or subject is read, nor any edge of a form.
+    ///
+    /// The graph answers an edge query only where those reads reach. Any other edge query,
+    /// such as the values of a field the document does not name, answers empty and is
+    /// recorded in [`Self::edge_miss`]; a write checks it before it commits
+    /// ([`Self::answered_from_reads`]) and reads the whole namespace again.
     pub(crate) async fn load_for_document(
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
@@ -561,6 +610,7 @@ impl Graph {
             .filter(|entity| type_of(entity) == FIELD && reads.names(entity))
             .map(|entity| entity.id)
             .collect();
+        let outgoing: HashSet<Uuid> = named.iter().copied().collect();
         let mut rows = runtime
             .list_edges_from_sources(token, &named, &[EdgeRelation::Contains])
             .await?;
@@ -627,7 +677,57 @@ impl Graph {
             })
             .map(|edge| (edge.source_id, edge.relation, edge.target_id))
             .collect();
-        Ok(Self::from_parts(nodes, edges))
+        Ok(Self::read_for_document(nodes, edges, outgoing, walked))
+    }
+
+    /// The record of edge queries past what this graph read; never set on a whole graph.
+    pub(crate) fn edge_miss(&self) -> EdgeMiss {
+        self.edge_miss.clone()
+    }
+
+    /// Refused once an edge query on this graph went past what it read, so a write never
+    /// commits what it decided on an edge answer its read could not give.
+    pub(crate) fn answered_from_reads(&self) -> Result<(), RuntimeError> {
+        if self.edge_miss.happened() {
+            return Err(invalid(
+                "forms_partial_read: an edge query went past the part of the namespace this write read",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Record a query for the edges of `id` under `relation` (outgoing, incoming or both)
+    /// that the read for one document did not make. Those reads hold, for each field the
+    /// document names, its `contains` edges both ways; for each field up the chain of
+    /// narrows from one, its incoming `contains`; and for each value of a named field, the
+    /// `contains` edge from its field and its outgoing `competes_with` edges. A value's
+    /// `competes_with` edges with every other value the graph holds are therefore read both
+    /// ways; one with a value of a field the document does not name is not in the graph, and
+    /// only a question about that other field could need it, which its own field query
+    /// records. Every field, form, term and issuer is held, so an id the graph does not hold
+    /// is a node this write stages (which has no stored edges on any graph) or a node of a
+    /// type the read skips; the load reaches no such node except through an edge of a held
+    /// node, and that query is recorded.
+    fn note_query(&self, id: Uuid, relation: EdgeRelation, outgoing: bool, incoming: bool) {
+        let Some(reads) = &self.edge_reads else {
+            return;
+        };
+        let read = match self.get(id).map(type_of) {
+            None => true,
+            Some(FIELD) => {
+                relation == EdgeRelation::Contains
+                    && (!outgoing || reads.outgoing.contains(&id))
+                    && (!incoming || reads.incoming.contains(&id))
+            }
+            Some(FIELD_VALUE) => {
+                relation == EdgeRelation::CompetesWith
+                    || (relation == EdgeRelation::Contains && !outgoing)
+            }
+            Some(_) => false,
+        };
+        if !read {
+            self.edge_miss.record();
+        }
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Option<&Entity> {
@@ -677,6 +777,7 @@ impl Graph {
     }
 
     pub(crate) fn out(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
+        self.note_query(id, relation, true, false);
         self.sorted(
             self.incident_edges(id)
                 .filter(|(s, r, _)| *s == id && *r == relation)
@@ -685,6 +786,7 @@ impl Graph {
     }
 
     pub(crate) fn incoming(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
+        self.note_query(id, relation, false, true);
         self.sorted(
             self.incident_edges(id)
                 .filter(|(_, r, t)| *t == id && *r == relation)
@@ -694,6 +796,7 @@ impl Graph {
 
     /// Both directions, for the symmetric relations.
     pub(crate) fn either(&self, id: Uuid, relation: EdgeRelation) -> Vec<Uuid> {
+        self.note_query(id, relation, true, true);
         self.sorted(
             self.incident_edges(id)
                 .filter_map(|&(source, kind, target)| {

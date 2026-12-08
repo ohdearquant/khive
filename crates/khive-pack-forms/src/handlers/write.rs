@@ -79,10 +79,13 @@ where
     attempts_reading(ctx, None, attempt).await
 }
 
-/// [`attempts`], each attempt reading what `reads` names in place of the whole namespace.
+/// [`attempts`], each attempt reading what `reads` names in place of the whole namespace. An
+/// attempt that asked its graph for edges the read did not make answered from an empty edge
+/// list and committed nothing ([`Graph::answered_from_reads`]); its answer is dropped and the
+/// write reads the whole namespace from then on.
 async fn attempts_reading<F, Fut>(
     ctx: &Ctx<'_>,
-    reads: Option<&DocumentReads>,
+    mut reads: Option<&DocumentReads>,
     mut attempt: F,
 ) -> Result<Value, RuntimeError>
 where
@@ -90,12 +93,19 @@ where
     Fut: std::future::Future<Output = Result<Value, RuntimeError>>,
 {
     let mut last = String::new();
-    for _ in 0..WRITE_ATTEMPTS {
+    let mut lost = 0;
+    while lost < WRITE_ATTEMPTS {
         let graph = match reads {
             Some(reads) => Graph::load_for_document(ctx.runtime, ctx.token, reads).await?,
             None => Graph::load_written(ctx.runtime, ctx.token).await?,
         };
+        let miss = graph.edge_miss();
         let result = attempt(graph).await;
+        if result.is_err() && miss.happened() {
+            reads = None;
+            continue;
+        }
+        lost += 1;
         match result.as_ref().err().and_then(lost_on) {
             Some(what) => last = what,
             None => return result,
@@ -1173,6 +1183,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         let revision_key = form_revision_entity_key(&key)?;
         let mut writes = Writes::new(ctx.token);
         writes.add_key(existing.id, revision_key.clone());
+        graph.answered_from_reads()?;
         match writes
             .commit_tracking_key(
                 ctx.runtime,
@@ -2063,6 +2074,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     }
     counts.relations_completed = relations_completed.len();
 
+    graph.answered_from_reads()?;
     let committed = match writes
         .commit_tracking_key(
             ctx.runtime,
