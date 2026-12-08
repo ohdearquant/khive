@@ -96,6 +96,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   produced fields beside 100 loaded forms of 74 lines, a define loads the forms graph 3 times.
   Refusals keep their codes and messages. `operation.frontier` and `operation.resolve` still
   read one name per call (#7561).
+- **A field `operation.define` cannot find is refused with the two ways to declare it.** The
+  `unknown_field` refusal of a name no loaded form holds now says that a field is declared by
+  `forms.load` of a document that lists it and has an item stating it (a `system: true` document
+  type for a record a system keeps) or asking for it (a document type with an origin for a line a
+  person fills in), or by `forms.add_item` on a loaded form and then `forms.same` with
+  `new_field` when the reply is `no_match`. The `operation.define` help says the same and gives a
+  worked example: load a one-line system register, then define a type whose step produces its
+  field. The refusal's code is unchanged.
 
 ## [0.27.0] - 2026-12-07
 
