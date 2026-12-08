@@ -3080,3 +3080,88 @@ updating a head in a fork, and waiting for the checks the new head starts.
 229. `git.reconcile` returns an unknown receipt unchanged with no platform request and no credential
      read. A local mapping refuses `remote_scheme` with no credential read. The classifier lists the
      verb as a write and every published verb total counts it.
+
+## Amendment 43 (2026-12-07): reading the check runs at a commit
+
+**Status**: Accepted 2026-12-07 (#7557), ahead of its implementation. The ADR's Accepted status
+and every amendment above stand unchanged. `git.pr_state` and `git.check_log` are unchanged.
+
+Adopted from a real caller (#7556). `git.check_log` reads a check run by the id `git.pr_state`
+returns, and `git.pr_state` lists only the runs at a pull request's head. A job that runs only on a
+push to a branch, such as a measurement on the default branch after a squash merge, runs on a
+commit that no pull request names, so its check run has no id a caller can reach. Amendment 38's
+`git.runs` lists workflow runs, not check runs, and gives no id `git.check_log` takes. This
+amendment adds the one read that does.
+
+1. **`git.check_runs(repo, commit?, branch?, conclusions?)`.** Exactly one of `commit` and
+   `branch` is given. `commit` is a full 40-character hexadecimal commit id in either case, and
+   the reply names it in lowercase. `branch` is one branch name in the configured repository,
+   checked by the existing branch name validator, the bound Amendment 37 gives `head`; its
+   character set needs no escaping in a request path. `conclusions` is Amendment 31's filter
+   (A31.3 item 1), with the same names and the same refusals. Both or neither of `commit` and
+   `branch`, a commit id that is short or not hexadecimal, a branch the validator refuses, null for
+   any argument and an unknown argument each refuse `invalid_params` before the policy decision and
+   any platform request. The reply is `{repo, gate, slug, commit, branch, checks, text_altered}`:
+   `commit` is the id whose runs were read and `branch` is the name as given, or null.
+2. **Gated and credentialed like `git.pr_state`.** The order is Amendment 15 item 2's: arguments,
+   the repo-only allowlist match, `tool.check` for the verb, the repository mapping, the
+   dispatching actor's credential, the platform. A local mapping refuses `remote_scheme` and a
+   caller with no actor row refuses `actor_unmapped`, each before any credential is resolved. The
+   repository's name and visibility are compared with the configured row before anything else is
+   read, and a difference refuses `repository_identity_mismatch`.
+3. **A branch is resolved once.** With `branch`, the call reads
+   `GET repos/<owner>/<repo>/git/ref/heads/<branch>`, the endpoint that answers an exact name and
+   never a prefix. The reply must name `refs/heads/<branch>` exactly and an object of type `commit`
+   with a 40-character hexadecimal id; anything else refuses `remote_response`. A branch the
+   platform does not hold is the platform's refusal. The runs are then read at that id and the
+   reply's `commit` names it, so a branch that moves after the read is not followed.
+4. **The runs, as `git.pr_state` reads them.** `checks` has the members and meanings of Amendment
+   15 item 4 and A31.3 item 2, with `head_sha` the commit read: the platform's latest run per name,
+   at most 500 read in pages of 100, `total` the platform's count, `truncated` true when that count
+   exceeds the runs read, `counts` over every run read with an unfinished run counted under its
+   status, and `conclusions` the filter as given or null. A run that has not completed has a null
+   `conclusion`. Names are cleaned as Amendment 15 item 7 states, and `text_altered` says whether
+   any returned string changed. Commit statuses and reviews are not read.
+5. **Empty is not absent.** A commit with no check runs answers `runs` empty and `total` 0. A commit
+   the platform does not hold is the platform's refusal, `remote_refused` carrying its status and
+   message as Amendment 30 states, never an empty list.
+6. **A read.** Every platform request is a `GET`. The verb writes no receipt and changes nothing on
+   the platform or in a local ref; the policy decision row `tool.check` writes is the only row it
+   stores, as for `git.pr_state`. The operation classifier lists it with the reads at its next
+   version, it counts against the request allowance `git.pr_state` uses, and every published verb
+   total counts it. A call costs the repository request, one more for a branch, and one per page:
+   two to seven requests.
+
+`git.check_log` takes the returned ids unchanged.
+
+What this does not cover: commit statuses, a run's workflow or the event that started it, runs at a
+tag or at an abbreviated id, and following a branch that moves.
+
+### Acceptance
+
+230. On a repository where a push to the default branch ran a check that no pull request names,
+     `git.check_runs` with that branch returns the pushed commit's id as `commit` and lists the
+     check run with its id, and `git.check_log` with that id returns its log. The same call with the
+     commit id, in upper case, returns the same runs with `commit` in lower case and `branch` null.
+231. A completed, a failing and a queued run return with their platform values, the queued one with
+     a null `conclusion` and counted as `queued`. The conclusion filter returns the rows A31.3
+     states, with the unfiltered `counts` and `total`.
+232. A commit with no check runs returns `runs` empty, `total` 0 and `truncated` false. A commit the
+     platform answers with a 422 refuses `remote_refused` with that status, never an empty list.
+233. 250 runs are read in three pages and all returned, and 620 return 500 with `truncated` true.
+234. Both `commit` and `branch`, neither, a 39-character and a non-hexadecimal commit, null for each
+     argument, a branch the validator refuses, an invalid filter and an unknown argument each refuse
+     `invalid_params` with no platform request and no credential read.
+235. A branch reply naming another ref, naming an object of type `tag`, or holding a malformed id
+     refuses `remote_response`, and the same call answers once the reply is right (control). A
+     branch the platform does not hold is its refusal. A branch name holding `/` is requested with
+     its separators as they are.
+236. A repository outside the allowlist refuses before the policy check, a denied policy row
+     refuses with no platform request, a local mapping refuses `remote_scheme` with no credential
+     read, and a repository answering under another name refuses `repository_identity_mismatch`
+     after one request. Every request is a `GET`, no receipt is written, the classifier lists the
+     verb as a read, and every published verb total counts it.
+
+Mutation expectations, stated before running: resolving the branch through the prefix-matching
+reference listing turns 235 red; answering an empty list for the platform's 422 turns 232 red;
+filtering before counting turns 231 red; accepting both selectors turns 234 red.
