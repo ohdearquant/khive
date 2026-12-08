@@ -17,7 +17,7 @@ fn bindings() -> NamespaceBindings {
         vec![NamespaceBinding {
             namespace: N.into(),
             read: vec!["reader".into(), "owner".into()],
-            write: vec!["writer".into(), "owner".into()],
+            write: vec!["owner".into()],
         }],
     )
     .unwrap()
@@ -51,7 +51,7 @@ fn refused(actor: &str, access: BindingAccess) -> WouldRefuse {
 fn row(namespace: &str) -> NamespaceBinding {
     NamespaceBinding {
         namespace: namespace.into(),
-        read: vec!["reader".into()],
+        read: vec!["reader".into(), "writer".into()],
         write: vec!["writer".into()],
     }
 }
@@ -91,10 +91,47 @@ fn a_table_that_cannot_be_served_is_refused() {
             }],
             NamespaceBindingError::EmptyActorId(N.into()),
         ),
+        (
+            observe,
+            vec![NamespaceBinding {
+                namespace: N.into(),
+                read: vec!["reader".into()],
+                write: vec!["reader".into(), "writer".into()],
+            }],
+            NamespaceBindingError::WriteOutsideRead(N.into(), "writer".into()),
+        ),
     ];
     for (mode, rows, expected) in cases {
         assert_eq!(NamespaceBindings::new(mode, rows), Err(expected));
     }
+}
+
+#[test]
+fn a_writer_outside_the_read_list_is_refused_at_startup_naming_both() {
+    let observe = Some(NamespaceBindingMode::Observe);
+    let refused = NamespaceBindings::new(
+        observe,
+        vec![NamespaceBinding {
+            namespace: N.into(),
+            read: vec!["owner".into()],
+            write: vec!["owner".into(), "writer".into()],
+        }],
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "the namespace_bindings row for \"private-a\" lists \"writer\" in write and not in read"
+    );
+    // Control: the same row with the writer in both lists is served.
+    let served = NamespaceBindings::new(
+        observe,
+        vec![NamespaceBinding {
+            namespace: N.into(),
+            read: vec!["owner".into(), "writer".into()],
+            write: vec!["owner".into(), "writer".into()],
+        }],
+    );
+    assert!(matches!(served, Ok(Some(_))), "{served:?}");
 }
 
 #[test]
@@ -105,11 +142,8 @@ fn a_named_read_outside_the_read_list_is_one_read_and_no_write() {
         b.would_refuse(&list("stranger")),
         vec![refused("stranger", BindingAccess::Read)]
     );
-    // A read-only verb naming the namespace is not a write of it.
-    assert_eq!(
-        b.would_refuse(&list("writer")),
-        vec![refused("writer", BindingAccess::Read)]
-    );
+    // A read-only verb naming the namespace is not a write of it: an actor in
+    // the read list and outside the write list lists it.
     assert!(b.would_refuse(&list("reader")).is_empty());
 }
 
@@ -122,22 +156,6 @@ fn a_named_write_outside_the_write_list_is_a_write() {
         vec![refused("reader", BindingAccess::Write)]
     );
     assert!(b.would_refuse(&create("owner")).is_empty());
-}
-
-#[test]
-fn a_writer_outside_the_read_list_writes_and_is_refused_the_read() {
-    let b = bindings();
-    let create = request(
-        actor("writer"),
-        "create",
-        json!({"namespace": N}),
-        Some(N),
-        &[N],
-    );
-    assert_eq!(
-        b.would_refuse(&create),
-        vec![refused("writer", BindingAccess::Read)]
-    );
 }
 
 #[test]
@@ -357,10 +375,11 @@ fn the_fingerprint_moves_with_every_row_and_list() {
         .unwrap()
         .fingerprint(base)
     };
-    assert_eq!(with(&["a"], &["b"]), with(&["a"], &["b"]));
-    assert_ne!(with(&["a"], &["b"]), with(&["b"], &["a"]));
-    assert_ne!(with(&["a"], &[]), with(&[], &["a"]));
-    assert_ne!(with(&["a"], &["b"]), base);
+    assert_eq!(with(&["a", "b"], &["b"]), with(&["a", "b"], &["b"]));
+    assert_ne!(with(&["a", "b"], &["b"]), with(&["a", "b"], &["a"]));
+    assert_ne!(with(&["a"], &[]), with(&["a"], &["a"]));
+    assert_ne!(with(&["a"], &[]), with(&["a", "b"], &[]));
+    assert_ne!(with(&["a", "b"], &["b"]), base);
 }
 
 #[test]
@@ -398,7 +417,7 @@ fn enforcing_gate(granted: &[&str], grant_unattributed: bool) -> crate::CallerEn
         vec![NamespaceBinding {
             namespace: N.into(),
             read: vec!["reader".into(), "owner".into()],
-            write: vec!["writer".into(), "owner".into()],
+            write: vec!["owner".into()],
         }],
     )
     .unwrap();
@@ -436,11 +455,6 @@ fn enforce_refuses_a_named_read_outside_the_read_list() {
     assert_eq!(
         denial(&gate, &list("stranger")).as_deref(),
         Some("namespace_not_bound: stranger may not read \"private-a\"")
-    );
-    // A writer outside the read list is refused the read.
-    assert_eq!(
-        denial(&gate, &list("writer")).as_deref(),
-        Some("namespace_not_bound: writer may not read \"private-a\"")
     );
     // Controls: a verb that writes nothing is not a write, so an actor in the
     // read list and outside the write list lists the namespace.

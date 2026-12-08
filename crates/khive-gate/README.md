@@ -117,8 +117,10 @@ read = ["lambda:a", "lambda:b"]
 write = ["lambda:a"]
 ```
 
-Each row names one namespace exactly and two independent lists of actor ids.
-Both lists are required and any other key is refused. A row may not name
+Each row names one namespace exactly and two lists of actor ids. Every actor in
+`write` must also be in `read`, since a write of a namespace reads it; a row
+that lists a writer its `read` leaves out fails configuration load, naming the
+namespace and the actor. Both lists are required and any other key is refused. A row may not name
 `local`, two rows may not name one namespace, and every namespace and actor id
 must parse as a namespace. Rows without `namespace_binding_mode`, or the mode
 without rows, fail configuration load. The mode is `observe` or `enforce`; any

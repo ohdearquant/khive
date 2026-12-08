@@ -209,3 +209,97 @@ async fn recall_naming_its_sources_tells_the_gate_the_whole_read_set() {
         ]
     );
 }
+
+/// A registry whose gate enrolls `fixture-writer` and `fixture-owner`, admits the
+/// unattributed caller, and binds the namespace `fixture-writer` under enforce so
+/// that only `fixture-owner` may write it.
+fn bound_registry(rt: KhiveRuntime, actor: Option<&str>) -> khive_runtime::VerbRegistry {
+    let bindings = khive_runtime::NamespaceBindings::new(
+        Some(khive_runtime::NamespaceBindingMode::Enforce),
+        vec![khive_runtime::NamespaceBinding {
+            namespace: "fixture-writer".into(),
+            read: vec!["fixture-writer".into(), "fixture-owner".into()],
+            write: vec!["fixture-owner".into()],
+        }],
+    )
+    .expect("a valid binding table");
+    let gate = khive_runtime::CallerEnrollmentGate::new(
+        vec!["fixture-writer".into(), "fixture-owner".into()],
+        true,
+    )
+    .with_namespace_bindings(bindings);
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_actor_id(actor.map(str::to_owned));
+    builder.with_gate(Arc::new(gate));
+    builder.register(KgPack::new(rt.clone()));
+    builder.register(MemoryPack::new(
+        receipt_credentials::with_receipt_credentials(rt),
+    ));
+    builder.build().expect("registry builds")
+}
+
+/// ADR-007 bindings arm (v): an actor whose own id is a namespace bound with the
+/// actor outside its `write` list is refused a `memory.remember` that names no
+/// namespace, for an episodic and a semantic memory alike, and nothing is stored.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn remember_into_a_bound_own_namespace_outside_its_write_list_is_refused() {
+    let rt = make_runtime();
+    let attributed = bound_registry(rt.clone(), Some("fixture-writer"));
+    let owner = bound_registry(rt.clone(), Some("fixture-owner"));
+    let anonymous = bound_registry(rt, None);
+
+    // An actor in the write list writes the namespace by name, so the listing
+    // below can show a row of it.
+    owner
+        .dispatch(
+            "memory.remember",
+            json!({"content": "bound control owner", "namespace": "fixture-writer"}),
+        )
+        .await
+        .expect("an actor in the write list writes the namespace");
+
+    for memory_type in ["episodic", "semantic"] {
+        let content = format!("bound own namespace {memory_type}");
+        match attributed
+            .dispatch(
+                "memory.remember",
+                json!({"content": content, "memory_type": memory_type}),
+            )
+            .await
+        {
+            Err(khive_runtime::RuntimeError::PermissionDenied { reason, .. }) => assert_eq!(
+                reason, "namespace_not_bound: fixture-writer may not write \"fixture-writer\"",
+                "{memory_type}"
+            ),
+            other => panic!("expected a gate denial for {memory_type}, got {other:?}"),
+        }
+        // The actor still reads its own namespace, and the refused row is not there.
+        let listed = attributed
+            .dispatch(
+                "list",
+                json!({"namespace": "fixture-writer", "kind": "memory"}),
+            )
+            .await
+            .expect("an actor in the read list lists its namespace");
+        assert!(
+            listed.to_string().contains("bound control owner"),
+            "{memory_type}: {listed}"
+        );
+        assert!(
+            !listed.to_string().contains(&content),
+            "{memory_type}: {listed}"
+        );
+    }
+
+    // Control: the unattributed caller, admitted by grant_unattributed, writes local.
+    let stored = anonymous
+        .dispatch(
+            "memory.remember",
+            json!({"content": "bound control anonymous"}),
+        )
+        .await
+        .expect("the unattributed caller remembers into local");
+    let id = stored["id"].as_str().expect("remember returns the id");
+    assert_eq!(wn_stored_namespace(&anonymous, id).await, "local");
+}

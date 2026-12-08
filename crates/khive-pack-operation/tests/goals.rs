@@ -949,7 +949,7 @@ async fn goal_and_word_lists_publish_like_a_source_order() {
         ),
         (
             json!({"word_list": {"version": 2, "words": [{"word": "filed", "means": "done"}]}}),
-            "word_list:",
+            "word_list.words[0].means: unknown variant `done`",
         ),
         (
             json!({"word_list": {"version": 2, "words": [

@@ -915,8 +915,8 @@ pub(crate) fn compile_document(
     document: &Value,
     published: &Available,
 ) -> Result<Document, Refusal> {
-    let input: DocumentInput = serde_json::from_value(document.clone())
-        .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let input: DocumentInput =
+        parse_member(document, "").map_err(|e| Refusal::new("invalid_document", e))?;
     if input.operation_types.is_empty()
         && input.step_types.is_empty()
         && input.source_order.is_none()
@@ -946,8 +946,8 @@ pub(crate) fn compile_document(
     let mut available = published.clone();
     let mut step_types = Vec::with_capacity(input.step_types.len());
     let mut seen_steps = BTreeSet::new();
-    for source in &input.step_types {
-        let (stored, step_type) = compile_step_type(source)?;
+    for (index, source) in input.step_types.iter().enumerate() {
+        let (stored, step_type) = compile_step_type(source, &format!("step_types[{index}]"))?;
         let key = (stored.id.clone(), stored.version);
         if !seen_steps.insert(key.clone()) {
             return Err(Refusal::new(
@@ -974,8 +974,8 @@ pub(crate) fn compile_document(
     }
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(input.operation_types.len());
-    for source in &input.operation_types {
-        let compiled = compile_type(source, &available)?;
+    for (index, source) in input.operation_types.iter().enumerate() {
+        let compiled = compile_type(source, &available, &format!("operation_types[{index}]"))?;
         let key = (compiled.definition.id.clone(), compiled.definition.version);
         if !seen.insert(key) {
             return Err(Refusal::new(
@@ -997,6 +997,25 @@ pub(crate) fn compile_document(
     })
 }
 
+/// `value` read as `T`. When a member does not fit, the message names it by its path from `at`,
+/// such as `operation_types[0].steps: invalid type: map, expected a sequence`.
+fn parse_member<T: serde::de::DeserializeOwned>(value: &Value, at: &str) -> Result<T, String> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        let inner = error.path().to_string();
+        let path = match (at, inner.as_str()) {
+            (at, ".") => at.to_owned(),
+            ("", inner) => inner.to_owned(),
+            (at, inner) if inner.starts_with('[') => format!("{at}{inner}"),
+            (at, inner) => format!("{at}.{inner}"),
+        };
+        if path.is_empty() {
+            error.inner().to_string()
+        } else {
+            format!("{path}: {}", error.inner())
+        }
+    })
+}
+
 fn check_version_number(source: &Value, owner: &str) -> Result<(), Refusal> {
     if source.get("version").is_some_and(Value::is_f64) {
         return Err(Refusal::new(
@@ -1013,8 +1032,8 @@ fn check_version_number(source: &Value, owner: &str) -> Result<(), Refusal> {
 /// is written.
 fn compile_source_order(source: &Value) -> Result<(Stored, SourceOrder), Refusal> {
     check_version_number(source, "source_order")?;
-    let order: SourceOrder = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", format!("source_order: {e}")))?;
+    let order: SourceOrder =
+        parse_member(source, "source_order").map_err(|e| Refusal::new("invalid_document", e))?;
     if order.version < 1 {
         return Err(Refusal::new(
             "invalid_version",
@@ -1114,8 +1133,8 @@ fn check_namespace_list<'a>(
 /// A goal list (ADR-222 A15.2): a version and the goals operations of the namespace may name.
 fn compile_goal_list(source: &Value) -> Result<(Stored, GoalList), Refusal> {
     check_version_number(source, "goal_list")?;
-    let list: GoalList = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", format!("goal_list: {e}")))?;
+    let list: GoalList =
+        parse_member(source, "goal_list").map_err(|e| Refusal::new("invalid_document", e))?;
     check_namespace_list(
         "goal_list",
         list.version,
@@ -1136,8 +1155,8 @@ fn compile_goal_list(source: &Value) -> Result<(Stored, GoalList), Refusal> {
 /// observations use, each with what it means.
 fn compile_word_list(source: &Value) -> Result<(Stored, WordList), Refusal> {
     check_version_number(source, "word_list")?;
-    let list: WordList = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", format!("word_list: {e}")))?;
+    let list: WordList =
+        parse_member(source, "word_list").map_err(|e| Refusal::new("invalid_document", e))?;
     check_namespace_list(
         "word_list",
         list.version,
@@ -1169,11 +1188,12 @@ fn store_namespace_list(
 }
 
 /// A step type published on its own. Its `by` and the slots its values are about are slot
-/// names; an operation type that pins it must declare them.
-fn compile_step_type(source: &Value) -> Result<(Stored, StepType), Refusal> {
+/// names; an operation type that pins it must declare them. `at` is where `source` sits in the
+/// document, and a member that does not fit is refused by its path from there.
+fn compile_step_type(source: &Value, at: &str) -> Result<(Stored, StepType), Refusal> {
     check_version_number(source, "step_types[]")?;
-    let input: StepTypeInput = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let input: StepTypeInput =
+        parse_member(source, at).map_err(|e| Refusal::new("invalid_document", e))?;
     check_name("step type id", &input.id)?;
     if input.version < 1 {
         return Err(Refusal::new(
@@ -2090,7 +2110,7 @@ fn compile_requirement(
         if entry.is_array() || entry.get("any_of").is_some() {
             return Err(alternatives());
         }
-        let term: Term = serde_json::from_value(entry.clone()).map_err(|e| {
+        let term: Term = parse_member(entry, "").map_err(|e| {
             Refusal::new(
                 "invalid_term",
                 format!("{type_id}: requirement {name} holds a term that does not parse: {e}"),
@@ -2299,15 +2319,17 @@ fn check_facts(
     Ok(())
 }
 
-fn compile_type(source: &Value, available: &Available) -> Result<Compiled, Refusal> {
+/// `at` is where `source` sits in the document; a member that does not fit is refused by its
+/// path from there.
+fn compile_type(source: &Value, available: &Available, at: &str) -> Result<Compiled, Refusal> {
     check_version_number(source, "operation_types[]")?;
     if let Some(steps) = source.get("steps").and_then(Value::as_array) {
         for pin in steps.iter().filter_map(|step| step.get("step_type")) {
             check_version_number(pin, "operation_types[].steps[].step_type")?;
         }
     }
-    let mut input: TypeInput = serde_json::from_value(source.clone())
-        .map_err(|e| Refusal::new("invalid_document", e.to_string()))?;
+    let mut input: TypeInput =
+        parse_member(source, at).map_err(|e| Refusal::new("invalid_document", e))?;
     check_name("operation type id", &input.id)?;
     check_known_as(&input.id, &input.known_as)?;
     if input.version < 1 {
