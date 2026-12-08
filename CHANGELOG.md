@@ -15,8 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load refuses an enforced table that the configured `[actor] id` and `visible_namespaces` reach
   outside its `read` list. `memory.recall` with `include_source_id` and `knowledge.lint` are
   checked against the caller's whole default read set. Reads and writes by id are not covered.
+  A row whose `write` lists an actor its `read` leaves out fails configuration load, naming the
+  namespace and the actor, since a write of a namespace reads it.
   Rust crates: `NamespaceBindingMode` gains `Enforce`, so an exhaustive `match` needs the arm;
-  `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
+  `NamespaceBindingError` gains `WriteOutsideRead`; `NamespaceBinding` is re-exported from
+  `khive_runtime`; `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
 - **An embedding host can dispatch a call with a read set it names.**
   `VerbRegistry::dispatch_as_with_scope(verb, params, verified_actor, scope)` dispatches as
   `dispatch_as` does and reads exactly the namespaces of a `RequestScope`, with no `local` and no
@@ -96,6 +99,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   produced fields beside 100 loaded forms of 74 lines, a define loads the forms graph 3 times.
   Refusals keep their codes and messages. `operation.frontier` and `operation.resolve` still
   read one name per call (#7561).
+- **A field `operation.define` cannot find is refused with the two ways to declare it.** The
+  `unknown_field` refusal of a name no loaded form holds now says that a field is declared by
+  `forms.load` of a document that lists it and has an item stating it (a `system: true` document
+  type for a record a system keeps) or asking for it (a document type with an origin for a line a
+  person fills in), or by `forms.add_item` on a loaded form and then `forms.same` with
+  `new_field` when the reply is `no_match`. The `operation.define` help says the same and gives a
+  worked example: load a one-line system register, then define a type whose step produces its
+  field. The refusal's code is unchanged (#7566).
+- **`operation.define` names the member of a document that does not fit.** A malformed document
+  was refused as `invalid_document` with serde's message alone, such as `invalid type: map,
+  expected a sequence`, and no place in the document. The refusal now leads with the member's
+  path, such as `operation_types[0].steps: invalid type: map, expected a sequence` or
+  `word_list.words[0].means: unknown variant`, and a term that does not parse names its path
+  inside the term. The `document` help ends with one small complete example document (#7568).
 
 ## [0.27.0] - 2026-12-07
 

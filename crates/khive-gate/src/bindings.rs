@@ -34,7 +34,7 @@ impl NamespaceBindingMode {
 }
 
 /// One configured row: a namespace, named exactly, and the actor ids that may
-/// read it and write it. The two lists are independent.
+/// read it and write it. Every actor in `write` is also in `read`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamespaceBinding {
     pub namespace: String,
@@ -98,6 +98,8 @@ pub enum NamespaceBindingError {
     DuplicateNamespace(String),
     #[error("the namespace_bindings row for {0:?} lists an empty actor id")]
     EmptyActorId(String),
+    #[error("the namespace_bindings row for {0:?} lists {1:?} in write and not in read")]
+    WriteOutsideRead(String, String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -141,6 +143,13 @@ impl NamespaceBindings {
             }
             if row.read.iter().chain(&row.write).any(String::is_empty) {
                 return Err(NamespaceBindingError::EmptyActorId(row.namespace));
+            }
+            // A write of a namespace reads it, so a writer must also be a reader.
+            if let Some(actor) = row.write.iter().find(|actor| !row.read.contains(actor)) {
+                return Err(NamespaceBindingError::WriteOutsideRead(
+                    row.namespace,
+                    actor.clone(),
+                ));
             }
             if table.contains_key(&row.namespace) {
                 return Err(NamespaceBindingError::DuplicateNamespace(row.namespace));

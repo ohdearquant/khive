@@ -574,7 +574,7 @@ fn a_step_type_given_alone_is_pinned_by_two_types_and_stored_once() {
 
 #[test]
 fn a_published_step_type_is_pinned_without_being_given_again() {
-    let (stored, step_type) = compile_step_type(&sign_v1()).expect("step type");
+    let (stored, step_type) = compile_step_type(&sign_v1(), "step_types[0]").expect("step type");
     let mut published = Available::new();
     published.insert(("sign".to_owned(), 1), (step_type, stored.digest.clone()));
     let pin = json!({"id": "sign", "version": 1});
