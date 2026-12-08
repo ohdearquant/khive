@@ -1088,6 +1088,12 @@ pub(crate) fn lost_on(error: &RuntimeError) -> Option<String> {
         .then(|| details.get("lost_on").unwrap_or_default().to_owned())
 }
 
+/// The most operations one forms write may stage (ADR-099 Amendment 9). A form loads, and a
+/// namespace replays, as one atomic unit, so this bounds the largest form and export. Measured
+/// on a file-backed store, a 4,096-item form is 15,373 operations and holds the writer about
+/// 1.9 s, about 0.12 ms per operation.
+pub(crate) const FORMS_MAX_OPS: usize = 16_000;
+
 /// The staged operations of one forms write, committed together or not at all.
 pub(crate) struct Writes {
     namespace: Namespace,
@@ -1268,14 +1274,20 @@ impl Writes {
             let staged_at = Timestamp::from_secs(chrono::Utc::now().timestamp().max(0) as u64);
             let producer = format!("{}:{}", token.actor().kind, token.actor().id);
             let changeset = ChangeSet::new(Envelope::new(producer, "forms", staged_at), self.ops);
-            khive_runtime::prepare_canonical_changeset(runtime, registry, token, &changeset)
-                .await
-                .map_err(|error| match error {
-                    RuntimeError::CanonicalAdmission { op_index, source } => invalid(format!(
+            khive_runtime::prepare_canonical_changeset_within(
+                runtime,
+                registry,
+                token,
+                &changeset,
+                FORMS_MAX_OPS,
+            )
+            .await
+            .map_err(|error| match error {
+                RuntimeError::CanonicalAdmission { op_index, source } => invalid(format!(
                 "the forms write was refused at operation {op_index} and wrote nothing: {source}"
             )),
-                    other => other,
-                })?
+                other => other,
+            })?
         };
         let at = chrono::Utc::now().timestamp_micros();
         let mut tracked_guard = None;

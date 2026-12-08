@@ -1067,3 +1067,70 @@ Acceptance:
 3. Control: the first file without `--serial` keeps one chunk deadline; a read still running after
    it passes is refused naming it.
 4. Control: an inline batch and a daemon request keep one deadline per request.
+
+## Amendment 9 (2026-12-08): a pack may pass its own operation maximum
+
+Status: Accepted 2026-12-08 (#7576). Refs #7558.
+
+### Context
+
+D2 bounds an `--atomic` ops file by a configurable maximum op count. The same bound,
+`ATOMIC_MAX_OPS_DEFAULT` (2,000), is applied by `prepare_canonical_changeset` in
+`crates/khive-runtime/src/canonical_apply.rs` to every canonical changeset a pack writes as one
+atomic unit, with no way for the caller to choose another.
+
+The forms pack writes each `forms.load` and each `forms.replay` as one canonical changeset, so the
+bound caps the size of a form and of a namespace export. A form stages about three operations per
+printed item or rule, so a form past about 515 items is refused, and a namespace whose export holds
+more than 2,000 nodes and edges cannot be replayed at all.
+
+Measured on a release build with a file-backed store and no other writer, for a synthetic form of N
+printed items and N/4 rules, the time the atomic unit holds the writer:
+
+| items | operations | writer hold |
+| ----: | ---------: | ----------: |
+|   512 |      1,933 |      201 ms |
+| 1,024 |      3,853 |      415 ms |
+| 2,048 |      7,693 |      899 ms |
+| 4,096 |     15,373 |    1,893 ms |
+
+The hold is linear at about 0.12 ms per operation. Replaying the same form's export stages the same
+number of operations and takes the same time within 5%. The hold under a concurrent writer was not
+measured.
+
+### Decision
+
+1. `prepare_canonical_changeset` keeps the 2,000-operation default. A sibling,
+   `prepare_canonical_changeset_within`, takes the caller's maximum, and the default form calls it
+   with `ATOMIC_MAX_OPS_DEFAULT`.
+2. The forms pack passes 16,000 for every forms write. Every forms write, `forms.load` and
+   `forms.replay` among them, reaches the runtime through one call, so one constant sets it.
+3. A changeset over the maximum is refused before any preparation, and the refusal names the
+   operation count and the maximum.
+4. The other callers of `prepare_canonical_changeset` (the kg pack's canonical apply, the operation
+   pack's graph writes and entity creation) keep the 2,000 default. `kkernel exec --atomic` keeps
+   its own `--atomic-max-ops`.
+
+A pack passes a maximum above the default only for a write that its own contract makes one unit.
+
+### Alternatives considered
+
+- _Raise the default._ Rejected: every caller would get the longer writer hold, including ones
+  whose writes could be split.
+- _Split a forms write into several units._ Rejected for `forms.load`: a form is loaded whole or
+  not at all. For `forms.replay` it is the right fix and changes replay's contract, so it is a
+  separate amendment; this one only moves replay's ceiling.
+
+### Consequences
+
+- A forms write at the maximum holds the writer for about two seconds, and other writers wait for
+  it.
+- A namespace whose export is over 16,000 nodes and edges still cannot be replayed.
+
+Acceptance:
+
+1. A form of 700 printed items and 175 rules, past 2,000 operations, loads, and its export replays
+   into an empty namespace and exports equal.
+2. Control: a caller without its own maximum is refused at 2,001 operations, naming 2,001 and
+   2,000.
+3. A caller's maximum admits a changeset at it and refuses one past it, naming both numbers.

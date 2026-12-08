@@ -265,14 +265,35 @@ impl KeyLedger {
 ///
 /// Schema, count, and unsupported operation checks run before asynchronous preparation.
 /// Every constituent is authorized with the applying caller. The returned opaque
-/// plans must run together through [`crate::run_atomic_unit`].
+/// plans must run together through [`crate::run_atomic_unit`]. The changeset may hold at
+/// most [`khive_types::pack::ATOMIC_MAX_OPS_DEFAULT`] operations.
 pub async fn prepare_canonical_changeset(
     runtime: &KhiveRuntime,
     registry: &VerbRegistry,
     token: &NamespaceToken,
     changeset: &ChangeSet,
 ) -> RuntimeResult<Vec<AtomicOpPlan>> {
-    validate(changeset)?;
+    prepare_canonical_changeset_within(
+        runtime,
+        registry,
+        token,
+        changeset,
+        khive_types::pack::ATOMIC_MAX_OPS_DEFAULT,
+    )
+    .await
+}
+
+/// [`prepare_canonical_changeset`] with the caller's own operation maximum (ADR-099
+/// Amendment 9). The maximum bounds how long the atomic unit holds the writer, so a caller
+/// passes one above the default only for a write that cannot be split.
+pub async fn prepare_canonical_changeset_within(
+    runtime: &KhiveRuntime,
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    changeset: &ChangeSet,
+    max_ops: usize,
+) -> RuntimeResult<Vec<AtomicOpPlan>> {
+    validate(changeset, max_ops)?;
     let now = chrono::Utc::now().timestamp_micros();
     let mut shadow: HashMap<Uuid, Option<Record>> = HashMap::new();
     let mut plans = Vec::with_capacity(changeset.ops.len());
@@ -601,16 +622,16 @@ pub async fn prepare_canonical_changeset(
     Ok(plans)
 }
 
-fn validate(changeset: &ChangeSet) -> RuntimeResult<()> {
+fn validate(changeset: &ChangeSet, max: usize) -> RuntimeResult<()> {
     if changeset.envelope.schema_version != khive_changeset::CURRENT_SCHEMA_VERSION {
         return Err(RuntimeError::InvalidInput(
             "unsupported canonical schema_version".into(),
         ));
     }
-    let max = khive_types::pack::ATOMIC_MAX_OPS_DEFAULT;
     if changeset.ops.len() > max {
         return Err(RuntimeError::InvalidInput(format!(
-            "canonical changeset exceeds {max} operations"
+            "canonical changeset has {} operations; maximum is {max}",
+            changeset.ops.len()
         )));
     }
     for (op_index, op) in changeset.ops.iter().enumerate() {
@@ -1000,6 +1021,8 @@ fn reject_delete_alias(op: &DeleteOp) -> RuntimeResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod max_ops_tests;
 #[cfg(test)]
 mod reserved_property_tests;
 #[cfg(test)]

@@ -920,11 +920,12 @@ async fn missing_and_wrong_substrate_preimages_are_indexed_refusals() {
 
 #[test]
 fn schema_count_and_merge_are_checked_before_preparation() {
+    let max = khive_types::pack::ATOMIC_MAX_OPS_DEFAULT;
     let mut cs = changeset(Vec::new());
     cs.envelope.schema_version += 1;
-    assert!(validate(&cs).is_err());
+    assert!(validate(&cs, max).is_err());
     let cs = changeset(vec![entity_create(Uuid::new_v4(), "many"); 2001]);
-    assert!(validate(&cs).is_err());
+    assert!(validate(&cs, max).is_err());
     let into = projection::entity(&Entity::new("local", "concept", "into")).unwrap();
     let from = projection::entity(&Entity::new("local", "concept", "from")).unwrap();
     let merge = Op::Merge(khive_changeset::MergeOp {
@@ -937,7 +938,7 @@ fn schema_count_and_merge_are_checked_before_preparation() {
         },
     });
     assert!(
-        matches!(validate(&changeset(vec![merge])).unwrap_err(), RuntimeError::CanonicalAdmission { op_index: 0, source } if source.to_string().contains("KnownUnimplemented"))
+        matches!(validate(&changeset(vec![merge]), max).unwrap_err(), RuntimeError::CanonicalAdmission { op_index: 0, source } if source.to_string().contains("KnownUnimplemented"))
     );
 }
 
