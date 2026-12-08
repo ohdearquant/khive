@@ -88,6 +88,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Forms and operations
 
+- **`operation.trace` and `operation.traces` read the order an operation's records took.**
+  `operation.trace` gives an operation's elements, each an act type, document type and role
+  (any of them null), the order between them that the forms graph allows, and a trace key; beside
+  each element, the elements directly before it, the names (never the values) of the fields that
+  had a value before and after it, and the graph keys of its act type and document type. An
+  element comes before another only when it was observed earlier and the later element's document
+  type needs the earlier one's: a requiring line names it, or an asking line asks a field it
+  states. `operation.traces` groups the operations a call reads by trace key, filtered by goal,
+  document type, act type and typed, and lists the operations it cannot trace with the refusal
+  code (`trace_step_unknown`, `trace_act_type_ambiguous`, `trace_document_type_ambiguous`,
+  `trace_role_ambiguous`). `voided=drop` leaves out the records an observation sent back. Both
+  write nothing; the gate classifies them as reads (#7235).
 - **`forms.neighbourhood` answers a list of names against one read of the forms graph.** The new
   `nodes` parameter takes 1 to 1,000 node names in place of `node` and returns
   `{depth, replies}`, one entry per name in the order given: `{node, reply}` with the reply

@@ -3929,7 +3929,7 @@ accepted (controls).
 
 ## Amendment 20 (2026-12-05): what a trace element reads
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08. It does not change the status of the base ADR.
 
 A15.4 defines a trace element and the order between elements, and leaves five readings open: where
 before and after an element fall for its field names, which role a binding lookup gives when
@@ -4024,7 +4024,9 @@ record, reply or stored line changes.
 Each element's act type carries section 2's key for a node of that act type,
 `operation/act_type/<canonical name>`, and its document type carries the key the forms pack gives a
 document type node, `forms/document_type/<id>`. An element whose document type is null carries a
-null document type key; no `forms/document_type/` key is formed for it. The act type key is the key
+null document type key; no `forms/document_type/` key is formed for it. An element whose act type is
+null, the element of a document record that no act names (A15.4), carries a null act type key; no
+`operation/act_type/` key is formed for it. The act type key is the key
 such a node holds when one is written. `trace` writes no node and does not say that the node
 exists; the working graph (A2.10) writes no `act_type` node today, and writing them is a separate
 change. `trace` and `traces` stay read-only.
@@ -4085,6 +4087,7 @@ Acceptance arms:
 - Each element carries `operation/act_type/<canonical name>` and `forms/document_type/<id>`, and
   the working graph holds the same nodes before and after the read. An untyped act that names
   neither `document` nor `document_type` carries a null document type and a null document type key.
+  A document record that no act names carries a null act type and a null act type key.
 - A `traces` filter matching one refusing operation and two readable ones returns the two grouped,
   one `refused` row naming the operation and its code, and N = 3.
 
