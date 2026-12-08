@@ -142,6 +142,7 @@ impl KhiveMcpServer {
             presentation,
             format,
             ParsedDispatchPolicy::bounded_parallel(strict_refusals),
+            request_read_timeout(),
         )
         .await
     }
@@ -151,8 +152,10 @@ impl KhiveMcpServer {
     ///
     /// Parsing, write-key conflict detection, aggregate response budgeting,
     /// result ordering, presentation, audit, and strict-refusal handling remain
-    /// shared with [`Self::dispatch_typed_json_batch_local_for_exec`]. Only the
-    /// trusted local scheduler's concurrency cap changes.
+    /// shared with [`Self::dispatch_typed_json_batch_local_for_exec`]. The
+    /// trusted local scheduler's concurrency cap changes, and each op runs under
+    /// a read deadline of its own, started when it starts, in place of one for
+    /// the chunk (ADR-099 Amendment 8).
     pub async fn dispatch_typed_json_batch_serial_local_for_exec(
         &self,
         ops: Vec<TypedJsonOp>,
@@ -165,16 +168,20 @@ impl KhiveMcpServer {
             presentation,
             format,
             ParsedDispatchPolicy::serial(strict_refusals),
+            request_read_timeout(),
         )
         .await
     }
 
-    async fn dispatch_typed_json_batch_local_for_exec_with_policy(
+    /// `configured` is the read timeout setting: the chunk's one deadline under the
+    /// bounded-parallel policy, each op's own under the serial one.
+    pub(super) async fn dispatch_typed_json_batch_local_for_exec_with_policy(
         &self,
         ops: Vec<TypedJsonOp>,
         presentation: Option<String>,
         format: Option<String>,
         policy: ParsedDispatchPolicy,
+        configured: std::time::Duration,
     ) -> Result<String, McpError> {
         debug_assert!(policy.max_batch_concurrency > 0);
         let parsed = parse_typed_json_batch(ops).map_err(dsl_err_to_mcp)?;
@@ -188,7 +195,8 @@ impl KhiveMcpServer {
             format_per_op: None,
             request_id: None,
         };
-        let timeout = crate::request_policy::parsed_read_timeout(&parsed, request_read_timeout());
+        let timeout = crate::request_policy::parsed_read_timeout(&parsed, configured);
+        let op_read_timeout = policy.read_deadline_per_op.then_some(configured);
         let dispatch = Box::pin(self.dispatch_parsed_request_inner_scoped(
             p,
             parsed,
@@ -196,8 +204,15 @@ impl KhiveMcpServer {
             None,
             DispatchOrigin::Local,
             policy,
+            op_read_timeout,
         ));
-        khive_storage::scope_request_read_deadline(timeout, dispatch).await
+        if op_read_timeout.is_some() {
+            // Each op scopes its own deadline in `run_parsed`. A chunk deadline here would
+            // cap every op at it, since a nested scope keeps the earlier deadline.
+            dispatch.await
+        } else {
+            khive_storage::scope_request_read_ceiling(configured, timeout, dispatch).await
+        }
     }
 
     /// Replay one stored public-surface request under a host-verified actor.
@@ -300,7 +315,8 @@ impl KhiveMcpServer {
         // pipeline in every MCP, local-exec, and replay request future. LLVM
         // coverage instrumentation amplifies the resulting poll stack enough to
         // overflow Tokio's normal worker stack even for unrelated small verbs.
-        let timeout = crate::request_policy::read_timeout(&p.ops, request_read_timeout());
+        let setting = request_read_timeout();
+        let timeout = crate::request_policy::read_timeout(&p.ops, setting);
         let dispatch = Box::pin(self.dispatch_request_inner_scoped(
             p,
             from_wire,
@@ -308,7 +324,7 @@ impl KhiveMcpServer {
             origin,
             strict_refusals,
         ));
-        khive_storage::scope_request_read_deadline(timeout, dispatch).await
+        khive_storage::scope_request_read_ceiling(setting, timeout, dispatch).await
     }
 
     pub(super) async fn dispatch_request_inner_scoped(
@@ -327,10 +343,14 @@ impl KhiveMcpServer {
             identity,
             origin,
             ParsedDispatchPolicy::bounded_parallel(strict_refusals),
+            None,
         )
         .await
     }
 
+    /// `op_read_timeout` is the read timeout setting each op is scoped to on its own,
+    /// or `None` when the caller has scoped the request to one deadline.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_parsed_request_inner_scoped(
         &self,
         p: RequestParams,
@@ -339,6 +359,7 @@ impl KhiveMcpServer {
         identity: Option<khive_runtime::RequestIdentity>,
         origin: DispatchOrigin,
         policy: ParsedDispatchPolicy,
+        op_read_timeout: Option<std::time::Duration>,
     ) -> Result<String, McpError> {
         if parsed_contains_bridge_diagnostics(&parsed) {
             return Err(invalid_request_error(
@@ -356,6 +377,7 @@ impl KhiveMcpServer {
         let ParsedDispatchPolicy {
             strict_refusals,
             max_batch_concurrency,
+            read_deadline_per_op: _,
         } = policy;
         let save_to = p.save_to.clone();
         let identity = identity.or_else(|| self.local_request_identity(p.request_id));
@@ -440,6 +462,7 @@ impl KhiveMcpServer {
                     } else {
                         format_per_op.as_deref()
                     },
+                    op_read_timeout,
                 },
             )
             .await;

@@ -180,6 +180,12 @@ arguments!(CheckLog {
     check_run,
     tail_lines
 });
+arguments!(CheckRuns {
+    repo,
+    commit,
+    branch,
+    conclusions
+});
 arguments!(PrEdit {
     repo,
     number,
@@ -290,6 +296,7 @@ pub(crate) fn parse(verb: &str, params: Value) -> Result<Value, RuntimeError> {
         "git.issue_close" => decode::<IssueClose>(verb, params),
         "git.issue_list" => decode::<IssueList>(verb, params),
         "git.check_log" => decode::<CheckLog>(verb, params),
+        "git.check_runs" => decode::<CheckRuns>(verb, params),
         "git.pr_edit" => decode::<PrEdit>(verb, params),
         "git.pr_close" => decode::<PrClose>(verb, params),
         "git.pr_ready" => decode::<PrReady>(verb, params),
