@@ -3083,8 +3083,8 @@ updating a head in a fork, and waiting for the checks the new head starts.
 
 ## Amendment 43 (2026-12-07): reading the check runs at a commit
 
-**Status**: Proposed 2026-12-07. The ADR's Accepted status and every amendment above stand
-unchanged. `git.pr_state` and `git.check_log` are unchanged.
+**Status**: Accepted 2026-12-07 (#7557), ahead of its implementation. The ADR's Accepted status
+and every amendment above stand unchanged. `git.pr_state` and `git.check_log` are unchanged.
 
 Adopted from a real caller (#7556). `git.check_log` reads a check run by the id `git.pr_state`
 returns, and `git.pr_state` lists only the runs at a pull request's head. A job that runs only on a
