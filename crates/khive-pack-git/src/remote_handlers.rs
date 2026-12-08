@@ -1363,6 +1363,9 @@ pub(crate) mod pr_update_branch;
 #[path = "check_log.rs"]
 mod check_log;
 
+#[path = "check_runs.rs"]
+mod check_runs;
+
 #[path = "inline_diff.rs"]
 pub(crate) mod inline_diff;
 

@@ -257,3 +257,16 @@ pub(crate) const CHECK_LOG: HandlerDef = HandlerDef {
         p("tail_lines", "integer", false, "Inline tail line count, 0 through 200; defaults to 200. Zero omits tail without changing the stored log or byte caps."),
     ],
 };
+
+pub(crate) const CHECK_RUNS: HandlerDef = HandlerDef {
+    name: "git.check_runs",
+    description: "Read the check runs at one commit, or at a branch's head, so a run no pull request names (a job that runs on a push) can be read with git.check_log. Exactly one of commit and branch: commit is a full 40-hex id in either case and is returned in lower case; branch is read once through the exact-name reference endpoint and its head is not followed if it moves, and a reply naming another ref or an object that is not a commit refuses remote_response. checks has the shape git.pr_state returns: the platform's latest run per name, at most 500, with total, truncated, counts over every run read (an unfinished run counted under its status) and the optional conclusions filter applied to runs only. A commit with no check runs answers runs empty and total 0; a commit or branch the platform does not hold is the platform's refusal, never an empty list. Reads with the dispatching actor's credential after the allowlist match and the policy decision; local mappings refuse remote_scheme before any credential read. GET requests only, two to seven of them. Writes no receipt. Names are returned with control and format characters removed and bounded in length; text_altered says when that changed one.",
+    visibility: Visibility::Verb,
+    category: VerbCategory::Assertive,
+    params: &[
+        REPO,
+        p("commit", "string", false, "Full 40-hex commit id, either case. Exactly one of commit and branch."),
+        p("branch", "string", false, "Branch name in the configured repository, checked by the branch name validator (ASCII letters, digits, '-', '_', '.' and '/', at most 255 bytes); its head is read once. Exactly one of commit and branch."),
+        p("conclusions", "array", false, "Filter returned check runs by these conclusions: action_required, cancelled, failure, neutral, success, skipped, stale, timed_out. Omitted returns every run; an empty list refuses invalid_params before any platform request. Counts still cover all fetched runs."),
+    ],
+};

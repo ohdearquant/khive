@@ -247,6 +247,12 @@
     ["note_kind", "string", false],
     ["parse_content", "boolean", false]
   ],
+  "git.check_runs": [
+    ["branch", "string", false],
+    ["commit", "string", false],
+    ["conclusions", "array", false],
+    ["repo", "string", true]
+  ],
   "git.gates": [
     ["repo", "string", true]
   ],

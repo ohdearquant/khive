@@ -111,6 +111,8 @@ struct State {
     review_decision: Value,
     decision_head: Option<String>,
     check_runs: Vec<Value>,
+    /// Branch reference replies the exact-name reference endpoint answers, by branch name.
+    refs: BTreeMap<String, Value>,
     combined: Value,
     jobs: BTreeMap<u64, Value>,
     logs: BTreeMap<u64, Vec<u8>>,
@@ -567,6 +569,9 @@ impl RemoteTransport for Recording {
         if path.contains("/reviews?") {
             return Ok(json!(s.reviews));
         }
+        if let Some(branch) = path.strip_prefix(&format!("repos/{SLUG}/git/ref/heads/")) {
+            return s.refs.get(branch).cloned().ok_or(RemoteError::Refused);
+        }
         if let Some(rest) = path.strip_prefix(&format!("repos/{SLUG}/commits/")) {
             if !rest.contains('/') {
                 if s.update_commit_read_fails {
@@ -998,6 +1003,7 @@ impl Fixture {
                 review_decision: json!("APPROVED"),
                 decision_head: None,
                 check_runs: vec![],
+                refs: BTreeMap::new(),
                 combined: json!({"state":"pending","total_count":0,"statuses":[]}),
                 jobs: BTreeMap::new(),
                 logs: BTreeMap::new(),
@@ -1206,6 +1212,8 @@ include!("remote_tests/pull_request_update_branch_tests.rs");
 include!("remote_tests/fetch_credential_tests.rs");
 
 include!("remote_tests/check_log_tests.rs");
+
+include!("remote_tests/check_runs_tests.rs");
 
 include!("remote_tests/identity_proof_tests.rs");
 

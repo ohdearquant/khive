@@ -105,6 +105,28 @@ fn rows<'a>(value: &'a Value, pointer: &str) -> Result<&'a Vec<Value>, Failure> 
         .ok_or_else(|| Failure::refused("remote_response"))
 }
 
+/// The conclusion filter (Amendment 31.3): absent, or a nonempty list of the platform's
+/// conclusion names. Anything else, null and an empty list included, refuses `invalid_params`.
+pub(super) fn conclusions_filter(params: &Value) -> Result<Option<Vec<&str>>, RuntimeError> {
+    let invalid = || RuntimeError::InvalidInput("invalid_params".into());
+    let Some(value) = params.get("conclusions") else {
+        return Ok(None);
+    };
+    value
+        .as_array()
+        .filter(|values| !values.is_empty())
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|value| CONCLUSIONS.contains(value))
+                .ok_or_else(invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
 impl GitPack {
     #[cfg(not(unix))]
     pub(crate) async fn handle_pr_state(
@@ -131,23 +153,7 @@ impl GitPack {
         validate_keys(&params, &["repo", "number", "conclusions"]).map_err(|_| invalid())?;
         let repo = required(&params, "repo").map_err(|_| invalid())?;
         let n = number(&params).map_err(|_| invalid())?;
-        let conclusions = match params.get("conclusions") {
-            None => None,
-            Some(value) => Some(
-                value
-                    .as_array()
-                    .filter(|values| !values.is_empty())
-                    .ok_or_else(invalid)?
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .filter(|value| CONCLUSIONS.contains(value))
-                            .ok_or_else(invalid)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-        };
+        let conclusions = conclusions_filter(&params)?;
         let (canonical, index) = self
             .read_gate(token, registry, "git.pr_state", repo)
             .await?;
@@ -194,75 +200,16 @@ impl GitPack {
         n: u64,
         conclusions: Option<&[&str]>,
     ) -> Result<Value, Failure> {
-        // A renamed or transferred repository answers under its new name with success, so
-        // the name and the visibility are compared before anything is read from it.
-        let remote = self
-            .api(secret, "GET", format!("repos/{slug}"), None)
-            .await?;
-        if observed_string(&remote, "/full_name")? != slug
-            || observed_string(&remote, "/visibility")? != visibility
-        {
-            return Err(Failure::refused("repository_identity_mismatch"));
-        }
+        self.same_repository(secret, slug, visibility).await?;
         let pr = self
             .api(secret, "GET", endpoint(slug, &format!("pulls/{n}")), None)
             .await?;
         let head = observed_sha(&pr, "/head/sha")?;
         let merged = pr.get("merged").and_then(Value::as_bool) == Some(true);
         let mut altered = false;
-
-        let mut runs = Vec::new();
-        let mut counts = BTreeMap::<String, u64>::new();
-        let mut read = 0u64;
-        let mut total = 0;
-        for page in 1..=CHECK_PAGES {
-            let reply = self
-                .api(
-                    secret,
-                    "GET",
-                    endpoint(
-                        slug,
-                        &format!("commits/{head}/check-runs?per_page=100&page={page}"),
-                    ),
-                    None,
-                )
-                .await?;
-            total = count(&reply, "/total_count")?;
-            let batch = rows(&reply, "/check_runs")?;
-            for run in batch {
-                read += 1;
-                let status = observed_string(run, "/status")?;
-                let conclusion = run.get("conclusion").and_then(Value::as_str);
-                // A run that has not completed has no conclusion; it is counted under its
-                // status so "queued" and "in_progress" never read as a missing row.
-                let key = if status == "completed" {
-                    conclusion.unwrap_or("completed")
-                } else {
-                    status
-                };
-                *counts
-                    .entry(key.chars().filter(|c| !hidden(*c)).take(40).collect())
-                    .or_default() += 1;
-                if conclusions
-                    .is_some_and(|wanted| conclusion.is_none_or(|value| !wanted.contains(&value)))
-                {
-                    continue;
-                }
-                runs.push(json!({
-                    "id": run.get("id").and_then(Value::as_u64),
-                    "name": clean(run.get("name"), 200, &mut altered),
-                    "status": clean(run.get("status"), 40, &mut altered),
-                    "conclusion": clean(run.get("conclusion"), 40, &mut altered),
-                    "app": clean(run.pointer("/app/slug"), 100, &mut altered),
-                    "suite_id": run.pointer("/check_suite/id").and_then(Value::as_u64),
-                    "started_at": clean(run.get("started_at"), 40, &mut altered),
-                    "completed_at": clean(run.get("completed_at"), 40, &mut altered),
-                }));
-            }
-            if batch.len() < 100 {
-                break;
-            }
-        }
+        let checks = self
+            .read_checks(secret, slug, &head, conclusions, &mut altered)
+            .await?;
 
         let combined = self
             .api(
@@ -345,14 +292,7 @@ impl GitPack {
             "mergeable_state": clean(pr.get("mergeable_state"), 40, &mut altered),
             // Before a merge the platform keeps a trial merge commit in this field.
             "merged_sha": if merged { Some(observed_sha(&pr, "/merge_commit_sha")?) } else { None },
-            "checks": {
-                "head_sha": head,
-                "total": total,
-                "runs": runs,
-                "counts": counts,
-                "conclusions": conclusions,
-                "truncated": total > read,
-            },
+            "checks": checks,
             "statuses": {
                 "state": clean(combined.get("state"), 40, &mut altered),
                 "total": status_total,
@@ -361,6 +301,100 @@ impl GitPack {
             },
             "reviews": reviews,
             "text_altered": altered,
+        }))
+    }
+
+    /// A renamed or transferred repository answers under its new name with success, so the
+    /// name and the visibility are compared before anything is read from it.
+    #[cfg(unix)]
+    pub(super) async fn same_repository(
+        &self,
+        secret: &str,
+        slug: &str,
+        visibility: &str,
+    ) -> Result<(), Failure> {
+        let remote = self
+            .api(secret, "GET", format!("repos/{slug}"), None)
+            .await?;
+        if observed_string(&remote, "/full_name")? != slug
+            || observed_string(&remote, "/visibility")? != visibility
+        {
+            return Err(Failure::refused("repository_identity_mismatch"));
+        }
+        Ok(())
+    }
+
+    /// The check runs at `commit` (Amendment 15 item 4, Amendment 31.3 item 2): the platform's
+    /// latest run per name, at most five pages of one hundred, counted before the filter drops
+    /// any, with `truncated` true when the platform's count exceeds the runs read.
+    #[cfg(unix)]
+    pub(super) async fn read_checks(
+        &self,
+        secret: &str,
+        slug: &str,
+        commit: &str,
+        conclusions: Option<&[&str]>,
+        altered: &mut bool,
+    ) -> Result<Value, Failure> {
+        let mut runs = Vec::new();
+        let mut counts = BTreeMap::<String, u64>::new();
+        let mut read = 0u64;
+        let mut total = 0;
+        for page in 1..=CHECK_PAGES {
+            let reply = self
+                .api(
+                    secret,
+                    "GET",
+                    endpoint(
+                        slug,
+                        &format!("commits/{commit}/check-runs?per_page=100&page={page}"),
+                    ),
+                    None,
+                )
+                .await?;
+            total = count(&reply, "/total_count")?;
+            let batch = rows(&reply, "/check_runs")?;
+            for run in batch {
+                read += 1;
+                let status = observed_string(run, "/status")?;
+                let conclusion = run.get("conclusion").and_then(Value::as_str);
+                // A run that has not completed has no conclusion; it is counted under its
+                // status so "queued" and "in_progress" never read as a missing row.
+                let key = if status == "completed" {
+                    conclusion.unwrap_or("completed")
+                } else {
+                    status
+                };
+                *counts
+                    .entry(key.chars().filter(|c| !hidden(*c)).take(40).collect())
+                    .or_default() += 1;
+                if conclusions
+                    .is_some_and(|wanted| conclusion.is_none_or(|value| !wanted.contains(&value)))
+                {
+                    continue;
+                }
+                runs.push(json!({
+                    "id": run.get("id").and_then(Value::as_u64),
+                    "name": clean(run.get("name"), 200, altered),
+                    "status": clean(run.get("status"), 40, altered),
+                    "conclusion": clean(run.get("conclusion"), 40, altered),
+                    "app": clean(run.pointer("/app/slug"), 100, altered),
+                    "suite_id": run.pointer("/check_suite/id").and_then(Value::as_u64),
+                    "started_at": clean(run.get("started_at"), 40, altered),
+                    "completed_at": clean(run.get("completed_at"), 40, altered),
+                }));
+            }
+            if batch.len() < 100 {
+                break;
+            }
+        }
+        Ok(json!({
+            "head_sha": commit,
+            "total": total,
+            "runs": runs,
+            "counts": counts,
+            "conclusions": conclusions,
+            "truncated": total > read,
         }))
     }
 }

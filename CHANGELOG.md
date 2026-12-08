@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
   struct literal that names every field must set it (`scope: None`).
 
+### Git
+
+- **`git.check_runs` reads the check runs at a commit.** It takes a full commit id, or a branch
+  whose head it reads once by exact name, and returns the runs in the checks shape `git.pr_state`
+  returns, with the same conclusion filter, counts and 500-run cap. A run of a job that runs only
+  on a push carries the id `git.check_log` takes. It is a repository read and writes no receipt.
+
 ### Server, configuration and CLI
 
 - **The MCP client no longer waits without a bound for a daemon that is booting.** After its
