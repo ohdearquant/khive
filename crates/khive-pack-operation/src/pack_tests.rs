@@ -188,6 +188,58 @@ async fn a_refused_field_read_is_an_error_never_a_field_no_line_states() {
     );
 }
 
+/// While the type namespace holds a forms replay in progress, the operation pack's read of a
+/// field there is refused with the forms pack's refusal, which names the replay, and is never
+/// taken as a field no line states; with the replay gone, the same read answers.
+#[tokio::test]
+async fn an_operation_read_of_forms_is_refused_while_a_replay_is_in_progress() {
+    let store = Store::new().await;
+    let author = RequestIdentity {
+        namespace: TYPES.to_owned(),
+        actor_id: Some("type-author".to_owned()),
+        ..Default::default()
+    };
+    let digest = "a".repeat(64);
+    let marker = store
+        .registry
+        .dispatch_with_identity(
+            "create",
+            json!({"namespace": TYPES, "kind": "concept", "name": "forms replay",
+                "entity_type": "forms_replay",
+                "properties": {"digest": digest, "units": 3, "written": 1, "state": "replaying"}}),
+            Some(author.clone()),
+        )
+        .await
+        .expect("a replay marker is written");
+    let marker = marker["id"].as_str().expect("marker id").to_owned();
+
+    let refused = store
+        .field(TYPES, PARCEL)
+        .await
+        .expect_err("the forms read is refused");
+    let message = refused.to_string();
+    assert!(
+        message.contains("forms_replay_in_progress") && message.contains(&digest),
+        "{message}"
+    );
+    assert!(message.contains("1 of 3 units"), "{message}");
+
+    store
+        .registry
+        .dispatch_with_identity(
+            "delete",
+            json!({"namespace": TYPES, "id": marker, "hard": true}),
+            Some(author.clone()),
+        )
+        .await
+        .expect("the marker is removed");
+    let reply = store
+        .field(TYPES, PARCEL)
+        .await
+        .expect("with no replay in progress the field is read");
+    assert_eq!(reply["node"]["type"], "field", "{reply}");
+}
+
 /// Placement reads the operation's records before the write (ADR-222 A3.6). A record written to
 /// the operation in between refuses the write by name, with nothing written; placed again on
 /// what the operation then holds, the act is written.

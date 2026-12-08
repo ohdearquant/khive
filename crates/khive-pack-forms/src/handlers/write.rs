@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use khive_runtime::{entity_key_conflict, RuntimeError};
+use khive_runtime::{entity_key_conflict, NamespaceToken, RuntimeError};
 use khive_storage::Entity;
 use khive_types::{Details, EdgeRelation, KhiveError};
 use serde_json::{json, Map, Value};
@@ -23,6 +23,8 @@ mod item_selectors;
 mod proposed;
 #[path = "replay_necessity.rs"]
 pub(super) mod replay_necessity;
+#[path = "write_replay_units.rs"]
+mod replay_units;
 #[path = "write_premises.rs"]
 mod rule_premises;
 #[path = "write_sections.rs"]
@@ -43,6 +45,8 @@ use crate::vocab::{
     FORM_SECTION, FORM_SUBJECT, FORM_TERM, ITEM_KINDS, LINE_RELATIONS, ORIGINS, TERM_LISTS,
     VALUE_TYPES,
 };
+pub(crate) use replay_units::refuse_while_replaying;
+use replay_units::{ReplayIds, ReplayLimits, Row, RowKind, Staged};
 use sections::stage_sections;
 use write_attempts::{attempts, attempts_reading};
 
@@ -2739,32 +2743,100 @@ fn check_replay_key(
     }
 }
 
-/// forms.replay: rebuild an exported graph in one transaction.
+/// forms.replay: rebuild an exported graph, in one transaction when it fits in one forms write
+/// and in units otherwise (ADR-223 Amendment 3).
 pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    attempts(ctx, |graph| replay_from(ctx, params.clone(), graph)).await
+    replay_within(ctx, params, ReplayLimits::default()).await
+}
+
+/// forms.replay with its units cut, and the run stopped, as `limits` says.
+async fn replay_within(
+    ctx: &Ctx<'_>,
+    params: Value,
+    limits: ReplayLimits,
+) -> Result<Value, RuntimeError> {
+    attempts(ctx, |graph| {
+        replay_units_from(ctx, params.clone(), graph, limits)
+    })
+    .await
 }
 
 /// forms.replay against `graph`, the namespace as read before the write.
+#[cfg(test)]
 async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
+    replay_units_from(ctx, params, graph, ReplayLimits::default()).await
+}
+
+/// forms.replay against `graph`: validate the whole document, then write it as one write, start
+/// a replay of several units, or resume the one the namespace's marker names.
+async fn replay_units_from(
+    ctx: &Ctx<'_>,
+    params: Value,
+    graph: Graph,
+    limits: ReplayLimits,
+) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
+    replay_units::refuse_abandon(&args)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     replay_necessity::check(doc)?;
     super::replay_premises::check(doc)?;
     rule_origin::replay(doc)?;
+    let digest = replay_units::digest(doc)?;
+    match replay_units::marker(ctx).await? {
+        Some(marker) if marker.resumes(&digest) => {
+            let replay = marker.replay_id();
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
+            replay_units::resume(ctx, staged, &digest, replay, marker.written(), limits).await
+        }
+        Some(marker) => Err(replay_units::in_progress(&marker)),
+        None => {
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Drawn)?;
+            if replay_units::units(&staged.rows, limits.unit_capacity()).len() == 1 {
+                let mut writes = Writes::new(ctx.token);
+                for row in staged.rows {
+                    writes.append(row.writes);
+                }
+                let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
+                return Ok(json!({
+                    "replayed": true,
+                    "counts": staged.counts,
+                    "warnings": committed.index_warning.into_iter().collect::<Vec<_>>(),
+                }));
+            }
+            let replay = Uuid::new_v4();
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
+            replay_units::write_units(ctx, staged, &digest, replay, 0, limits).await
+        }
+    }
+}
+
+/// Stage every row of a replay of `doc` into the namespace `graph` holds, with the ids `scheme`
+/// gives them, refusing as replay refuses before it writes anything. A node `graph` holds under
+/// the id `scheme` gives it is the replay's own, written by an earlier unit, and no clash.
+fn stage_replay(
+    token: &NamespaceToken,
+    doc: &Args,
+    graph: &Graph,
+    scheme: &ReplayIds,
+) -> Result<Staged, RuntimeError> {
     let nodes = params::list(doc, "nodes")?;
     let edges = params::list(doc, "edges")?;
     let log = params::list(doc, "log")?;
 
-    let present: HashSet<String> = graph.nodes().filter_map(|n| graph.key(n.id)).collect();
+    let present: HashMap<String, Uuid> = graph
+        .nodes()
+        .filter_map(|n| graph.key(n.id).map(|key| (key, n.id)))
+        .collect();
 
     let mut ids: HashMap<String, Uuid> = HashMap::new();
     let mut clashes = Vec::new();
     for node in nodes {
         let key = params::text(params::entry(node, "node")?, "key")?;
-        if present.contains(&key) {
+        let id = scheme.node(&key);
+        if present.get(&key).is_some_and(|holder| *holder != id) {
             clashes.push(key.clone());
         }
-        if ids.insert(key.clone(), Uuid::new_v4()).is_some() {
+        if ids.insert(key.clone(), id).is_some() {
             return Err(invalid(format!("the document lists node {key} twice")));
         }
     }
@@ -2776,13 +2848,15 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
         })
     };
 
-    let mut writes = Writes::new(ctx.token);
+    let own: HashSet<Uuid> = ids.values().copied().collect();
+    let mut rows = Vec::new();
     let mut fields = HashMap::new();
     let mut field_values = Vec::new();
     // The field of the document that answers to each folded wording.
     let mut wording_fields: HashMap<String, String> = HashMap::new();
     for node in nodes {
         let node = params::entry(node, "node")?;
+        let mut writes = Writes::new(token);
         let key = node
             .get("key")
             .and_then(scalar)
@@ -2881,10 +2955,14 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
             FIELD_VALUE => field_values.push((id, name, key)),
             _ => {}
         }
+        rows.push(Row {
+            writes,
+            ids: vec![(id, RowKind::Node(entity_type))],
+        });
     }
     // Export chooses the first containing field by name (UUID only breaks ties).
     let mut parent_fields = HashMap::<Uuid, &str>::new();
-    for edge in edges {
+    for (index, edge) in edges.iter().enumerate() {
         let edge = params::entry(edge, "edge")?;
         let source = id_of(&params::text(edge, "source")?)?;
         let relation = relation_named(&params::text(edge, "relation")?)?;
@@ -2897,7 +2975,13 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
                     .or_insert(name);
             }
         }
-        writes.link(source, relation, target);
+        let id = scheme.edge(index);
+        let mut writes = Writes::new(token);
+        writes.link_with_id(id, source, relation, target);
+        rows.push(Row {
+            writes,
+            ids: vec![(id, RowKind::Edge)],
+        });
     }
     for (id, name, key) in field_values {
         check_replay_key(
@@ -2927,14 +3011,18 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
     // A replayed field claims its wordings, and a field already here may answer
     // to one of them or keep it as a former name.
     if !fields.is_empty() {
-        let held = graph.of_type(FIELD).len();
+        let held = graph
+            .of_type(FIELD)
+            .iter()
+            .filter(|field| !own.contains(&field.id))
+            .count();
         if held > 0 {
             return Err(invalid(format!(
                 "replay_namespace_holds_fields: the namespace holds {held} field(s); forms.replay writes fields only into a namespace that holds none, nothing was written"
             )));
         }
     }
-    for entry in log {
+    for (index, entry) in log.iter().enumerate() {
         let entry = params::entry(entry, "log entry")?;
         let properties: Map<String, Value> = params::object(entry, "properties")?
             .map(|p| {
@@ -2944,18 +3032,25 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
                     .collect()
             })
             .unwrap_or_default();
-        let note = writes.create_note(DECISION, &params::text(entry, "content")?, properties)?;
-        for target in params::string_list(entry, "annotates")? {
-            writes.link(note, EdgeRelation::Annotates, id_of(&target)?);
+        let note = scheme.log(index);
+        let mut writes = Writes::new(token);
+        writes.create_note_with_id(note, DECISION, &params::text(entry, "content")?, properties)?;
+        let mut row_ids = vec![(note, RowKind::Note)];
+        for (link, target) in params::string_list(entry, "annotates")?.iter().enumerate() {
+            let id = scheme.log_link(index, link);
+            writes.link_with_id(id, note, EdgeRelation::Annotates, id_of(target)?);
+            row_ids.push((id, RowKind::Edge));
         }
+        rows.push(Row {
+            writes,
+            ids: row_ids,
+        });
     }
 
-    let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
-    Ok(json!({
-        "replayed": true,
-        "counts": {"nodes": nodes.len(), "edges": edges.len(), "log": log.len()},
-        "warnings": committed.index_warning.into_iter().collect::<Vec<_>>(),
-    }))
+    Ok(Staged {
+        rows,
+        counts: json!({"nodes": nodes.len(), "edges": edges.len(), "log": log.len()}),
+    })
 }
 
 #[cfg(test)]

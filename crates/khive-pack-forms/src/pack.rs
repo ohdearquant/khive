@@ -154,10 +154,13 @@ pub(crate) static FORMS_HANDLERS: [HandlerDef; 12] = [
     },
     HandlerDef {
         name: "forms.replay",
-        description: "Rebuild a forms.export document in this namespace in one transaction, its decision log included. Reads khive.forms/1 and khive.forms/2; explicit not_stated, scoped/grouped premises and learned rules are refused in version 1. Necessity/relation/group, premise shape/bounds/subject-ownership/edge-agreement and learned origin/evidence/ownership validation completes before writing; pending wording remains pending. Refused, with nothing written, when any node of the document is already present.",
+        description: "Rebuild a forms.export document in this namespace, its decision log included. Reads khive.forms/1 and khive.forms/2; explicit not_stated, scoped/grouped premises and learned rules are refused in version 1. Necessity/relation/group, premise shape/bounds/subject-ownership/edge-agreement and learned origin/evidence/ownership validation completes before writing; pending wording remains pending. Refused, with nothing written, when any node of the document is already present. A document that fits in one forms write is written in one transaction. A larger one is written in units, in order (its nodes with their key claims, then its edges, then its log entries with their links), each unit one transaction, with a marker of the replay in the namespace from the first unit until the last: while it is there every other forms verb on the namespace refuses with forms_replay_in_progress, naming the document's digest and how many units are written, and a forms.replay of another document refuses the same way. A forms.replay of the same document, its members in any order, resumes the replay where it stopped, and refuses with forms_replay_diverged, writing nothing, if the namespace no longer holds exactly the rows of the units written. A run that loses a unit to a concurrent write ends with forms_write_contended, and the next run resumes. The reply of a replay in units names how many units it wrote.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
-        params: &[param("document", "object", true, "A document forms.export returned.")],
+        params: &[
+            param("document", "object", true, "A document forms.export returned."),
+            param("abandon", "boolean", false, "Remove the replay in progress of this document. Not available yet: true is refused with forms_replay_abandon_unavailable and nothing is written; false is a plain replay."),
+        ],
     },
 ];
 
@@ -233,6 +236,11 @@ impl PackRuntime for FormsPack {
             registry,
             token,
         };
+        // While a replay of several units is in progress the namespace is half written, so
+        // every verb but the one that finishes it refuses (ADR-223 Amendment 3).
+        if verb != "forms.replay" {
+            handlers::refuse_while_replaying(&ctx).await?;
+        }
         match verb {
             "forms.load" => handlers::load(&ctx, params).await,
             "forms.add_item" => handlers::add_item(&ctx, params).await,
