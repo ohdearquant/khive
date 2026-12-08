@@ -359,12 +359,24 @@ impl RequestReadDeadline {
     }
 }
 
-/// The request's own read deadline and the whole seconds it was set to, recorded by
-/// [`scope_request_read_ceiling`] so that a refused read can name it.
+/// The request's own read deadline, the whole seconds it was set to and the setting it came
+/// from, recorded by [`scope_request_read_ceiling`] so that a refused read can name it.
 #[derive(Clone, Copy, Debug)]
 struct RequestReadCeiling {
     deadline: RequestReadDeadline,
     secs: u64,
+    setting_secs: u64,
+}
+
+/// A request read ceiling that has passed and stopped the request's reads, as
+/// [`request_read_ceiling_passed`] reports it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PassedReadCeiling {
+    /// The whole seconds the ceiling was set to.
+    pub secs: u64,
+    /// The whole seconds of the configured setting it came from. Larger `secs` means the
+    /// request widened its ceiling past the setting, as a long-poll wait does.
+    pub setting_secs: u64,
 }
 
 /// The first request-level condition that stopped read-only work.
@@ -519,11 +531,17 @@ where
 
 /// Scope `future` to the request's own read deadline, `duration` from now.
 ///
-/// The deadline is installed as [`scope_request_read_deadline`] installs it, and is also
-/// recorded as the request's ceiling, so that [`request_read_ceiling_passed`] can tell a read
-/// stopped by it from one stopped by a shorter budget nested inside it. An earlier outer
-/// deadline is kept, with its own ceiling if it has one.
-pub async fn scope_request_read_ceiling<F>(duration: Duration, future: F) -> F::Output
+/// `setting` is the configured read timeout the deadline came from; `duration` is that
+/// setting, or longer where the request widened it. The deadline is installed as
+/// [`scope_request_read_deadline`] installs it, and is also recorded as the request's
+/// ceiling, so that [`request_read_ceiling_passed`] can tell a read stopped by it from one
+/// stopped by a shorter budget nested inside it. An earlier outer deadline is kept, with its
+/// own ceiling if it has one.
+pub async fn scope_request_read_ceiling<F>(
+    setting: Duration,
+    duration: Duration,
+    future: F,
+) -> F::Output
 where
     F: Future,
 {
@@ -536,21 +554,25 @@ where
             context.ceiling = Some(RequestReadCeiling {
                 deadline,
                 secs: duration.as_secs(),
+                setting_secs: setting.as_secs(),
             });
         }
     }
     REQUEST_READ_CONTEXT.scope(context, future).await
 }
 
-/// The seconds of the current request's read ceiling, when that ceiling has passed and is
-/// what stopped the request's reads. `None` when no ceiling is scoped, when it has not passed,
-/// or when a cancellation stopped the reads.
-pub fn request_read_ceiling_passed() -> Option<u64> {
+/// The current request's read ceiling, when that ceiling has passed and is what stopped the
+/// request's reads. `None` when no ceiling is scoped, when it has not passed, or when a
+/// cancellation stopped the reads.
+pub fn request_read_ceiling_passed() -> Option<PassedReadCeiling> {
     let context = capture_request_read_context();
     let ceiling = context.ceiling?;
     (context.stop_reason() == Some(RequestReadStopReason::Deadline)
         && tokio::time::Instant::now() >= ceiling.deadline.async_at)
-        .then_some(ceiling.secs)
+        .then_some(PassedReadCeiling {
+            secs: ceiling.secs,
+            setting_secs: ceiling.setting_secs,
+        })
 }
 
 /// Scope `future` to an already-created absolute read deadline.

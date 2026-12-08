@@ -166,12 +166,13 @@ pub struct ExecArgs {
     /// results, then resets for the next chunk; it is not a whole-file or
     /// whole-invocation limit. The summary reports `response_budget_refused`
     /// when any ops are refused, and any such refusal makes `exec` exit non-zero.
-    /// Each chunk also runs under one read deadline, `KHIVE_REQUEST_READ_TIMEOUT_SECS`
-    /// seconds (30 by default, 1 to 86400), that starts when the chunk starts, covers every
-    /// op of the chunk together and is not renewed between ops. Once it has passed, every
-    /// later read in that chunk is refused with a message that names the deadline; the
-    /// next chunk starts a deadline of its own. Raise the setting for a file whose chunks
-    /// take longer.
+    /// Without `--serial`, each chunk also runs under one read deadline,
+    /// `KHIVE_REQUEST_READ_TIMEOUT_SECS` seconds (30 by default, 1 to 86400), that starts
+    /// when the chunk starts and covers every op of the chunk together. Once it has passed,
+    /// every later read in that chunk is refused with a message that names the deadline;
+    /// the next chunk starts a deadline of its own. Raise the setting for a file whose
+    /// chunks take longer. With `--serial`, each op gets that deadline on its own instead.
+    /// No deadline bounds a whole file.
     ///
     /// Mutually exclusive with the positional `ops` argument.
     #[arg(long, value_name = "PATH")]
@@ -187,8 +188,10 @@ pub struct ExecArgs {
     /// This keeps one in-process server and its loaded models warm while
     /// limiting handler concurrency to exactly one. It is intended for
     /// resource-constrained backends where an ordinary parallel ops-file batch
-    /// can exhaust a reader or model resource. The ops of a chunk still share the
-    /// chunk's one read deadline, run one after another (see `--ops-file`). Only valid
+    /// can exhaust a reader or model resource. Each op runs under a read deadline of its
+    /// own, `KHIVE_REQUEST_READ_TIMEOUT_SECS` seconds (widened only for that op's own
+    /// `comm.inbox` wait), that starts when the op starts; an op refused at its deadline
+    /// fails alone and the next op starts with a full deadline. Only valid
     /// with `--ops-file` and mutually exclusive with both positional inline ops and
     /// `--atomic`.
     #[arg(

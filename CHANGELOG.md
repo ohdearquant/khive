@@ -47,6 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   help now says that each `--ops-file` chunk of up to 100 ops, `--serial` or not, runs under one
   such deadline from the chunk's start, and an `--ops-file` run in which any op failed or aborted
   ends by printing those counts on stderr, with or without `--strict` (#7563).
+- **Under `kkernel exec --ops-file --serial`, each op gets a read deadline of its own.** It is
+  `KHIVE_REQUEST_READ_TIMEOUT_SECS` seconds, widened only for that op's own `comm.inbox` wait, and
+  starts when the op starts, so a chunk's later ops no longer lose the time its earlier ones used.
+  An op refused at its deadline fails alone, and the next op starts with a full deadline
+  (ADR-099 Amendment 8). Without `--serial` a chunk keeps one deadline shared by its ops, and
+  inline `exec`, the MCP `request` tool and the daemon keep one per request. The refusal now
+  reads "the read deadline", and where a `comm.inbox` wait widened the deadline past the setting
+  it names the setting's seconds and the wait. `khive_storage::scope_request_read_ceiling` takes
+  the setting the deadline came from, and `request_read_ceiling_passed` returns a
+  `PassedReadCeiling` with both.
 
 ### Python client
 

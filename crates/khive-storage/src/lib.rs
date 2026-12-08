@@ -61,7 +61,7 @@ pub use request_context::{
     request_read_is_cancelled, request_read_timeout_from_env, scope_request_client_cwd,
     scope_request_id, scope_request_read_cancellation, scope_request_read_ceiling,
     scope_request_read_deadline, scope_request_read_deadline_at,
-    wait_for_request_read_cancellation, RequestReadContext, RequestReadDeadline,
+    wait_for_request_read_cancellation, PassedReadCeiling, RequestReadContext, RequestReadDeadline,
     RequestReadStopReason, DEFAULT_REQUEST_READ_TIMEOUT_SECS,
 };
 pub use sparse::{SparseStore, SparseStoreFactory};
