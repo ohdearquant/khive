@@ -108,9 +108,13 @@ pub(super) struct JsonScalarContext {
     pub(super) value_start: usize,
     pub(super) end: usize,
     pub(super) label: Option<(usize, &'static str)>,
+    /// The scalar is the direct value of a `key` or `form_key` property.
+    pub(super) form_reference_label: bool,
 }
 
-type OwningScalarContext<'a> = (&'a [std::ops::Range<usize>], (usize, &'static str));
+/// The origins of a value scanned alone, the label of the key that owns it, and whether
+/// that key is a form reference property.
+type OwningScalarContext<'a> = (&'a [std::ops::Range<usize>], (usize, &'static str), bool);
 
 pub(super) struct EntropyScanContext<'a> {
     pub(super) tokens: Vec<(usize, &'a str)>,
@@ -154,14 +158,20 @@ impl<'a> EntropyScanContext<'a> {
         text: &'a str,
         origins: &'a [std::ops::Range<usize>],
         label: (usize, &'static str),
+        form_reference_label: bool,
     ) -> Self {
         let mut context = Self::new(text);
-        context.owning = Some((origins, label));
+        context.owning = Some((origins, label, form_reference_label));
         context
     }
 
+    fn owning_form_reference_label(&self) -> bool {
+        self.owning
+            .is_some_and(|(_, _, form_reference)| form_reference)
+    }
+
     fn owning_trigger(&self, text: &str, value: &str) -> Option<&'static str> {
-        let (origins, (end, trigger)) = self.owning?;
+        let (origins, (end, trigger), _) = self.owning?;
         let value = wrapper_strip_repeated(value);
         let offset = value.as_ptr() as usize - text.as_ptr() as usize;
         origins
@@ -198,6 +208,8 @@ pub(super) fn json_scalar_contexts(text: &str) -> Vec<JsonScalarContext> {
     let mut scalars = Vec::new();
     let mut containers: Vec<Option<(usize, &'static str)>> = Vec::new();
     let mut pending_label = None;
+    // Only a scalar that is the direct value of the key is that key's form reference value.
+    let mut pending_form_reference = false;
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
@@ -206,11 +218,13 @@ pub(super) fn json_scalar_contexts(text: &str) -> Vec<JsonScalarContext> {
                     .take()
                     .or_else(|| containers.last().copied().flatten());
                 containers.push(label);
+                pending_form_reference = false;
                 index += 1;
             }
             b'}' | b']' => {
                 containers.pop();
                 pending_label = None;
+                pending_form_reference = false;
                 index += 1;
             }
             b',' | b':' | b' ' | b'\t' | b'\r' | b'\n' => index += 1,
@@ -245,6 +259,7 @@ pub(super) fn json_scalar_contexts(text: &str) -> Vec<JsonScalarContext> {
                     let label =
                         find_trigger(&format!("{key}:"), true).map(|trigger| (end, trigger));
                     pending_label = label;
+                    pending_form_reference = is_form_reference_label(&key);
                     continue;
                 }
                 let label = pending_label
@@ -254,6 +269,7 @@ pub(super) fn json_scalar_contexts(text: &str) -> Vec<JsonScalarContext> {
                     value_start,
                     end,
                     label,
+                    form_reference_label: std::mem::take(&mut pending_form_reference),
                 });
             }
         }
@@ -316,6 +332,47 @@ fn is_form_reference_at_commit(value: &str) -> bool {
             && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
             && shannon_entropy(&payload) < ENTROPY_THRESHOLD
     })
+}
+
+/// Whether a property name is `key` or `form_key`, in any case: the two properties that hold
+/// a form reference.
+fn is_form_reference_label(label: &str) -> bool {
+    label.eq_ignore_ascii_case("key") || label.eq_ignore_ascii_case("form_key")
+}
+
+/// The label `value`, a slice of `text`, is assigned to with `:` or `=`, quotes and spaces
+/// around it skipped; `None` when no assignment sits directly before the value.
+fn assigned_label<'a>(text: &'a str, value: &str) -> Option<&'a str> {
+    fn unquoted(s: &str) -> &str {
+        s.trim_end_matches(|c: char| c == '"' || c.is_ascii_whitespace())
+    }
+    let start = (value.as_ptr() as usize).checked_sub(text.as_ptr() as usize)?;
+    let before = unquoted(unquoted(text.get(..start)?).strip_suffix([':', '='])?);
+    // The byte after the last byte outside the label alphabet starts a character, as every
+    // byte of a multi-byte character is outside it.
+    let label_start = before
+        .bytes()
+        .rposition(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+        .map_or(0, |index| index + 1);
+    Some(&before[label_start..])
+}
+
+/// Whether the label governing `value` is a form reference property. A JSON scalar answers by
+/// its own key, an assignment directly before the value by its label, and a value scanned
+/// alone (a property atom) by the key that owns it.
+fn is_form_reference_property_value(
+    text: &str,
+    value: &str,
+    scalar: Option<JsonScalarContext>,
+    context: &EntropyScanContext<'_>,
+) -> bool {
+    if let Some(scalar) = scalar {
+        return scalar.form_reference_label;
+    }
+    match assigned_label(text, value) {
+        Some(label) => is_form_reference_label(label),
+        None => context.owning_form_reference_label(),
+    }
 }
 
 /// The text a form reference check reads: the token inside its JSON scalar's bounds when
@@ -857,9 +914,13 @@ fn check_entropy_candidate<'a>(
                 ClauseValueKind::VcsReference,
             )
     };
-    // A form reference at a commit id carries the revision as a source coordinate.
-    let vcs_reference_exempt = vcs_reference_exempt
-        || is_form_reference_at_commit(form_reference_value(text, token, token_offset, &candidate));
+    // A form reference at a commit id carries the revision as a source coordinate when it is
+    // the value of a `key` or `form_key` property; under any other label the hex checks stay.
+    let vcs_reference_exempt = vcs_reference_exempt || {
+        let value = form_reference_value(text, token, token_offset, &candidate);
+        is_form_reference_property_value(text, value, candidate.scalar, context)
+            && is_form_reference_at_commit(value)
+    };
 
     // Dense mathematical notation has the same mixed-character entropy
     // profile as an opaque token. Exempt a syntactically recognizable

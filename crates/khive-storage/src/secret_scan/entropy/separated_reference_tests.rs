@@ -202,3 +202,46 @@ fn hex_beside_a_key_label_still_refuses_outside_a_form_reference_at_a_commit_id(
     let content = format!("{{\"key\":\"form:{}@{commit}\"}}", dense(24, 9));
     assert!(scan(&content).is_some(), "admitted: {content}");
 }
+
+#[test]
+fn a_form_reference_at_a_commit_id_refuses_under_any_other_credential_label() {
+    let commit = hex(40, 3);
+    let reference = format!("form:PERMIT-7@{commit}");
+    for label in [
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+        "bearer",
+        "auth",
+        "apikey",
+        "api_key",
+        "access_key",
+        "private_key",
+        "secret_key",
+        "signing_key",
+    ] {
+        for content in [
+            format!("{{\"{label}\":\"{reference}\"}}"),
+            format!("{label}={reference}"),
+        ] {
+            let found = scan(&content).unwrap_or_else(|| panic!("admitted: {content}"));
+            assert!(
+                found.detector == "hex-credential-token" || found.detector == "high-entropy-token",
+                "{content}: {}",
+                found.detector
+            );
+        }
+    }
+    // A credential named in prose before the reference refuses as well.
+    let content = format!("the secret is {reference}");
+    assert!(scan(&content).is_some(), "admitted: {content}");
+    // The forms labels admit it in any case.
+    for content in [
+        format!("{{\"FORM_KEY\":\"{reference}\"}}"),
+        format!("{{\"Key\":\"{reference}\"}}"),
+        format!("Form_Key={reference}"),
+    ] {
+        assert!(check(&content).is_ok(), "{content}: {:?}", scan(&content));
+    }
+}
