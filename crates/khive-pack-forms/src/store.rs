@@ -10,11 +10,12 @@ use khive_changeset::{
     EntityPreimage, Envelope, LinkOp, NoteCreateFields, Op, UpdateOp, UpdatePatch, UpdatePreimage,
 };
 use khive_runtime::{
-    canonical_entity_record, AtomicOpFailure, AtomicRunOutcome, EdgeListFilter, KhiveRuntime,
-    NamespaceToken, RuntimeError, VerbRegistry, ENTITY_KEY_ADD_HELD_LABEL,
+    canonical_edge_record, canonical_entity_record, canonical_note_record, AtomicOpFailure,
+    AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError, VerbRegistry,
+    ENTITY_KEY_ADD_HELD_LABEL,
 };
 use khive_storage::types::SqlValue;
-use khive_storage::{Edge, Entity, EntityFilter};
+use khive_storage::{Edge, Entity, EntityFilter, Note};
 use khive_types::{
     Details, EdgeRelation, EntityKind, Id128, KhiveError, Namespace, PropertyValue, Timestamp,
 };
@@ -1278,6 +1279,37 @@ impl Writes {
             preimage: DeletePreimage::Entity(Box::new(record)),
         }));
         Ok(())
+    }
+
+    /// Stage the removal of `note`. The write refuses if the row changed since it was read.
+    pub(crate) fn delete_note(&mut self, note: &Note) -> Result<(), RuntimeError> {
+        let record = canonical_note_record(note)?;
+        self.ops.push(Op::Delete(DeleteOp {
+            target_id: id128(note.id),
+            hard: true,
+            preimage: DeletePreimage::Note(Box::new(record)),
+        }));
+        Ok(())
+    }
+
+    /// Stage the removal of `edge`. The write refuses if the row changed since it was read.
+    pub(crate) fn delete_edge(&mut self, edge: &Edge) -> Result<(), RuntimeError> {
+        let record = canonical_edge_record(edge)?;
+        self.ops.push(Op::Delete(DeleteOp {
+            target_id: id128(Uuid::from(edge.id)),
+            hard: true,
+            preimage: DeletePreimage::Edge(Box::new(record)),
+        }));
+        Ok(())
+    }
+
+    /// The keys this write claims on entity `id`.
+    pub(crate) fn keys_of(&self, id: Uuid) -> Vec<String> {
+        self.keys
+            .iter()
+            .filter(|(holder, _)| *holder == id)
+            .map(|(_, key)| key.clone())
+            .collect()
     }
 
     /// How many operations and key claims are staged: what one write of them counts against

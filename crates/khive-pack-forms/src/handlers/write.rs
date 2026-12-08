@@ -2754,7 +2754,8 @@ async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value
 }
 
 /// forms.replay against `graph`: validate the whole document, then write it as one write, start
-/// a replay of several units, or resume the one the namespace's marker names.
+/// a replay of several units, resume the one the namespace's marker names, or, with `abandon`,
+/// remove it.
 async fn replay_units_from(
     ctx: &Ctx<'_>,
     params: Value,
@@ -2762,14 +2763,20 @@ async fn replay_units_from(
     limits: ReplayLimits,
 ) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
-    replay_units::refuse_abandon(&args)?;
+    let abandon = replay_units::abandon_requested(&args)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     replay_necessity::check(doc)?;
     super::replay_premises::check(doc)?;
     rule_origin::replay(doc)?;
     let digest = replay_units::digest(doc)?;
     match replay_units::marker(ctx).await? {
-        Some(marker) if marker.resumes(&digest) => {
+        Some(marker) if abandon && marker.abandons(&digest) => {
+            let replay = marker.replay_id();
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
+            replay_units::abandon(ctx, staged, &digest, &marker, limits).await
+        }
+        None if abandon => Err(replay_units::not_in_progress(&digest)),
+        Some(marker) if !abandon && marker.resumes(&digest) => {
             let replay = marker.replay_id();
             let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
             replay_units::resume(ctx, staged, &digest, replay, marker.written(), limits).await

@@ -179,6 +179,18 @@ pub fn canonical_entity_record(
     })
 }
 
+/// The change-set record of stored note `row`: the preimage a delete of it carries, so the
+/// delete refuses if the row changed since it was read.
+pub fn canonical_note_record(row: &Note) -> RuntimeResult<khive_types::Note> {
+    Ok(projection::note(row)?)
+}
+
+/// The change-set record of stored edge `row`: the preimage a delete of it carries, so the
+/// delete refuses if the row changed since it was read.
+pub fn canonical_edge_record(row: &Edge) -> RuntimeResult<khive_types::Link> {
+    Ok(projection::edge(row)?)
+}
+
 /// The change-set view of a stored entity: its fields, the keys it holds and
 /// its aliases with their origins.
 fn entity_record(

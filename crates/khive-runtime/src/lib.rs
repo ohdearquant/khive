@@ -4,7 +4,8 @@
 
 mod canonical_apply;
 pub use canonical_apply::{
-    canonical_entity_record, prepare_canonical_changeset, prepare_canonical_changeset_within,
+    canonical_edge_record, canonical_entity_record, canonical_note_record,
+    prepare_canonical_changeset, prepare_canonical_changeset_within,
 };
 
 #[cfg(test)]
