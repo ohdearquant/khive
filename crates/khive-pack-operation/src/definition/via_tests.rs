@@ -80,7 +80,7 @@ fn unknown_repeating_and_overridden_carriers_are_refused() {
 #[test]
 fn absent_via_preserves_historical_canonical_bytes_and_digest() {
     let source = json!({"id":"stamp","version":1,"by":"clerk"});
-    let (stored, step) = compile_step_type(&source).unwrap();
+    let (stored, step) = compile_step_type(&source, "step_types[0]").unwrap();
     let historical = br#"{"act":"stamp","by":"clerk","id":"stamp","kind":"step_type","name":"stamp","version":1}"#;
     assert_eq!(stored.bytes.as_slice(), historical);
     assert_eq!(

@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
   struct literal that names every field must set it (`scope: None`).
 
+### Operations
+
+- **`operation.define` names the member of a document that does not fit.** A malformed document
+  was refused as `invalid_document` with serde's message alone, such as `invalid type: map,
+  expected a sequence`, and no place in the document. The refusal now leads with the member's
+  path, such as `operation_types[0].steps: invalid type: map, expected a sequence` or
+  `word_list.words[0].means: unknown variant`, and a term that does not parse names its path
+  inside the term. The `document` help ends with one small complete example document.
+
 ### Server, configuration and CLI
 
 - **The MCP client no longer waits without a bound for a daemon that is booting.** After its
