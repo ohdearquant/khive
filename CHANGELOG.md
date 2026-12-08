@@ -64,13 +64,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nodes` parameter takes 1 to 1,000 node names in place of `node` and returns
   `{depth, replies}`, one entry per name in the order given: `{node, reply}` with the reply
   `node` would give, or `{node, refused}` with the refusal it would give. A call naming both
-  `node` and `nodes`, an empty or longer list, or a bad depth is refused whole.
+  `node` and `nodes`, an empty or longer list, or a bad depth is refused whole (#7561).
 - **`operation.define` no longer reads the forms graph once per name it checks.** The fields
   its steps produce, the places it names and the document types it names are each checked with
   one list read, and the graph write reads one target's field links with one list read. With 60
   produced fields beside 100 loaded forms of 74 lines, a define loads the forms graph 3 times.
   Refusals keep their codes and messages. `operation.frontier` and `operation.resolve` still
-  read one name per call.
+  read one name per call (#7561).
 
 ## [0.27.0] - 2026-12-07
 
