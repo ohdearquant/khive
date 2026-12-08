@@ -27,13 +27,15 @@ pub(super) mod replay_necessity;
 mod rule_premises;
 #[path = "write_sections.rs"]
 mod sections;
+#[path = "write_attempts.rs"]
+mod write_attempts;
 use crate::store::{
     aliases, document_type_entity_key, document_type_key, field_name_key, form_key,
     form_revision_entity_key, invalid, is_general, is_system, issuer_entity_key, known_as_of,
-    known_as_pairs, known_as_value, label, lost_error, lost_on, node_content_key, pending_premise,
+    known_as_pairs, known_as_value, label, lost_error, node_content_key, pending_premise,
     pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
-    staged_property_text, strings, type_of, wording_key, wordings, Graph, Writes,
-    FORM_KEY_SEPARATOR, GRAPH_RELATIONS, WORDING_KEY_PREFIX,
+    staged_property_text, strings, type_of, wording_key, wordings, DocumentReads, Graph, Writes,
+    FORM_KEY_SEPARATOR, GRAPH_RELATIONS,
 };
 use crate::text::normalize;
 use crate::vocab::{
@@ -42,6 +44,7 @@ use crate::vocab::{
     VALUE_TYPES,
 };
 use sections::stage_sections;
+use write_attempts::{attempts, attempts_reading};
 
 /// The format tag of an export document, checked by replay.
 pub(crate) const FORMAT: &str = "khive.forms/1";
@@ -62,67 +65,6 @@ pub(crate) const LOG_KEYS: [&str; 7] = [
 /// linked, so the bound keeps one load's links (48 values: 1,128) well inside
 /// one transaction.
 pub(crate) const MAX_EXCLUSIVE_VALUES: usize = 48;
-
-/// The most times a forms write reads the namespace and tries again after a
-/// concurrent write changed what it read.
-const WRITE_ATTEMPTS: usize = 3;
-
-/// Run `attempt` on a fresh read of the namespace until it commits or is
-/// refused. An attempt that a concurrent write beat wrote nothing, so the
-/// next one sees that write as a later call would. After `WRITE_ATTEMPTS`
-/// such attempts the write is refused as `forms_write_contended`.
-async fn attempts<F, Fut>(ctx: &Ctx<'_>, mut attempt: F) -> Result<Value, RuntimeError>
-where
-    F: FnMut(Graph) -> Fut,
-    Fut: std::future::Future<Output = Result<Value, RuntimeError>>,
-{
-    let mut last = String::new();
-    for _ in 0..WRITE_ATTEMPTS {
-        let graph = Graph::load_written(ctx.runtime, ctx.token).await?;
-        let result = attempt(graph).await;
-        match result.as_ref().err().and_then(lost_on) {
-            Some(what) => last = what,
-            None => return result,
-        }
-    }
-    Err(contended(ctx, &last).await)
-}
-
-/// `forms_write_contended`: every attempt lost to a concurrent write. It names
-/// what the last attempt lost on, and for a wording the wording and the
-/// field holding it where the caller may see it.
-async fn contended(ctx: &Ctx<'_>, lost: &str) -> RuntimeError {
-    let disclose = ctx
-        .registry
-        .allows_entity_key_disclosure(ctx.token, "concept");
-    // A row a write lost on is named by its entity id, which the caller sees only where it
-    // may see a wording holder's.
-    let lost = match lost.strip_prefix("entity ") {
-        Some(_) if !disclose => "an entity the write updates",
-        _ => lost,
-    };
-    let mut pairs = vec![
-        ("reason", "forms_write_contended".to_owned()),
-        ("lost_on", lost.to_owned()),
-    ];
-    if let Some(wording) = lost.strip_prefix(WORDING_KEY_PREFIX) {
-        pairs.push(("wording", wording.to_owned()));
-        if disclose {
-            if let Ok(Some(holder)) = ctx
-                .runtime
-                .get_entity_by_key(ctx.token, "concept", lost)
-                .await
-            {
-                pairs.push(("existing_id", holder.id.to_string()));
-            }
-        }
-    }
-    KhiveError::conflict(format!(
-        "forms_write_contended: {WRITE_ATTEMPTS} attempts lost to concurrent writes on {lost}; nothing was written"
-    ))
-    .with_details(Details::new_owned(pairs))
-    .into()
-}
 
 /// An entity other than the field being written that holds the claim on a
 /// wording.
@@ -1092,13 +1034,40 @@ fn loaded_revision(form: &Entity, key: &str, source_sha256: &str) -> Result<Valu
 
 /// forms.load: one form revision from one document, all or nothing.
 pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    attempts(ctx, |graph| load_from(ctx, params.clone(), graph)).await
+    let reads = document_reads(&params);
+    attempts_reading(ctx, Some(&reads), |graph| {
+        load_from(ctx, params.clone(), graph)
+    })
+    .await
 }
 
-/// forms.load against `graph`, the namespace as read before the write. A
+/// What forms.load reads for `params`: every text of its document, and the document types
+/// the document names, its own and each one a line requires. A document the load goes on to
+/// refuse is read the same way.
+fn document_reads(params: &Value) -> DocumentReads {
+    let Some(document) = params.get("document") else {
+        return DocumentReads::new(&Value::Null, Vec::new());
+    };
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+    let own = text(document.get("document_type").and_then(|t| t.get("id")))
+        .or_else(|| text(document.get("form_id")));
+    let required = document
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| text(item.get("document_type")));
+    let mut document_types: Vec<String> = own.into_iter().chain(required).collect();
+    document_types.sort();
+    document_types.dedup();
+    DocumentReads::new(document, document_types)
+}
+
+/// forms.load against `graph`, what the load reads of the namespace before the write. A
 /// concurrent load may commit after that read; the revision claim then
 /// decides which load wrote.
 async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
+    let reads = document_reads(&params);
     let args = params::args(params)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     let form_id = params::text(doc, "form_id")?;
@@ -1130,6 +1099,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         let revision_key = form_revision_entity_key(&key)?;
         let mut writes = Writes::new(ctx.token);
         writes.add_key(existing.id, revision_key.clone());
+        graph.answered_from_reads()?;
         match writes
             .commit_tracking_key(
                 ctx.runtime,
@@ -2020,6 +1990,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     }
     counts.relations_completed = relations_completed.len();
 
+    graph.answered_from_reads()?;
     let committed = match writes
         .commit_tracking_key(
             ctx.runtime,
@@ -2031,7 +2002,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     {
         Ok(committed) => committed,
         Err(failure) if failure.tracked_key_held => {
-            let latest = Graph::load_written(ctx.runtime, ctx.token).await?;
+            let latest = Graph::load_for_document(ctx.runtime, ctx.token, &reads).await?;
             if let Some(winner) = latest.form_by_key(&key).filter(|form| {
                 prop_text(form, "form_id").as_deref() == Some(form_id.as_str())
                     && prop_text(form, "revision").as_deref() == Some(revision.as_str())
