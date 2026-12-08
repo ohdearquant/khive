@@ -352,6 +352,14 @@ pub(super) fn summary(type_: &Compiled) -> Value {
     })
 }
 
+/// What a refusal of a field the forms pack does not hold says to do: the two ways a field
+/// is declared. The operation.define help says the same.
+const DECLARE_A_FIELD: &str = "a field is declared in one of two ways: forms.load a document \
+    that lists it under fields and has an item stating it (document_type {id, name, system: \
+    true} for a record a system keeps) or asking for it (a document type with an origin for a \
+    line a person fills in), or forms.add_item an item proposing it on a form already loaded, \
+    then forms.same with new_field when the reply is no_match";
+
 /// Refuse a requirement or product that names a field the forms pack does not hold, or names
 /// it by anything but its canonical name in some case and spacing. The distinct names are read
 /// in one `forms.neighbourhood` call (ADR-222 A22.2) and decided in order, each as its own read
@@ -397,8 +405,12 @@ pub(super) async fn read_fields(
         let reply = match answer {
             Ok(reply) => reply,
             Err(RuntimeError::InvalidInput(message)) => {
-                return Err(unknown(&format!(
-                    "is not a field of this namespace (forms.neighbourhood: {message})"
+                return Err(params.refused(Refusal::new(
+                    "unknown_field",
+                    format!(
+                        "field \"{field}\" is not a field of this namespace \
+                         (forms.neighbourhood: {message}); {DECLARE_A_FIELD}"
+                    ),
                 )))
             }
             Err(error) => return Err(error),

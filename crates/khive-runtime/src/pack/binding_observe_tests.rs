@@ -87,7 +87,7 @@ fn observed_gate() -> CallerEnrollmentGate {
         vec![NamespaceBinding {
             namespace: N.into(),
             read: vec!["reader".into(), "owner".into()],
-            write: vec!["writer".into(), "owner".into()],
+            write: vec!["owner".into()],
         }],
     )
     .unwrap();
