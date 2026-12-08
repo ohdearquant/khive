@@ -5,9 +5,9 @@ use serde_json::json;
 
 use super::forms_reads::{document_type_node, field_lines, stated_by};
 use super::{
-    col_bytes, col_i64, col_opt_text, col_text, format_time, forms_named, forms_read,
-    outline_items, reads_form, stmt, text, Applied, BTreeMap, BTreeSet, HashMap, NamespaceToken,
-    OperationPack, Params, Payload, Refusal, RuntimeError, SqlValue, Target, Value, VerbRegistry,
+    col_bytes, col_i64, col_text, format_time, forms_named, forms_read, outline_items, reads_form,
+    stmt, text, Applied, BTreeMap, BTreeSet, HashMap, NamespaceToken, OperationPack, Params,
+    Payload, Refusal, RuntimeError, SqlValue, Target, Value, VerbRegistry,
 };
 use crate::trace::{self, Element, Filter, Read, TraceRecord, TypedSteps, Voided};
 
@@ -377,7 +377,7 @@ impl OperationPack {
                 let mut view = trace::element_view(&element.element);
                 view["sequence"] = json!(element.sequence);
                 view["observed_at"] = format_time(element.observed_us);
-                view["before"] = json!(direct);
+                view["directly_before"] = json!(direct);
                 view["fields_before"] = json!(element.fields_before);
                 view["fields_after"] = json!(element.fields_after);
                 view
@@ -405,8 +405,8 @@ impl OperationPack {
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
         let voided = read_voided(&params)?;
+        let goal = params.opt_str("goal")?;
         let filter = Filter {
-            goal: params.opt_str("goal")?,
             document_type: params.opt_str("document_type")?,
             act_type: params.opt_str("act_type")?,
         };
@@ -415,23 +415,24 @@ impl OperationPack {
             Some(Value::Bool(typed)) => Some(*typed),
             Some(_) => return Err(params.invalid("typed must be a boolean")),
         };
+        // typed and goal narrow the operations in the query, so the cap counts what is left;
+        // document_type and act_type are read from the records, through the pinned step types
+        // on a typed operation, after the operations are read (A20.6).
         let mut operations: Vec<(i64, String)> = Vec::new();
         let mut reader = self.runtime.sql().reader().await?;
         for namespace in token.visible_namespace_strs() {
             let rows = reader
                 .query_all(stmt(
-                    include_str!("../sql/operations-in-namespace.sql"),
+                    include_str!("../sql/operations-to-trace.sql"),
                     vec![
                         text(namespace),
+                        typed.map_or(SqlValue::Null, |typed| SqlValue::Integer(i64::from(typed))),
+                        goal.as_deref().map_or(SqlValue::Null, text),
                         SqlValue::Integer((MAX_TRACED_OPERATIONS + 1) as i64),
                     ],
                 ))
                 .await?;
             for row in &rows {
-                let held_typed = col_opt_text(row, "definition_id")?.is_some();
-                if typed.is_some_and(|typed| typed != held_typed) {
-                    continue;
-                }
                 operations.push((
                     col_i64(row, "opened_at_us")?,
                     col_text(row, "operation_id")?,
@@ -441,7 +442,7 @@ impl OperationPack {
                 return Err(params.refused(Refusal::new(
                     "traces_too_large",
                     format!(
-                        "the namespaces this call reads hold more than {MAX_TRACED_OPERATIONS} operations to trace; read fewer namespaces or name typed"
+                        "the namespaces this call reads hold more than {MAX_TRACED_OPERATIONS} operations of the typed and goal given; read fewer namespaces, or name typed or goal"
                     ),
                 )));
             }
@@ -456,7 +457,7 @@ impl OperationPack {
         for (_, operation) in operations {
             let target = self.load_target(&operation, token).await?;
             let records = self.trace_records(&operation).await?;
-            if !trace::matches(&filter, &records, typed_steps(&target).as_ref()) {
+            if !trace::matches(&filter, &records, typed_steps(&target).as_ref(), voided) {
                 continue;
             }
             matched += 1;

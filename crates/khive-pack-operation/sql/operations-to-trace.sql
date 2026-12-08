@@ -1,0 +1,9 @@
+SELECT o.operation_id, o.opened_at_us
+FROM operations AS o
+WHERE o.namespace = ?1
+    AND (?2 IS NULL OR (o.definition_id IS NOT NULL) = ?2)
+    AND (?3 IS NULL OR EXISTS (SELECT 1 FROM operation_records AS g
+        WHERE g.operation_id = o.operation_id AND g.kind = 'goal'
+            AND json_extract(CAST(g.payload_bytes AS TEXT), '$.goal') = ?3))
+ORDER BY o.opened_at_us, o.operation_id
+LIMIT ?4

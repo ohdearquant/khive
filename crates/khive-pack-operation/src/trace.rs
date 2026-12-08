@@ -194,6 +194,45 @@ fn typed_act(
     ))
 }
 
+/// The act and document records an observation's `about` names (A15.3), by index.
+fn sent_back_records(records: &[TraceRecord]) -> HashSet<usize> {
+    let about: HashSet<&str> = records
+        .iter()
+        .filter_map(|record| match &record.payload {
+            Payload::Observation {
+                about: Some(keys), ..
+            } => Some(keys),
+            _ => None,
+        })
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            matches!(
+                record.payload,
+                Payload::Act { .. } | Payload::Document { .. }
+            ) && about.contains(record.key.as_str())
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The document type of each document record, by its caller key.
+fn document_types(records: &[TraceRecord]) -> HashMap<&str, &str> {
+    records
+        .iter()
+        .filter_map(|record| match &record.payload {
+            Payload::Document { document_type, .. } => {
+                Some((record.key.as_str(), document_type.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The elements of an operation's records (A15.4, Amendment 20). `records` may come in any
 /// order. The first record in section 9's order that `trace` refuses is the refusal.
 pub(crate) fn read(
@@ -257,40 +296,14 @@ pub(crate) fn read(
         }
     }
 
-    // The act and document records an observation sent back (A15.3).
-    let about: HashSet<&str> = records
-        .iter()
-        .filter_map(|record| match &record.payload {
-            Payload::Observation {
-                about: Some(keys), ..
-            } => Some(keys),
-            _ => None,
-        })
-        .flatten()
-        .map(String::as_str)
-        .collect();
-    let sent_back: HashSet<usize> = records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| {
-            matches!(
-                record.payload,
-                Payload::Act { .. } | Payload::Document { .. }
-            ) && about.contains(record.key.as_str())
-        })
-        .map(|(index, _)| index)
-        .collect();
+    let sent_back = sent_back_records(records);
     let kept = |index: usize| voided == Voided::Keep || !sent_back.contains(&index);
 
-    let documents: HashMap<&str, &str> = records
-        .iter()
-        .filter_map(|record| match &record.payload {
-            Payload::Document { document_type, .. } => {
-                Some((record.key.as_str(), document_type.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
+    // A document's type is read from every document record, so a kept act that names a
+    // document an observation sent back keeps that document's type (A20.3).
+    let documents = document_types(records);
+    // The documents a kept act names. Under drop, a document named only by an act that was
+    // sent back is an element of its own: it was issued and not sent back (A20.3).
     let named: HashSet<&str> = records
         .iter()
         .enumerate()
@@ -457,18 +470,18 @@ pub(crate) fn before(
     before
 }
 
-/// The elements directly before each element: those before it with no element between.
+/// The elements directly before each element, which `trace` returns as `directly_before`:
+/// those before it with no element between. `before` is closed under transitivity, so they are
+/// the elements before it less every element before one of them.
 pub(crate) fn direct(before: &[BTreeSet<usize>]) -> Vec<Vec<usize>> {
     before
         .iter()
         .map(|all| {
-            all.iter()
-                .copied()
-                .filter(|&earlier| {
-                    !all.iter()
-                        .any(|&between| before[between].contains(&earlier))
-                })
-                .collect()
+            let mut through: BTreeSet<usize> = BTreeSet::new();
+            for &earlier in all {
+                through.extend(before[earlier].iter().copied());
+            }
+            all.difference(&through).copied().collect()
         })
         .collect()
 }
@@ -532,11 +545,10 @@ pub(crate) fn element_view(element: &Element) -> Value {
     })
 }
 
-/// What `traces` selects by: a goal the operation is for, and a document type or an act type
-/// one of its records names.
+/// What `traces` selects by in an operation's records: a document type or an act type one of
+/// them names. `goal` and `typed` select in the read of the operations (A20.6).
 #[derive(Debug, Default)]
 pub(crate) struct Filter {
-    pub goal: Option<String>,
     pub document_type: Option<String>,
     pub act_type: Option<String>,
 }
@@ -553,25 +565,41 @@ fn step_types_of<'a>(
         .filter_map(move |step| typed.and_then(|typed| typed.step_types.get(step)))
 }
 
-/// Whether an operation's records meet the filter: it holds a goal record of the goal, a record
-/// naming the document type (a document of it, or an act on it, through a step type on a typed
-/// operation), and an act of the act type. This reads no role, so an operation `trace` refuses
-/// is matched as any other.
+/// Whether an operation's records meet the filter: it holds a record naming the document type (a document of it, or an act on it: by its `document_type`, through
+/// the document its `document` names, or through a step type on a typed operation), and an act
+/// of the act type. Under `voided=drop` only the records the trace keeps are matched; the
+/// document an act names is read from every document record, as the trace reads it. This reads
+/// no role, so an operation `trace` refuses is matched as any other.
 pub(crate) fn matches(
     filter: &Filter,
     records: &[TraceRecord],
     typed: Option<&TypedSteps<'_>>,
+    voided: Voided,
 ) -> bool {
-    let goal = filter.goal.as_deref().is_none_or(|wanted| {
-        records
-            .iter()
-            .any(|record| matches!(&record.payload, Payload::Goal { goal } if goal == wanted))
-    });
+    let left_out = match voided {
+        Voided::Keep => HashSet::new(),
+        Voided::Drop => sent_back_records(records),
+    };
+    let kept: Vec<&TraceRecord> = records
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !left_out.contains(index))
+        .map(|(_, record)| record)
+        .collect();
+    let documents = document_types(records);
     let document_type = filter.document_type.as_deref().is_none_or(|wanted| {
-        records.iter().any(|record| match &record.payload {
+        kept.iter().any(|record| match &record.payload {
             Payload::Document { document_type, .. } => document_type == wanted,
-            Payload::Act { document_type, .. } => {
+            Payload::Act {
+                document,
+                document_type,
+                ..
+            } => {
                 document_type.as_deref() == Some(wanted)
+                    || document
+                        .as_deref()
+                        .and_then(|key| documents.get(key))
+                        .is_some_and(|held| *held == wanted)
                     || step_types_of(record, typed)
                         .any(|step| step.document_type.as_deref() == Some(wanted))
             }
@@ -579,7 +607,7 @@ pub(crate) fn matches(
         })
     });
     let act_type = filter.act_type.as_deref().is_none_or(|wanted| {
-        records.iter().any(|record| match &record.payload {
+        kept.iter().any(|record| match &record.payload {
             Payload::Act { placed, .. } => {
                 placed
                     .as_ref()
@@ -589,7 +617,7 @@ pub(crate) fn matches(
             _ => false,
         })
     });
-    goal && document_type && act_type
+    document_type && act_type
 }
 
 #[cfg(test)]

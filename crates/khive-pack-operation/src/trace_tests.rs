@@ -117,7 +117,7 @@ fn a_second_role_bound_before_the_group_ends_refuses_and_after_it_does_not() {
     let read_after = read("op", &after, None, Voided::Keep).expect("control");
     assert_eq!(read_after.elements[0].element.2, some("applicant"));
 
-    // An act that gives its role reads it beside such bindings.
+    // An act that gives its role reads it beside two roles bound to the slot it names.
     let given = [
         record(1, 10, 100, "b1", None, binding("s", "a", "applicant")),
         record(2, 11, 110, "b3", None, binding("s", "b", "preparer")),
@@ -127,9 +127,17 @@ fn a_second_role_bound_before_the_group_ends_refuses_and_after_it_does_not() {
             120,
             "x",
             None,
-            json!({"kind": "act", "placed": {"act_type": "submit", "role": "preparer"}}),
+            json!({"kind": "act", "placed": {"act_type": "submit", "by": "s", "role": "preparer"}}),
         ),
     ];
+    // Control: the same act without its role refuses.
+    let not_given = [
+        record(1, 10, 100, "b1", None, binding("s", "a", "applicant")),
+        record(2, 11, 110, "b3", None, binding("s", "b", "preparer")),
+        record(3, 12, 120, "x", None, act_by("submit", "s")),
+    ];
+    let refused = read("op", &not_given, None, Voided::Keep).expect_err("two roles");
+    assert_eq!(refused.code, "trace_role_ambiguous");
     let read_given = read("op", &given, None, Voided::Keep).expect("role given");
     assert_eq!(read_given.elements[0].element.2, some("preparer"));
 }
@@ -281,18 +289,321 @@ fn the_filter_reads_records_without_resolving_roles() {
         record(2, 20, 200, "x", None, act_by("submit", "s")),
         record(3, 30, 300, "d", None, document("w2", None)),
     ];
-    let filter = |goal: Option<&str>, document_type: Option<&str>, act_type: Option<&str>| Filter {
-        goal: goal.map(str::to_owned),
+    let filter = |document_type: Option<&str>, act_type: Option<&str>| Filter {
         document_type: document_type.map(str::to_owned),
         act_type: act_type.map(str::to_owned),
     };
-    assert!(matches(&filter(None, None, None), &records, None));
+    let keep = Voided::Keep;
+    assert!(matches(&filter(None, None), &records, None, keep));
     assert!(matches(
-        &filter(Some("permit"), Some("w2"), Some("submit")),
+        &filter(Some("w2"), Some("submit")),
         &records,
-        None
+        None,
+        keep
     ));
-    assert!(!matches(&filter(Some("other"), None, None), &records, None));
-    assert!(!matches(&filter(None, Some("other"), None), &records, None));
-    assert!(!matches(&filter(None, None, Some("sign")), &records, None));
+    assert!(!matches(&filter(Some("other"), None), &records, None, keep));
+    assert!(!matches(&filter(None, Some("sign")), &records, None, keep));
+}
+
+fn sent_back(key: &str) -> Value {
+    json!({"kind": "observation", "word": "returned", "producer": "registry", "about": [key]})
+}
+
+fn act_on(document: &str) -> Value {
+    json!({"kind": "act", "placed": {"act_type": "file", "role": "clerk"}, "document": document})
+}
+
+#[test]
+fn under_drop_a_document_named_only_by_a_sent_back_act_is_an_element_of_its_own() {
+    let act_back = [
+        record(1, 10, 100, "d", None, document("w2", None)),
+        record(2, 20, 200, "x", None, act_on("d")),
+        record(3, 30, 300, "o", None, sent_back("x")),
+    ];
+    let kept = read("op", &act_back, None, Voided::Keep).expect("keep");
+    assert_eq!(kept.elements.len(), 1);
+    assert_eq!(
+        kept.elements[0].element,
+        (some("file"), some("w2"), some("clerk"))
+    );
+    let dropped = read("op", &act_back, None, Voided::Drop).expect("drop");
+    assert_eq!(dropped.elements.len(), 1);
+    assert_eq!(dropped.elements[0].element, (None, some("w2"), None));
+    assert_eq!(dropped.elements[0].sequence, 1);
+    assert_eq!(dropped.sent_back, [2]);
+}
+
+#[test]
+fn under_drop_a_kept_act_naming_a_sent_back_document_keeps_its_type() {
+    let document_back = [
+        record(1, 10, 100, "d", None, document("w2", None)),
+        record(2, 20, 200, "x", None, act_on("d")),
+        record(3, 30, 300, "o", None, sent_back("d")),
+    ];
+    let dropped = read("op", &document_back, None, Voided::Drop).expect("drop");
+    assert_eq!(dropped.elements.len(), 1);
+    assert_eq!(
+        dropped.elements[0].element,
+        (some("file"), some("w2"), some("clerk"))
+    );
+    assert_eq!(dropped.sent_back, [1]);
+}
+
+#[test]
+fn under_drop_the_filter_matches_the_records_the_trace_keeps() {
+    let by_act = Filter {
+        act_type: some("file"),
+        ..Filter::default()
+    };
+    let by_type = Filter {
+        document_type: some("w2"),
+        ..Filter::default()
+    };
+    let act_back = [
+        record(1, 10, 100, "d", None, document("w2", None)),
+        record(2, 20, 200, "x", None, act_on("d")),
+        record(3, 30, 300, "o", None, sent_back("x")),
+    ];
+    assert!(matches(&by_act, &act_back, None, Voided::Keep));
+    assert!(!matches(&by_act, &act_back, None, Voided::Drop));
+    // The document stays, so its type still matches.
+    assert!(matches(&by_type, &act_back, None, Voided::Drop));
+
+    // The document is sent back and the act naming it is kept: the act gives its type.
+    let document_back = [
+        record(1, 10, 100, "d", None, document("w2", None)),
+        record(2, 20, 200, "x", None, act_on("d")),
+        record(3, 30, 300, "o", None, sent_back("d")),
+    ];
+    assert!(matches(&by_type, &document_back, None, Voided::Drop));
+    // Control: with no act naming it, a sent-back document matches under keep alone.
+    let alone = [
+        record(1, 10, 100, "d", None, document("w2", None)),
+        record(2, 30, 300, "o", None, sent_back("d")),
+    ];
+    assert!(matches(&by_type, &alone, None, Voided::Keep));
+    assert!(!matches(&by_type, &alone, None, Voided::Drop));
+}
+
+#[test]
+fn direct_leaves_out_every_element_before_an_earlier_one() {
+    let before = [
+        BTreeSet::new(),
+        BTreeSet::from([0]),
+        BTreeSet::from([0]),
+        BTreeSet::from([0, 1, 2]),
+        BTreeSet::from([0, 1, 2, 3]),
+    ];
+    assert_eq!(
+        direct(&before),
+        [vec![], vec![0], vec![0], vec![1, 2], vec![3]]
+    );
+}
+
+/// A step of a typed operation: its name, its step type's act, the slot it is done by and its
+/// step type's document type.
+type StepSpec<'a> = (&'a str, &'a str, &'a str, Option<&'a str>);
+
+/// An operation type whose slots `applicant` and `co_applicant` carry the role applicant,
+/// `clerk` the role clerk, and `owner` the role owner but is given by a relation, with the
+/// steps given.
+fn typed_fixture(steps: &[StepSpec<'_>]) -> (OperationType, HashMap<String, StepType>) {
+    let definition: OperationType = serde_json::from_value(json!({
+        "kind": "operation_type", "id": "filing", "version": 1,
+        "slots": [
+            {"name": "applicant", "repeats": false, "required": true, "role": "applicant"},
+            {"name": "co_applicant", "repeats": false, "required": false, "role": "applicant"},
+            {"name": "clerk", "repeats": false, "required": false, "role": "clerk"},
+            {"name": "owner", "repeats": false, "required": false, "role": "owner",
+                "defined_by": {"relation": "owns", "slot": "applicant"}}
+        ],
+        "steps": steps.iter().map(|(name, ..)| json!({"name": name,
+            "step_type": {"id": name, "version": 1, "digest": "d"},
+            "after": [], "outcome": false})).collect::<Vec<_>>(),
+        "rules": []
+    }))
+    .expect("operation type");
+    let step_types = steps
+        .iter()
+        .map(|(name, act, by, document_type)| {
+            let mut value = json!({"kind": "step_type", "id": name, "version": 1,
+                "name": name, "act": act, "by": by});
+            if let Some(document_type) = document_type {
+                value["document_type"] = json!(document_type);
+            }
+            (
+                (*name).to_owned(),
+                serde_json::from_value(value).expect("step type"),
+            )
+        })
+        .collect();
+    (definition, step_types)
+}
+
+fn on_steps(steps: &[&str]) -> Value {
+    json!({"kind": "act", "steps": steps})
+}
+
+fn read_typed(steps: &[StepSpec<'_>], records: &[TraceRecord]) -> Result<Read, Refusal> {
+    let (definition, step_types) = typed_fixture(steps);
+    let typed = TypedSteps {
+        definition: &definition,
+        step_types: &step_types,
+    };
+    read("op", records, Some(&typed), Voided::Keep)
+}
+
+#[test]
+fn a_typed_act_on_two_steps_that_read_alike_is_one_element() {
+    let steps: &[StepSpec<'_>] = &[
+        ("file_a", "file", "applicant", Some("w2")),
+        ("file_b", "file", "co_applicant", Some("w2")),
+    ];
+    let records = [
+        // A binding on a typed operation reads its slot's role, not one it gives.
+        record(
+            1,
+            10,
+            100,
+            "b",
+            None,
+            json!({"kind": "binding", "slot": "applicant", "identity": person("a"), "role": "preparer"}),
+        ),
+        record(2, 20, 200, "x", None, on_steps(&["file_a", "file_b"])),
+        // A typed act given by role reads its step's slot role.
+        record(
+            3,
+            30,
+            300,
+            "y",
+            None,
+            json!({"kind": "act", "steps": ["file_a"], "placed": {"act_type": "file", "role": "preparer"}}),
+        ),
+        record(4, 40, 400, "d", None, document("w9", Some("a"))),
+    ];
+    let read = read_typed(steps, &records).expect("read");
+    assert_eq!(read.elements.len(), 3);
+    let filed = (some("file"), some("w2"), some("applicant"));
+    assert_eq!(read.elements[0].element, filed);
+    assert_eq!(read.elements[1].element, filed);
+    assert_eq!(
+        read.elements[2].element,
+        (None, some("w9"), some("applicant"))
+    );
+}
+
+#[test]
+fn typed_steps_giving_different_document_types_refuse_a_null_included() {
+    for other in [Some("w3"), None] {
+        let steps: &[StepSpec<'_>] = &[
+            ("file_a", "file", "applicant", Some("w2")),
+            ("file_b", "file", "applicant", other),
+        ];
+        let records = [record(
+            1,
+            10,
+            100,
+            "x",
+            None,
+            on_steps(&["file_a", "file_b"]),
+        )];
+        let refused = read_typed(steps, &records).expect_err("two document types");
+        assert_eq!(refused.code, "trace_document_type_ambiguous", "{other:?}");
+        assert!(
+            refused.message.contains(&shown(other)),
+            "{}",
+            refused.message
+        );
+    }
+}
+
+#[test]
+fn typed_steps_giving_different_roles_refuse_a_relation_slots_null_included() {
+    for (by, role) in [("clerk", Some("clerk")), ("owner", None)] {
+        let steps: &[StepSpec<'_>] = &[
+            ("file_a", "file", "applicant", Some("w2")),
+            ("file_b", "file", by, Some("w2")),
+        ];
+        let records = [record(
+            1,
+            10,
+            100,
+            "x",
+            None,
+            on_steps(&["file_a", "file_b"]),
+        )];
+        let refused = read_typed(steps, &records).expect_err("two roles");
+        assert_eq!(refused.code, "trace_role_ambiguous", "{by}");
+        assert!(
+            refused.message.contains(&shown(role)),
+            "{}",
+            refused.message
+        );
+    }
+}
+
+#[test]
+fn document_type_and_role_both_differing_give_the_document_type_code_alone() {
+    let steps: &[StepSpec<'_>] = &[
+        ("file_a", "file", "applicant", Some("w2")),
+        ("file_b", "file", "clerk", Some("w3")),
+    ];
+    let records = [record(
+        1,
+        10,
+        100,
+        "x",
+        None,
+        on_steps(&["file_a", "file_b"]),
+    )];
+    let refused = read_typed(steps, &records).expect_err("two document types");
+    assert_eq!(refused.code, "trace_document_type_ambiguous");
+    assert!(!refused.message.contains("clerk"), "{}", refused.message);
+}
+
+#[test]
+fn of_two_refusing_records_the_first_in_section_9s_order_is_named() {
+    let steps: &[StepSpec<'_>] = &[("file_a", "file", "applicant", None)];
+    // Record 2 was written after record 1 and states an earlier time.
+    let records = [
+        record(1, 20, 100, "x", None, on_steps(&["nowhere"])),
+        record(2, 10, 200, "y", None, on_steps(&["elsewhere"])),
+    ];
+    let refused = read_typed(steps, &records).expect_err("unknown steps");
+    assert_eq!(refused.code, "trace_step_unknown");
+    assert!(refused.message.contains("record 2 "), "{}", refused.message);
+    assert!(refused.message.contains("elsewhere"), "{}", refused.message);
+}
+
+#[test]
+fn a_typed_act_placed_on_no_step_refuses_as_an_unknown_step() {
+    let steps: &[StepSpec<'_>] = &[("file_a", "file", "applicant", None)];
+    let records = [record(
+        1,
+        10,
+        100,
+        "x",
+        None,
+        json!({"kind": "act", "placed": {"act_type": "file", "by": "applicant"}}),
+    )];
+    let refused = read_typed(steps, &records).expect_err("no step");
+    assert_eq!(refused.code, "trace_step_unknown");
+    assert!(
+        refused.message.contains("placed on no step"),
+        "{}",
+        refused.message
+    );
+    // Control: the same act placed on its step is read.
+    let placed = [record(
+        1,
+        10,
+        100,
+        "x",
+        None,
+        json!({"kind": "act", "steps": ["file_a"], "placed": {"act_type": "file", "by": "applicant"}}),
+    )];
+    assert_eq!(
+        read_typed(steps, &placed).expect("placed").elements[0].element,
+        (some("file"), None, some("applicant"))
+    );
 }

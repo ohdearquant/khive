@@ -1,7 +1,7 @@
 //! A replay too large for one write, written in units (ADR-223 Amendment 3): the units a
 //! document is cut into, the ids the rows of each unit get, the marker that says a replay is in
-//! progress, and the run that writes the units, resumes a stopped replay, and refuses a namespace
-//! whose rows no longer match the units the marker counts.
+//! progress, and the run that writes the units, resumes a stopped replay, refuses a namespace
+//! whose rows no longer match the units the marker counts, and abandons a replay in progress.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -28,13 +28,16 @@ const REPLAY_KEY: &str = "forms/replay";
 const ROW_TOO_LARGE: &str = "forms_replay_row_too_large";
 /// The marker's state while the units are written.
 const REPLAYING: &str = "replaying";
+/// The marker's state while the rows of the written units are deleted.
+const ABANDONING: &str = "abandoning";
 /// What a run that loses a unit to a concurrent write is refused with.
 const CONTENDED: &str = "forms_write_contended";
 /// How many markers one read of the namespace's markers returns. The token may read other
 /// namespaces, whose markers this read passes over.
 const MARKER_PAGE: u32 = 100;
-/// What `forms.replay` with `abandon: true` is refused with until abandoning a replay is built.
-const ABANDON_UNAVAILABLE: &str = "forms_replay_abandon_unavailable";
+/// What `forms.replay` with `abandon: true` is refused with when the namespace holds no replay
+/// in progress.
+const NOT_IN_PROGRESS: &str = "forms_replay_not_in_progress";
 
 /// How a replay cuts its units, and after how many written units a test stops it.
 /// `forms.replay` uses the default: units as large as one forms write, and no stop.
@@ -238,6 +241,11 @@ impl Marker {
         self.digest == digest && self.state == REPLAYING
     }
 
+    /// Whether an abandon of the document with `digest` removes this replay, in either state.
+    pub(super) fn abandons(&self, digest: &str) -> bool {
+        self.digest == digest
+    }
+
     pub(super) fn replay_id(&self) -> Uuid {
         self.entity.id
     }
@@ -251,12 +259,17 @@ fn marker_key(digest: &str) -> String {
     format!("forms/replay/{digest}")
 }
 
-fn marker_properties(digest: &str, units: usize, written: usize) -> Map<String, Value> {
+fn marker_properties(
+    digest: &str,
+    units: usize,
+    written: usize,
+    state: &str,
+) -> Map<String, Value> {
     let mut properties = Map::new();
     properties.insert("digest".to_owned(), json!(digest));
     properties.insert("units".to_owned(), json!(units));
     properties.insert("written".to_owned(), json!(written));
-    properties.insert("state".to_owned(), json!(REPLAYING));
+    properties.insert("state".to_owned(), json!(state));
     properties
 }
 
@@ -309,23 +322,26 @@ pub(crate) fn in_progress(marker: &Marker) -> RuntimeError {
     .into()
 }
 
-/// `forms.replay` with `abandon: true` is refused, never taken for a plain replay: removing a
-/// replay in progress is not available yet. `abandon: false` is a plain replay.
-pub(super) fn refuse_abandon(args: &Args) -> Result<(), RuntimeError> {
+/// Whether `forms.replay` was asked to abandon the replay of its document (Decision 7). Absent
+/// or `false` is a plain replay.
+pub(super) fn abandon_requested(args: &Args) -> Result<bool, RuntimeError> {
     match args.get("abandon") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(()),
-        Some(Value::Bool(true)) => Err(KhiveError::invalid_input(format!(
-            "{ABANDON_UNAVAILABLE}: abandoning a replay in progress is not available yet, and nothing was written; the replay's marker and the rows written so far can be removed through the kg pack"
-        ))
-        .with_details(Details::new_owned([(
-            "reason",
-            ABANDON_UNAVAILABLE.to_owned(),
-        )]))
-        .into()),
-        Some(other) => Err(invalid(format!(
-            "abandon is true or false, not {other}"
-        ))),
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(other) => Err(invalid(format!("abandon is true or false, not {other}"))),
     }
+}
+
+/// `forms_replay_not_in_progress`: an abandon found no replay to remove.
+pub(super) fn not_in_progress(digest: &str) -> RuntimeError {
+    KhiveError::invalid_input(format!(
+        "{NOT_IN_PROGRESS}: the namespace holds no replay in progress, so there is no replay of document {digest} to abandon, and nothing was written"
+    ))
+    .with_details(Details::new_owned([
+        ("reason", NOT_IN_PROGRESS.to_owned()),
+        ("digest", digest.to_owned()),
+    ]))
+    .into()
 }
 
 /// Refuse every forms verb but `forms.replay` while the namespace holds a replay in progress.
@@ -467,6 +483,19 @@ async fn current_marker(
     digest: &str,
     unit: usize,
 ) -> Result<Entity, RuntimeError> {
+    marker_at(ctx, replay, digest, unit, REPLAYING, unit).await
+}
+
+/// The marker of replay `replay`, read again, provided it still counts `written` units in
+/// `state`; otherwise another run moved it, and this run's write of `unit` is lost.
+async fn marker_at(
+    ctx: &Ctx<'_>,
+    replay: Uuid,
+    digest: &str,
+    written: usize,
+    state: &str,
+    unit: usize,
+) -> Result<Entity, RuntimeError> {
     let lost = |what: String| {
         lost_unit(
             ctx,
@@ -480,7 +509,7 @@ async fn current_marker(
         Err(error) => return Err(error),
     };
     let marker = Marker::read(entity);
-    if marker.digest != digest || marker.state != REPLAYING || marker.written != unit {
+    if marker.digest != digest || marker.state != state || marker.written != written {
         return Err(lost(format!(
             "the replay's marker, which counts {} units written",
             marker.written
@@ -557,7 +586,7 @@ pub(super) async fn write_units(
                 FORMS_REPLAY,
                 "forms replay",
                 None,
-                property_map(marker_properties(digest, total, 1))?,
+                property_map(marker_properties(digest, total, 1, REPLAYING))?,
             );
             writes.add_key(replay, marker_key(digest));
             writes.add_key(replay, REPLAY_KEY.to_owned());
@@ -570,7 +599,7 @@ pub(super) async fn write_units(
                     &current,
                     None,
                     None,
-                    Some(marker_properties(digest, total, written + 1)),
+                    Some(marker_properties(digest, total, written + 1, REPLAYING)),
                 )?;
             }
         }
@@ -601,4 +630,126 @@ pub(super) async fn write_units(
         "units": total,
         "warnings": warnings,
     }))
+}
+
+/// Abandon the replay `held` of the document with `digest`, staged as `staged` (Decision 7):
+/// delete the rows of its written units, last written first, one unit per write, each with its
+/// marker update. The first write sets the marker's state to `abandoning`, and the last removes
+/// the marker. Only the rows the store still holds are deleted, so a stopped abandon is finished
+/// by the same call.
+pub(super) async fn abandon(
+    ctx: &Ctx<'_>,
+    staged: Staged,
+    digest: &str,
+    held: &Marker,
+    limits: ReplayLimits,
+) -> Result<Value, RuntimeError> {
+    let units = units(&staged.rows, limits.unit_capacity());
+    let replay = held.replay_id();
+    let mut remaining = held.written.min(units.len());
+    let mut state = held.state.clone();
+    let mut done = 0;
+    let mut warnings = Vec::new();
+    let mut seen = HashSet::new();
+    while remaining > 0 {
+        let unit = remaining - 1;
+        let current = marker_at(ctx, replay, digest, remaining, &state, unit).await?;
+        let mut writes = Writes::new(ctx.token);
+        if remaining == 1 {
+            writes.delete_entity(&current, vec![marker_key(digest), REPLAY_KEY.to_owned()])?;
+        } else {
+            writes.update_entity(
+                &current,
+                None,
+                None,
+                Some(marker_properties(digest, held.units, unit, ABANDONING)),
+            )?;
+        }
+        stage_removal(ctx, &staged.rows[units[unit].clone()], &mut writes).await?;
+        let committed = writes
+            .commit(ctx.runtime, ctx.registry, ctx.token)
+            .await
+            .map_err(|error| lost_unit(ctx, error, unit))?;
+        if let Some(warning) = committed.index_warning {
+            if seen.insert(warning.clone()) {
+                warnings.push(warning);
+            }
+        }
+        remaining = unit;
+        state = ABANDONING.to_owned();
+        done += 1;
+        if remaining > 0 && limits.stop_after == Some(done) {
+            return Ok(json!({
+                "abandoned": false,
+                "digest": digest,
+                "units": held.units,
+                "written": remaining,
+                "warnings": warnings,
+            }));
+        }
+    }
+    Ok(json!({
+        "abandoned": true,
+        "digest": digest,
+        "units": held.units,
+        "warnings": warnings,
+    }))
+}
+
+/// Stage the removal of every row of `rows` the store holds: the edges and links first, then
+/// the log entries, then the nodes. A node is deleted with the keys the store holds for it, not
+/// the keys its unit claimed, so a node whose keys were changed by hand since is still removed.
+async fn stage_removal(
+    ctx: &Ctx<'_>,
+    rows: &[Row],
+    writes: &mut Writes,
+) -> Result<(), RuntimeError> {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    let mut notes = Vec::new();
+    for row in rows {
+        for (id, kind) in &row.ids {
+            match kind {
+                RowKind::Node(_) => nodes.push(*id),
+                RowKind::Edge => edges.push(*id),
+                RowKind::Note => notes.push(*id),
+            }
+        }
+    }
+    let mut keys: HashMap<Uuid, Vec<String>> = HashMap::new();
+    if !nodes.is_empty() {
+        let wanted: HashSet<Uuid> = nodes.iter().copied().collect();
+        for held in ctx.runtime.held_entity_keys(ctx.token).await? {
+            if wanted.contains(&held.entity_id) {
+                keys.entry(held.entity_id).or_default().push(held.key);
+            }
+        }
+    }
+    for edge in ctx
+        .runtime
+        .get_edges_by_id(ctx.token, &edges)
+        .await?
+        .into_iter()
+        .flatten()
+    {
+        writes.delete_edge(&edge)?;
+    }
+    for id in notes {
+        let held = ctx
+            .runtime
+            .get_note_including_deleted(ctx.token, id)
+            .await?;
+        if let Some(note) = held.filter(|note| note.deleted_at.is_none()) {
+            writes.delete_note(&note)?;
+        }
+    }
+    for chunk in nodes.chunks(500) {
+        for entity in ctx.runtime.get_entities_by_ids(ctx.token, chunk).await? {
+            if entity.deleted_at.is_none() {
+                let claimed = keys.remove(&entity.id).unwrap_or_default();
+                writes.delete_entity(&entity, claimed)?;
+            }
+        }
+    }
+    Ok(())
 }
