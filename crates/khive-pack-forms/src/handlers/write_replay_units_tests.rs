@@ -236,8 +236,11 @@ async fn a_stopped_replay_refuses_every_other_verb_and_is_finished_by_a_second_r
     holds_exactly(&ctx, &doc).await;
 }
 
-/// Arm 3: a document whose first unit ends just after the first row of `kind` (a forms type,
-/// `edge` or `log`), stopped after that unit, is finished by a second run.
+/// Arm 3: a document whose first unit ends after the first row of `kind` (a forms type, `edge` or
+/// `log`) and before a row that refers to it, stopped after that unit, is finished by a second
+/// run. The unit holds the rows up to that one, and at least the largest row, since no row may
+/// be larger than a unit; for every kind but the document type that is exactly the rows up to
+/// that one.
 async fn resumes_after_the_first(kind: &str) {
     let doc = every_kind_export().await;
     let harness = Harness::new();
@@ -252,11 +255,24 @@ async fn resumes_after_the_first(kind: &str) {
             RowKind::Note => kind == "log",
         })
         .unwrap_or_else(|| panic!("the document holds a row of {kind}"));
-    let capacity: usize = rows[..=index].iter().map(|row| row.writes.staged()).sum();
+    let prefix: usize = rows[..=index].iter().map(|row| row.writes.staged()).sum();
+    let largest = rows
+        .iter()
+        .map(|row| row.writes.staged())
+        .max()
+        .expect("rows");
+    let capacity = prefix.max(largest);
     let cut = replay_units::units(&rows, capacity);
-    assert_eq!(cut[0], 0..index + 1, "{kind}");
+    let first = cut[0].end;
+    assert_eq!(cut[0].start, 0, "{kind}");
+    assert!(first > index, "{kind}: unit one holds the row");
+    if kind != DOCUMENT_TYPE {
+        assert_eq!(first, index + 1, "{kind}: unit one ends just after the row");
+    }
     assert!(cut.len() >= 2, "{kind}: a later unit follows");
     let nodes = doc["nodes"].as_array().expect("nodes");
+    // Rows are the nodes in order, then the edges, then the log.
+    let edge_row = |position: usize| nodes.len() + position;
     match kind {
         "edge" => {}
         "log" => assert!(rows[index].ids.len() >= 2, "the log entry carries its link"),
@@ -267,7 +283,8 @@ async fn resumes_after_the_first(kind: &str) {
                 .as_array()
                 .expect("edges")
                 .iter()
-                .filter(|edge| edge["source"] == *key || edge["target"] == *key)
+                .enumerate()
+                .filter(|(_, edge)| edge["source"] == *key || edge["target"] == *key)
                 .collect::<Vec<_>>();
             if kind == FORM_TERM {
                 // No edge names a term: a subject names it by its canonical name, which needs no
@@ -281,13 +298,20 @@ async fn resumes_after_the_first(kind: &str) {
                     "{kind}: a subject names {name}"
                 );
             } else {
-                assert!(!referred.is_empty(), "{kind}: an edge names {key}");
+                assert!(
+                    referred
+                        .iter()
+                        .any(|(position, _)| edge_row(*position) >= first),
+                    "{kind}: an edge naming {key} is in a later unit"
+                );
             }
             if kind == FIELD_VALUE {
                 assert!(
                     referred
                         .iter()
-                        .any(|edge| edge["relation"] == "contains" && edge["target"] == *key),
+                        .any(|(position, edge)| edge["relation"] == "contains"
+                            && edge["target"] == *key
+                            && edge_row(*position) >= first),
                     "the value's contains edge is in a later unit"
                 );
             }
@@ -437,6 +461,9 @@ fn reversed(value: &Value) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_document_in_another_member_order_resumes_the_same_replay() {
     let doc = every_kind_export().await;
+    // serde_json keeps object members sorted here (no preserve_order in the workspace), so the
+    // reordered value parses back to the same map. The digest is over canonical bytes, which
+    // sort members whatever order a caller's JSON gives them.
     let reordered: Value =
         serde_json::from_str(&reversed(&doc).to_string()).expect("the reordered text parses");
     let digest = replay_units::digest(object(&doc)).expect("digest");
@@ -604,6 +631,84 @@ async fn two_runs_of_one_replay_at_once_write_no_unit_twice() {
         }
     }
     holds_exactly(&ctx, &doc).await;
+}
+
+/// Two replays of different documents that both read a namespace with no marker: the first unit
+/// of the second loses the namespace's replay key and writes nothing, and the namespace holds one
+/// marker, the first replay's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_replay_started_at_once_loses_its_first_unit() {
+    let doc = every_kind_export().await;
+    let other = exported(document()).await;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let empty = Graph::load_written(ctx.runtime, ctx.token)
+        .await
+        .expect("graph");
+    let second = Uuid::new_v4();
+    let racing = stage_replay(
+        ctx.token,
+        object(&other),
+        &empty,
+        &ReplayIds::Derived(second),
+    )
+    .expect("the other document stages");
+    let racing_limits = cut_into(&racing.rows, 2);
+    let racing_digest = replay_units::digest(object(&other)).expect("digest");
+    let limits = cut_into(&staged(&ctx, &doc).await.rows, 3);
+    let digest = replay_units::digest(object(&doc)).expect("digest");
+    replay_within(
+        &ctx,
+        json!({"document": doc.clone()}),
+        stopping_after(limits, 1),
+    )
+    .await
+    .expect("unit one of the first replay is written");
+    let before = node_count(&ctx).await;
+
+    let lost = replay_units::write_units(&ctx, racing, &racing_digest, second, 0, racing_limits)
+        .await
+        .expect_err("the namespace holds a replay");
+    assert_eq!(reason(&lost), CONTENDED, "{lost}");
+    assert!(lost.to_string().contains("forms/replay"), "{lost}");
+    assert_eq!(node_count(&ctx).await, before, "nothing was written");
+    let held = marker_of(&ctx).await.expect("one marker");
+    assert!(held.resumes(&digest), "the marker is the first replay's");
+    assert_eq!(held.written(), 1);
+    assert!(
+        ctx.runtime.get_entity(ctx.token, second).await.is_err(),
+        "no second marker"
+    );
+}
+
+/// A row that stages more operations than one unit holds beside the marker refuses the whole
+/// document before the first write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_larger_than_a_unit_is_refused_before_any_write() {
+    let doc = every_kind_export().await;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let rows = staged(&ctx, &doc).await.rows;
+    let largest = rows
+        .iter()
+        .map(|row| row.writes.staged())
+        .max()
+        .expect("rows");
+    assert!(largest > 1, "{largest}");
+    let limits = ReplayLimits {
+        unit_ops: largest - 1 + MARKER_OPS,
+        stop_after: None,
+    };
+    assert!(replay_units::units(&rows, limits.unit_capacity()).len() > 1);
+
+    let refused = replay_within(&ctx, json!({"document": doc.clone()}), limits)
+        .await
+        .expect_err("a row is larger than a unit");
+    assert_eq!(reason(&refused), "forms_replay_row_too_large", "{refused}");
+    assert_eq!(node_count(&ctx).await, 0, "nothing was written");
+    assert!(marker_of(&ctx).await.is_none());
 }
 
 /// `abandon: true` is refused with its own code and never taken for a plain replay, with or

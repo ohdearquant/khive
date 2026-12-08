@@ -18,9 +18,14 @@ use super::super::Ctx;
 use crate::store::{invalid, lost_on, property_map, props, Writes, FORMS_MAX_OPS};
 use crate::vocab::FORMS_REPLAY;
 
-/// The operations the marker takes in one unit: its creation and its key claim in the first,
-/// one update or its removal in each later one.
-pub(super) const MARKER_OPS: usize = 2;
+/// The operations the marker takes in one unit: its creation and its two key claims in the
+/// first, one update or its removal in each later one.
+pub(super) const MARKER_OPS: usize = 3;
+/// The key every marker claims beside its own: one per namespace, so of two replays that start
+/// at once only one first unit commits.
+const REPLAY_KEY: &str = "forms/replay";
+/// What a document with a row larger than one unit is refused with.
+const ROW_TOO_LARGE: &str = "forms_replay_row_too_large";
 /// The marker's state while the units are written.
 const REPLAYING: &str = "replaying";
 /// What a run that loses a unit to a concurrent write is refused with.
@@ -157,6 +162,40 @@ pub(super) fn units(rows: &[Row], capacity: usize) -> Vec<Range<usize>> {
     }
     units.push(start..rows.len());
     units
+}
+
+/// Refuse, before anything is written, a replay with a row that stages more operations than one
+/// unit holds beside the marker: its unit would pass the forms maximum after the units before it
+/// had committed.
+pub(super) fn refuse_oversized_rows(
+    rows: &[Row],
+    limits: ReplayLimits,
+) -> Result<(), RuntimeError> {
+    let capacity = limits.unit_capacity();
+    let Some((index, row)) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.writes.staged() > capacity)
+    else {
+        return Ok(());
+    };
+    let what = match row.ids.first().map(|(_, kind)| kind) {
+        Some(RowKind::Node(entity_type)) => format!("a {entity_type} node"),
+        Some(RowKind::Edge) => "an edge".to_owned(),
+        Some(RowKind::Note) | None => "a log entry".to_owned(),
+    };
+    let operations = row.writes.staged();
+    Err(KhiveError::invalid_input(format!(
+        "{ROW_TOO_LARGE}: row {} of the replay, {what}, stages {operations} operations, more than the {capacity} one unit holds beside the replay's marker; nothing was written",
+        index + 1
+    ))
+    .with_details(Details::new_owned([
+        ("reason", ROW_TOO_LARGE.to_owned()),
+        ("row", (index + 1).to_string()),
+        ("operations", operations.to_string()),
+        ("capacity", capacity.to_string()),
+    ]))
+    .into())
 }
 
 /// The marker of a replay in progress in the namespace (Decision 3).
@@ -387,20 +426,37 @@ async fn check_rows(
 }
 
 /// A unit this run lost to another run of the same replay ends this run: the other run wrote
-/// that unit, and this one writes nothing more (acceptance arm 8).
-fn lost_unit(error: RuntimeError, unit: usize) -> RuntimeError {
+/// that unit, and this one writes nothing more (acceptance arm 8). A row the unit lost on is
+/// named by its entity id only where the caller may see an entity key's holder.
+fn lost_unit(ctx: &Ctx<'_>, error: RuntimeError, unit: usize) -> RuntimeError {
     match lost_on(&error) {
-        Some(lost) => KhiveError::conflict(format!(
-            "{CONTENDED}: a concurrent write changed {lost} before this run wrote unit {}, so this run wrote nothing more; a forms.replay of the same document resumes the replay",
-            unit + 1
-        ))
-        .with_details(Details::new_owned([
-            ("reason", CONTENDED.to_owned()),
-            ("lost_on", lost),
-        ]))
-        .into(),
+        Some(lost) => {
+            let lost = match lost.strip_prefix("entity ") {
+                Some(_)
+                    if !ctx
+                        .registry
+                        .allows_entity_key_disclosure(ctx.token, "concept") =>
+                {
+                    "an entity the write updates".to_owned()
+                }
+                _ => lost,
+            };
+            contended_unit(lost, unit)
+        }
         None => error,
     }
+}
+
+fn contended_unit(lost: String, unit: usize) -> RuntimeError {
+    KhiveError::conflict(format!(
+        "{CONTENDED}: a concurrent write changed {lost} before this run wrote unit {}, so this run wrote nothing more; a forms.replay of the same document resumes the replay",
+        unit + 1
+    ))
+    .with_details(Details::new_owned([
+        ("reason", CONTENDED.to_owned()),
+        ("lost_on", lost),
+    ]))
+    .into()
 }
 
 /// The marker as this run expects to find it before writing unit `unit`, read again so the
@@ -413,6 +469,7 @@ async fn current_marker(
 ) -> Result<Entity, RuntimeError> {
     let lost = |what: String| {
         lost_unit(
+            ctx,
             crate::store::lost_error(&what, "the replay's marker moved"),
             unit,
         )
@@ -455,6 +512,7 @@ pub(super) async fn resume(
                 refused
             }
             _ => lost_unit(
+                ctx,
                 crate::store::lost_error(
                     "the replay's marker",
                     "another run of this replay wrote a unit after this run read the marker",
@@ -502,10 +560,11 @@ pub(super) async fn write_units(
                 property_map(marker_properties(digest, total, 1))?,
             );
             writes.add_key(replay, marker_key(digest));
+            writes.add_key(replay, REPLAY_KEY.to_owned());
         } else {
             let current = current_marker(ctx, replay, digest, written).await?;
             if written + 1 == total {
-                writes.delete_entity(&current, vec![marker_key(digest)])?;
+                writes.delete_entity(&current, vec![marker_key(digest), REPLAY_KEY.to_owned()])?;
             } else {
                 writes.update_entity(
                     &current,
@@ -519,7 +578,7 @@ pub(super) async fn write_units(
         let committed = writes
             .commit(ctx.runtime, ctx.registry, ctx.token)
             .await
-            .map_err(|error| lost_unit(error, written))?;
+            .map_err(|error| lost_unit(ctx, error, written))?;
         if let Some(warning) = committed.index_warning {
             if seen.insert(warning.clone()) {
                 warnings.push(warning);

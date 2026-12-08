@@ -2803,6 +2803,7 @@ async fn replay_units_from(
                     "warnings": committed.index_warning.into_iter().collect::<Vec<_>>(),
                 }));
             }
+            replay_units::refuse_oversized_rows(&staged.rows, limits)?;
             let replay = Uuid::new_v4();
             let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
             replay_units::write_units(ctx, staged, &digest, replay, 0, limits).await
