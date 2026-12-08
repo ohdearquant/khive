@@ -4363,3 +4363,65 @@ left out included; this amendment leaves that open.
 - Reordering the type's `facts`, its steps, a step's `after` or `supplies`, or a variant's steps
   keeps every digest. Swapping two rules on one step changes that step's slot part; swapping two
   rules on different steps changes no part.
+
+## Amendment 22 (2026-12-07): `define` reads the forms nodes of one check in one read
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+`define` checks each field a requirement or product names (A2.2), each place of a source order
+(A2.6) and each document type a step type names (A8.1a) through `forms.neighbourhood`, one call per
+name. Each call loads the whole forms graph of the namespace, so a `define` costs the number of names
+it checks times the size of the namespace. Measured in process, with no embedding model, on a store
+holding 100 forms of 74 lines each over 188 fields: a `define` whose steps produce 60 fields took
+30.8 seconds, past the 30-second default request deadline (`KHIVE_REQUEST_READ_TIMEOUT_SECS`), and
+one producing 10 took 3.7 seconds; with 40 forms loaded, 8.0 and 1.4 seconds. Every name one check
+reads is read against the same forms graph, so the graph is loaded once per check.
+
+### A22.1 `forms.neighbourhood` answers a list of nodes
+
+`forms.neighbourhood` takes `nodes`, a list of 1 to 1,000 node names, each in any form `node`
+takes, in place of `node`. A call that gives both, or neither, or an empty list or a longer one, is
+refused as invalid input. With `nodes` it loads the forms graph once and answers
+`{"depth", "replies"}`. `replies` has one entry per name, in the order given, and a name given twice
+is answered at each place. An entry is `{"node", "reply"}`: the name as given, and the reply a call
+with that name as `node` gives. Where that call would be refused for its name (no node by that name,
+a malformed name), the entry is `{"node", "refused"}` with that refusal's message instead. Any other
+failure (a `depth` out of range, a namespace the caller may not read, a storage error) refuses the
+whole call as the one-name call is refused. The one-name form, `node`, is unchanged.
+
+### A22.2 What `define` reads
+
+In A2.2's last sentence, "one read per distinct field the document names" is replaced: `define`
+reads the distinct fields the document names in one `forms.neighbourhood` call with `nodes`, as the
+caller, and reads each field's value type from the `field` part of its entry's reply. A2.6's places
+and A8.1a's document types are each read the same way, as `document_type:<id>`, one call for the
+places of the source order and one for the document types the step types name. A check that names
+more than 1,000 distinct nodes reads them in calls of 1,000. Each check reads its entries in the
+order it read the one-name replies and decides each entry as it decided that reply, so its codes
+(`unknown_field`, `value_type_mismatch`, `unknown_place`, `unknown_document_type`), its messages,
+and which refusal a document with several faults receives do not change; a refused entry gives the
+message the one-name call gave. A check that names no node makes no call. `define` then loads the
+forms graph at most three times for these checks when each names at most 1,000 nodes, beside its one
+`forms.terms` read (A1.1). What `define` accepts, refuses and publishes does not change.
+
+The working graph write after publication (A2.10) reads the id of each field an edge of one target's
+graph points to through `forms.neighbourhood` as well, one call per field. It now collects the
+fields of the links it plans for one target and reads them in one call with `nodes`; a target that
+plans no link to a field makes no call, and an entry that is refused or is not a field gives the
+same outcome for that target as the one-name read gave.
+
+`operation.frontier` and `operation.resolve` keep their one-name reads; this amendment does not
+measure or change them.
+
+### A22.3 Tests
+
+- `forms.neighbourhood` with `nodes` gives, for each name, the reply or the refusal message a call
+  with that name as `node` gives, in the order given, a repeated name at each place; `node` and
+  `nodes` together, neither, an empty list and a list of 1,001 names are refused, and a `depth` out
+  of range refuses the whole call.
+- `define` with 60 produced fields beside 100 loaded forms of 74 lines each publishes in under a
+  third of the default request deadline, where it took past the deadline before.
+- The existing `define` refusals for an unknown field, a non-canonical field name, a node that is not
+  a field, a value type mismatch, an unknown place, a place naming a form revision and an unknown
+  document type keep their codes and messages; a document with two of these faults is refused with
+  the same one as before.
