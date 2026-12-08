@@ -124,7 +124,7 @@ async fn a_blank_field_name_beside_valid_ones_is_refused_as_its_own_read_refuses
         };
         let expected = format!(
             "field \"{blank}\" is not a field of this namespace (forms.neighbourhood: {said}); \
-             load it with forms.load"
+             a field is declared in one of two ways"
         );
         let produced = [FIELDS[0], blank, FIELDS[1]];
         let refused = call(

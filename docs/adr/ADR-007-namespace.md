@@ -18,16 +18,17 @@ Rule 8 constraints 1 and 4 name it beside `restore`'s ownership comparison. No r
 rule to the memory row a `supersedes` write names; Rule 9's qualifications and Rule 8 constraint 1 name it under the same
 comparison. The id still resolves unscoped, and a target that is not a memory row keeps Rule 9 as written. No read
 gains a check.
-**Proposed qualification**, not in force until accepted: 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
+**Qualified**: 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
 lets a verb declare that it reads the caller's default read set while it writes the named namespace; every verb
-that does not declare keeps Rule 3 as written.
+that does not declare keeps Rule 3 as written (proposed 2026-12-04; accepted 2026-12-04, #7567).
 **Qualified**: 2026-12-06, [namespace bindings at the enrollment gate](#qualification-namespace-bindings-at-the-enrollment-gate)
 lets an operator name, per namespace, the actors that may read it and the actors that may write it. A namespace
 with no binding keeps every rule as written, and by-ID resolution keeps Rule 9 as written (proposed 2026-12-04;
 accepted 2026-12-06, #7527).
-**Proposed qualification**, not in force until accepted: 2026-12-07, [a read set chosen per request by a verified host](#qualification-a-read-set-chosen-per-request-by-a-verified-host)
+**Qualified**: 2026-12-07, [a read set chosen per request by a verified host](#qualification-a-read-set-chosen-per-request-by-a-verified-host)
 lets an embedding host that holds a `VerbRegistry` dispatch one call as a verified actor with a read set it names
-for that call. A call made through any other entry keeps every rule as written.
+for that call. A call made through any other entry keeps every rule as written (proposed 2026-12-07; accepted
+2026-12-07, #7567).
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -203,7 +204,7 @@ list.
 
 ### Qualification: a verb that writes the named namespace and reads the caller's default read set
 
-**Status**: proposed, dated 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
+**Status**: accepted 2026-12-04 (#7567), proposed 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
 changes nothing for any other verb.
 
 **Context.** Under Rule 3, a call that names `namespace=X` reads and writes exactly `[X]`. A verb
@@ -346,8 +347,9 @@ convention between those records and every other enrolled actor.
    write = ["actor-a", "actor-a:console"]
    ```
 
-   Each row names one namespace exactly, with no pattern, and two lists of exact actor ids. `read`
-   and `write` are separate: an actor in `write` alone may write the namespace and may not read it.
+   Each row names one namespace exactly, with no pattern, and two lists of exact actor ids. Every
+   actor in `write` is also in `read`, since a write of a namespace reads it (point 2): startup fails
+   for a row whose `write` lists an actor its `read` leaves out, naming the namespace and the actor.
    The table stays closed: an unknown key fails startup. Startup also fails for a row naming
    `local`, for two rows naming one namespace, for bindings with no mode, and for a mode with no
    bindings. The unattributed caller never matches a binding, whatever `grant_unattributed` says,
@@ -370,8 +372,9 @@ convention between those records and every other enrolled actor.
    - `read_set`: the namespaces the call's token will read, computed before the check by the same
      code that mints them: the named namespace alone (Rule 3); for a declared verb, the named
      namespace and the default read set (the qualification above); with no namespace named, `local`,
-     the actor's own id and `visible_namespaces` (Rule 3b); for a nested dispatch, the outer token's
-     set.
+     the actor's own id and `visible_namespaces` (Rule 3b). A nested dispatch computes its own
+     `read_set` the same way, from the identity it is dispatched with, and is checked against it
+     (point 4).
    - `declared_default_read`: whether the verb is declared under the qualification above, read
      from `context.declared_default_read`.
 
@@ -480,18 +483,18 @@ convention between those records and every other enrolled actor.
   `memory.remember` with no namespace named is refused naming `N` and write, for an episodic and a
   semantic memory alike. Control: the unattributed caller's `memory.remember`, admitted by
   `grant_unattributed`, writes `local` and passes.
-- (vi) Write without read. An actor in `write` and not in `read` writes `N` and is refused a read
-  of `N`.
+- (vi) Write outside read. A row whose `write` lists an actor its `read` leaves out fails startup,
+  naming the namespace and the actor. Control: the same row with that actor in both lists starts.
 - (vii) Nested dispatch. A declared verb called with `namespace=X` by an actor outside `N`'s `read`
-  list, with `N` in its default set, is refused, and so is the nested dispatch it makes; the
-  nested request's `read_set` equals the outer token's set. Control: the same calls by an actor in
-  the list pass.
+  list, with `N` in its default set, is refused and nests nothing. Under `observe` the same call
+  runs and the dispatch it nests is a gate request of its own. Control: the same calls by an actor
+  in the list pass under `enforce`, the outer call and the nested one each checked once.
 - (viii) Programmatic mint. `authorize_with_visibility` with `N` as an extra visible namespace, for
   an actor outside the list, refuses naming `N`. Control: an actor in the list mints the token.
 - (ix) By ID. An actor outside the list calls `get` with the id of a record in `N` and receives the
   record. This arm pins point 5; it is not a refusal.
 - (x) No bindings. With no `namespace_bindings`, the fingerprint equals today's and every request of
-  arms (i) to (viii) is admitted for every actor.
+  arms (i) to (v), (vii) and (viii) is admitted for every actor.
 - (xi) Configuration. Startup fails for a row naming `local`, a duplicate row, an unknown key,
   bindings without a mode, and a mode without bindings. The unattributed caller is refused a read
   and a write of `N` when `grant_unattributed` admits it.
@@ -542,7 +545,7 @@ that no `[gate]` key names a namespace changes with the code that implements thi
 
 ### Qualification: a read set chosen per request by a verified host
 
-**Status**: proposed 2026-12-07. It adds one public dispatch entry and two types to `khive-runtime`,
+**Status**: accepted 2026-12-07 (#7567), proposed 2026-12-07. It adds one public dispatch entry and two types to `khive-runtime`,
 carries the scope on `NamespaceToken` and `RequestIdentity`, and changes how dispatch treats a
 visible namespace it cannot parse.
 

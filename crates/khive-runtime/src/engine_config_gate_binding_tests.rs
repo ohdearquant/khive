@@ -1,7 +1,7 @@
 // `[[gate.namespace_bindings]]` and `namespace_binding_mode` (ADR-007), included
 // into the engine_config tests module.
 
-const BOUND_ROW: &str = "[[gate.namespace_bindings]]\nnamespace = 'private-a'\nread = ['reader']\nwrite = ['writer']\n";
+const BOUND_ROW: &str = "[[gate.namespace_bindings]]\nnamespace = 'private-a'\nread = ['reader', 'writer']\nwrite = ['writer']\n";
 
 fn gate_with(body: &str) -> String {
     format!("[gate]\ngranted_actors = ['reader', 'writer', 'stranger']\n{body}")
@@ -192,7 +192,7 @@ fn no_binding_rows_keep_the_gate_fingerprint_and_rows_change_it() {
     assert_ne!(gate_fingerprint(&bound), gate_fingerprint(&plain));
     let rebound = load(&format!(
         "namespace_binding_mode = 'observe'\n{}",
-        BOUND_ROW.replace("read = ['reader']", "read = ['stranger']")
+        BOUND_ROW.replace("read = ['reader', 'writer']", "read = ['stranger', 'writer']")
     ));
     assert_ne!(gate_fingerprint(&rebound), gate_fingerprint(&bound));
 }
