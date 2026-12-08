@@ -479,3 +479,141 @@ no behavior and no response.
 **Acceptance cases, held with this proposal.** Include a scoped rule-only field with no printed item, successful keyed evidence, an unrelated field refusal, ambiguous-form refusal and a stating-line refusal.
 
 This clause returns for a decision with the real form that needs it. A2.4's accepted subject scope does not change answer placement or authorize this exception.
+
+## Amendment 3 (2026-12-08): a replay too large for one write
+
+Status: Proposed 2026-12-08. Refs #7558.
+
+### Context
+
+`forms.replay` writes a whole export as one atomic unit, and A2.7 says a failed replay leaves no
+partial nodes, keys or edges. ADR-099 Amendment 9 caps one forms write at 16,000 operations, about
+1.9 s of writer hold. Replay stages one operation per node, per key claim, per edge, per log note
+and per note link, so an export past that size cannot be replayed at all, however it is retried.
+
+Replay also refuses a namespace that already holds a field (`replay_namespace_holds_fields`). If a
+replay were split into several writes and stopped after the first, that refusal would block the
+only way to finish it.
+
+A resumed replay has to find what an earlier write of it stored. Content keys cannot do that for
+every kind the export carries. Every node of an export lists a content key, and replay checks it
+against `node_content_key` (`crates/khive-pack-forms/src/store.rs:295-337`) for the ten forms types:
+issuer, form, section, item, field, field value, rule, subject, term and document type. Two kinds
+are not found by key once stored:
+
+- a field value's key is made from the name of the field that contains it
+  (`store.rs:313-317`), which `Graph::key` reads through the field's `contains` edge
+  (`store.rs:810-818`). Edges are planned after nodes, so a unit boundary can store a value
+  before its edge, and until then the value has no key;
+- a log entry is a note written by `Writes::create_note` with an id drawn at random and no key
+  (`store.rs:1162-1182`). Edges, too, get random ids (`Writes::link`, `store.rs:1184-1186`) and
+  no key.
+
+So a resumed replay finds its rows by id, and the ids of a replay of more than one unit are derived,
+not drawn.
+
+### Decision
+
+1. **Units.** Before any write, replay validates the whole document exactly as today (format
+   version, necessity, premises, origin, content keys, shared wordings, clashes, fields only into a
+   namespace that holds none). It then plans the document into units from the document alone: its
+   nodes in the order the document lists them, then its edges in that order, then its log entries,
+   cut into consecutive units of at most the forms maximum less the operations the marker below
+   takes. A node's key claims go in its node's unit, and a log entry's `annotates` links go in its
+   entry's unit. The same document always gives the same units. A document that fits in one unit
+   is replayed as one write, as today, with random ids and no marker.
+2. **The digest.** The digest of a document is the lowercase hexadecimal SHA-256 of
+   `khive_types::canonical_json_bytes` of the document value (`crates/khive-types/src/canonical_json.rs:25`):
+   object members sorted recursively by key, array order kept, no insignificant whitespace, string
+   escapes and number form as `serde_json` writes them. Two runs given the same document value get
+   the same bytes.
+3. **The marker.** A replay of more than one unit writes, in the same transaction as its first
+   unit, one marker entity in the namespace, of the forms type `forms_replay`, with an id drawn at
+   random (the replay id), holding the digest, the number of units, the number written and a state
+   (`replaying`), and claiming the key `forms/replay/<digest>`. Every later unit raises the count in
+   the same transaction as its writes, guarded by the marker's revision, so two runs of one replay
+   cannot both write a unit. The last unit deletes the marker in its transaction. A namespace holds
+   a replay in progress exactly while it holds a marker.
+4. **Ids.** In a replay of more than one unit, every row the replay writes gets the id made of the
+   first 16 bytes of SHA-256 over the ASCII string `khive-forms-replay-v1`, a zero byte, the 16 bytes
+   of the replay id, and then: for a node, `node:` and its content key as the document lists it; for
+   an edge, `edge:` and its index in the document's edge list; for a log entry, `log:` and its index
+   in the log; for a log entry's link, `log-link:`, the entry's index, `:` and the link's index. The
+   version bits are set to 8 and the variant bits to RFC 9562's. Every reference inside the document
+   (an edge's ends, a `means`, a premise target, a log link) names the id of the node it points to,
+   made the same way, so a later unit names a node an earlier unit wrote without reading it.
+5. **What a reader sees between units.** While a marker is present, every forms verb on the
+   namespace except `forms.replay` refuses with `forms_replay_in_progress`, naming the digest, the
+   state and how many of how many units are written, and writes nothing. That covers the read verbs
+   (`forms.neighbourhood`, `forms.lint`, `forms.export`, `forms.terms`, `forms.subjects`,
+   `forms.check`, `forms.resolve`), every write verb, and the operation pack's reads of forms,
+   which go through those verbs. A reader therefore never answers from a half-written namespace
+   through the forms pack. The kg pack's own verbs still read the rows written so far; they carry
+   no forms meaning.
+6. **A second run.** `forms.replay` of a document whose digest equals the marker's, with the marker
+   in state `replaying`, resumes it: it validates the whole document again, reads the replay id
+   from the marker, makes the ids of Decision 4, and refuses with `forms_replay_diverged`, writing
+   nothing, if a row of a written unit is missing, has another type, or a row of an unwritten unit
+   is already present. Otherwise it writes the remaining units in order, each with its marker
+   update. It writes no unit twice: a unit and its count commit together, so the count says exactly
+   which units are in the store. The holds-fields refusal counts only fields outside the written
+   units. A replay of another document into a namespace with a marker refuses with
+   `forms_replay_in_progress` and writes nothing.
+7. **A way out.** `forms.replay` of the same document with `abandon: true` removes the replay: it
+   sets the marker's state to `abandoning` in its first write, then deletes the rows of the written
+   units (nodes, key claims, edges, log entries and their links) in units of the same size, last
+   written first, lowering the count on the marker in each, and deletes the marker in the last one.
+   It refuses a document whose digest is not the marker's, and it needs no `forms_replay_diverged`
+   check: it deletes those of the derived ids that are present. A stopped abandon is finished by
+   the same call; a resume without `abandon` refuses while the state is `abandoning`. If the
+   document is lost, the marker and the rows written so far are removed through the kg pack by hand
+   (the marker's properties name the digest and the counts); the refusal is not permanent.
+
+### Alternatives considered
+
+- _One transaction with a larger maximum._ Rejected: the writer hold grows with the export, and an
+  export past any fixed maximum still cannot be replayed.
+- _Units with no marker, and replay skipping what is already present._ Rejected: a reader cannot
+  tell a half-done replay from a populated namespace, and the holds-fields refusal cannot either.
+- _Units by form._ Rejected: fields, values, subjects and document types are shared between forms,
+  and one form can itself pass the maximum.
+- _Find earlier units by content key._ Rejected: field values, edges and log entries have no key a
+  resumed run can read (Context).
+- _Ids derived from the digest alone._ Rejected: an abandoned replay leaves deleted rows, and a
+  second replay of the same document would reuse their ids. The replay id makes each replay's ids
+  its own.
+
+### Consequences
+
+- A2.7's sentence that a failed replay leaves no partial nodes holds per unit: a failed unit
+  writes nothing, and the units before it stay, marked as a replay in progress, until the replay
+  finishes or is abandoned.
+- `forms_replay` is a forms type no export lists and no other verb writes.
+- A replay of one unit is unchanged, ids included.
+
+Acceptance:
+
+1. A document of three units replays in three writes; after it, the namespace holds no marker and
+   exports equal to the document.
+2. The same document with the run stopped after unit one: the marker reads one of three; every
+   forms read verb refuses `forms_replay_in_progress`; a load refuses and writes nothing; a replay
+   of another document refuses; an operation verb that reads forms refuses and names the replay. A
+   second run of the same document writes units two and three and no row twice, and the export
+   equals the document.
+3. Resume across a unit boundary, one arm per kind: for each of the ten node types, for an edge and
+   for a log entry with its link, a document whose boundary falls just after a row of that kind
+   and before a row that references it; stopped after the first unit, the second run finishes and
+   the export equals the document. The field value arm puts the value and its `contains` edge in
+   different units.
+4. Stopped after unit one, then one node of unit one deleted through the kg pack: the second run
+   refuses `forms_replay_diverged` and writes nothing.
+5. Abandon: stopped after unit one, `abandon: true` with the same document; the namespace then
+   exports as it did before the replay, holds no marker, and a load succeeds. An abandon stopped
+   halfway is finished by the same call, and a resume without `abandon` refuses in between.
+6. Digest: the same document with its object members in another order gets the same digest and
+   resumes the same replay.
+7. Control: a document of one unit writes no marker and replays as today, including the
+   holds-fields refusal on a namespace that holds a field.
+8. Two runs of the same document at once: no unit is written twice, and each run either finishes
+   the replay or ends refused as a lost write, with the namespace equal to the document after the
+   one that finishes.
