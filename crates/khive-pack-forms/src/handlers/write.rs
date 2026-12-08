@@ -32,7 +32,7 @@ use crate::store::{
     form_revision_entity_key, invalid, is_general, is_system, issuer_entity_key, known_as_of,
     known_as_pairs, known_as_value, label, lost_error, lost_on, node_content_key, pending_premise,
     pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
-    staged_property_text, strings, type_of, wording_key, wordings, Graph, Writes,
+    staged_property_text, strings, type_of, wording_key, wordings, DocumentReads, Graph, Writes,
     FORM_KEY_SEPARATOR, GRAPH_RELATIONS, WORDING_KEY_PREFIX,
 };
 use crate::text::normalize;
@@ -71,14 +71,30 @@ const WRITE_ATTEMPTS: usize = 3;
 /// refused. An attempt that a concurrent write beat wrote nothing, so the
 /// next one sees that write as a later call would. After `WRITE_ATTEMPTS`
 /// such attempts the write is refused as `forms_write_contended`.
-async fn attempts<F, Fut>(ctx: &Ctx<'_>, mut attempt: F) -> Result<Value, RuntimeError>
+async fn attempts<F, Fut>(ctx: &Ctx<'_>, attempt: F) -> Result<Value, RuntimeError>
+where
+    F: FnMut(Graph) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, RuntimeError>>,
+{
+    attempts_reading(ctx, None, attempt).await
+}
+
+/// [`attempts`], each attempt reading what `reads` names in place of the whole namespace.
+async fn attempts_reading<F, Fut>(
+    ctx: &Ctx<'_>,
+    reads: Option<&DocumentReads>,
+    mut attempt: F,
+) -> Result<Value, RuntimeError>
 where
     F: FnMut(Graph) -> Fut,
     Fut: std::future::Future<Output = Result<Value, RuntimeError>>,
 {
     let mut last = String::new();
     for _ in 0..WRITE_ATTEMPTS {
-        let graph = Graph::load_written(ctx.runtime, ctx.token).await?;
+        let graph = match reads {
+            Some(reads) => Graph::load_for_document(ctx.runtime, ctx.token, reads).await?,
+            None => Graph::load_written(ctx.runtime, ctx.token).await?,
+        };
         let result = attempt(graph).await;
         match result.as_ref().err().and_then(lost_on) {
             Some(what) => last = what,
@@ -1092,13 +1108,40 @@ fn loaded_revision(form: &Entity, key: &str, source_sha256: &str) -> Result<Valu
 
 /// forms.load: one form revision from one document, all or nothing.
 pub(crate) async fn load(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    attempts(ctx, |graph| load_from(ctx, params.clone(), graph)).await
+    let reads = document_reads(&params);
+    attempts_reading(ctx, Some(&reads), |graph| {
+        load_from(ctx, params.clone(), graph)
+    })
+    .await
 }
 
-/// forms.load against `graph`, the namespace as read before the write. A
+/// What forms.load reads for `params`: every text of its document, and the document types
+/// the document names, its own and each one a line requires. A document the load goes on to
+/// refuse is read the same way.
+fn document_reads(params: &Value) -> DocumentReads {
+    let Some(document) = params.get("document") else {
+        return DocumentReads::new(&Value::Null, Vec::new());
+    };
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+    let own = text(document.get("document_type").and_then(|t| t.get("id")))
+        .or_else(|| text(document.get("form_id")));
+    let required = document
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| text(item.get("document_type")));
+    let mut document_types: Vec<String> = own.into_iter().chain(required).collect();
+    document_types.sort();
+    document_types.dedup();
+    DocumentReads::new(document, document_types)
+}
+
+/// forms.load against `graph`, what the load reads of the namespace before the write. A
 /// concurrent load may commit after that read; the revision claim then
 /// decides which load wrote.
 async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
+    let reads = document_reads(&params);
     let args = params::args(params)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     let form_id = params::text(doc, "form_id")?;
@@ -2031,7 +2074,7 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     {
         Ok(committed) => committed,
         Err(failure) if failure.tracked_key_held => {
-            let latest = Graph::load_written(ctx.runtime, ctx.token).await?;
+            let latest = Graph::load_for_document(ctx.runtime, ctx.token, &reads).await?;
             if let Some(winner) = latest.form_by_key(&key).filter(|form| {
                 prop_text(form, "form_id").as_deref() == Some(form_id.as_str())
                     && prop_text(form, "revision").as_deref() == Some(revision.as_str())

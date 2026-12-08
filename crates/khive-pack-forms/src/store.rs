@@ -1,7 +1,7 @@
 //! Store access for the forms verbs: a snapshot of the forms graph for reads,
 //! and one transaction for every write.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use khive_changeset::{
@@ -9,10 +9,11 @@ use khive_changeset::{
     LinkOp, NoteCreateFields, Op, UpdateOp, UpdatePatch, UpdatePreimage,
 };
 use khive_runtime::{
-    AtomicOpFailure, AtomicRunOutcome, KhiveRuntime, NamespaceToken, RuntimeError, VerbRegistry,
-    ENTITY_KEY_ADD_HELD_LABEL,
+    AtomicOpFailure, AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError,
+    VerbRegistry, ENTITY_KEY_ADD_HELD_LABEL,
 };
-use khive_storage::Entity;
+use khive_storage::types::SqlValue;
+use khive_storage::{Edge, Entity, EntityFilter};
 use khive_types::{
     Details, EdgeRelation, EntityKind, Id128, KhiveError, Namespace, PropertyValue, Timestamp,
 };
@@ -335,6 +336,93 @@ pub(crate) fn node_content_key<'a>(
     })
 }
 
+/// What one `forms.load` names, for [`Graph::load_for_document`].
+pub(crate) struct DocumentReads {
+    /// Every text the document holds, folded.
+    wordings: HashSet<String>,
+    /// Every text the document holds that is an id.
+    ids: HashSet<Uuid>,
+    /// The ids of the document types the document names.
+    document_types: Vec<String>,
+}
+
+impl DocumentReads {
+    /// The reads of `document`: every text it holds, at any depth, and `document_types`.
+    pub(crate) fn new(document: &Value, document_types: Vec<String>) -> Self {
+        let mut reads = Self {
+            wordings: HashSet::new(),
+            ids: HashSet::new(),
+            document_types,
+        };
+        let mut pending = vec![document];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::String(text) => {
+                    if let Ok(id) = Uuid::parse_str(text) {
+                        reads.ids.insert(id);
+                    }
+                    reads.wordings.insert(normalize(text));
+                }
+                Value::Array(values) => pending.extend(values),
+                Value::Object(map) => pending.extend(map.values()),
+                _ => {}
+            }
+        }
+        reads
+    }
+
+    /// Whether the document names `field`, by its id or by a wording it answers to. Every
+    /// field the load looks a wording up for is one of these, since each wording it looks up
+    /// is a text of the document.
+    fn names(&self, field: &Entity) -> bool {
+        self.ids.contains(&field.id)
+            || wordings(field)
+                .iter()
+                .any(|wording| self.wordings.contains(wording))
+    }
+}
+
+/// The concept entities of one forms type.
+fn typed(entity_type: &str) -> EntityFilter {
+    EntityFilter {
+        kinds: vec!["concept".to_owned()],
+        entity_types: vec![entity_type.to_owned()],
+        legacy_entity_type_fallback: true,
+        ..Default::default()
+    }
+}
+
+/// Read every entity `filter` matches into `nodes`, keeping the live ones of `entity_type`
+/// in the token's write namespace, as [`Graph::load_written`] keeps them.
+async fn read_written(
+    runtime: &KhiveRuntime,
+    token: &NamespaceToken,
+    filter: EntityFilter,
+    entity_type: &str,
+    nodes: &mut HashMap<Uuid, Entity>,
+) -> Result<(), RuntimeError> {
+    let written = token.namespace().as_str();
+    let mut after = None;
+    loop {
+        let (page, next) = runtime
+            .list_entities_after_filtered(token, filter.clone(), after, ENTITY_PAGE)
+            .await?;
+        for entity in page {
+            if entity.namespace == written
+                && entity.deleted_at.is_none()
+                && entity.merged_into.is_none()
+                && entity.entity_type.as_deref() == Some(entity_type)
+            {
+                nodes.insert(entity.id, entity);
+            }
+        }
+        if next.is_none() {
+            return Ok(());
+        }
+        after = next;
+    }
+}
+
 /// Every live forms node of a namespace and the forms edges between them.
 pub(crate) struct Graph {
     nodes: HashMap<Uuid, Entity>,
@@ -440,6 +528,106 @@ impl Graph {
             .map(|edge| (edge.source_id, edge.relation, edge.target_id))
             .collect();
         Ok((Self::from_parts(nodes, edges), received))
+    }
+
+    /// The part of the write namespace's forms graph one `forms.load` decides on, in place of
+    /// [`Self::load_written`]. Every field, so the fields a wording may mean are every live
+    /// field that answers to it; every form, so each form waiting on a relation to the one
+    /// loaded is found; every term and issuer, which a document's own are resolved against; and
+    /// the document types the document names, each read by its id. Edges are read only for
+    /// the fields the document names: the values each holds and how those compete, the fields
+    /// it contains, and the fields that contain it, up its chain of narrows. No section, item,
+    /// rule or subject is read, nor any edge of a form.
+    pub(crate) async fn load_for_document(
+        runtime: &KhiveRuntime,
+        token: &NamespaceToken,
+        reads: &DocumentReads,
+    ) -> Result<Self, RuntimeError> {
+        GRAPH_LOADS.fetch_add(1, Ordering::Relaxed);
+        let mut nodes = HashMap::new();
+        for entity_type in [FIELD, FORM, FORM_TERM, FORM_ISSUER] {
+            read_written(runtime, token, typed(entity_type), entity_type, &mut nodes).await?;
+        }
+        for document_type_id in &reads.document_types {
+            let filter = typed(DOCUMENT_TYPE).property_eq(
+                "$.document_type_id",
+                SqlValue::Text(document_type_id.clone()),
+            );
+            read_written(runtime, token, filter, DOCUMENT_TYPE, &mut nodes).await?;
+        }
+
+        let named: Vec<Uuid> = nodes
+            .values()
+            .filter(|entity| type_of(entity) == FIELD && reads.names(entity))
+            .map(|entity| entity.id)
+            .collect();
+        let mut rows = runtime
+            .list_edges_from_sources(token, &named, &[EdgeRelation::Contains])
+            .await?;
+        let values: Vec<Uuid> = rows
+            .iter()
+            .map(|edge| edge.target_id)
+            .filter(|target| !nodes.contains_key(target))
+            .collect();
+        for chunk in values.chunks(KhiveRuntime::EDGE_SOURCE_CHUNK) {
+            let filter = EntityFilter {
+                ids: chunk.to_vec(),
+                ..typed(FIELD_VALUE)
+            };
+            read_written(runtime, token, filter, FIELD_VALUE, &mut nodes).await?;
+        }
+        rows.extend(
+            runtime
+                .list_edges_from_sources(token, &values, &[EdgeRelation::CompetesWith])
+                .await?,
+        );
+        // A field's broader field is an ordinary field that contains it, so the walk up a
+        // chain of narrows reads each ordinary container in turn.
+        let mut walked: HashSet<Uuid> = named.iter().copied().collect();
+        let mut pending = named;
+        while let Some(field) = pending.pop() {
+            let mut offset = 0;
+            loop {
+                let page = runtime
+                    .list_edges(
+                        token,
+                        EdgeListFilter {
+                            target_id: Some(field),
+                            relations: vec![EdgeRelation::Contains],
+                            ..Default::default()
+                        },
+                        KhiveRuntime::EDGE_LIST_MAX_LIMIT,
+                        offset,
+                    )
+                    .await?;
+                let full = page.len() == KhiveRuntime::EDGE_LIST_MAX_LIMIT as usize;
+                for edge in &page {
+                    let ordinary = nodes
+                        .get(&edge.source_id)
+                        .is_some_and(|f| type_of(f) == FIELD && !is_general(f));
+                    if edge.deleted_at.is_none() && ordinary && walked.insert(edge.source_id) {
+                        pending.push(edge.source_id);
+                    }
+                }
+                rows.extend(page);
+                if !full {
+                    break;
+                }
+                offset += KhiveRuntime::EDGE_LIST_MAX_LIMIT;
+            }
+        }
+
+        let mut seen = HashSet::new();
+        rows.retain(|edge: &Edge| edge.deleted_at.is_none() && seen.insert(Uuid::from(edge.id)));
+        rows.sort_by_key(|edge| (edge.created_at, Uuid::from(edge.id)));
+        let edges = rows
+            .into_iter()
+            .filter(|edge| {
+                nodes.contains_key(&edge.source_id) && nodes.contains_key(&edge.target_id)
+            })
+            .map(|edge| (edge.source_id, edge.relation, edge.target_id))
+            .collect();
+        Ok(Self::from_parts(nodes, edges))
     }
 
     pub(crate) fn get(&self, id: Uuid) -> Option<&Entity> {
