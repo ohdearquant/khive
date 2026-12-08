@@ -156,3 +156,49 @@ fn every_known_provider_format_refuses_beside_a_separator() {
         }
     }
 }
+
+/// Lowercase hex digits, built at run time so no credential-shaped literal sits in the source.
+fn hex(len: usize, offset: usize) -> String {
+    let digits = b"0123456789abcdef";
+    (0..len)
+        .map(|i| char::from(digits[(i * 7 + offset) % digits.len()]))
+        .collect()
+}
+
+#[test]
+fn a_form_reference_at_a_commit_id_is_admitted_beside_a_key_label() {
+    let commit = hex(40, 3);
+    for reference in [
+        format!("form:PERMIT-7@{commit}"),
+        format!("form:PERMIT-7@{commit}/item:12:applicant name"),
+        format!("form:PERMIT-7@{commit}/section:cover page"),
+    ] {
+        assert!(is_form_reference_at_commit(&reference), "{reference}");
+        for content in [
+            format!("{{\"form_key\":\"{reference}\"}}"),
+            format!("{{\"key\":\"{reference}\"}}"),
+            format!("form_key={reference}"),
+        ] {
+            assert!(check(&content).is_ok(), "{content}: {:?}", scan(&content));
+        }
+    }
+}
+
+#[test]
+fn hex_beside_a_key_label_still_refuses_outside_a_form_reference_at_a_commit_id() {
+    let commit = hex(40, 3);
+    for content in [
+        // The same commit id with no form reference around it.
+        format!("{{\"form_key\":\"{commit}\"}}"),
+        format!("{{\"key\":\"PERMIT-7@{commit}\"}}"),
+        // A revision of another credential length.
+        format!("{{\"form_key\":\"form:PERMIT-7@{}\"}}", hex(32, 5)),
+        format!("{{\"form_key\":\"form:PERMIT-7@{}\"}}", hex(64, 5)),
+    ] {
+        let found = scan(&content).unwrap_or_else(|| panic!("admitted: {content}"));
+        assert_eq!(found.detector, "hex-credential-token", "{content}");
+    }
+    // A dense id beside the commit id refuses on its own score.
+    let content = format!("{{\"key\":\"form:{}@{commit}\"}}", dense(24, 9));
+    assert!(scan(&content).is_some(), "admitted: {content}");
+}
