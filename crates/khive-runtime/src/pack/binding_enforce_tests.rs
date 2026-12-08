@@ -18,6 +18,11 @@ const N: &str = "private-a";
 const RECORD: &str = "0d3c9a52-1f4e-4b7a-9a21-6c2f0e8b4d17";
 /// A verb whose handler also reads the caller's default read set.
 const WIDE: &str = "wide";
+/// A declared verb whose handler dispatches `list` with no namespace, from its own token.
+const NEST: &str = "nest";
+
+/// The identity the last `nest` handler dispatched its nested `list` with.
+static NESTED: std::sync::Mutex<Option<RequestIdentity>> = std::sync::Mutex::new(None);
 
 const fn handler(name: &'static str) -> HandlerDef {
     HandlerDef {
@@ -35,6 +40,7 @@ const KG: &[HandlerDef] = &[
     handler("get"),
     handler("update"),
     handler(WIDE),
+    handler(NEST),
     handler("brain.auto_feedback"),
 ];
 
@@ -62,7 +68,7 @@ impl PackRuntime for FixturePack {
         KG
     }
     fn reads_default_read_set(&self, verb: &str, _params: &Value) -> bool {
-        verb == WIDE
+        verb == WIDE || verb == NEST
     }
 
     async fn dispatch(
@@ -75,6 +81,13 @@ impl PackRuntime for FixturePack {
         if verb == "brain.auto_feedback" {
             registry
                 .authorize_brain_auto_feedback_member(token, json!({}), 0)
+                .await?;
+        }
+        if verb == NEST {
+            let nested = RequestIdentity::from_token(token);
+            *NESTED.lock().unwrap() = Some(nested.clone());
+            registry
+                .dispatch_with_identity("list", json!({}), Some(nested))
                 .await?;
         }
         Ok(match verb {
@@ -92,7 +105,7 @@ fn bindings(mode: NamespaceBindingMode) -> Option<NamespaceBindings> {
         vec![NamespaceBinding {
             namespace: N.into(),
             read: vec!["reader".into(), "owner".into()],
-            write: vec!["writer".into(), "owner".into()],
+            write: vec!["owner".into()],
         }],
     )
     .unwrap()
@@ -458,4 +471,131 @@ async fn a_scoped_call_is_checked_against_the_bindings_of_its_set() {
     call("create", "owner", writes_n())
         .await
         .expect("an actor in both lists writes the namespace");
+}
+
+/// A gate that records the verb and read set of every request it is asked about
+/// and decides as the enrollment gate it wraps.
+#[derive(Debug)]
+struct ReadSets {
+    inner: CallerEnrollmentGate,
+    seen: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl khive_gate::Gate for ReadSets {
+    fn check(&self, req: &GateRequest) -> Result<GateDecision, khive_gate::GateError> {
+        self.seen.lock().unwrap().push((
+            req.verb.clone(),
+            req.read_set
+                .iter()
+                .map(|namespace| namespace.as_str().to_owned())
+                .collect(),
+        ));
+        self.inner.check(req)
+    }
+    fn would_refuse(&self, req: &GateRequest) -> Vec<khive_gate::WouldRefuse> {
+        self.inner.would_refuse(req)
+    }
+    fn would_refuse_by_id(
+        &self,
+        req: &GateRequest,
+        result: &Value,
+    ) -> Vec<khive_gate::WouldRefuseById> {
+        self.inner.would_refuse_by_id(req, result)
+    }
+}
+
+impl ReadSets {
+    fn of(&self, verb: &str) -> Vec<Vec<String>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(seen, _)| seen == verb)
+            .map(|(_, read)| read.clone())
+            .collect()
+    }
+}
+
+fn recording_rig(mode: NamespaceBindingMode) -> (Rig, Arc<ReadSets>) {
+    let mut rig = make_rig(mode);
+    let gate = Arc::new(ReadSets {
+        inner: gate(mode),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    rig.registry.gate = gate.clone();
+    (rig, gate)
+}
+
+/// Arm (vii): a declared verb called with `namespace=X` by an actor outside `N`'s
+/// `read` list, with `N` in its default set, is refused and nests nothing, and
+/// the dispatch it nests when admitted is itself checked by the gate.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_declared_verb_and_the_dispatch_it_nests_are_both_checked_against_the_bindings() {
+    let outer = json!({"namespace": "other"});
+
+    // Under enforce the outer call is refused, so it nests nothing.
+    let (rig, seen) = recording_rig(NamespaceBindingMode::Enforce);
+    *NESTED.lock().unwrap() = None;
+    let reason = refusal(rig.call("stranger", &[N], NEST, outer.clone(), false).await);
+    assert_eq!(
+        reason,
+        "namespace_not_bound: stranger may not read \"private-a\""
+    );
+    assert!(NESTED.lock().unwrap().is_none());
+    assert!(seen.of("list").is_empty(), "{:?}", seen.of("list"));
+
+    // Under observe the outer call runs, reading `N`, and the dispatch it nests
+    // is put to the gate as a request of its own.
+    let (observed, seen) = recording_rig(NamespaceBindingMode::Observe);
+    *NESTED.lock().unwrap() = None;
+    observed
+        .call("stranger", &[N], NEST, outer.clone(), false)
+        .await
+        .expect("observe admits the declared call and its nested dispatch");
+    let outer_read = seen.of(NEST);
+    assert_eq!(outer_read.len(), 1, "{outer_read:?}");
+    assert!(outer_read[0].contains(&N.to_owned()), "{outer_read:?}");
+    assert!(NESTED.lock().unwrap().take().is_some());
+    assert_eq!(seen.of("list").len(), 1, "{:?}", seen.of("list"));
+
+    // Control: an actor in the list makes the declared call and its nested one
+    // under enforce, and each is checked once.
+    let (rig, seen) = recording_rig(NamespaceBindingMode::Enforce);
+    *NESTED.lock().unwrap() = None;
+    rig.call("reader", &[N], NEST, outer, false)
+        .await
+        .expect("a reader makes the declared call and its nested dispatch");
+    assert!(NESTED.lock().unwrap().take().is_some());
+    assert_eq!(seen.of(NEST).len(), 1, "{:?}", seen.of(NEST));
+    assert_eq!(seen.of("list").len(), 1, "{:?}", seen.of("list"));
+}
+
+/// Arm (viii): `authorize_with_visibility` with `N` as an extra visible namespace
+/// refuses an actor outside `N`'s `read` list, naming `N`.
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn a_programmatic_mint_that_reads_a_bound_namespace_is_checked_against_the_bindings() {
+    let runtime = |actor: &str| {
+        KhiveRuntime::new(RuntimeConfig {
+            db_path: None,
+            actor_id: Some(actor.into()),
+            gate: Arc::new(gate(NamespaceBindingMode::Enforce)),
+            ..RuntimeConfig::no_embeddings()
+        })
+        .unwrap()
+    };
+    let n = Namespace::parse(N).unwrap();
+    match runtime("stranger").authorize_with_visibility(Namespace::local(), vec![n.clone()]) {
+        Err(RuntimeError::PermissionDenied { reason, .. }) => assert_eq!(
+            reason,
+            "visibility namespace \"private-a\" denied: namespace_not_bound: stranger may not read \"private-a\""
+        ),
+        other => panic!("expected a gate denial, got {other:?}"),
+    }
+    // Control: an actor in the read list mints the token, and it reads N.
+    let token = runtime("reader")
+        .authorize_with_visibility(Namespace::local(), vec![n.clone()])
+        .expect("a reader mints a token that reads the namespace");
+    assert!(token.visible_namespaces().contains(&n));
 }

@@ -250,9 +250,10 @@ pub use khive_db::{
 pub use khive_gate::{
     classify_operation, is_valid_mailbox_actor_label, split_stamped_label, ActorRef, AllowAllGate,
     AuditDecision, AuditEvent, CallerEnrollmentGate, Gate, GateContext, GateDecision, GateError,
-    GateRef, GateRequest, MailboxPolicyError, MailboxReadGate, NamespaceBindingMode,
-    NamespaceBindings, Obligation, OperationAccess, WouldRefuse, WouldRefuseById,
-    CLASSIFIED_OPERATIONS, OPERATION_CLASSIFIER_VERSION, RUNTIME_STAMPED_ACTOR_KINDS,
+    GateRef, GateRequest, MailboxPolicyError, MailboxReadGate, NamespaceBinding,
+    NamespaceBindingMode, NamespaceBindings, Obligation, OperationAccess, WouldRefuse,
+    WouldRefuseById, CLASSIFIED_OPERATIONS, OPERATION_CLASSIFIER_VERSION,
+    RUNTIME_STAMPED_ACTOR_KINDS,
 };
 pub use khive_storage::types::TraversalOptions;
 pub use khive_storage::{EventObservation, EventView, ObservationRole, ReferentKind};

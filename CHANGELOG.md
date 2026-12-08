@@ -15,8 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load refuses an enforced table that the configured `[actor] id` and `visible_namespaces` reach
   outside its `read` list. `memory.recall` with `include_source_id` and `knowledge.lint` are
   checked against the caller's whole default read set. Reads and writes by id are not covered.
+  A row whose `write` lists an actor its `read` leaves out fails configuration load, naming the
+  namespace and the actor, since a write of a namespace reads it.
   Rust crates: `NamespaceBindingMode` gains `Enforce`, so an exhaustive `match` needs the arm;
-  `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
+  `NamespaceBindingError` gains `WriteOutsideRead`; `NamespaceBinding` is re-exported from
+  `khive_runtime`; `PackRuntime` gains `reads_default_read_set`, which defaults to `false`.
 - **An embedding host can dispatch a call with a read set it names.**
   `VerbRegistry::dispatch_as_with_scope(verb, params, verified_actor, scope)` dispatches as
   `dispatch_as` does and reads exactly the namespaces of a `RequestScope`, with no `local` and no
