@@ -18,16 +18,17 @@ Rule 8 constraints 1 and 4 name it beside `restore`'s ownership comparison. No r
 rule to the memory row a `supersedes` write names; Rule 9's qualifications and Rule 8 constraint 1 name it under the same
 comparison. The id still resolves unscoped, and a target that is not a memory row keeps Rule 9 as written. No read
 gains a check.
-**Proposed qualification**, not in force until accepted: 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
+**Qualified**: 2026-12-04, [a verb that writes the named namespace and reads the caller's default read set](#qualification-a-verb-that-writes-the-named-namespace-and-reads-the-callers-default-read-set)
 lets a verb declare that it reads the caller's default read set while it writes the named namespace; every verb
-that does not declare keeps Rule 3 as written.
+that does not declare keeps Rule 3 as written (proposed 2026-12-04; accepted 2026-12-04).
 **Qualified**: 2026-12-06, [namespace bindings at the enrollment gate](#qualification-namespace-bindings-at-the-enrollment-gate)
 lets an operator name, per namespace, the actors that may read it and the actors that may write it. A namespace
 with no binding keeps every rule as written, and by-ID resolution keeps Rule 9 as written (proposed 2026-12-04;
 accepted 2026-12-06, #7527).
-**Proposed qualification**, not in force until accepted: 2026-12-07, [a read set chosen per request by a verified host](#qualification-a-read-set-chosen-per-request-by-a-verified-host)
+**Qualified**: 2026-12-07, [a read set chosen per request by a verified host](#qualification-a-read-set-chosen-per-request-by-a-verified-host)
 lets an embedding host that holds a `VerbRegistry` dispatch one call as a verified actor with a read set it names
-for that call. A call made through any other entry keeps every rule as written.
+for that call. A call made through any other entry keeps every rule as written (proposed 2026-12-07; accepted
+2026-12-07).
 **Superseded by**: [ADR-050](ADR-050-kg-token-namespace-contract.md) for the historical
 KG-pack namespace-rebinding clause only; the remainder of this record stays authoritative.
 **ADR chain**: ADR-018 (Gate trait, single dispatch site) | ADR-014 (curation, merge semantics)
@@ -203,7 +204,7 @@ list.
 
 ### Qualification: a verb that writes the named namespace and reads the caller's default read set
 
-**Status**: proposed, dated 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
+**Status**: accepted 2026-12-04, proposed 2026-12-04. It amends Rule 3 and Rule 3b for the verbs it names and
 changes nothing for any other verb.
 
 **Context.** Under Rule 3, a call that names `namespace=X` reads and writes exactly `[X]`. A verb
@@ -542,7 +543,7 @@ that no `[gate]` key names a namespace changes with the code that implements thi
 
 ### Qualification: a read set chosen per request by a verified host
 
-**Status**: proposed 2026-12-07. It adds one public dispatch entry and two types to `khive-runtime`,
+**Status**: accepted 2026-12-07, proposed 2026-12-07. It adds one public dispatch entry and two types to `khive-runtime`,
 carries the scope on `NamespaceToken` and `RequestIdentity`, and changes how dispatch treats a
 visible namespace it cannot parse.
 
