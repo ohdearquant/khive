@@ -115,7 +115,7 @@ pub(crate) async fn prepare_add_entity_record(
         crate::secret_gate::check_at(d, "entity", "description")?;
     }
     if let Some(ref p) = properties {
-        crate::secret_gate::check_json_at(p, "entity", "properties")?;
+        crate::secret_gate::check_json_path_at(p, "entity", "properties")?;
     }
     crate::secret_gate::check_tags_at(&tags, "entity", "tags")?;
     crate::secret_gate::reject_reserved_secret_gate_property(properties.as_ref())?;
@@ -199,7 +199,7 @@ pub(crate) fn validate_import_entity_record(
         crate::secret_gate::check_at(description, "entity", "description")?;
     }
     if let Some(properties) = &entity.properties {
-        crate::secret_gate::check_json_at(properties, "entity", "properties")?;
+        crate::secret_gate::check_json_path_at(properties, "entity", "properties")?;
     }
     crate::secret_gate::check_tags_at(&entity.tags, "entity", "tags")?;
     crate::secret_gate::reject_reserved_secret_gate_property(entity.properties.as_ref())?;
