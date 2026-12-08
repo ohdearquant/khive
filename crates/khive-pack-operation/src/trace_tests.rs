@@ -607,3 +607,68 @@ fn a_typed_act_placed_on_no_step_refuses_as_an_unknown_step() {
         (some("file"), None, some("applicant"))
     );
 }
+
+#[test]
+fn a_typed_act_meets_the_filter_by_its_step_types_alone() {
+    let steps: &[StepSpec<'_>] = &[("sign", "sign", "applicant", Some("w2"))];
+    let (definition, step_types) = typed_fixture(steps);
+    let typed = TypedSteps {
+        definition: &definition,
+        step_types: &step_types,
+    };
+    // An imported act placed on the sign step whose own fields give another act type, another
+    // document type and a document of a third.
+    let records = [
+        record(1, 10, 100, "d", None, document("w9", None)),
+        record(
+            2,
+            20,
+            200,
+            "x",
+            None,
+            json!({"kind": "act", "steps": ["sign"], "document": "d", "document_type": "w3",
+                "placed": {"act_type": "request", "by": "applicant"}}),
+        ),
+    ];
+    let elements: Vec<Element> = read("op", &records, Some(&typed), Voided::Keep)
+        .expect("read")
+        .elements
+        .into_iter()
+        .map(|element| element.element)
+        .collect();
+    assert_eq!(elements, [(some("sign"), some("w2"), some("applicant"))]);
+    let filter = |document_type: Option<&str>, act_type: Option<&str>| Filter {
+        document_type: document_type.map(str::to_owned),
+        act_type: act_type.map(str::to_owned),
+    };
+    let keep = Voided::Keep;
+    for (document_type, act_type) in [
+        (None, Some("request")),
+        (Some("w3"), None),
+        (Some("w9"), None),
+    ] {
+        assert!(
+            !matches(
+                &filter(document_type, act_type),
+                &records,
+                Some(&typed),
+                keep
+            ),
+            "{document_type:?} {act_type:?}"
+        );
+    }
+    assert!(matches(
+        &filter(Some("w2"), Some("sign")),
+        &records,
+        Some(&typed),
+        keep
+    ));
+    // Control: read untyped, the act's own act type and its document's type are its element.
+    assert!(matches(
+        &filter(Some("w9"), Some("request")),
+        &records,
+        None,
+        keep
+    ));
+    assert!(!matches(&filter(Some("w3"), None), &records, None, keep));
+}

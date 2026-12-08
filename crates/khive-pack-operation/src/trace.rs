@@ -565,11 +565,15 @@ fn step_types_of<'a>(
         .filter_map(move |step| typed.and_then(|typed| typed.step_types.get(step)))
 }
 
-/// Whether an operation's records meet the filter: it holds a record naming the document type (a document of it, or an act on it: by its `document_type`, through
-/// the document its `document` names, or through a step type on a typed operation), and an act
-/// of the act type. Under `voided=drop` only the records the trace keeps are matched; the
-/// document an act names is read from every document record, as the trace reads it. This reads
-/// no role, so an operation `trace` refuses is matched as any other.
+/// Whether an operation's records meet the filter: a record the trace keeps gives the document
+/// type and one gives the act type, read as the trace reads its element. On a typed operation an
+/// act's act type and document type are those of the step types it is placed on, never its own
+/// fields (A20.6); on an untyped one they are its own, its document type read through the
+/// document its `document` names when it names one, from every document record. A document a
+/// kept act names gives its type through that act alone, as it is no element of its own. Under
+/// `voided=drop` only the records the trace keeps are matched. This reads no role, and an act
+/// placed on several steps is matched by any of them, so an operation `trace` refuses is matched
+/// as any other.
 pub(crate) fn matches(
     filter: &Filter,
     records: &[TraceRecord],
@@ -587,33 +591,46 @@ pub(crate) fn matches(
         .map(|(_, record)| record)
         .collect();
     let documents = document_types(records);
+    let named: HashSet<&str> = kept
+        .iter()
+        .filter_map(|record| match &record.payload {
+            Payload::Act {
+                document: Some(key),
+                ..
+            } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
     let document_type = filter.document_type.as_deref().is_none_or(|wanted| {
         kept.iter().any(|record| match &record.payload {
-            Payload::Document { document_type, .. } => document_type == wanted,
+            Payload::Document { document_type, .. } => {
+                document_type == wanted && !named.contains(record.key.as_str())
+            }
             Payload::Act {
                 document,
                 document_type,
                 ..
-            } => {
-                document_type.as_deref() == Some(wanted)
-                    || document
-                        .as_deref()
-                        .and_then(|key| documents.get(key))
-                        .is_some_and(|held| *held == wanted)
-                    || step_types_of(record, typed)
-                        .any(|step| step.document_type.as_deref() == Some(wanted))
-            }
+            } => match typed {
+                Some(_) => step_types_of(record, typed)
+                    .any(|step| step.document_type.as_deref() == Some(wanted)),
+                None => match document {
+                    Some(key) => documents
+                        .get(key.as_str())
+                        .is_some_and(|held| *held == wanted),
+                    None => document_type.as_deref() == Some(wanted),
+                },
+            },
             _ => false,
         })
     });
     let act_type = filter.act_type.as_deref().is_none_or(|wanted| {
         kept.iter().any(|record| match &record.payload {
-            Payload::Act { placed, .. } => {
-                placed
+            Payload::Act { placed, .. } => match typed {
+                Some(_) => step_types_of(record, typed).any(|step| step.act == wanted),
+                None => placed
                     .as_ref()
-                    .is_some_and(|placed| placed.act_type == wanted)
-                    || step_types_of(record, typed).any(|step| step.act == wanted)
-            }
+                    .is_some_and(|placed| placed.act_type == wanted),
+            },
             _ => false,
         })
     });
