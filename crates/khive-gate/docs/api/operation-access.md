@@ -211,6 +211,12 @@ Revision `domain-effects-v51` classifies `git.pr_update_branch` as `Write`: it
 asks the configured remote to merge a pull request's base into its head branch
 and records the durable outcome.
 
+Revision `domain-effects-v52` classifies `git.check_runs` as `Read`: it reads the
+check runs at one commit, or at a branch's head, from the platform with the
+caller's credential and writes no receipt and no blob, so it is admitted as a read
+like `git.pr_state`. Like the other gated git reads it dispatches `tool.check`, so
+its policy decision row is retained under admission pressure.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -322,6 +328,7 @@ and records the durable outcome.
 | `git.branch`                      | Write  | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |
 | `git.branch_delete`               | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.check_log`                   | Write  | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
+| `git.check_runs`                  | Read   | Verb       | [khive-pack-git/src/remote_vocab.rs](../../../khive-pack-git/src/remote_vocab.rs)                   |
 | `git.checkout`                    | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |
 | `git.commit`                      | Write  | Verb       | [khive-pack-git/src/vocab.rs](../../../khive-pack-git/src/vocab.rs)                                 |
 | `git.diff`                        | Write  | Verb       | [khive-pack-git/src/local_vocab.rs](../../../khive-pack-git/src/local_vocab.rs)                     |

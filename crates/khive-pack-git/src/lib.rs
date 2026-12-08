@@ -43,6 +43,7 @@
 //! | `git.pr_update_branch` | `repo`, `number`, `expected_head` | Ask the platform to merge the base into an open pull request's head; committed only when a re-read shows the merge; its opener, or a caller `git.pr_update_branch.others` allows |
 //! | `git.branch_delete` | `repo`, `name`, `expected` | Delete one local branch at an expected tip when no worktree has it checked out and no open pull request has it as its head |
 //! | `git.check_log` | `repo`, `check_run`, `tail_lines?` | Read one completed runner job's log into the blob store, bounded by its end, with its last lines inline |
+//! | `git.check_runs` | `repo`, `commit?`, `branch?`, `conclusions?` | Read the check runs at one commit, or at a branch's head read once, in the checks shape of `git.pr_state` |
 //! | `git.log` | `repo`, `ref?`, `path?`, `limit?`, `body?` | Read commit history with ordered parent ids and opt-in complete bodies |
 //! | `git.is_ancestor` | `repo`, `base`, `head` | Compare captured commit ids for ancestry, without changing the repository |
 //!

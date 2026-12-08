@@ -2,6 +2,7 @@
 //! and one transaction for every write.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use khive_changeset::{
     ChangeSet, CreateOp, CreateTarget, EntityCreateFields, EntityPatch, EntityPreimage, Envelope,
@@ -32,6 +33,15 @@ use crate::vocab::{
 mod tests;
 
 const ENTITY_PAGE: u32 = 500;
+
+/// How many forms graphs this process has loaded. A test reads it before and after a call to
+/// count the loads the call made (ADR-222 A22.3).
+static GRAPH_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of forms graphs this process has loaded so far.
+pub fn graph_loads() -> u64 {
+    GRAPH_LOADS.load(Ordering::Relaxed)
+}
 
 /// The relations the forms graph is drawn with.
 pub(crate) const GRAPH_RELATIONS: [EdgeRelation; 8] = [
@@ -383,6 +393,7 @@ impl Graph {
         runtime: &KhiveRuntime,
         token: &NamespaceToken,
     ) -> Result<(Self, usize), RuntimeError> {
+        GRAPH_LOADS.fetch_add(1, Ordering::Relaxed);
         let mut nodes = HashMap::new();
         for entity_type in vocab::ALL_TYPES {
             let mut after = None;

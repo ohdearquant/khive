@@ -203,6 +203,7 @@ fn every_git_verb_is_classified_for_repository_access() {
         ("git.branch", Some(Write)),
         ("git.branch_delete", Some(Write)),
         ("git.check_log", Some(Read)),
+        ("git.check_runs", Some(Read)),
         ("git.checkout", Some(Read)),
         ("git.commit", Some(Write)),
         ("git.diff", Some(Read)),

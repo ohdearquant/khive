@@ -6108,6 +6108,7 @@ async fn chain_with_deep_accumulated_prev_result_errors_cleanly() {
                 identity: None,
                 batch_format: OutputFormat::Json,
                 format_per_op: None,
+                op_read_timeout: None,
             },
         )
         .await;
@@ -6185,6 +6186,7 @@ async fn request_boundary_raw_control_bytes_reach_handler() {
                 identity: None,
                 batch_format: OutputFormat::Json,
                 format_per_op: None,
+                op_read_timeout: None,
             },
         )
         .await;

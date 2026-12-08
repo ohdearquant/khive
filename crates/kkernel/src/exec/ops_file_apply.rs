@@ -125,6 +125,26 @@ pub(super) fn ops_file_progress_line(
     }
 }
 
+/// The stderr line that ends an ops-file run in which any op failed or aborted, `None`
+/// when none did. Without `--strict` it says that the flag makes such a run exit non-zero,
+/// since a partly failed run otherwise exits 0.
+pub(super) fn ops_file_refusal_line(
+    total: usize,
+    failed: usize,
+    aborted: usize,
+    strict: bool,
+) -> Option<String> {
+    if failed == 0 && aborted == 0 {
+        return None;
+    }
+    let counts = format!("{failed} op(s) failed and {aborted} aborted out of {total}");
+    Some(if strict {
+        counts
+    } else {
+        format!("{counts}; pass --strict to make any failed op a non-zero exit")
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ops_file_summary(
     mode: OpsFileReportMode,
@@ -720,6 +740,9 @@ where
         );
         summary
     };
+    if let Some(line) = ops_file_refusal_line(total, total_failed, total_aborted, strict) {
+        eprintln!("{line}");
+    }
     if total_response_budget_refused > 0 {
         anyhow::bail!(
             "response budget refused {total_response_budget_refused} op(s) across this ops-file invocation (see printed summary above)"

@@ -687,6 +687,27 @@ async fn local_check_log_refuses_remote_scheme_before_credentials() {
 }
 
 #[tokio::test]
+async fn local_check_runs_refuses_remote_scheme_before_credentials() {
+    let f = Fixture::file().await;
+    f.registry
+        .dispatch(
+            "tool.policy",
+            json!({"actor":f.actor,"tool":"git.check_runs","decision":"allow"}),
+        )
+        .await
+        .unwrap();
+    for params in [json!({"branch":"main"}), json!({"commit":"a".repeat(40)})] {
+        let error = f
+            .call(&f.actor, "git.check_runs", params)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remote_scheme"), "{error}");
+        f.no_credential_read();
+    }
+}
+
+#[tokio::test]
 async fn local_branch_delete_refuses_remote_scheme_before_credentials() {
     let f = Fixture::file().await;
     f.registry
