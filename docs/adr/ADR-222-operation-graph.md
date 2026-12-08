@@ -4366,7 +4366,7 @@ left out included; this amendment leaves that open.
 
 ## Amendment 22 (2026-12-07): `define` reads the forms nodes of one check in one read
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-07 (#7560). It does not change the status of the base ADR.
 
 `define` checks each field a requirement or product names (A2.2), each place of a source order
 (A2.6) and each document type a step type names (A8.1a) through `forms.neighbourhood`, one call per
