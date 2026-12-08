@@ -166,6 +166,12 @@ pub struct ExecArgs {
     /// results, then resets for the next chunk; it is not a whole-file or
     /// whole-invocation limit. The summary reports `response_budget_refused`
     /// when any ops are refused, and any such refusal makes `exec` exit non-zero.
+    /// Each chunk also runs under one read deadline, `KHIVE_REQUEST_READ_TIMEOUT_SECS`
+    /// seconds (30 by default, 1 to 86400), that starts when the chunk starts, covers every
+    /// op of the chunk together and is not renewed between ops. Once it has passed, every
+    /// later read in that chunk is refused with a message that names the deadline; the
+    /// next chunk starts a deadline of its own. Raise the setting for a file whose chunks
+    /// take longer.
     ///
     /// Mutually exclusive with the positional `ops` argument.
     #[arg(long, value_name = "PATH")]
@@ -181,8 +187,10 @@ pub struct ExecArgs {
     /// This keeps one in-process server and its loaded models warm while
     /// limiting handler concurrency to exactly one. It is intended for
     /// resource-constrained backends where an ordinary parallel ops-file batch
-    /// can exhaust a reader or model resource. Only valid with `--ops-file` and
-    /// mutually exclusive with both positional inline ops and `--atomic`.
+    /// can exhaust a reader or model resource. The ops of a chunk still share the
+    /// chunk's one read deadline, run one after another (see `--ops-file`). Only valid
+    /// with `--ops-file` and mutually exclusive with both positional inline ops and
+    /// `--atomic`.
     #[arg(
         long,
         requires = "ops_file",
@@ -219,6 +227,8 @@ pub struct ExecArgs {
     /// exits non-zero, while a durable `committed_degraded` unit exits zero.
     /// Under `--atomic`, this flag additionally annotates otherwise-unclassified
     /// not-committed result rows with the stable `strict-op-failure` reason.
+    /// With or without this flag, an `--ops-file` run in which any op failed or
+    /// aborted ends by printing those counts on stderr.
     #[arg(long)]
     pub strict: bool,
 }

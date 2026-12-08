@@ -445,7 +445,7 @@ pub(super) async fn handle_conn_with_lifecycle<D: DaemonDispatch>(
                 shutdown,
                 khive_storage::scope_request_read_cancellation(
                     read_cancel_rx,
-                    khive_storage::scope_request_read_deadline(
+                    khive_storage::scope_request_read_ceiling(
                         read_timeout,
                         khive_storage::scope_request_id(
                             frame.request_id,

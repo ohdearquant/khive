@@ -98,7 +98,7 @@ where
     }));
     khive_storage::scope_request_read_cancellation(
         cancel_rx,
-        khive_storage::scope_request_read_deadline(timeout, future),
+        khive_storage::scope_request_read_ceiling(timeout, future),
     )
     .await
 }

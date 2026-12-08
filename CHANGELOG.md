@@ -39,6 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then returns `daemon_slow` with `phase: "before_dispatch"` and `domain_disposition:
   "not_committed"`, so the request can be retried. The client still never falls back to local
   dispatch while a boot may be in progress (#7546).
+- **A read refused because the request's read deadline passed now says so.** Its message ends
+  with the deadline's seconds, that it passed while this read was running, and that
+  `KHIVE_REQUEST_READ_TIMEOUT_SECS` sets it, from 1 to 86400 seconds, and the failed entry
+  carries `read_deadline_secs`. Its kind, code and disposition are unchanged, and a read stopped
+  by a cancellation or by a shorter budget inside the request reads as before. `kkernel exec`
+  help now says that each `--ops-file` chunk of up to 100 ops, `--serial` or not, runs under one
+  such deadline from the chunk's start, and an `--ops-file` run in which any op failed or aborted
+  ends by printing those counts on stderr, with or without `--strict`.
 
 ### Python client
 

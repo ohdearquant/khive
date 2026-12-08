@@ -197,7 +197,7 @@ impl KhiveMcpServer {
             DispatchOrigin::Local,
             policy,
         ));
-        khive_storage::scope_request_read_deadline(timeout, dispatch).await
+        khive_storage::scope_request_read_ceiling(timeout, dispatch).await
     }
 
     /// Replay one stored public-surface request under a host-verified actor.
@@ -308,7 +308,7 @@ impl KhiveMcpServer {
             origin,
             strict_refusals,
         ));
-        khive_storage::scope_request_read_deadline(timeout, dispatch).await
+        khive_storage::scope_request_read_ceiling(timeout, dispatch).await
     }
 
     pub(super) async fn dispatch_request_inner_scoped(

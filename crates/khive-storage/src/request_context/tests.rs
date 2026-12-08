@@ -174,3 +174,60 @@ async fn request_client_cwd_is_scoped_kept_by_an_empty_inner_scope_and_inherited
         "a task outside every scope has no value"
     );
 }
+
+#[tokio::test]
+async fn a_passed_ceiling_names_its_seconds_and_nothing_else_does() {
+    assert_eq!(request_read_ceiling_passed(), None, "no scope");
+    assert_eq!(
+        scope_request_read_ceiling(Duration::ZERO, async { request_read_ceiling_passed() }).await,
+        Some(0),
+        "a ceiling that has passed"
+    );
+    assert_eq!(
+        scope_request_read_ceiling(Duration::from_secs(60), async {
+            request_read_ceiling_passed()
+        })
+        .await,
+        None,
+        "a ceiling that has not passed"
+    );
+    assert_eq!(
+        scope_request_read_ceiling(Duration::from_secs(60), async {
+            scope_request_read_deadline(Duration::ZERO, async { request_read_ceiling_passed() })
+                .await
+        })
+        .await,
+        None,
+        "a shorter budget inside the ceiling passed, not the ceiling"
+    );
+    assert_eq!(
+        scope_request_read_deadline(Duration::ZERO, async {
+            scope_request_read_ceiling(Duration::from_secs(60), async {
+                request_read_ceiling_passed()
+            })
+            .await
+        })
+        .await,
+        None,
+        "an earlier outer deadline is kept, and it is no ceiling"
+    );
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tx.send(true).expect("receiver remains live");
+    assert_eq!(
+        scope_request_read_cancellation(rx, async {
+            scope_request_read_ceiling(Duration::ZERO, async { request_read_ceiling_passed() })
+                .await
+        })
+        .await,
+        None,
+        "a cancellation stopped the reads"
+    );
+    assert_eq!(
+        scope_request_read_ceiling(Duration::ZERO, async {
+            scope_request_id(Some(7), async { request_read_ceiling_passed() }).await
+        })
+        .await,
+        Some(0),
+        "a nested scope keeps the ceiling"
+    );
+}

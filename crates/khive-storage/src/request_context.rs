@@ -359,6 +359,14 @@ impl RequestReadDeadline {
     }
 }
 
+/// The request's own read deadline and the whole seconds it was set to, recorded by
+/// [`scope_request_read_ceiling`] so that a refused read can name it.
+#[derive(Clone, Copy, Debug)]
+struct RequestReadCeiling {
+    deadline: RequestReadDeadline,
+    secs: u64,
+}
+
 /// The first request-level condition that stopped read-only work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestReadStopReason {
@@ -376,6 +384,7 @@ pub enum RequestReadStopReason {
 pub struct RequestReadContext {
     cancellations: Arc<[tokio::sync::watch::Receiver<bool>]>,
     deadline: Option<RequestReadDeadline>,
+    ceiling: Option<RequestReadCeiling>,
     store_acquisition_operation: Option<&'static str>,
     request_id: Option<u64>,
     client_cwd: Option<Arc<str>>,
@@ -506,6 +515,42 @@ where
     F: Future,
 {
     scope_request_read_deadline_at(RequestReadDeadline::after(duration), future).await
+}
+
+/// Scope `future` to the request's own read deadline, `duration` from now.
+///
+/// The deadline is installed as [`scope_request_read_deadline`] installs it, and is also
+/// recorded as the request's ceiling, so that [`request_read_ceiling_passed`] can tell a read
+/// stopped by it from one stopped by a shorter budget nested inside it. An earlier outer
+/// deadline is kept, with its own ceiling if it has one.
+pub async fn scope_request_read_ceiling<F>(duration: Duration, future: F) -> F::Output
+where
+    F: Future,
+{
+    let deadline = RequestReadDeadline::after(duration);
+    let mut context = capture_request_read_context();
+    match context.deadline {
+        Some(existing) if existing.async_at <= deadline.async_at => {}
+        _ => {
+            context.deadline = Some(deadline);
+            context.ceiling = Some(RequestReadCeiling {
+                deadline,
+                secs: duration.as_secs(),
+            });
+        }
+    }
+    REQUEST_READ_CONTEXT.scope(context, future).await
+}
+
+/// The seconds of the current request's read ceiling, when that ceiling has passed and is
+/// what stopped the request's reads. `None` when no ceiling is scoped, when it has not passed,
+/// or when a cancellation stopped the reads.
+pub fn request_read_ceiling_passed() -> Option<u64> {
+    let context = capture_request_read_context();
+    let ceiling = context.ceiling?;
+    (context.stop_reason() == Some(RequestReadStopReason::Deadline)
+        && tokio::time::Instant::now() >= ceiling.deadline.async_at)
+        .then_some(ceiling.secs)
 }
 
 /// Scope `future` to an already-created absolute read deadline.

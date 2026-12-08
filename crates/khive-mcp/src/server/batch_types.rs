@@ -205,14 +205,22 @@ impl DispatchFailure {
             error if error.is_stream_policy_refusal() => Some(RefusalReason::PolicyRefusal),
             _ => None,
         };
-        Self {
-            entry: khive_runtime::failure_entry_parts(khive_runtime::FailureEntrySource::Runtime {
+        let read_deadline_secs = matches!(
+            error.refusal_source(),
+            RuntimeError::Storage(khive_storage::StorageError::Timeout { .. })
+        )
+        .then(khive_storage::request_read_ceiling_passed)
+        .flatten();
+        let mut entry =
+            khive_runtime::failure_entry_parts(khive_runtime::FailureEntrySource::Runtime {
                 error,
                 boundary: disposition,
             })
-            .into_entry(tool),
-            reason,
+            .into_entry(tool);
+        if let Some(secs) = read_deadline_secs {
+            name_read_deadline(&mut entry, secs);
         }
+        Self { entry, reason }
     }
 
     /// A request the selector refuses before any registry sees it, shaped as
@@ -234,6 +242,29 @@ impl DispatchFailure {
         }
         self.entry
     }
+}
+
+/// Say in a read timeout's message that the request's own read deadline stopped it: its
+/// seconds, the setting that sets it, and that the read named before it was running. The
+/// error's kind, code and disposition are left as they are.
+fn name_read_deadline(entry: &mut Value, secs: u64) {
+    let Some(error) = entry.get_mut("error").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let said = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("timeout")
+        .to_owned();
+    error.insert(
+        "message".into(),
+        json!(format!(
+            "{said}: the request's read deadline of {secs} s passed while this read was \
+             running; KHIVE_REQUEST_READ_TIMEOUT_SECS sets it, from 1 to {} s",
+            khive_storage::request_context::MAX_REQUEST_READ_TIMEOUT_SECS
+        )),
+    );
+    error.insert("read_deadline_secs".into(), json!(secs));
 }
 
 /// One constructor for per-op failures. Moving values avoids recursively
