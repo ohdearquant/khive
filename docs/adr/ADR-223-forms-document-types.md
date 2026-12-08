@@ -482,7 +482,7 @@ This clause returns for a decision with the real form that needs it. A2.4's acce
 
 ## Amendment 3 (2026-12-08): a replay too large for one write
 
-Status: Proposed 2026-12-08. Refs #7558.
+Status: Accepted 2026-12-08 (#7581). Refs #7558.
 
 ### Context
 
