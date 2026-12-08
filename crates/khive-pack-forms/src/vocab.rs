@@ -28,7 +28,12 @@ pub(crate) const FORM_TERM: &str = "form_term";
 /// the kind of document with lines to fill.
 pub(crate) const DOCUMENT_TYPE: &str = "document_type";
 
-/// Every type the pack declares.
+/// The marker of a replay written in more than one unit (ADR-223 Amendment 3). It is a
+/// forms type that no export lists and no verb but `forms.replay` writes, so it is not
+/// one of [`ALL_TYPES`].
+pub(crate) const FORMS_REPLAY: &str = "forms_replay";
+
+/// Every type of a forms graph.
 pub(crate) const ALL_TYPES: [&str; 10] = [
     FORM_ISSUER,
     FORM,
@@ -139,8 +144,8 @@ const fn concept(type_name: &'static str) -> EntityTypeDef {
     }
 }
 
-/// The ten concept subtypes.
-pub(crate) static FORMS_ENTITY_TYPES: [EntityTypeDef; 10] = [
+/// The ten concept subtypes of a forms graph and the replay marker.
+pub(crate) static FORMS_ENTITY_TYPES: [EntityTypeDef; 11] = [
     concept(FORM_ISSUER),
     concept(FORM),
     concept(FORM_SECTION),
@@ -151,6 +156,7 @@ pub(crate) static FORMS_ENTITY_TYPES: [EntityTypeDef; 10] = [
     concept(FORM_SUBJECT),
     concept(FORM_TERM),
     concept(DOCUMENT_TYPE),
+    concept(FORMS_REPLAY),
 ];
 
 const fn typed(entity_type: &'static str) -> EndpointKind {
@@ -225,7 +231,8 @@ mod tests {
             assert!(ALL_TYPES.contains(&subtype(&rule.target)), "{rule:?}");
         }
         let declared: Vec<&str> = FORMS_ENTITY_TYPES.iter().map(|t| t.type_name).collect();
-        assert_eq!(declared, ALL_TYPES);
+        assert_eq!(declared[..ALL_TYPES.len()], ALL_TYPES);
+        assert_eq!(declared[ALL_TYPES.len()..], [FORMS_REPLAY]);
     }
 
     #[test]

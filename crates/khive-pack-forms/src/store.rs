@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use khive_changeset::{
-    ChangeSet, CreateOp, CreateTarget, EntityCreateFields, EntityPatch, EntityPreimage, Envelope,
-    LinkOp, NoteCreateFields, Op, UpdateOp, UpdatePatch, UpdatePreimage,
+    ChangeSet, CreateOp, CreateTarget, DeleteOp, DeletePreimage, EntityCreateFields, EntityPatch,
+    EntityPreimage, Envelope, LinkOp, NoteCreateFields, Op, UpdateOp, UpdatePatch, UpdatePreimage,
 };
 use khive_runtime::{
-    AtomicOpFailure, AtomicRunOutcome, EdgeListFilter, KhiveRuntime, NamespaceToken, RuntimeError,
-    VerbRegistry, ENTITY_KEY_ADD_HELD_LABEL,
+    canonical_entity_record, AtomicOpFailure, AtomicRunOutcome, EdgeListFilter, KhiveRuntime,
+    NamespaceToken, RuntimeError, VerbRegistry, ENTITY_KEY_ADD_HELD_LABEL,
 };
 use khive_storage::types::SqlValue;
 use khive_storage::{Edge, Entity, EntityFilter};
@@ -1166,6 +1166,17 @@ impl Writes {
         properties: Map<String, Value>,
     ) -> Result<Uuid, RuntimeError> {
         let id = Uuid::new_v4();
+        self.create_note_with_id(id, note_kind, content, properties)?;
+        Ok(id)
+    }
+
+    pub(crate) fn create_note_with_id(
+        &mut self,
+        id: Uuid,
+        note_kind: &str,
+        content: &str,
+        properties: Map<String, Value>,
+    ) -> Result<(), RuntimeError> {
         self.ops.push(Op::Create(CreateOp {
             id: id128(id),
             namespace: self.namespace.clone(),
@@ -1178,12 +1189,22 @@ impl Writes {
                 decay_factor: None,
             }),
         }));
-        Ok(id)
+        Ok(())
     }
 
     pub(crate) fn link(&mut self, source: Uuid, relation: EdgeRelation, target: Uuid) {
+        self.link_with_id(Uuid::new_v4(), source, relation, target);
+    }
+
+    pub(crate) fn link_with_id(
+        &mut self,
+        id: Uuid,
+        source: Uuid,
+        relation: EdgeRelation,
+        target: Uuid,
+    ) {
         self.ops.push(Op::Link(LinkOp {
-            id: id128(Uuid::new_v4()),
+            id: id128(id),
             namespace: self.namespace.clone(),
             source: id128(source),
             target: id128(target),
@@ -1241,6 +1262,34 @@ impl Writes {
         .map_err(invalid)?;
         self.ops.push(Op::Update(op));
         Ok(())
+    }
+
+    /// Stage the removal of `entity`, which holds `keys`. The write refuses if the row changed
+    /// since it was read.
+    pub(crate) fn delete_entity(
+        &mut self,
+        entity: &Entity,
+        keys: Vec<String>,
+    ) -> Result<(), RuntimeError> {
+        let record = canonical_entity_record(entity, keys)?;
+        self.ops.push(Op::Delete(DeleteOp {
+            target_id: id128(entity.id),
+            hard: true,
+            preimage: DeletePreimage::Entity(Box::new(record)),
+        }));
+        Ok(())
+    }
+
+    /// How many operations and key claims are staged: what one write of them counts against
+    /// [`FORMS_MAX_OPS`].
+    pub(crate) fn staged(&self) -> usize {
+        self.ops.len() + self.keys.len()
+    }
+
+    /// Stage everything `other` staged after what is staged here.
+    pub(crate) fn append(&mut self, other: Writes) {
+        self.ops.extend(other.ops);
+        self.keys.extend(other.keys);
     }
 
     /// Commit every staged operation in one transaction.

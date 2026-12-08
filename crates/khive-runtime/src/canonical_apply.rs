@@ -166,6 +166,19 @@ impl Record {
     }
 }
 
+/// The change-set record of stored entity `row`, which holds `keys`: the preimage a delete of
+/// it carries, so the delete refuses if the row changed since it was read.
+pub fn canonical_entity_record(
+    row: &Entity,
+    keys: Vec<String>,
+) -> RuntimeResult<khive_changeset::EntityRecord> {
+    Ok(khive_changeset::EntityRecord {
+        entity: projection::entity(row)?,
+        keys,
+        aliases: row.aliases.clone(),
+    })
+}
+
 /// The change-set view of a stored entity: its fields, the keys it holds and
 /// its aliases with their origins.
 fn entity_record(

@@ -3,7 +3,9 @@
 //! Wraps `StorageBackend` and query compilation into a single Rust API surface.
 
 mod canonical_apply;
-pub use canonical_apply::{prepare_canonical_changeset, prepare_canonical_changeset_within};
+pub use canonical_apply::{
+    canonical_entity_record, prepare_canonical_changeset, prepare_canonical_changeset_within,
+};
 
 #[cfg(test)]
 mod test_process;

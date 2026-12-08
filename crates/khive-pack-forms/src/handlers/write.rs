@@ -23,6 +23,10 @@ mod item_selectors;
 mod proposed;
 #[path = "replay_necessity.rs"]
 pub(super) mod replay_necessity;
+#[path = "write_replay_stage.rs"]
+mod replay_stage;
+#[path = "write_replay_units.rs"]
+mod replay_units;
 #[path = "write_premises.rs"]
 mod rule_premises;
 #[path = "write_sections.rs"]
@@ -32,9 +36,8 @@ mod write_attempts;
 use crate::store::{
     aliases, document_type_entity_key, document_type_key, field_name_key, form_key,
     form_revision_entity_key, invalid, is_general, is_system, issuer_entity_key, known_as_of,
-    known_as_pairs, known_as_value, label, lost_error, node_content_key, pending_premise,
-    pending_premises, prop, prop_text, property_map, props, quoted_names, scalar,
-    staged_property_text, strings, type_of, wording_key, wordings, DocumentReads, Graph, Writes,
+    known_as_value, label, lost_error, pending_premise, pending_premises, prop, prop_text, props,
+    quoted_names, scalar, strings, type_of, wording_key, wordings, DocumentReads, Graph, Writes,
     FORM_KEY_SEPARATOR, GRAPH_RELATIONS,
 };
 use crate::text::normalize;
@@ -43,6 +46,9 @@ use crate::vocab::{
     FORM_SECTION, FORM_SUBJECT, FORM_TERM, ITEM_KINDS, LINE_RELATIONS, ORIGINS, TERM_LISTS,
     VALUE_TYPES,
 };
+use replay_stage::stage_replay;
+pub(crate) use replay_units::refuse_while_replaying;
+use replay_units::{ReplayIds, ReplayLimits};
 use sections::stage_sections;
 use write_attempts::{attempts, attempts_reading};
 
@@ -2723,239 +2729,72 @@ async fn split_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value,
     }))
 }
 
-fn check_replay_key(
-    name: &str,
-    supplied: &str,
-    computed: Option<String>,
-) -> Result<(), RuntimeError> {
-    match computed {
-        Some(key) if key == supplied => Ok(()),
-        Some(key) => Err(invalid(format!(
-            "replay_key_mismatch: node {name:?} has supplied key {supplied:?}, recomputed key {key:?}"
-        ))),
-        None => Err(invalid(format!(
-            "replay_key_mismatch: node {name:?} has supplied key {supplied:?}, but its content key cannot be computed"
-        ))),
-    }
+/// forms.replay: rebuild an exported graph, in one transaction when it fits in one forms write
+/// and in units otherwise (ADR-223 Amendment 3).
+pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
+    replay_within(ctx, params, ReplayLimits::default()).await
 }
 
-/// forms.replay: rebuild an exported graph in one transaction.
-pub(crate) async fn replay(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
-    attempts(ctx, |graph| replay_from(ctx, params.clone(), graph)).await
+/// forms.replay with its units cut, and the run stopped, as `limits` says.
+async fn replay_within(
+    ctx: &Ctx<'_>,
+    params: Value,
+    limits: ReplayLimits,
+) -> Result<Value, RuntimeError> {
+    attempts(ctx, |graph| {
+        replay_units_from(ctx, params.clone(), graph, limits)
+    })
+    .await
 }
 
 /// forms.replay against `graph`, the namespace as read before the write.
+#[cfg(test)]
 async fn replay_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, RuntimeError> {
+    replay_units_from(ctx, params, graph, ReplayLimits::default()).await
+}
+
+/// forms.replay against `graph`: validate the whole document, then write it as one write, start
+/// a replay of several units, or resume the one the namespace's marker names.
+async fn replay_units_from(
+    ctx: &Ctx<'_>,
+    params: Value,
+    graph: Graph,
+    limits: ReplayLimits,
+) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
+    replay_units::refuse_abandon(&args)?;
     let doc = params::object(&args, "document")?.ok_or_else(|| invalid("document is required"))?;
     replay_necessity::check(doc)?;
     super::replay_premises::check(doc)?;
     rule_origin::replay(doc)?;
-    let nodes = params::list(doc, "nodes")?;
-    let edges = params::list(doc, "edges")?;
-    let log = params::list(doc, "log")?;
-
-    let present: HashSet<String> = graph.nodes().filter_map(|n| graph.key(n.id)).collect();
-
-    let mut ids: HashMap<String, Uuid> = HashMap::new();
-    let mut clashes = Vec::new();
-    for node in nodes {
-        let key = params::text(params::entry(node, "node")?, "key")?;
-        if present.contains(&key) {
-            clashes.push(key.clone());
+    let digest = replay_units::digest(doc)?;
+    match replay_units::marker(ctx).await? {
+        Some(marker) if marker.resumes(&digest) => {
+            let replay = marker.replay_id();
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
+            replay_units::resume(ctx, staged, &digest, replay, marker.written(), limits).await
         }
-        if ids.insert(key.clone(), Uuid::new_v4()).is_some() {
-            return Err(invalid(format!("the document lists node {key} twice")));
-        }
-    }
-    let id_of = |key: &str| -> Result<Uuid, RuntimeError> {
-        ids.get(key).copied().ok_or_else(|| {
-            invalid(format!(
-                "the document refers to {key}, which it does not list"
-            ))
-        })
-    };
-
-    let mut writes = Writes::new(ctx.token);
-    let mut fields = HashMap::new();
-    let mut field_values = Vec::new();
-    // The field of the document that answers to each folded wording.
-    let mut wording_fields: HashMap<String, String> = HashMap::new();
-    for node in nodes {
-        let node = params::entry(node, "node")?;
-        let key = node
-            .get("key")
-            .and_then(scalar)
-            .ok_or_else(|| invalid("key is required"))?;
-        let entity_type = params::text(node, "type")?;
-        if !vocab::ALL_TYPES.contains(&entity_type.as_str()) {
-            return Err(invalid(format!(
-                "node {key} has type \"{entity_type}\", not a forms type"
-            )));
-        }
-        let id = id_of(key.trim())?;
-        let name = params::text(node, "name")?;
-        let mut properties = params::object(node, "properties")?
-            .cloned()
-            .unwrap_or_default();
-        proposed::validate_replay(&entity_type, &properties)?;
-        if entity_type == FORM {
-            if let Some(pending) = properties.get("relations_pending") {
-                check_replay_pending(key.trim(), pending)?;
-            }
-        }
-        if let Some(means) = properties.get("means") {
-            let mapped = strings(Some(means))
-                .iter()
-                .map(|k| id_of(k).map(|id| id.to_string()))
-                .collect::<Result<Vec<_>, _>>()?;
-            properties.insert("means".to_owned(), json!(mapped));
-        }
-        if let Some(groups) = properties.get("premise_groups") {
-            let mapped =
-                super::premises::map_targets(groups, |key| id_of(key).map(|id| id.to_string()))?;
-            properties.insert("premise_groups".to_owned(), mapped);
-        }
-        // A field's names in vocabularies are keys as well as a property.
-        if entity_type == FIELD {
-            for (vocabulary, name) in known_as_pairs(properties.get("known_as")) {
-                writes.add_key(id, field_name_key(&vocabulary, &name));
-            }
-        }
-        // A field claims its name and each alias, as forms.load claims them, and
-        // a general field claims none.
-        let general = properties.get("general").and_then(Value::as_bool) == Some(true);
-        if entity_type == FIELD && !general {
-            let aliases = strings(properties.get("aliases"));
-            let mut seen = HashSet::new();
-            for wording in std::iter::once(&name).chain(&aliases) {
-                let folded = normalize(wording);
-                if folded.is_empty() || !seen.insert(folded.clone()) {
-                    continue;
+        Some(marker) => Err(replay_units::in_progress(&marker)),
+        None => {
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Drawn)?;
+            if replay_units::units(&staged.rows, limits.unit_capacity()).len() == 1 {
+                let mut writes = Writes::new(ctx.token);
+                for row in staged.rows {
+                    writes.append(row.writes);
                 }
-                if let Some(other) = wording_fields.insert(folded, name.clone()) {
-                    return Err(invalid(format!(
-                        "replay_wording_shared: fields \"{other}\" and \"{name}\" of the document both answer to \"{wording}\", nothing was written"
-                    )));
-                }
-                writes.add_key(id, wording_key(wording));
+                let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
+                return Ok(json!({
+                    "replayed": true,
+                    "counts": staged.counts,
+                    "warnings": committed.index_warning.into_iter().collect::<Vec<_>>(),
+                }));
             }
-        }
-        let properties = property_map(properties)?;
-        if entity_type != FIELD_VALUE {
-            check_replay_key(
-                &name,
-                &key,
-                node_content_key(
-                    &entity_type,
-                    &name,
-                    |key| properties.get(key).and_then(staged_property_text),
-                    || None,
-                ),
-            )?;
-        }
-        // A document type and an issuer claim what identifies them, as forms.load claims them.
-        let identity_claim = match entity_type.as_str() {
-            DOCUMENT_TYPE => properties
-                .get("document_type_id")
-                .and_then(staged_property_text)
-                .map(|type_id| document_type_entity_key(&type_id)),
-            FORM_ISSUER => Some(issuer_entity_key(&name)),
-            _ => None,
-        };
-        writes.create_entity_with_id(
-            id,
-            &entity_type,
-            &name,
-            params::opt_text(node, "description")?.as_deref(),
-            properties,
-        );
-        if let Some(claim) = identity_claim {
-            writes.add_key(id, claim);
-        }
-        match entity_type.as_str() {
-            FORM => writes.add_key(id, form_revision_entity_key(&key)?),
-            FIELD => {
-                fields.insert(id, name);
-            }
-            FIELD_VALUE => field_values.push((id, name, key)),
-            _ => {}
+            replay_units::refuse_oversized_rows(&staged.rows, limits)?;
+            let replay = Uuid::new_v4();
+            let staged = stage_replay(ctx.token, doc, &graph, &ReplayIds::Derived(replay))?;
+            replay_units::write_units(ctx, staged, &digest, replay, 0, limits).await
         }
     }
-    // Export chooses the first containing field by name (UUID only breaks ties).
-    let mut parent_fields = HashMap::<Uuid, &str>::new();
-    for edge in edges {
-        let edge = params::entry(edge, "edge")?;
-        let source = id_of(&params::text(edge, "source")?)?;
-        let relation = relation_named(&params::text(edge, "relation")?)?;
-        let target = id_of(&params::text(edge, "target")?)?;
-        if relation == EdgeRelation::Contains {
-            if let Some(name) = fields.get(&source).map(String::as_str) {
-                parent_fields
-                    .entry(target)
-                    .and_modify(|held| *held = (*held).min(name))
-                    .or_insert(name);
-            }
-        }
-        writes.link(source, relation, target);
-    }
-    for (id, name, key) in field_values {
-        check_replay_key(
-            &name,
-            &key,
-            node_content_key(
-                FIELD_VALUE,
-                &name,
-                |_| None,
-                || parent_fields.get(&id).copied(),
-            ),
-        )?;
-    }
-    if !clashes.is_empty() {
-        clashes.sort();
-        return Err(invalid(format!(
-            "{} node(s) of the document are already present, nothing was written: {}",
-            clashes.len(),
-            clashes
-                .iter()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
-    // A replayed field claims its wordings, and a field already here may answer
-    // to one of them or keep it as a former name.
-    if !fields.is_empty() {
-        let held = graph.of_type(FIELD).len();
-        if held > 0 {
-            return Err(invalid(format!(
-                "replay_namespace_holds_fields: the namespace holds {held} field(s); forms.replay writes fields only into a namespace that holds none, nothing was written"
-            )));
-        }
-    }
-    for entry in log {
-        let entry = params::entry(entry, "log entry")?;
-        let properties: Map<String, Value> = params::object(entry, "properties")?
-            .map(|p| {
-                p.iter()
-                    .filter(|(k, _)| LOG_KEYS.contains(&k.as_str()))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let note = writes.create_note(DECISION, &params::text(entry, "content")?, properties)?;
-        for target in params::string_list(entry, "annotates")? {
-            writes.link(note, EdgeRelation::Annotates, id_of(&target)?);
-        }
-    }
-
-    let committed = writes.commit(ctx.runtime, ctx.registry, ctx.token).await?;
-    Ok(json!({
-        "replayed": true,
-        "counts": {"nodes": nodes.len(), "edges": edges.len(), "log": log.len()},
-        "warnings": committed.index_warning.into_iter().collect::<Vec<_>>(),
-    }))
 }
 
 #[cfg(test)]

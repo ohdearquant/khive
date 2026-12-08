@@ -530,9 +530,11 @@ not drawn.
 3. **The marker.** A replay of more than one unit writes, in the same transaction as its first
    unit, one marker entity in the namespace, of the forms type `forms_replay`, with an id drawn at
    random (the replay id), holding the digest, the number of units, the number written and a state
-   (`replaying`), and claiming the key `forms/replay/<digest>`. Every later unit raises the count in
-   the same transaction as its writes, guarded by the marker's revision, so two runs of one replay
-   cannot both write a unit. The last unit deletes the marker in its transaction. A namespace holds
+   (`replaying`), and claiming the keys `forms/replay/<digest>` and `forms/replay`. The second key
+   is one per namespace, so of two replays that start at once, each having read no marker, only one
+   first unit commits; the other loses that key and writes nothing. Every later unit raises the
+   count in the same transaction as its writes, guarded by the marker's revision, so two runs of
+   one replay cannot both write a unit. The last unit deletes the marker in its transaction. A namespace holds
    a replay in progress exactly while it holds a marker.
 4. **Ids.** In a replay of more than one unit, every row the replay writes gets the id made of the
    first 16 bytes of SHA-256 over the ASCII string `khive-forms-replay-v1`, a zero byte, the 16 bytes

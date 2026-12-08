@@ -1335,3 +1335,6 @@ async fn a_field_reached_outside_the_document_reads_the_whole_namespace() {
     assert_eq!(seen, [2]);
     assert_eq!(answer, json!(2));
 }
+
+#[path = "write_replay_units_tests.rs"]
+mod replay_units_tests;
