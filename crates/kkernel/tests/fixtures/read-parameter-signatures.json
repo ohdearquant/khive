@@ -223,7 +223,8 @@
   "forms.lint": [],
   "forms.neighbourhood": [
     ["depth", "integer", false],
-    ["node", "string", true]
+    ["node", "string", false],
+    ["nodes", "array of string", false]
   ],
   "forms.resolve": [
     ["form", "string", false],
