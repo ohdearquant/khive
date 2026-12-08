@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
   struct literal that names every field must set it (`scope: None`).
 
+### Git
+
+- **`git.check_runs` reads the check runs at a commit.** It takes a full commit id, or a branch
+  whose head it reads once by exact name, and returns the runs in the checks shape `git.pr_state`
+  returns, with the same conclusion filter, counts and 500-run cap. A run of a job that runs only
+  on a push carries the id `git.check_log` takes. It is a repository read and writes no receipt.
+
 ### Server, configuration and CLI
 
 - **The MCP client no longer waits without a bound for a daemon that is booting.** After its
@@ -42,6 +49,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then returns `daemon_slow` with `phase: "before_dispatch"` and `domain_disposition:
   "not_committed"`, so the request can be retried. The client still never falls back to local
   dispatch while a boot may be in progress (#7546).
+- **A read refused because the request's read deadline passed now says so.** Its message ends
+  with the deadline's seconds, that it passed while this read was running, and that
+  `KHIVE_REQUEST_READ_TIMEOUT_SECS` sets it, from 1 to 86400 seconds, and the failed entry
+  carries `read_deadline_secs`. Its kind, code and disposition are unchanged, and a read stopped
+  by a cancellation or by a shorter budget inside the request reads as before. `kkernel exec`
+  help now says that each `--ops-file` chunk of up to 100 ops, `--serial` or not, runs under one
+  such deadline from the chunk's start, and an `--ops-file` run in which any op failed or aborted
+  ends by printing those counts on stderr, with or without `--strict` (#7563).
+- **Under `kkernel exec --ops-file --serial`, each op gets a read deadline of its own.** It is
+  `KHIVE_REQUEST_READ_TIMEOUT_SECS` seconds, widened only for that op's own `comm.inbox` wait, and
+  starts when the op starts, so a chunk's later ops no longer lose the time its earlier ones used.
+  An op refused at its deadline fails alone, and the next op starts with a full deadline
+  (ADR-099 Amendment 8). Without `--serial` a chunk keeps one deadline shared by its ops, and
+  inline `exec`, the MCP `request` tool and the daemon keep one per request. The refusal now
+  reads "the read deadline", and where a `comm.inbox` wait widened the deadline past the setting
+  it names the setting's seconds and the wait. `khive_storage::scope_request_read_ceiling` takes
+  the setting the deadline came from, and `request_read_ceiling_passed` returns a
+  `PassedReadCeiling` with both (#7564).
 
 ### Python client
 
@@ -60,6 +85,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   store-wide read could fill every page with other recipients' older pending entries, so a
   recipient's own acknowledgements were never reached. Migration V73 adds the index the new read
   uses (#7543).
+
+### Forms and operations
+
+- **`forms.neighbourhood` answers a list of names against one read of the forms graph.** The new
+  `nodes` parameter takes 1 to 1,000 node names in place of `node` and returns
+  `{depth, replies}`, one entry per name in the order given: `{node, reply}` with the reply
+  `node` would give, or `{node, refused}` with the refusal it would give. A call naming both
+  `node` and `nodes`, an empty or longer list, or a bad depth is refused whole (#7561).
+- **`operation.define` no longer reads the forms graph once per name it checks.** The fields
+  its steps produce, the places it names and the document types it names are each checked with
+  one list read, and the graph write reads one target's field links with one list read. With 60
+  produced fields beside 100 loaded forms of 74 lines, a define loads the forms graph 3 times.
+  Refusals keep their codes and messages. `operation.frontier` and `operation.resolve` still
+  read one name per call (#7561).
 
 ## [0.27.0] - 2026-12-07
 

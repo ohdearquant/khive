@@ -31,7 +31,9 @@ use crate::graph::{
     Target, TypeGraph, FIELD, GRAPH_REVISION, OPERATION_TYPE, REQUIREMENT, SLOT, STATUS_WORD,
     STEP_TYPE,
 };
-use crate::pack::{checked_definition, col_i64, col_opt_text, col_text, forms_read, stmt, text};
+use crate::pack::{
+    checked_definition, col_i64, col_opt_text, col_text, neighbourhoods, stmt, text,
+};
 
 /// How many times one id is read and tried before its write is reported failed.
 const ATTEMPTS: usize = 3;
@@ -567,19 +569,38 @@ async fn live(
     Ok(live)
 }
 
-async fn field_id(
+/// The id of each field in `names`, or why it has none, read in one `forms.neighbourhood` call
+/// (ADR-222 A22.2). Each outcome is the one a read of that field alone gave. A call refused as
+/// a whole leaves its refusal for every name it carried, so whichever of them a plan reaches
+/// first fails with it.
+async fn field_ids(
     registry: &VerbRegistry,
     token: &NamespaceToken,
-    name: &str,
-) -> Result<Uuid, String> {
-    let reply = forms_read(
-        registry,
-        token,
-        "forms.neighbourhood",
-        json!({ "node": name }),
-    )
-    .await
-    .map_err(reason)?;
+    names: &[String],
+) -> BTreeMap<String, Result<Uuid, String>> {
+    let mut ids = BTreeMap::new();
+    let mut last_refusal: Option<String> = None;
+    let mut read = neighbourhoods(registry, token, None, names)
+        .await
+        .into_iter();
+    for name in names {
+        let outcome = match read.next() {
+            Some(read) => field_of(name, read),
+            // The list ends early only after a call refused as a whole, whose refusal is its
+            // last entry; it stands for every name not answered.
+            None => Err(last_refusal
+                .clone()
+                .unwrap_or_else(|| format!("the forms pack gave no answer for field \"{name}\""))),
+        };
+        last_refusal = outcome.as_ref().err().cloned();
+        ids.insert(name.clone(), outcome);
+    }
+    ids
+}
+
+/// A field's id from its `forms.neighbourhood` reply, or why it has none.
+fn field_of(name: &str, read: Result<Value, RuntimeError>) -> Result<Uuid, String> {
+    let reply = read.map_err(reason)?;
     if reply["node"]["type"].as_str() != Some("field") {
         return Err(format!("field \"{name}\" is not loaded in the forms pack"));
     }
@@ -726,7 +747,29 @@ pub(crate) async fn plan_between(
         .filter(|(edge, (_, held))| desired.edges.get(*edge).map(clean).as_ref() != Some(held))
         .map(|(_, (edge_id, _))| *edge_id)
         .collect();
-    let mut fields: BTreeMap<String, Uuid> = BTreeMap::new();
+    // The fields this target's planned links point to are read in one call (ADR-222 A22.2);
+    // the loop below meets each outcome where it met the field's own read before.
+    let linked: Vec<String> = desired
+        .edges
+        .iter()
+        .filter(|(edge, properties)| {
+            !live
+                .edges
+                .get(*edge)
+                .is_some_and(|(_, held)| *held == clean(properties))
+        })
+        .filter_map(|(edge, _)| match &edge.target {
+            Target::Field(name) => Some(name.clone()),
+            Target::Node(_) => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let fields = if linked.is_empty() {
+        BTreeMap::new()
+    } else {
+        field_ids(registry, token, &linked).await
+    };
     let mut links = Vec::new();
     for (edge, properties) in &desired.edges {
         let wanted = clean(properties);
@@ -755,14 +798,10 @@ pub(crate) async fn plan_between(
                     node.id
                 }
             },
-            Target::Field(name) => match fields.get(name) {
-                Some(field) => *field,
-                None => {
-                    let field = field_id(registry, token, name).await?;
-                    fields.insert(name.clone(), field);
-                    field
-                }
-            },
+            Target::Field(name) => fields
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("no read of field \"{name}\" was planned")))?,
         };
         links.push(Op::Link(LinkOp {
             id: id128(Uuid::new_v4()),
