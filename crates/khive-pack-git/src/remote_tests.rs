@@ -534,6 +534,13 @@ impl RemoteTransport for Recording {
             }
             return Err(RemoteError::Refused);
         }
+        if let Some(branch) = path.strip_prefix(&format!("repos/{SLUG}/git/ref/heads/")) {
+            // A test that sets branch references is answered from them alone, a branch it did
+            // not set being one the platform does not hold; any other answers with the head.
+            if !s.refs.is_empty() {
+                return s.refs.get(branch).cloned().ok_or(RemoteError::Refused);
+            }
+        }
         if path.contains("/git/ref/heads/") {
             return Ok(json!({"object":{"sha":s.head}}));
         }
@@ -568,9 +575,6 @@ impl RemoteTransport for Recording {
         }
         if path.contains("/reviews?") {
             return Ok(json!(s.reviews));
-        }
-        if let Some(branch) = path.strip_prefix(&format!("repos/{SLUG}/git/ref/heads/")) {
-            return s.refs.get(branch).cloned().ok_or(RemoteError::Refused);
         }
         if let Some(rest) = path.strip_prefix(&format!("repos/{SLUG}/commits/")) {
             if !rest.contains('/') {
