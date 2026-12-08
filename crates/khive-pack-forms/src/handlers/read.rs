@@ -358,10 +358,22 @@ fn forms_cited(graph: &Graph, ids: Vec<Uuid>) -> Vec<Value> {
         .collect()
 }
 
-/// forms.neighbourhood: what surrounds one node.
+/// The most node names one forms.neighbourhood call answers (ADR-222 A22.1).
+const MOST_NODES: usize = 1_000;
+
+/// forms.neighbourhood: what surrounds one node, or each node of a list, all read against one
+/// load of the forms graph (ADR-222 A22.1).
 pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value, RuntimeError> {
     let args = params::args(params)?;
-    let spec = params::text(&args, "node")?;
+    let listed = match (args.get("node"), args.get("nodes")) {
+        (_, None | Some(Value::Null)) => None,
+        (None | Some(Value::Null), Some(nodes)) => Some(node_list(nodes)?),
+        (Some(_), Some(_)) => return Err(invalid("give node or nodes, not both")),
+    };
+    let spec = match listed {
+        None => params::text(&args, "node")?,
+        Some(_) => String::new(),
+    };
     let depth = match args.get("depth") {
         None | Some(Value::Null) => 1,
         Some(value) => value
@@ -370,8 +382,47 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             .ok_or_else(|| invalid("depth must be 1, 2 or 3"))? as usize,
     };
     let graph = Graph::load(ctx.runtime, ctx.token).await?;
-    let root = find_node(&graph, &spec)?;
+    let Some(names) = listed else {
+        return surroundings(&graph, find_node(&graph, &spec)?, depth);
+    };
+    let mut replies = Vec::with_capacity(names.len());
+    for (given, name) in names {
+        // A name the one-name form refuses for itself (no node by that name, a malformed
+        // name) is refused in its own entry; any other failure refuses the whole call.
+        let entry = match find_node(&graph, &name) {
+            Ok(root) => json!({ "node": given, "reply": surroundings(&graph, root, depth)? }),
+            Err(RuntimeError::InvalidInput(message)) => {
+                json!({ "node": given, "refused": message })
+            }
+            Err(error) => return Err(error),
+        };
+        replies.push(entry);
+    }
+    Ok(json!({ "depth": depth, "replies": replies }))
+}
 
+/// The names of a `nodes` list, each as given and as `node` would read it.
+fn node_list(value: &Value) -> Result<Vec<(Value, String)>, RuntimeError> {
+    let Value::Array(entries) = value else {
+        return Err(invalid("nodes must be a list of node names"));
+    };
+    if entries.is_empty() || entries.len() > MOST_NODES {
+        return Err(invalid(format!(
+            "nodes must list 1 to {MOST_NODES} node names; got {}",
+            entries.len()
+        )));
+    }
+    entries
+        .iter()
+        .map(|entry| match scalar(entry) {
+            Some(name) if !name.trim().is_empty() => Ok((entry.clone(), name.trim().to_owned())),
+            _ => Err(invalid("each entry of nodes must be a non-empty string")),
+        })
+        .collect()
+}
+
+/// What surrounds `root` within `depth` edges: the reply forms.neighbourhood gives for one node.
+fn surroundings(graph: &Graph, root: &Entity, depth: usize) -> Result<Value, RuntimeError> {
     let mut reached = vec![root.id];
     let mut within = HashSet::from([root.id]);
     let mut frontier = vec![root.id];
@@ -421,20 +472,20 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
     edges.dedup();
 
     let mut reply = json!({
-        "node": node_view(&graph, root),
+        "node": node_view(graph, root),
         "depth": depth,
-        "nodes": others.iter().map(|n| node_view(&graph, n)).collect::<Vec<_>>(),
+        "nodes": others.iter().map(|n| node_view(graph, n)).collect::<Vec<_>>(),
         "edges": edges.iter().map(|(s, r, t)| json!({"source": s, "relation": r, "target": t})).collect::<Vec<_>>(),
     });
     match type_of(root) {
         FORM_RULE => {
             if let Some(groups) = premises::of(root)? {
-                reply["when"] = premises::view(&graph, &groups)?;
+                reply["when"] = premises::view(graph, &groups)?;
             }
         }
         FORM => {
             let key = graph.key(root.id).unwrap_or_default();
-            reply["outline"] = outline(&graph, root)?;
+            reply["outline"] = outline(graph, root)?;
             let mut subjects: Vec<&Entity> = graph.subjects_of(&key).into_values().collect();
             subjects.sort_by(|a, b| a.name.cmp(&b.name));
             reply["subjects"] = Value::Array(subjects.into_iter().map(subject_view).collect());
@@ -443,18 +494,18 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             reply["relations_pending"] = prop(root, "relations_pending")
                 .cloned()
                 .unwrap_or(json!([]));
-            reply["rules"] = json!(rules_of(&graph, &key)?);
+            reply["rules"] = json!(rules_of(graph, &key)?);
             reply["related"] = json!({
-                "competes_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::CompetesWith)),
-                "composed_with": forms_cited(&graph, graph.either(root.id, EdgeRelation::ComposedWith)),
-                "precedes": forms_cited(&graph, graph.out(root.id, EdgeRelation::Precedes)),
-                "preceded_by": forms_cited(&graph, graph.incoming(root.id, EdgeRelation::Precedes)),
-                "depends_on": forms_cited(&graph, graph.out(root.id, EdgeRelation::DependsOn)),
-                "required_by": forms_cited(&graph, graph.incoming(root.id, EdgeRelation::DependsOn)),
+                "competes_with": forms_cited(graph, graph.either(root.id, EdgeRelation::CompetesWith)),
+                "composed_with": forms_cited(graph, graph.either(root.id, EdgeRelation::ComposedWith)),
+                "precedes": forms_cited(graph, graph.out(root.id, EdgeRelation::Precedes)),
+                "preceded_by": forms_cited(graph, graph.incoming(root.id, EdgeRelation::Precedes)),
+                "depends_on": forms_cited(graph, graph.out(root.id, EdgeRelation::DependsOn)),
+                "required_by": forms_cited(graph, graph.incoming(root.id, EdgeRelation::DependsOn)),
             });
         }
         FIELD => {
-            reply["field"] = field_reply(&graph, root);
+            reply["field"] = field_reply(graph, root);
             let asking: Vec<&Entity> = graph
                 .items_of_field(root.id)
                 .into_iter()
@@ -518,13 +569,13 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
             stated_by.dedup();
             reply["stated_by"] = Value::Array(stated_by);
             let (general, broader) = graph.containing_fields(root.id);
-            reply["general"] = json!(names(&graph, &general));
-            reply["broader"] = json!(names(&graph, &broader));
-            reply["narrower"] = json!(names(&graph, &graph.children_of_field(root.id)));
+            reply["general"] = json!(names(graph, &general));
+            reply["broader"] = json!(names(graph, &broader));
+            reply["narrower"] = json!(names(graph, &graph.children_of_field(root.id)));
         }
         FORM_SUBJECT => {
             reply["subject"] = subject_view(root);
-            reply["fields"] = json!(fields_asked_of(&graph, root));
+            reply["fields"] = json!(fields_asked_of(graph, root));
         }
         FORM_TERM => {
             // Every subject this term names, as its kind, its role or one of
@@ -573,7 +624,7 @@ pub(crate) async fn neighbourhood(ctx: &Ctx<'_>, params: Value) -> Result<Value,
                     .map(|s| {
                         let mut view = subject_view(s);
                         view["form"] = json!(prop_text(s, "form_key"));
-                        view["fields"] = json!(fields_asked_of(&graph, s));
+                        view["fields"] = json!(fields_asked_of(graph, s));
                         view
                     })
                     .collect(),

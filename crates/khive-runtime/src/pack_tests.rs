@@ -97,6 +97,7 @@ const KNOWN_ADMISSION_UNSAFE_VERBS: &[&str] = &[
     "db_diagnostics",
     "exec.tree_diff",
     "git.check_log",
+    "git.check_runs",
     "git.checkout",
     "git.diff",
     "git.gates",
@@ -743,7 +744,7 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         }
     }
     static TOOL_HANDLERS: [HandlerDef; 2] = [handler("tool.check"), handler("tool.describe")];
-    static GIT_HANDLERS: [HandlerDef; 10] = [
+    static GIT_HANDLERS: [HandlerDef; 11] = [
         handler("git.receipts"),
         handler("git.gates"),
         handler("git.status"),
@@ -754,6 +755,7 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         handler("git.issue"),
         handler("git.issue_list"),
         handler("git.check_log"),
+        handler("git.check_runs"),
     ];
 
     let mut builder = VerbRegistryBuilder::new();
@@ -784,6 +786,7 @@ fn policy_decision_receipts_are_admission_unsafe_under_trusted_owners() {
         "git.issue",
         "git.issue_list",
         "git.check_log",
+        "git.check_runs",
     ] {
         assert!(
             !registry.admission_degrade_safe_probe(verb),
