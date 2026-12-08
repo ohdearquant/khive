@@ -103,7 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   person fills in), or by `forms.add_item` on a loaded form and then `forms.same` with
   `new_field` when the reply is `no_match`. The `operation.define` help says the same and gives a
   worked example: load a one-line system register, then define a type whose step produces its
-  field. The refusal's code is unchanged.
+  field. The refusal's code is unchanged (#7566).
 
 ## [0.27.0] - 2026-12-07
 
