@@ -541,6 +541,17 @@
     ["type_namespace", "string", false],
     ["version", "integer", false]
   ],
+  "operation.trace": [
+    ["operation", "string", true],
+    ["voided", "string", false]
+  ],
+  "operation.traces": [
+    ["act_type", "string", false],
+    ["document_type", "string", false],
+    ["goal", "string", false],
+    ["typed", "boolean", false],
+    ["voided", "string", false]
+  ],
   "projects.describe": [
     ["project", "string", true]
   ],

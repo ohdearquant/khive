@@ -84,7 +84,14 @@ One declaration changed after the second revision:
   loads the forms graph once and answers each listed name with the reply or refusal a call naming
   it as `node` gives. It writes nothing.
 
-The git, memory, kg and forms paths are within the correspondingly named pack crates.
+Two read handlers were added after it:
+
+- `operation.trace` (`operation`, `voided`) and `operation.traces` (`goal`, `document_type`,
+  `act_type`, `typed`, `voided`): `pack_trace.rs` reads the operations and records the caller
+  reads and computes each trace in memory. `voided` chooses whether sent-back records stay in the
+  trace. Neither writes.
+
+The git, memory, kg, forms and operation paths are within the correspondingly named pack crates.
 
 ## Validation
 

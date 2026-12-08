@@ -12,6 +12,7 @@ mod graph_write;
 mod pack;
 mod resolve;
 mod schema;
+mod trace;
 
 pub use pack::OperationPack;
 

@@ -237,6 +237,8 @@ ids remain globally unique, and import never replaces a held operation.
 | `operation.decide`         | one decision                                      |
 | `operation.export_records` | nothing                                           |
 | `operation.import_records` | operations and their records                      |
+| `operation.trace`          | nothing                                           |
+| `operation.traces`         | nothing                                           |
 
 ## Rust history measure
 

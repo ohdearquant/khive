@@ -3929,7 +3929,7 @@ accepted (controls).
 
 ## Amendment 20 (2026-12-05): what a trace element reads
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08. It does not change the status of the base ADR.
 
 A15.4 defines a trace element and the order between elements, and leaves five readings open: where
 before and after an element fall for its field names, which role a binding lookup gives when
@@ -3981,6 +3981,12 @@ between. Bindings that give more than one distinct role are not resolved by the 
 recorded in: `trace` refuses with `trace_role_ambiguous`, naming the operation, the record and the
 roles, and returns nothing else.
 
+Under `voided=drop` (A15.4) a document's element follows the acts that are kept. A document named
+only by an act that an observation sent back is an element of its own, read as a document no act
+names: the document was issued and not sent back. A kept act that names a document an observation
+sent back keeps that document's type: an act's document type is read from the document record it
+names, and drop leaves that record out of the elements, not out of what an act names.
+
 ### A20.3 An act on a typed operation
 
 An act on a typed operation names no `document` or `document_type`; its step gives the document
@@ -3991,7 +3997,12 @@ the step type names none. Every stored step type names an act, since `act` defau
 name (A2.1), so no element lacks an act type. An act whose record names a step the pinned version
 does not give has no step type to read, and `trace` refuses with `trace_step_unknown`, naming the
 operation, the record and the step. `record` refuses such an act (`unknown_step`), so only an
-imported record can carry one (A10.5).
+imported record can carry one (A10.5). An act on a typed operation whose record names neither
+`step` nor `steps` is placed on no step, has no step type to read either, and `trace` refuses it
+with `trace_step_unknown`, naming the operation and the record. `record` writes no such act: it
+places an act on a typed operation on at least one step or refuses it (`act_unplaced`,
+`act_ambiguous`, A3.6). `import_records` runs none of those checks again, so an imported record can
+be one.
 
 An act placed on several steps (A3.6) is one element when those steps give the same act type, role
 and document type. `record` places an act given by `act_type` only on steps whose step type has that
@@ -4024,7 +4035,9 @@ record, reply or stored line changes.
 Each element's act type carries section 2's key for a node of that act type,
 `operation/act_type/<canonical name>`, and its document type carries the key the forms pack gives a
 document type node, `forms/document_type/<id>`. An element whose document type is null carries a
-null document type key; no `forms/document_type/` key is formed for it. The act type key is the key
+null document type key; no `forms/document_type/` key is formed for it. An element whose act type is
+null, the element of a document record that no act names (A15.4), carries a null act type key; no
+`operation/act_type/` key is formed for it. The act type key is the key
 such a node holds when one is written. `trace` writes no node and does not say that the node
 exists; the working graph (A2.10) writes no `act_type` node today, and writing them is a separate
 change. `trace` and `traces` stay read-only.
@@ -4043,6 +4056,18 @@ operations the token reads (A15.4), so every matched operation is grouped or ref
 every operation the filter matched, and the group counts and the refused rows add up to N. No
 operation is left out or grouped under an element it does not resolve to. The four codes are new,
 and a `traces` read with no refused operation gives `refused` empty.
+
+`traces` reads the operations of the namespaces the token reads that `typed` and `goal` select,
+both narrowed in the store's query, and refuses with `traces_too_large` when more than 10000 of them
+remain, before it reads any record. `document_type` and `act_type` are applied after that, to each
+operation's records: on a typed operation an act's act type and document type are those of the step
+types of its pinned version, which the query does not read. A caller narrows a refused read by
+`typed`, `goal` or the namespaces it reads. Under `voided=drop` the filter matches only the records
+the trace keeps.
+
+`trace` gives beside each element `directly_before`: the positions, in its elements, of the
+elements directly before it. `traces` gives beside each element of a group `before`: every element
+before it, directly or not, as elements. The two names are two readings of the order.
 
 Acceptance arms:
 
@@ -4073,8 +4098,15 @@ Acceptance arms:
   and an imported act naming a step the pinned version does not give refuses with
   `trace_step_unknown`.
 - An imported act on two steps that give different document types and different roles refuses with
-  `trace_document_type_ambiguous` alone. With two refusing records, the refusal names the earlier
-  in sequence.
+  `trace_document_type_ambiguous` alone. With two refusing records, the refusal names the first in
+  section 9's order, though it was written after the other. An imported act on a typed operation
+  placed on no step refuses with `trace_step_unknown`.
+- Under `voided=drop` a document named only by an act that was sent back is an element of its own,
+  and a kept act naming a document that was sent back keeps that document's type. Over one
+  population, `keep` and `drop` give their group counts side by side, and an operation whose only
+  act of the filtered act type was sent back is matched under `keep` and not under `drop`. `goal`
+  and `typed` select in the query: the operations of another goal, or of the other kind, are not
+  matched.
 - A document type whose form asks a field that an earlier element's document type states comes
   after that element; with the asking line removed from the current revision the pair is unordered
   (control). An attachment requiring line orders as before. Two documents of one type whose form
@@ -4085,6 +4117,7 @@ Acceptance arms:
 - Each element carries `operation/act_type/<canonical name>` and `forms/document_type/<id>`, and
   the working graph holds the same nodes before and after the read. An untyped act that names
   neither `document` nor `document_type` carries a null document type and a null document type key.
+  A document record that no act names carries a null act type and a null act type key.
 - A `traces` filter matching one refusing operation and two readable ones returns the two grouped,
   one `refused` row naming the operation and its code, and N = 3.
 

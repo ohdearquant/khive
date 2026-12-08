@@ -217,6 +217,10 @@ caller's credential and writes no receipt and no blob, so it is admitted as a re
 like `git.pr_state`. Like the other gated git reads it dispatches `tool.check`, so
 its policy decision row is retained under admission pressure.
 
+Revision `domain-effects-v53` classifies `operation.trace` and `operation.traces`
+as `Read`: they read operations, their records and the forms pack's lines and
+write nothing.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -424,6 +428,8 @@ its policy decision row is retained under admission pressure.
 | `operation.open`                  | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.record`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.resolve`               | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.trace`                 | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.traces`                | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `projects.describe`               | Read   | Verb       | [khive-pack-projects/src/pack.rs](../../../khive-pack-projects/src/pack.rs)                         |
 | `projects.list`                   | Read   | Verb       | [khive-pack-projects/src/pack.rs](../../../khive-pack-projects/src/pack.rs)                         |
 | `propose`                         | Write  | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs)                     |
