@@ -1070,7 +1070,7 @@ Acceptance:
 
 ## Amendment 9 (2026-12-08): a pack may pass its own operation maximum
 
-Status: Proposed 2026-12-08. Refs #7558.
+Status: Accepted 2026-12-08 (#7576). Refs #7558.
 
 ### Context
 
