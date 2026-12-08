@@ -56,7 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads "the read deadline", and where a `comm.inbox` wait widened the deadline past the setting
   it names the setting's seconds and the wait. `khive_storage::scope_request_read_ceiling` takes
   the setting the deadline came from, and `request_read_ceiling_passed` returns a
-  `PassedReadCeiling` with both.
+  `PassedReadCeiling` with both (#7564).
 
 ### Python client
 
