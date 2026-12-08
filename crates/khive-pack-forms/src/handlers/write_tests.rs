@@ -7,6 +7,7 @@ use khive_runtime::{
 use khive_types::{Namespace, Pack};
 
 use super::*;
+use crate::store::lost_on;
 use crate::FormsPack;
 
 struct Harness {
