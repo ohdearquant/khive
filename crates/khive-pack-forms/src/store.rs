@@ -1303,15 +1303,6 @@ impl Writes {
         Ok(())
     }
 
-    /// The keys this write claims on entity `id`.
-    pub(crate) fn keys_of(&self, id: Uuid) -> Vec<String> {
-        self.keys
-            .iter()
-            .filter(|(holder, _)| *holder == id)
-            .map(|(_, key)| key.clone())
-            .collect()
-    }
-
     /// How many operations and key claims are staged: what one write of them counts against
     /// [`FORMS_MAX_OPS`].
     pub(crate) fn staged(&self) -> usize {

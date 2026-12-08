@@ -851,6 +851,117 @@ async fn a_stopped_abandon_is_finished_by_the_same_call() {
     holds_exactly(&ctx, &doc).await;
 }
 
+/// How the keys of a node of unit one are changed by hand before the abandon.
+#[derive(Clone, Copy)]
+enum HandKeys {
+    /// One key the node holds is removed from the store.
+    Removed,
+    /// A keyed concept is merged into the node through the kg pack, which moves its key there.
+    Added,
+}
+
+/// Stopped after unit one, the keys of a node of unit one changed by hand: `abandon: true` with
+/// the same document still finishes, and the namespace exports as it did before the replay.
+async fn abandons_after_hand_changed_keys(change: HandKeys) {
+    let doc = every_kind_export().await;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let before = empty_export(&ctx).await;
+    let limits = cut_into(&staged(&ctx, &doc).await.rows, 3);
+    replay_within(
+        &ctx,
+        json!({"document": doc.clone()}),
+        stopping_after(limits, 1),
+    )
+    .await
+    .expect("unit one is written");
+    let replay = marker_of(&ctx).await.expect("a marker").replay_id();
+    let held = ctx
+        .runtime
+        .held_entity_keys(ctx.token)
+        .await
+        .expect("held keys");
+    let node = held
+        .into_iter()
+        .find(|held| held.entity_id != replay)
+        .expect("a node of unit one holds a key");
+    match change {
+        HandKeys::Removed => {
+            let removed = ctx
+                .runtime
+                .sql()
+                .writer()
+                .await
+                .expect("writer")
+                .execute(khive_storage::SqlStatement::new(
+                    "DELETE FROM entity_keys WHERE namespace = ?1 AND entity_id = ?2 \
+                     AND key = ?3 AND released_at IS NULL",
+                    vec![
+                        khive_storage::SqlValue::Text(ctx.token.namespace().as_str().to_owned()),
+                        khive_storage::SqlValue::Text(node.entity_id.to_string()),
+                        khive_storage::SqlValue::Text(node.key.clone()),
+                    ],
+                ))
+                .await
+                .expect("the key row is removed");
+            assert_eq!(removed, 1);
+        }
+        HandKeys::Added => {
+            let created = harness
+                .registry
+                .dispatch(
+                    "create",
+                    json!({"kind": "concept", "name": "Added by hand", "key": "hand/added", "skip_dedup_check": true}),
+                )
+                .await
+                .expect("the kg pack creates a keyed concept");
+            let from = created["id"].as_str().expect("an id").to_owned();
+            harness
+                .registry
+                .dispatch(
+                    "merge",
+                    json!({"kind": "entity", "into_id": node.entity_id.to_string(), "from_id": from, "force": true}),
+                )
+                .await
+                .expect("the kg pack merges the concept into the node");
+        }
+    }
+    let now: Vec<String> = ctx
+        .runtime
+        .held_entity_keys(ctx.token)
+        .await
+        .expect("held keys")
+        .into_iter()
+        .filter(|held| held.entity_id == node.entity_id)
+        .map(|held| held.key)
+        .collect();
+    match change {
+        HandKeys::Removed => assert!(!now.contains(&node.key), "{now:?}"),
+        HandKeys::Added => assert!(now.iter().any(|key| key == "hand/added"), "{now:?}"),
+    }
+
+    let reply = replay_within(
+        &ctx,
+        json!({"document": doc.clone(), "abandon": true}),
+        limits,
+    )
+    .await
+    .expect("the abandon finishes");
+    assert_eq!(reply["abandoned"], true, "{reply}");
+    holds_as_before(&ctx, &before, &doc, replay).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandon_finishes_after_a_key_of_a_node_was_removed_by_hand() {
+    abandons_after_hand_changed_keys(HandKeys::Removed).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandon_finishes_after_a_key_was_merged_into_a_node_by_hand() {
+    abandons_after_hand_changed_keys(HandKeys::Added).await;
+}
+
 /// An abandon run that read the marker before another abandon removed a unit is refused as a
 /// lost write and deletes nothing. Both runs read the marker as abandoning, so only its count of
 /// written units tells the stale run from the store.

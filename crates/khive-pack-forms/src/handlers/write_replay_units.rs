@@ -697,7 +697,8 @@ pub(super) async fn abandon(
 }
 
 /// Stage the removal of every row of `rows` the store holds: the edges and links first, then
-/// the log entries, then the nodes with the keys their unit claimed.
+/// the log entries, then the nodes. A node is deleted with the keys the store holds for it, not
+/// the keys its unit claimed, so a node whose keys were changed by hand since is still removed.
 async fn stage_removal(
     ctx: &Ctx<'_>,
     rows: &[Row],
@@ -706,16 +707,21 @@ async fn stage_removal(
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     let mut notes = Vec::new();
-    let mut keys: HashMap<Uuid, Vec<String>> = HashMap::new();
     for row in rows {
         for (id, kind) in &row.ids {
             match kind {
-                RowKind::Node(_) => {
-                    nodes.push(*id);
-                    keys.insert(*id, row.writes.keys_of(*id));
-                }
+                RowKind::Node(_) => nodes.push(*id),
                 RowKind::Edge => edges.push(*id),
                 RowKind::Note => notes.push(*id),
+            }
+        }
+    }
+    let mut keys: HashMap<Uuid, Vec<String>> = HashMap::new();
+    if !nodes.is_empty() {
+        let wanted: HashSet<Uuid> = nodes.iter().copied().collect();
+        for held in ctx.runtime.held_entity_keys(ctx.token).await? {
+            if wanted.contains(&held.entity_id) {
+                keys.entry(held.entity_id).or_default().push(held.key);
             }
         }
     }
