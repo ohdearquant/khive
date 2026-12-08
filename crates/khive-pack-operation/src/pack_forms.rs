@@ -355,7 +355,9 @@ pub(super) fn summary(type_: &Compiled) -> Value {
 /// Refuse a requirement or product that names a field the forms pack does not hold, or names
 /// it by anything but its canonical name in some case and spacing. The distinct names are read
 /// in one `forms.neighbourhood` call (ADR-222 A22.2) and decided in order, each as its own read
-/// was decided. Returns each field by its folded name: its canonical name and its value type.
+/// was decided. A blank name is read alone, in its place: a `nodes` list holding one is refused
+/// as a whole, which would refuse it with another message and in the place of the list's first
+/// name. Returns each field by its folded name: its canonical name and its value type.
 pub(super) async fn read_fields(
     params: &Params,
     named: &BTreeSet<String>,
@@ -363,13 +365,17 @@ pub(super) async fn read_fields(
     token: &NamespaceToken,
 ) -> Result<BTreeMap<String, (String, String)>, RuntimeError> {
     let mut fields = BTreeMap::new();
-    if named.is_empty() {
-        return Ok(fields);
+    let names: Vec<String> = named
+        .iter()
+        .filter(|name| !name.trim().is_empty())
+        .cloned()
+        .collect();
+    let mut read = if names.is_empty() {
+        Vec::new()
+    } else {
+        neighbourhoods(registry, token, None, &names).await
     }
-    let names: Vec<String> = named.iter().cloned().collect();
-    let mut read = neighbourhoods(registry, token, None, &names)
-        .await
-        .into_iter();
+    .into_iter();
     for field in named {
         let unknown = |why: &str| {
             params.refused(Refusal::new(
@@ -377,7 +383,18 @@ pub(super) async fn read_fields(
                 format!("field \"{field}\" {why}; load it with forms.load"),
             ))
         };
-        let reply = match read.next().unwrap_or_else(|| Err(unanswered(field))) {
+        let answer = if field.trim().is_empty() {
+            forms_read(
+                registry,
+                token,
+                "forms.neighbourhood",
+                json!({ "node": field }),
+            )
+            .await
+        } else {
+            read.next().unwrap_or_else(|| Err(unanswered(field)))
+        };
+        let reply = match answer {
             Ok(reply) => reply,
             Err(RuntimeError::InvalidInput(message)) => {
                 return Err(unknown(&format!(
