@@ -1,5 +1,5 @@
 //! A replay written in units (ADR-223 Amendment 3), one test per acceptance arm, one per kind
-//! for the resume across a unit boundary, and the refusal of `abandon`.
+//! for the resume across a unit boundary, and the abandon of a replay in progress.
 
 use super::super::replay_units;
 use super::*;
@@ -10,7 +10,7 @@ use replay_units::{derived_id, ReplayIds, ReplayLimits, Row, RowKind, Staged, MA
 const IN_PROGRESS: &str = "forms_replay_in_progress";
 const DIVERGED: &str = "forms_replay_diverged";
 const CONTENDED: &str = "forms_write_contended";
-const ABANDON_UNAVAILABLE: &str = "forms_replay_abandon_unavailable";
+const NOT_IN_PROGRESS: &str = "forms_replay_not_in_progress";
 
 /// A form whose export holds a node of each of the ten forms types, edges, and two log entries
 /// each with its link.
@@ -711,10 +711,309 @@ async fn a_row_larger_than_a_unit_is_refused_before_any_write() {
     assert!(marker_of(&ctx).await.is_none());
 }
 
-/// `abandon: true` is refused with its own code and never taken for a plain replay, with or
-/// without a replay in progress; `abandon: false` is a plain replay.
+/// The export of an empty namespace: what an abandoned replay leaves.
+async fn empty_export(ctx: &Ctx<'_>) -> Value {
+    let before = export(ctx, json!({})).await.expect("export");
+    assert_eq!(node_count(ctx).await, 0);
+    before
+}
+
+/// The namespace exports `before` again, holds no node and no marker, and the derived id of the
+/// document's first node is gone from the store.
+async fn holds_as_before(ctx: &Ctx<'_>, before: &Value, doc: &Value, replay: Uuid) {
+    assert_eq!(export(ctx, json!({})).await.expect("export"), *before);
+    assert_eq!(node_count(ctx).await, 0);
+    assert!(marker_of(ctx).await.is_none(), "the marker is gone");
+    let first = doc["nodes"][0]["key"].as_str().expect("a key");
+    let node = derived_id(replay, &format!("node:{first}"));
+    assert!(
+        ctx.runtime.get_entity(ctx.token, node).await.is_err(),
+        "the node unit one wrote is deleted"
+    );
+}
+
+/// Arm 5: stopped after unit one, `abandon: true` with the same document leaves the namespace
+/// as it was before the replay, with no marker, and a load of the form then succeeds.
 #[tokio::test(flavor = "multi_thread")]
-async fn abandon_is_refused_until_it_is_available() {
+async fn an_abandoned_replay_leaves_the_namespace_as_before() {
+    let doc = every_kind_export().await;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let before = empty_export(&ctx).await;
+    let limits = cut_into(&staged(&ctx, &doc).await.rows, 3);
+    let digest = replay_units::digest(object(&doc)).expect("digest");
+    replay_within(
+        &ctx,
+        json!({"document": doc.clone()}),
+        stopping_after(limits, 1),
+    )
+    .await
+    .expect("unit one is written");
+    let replay = marker_of(&ctx).await.expect("a marker").replay_id();
+    assert!(node_count(&ctx).await > 0);
+
+    let reply = replay_within(
+        &ctx,
+        json!({"document": doc.clone(), "abandon": true}),
+        limits,
+    )
+    .await
+    .expect("the replay is abandoned");
+    assert_eq!(
+        reply,
+        json!({"abandoned": true, "digest": digest, "units": 3, "warnings": []})
+    );
+    holds_as_before(&ctx, &before, &doc, replay).await;
+    load(&ctx, json!({"document": every_kind()}))
+        .await
+        .expect("the form loads, its keys free again");
+}
+
+/// Arm 5, stopped halfway: an abandon stopped after one of two units leaves the marker
+/// abandoning, a replay of the document without `abandon` and every other forms verb refuse in
+/// between, and the same call finishes the abandon; the document then replays afresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_abandon_is_finished_by_the_same_call() {
+    let doc = every_kind_export().await;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let before = empty_export(&ctx).await;
+    let limits = cut_into(&staged(&ctx, &doc).await.rows, 3);
+    let digest = replay_units::digest(object(&doc)).expect("digest");
+    replay_within(
+        &ctx,
+        json!({"document": doc.clone()}),
+        stopping_after(limits, 2),
+    )
+    .await
+    .expect("units one and two are written");
+    let replay = marker_of(&ctx).await.expect("a marker").replay_id();
+    let two_units = node_count(&ctx).await;
+
+    let stopped = replay_within(
+        &ctx,
+        json!({"document": doc.clone(), "abandon": true}),
+        stopping_after(limits, 1),
+    )
+    .await
+    .expect("unit two is removed");
+    assert_eq!(
+        stopped,
+        json!({"abandoned": false, "digest": digest, "units": 3, "written": 1, "warnings": []})
+    );
+    let entity = ctx
+        .runtime
+        .get_entity(ctx.token, replay)
+        .await
+        .expect("the marker entity");
+    let properties = crate::store::props(&entity);
+    assert_eq!(properties["state"], "abandoning");
+    assert_eq!(properties["written"], 1);
+    assert_eq!(properties["units"], 3);
+    let one_unit = node_count(&ctx).await;
+    assert!(
+        0 < one_unit && one_unit <= two_units,
+        "{one_unit} {two_units}"
+    );
+
+    let refused = replay_within(&ctx, json!({"document": doc.clone()}), limits)
+        .await
+        .expect_err("a replay waits for the abandon");
+    assert_eq!(reason(&refused), IN_PROGRESS, "{refused}");
+    assert!(refused.to_string().contains("abandoning"), "{refused}");
+    let refused = harness
+        .registry
+        .dispatch("forms.export", json!({}))
+        .await
+        .expect_err("a read waits for the abandon");
+    assert_eq!(reason(&refused), IN_PROGRESS, "{refused}");
+    assert_eq!(
+        node_count(&ctx).await,
+        one_unit,
+        "the refusals wrote nothing"
+    );
+
+    let finished = replay_within(
+        &ctx,
+        json!({"document": doc.clone(), "abandon": true}),
+        limits,
+    )
+    .await
+    .expect("the same call finishes the abandon");
+    assert_eq!(finished["abandoned"], true, "{finished}");
+    holds_as_before(&ctx, &before, &doc, replay).await;
+    let replayed = replay_within(&ctx, json!({"document": doc.clone()}), limits)
+        .await
+        .expect("the document replays afresh");
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    holds_exactly(&ctx, &doc).await;
+}
+
+/// How the keys of a node of unit one are changed by hand before the abandon.
+#[derive(Clone, Copy)]
+enum HandKeys {
+    /// One key the node holds is removed from the store.
+    Removed,
+    /// A keyed concept is merged into the node through the kg pack, which moves its key there.
+    Added,
+}
+
+/// Stopped after unit one, the keys of a node of unit one changed by hand: `abandon: true` with
+/// the same document still finishes, and the namespace exports as it did before the replay.
+async fn abandons_after_hand_changed_keys(change: HandKeys) {
+    let doc = every_kind_export().await;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let before = empty_export(&ctx).await;
+    let limits = cut_into(&staged(&ctx, &doc).await.rows, 3);
+    replay_within(
+        &ctx,
+        json!({"document": doc.clone()}),
+        stopping_after(limits, 1),
+    )
+    .await
+    .expect("unit one is written");
+    let replay = marker_of(&ctx).await.expect("a marker").replay_id();
+    let held = ctx
+        .runtime
+        .held_entity_keys(ctx.token)
+        .await
+        .expect("held keys");
+    let node = held
+        .into_iter()
+        .find(|held| held.entity_id != replay)
+        .expect("a node of unit one holds a key");
+    match change {
+        HandKeys::Removed => {
+            let removed = ctx
+                .runtime
+                .sql()
+                .writer()
+                .await
+                .expect("writer")
+                .execute(khive_storage::SqlStatement::new(
+                    "DELETE FROM entity_keys WHERE namespace = ?1 AND entity_id = ?2 \
+                     AND key = ?3 AND released_at IS NULL",
+                    vec![
+                        khive_storage::SqlValue::Text(ctx.token.namespace().as_str().to_owned()),
+                        khive_storage::SqlValue::Text(node.entity_id.to_string()),
+                        khive_storage::SqlValue::Text(node.key.clone()),
+                    ],
+                ))
+                .await
+                .expect("the key row is removed");
+            assert_eq!(removed, 1);
+        }
+        HandKeys::Added => {
+            let created = harness
+                .registry
+                .dispatch(
+                    "create",
+                    json!({"kind": "concept", "name": "Added by hand", "key": "hand/added", "skip_dedup_check": true}),
+                )
+                .await
+                .expect("the kg pack creates a keyed concept");
+            let from = created["id"].as_str().expect("an id").to_owned();
+            harness
+                .registry
+                .dispatch(
+                    "merge",
+                    json!({"kind": "entity", "into_id": node.entity_id.to_string(), "from_id": from, "force": true}),
+                )
+                .await
+                .expect("the kg pack merges the concept into the node");
+        }
+    }
+    let now: Vec<String> = ctx
+        .runtime
+        .held_entity_keys(ctx.token)
+        .await
+        .expect("held keys")
+        .into_iter()
+        .filter(|held| held.entity_id == node.entity_id)
+        .map(|held| held.key)
+        .collect();
+    match change {
+        HandKeys::Removed => assert!(!now.contains(&node.key), "{now:?}"),
+        HandKeys::Added => assert!(now.iter().any(|key| key == "hand/added"), "{now:?}"),
+    }
+
+    let reply = replay_within(
+        &ctx,
+        json!({"document": doc.clone(), "abandon": true}),
+        limits,
+    )
+    .await
+    .expect("the abandon finishes");
+    assert_eq!(reply["abandoned"], true, "{reply}");
+    holds_as_before(&ctx, &before, &doc, replay).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandon_finishes_after_a_key_of_a_node_was_removed_by_hand() {
+    abandons_after_hand_changed_keys(HandKeys::Removed).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandon_finishes_after_a_key_was_merged_into_a_node_by_hand() {
+    abandons_after_hand_changed_keys(HandKeys::Added).await;
+}
+
+/// An abandon run that read the marker before another abandon removed a unit is refused as a
+/// lost write and deletes nothing. Both runs read the marker as abandoning, so only its count of
+/// written units tells the stale run from the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandon_that_loses_a_unit_to_another_run_deletes_nothing() {
+    let doc = every_kind_export().await;
+    let harness = Harness::new();
+    let token = harness.token();
+    let ctx = harness.ctx(&token);
+    let limits = cut_into(&staged(&ctx, &doc).await.rows, 4);
+    let digest = replay_units::digest(object(&doc)).expect("digest");
+    replay_within(
+        &ctx,
+        json!({"document": doc.clone()}),
+        stopping_after(limits, 3),
+    )
+    .await
+    .expect("units one to three are written");
+    let request = json!({"document": doc.clone(), "abandon": true});
+    replay_within(&ctx, request.clone(), stopping_after(limits, 1))
+        .await
+        .expect("one abandon run removes unit three");
+    let stale = marker_of(&ctx).await.expect("a marker");
+    assert_eq!(stale.written(), 2);
+    let graph = Graph::load_written(ctx.runtime, ctx.token)
+        .await
+        .expect("graph");
+    let rows = stage_replay(
+        ctx.token,
+        object(&doc),
+        &graph,
+        &ReplayIds::Derived(stale.replay_id()),
+    )
+    .expect("the document stages");
+
+    replay_within(&ctx, request, stopping_after(limits, 1))
+        .await
+        .expect("another abandon run removes unit two");
+    let before = node_count(&ctx).await;
+    let lost = replay_units::abandon(&ctx, rows, &digest, &stale, limits)
+        .await
+        .expect_err("the marker counts one unit");
+    assert_eq!(reason(&lost), CONTENDED, "{lost}");
+    assert_eq!(node_count(&ctx).await, before, "nothing was deleted");
+    assert_eq!(marker_of(&ctx).await.expect("a marker").written(), 1);
+}
+
+/// `abandon: true` with no replay in progress, or with a replay of another document, is
+/// refused and writes nothing, never taken for a plain replay; `abandon` is a boolean, and
+/// `abandon: false` is a plain replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandon_refuses_without_a_replay_of_its_document() {
     let doc = every_kind_export().await;
     let harness = Harness::new();
     let token = harness.token();
@@ -726,8 +1025,8 @@ async fn abandon_is_refused_until_it_is_available() {
             json!({"document": doc.clone(), "abandon": true}),
         )
         .await
-        .expect_err("abandon is refused");
-    assert_eq!(reason(&refused), ABANDON_UNAVAILABLE, "{refused}");
+        .expect_err("no replay to abandon");
+    assert_eq!(reason(&refused), NOT_IN_PROGRESS, "{refused}");
     assert_eq!(node_count(&ctx).await, 0);
     assert!(marker_of(&ctx).await.is_none());
     let refused = harness
@@ -752,14 +1051,12 @@ async fn abandon_is_refused_until_it_is_available() {
     .await
     .expect("unit one is written");
     let written = node_count(&ctx).await;
-    let refused = replay_within(
-        &ctx,
-        json!({"document": doc.clone(), "abandon": true}),
-        limits,
-    )
-    .await
-    .expect_err("abandon is refused");
-    assert_eq!(reason(&refused), ABANDON_UNAVAILABLE, "{refused}");
+    let mut changed = doc.clone();
+    changed["nodes"][0]["name"] = json!("another name");
+    let refused = replay_within(&ctx, json!({"document": changed, "abandon": true}), limits)
+        .await
+        .expect_err("the replay in progress is of another document");
+    assert_eq!(reason(&refused), IN_PROGRESS, "{refused}");
     assert_eq!(node_count(&ctx).await, written);
     assert_eq!(marker_of(&ctx).await.expect("a marker").written(), 1);
 

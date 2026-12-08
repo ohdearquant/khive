@@ -567,7 +567,9 @@ not drawn.
    written first, lowering the count on the marker in each, and deletes the marker in the last one.
    It refuses a document whose digest is not the marker's, and it needs no `forms_replay_diverged`
    check: it deletes those of the derived ids that are present. A stopped abandon is finished by
-   the same call; a resume without `abandon` refuses while the state is `abandoning`. If the
+   the same call; a resume without `abandon` refuses while the state is `abandoning`. With no
+   replay in progress, `abandon: true` refuses with `forms_replay_not_in_progress` and writes
+   nothing. If the
    document is lost, the marker and the rows written so far are removed through the kg pack by hand
    (the marker's properties name the digest and the counts); the refusal is not permanent.
 
