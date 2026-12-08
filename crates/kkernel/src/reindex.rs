@@ -76,7 +76,10 @@ pub struct ReindexArgs {
 
     /// Embedding model for entities/notes. When omitted, entities use all
     /// registered models and notes use their kind's embedding policy.
-    /// Knowledge always uses the default embedder.
+    /// Knowledge always uses the default embedder. Every model the run uses is
+    /// loaded before anything is written, and a model that cannot be loaded
+    /// refuses the run. Built-in models are read from `LATTICE_MODEL_CACHE`
+    /// when it is set, else from `$HOME/.lattice/models`.
     #[arg(long)]
     pub model: Option<String>,
 
@@ -803,6 +806,19 @@ async fn run_reindex_with_setup(
         }
     };
 
+    // Load every model this run embeds with before the first write, so a
+    // missing model refuses the run up front instead of failing record by
+    // record after the reindex epoch has begun.
+    let mut preflight_names = model_names.clone();
+    let default_name = rt.default_embedder_name();
+    if do_knowledge
+        && !default_name.is_empty()
+        && !preflight_names.iter().any(|name| name == default_name)
+    {
+        preflight_names.push(default_name.to_owned());
+    }
+    preflight_embedding_models(&rt, &preflight_names).await?;
+
     let selection = if args.stale_only {
         VectorSelection::Stale
     } else if args.keep_existing {
@@ -1291,6 +1307,21 @@ async fn purge_stale_memory_vamana_snapshots(rt: &KhiveRuntime) {
 /// warn-and-continue. See
 /// `crates/kkernel/docs/design.md#reindex-memory-vamana-epoch-protocol-812-adr-107-4`
 /// for the in-progress/completed epoch protocol this is half of.
+/// Resolve each named embedding service. The first one that cannot be built
+/// refuses the run with the loader's own reason, which names the path it read.
+async fn preflight_embedding_models(rt: &KhiveRuntime, names: &[String]) -> Result<()> {
+    for name in names {
+        if let Err(error) = rt.embedder(name).await {
+            anyhow::bail!(
+                "embedding model `{name}` could not be loaded, so nothing was changed: {error}. \
+                 Built-in models are read from LATTICE_MODEL_CACHE when it is set, else from \
+                 $HOME/.lattice/models; --fts-only rebuilds full-text documents without a model"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn begin_reindex_epoch(rt: &KhiveRuntime) -> Result<()> {
     khive_pack_memory::ensure_ann_epoch_schema(rt)
         .await
