@@ -85,7 +85,7 @@ kkernel mcp --db ~/.khive/khive.db
 # restrict this stdio client to reviewed reads, including when it shares a warm daemon
 kkernel mcp --read-only
 
-# pick packs explicitly (default loads all 14 production packs)
+# pick linked packs explicitly (the default build links kg)
 kkernel mcp --pack kg --pack gtd --pack knowledge
 
 # warm Unix-socket daemon (owns ANN indexes; stdio clients auto-spawn + forward to it)

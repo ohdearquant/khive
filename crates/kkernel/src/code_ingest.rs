@@ -9,24 +9,33 @@
 //! `--dry-run` runs the same validation and existence checks but performs
 //! no writes.
 
+#[cfg(feature = "pack-code")]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+#[cfg(feature = "pack-code")]
 use chrono::Utc;
+#[cfg(feature = "pack-code")]
 use clap::Parser;
+#[cfg(feature = "pack-code")]
 use serde::Serialize;
+#[cfg(feature = "pack-code")]
 use serde_json::json;
 
 use khive_db::StorageBackend;
+#[cfg(feature = "pack-code")]
 use khive_mcp::serve::{resolve_runtime_config, RuntimeConfigInputs};
+#[cfg(feature = "pack-code")]
 use khive_pack_code::{ingest_findings_json, CodeIngestBatch, CodeIngestOptions};
+#[cfg(feature = "pack-code")]
 use khive_runtime::{
     entity_fts_document, note_fts_document, secret_gate, EntityCandidateAdmission,
     EntityCandidateContext, EntityCandidateMutation, EntityCandidateOrigin,
     EntityCandidatePrepared, GateRef, IngestAuditStore, InterceptedDispatchResult, KhiveRuntime,
     Namespace, NamespaceToken, PackRegistry, RuntimeError, VerbRegistry,
 };
+#[cfg(feature = "pack-code")]
 use khive_storage::{Entity, Note, NoteStore, SubstrateKind};
 
 /// Upper bound on how long the real ingest path waits for the pool's writer
@@ -35,14 +44,17 @@ use khive_storage::{Entity, Note, NoteStore, SubstrateKind};
 /// holding a `WriterTaskHandle` clone alive (the queue never closed) or the
 /// writer is wedged, and the caller is told loudly rather than returning
 /// with the database file still in motion.
+#[cfg(feature = "pack-code")]
 const WRITER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Synthetic gate verb for the admin-only findings batch. It is deliberately
 /// distinct from the public `code.ingest` source-map verb because the two
 /// operations have different arguments and storage consequences.
+#[cfg(feature = "pack-code")]
 const CODE_FINDINGS_INGEST_GATE_VERB: &str = "code.findings_ingest";
 
 /// Arguments for `kkernel code-ingest`.
+#[cfg(feature = "pack-code")]
 #[derive(Parser, Debug)]
 pub struct CodeIngestArgs {
     /// Path to a validated `findings.json` sweep.
@@ -71,6 +83,7 @@ pub struct CodeIngestArgs {
 }
 
 /// Outcome of one `code-ingest` pass.
+#[cfg(feature = "pack-code")]
 #[derive(Debug, Default, Serialize)]
 pub struct CodeIngestReport {
     pub dry_run: bool,
@@ -92,6 +105,7 @@ pub struct CodeIngestReport {
 /// tombstones, are reported as skipped and never overwritten or reactivated:
 /// a `finding` note's lifecycle state (`kind_status`) and deletion state are
 /// curated data, not something re-ingesting the same sweep should reset.
+#[cfg(feature = "pack-code")]
 pub async fn run_code_ingest(args: CodeIngestArgs) -> Result<()> {
     let human = args.human;
     let report = code_ingest_batch(args).await?;
@@ -137,10 +151,12 @@ pub async fn run_code_ingest(args: CodeIngestArgs) -> Result<()> {
 /// runtime, no migrations, no embedding-model registration happen until
 /// after validation has already succeeded and a real (non-dry-run) write is
 /// about to occur.
+#[cfg(feature = "pack-code")]
 async fn code_ingest_batch(args: CodeIngestArgs) -> Result<CodeIngestReport> {
     code_ingest_batch_with_runtime_setup(args, |_| Ok(())).await
 }
 
+#[cfg(feature = "pack-code")]
 async fn code_ingest_batch_with_runtime_setup<F>(
     args: CodeIngestArgs,
     runtime_setup: F,
@@ -151,6 +167,7 @@ where
     code_ingest_batch_with_config_and_runtime_setup(args, None, runtime_setup).await
 }
 
+#[cfg(feature = "pack-code")]
 fn build_code_ingest_registry(runtime: &KhiveRuntime) -> Result<VerbRegistry> {
     // Shared with `kkernel git-ingest` (`git_ingest.rs`); `Attach` requests
     // the same event-store attachment `KhiveMcpServer::with_packs` gives its
@@ -160,6 +177,7 @@ fn build_code_ingest_registry(runtime: &KhiveRuntime) -> Result<VerbRegistry> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+#[cfg(feature = "pack-code")]
 async fn code_ingest_batch_with_config_and_runtime_setup<F>(
     args: CodeIngestArgs,
     config: Option<&Path>,
@@ -171,6 +189,7 @@ where
     code_ingest_batch_with_config_runtime_setup_and_gate(args, config, None, runtime_setup).await
 }
 
+#[cfg(feature = "pack-code")]
 async fn code_ingest_batch_with_config_runtime_setup_and_gate<F>(
     args: CodeIngestArgs,
     config: Option<&Path>,
@@ -186,6 +205,7 @@ where
 
 // Host providers must be installed before registry finalization. The separate
 // runtime_setup callback remains inside the allowed gate's direct-write section.
+#[cfg(feature = "pack-code")]
 async fn code_ingest_batch_with_provider_setup<P, F>(
     args: CodeIngestArgs,
     config: Option<&Path>,
@@ -493,6 +513,7 @@ where
 
 // The runtime consumes the same prepared candidate that passed the pre-database
 // check. Only its unchanged legacy decision reaches the ordinary store writer.
+#[cfg(feature = "pack-code")]
 async fn persist_ingest_entity(
     runtime: &KhiveRuntime,
     token: &NamespaceToken,
@@ -517,6 +538,7 @@ async fn persist_ingest_entity(
     Ok(admission)
 }
 
+#[cfg(feature = "pack-code")]
 async fn persist_ingest_note(store: &dyn NoteStore, note: &Note) -> Result<()> {
     secret_gate::reject_reserved_secret_gate_property(note.properties.as_ref())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -533,6 +555,7 @@ async fn persist_ingest_note(store: &dyn NoteStore, note: &Note) -> Result<()> {
 /// queue-routed write occurred, or writer-task setup degraded before a handle
 /// could be stored. It is a drain-ownership problem only when a handle was
 /// stored and another caller already consumed the one-shot slot.
+#[cfg(feature = "pack-code")]
 fn take_writer_task_join_or_warn(
     pool: &khive_db::ConnectionPool,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -557,6 +580,7 @@ fn take_writer_task_join_or_warn(
 /// ingest itself failed — also unchanged on a drain problem (the ingest error
 /// is primary; a drain problem is logged, never masks it). Bails when the
 /// ingest succeeded but the drain did not settle.
+#[cfg(feature = "pack-code")]
 async fn settle_writer_drain(
     ingest_result: Result<CodeIngestReport>,
     writer_join: Option<tokio::task::JoinHandle<()>>,
@@ -598,6 +622,7 @@ async fn settle_writer_drain(
 }
 
 /// Scan a final entity before database construction and retain its snapshot.
+#[cfg(feature = "pack-code")]
 fn prepare_ingest_entity(entity: &Entity, record: &str) -> Result<EntityCandidatePrepared> {
     let context =
         EntityCandidateContext::new(&entity.namespace, EntityCandidateOrigin::CodeFindingsIngest);
@@ -625,6 +650,7 @@ fn prepare_ingest_entity(entity: &Entity, record: &str) -> Result<EntityCandidat
 }
 
 /// Validate the complete batch before any storage construction or write.
+#[cfg(feature = "pack-code")]
 fn preflight_secret_gate(batch: &CodeIngestBatch) -> Result<Vec<EntityCandidatePrepared>> {
     let mut prepared = Vec::with_capacity(batch.entities.len());
     for (index, entity) in batch.entities.iter().enumerate() {
@@ -668,6 +694,7 @@ fn preflight_secret_gate(batch: &CodeIngestBatch) -> Result<Vec<EntityCandidateP
 /// and marked read-only, and the checks run against that frozen copy. No
 /// migrations run and no embedding models are registered, unlike
 /// `KhiveRuntime::new`.
+#[cfg(feature = "pack-code")]
 async fn dry_run_report(
     db_path: Option<&Path>,
     batch: &CodeIngestBatch,
@@ -814,19 +841,19 @@ fn shm_sidecar_path(db_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-code"))]
 #[path = "code_ingest/entity_admission_tests.rs"]
 mod entity_admission_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-code"))]
 #[path = "code_ingest/note_fields_tests.rs"]
 mod note_fields_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-code"))]
 #[path = "code_ingest/dry_run_collision_tests.rs"]
 mod dry_run_collision_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pack-code"))]
 mod tests {
 
     #[test]
@@ -1115,43 +1142,28 @@ mod tests {
         path
     }
 
-    /// The full production pack set. Gate-path tests write it into their
+    /// The selected default pack set. Gate-path tests write it into their
     /// config fixture and pin `KHIVE_PACKS` to it ([`PacksEnvGuard::pin`]),
     /// because the environment variable outranks the fixture and an ambient
     /// value naming an unlinked pack would fail registry construction before
     /// the gate is ever consulted.
-    const ALL_PACKS: &[&str] = &[
-        "kg",
-        "gtd",
-        "memory",
-        "brain",
-        "comm",
-        "schedule",
-        "knowledge",
-        "session",
-        "git",
-        "code",
-        "workspace",
-        "blob",
-        "tool",
-        "exec",
-    ];
+    fn selected_pack_names() -> Vec<String> {
+        khive_runtime::RuntimeConfig::built_in_packs()
+    }
 
-    /// The fixture above is a copy of the shipping declaration, and a copy is
-    /// how the set goes stale: when it sat two packs behind, every gate-path
-    /// test in this module ran against a registry smaller than the one that
-    /// ships, and nothing said so. This fails the day they diverge again.
+    /// The gate fixtures cover every linked default pack and the ingest owner.
     #[test]
-    fn all_packs_fixture_matches_the_shipping_declaration() {
-        let mut fixture: Vec<String> = ALL_PACKS.iter().map(|p| p.to_string()).collect();
-        let mut declared = khive_runtime::RuntimeConfig::built_in_packs();
+    fn selected_packs_match_linked_defaults() {
+        let mut fixture = selected_pack_names();
+        let mut declared: Vec<String> = PackRegistry::discovered_names()
+            .into_iter()
+            .filter(|name| *name != "telemetry")
+            .map(str::to_owned)
+            .collect();
         fixture.sort();
         declared.sort();
-        assert_eq!(
-            fixture, declared,
-            "ALL_PACKS must equal RuntimeConfig::built_in_packs(); add the pack to the \
-             declaration and this fixture together, or derive the fixture from it"
-        );
+        assert!(fixture.iter().any(|name| name == "code"));
+        assert_eq!(fixture, declared);
     }
 
     #[derive(Debug, Default)]
@@ -1268,7 +1280,9 @@ mod tests {
         }
 
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let config = write_test_config_with_packs(tmp.path(), ALL_PACKS);
+        let selected = selected_pack_names();
+        let packs: Vec<&str> = selected.iter().map(String::as_str).collect();
+        let config = write_test_config_with_packs(tmp.path(), &packs);
         let db = tmp.path().join("hermetic.db");
         let resolve = || {
             resolve_runtime_config(RuntimeConfigInputs {
@@ -1284,14 +1298,14 @@ mod tests {
             .expect("resolve runtime config")
             .packs
         };
-        let expected: Vec<String> = ALL_PACKS.iter().map(|p| p.to_string()).collect();
+        let expected = selected.clone();
 
         let previous = std::env::var_os("KHIVE_PACKS");
         std::env::set_var("KHIVE_PACKS", "kg,formal");
         // Control: the ambient value steers resolution past the fixture.
         assert_eq!(resolve(), vec!["kg".to_string(), "formal".to_string()]);
         {
-            let _packs = PacksEnvGuard::pin(ALL_PACKS);
+            let _packs = PacksEnvGuard::pin(&packs);
             assert_eq!(
                 resolve(),
                 expected,
@@ -1317,10 +1331,12 @@ mod tests {
         }
 
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let _packs = PacksEnvGuard::pin(ALL_PACKS);
+        let selected = selected_pack_names();
+        let packs: Vec<&str> = selected.iter().map(String::as_str).collect();
+        let _packs = PacksEnvGuard::pin(&packs);
         let findings = write_valid_findings(tmp.path());
         let db = tmp.path().join("gate-denied.db");
-        let config = write_test_config_with_packs(tmp.path(), ALL_PACKS);
+        let config = write_test_config_with_packs(tmp.path(), &packs);
         let gate = Arc::new(DenyFindingsIngestGate::default());
         let setup_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let setup_called_in_closure = Arc::clone(&setup_called);
@@ -1393,10 +1409,12 @@ mod tests {
         }
 
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let _packs = PacksEnvGuard::pin(ALL_PACKS);
+        let selected = selected_pack_names();
+        let packs: Vec<&str> = selected.iter().map(String::as_str).collect();
+        let _packs = PacksEnvGuard::pin(&packs);
         let findings = write_valid_findings(tmp.path());
         let db = tmp.path().join("gate-allowed.db");
-        let config = write_test_config_with_packs(tmp.path(), ALL_PACKS);
+        let config = write_test_config_with_packs(tmp.path(), &packs);
         let gate = Arc::new(AllowFindingsIngestGate);
 
         let report = super::code_ingest_batch_with_provider_setup(
@@ -1427,10 +1445,12 @@ mod tests {
         }
 
         let tmp = tempfile::TempDir::new().expect("temp dir");
-        let _packs = PacksEnvGuard::pin(ALL_PACKS);
+        let selected = selected_pack_names();
+        let packs: Vec<&str> = selected.iter().map(String::as_str).collect();
+        let _packs = PacksEnvGuard::pin(&packs);
         let findings = write_valid_findings(tmp.path());
         let db = tmp.path().join("gate-errored.db");
-        let config = write_test_config_with_packs(tmp.path(), ALL_PACKS);
+        let config = write_test_config_with_packs(tmp.path(), &packs);
         let gate = Arc::new(ErroringFindingsIngestGate);
         let setup_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let setup_called_in_closure = Arc::clone(&setup_called);

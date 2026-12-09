@@ -28,13 +28,27 @@ use khive_storage::error::StorageError;
 use khive_storage::note::{Note, NoteFilter};
 use khive_storage::types::{TextDocument, VectorRecord};
 use khive_storage::{TextSearch, VectorStore};
-use khive_types::{Pack, SubstrateKind};
+#[cfg(feature = "pack-comm")]
+use khive_types::Pack;
+use khive_types::SubstrateKind;
 
 mod fts_partition_sweep;
 mod progress;
 mod record_repair;
 
-#[cfg(test)]
+#[cfg(any(
+    not(feature = "pack-memory"),
+    not(feature = "pack-knowledge"),
+    not(feature = "pack-comm")
+))]
+pub(crate) mod pack_data_guard;
+
+#[cfg(all(
+    test,
+    feature = "pack-comm",
+    feature = "pack-knowledge",
+    feature = "pack-memory"
+))]
 #[path = "reindex/batch_config_tests.rs"]
 mod batch_config_tests;
 
@@ -717,6 +731,11 @@ async fn run_reindex_with_setup(
     runtime_setup: impl FnOnce(&KhiveRuntime) -> Result<()>,
 ) -> Result<()> {
     record_repair::validate_args(&args)?;
+    #[cfg(not(feature = "pack-knowledge"))]
+    if args.knowledge_only || args.sections_only || args.no_sections || args.rebuild_fts {
+        anyhow::bail!("knowledge reindex options require the knowledge pack feature");
+    }
+
     let ResolvedReindexConfiguration {
         target: validated_target,
         batch_size,
@@ -754,10 +773,28 @@ async fn run_reindex_with_setup(
     // `!explicit`, `resolve_runtime_config` may have applied `[actor] id` from
     // the config file, making `cfg.default_namespace` differ from the CLI value.
     let resolved_ns = cfg.default_namespace.clone();
+    #[cfg(any(
+        not(feature = "pack-memory"),
+        not(feature = "pack-knowledge"),
+        not(feature = "pack-comm")
+    ))]
+    {
+        if let Some(target) = validated_target.as_ref() {
+            khive_mcp::serve::reverify_reindex_target_identity(target)?;
+        }
+        pack_data_guard::preflight(
+            validated_target
+                .as_ref()
+                .map(|target| target.path.as_path())
+                .or(cfg.db_path.as_deref()),
+        )
+        .await?;
+    }
     let rt = open_validated_reindex_backend(cfg, validated_target.as_ref())?;
     runtime_setup(&rt)?;
     // Reindex does not construct a verb registry, so install the comm pack's
     // declared policy on this runtime just as MCP boot does for selected packs.
+    #[cfg(feature = "pack-comm")]
     if rt.config().packs.iter().any(|pack| pack == "comm") {
         rt.install_note_embedding_policies(
             <khive_pack_comm::CommPack as Pack>::NOTE_EMBEDDING_POLICIES,
@@ -778,10 +815,13 @@ async fn run_reindex_with_setup(
 
     // `--sections-only` is the narrowest scope: knowledge sections alone.
     let do_graph = !args.knowledge_only && !args.sections_only; // entities + notes
-    let do_knowledge = !args.no_knowledge && !args.fts_only; // knowledge corpus
+    let do_knowledge = cfg!(feature = "pack-knowledge") && !args.no_knowledge && !args.fts_only; // knowledge corpus
+    #[cfg(feature = "pack-knowledge")]
     let do_atoms = do_knowledge && !args.sections_only;
+    #[cfg(feature = "pack-knowledge")]
     let do_sections = do_knowledge && !args.no_sections;
 
+    #[cfg(feature = "pack-knowledge")]
     let rebuild_fts = args.rebuild_fts;
 
     // Explicit --model targets a single engine; otherwise entities fan out to
@@ -837,11 +877,14 @@ async fn run_reindex_with_setup(
     let mut notes_fts_failed: u64 = 0;
     let mut truncation_by_model = BTreeMap::new();
 
+    #[cfg_attr(not(feature = "pack-memory"), allow(unused_mut))]
     let mut epoch_bump_failed = false;
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut vamana_snapshot_invalidation_failed = false;
 
     // ── entities + notes (graph substrate) ────────────────────────────────────
     if do_graph {
+        #[cfg(feature = "pack-memory")]
         begin_reindex_epoch(&rt)
             .await
             .context("aborting reindex before any vector mutation")?;
@@ -1014,6 +1057,7 @@ async fn run_reindex_with_setup(
 
         // Invalidate Vamana snapshots so the next warm-load triggers a rebuild
         // against the freshly re-embedded entity/note vectors.
+        #[cfg(feature = "pack-knowledge")]
         if let Err(e) = invalidate_vamana_snapshots(&rt, &ns_str).await {
             tracing::warn!(error = %e, "failed to invalidate Vamana snapshots after reindex");
             vamana_snapshot_invalidation_failed = true;
@@ -1022,6 +1066,7 @@ async fn run_reindex_with_setup(
         // Purge stale per-namespace memory Vamana snapshot rows (legacy key format
         // `{ns}::memory_vamana::*`). After FTS+ANN consolidation the unified key is
         // `global::memory_vamana::*`; old per-ns rows are orphaned and waste space.
+        #[cfg(feature = "pack-memory")]
         purge_stale_memory_vamana_snapshots(&rt).await;
 
         // Invalidate the ACTIVE global memory Vamana snapshot too (#812).
@@ -1036,7 +1081,10 @@ async fn run_reindex_with_setup(
         // This also performs the completion ("settled") durable epoch bump
         // (#812); see its own doc comment for
         // why a failure here is reported rather than warned-and-ignored.
-        epoch_bump_failed = !invalidate_active_memory_vamana_snapshot(&rt).await;
+        #[cfg(feature = "pack-memory")]
+        {
+            epoch_bump_failed = !invalidate_active_memory_vamana_snapshot(&rt).await;
+        }
 
         // Drop per-namespace FTS partition tables that survived the V4 migration
         // (tables created by the runtime before the migration ran, or on databases
@@ -1052,14 +1100,23 @@ async fn run_reindex_with_setup(
     // ── knowledge corpus ───────────────────────────────────────────────────────
     // Reindex through the knowledge library directly (the `knowledge.index`
     // handler over the full corpus), not the verb-DSL shell.
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut knowledge_atoms_indexed: Option<u64> = None;
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut knowledge_sections_indexed: Option<u64> = None;
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut knowledge_sections_superseded: Option<u64> = None;
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut knowledge_atoms_failed: u64 = 0;
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut knowledge_pass_errored = false;
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut knowledge_ann_failed = false;
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut knowledge_sections_failed: u64 = 0;
+    #[cfg_attr(not(feature = "pack-knowledge"), allow(unused_mut))]
     let mut knowledge_fts_rebuild: Option<KnowledgeFtsRebuildReport> = None;
+    #[cfg(feature = "pack-knowledge")]
     if do_atoms || do_sections {
         let atom_bar = ProgressBar::new("atoms");
         let section_bar = ProgressBar::new("sections");
@@ -1142,6 +1199,7 @@ async fn run_reindex_with_setup(
     // It runs only after a clean knowledge pass: a failed pass already exits
     // non-zero, and a rebuild on top of it would report evidence for a run
     // the operator is about to be told failed.
+    #[cfg(feature = "pack-knowledge")]
     if rebuild_fts && !knowledge_pass_errored {
         match khive_pack_knowledge::rebuild_knowledge_fts_indexes(&rt).await {
             Ok(fts) => knowledge_fts_rebuild = Some(fts_rebuild_report(&fts)),
@@ -1183,6 +1241,7 @@ async fn run_reindex_with_setup(
 
 /// Parse the `{indexes, elapsed_ms, integrity_ok}` value returned by the
 /// knowledge FTS rebuild into the report shape.
+#[cfg(feature = "pack-knowledge")]
 fn fts_rebuild_report(fts: &serde_json::Value) -> KnowledgeFtsRebuildReport {
     KnowledgeFtsRebuildReport {
         indexes: fts
@@ -1224,6 +1283,7 @@ fn finish(report: &ReindexReport, best_effort: bool) -> Result<()> {
     result
 }
 
+#[cfg(feature = "pack-knowledge")]
 async fn invalidate_vamana_snapshots(rt: &KhiveRuntime, namespace: &str) -> anyhow::Result<()> {
     let sql = rt.sql();
     let mut writer = sql
@@ -1262,6 +1322,7 @@ async fn invalidate_vamana_snapshots(rt: &KhiveRuntime, namespace: &str) -> anyh
 /// After FTS+ANN consolidation the active, retained key is `global::memory_vamana::{model}`
 /// (ADR-062, corrected by ADR-116 (PR #1080)); old per-ns rows are orphaned. Best-effort —
 /// missing table or SQL failure is logged and ignored.
+#[cfg(feature = "pack-memory")]
 async fn purge_stale_memory_vamana_snapshots(rt: &KhiveRuntime) {
     use khive_storage::types::{SqlStatement, SqlValue};
     let sql = rt.sql();
@@ -1322,6 +1383,7 @@ async fn preflight_embedding_models(rt: &KhiveRuntime, names: &[String]) -> Resu
 /// warn-and-continue. See
 /// `crates/kkernel/docs/design.md#reindex-memory-vamana-epoch-protocol-812-adr-107-4`
 /// for the in-progress/completed epoch protocol this is half of.
+#[cfg(feature = "pack-memory")]
 async fn begin_reindex_epoch(rt: &KhiveRuntime) -> Result<()> {
     khive_pack_memory::ensure_ann_epoch_schema(rt)
         .await
@@ -1350,6 +1412,7 @@ async fn begin_reindex_epoch(rt: &KhiveRuntime) -> Result<()> {
 /// already committed by this point, so there is nothing left to abort; the
 /// caller instead folds this into `ReindexReport::epoch_bump_failed`, which
 /// drives a fail-closed non-zero exit instead of the old warn-and-continue.
+#[cfg(feature = "pack-memory")]
 async fn invalidate_active_memory_vamana_snapshot(rt: &KhiveRuntime) -> bool {
     use khive_storage::types::{SqlStatement, SqlValue};
     let sql = rt.sql();
@@ -1545,7 +1608,12 @@ fn print_report(report: &ReindexReport, human: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "pack-comm",
+    feature = "pack-knowledge",
+    feature = "pack-memory"
+))]
 #[path = "reindex/tests/mod.rs"]
 mod tests;
 

@@ -13,36 +13,22 @@ use khive_runtime::{
 };
 // Keep kkernel's production force-link anchors, including feature-gated packs.
 use kkernel as _;
+#[path = "support/linked_packs.rs"]
+mod linked_packs;
+
+fn owner_is_linked(name: &str) -> bool {
+    match name.split_once('.') {
+        None | Some(("stream", _)) => true,
+        Some((owner, _)) => linked_packs::linked_packs().contains(owner),
+    }
+}
 
 fn production_registry() -> PackMetadataRegistry {
     let discovered: BTreeSet<String> = PackRegistry::discovered_names()
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let mut expected_packs: BTreeSet<String> =
-        RuntimeConfig::built_in_packs().into_iter().collect();
-    expected_packs.insert("charter".into());
-    expected_packs.insert("forms".into());
-    expected_packs.insert("operation".into());
-    expected_packs.insert("projects".into());
-    // These packs are linked by the executable but are not enabled by default;
-    // the access census must cover their handlers as well as the shipping set.
-    // Each is an optional feature, so it is expected only in a build that links it.
-    for (name, linked) in [
-        ("agent", cfg!(feature = "pack-agent")),
-        ("telemetry", cfg!(feature = "pack-telemetry")),
-        ("web", cfg!(feature = "pack-web")),
-    ] {
-        if linked {
-            expected_packs.insert(name.into());
-        }
-    }
-    if cfg!(feature = "pack-formal") {
-        expected_packs.insert("formal".into());
-    }
-    if cfg!(feature = "pack-moodboard") {
-        expected_packs.insert("moodboard".into());
-    }
+    let expected_packs = linked_packs::linked_packs();
     assert_eq!(
         discovered, expected_packs,
         "review new production packs; do not silently narrow the census"
@@ -91,10 +77,7 @@ fn every_production_handler_has_an_explicit_reviewed_access_class() {
         .iter()
         .map(|(name, _)| *name)
         .filter(|name| !matches!(*name, "authorize" | "authorize.visible"))
-        .filter(|name| cfg!(feature = "pack-agent") || !name.starts_with("agent."))
-        .filter(|name| cfg!(feature = "pack-telemetry") || !name.starts_with("telemetry."))
-        .filter(|name| cfg!(feature = "pack-web") || !name.starts_with("web."))
-        .filter(|name| cfg!(feature = "pack-moodboard") || !name.starts_with("moodboard."))
+        .filter(|name| owner_is_linked(name))
         .collect();
     assert_eq!(
         actual, reviewed_static,
@@ -230,12 +213,7 @@ fn every_linked_read_handler_retains_its_parameter_declarations() {
     let mut expected = read_parameter_baseline();
     // Same feature boundaries as the access census above. Known optional rows
     // stay in the file and the all-features job compares their actual metadata.
-    expected.retain(|name, _| {
-        (cfg!(feature = "pack-agent") || !name.starts_with("agent."))
-            && (cfg!(feature = "pack-telemetry") || !name.starts_with("telemetry."))
-            && (cfg!(feature = "pack-web") || !name.starts_with("web."))
-            && (cfg!(feature = "pack-moodboard") || !name.starts_with("moodboard."))
-    });
+    expected.retain(|name, _| owner_is_linked(name));
     let actual = declared_read_parameters(&production_registry());
     assert_read_parameters_match(&expected, &actual);
 }

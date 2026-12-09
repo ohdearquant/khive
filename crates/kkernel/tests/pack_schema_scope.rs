@@ -9,6 +9,8 @@ use kkernel as _;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
+#[path = "support/linked_packs.rs"]
+mod linked_packs;
 
 const CORE_TABLES: [&str; 4] = ["notes", "entities", "graph_edges", "events"];
 // ADR-017 (2026-09-12) mentions tool invalidation; #4137 tracks this shipped exception.
@@ -33,24 +35,41 @@ fn declared<P: Pack>() -> Declared {
 fn declarations() -> Vec<Declared> {
     #[allow(unused_mut)]
     let mut rows = vec![
+        #[cfg(feature = "pack-blob")]
         declared::<khive_pack_blob::BlobPack>(),
+        #[cfg(feature = "pack-brain")]
         declared::<khive_pack_brain::BrainPack>(),
+        #[cfg(feature = "pack-charter")]
         declared::<khive_pack_charter::CharterPack>(),
+        #[cfg(feature = "pack-code")]
         declared::<khive_pack_code::CodePack>(),
+        #[cfg(feature = "pack-comm")]
         declared::<khive_pack_comm::CommPack>(),
+        #[cfg(feature = "pack-exec")]
         declared::<khive_pack_exec::ExecPack>(),
+        #[cfg(feature = "pack-forms")]
         declared::<khive_pack_forms::FormsPack>(),
+        #[cfg(feature = "pack-git")]
         declared::<khive_pack_git::GitPack>(),
+        #[cfg(feature = "pack-gtd")]
         declared::<khive_pack_gtd::GtdPack>(),
         declared::<khive_pack_kg::KgPack>(),
+        #[cfg(feature = "pack-knowledge")]
         declared::<khive_pack_knowledge::KnowledgePack>(),
+        #[cfg(feature = "pack-memory")]
         declared::<khive_pack_memory::MemoryPack>(),
+        #[cfg(feature = "pack-operation")]
         declared::<khive_pack_operation::OperationPack>(),
+        #[cfg(feature = "pack-projects")]
         declared::<khive_pack_projects::ProjectsPack>(),
+        #[cfg(feature = "pack-schedule")]
         declared::<khive_pack_schedule::SchedulePack>(),
+        #[cfg(feature = "pack-session")]
         declared::<khive_pack_session::SessionPack>(),
         declared::<khive_pack_template::TemplatePack>(),
+        #[cfg(feature = "pack-tool")]
         declared::<khive_pack_tool::ToolPack>(),
+        #[cfg(feature = "pack-workspace")]
         declared::<khive_pack_workspace::WorkspacePack>(),
     ];
     #[cfg(feature = "pack-agent")]
@@ -414,39 +433,8 @@ fn every_repository_pack_schema_stays_auxiliary() {
         discovered_rows.len(),
         "duplicate factory names"
     );
-    let mut expected: BTreeSet<String> = RuntimeConfig::built_in_packs().into_iter().collect();
+    let mut expected = linked_packs::linked_packs();
     expected.insert("template".into());
-    expected.insert("charter".into());
-    expected.insert("forms".into());
-    expected.insert("operation".into());
-    expected.insert("projects".into());
-    for (name, enabled) in [
-        ("agent", cfg!(feature = "pack-agent")),
-        ("telemetry", cfg!(feature = "pack-telemetry")),
-        ("web", cfg!(feature = "pack-web")),
-        ("formal", cfg!(feature = "pack-formal")),
-        ("moodboard", cfg!(feature = "pack-moodboard")),
-    ] {
-        if enabled {
-            expected.insert(name.into());
-        }
-    }
-    let expected_count = 19
-        + [
-            cfg!(feature = "pack-agent"),
-            cfg!(feature = "pack-telemetry"),
-            cfg!(feature = "pack-web"),
-            cfg!(feature = "pack-formal"),
-            cfg!(feature = "pack-moodboard"),
-        ]
-        .into_iter()
-        .filter(|enabled| *enabled)
-        .count();
-    assert_eq!(
-        expected.len(),
-        expected_count,
-        "review the repository pack census"
-    );
     assert_eq!(
         discovered
             .iter()
