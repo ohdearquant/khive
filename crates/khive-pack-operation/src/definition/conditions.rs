@@ -80,6 +80,13 @@ impl Term {
             Self::Step(_) | Self::Condition { .. } => None,
         }
     }
+
+    pub(super) fn recorder_slot(&self) -> Option<&str> {
+        match self {
+            Self::Observation(term) => term.by.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// First occurrence of each named conjunction in authored order. Following a shared condition
@@ -121,13 +128,13 @@ impl OperationType {
         condition_leaves(terms, move |name| self.condition(name))
     }
 
-    /// Admission permits at most one repeating subject slot in the whole named conjunction.
+    /// Admission permits at most one repeating slot in the whole named conjunction.
     pub(crate) fn condition_repeating_slot<'a>(
         &'a self,
         condition: &'a Condition,
     ) -> Option<&'a str> {
         self.condition_leaves(&condition.holds)
-            .filter_map(Term::subject_slot)
+            .flat_map(|term| term.subject_slot().into_iter().chain(term.recorder_slot()))
             .find(|name| self.slot(name).is_some_and(|slot| slot.repeats))
     }
 }
@@ -164,11 +171,17 @@ impl<'a> Scope<'a> {
     }
 
     fn repeating_slot(&self, condition: &'a Condition) -> Result<Option<&'a str>, Refusal> {
-        let mut slots = condition.holds.iter().filter_map(|term| match term {
-            Term::Condition { name } => self.condition_slots.get(name.as_str()).copied(),
-            other => other
-                .subject_slot()
-                .filter(|name| self.slots.get(name).is_some_and(|slot| slot.repeats)),
+        let mut slots = condition.holds.iter().flat_map(|term| {
+            let slots = match term {
+                Term::Condition { name } => {
+                    [self.condition_slots.get(name.as_str()).copied(), None]
+                }
+                other => [other.subject_slot(), other.recorder_slot()],
+            };
+            slots
+                .into_iter()
+                .flatten()
+                .filter(move |name| self.slots.get(name).is_some_and(|slot| slot.repeats))
         });
         let Some(first) = slots.next() else {
             return Ok(None);

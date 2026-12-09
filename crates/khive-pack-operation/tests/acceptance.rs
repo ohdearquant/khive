@@ -696,6 +696,147 @@ async fn skip_and_activation_gate_hold_while_hold_precedes_require() {
 }
 
 #[tokio::test]
+async fn a_hold_is_lifted_only_by_an_observation_recorded_by_its_owner() {
+    let store = Store::new();
+    let operation = open_rule_case(
+        &store,
+        json!({
+            "id": "owner-hold", "version": 1,
+            "slots": [{"name": "clerk"}, {"name": "owner"}],
+            "status_words": ["released"],
+            "steps": [{"name": "issue", "by": "clerk", "outcome": true}],
+            "rules": [{"step": "issue", "action": "hold", "owner": "owner",
+                "when": [[{"fact": {"field": "paused", "present": true}}]],
+                "unless": [[{"observation": {"word": "released", "by": "owner"}}]]}]
+        }),
+        json!({"clerk": person(PREPARER), "owner": person("owner-1")}),
+    )
+    .await;
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "pause", "field": "paused", "value": true}
+            ]),
+        )
+        .await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+
+    // The producer named in the payload does not replace the caller that recorded it.
+    store.call(who("person:other", None, &[TYPES]), "operation.record", json!({
+        "operation": operation, "items": [{"kind": "observation", "key": "other-release",
+            "word": "released", "producer": "person:owner-1", "observed_at": "2030-01-01T00:00:00Z"}]
+    })).await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+
+    store
+        .call(
+            who("person:owner-1", None, &[TYPES]),
+            "operation.record",
+            json!({
+                "operation": operation, "items": [{"kind": "observation", "key": "owner-release",
+                    "word": "released", "producer": "other", "observed_at": "2030-01-02T00:00:00Z"}]
+            }),
+        )
+        .await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "owed", "{frontier}");
+}
+
+#[tokio::test]
+async fn an_observation_without_by_keeps_its_existing_effect() {
+    let store = Store::new();
+    let operation = open_rule_case(
+        &store,
+        json!({
+            "id": "unrestricted-hold", "version": 1,
+            "slots": [{"name": "clerk"}, {"name": "owner"}],
+            "status_words": ["released"],
+            "steps": [{"name": "issue", "by": "clerk", "outcome": true}],
+            "rules": [{"step": "issue", "action": "hold", "owner": "owner",
+                "when": [[{"fact": {"field": "paused", "present": true}}]],
+                "unless": [[{"observation": {"word": "released"}}]]}]
+        }),
+        json!({"clerk": person(PREPARER), "owner": person("owner-1")}),
+    )
+    .await;
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "pause", "field": "paused", "value": true}
+            ]),
+        )
+        .await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+    store
+        .call(
+            who("person:other", None, &[TYPES]),
+            "operation.record",
+            json!({
+                "operation": operation, "items": [{"kind": "observation", "key": "other-release",
+                    "word": "released", "producer": "other", "observed_at": "2030-01-01T00:00:00Z"}]
+            }),
+        )
+        .await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "owed", "{frontier}");
+}
+
+#[tokio::test]
+async fn a_when_observation_can_be_restricted_to_a_slot() {
+    let store = Store::new();
+    let operation = open_rule_case(
+        &store,
+        json!({
+            "id": "owner-pause", "version": 1,
+            "slots": [{"name": "clerk"}, {"name": "owner"}],
+            "status_words": ["paused"],
+            "steps": [{"name": "issue", "by": "clerk", "outcome": true}],
+            "rules": [{"step": "issue", "action": "hold", "owner": "owner",
+                "when": [[{"observation": {"word": "paused", "by": "owner"}}]]}]
+        }),
+        json!({"clerk": person(PREPARER), "owner": person("owner-1")}),
+    )
+    .await;
+    store.call(who("person:other", None, &[TYPES]), "operation.record", json!({
+        "operation": operation, "items": [{"kind": "observation", "key": "other-pause",
+            "word": "paused", "producer": "person:owner-1", "observed_at": "2030-01-01T00:00:00Z"}]
+    })).await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "owed", "{frontier}");
+    store
+        .call(
+            who("person:owner-1", None, &[TYPES]),
+            "operation.record",
+            json!({
+                "operation": operation, "items": [{"kind": "observation", "key": "owner-pause",
+                    "word": "paused", "producer": "other", "observed_at": "2030-01-02T00:00:00Z"}]
+            }),
+        )
+        .await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "held", "{frontier}");
+}
+
+#[tokio::test]
 async fn an_unbound_required_singleton_reads_skip_and_activation_and_never_hold() {
     let store = Store::new();
     let operation = open_rule_case(&store, json!({

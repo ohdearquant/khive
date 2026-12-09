@@ -4798,3 +4798,28 @@ Nothing. The gate classifies both as reads.
   `opened_from` not earlier than `opened_to` and `voided` without `trace` are invalid input.
 - `trace` with a key from `traces` selects that group's operations, also one header a page past an
   operation of another key; the same key under the other mode selects none.
+
+
+## Amendment 28 (2026-12-09): who may record a rule's observation
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+An observation term may name the slot whose identity recorded the observation:
+`{observation: {word, slot?, by?}}`. `slot` continues to name the subject of the observation;
+`by` names a declared slot of the operation type. A term with `by` holds only when the matching
+observation's `recorded_by` equals the bound identity's `kind:key` reference. A record with no
+`recorded_by`, or a slot with no bound identity, cannot meet it. A repeating `by` slot is permitted
+when it is the slot the step or requirement is asked per; it then names that unit's identity.
+An unknown `by` slot is refused by `define` as `unknown_slot`, naming the field.
+
+`recorded_by` is the actor whose call wrote the record (A11.1). For imported records, the
+records document supplies `recorded_by` and import does not authenticate it (A10.5); a match
+therefore does not establish the authenticity of an imported record's attribution. The
+observation's `producer` is the stated producer (A3.1); it does not establish who recorded the
+observation. A term without
+`by` continues to accept a matching observation regardless of recorder. Omitting `by` adds no
+member to a compiled term, so the digest of a previously stored type remains unchanged.
+
+A hold can use an `unless` term with `by` naming its owner's slot. An observation recorded by
+another party does not lift the hold; one recorded by the bound owner does. The same restriction
+applies in `when`, named conditions and other uses of an observation term.

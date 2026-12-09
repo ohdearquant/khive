@@ -400,6 +400,7 @@ struct ActHeld {
 struct ObservationHeld {
     word: String,
     identity: Option<String>,
+    recorded_by: Option<String>,
     check: Option<String>,
     sequence: i64,
 }
@@ -517,6 +518,7 @@ impl State {
                     state.observations.push(ObservationHeld {
                         word: word.clone(),
                         identity: about,
+                        recorded_by: recorded_by.clone(),
                         check: check.clone(),
                         sequence: *sequence,
                     });
@@ -766,8 +768,19 @@ impl Context<'_> {
             }
             Term::Observation(observation) => {
                 let subject = self.subject(&observation.slot, asked, unit);
+                let recorder = observation
+                    .by
+                    .as_ref()
+                    .map(|_| self.subject(&observation.by, asked, unit));
                 let Some(held) = self.state.observations.iter().find(|held| {
-                    held.word == observation.word && subject.matches(held.identity.as_deref())
+                    held.word == observation.word
+                        && subject.matches(held.identity.as_deref())
+                        && recorder.as_ref().is_none_or(|recorder| match recorder {
+                            Subject::Identity { identity, .. } => {
+                                held.recorded_by.as_deref() == Some(identity.reference().as_str())
+                            }
+                            Subject::Operation | Subject::Unbound { .. } => false,
+                        })
                 }) else {
                     return false;
                 };

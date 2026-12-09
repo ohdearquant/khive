@@ -121,6 +121,8 @@ pub(crate) struct ObservationTerm {
     pub word: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// Holds when the latest result of check `name` about the subject is `result`, or one of
@@ -1601,6 +1603,7 @@ impl Scope<'_> {
                 match what {
                     "fact" => "a fact",
                     "observation" => "an observation",
+                    "observation.by" => "an observation's recorder",
                     _ => "a check result",
                 }
             ),
@@ -1626,7 +1629,8 @@ impl Scope<'_> {
                         ),
                     ));
                 }
-                self.check_term_slot(governing, "observation", &observation.slot)
+                self.check_term_slot(governing, "observation", &observation.slot)?;
+                self.check_term_slot(governing, "observation.by", &observation.by)
             }
             Term::Check(check) => {
                 let tests =
