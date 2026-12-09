@@ -31,6 +31,7 @@ pub(crate) use forms::{
 pub(crate) use placement::ActPlacement;
 
 pub(crate) mod untyped;
+pub(crate) mod untyped_provenance;
 
 use crate::definition::{
     parse_max_age, Action, Condition, FactField, OperationType, ProducedClass, Quantifier,

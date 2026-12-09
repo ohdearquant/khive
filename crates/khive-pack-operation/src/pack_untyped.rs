@@ -1,7 +1,9 @@
 //! Forms-derived frontier reads for an operation opened without a type.
 
 use super::*;
+use crate::frontier::untyped_provenance::{GraphError, ProvenanceGraph};
 use crate::resolve::{resolve_bindings, BoundSlot};
+use std::collections::VecDeque;
 
 pub(super) const LIMIT: usize = 1_000;
 
@@ -350,6 +352,187 @@ pub(super) struct UntypedFrontierContext<'a> {
     pub(super) token: &'a NamespaceToken,
 }
 
+/// Structural JSON keys avoid collisions between user-controlled IDs and identities.
+fn root_node(form: &str) -> String {
+    format!("root:{}", json!(form))
+}
+
+fn item_node(item: &Value) -> Result<String, RuntimeError> {
+    let kind = item["kind"]
+        .as_str()
+        .ok_or_else(|| RuntimeError::Internal("frontier item has no kind".to_owned()))?;
+    let line = &item["line"];
+    let form = line["form"]
+        .as_str()
+        .ok_or_else(|| RuntimeError::Internal("frontier item has no form".to_owned()))?;
+    let revision = line["revision"]
+        .as_str()
+        .ok_or_else(|| RuntimeError::Internal("frontier item has no revision".to_owned()))?;
+    let key = match (kind, line["group"].as_str()) {
+        ("document_missing", Some(group)) => {
+            json!(["document_group", form, revision, group, item["subject"]])
+        }
+        ("document_missing", None) => json!([
+            "document",
+            form,
+            revision,
+            line["id"],
+            item["subject"],
+            item["document_type"]
+        ]),
+        ("value_missing", Some(group)) => json!(["value_group", form, revision, group]),
+        ("value_missing", None) => json!([
+            "value",
+            form,
+            revision,
+            line["items"],
+            item["subject"],
+            line["row"],
+            item["field"],
+            item["identity"]
+        ]),
+        _ => {
+            return Err(RuntimeError::Internal(format!(
+                "unexpected untyped frontier item {kind}"
+            )))
+        }
+    };
+    Ok(format!("item:{key}"))
+}
+
+fn graph_refusal(params: &Params, error: GraphError) -> RuntimeError {
+    match error {
+        GraphError::TooManyEdges { observed, limit } => params.refused(Refusal::new(
+            "untyped_frontier_too_large",
+            format!("{observed} provenance edges; the limit is {limit}"),
+        )),
+        GraphError::InvalidCost(cost) => {
+            RuntimeError::Internal(format!("invalid provenance depth cost {cost}"))
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct FormOrigin {
+    source: String,
+    cost: u8,
+    via: Value,
+}
+
+fn link_origin(
+    params: &Params,
+    graph: &mut ProvenanceGraph,
+    origin: &FormOrigin,
+    item: &Value,
+) -> Result<(), RuntimeError> {
+    let target = item_node(item)?;
+    let line = &item["line"];
+    let lines: Vec<Value> = line["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|line| line["id"].clone())
+        .collect();
+    let provenance = json!({"via":origin.via, "item":{"kind":item["kind"], "form":line["form"], "revision":line["revision"], "line":line["id"], "lines":lines, "group":line["group"], "subject":item["subject"]}});
+    graph
+        .add_edge(&origin.source, &target, origin.cost, provenance)
+        .map_err(|error| graph_refusal(params, error))
+}
+
+/// Missing one-of members remain alternatives but each member type is followed.
+fn missing_members(item: &Value) -> Result<Vec<(String, Value)>, RuntimeError> {
+    if item["kind"] != "document_missing" {
+        return Ok(Vec::new());
+    }
+    let line = &item["line"];
+    let member = |value: &Value, grouped: bool| -> Result<(String, Value), RuntimeError> {
+        let document_type = if grouped {
+            value["document_type"].as_str()
+        } else {
+            item["document_type"].as_str()
+        }
+        .ok_or_else(|| {
+            RuntimeError::Internal("missing document item has no document type".to_owned())
+        })?;
+        let id = value["id"].as_str().ok_or_else(|| {
+            RuntimeError::Internal("missing document item has no line id".to_owned())
+        })?;
+        Ok((
+            document_type.to_owned(),
+            json!({"form":line["form"],"revision":line["revision"],"line":id,"subject":item["subject"],"group":line["group"],"alternative":grouped,"document_type":document_type}),
+        ))
+    };
+    if let Some(members) = line["members"].as_array() {
+        members.iter().map(|value| member(value, true)).collect()
+    } else {
+        Ok(vec![member(line, false)?])
+    }
+}
+
+/// The graph owns each edge once; item copies give only their own incoming IDs.
+fn attach_provenance(view: &mut Value, graph: &ProvenanceGraph) -> Result<(), RuntimeError> {
+    fn attach(
+        item: &mut Value,
+        graph: &crate::frontier::untyped_provenance::FinishedProvenance,
+    ) -> Result<(), RuntimeError> {
+        let id = item_node(item)?;
+        let depth = graph
+            .depth(&id)
+            .ok_or_else(|| RuntimeError::Internal(format!("item {id} has no provenance root")))?;
+        item["id"] = json!(id);
+        item["depth"] = json!(depth);
+        item["paths"] = json!(graph.incoming(&id));
+        Ok(())
+    }
+    let finished = graph.finish();
+    let mut seen = BTreeSet::new();
+    let mut incoming_count = 0;
+    let items = view["items"]
+        .as_array_mut()
+        .ok_or_else(|| RuntimeError::Internal("frontier has no items list".to_owned()))?;
+    for item in items {
+        let id = item_node(item)?;
+        if !seen.insert(id.clone()) {
+            return Err(RuntimeError::Internal(format!(
+                "duplicate frontier item {id}"
+            )));
+        }
+        attach(item, &finished)?;
+        incoming_count += item["paths"].as_array().map_or(0, Vec::len);
+    }
+    if incoming_count != finished.graph().len() {
+        return Err(RuntimeError::Internal(
+            "frontier graph does not have one target item per edge".to_owned(),
+        ));
+    }
+    for edge in finished.graph() {
+        let source = edge["source"].as_str().ok_or_else(|| {
+            RuntimeError::Internal("frontier graph edge has no source".to_owned())
+        })?;
+        let target = edge["target"].as_str().ok_or_else(|| {
+            RuntimeError::Internal("frontier graph edge has no target".to_owned())
+        })?;
+        if !seen.contains(target) || (source.starts_with("item:") && !seen.contains(source)) {
+            return Err(RuntimeError::Internal(
+                "frontier graph references an absent item".to_owned(),
+            ));
+        }
+    }
+    let groups = view["groups"]
+        .as_array_mut()
+        .ok_or_else(|| RuntimeError::Internal("frontier has no groups list".to_owned()))?;
+    for group in groups {
+        let items = group["items"]
+            .as_array_mut()
+            .ok_or_else(|| RuntimeError::Internal("frontier group has no items list".to_owned()))?;
+        for item in items {
+            attach(item, &finished)?;
+        }
+    }
+    view["graph"] = json!(finished.graph());
+    Ok(())
+}
+
 impl OperationPack {
     pub(super) async fn frontier_untyped(
         &self,
@@ -398,6 +581,9 @@ impl OperationPack {
             )));
         }
         let mut roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut type_nodes: HashMap<String, Value> = HashMap::new();
+        let mut declared_forms: HashMap<String, Value> = HashMap::new();
+        let mut known_forms: BTreeSet<String> = BTreeSet::new();
         for document_type in types {
             let reply = document_type_node(registry, token, Some(namespace), &document_type)
                 .await?
@@ -407,6 +593,7 @@ impl OperationPack {
                         format!("document type {document_type} is not loaded in {namespace}"),
                     ))
                 })?;
+            type_nodes.insert(document_type.clone(), reply.clone());
             let forms = reply["node"]["forms"].as_array().ok_or_else(|| {
                 RuntimeError::Internal(format!("document type {document_type} gave no forms list"))
             })?;
@@ -416,7 +603,40 @@ impl OperationPack {
                         "document type {document_type} gave a form with no ID"
                     ))
                 })?;
+                let listed_revision = form["revision"].as_str().ok_or_else(|| {
+                    RuntimeError::Internal(format!(
+                        "document type {document_type} gave a form with no revision"
+                    ))
+                })?;
                 if reads_form(&named_by_type, &document_type, form_id) {
+                    if known_forms.insert(form_id.to_owned()) && known_forms.len() > LIMIT {
+                        return Err(params.refused(Refusal::new(
+                            "untyped_frontier_too_large",
+                            format!(
+                                "{} form revisions consulted; the limit is {LIMIT}",
+                                known_forms.len()
+                            ),
+                        )));
+                    }
+                    let declared = match declared_forms.get(form_id) {
+                        Some(declared) => declared.clone(),
+                        None => {
+                            let declared = forms_read(
+                                registry,
+                                token,
+                                "forms.subjects",
+                                json!({"form":form_id,"namespace":namespace}),
+                            )
+                            .await?;
+                            declared_forms.insert(form_id.to_owned(), declared.clone());
+                            declared
+                        }
+                    };
+                    let (_, revision) =
+                        subjects_revision(form_id, &declared).map_err(RuntimeError::Internal)?;
+                    if revision != listed_revision {
+                        continue;
+                    }
                     roots
                         .entry(form_id.to_owned())
                         .or_default()
@@ -442,10 +662,14 @@ impl OperationPack {
         for form in &named {
             roots.entry(form.clone()).or_default();
         }
-        if roots.len() > LIMIT {
+        known_forms.extend(roots.keys().cloned());
+        if known_forms.len() > LIMIT {
             return Err(params.refused(Refusal::new(
                 "untyped_frontier_too_large",
-                format!("{} forms to assess; the limit is {LIMIT}", roots.len()),
+                format!(
+                    "{} forms to assess; the limit is {LIMIT}",
+                    known_forms.len()
+                ),
             )));
         }
         let bindings: Vec<BoundSlot> = records
@@ -496,14 +720,42 @@ impl OperationPack {
                 }
             }
         }
-        for (form_id, document_types) in roots {
-            let declared = forms_read(
-                registry,
-                token,
-                "forms.subjects",
-                json!({"form": form_id, "namespace": namespace}),
-            )
-            .await?;
+        let mut provenance = ProvenanceGraph::new();
+        let mut queue: VecDeque<(String, BTreeSet<String>)> = roots.into_iter().collect();
+        let mut origins: HashMap<String, Vec<FormOrigin>> = HashMap::new();
+        for (form, _) in &queue {
+            let source = root_node(form);
+            provenance.add_root(&source);
+            origins.insert(
+                form.clone(),
+                vec![FormOrigin {
+                    source,
+                    cost: 0,
+                    via: json!({"kind":"root", "form":form}),
+                }],
+            );
+        }
+        let mut form_items: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut assessed = BTreeSet::new();
+        let mut expanded_types: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        while let Some((form_id, document_types)) = queue.pop_front() {
+            if !assessed.insert(form_id.clone()) {
+                continue;
+            }
+            let declared = match declared_forms.get(&form_id) {
+                Some(declared) => declared.clone(),
+                None => {
+                    let declared = forms_read(
+                        registry,
+                        token,
+                        "forms.subjects",
+                        json!({"form": form_id, "namespace": namespace}),
+                    )
+                    .await?;
+                    declared_forms.insert(form_id.clone(), declared.clone());
+                    declared
+                }
+            };
             let (id, revision) =
                 subjects_revision(&form_id, &declared).map_err(RuntimeError::Internal)?;
             let views = declared["subjects"].as_array().ok_or_else(|| {
@@ -611,6 +863,7 @@ impl OperationPack {
                         document_type.clone(),
                         node["node"]["issuer_class"].as_str().map(str::to_owned),
                     );
+                    type_nodes.insert(document_type.clone(), node);
                 }
                 lines.push(RequiringLine {
                     form: required("form")?,
@@ -622,16 +875,130 @@ impl OperationPack {
                     group: value["group"].as_str().map(str::to_owned),
                 });
             }
+            // Evaluate this form alone to discover only eligible missing document types.
+            // The final assessment is recomputed once from all cached checks, preserving
+            // counters and grouping without duplicating a shared form.
+            let mut local = Requiring::default();
+            local.lines.insert(form_id.clone(), lines.clone());
+            local.issuer_classes = requiring.issuer_classes.clone();
+            local.checks.push(check.clone());
+            let local_view =
+                crate::frontier::untyped::evaluate_untyped(&local, &records, GroupBy::Supplier)
+                    .map_err(RuntimeError::Internal)?;
+            let local_items = local_view["items"]
+                .as_array()
+                .ok_or_else(|| RuntimeError::Internal("frontier has no items list".to_owned()))?
+                .clone();
+            for item in &local_items {
+                for origin in origins.get(&form_id).into_iter().flatten() {
+                    link_origin(params, &mut provenance, origin, item)?;
+                }
+            }
+            // Cache before expanding: a cycle can immediately add another incoming
+            // edge to this same form's already-assessed items.
+            form_items.insert(form_id.clone(), local_items.clone());
+            for item in &local_items {
+                let parent = item_node(item)?;
+                for (document_type, requirement) in missing_members(item)? {
+                    let children = if let Some(children) = expanded_types.get(&document_type) {
+                        children.clone()
+                    } else {
+                        let node = type_nodes.get(&document_type).ok_or_else(|| {
+                            RuntimeError::Internal(format!(
+                                "missing document type node {document_type}"
+                            ))
+                        })?;
+                        let forms = node["node"]["forms"].as_array().ok_or_else(|| {
+                            RuntimeError::Internal(format!(
+                                "document type {document_type} gave no forms list"
+                            ))
+                        })?;
+                        let mut children = BTreeMap::new();
+                        for form in forms {
+                            let child = form["form_id"]
+                                .as_str()
+                                .ok_or_else(|| {
+                                    RuntimeError::Internal(format!(
+                                        "document type {document_type} gave a form with no ID"
+                                    ))
+                                })?
+                                .to_owned();
+                            let listed_revision = form["revision"].as_str().ok_or_else(|| {
+                                RuntimeError::Internal(format!(
+                                    "document type {document_type} gave a form with no revision"
+                                ))
+                            })?;
+                            if !reads_form(&named_by_type, &document_type, &child) {
+                                continue;
+                            }
+                            if known_forms.insert(child.clone()) && known_forms.len() > LIMIT {
+                                return Err(params.refused(Refusal::new(
+                                    "untyped_frontier_too_large",
+                                    format!(
+                                        "{} form revisions assessed; the limit is {LIMIT}",
+                                        known_forms.len()
+                                    ),
+                                )));
+                            }
+                            let declared = match declared_forms.get(&child) {
+                                Some(declared) => declared.clone(),
+                                None => {
+                                    let declared = forms_read(
+                                        registry,
+                                        token,
+                                        "forms.subjects",
+                                        json!({"form":child,"namespace":namespace}),
+                                    )
+                                    .await?;
+                                    declared_forms.insert(child.clone(), declared.clone());
+                                    declared
+                                }
+                            };
+                            let (_, revision) = subjects_revision(&child, &declared)
+                                .map_err(RuntimeError::Internal)?;
+                            // The type read includes historical revisions. Only the
+                            // current revision's type membership permits recursion.
+                            if revision == listed_revision {
+                                children.insert(child, revision.to_owned());
+                            }
+                        }
+                        let children: Vec<_> = children.into_iter().collect();
+                        expanded_types.insert(document_type.clone(), children.clone());
+                        children
+                    };
+                    for (child, child_revision) in children {
+                        let origin = FormOrigin {
+                            source: parent.clone(),
+                            cost: 1,
+                            via: json!({"kind":"requires", "requirement":requirement, "form":child, "revision":child_revision}),
+                        };
+                        let held = origins.entry(child.clone()).or_default();
+                        if held.contains(&origin) {
+                            continue;
+                        }
+                        held.push(origin.clone());
+                        if let Some(items) = form_items.get(&child) {
+                            for item in items {
+                                link_origin(params, &mut provenance, &origin, item)?;
+                            }
+                        } else if !assessed.contains(&child) {
+                            queue.push_back((child, BTreeSet::from([document_type.clone()])));
+                        }
+                    }
+                }
+            }
             requiring.lines.insert(form_id.clone(), lines);
             revisions.push(json!({"form": form_id, "revision": revision}));
             requiring.checks.push(check);
         }
         let mut view = crate::frontier::untyped::evaluate_untyped(&requiring, &records, group_by)
             .map_err(RuntimeError::Internal)?;
-        let known_forms: BTreeSet<String> = revisions
-            .iter()
-            .filter_map(|value| value["form"].as_str().map(str::to_owned))
-            .collect();
+        attach_provenance(&mut view, &provenance)?;
+        for (form, declared) in &declared_forms {
+            let (_, revision) =
+                subjects_revision(form, declared).map_err(RuntimeError::Internal)?;
+            revisions.push(json!({"form": form, "revision": revision}));
+        }
         let (source_order, place_revisions) = self
             .untyped_places(
                 &super::untyped_places::UntypedPlacesContext {
