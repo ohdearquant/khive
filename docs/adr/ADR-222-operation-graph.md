@@ -4799,7 +4799,6 @@ Nothing. The gate classifies both as reads.
 - `trace` with a key from `traces` selects that group's operations, also one header a page past an
   operation of another key; the same key under the other mode selects none.
 
-
 ## Amendment 28 (2026-12-09): the identity that produced a rule's observation
 
 **Status**: Proposed. It does not change the status of the base ADR.
