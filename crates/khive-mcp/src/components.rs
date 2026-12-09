@@ -492,7 +492,6 @@ impl From<&'static DaemonComponentRegistration> for ComponentRegistration {
     }
 }
 
-#[cfg(feature = "pack-schedule")]
 const SCHEDULE_COMPONENT_NAME: &str = "schedule-tick";
 pub(crate) const EMAIL_OUTBOUND_COMPONENT_NAME: &str = "email-outbound";
 pub(crate) const TELEGRAM_OUTBOUND_COMPONENT_NAME: &str = "telegram-outbound";
@@ -527,7 +526,6 @@ fn schedule_component_registration(
     }
 }
 
-#[cfg(feature = "pack-blob")]
 const BLOB_UPLOAD_COMPONENT_NAME: &str = "blob-upload-sweep";
 
 /// Service obligations without an idle-retirement completion contract.
