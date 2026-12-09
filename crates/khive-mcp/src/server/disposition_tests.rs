@@ -1467,7 +1467,9 @@ impl<'ast> syn::visit::Visit<'ast> for ErrorConstructorCensus {
         }
         if item.content.is_none()
             && !(self.modules.is_empty()
-                && item.attrs.is_empty()
+                // Plain cfg predicates only select the declared module; unlike
+                // path/cfg_attr they cannot redirect it to an unscanned file.
+                && item.attrs.iter().all(|attr| attr.path().is_ident("cfg"))
                 && EXTERNAL_ERROR_MODULES
                     .iter()
                     .any(|(source, module, _)| self.source == *source && item.ident == *module))
@@ -1756,6 +1758,8 @@ fn a3_constructor_census_rejects_redirected_registered_modules() {
     use syn::visit::Visit;
     for source in [
         r#"#[path = "other.rs"] mod executable;"#,
+        r#"#[cfg_attr(feature = "alternate", path = "other.rs")] mod executable;"#,
+        r#"#[cfg(feature = "alternate")] #[path = "other.rs"] mod executable;"#,
         r#"mod nested { mod executable; }"#,
     ] {
         let mut census = ErrorConstructorCensus {
@@ -1768,6 +1772,34 @@ fn a3_constructor_census_rejects_redirected_registered_modules() {
             "module redirected outside the scanned population"
         );
     }
+}
+
+#[test]
+fn a3_constructor_census_accepts_feature_gated_registered_module_and_scans_its_source() {
+    use syn::visit::Visit;
+    let mut root = ErrorConstructorCensus {
+        source: "khive-mcp/src/server.rs".into(),
+        ..Default::default()
+    };
+    root.visit_file(
+        &syn::parse_file(r#"#[cfg(feature = "pack-workspace")] mod workspace_mirror;"#).unwrap(),
+    );
+    assert!(
+        root.offenders.is_empty(),
+        "registered feature-gated module must be admitted"
+    );
+
+    let mut module = ErrorConstructorCensus {
+        source: "khive-mcp/src/server/workspace_mirror.rs".into(),
+        ..Default::default()
+    };
+    module.visit_file(
+        &syn::parse_file(r#"fn bad() { McpError::internal_error("lost", None); }"#).unwrap(),
+    );
+    assert!(
+        !module.offenders.is_empty(),
+        "feature-gated module contents must still be checked"
+    );
 }
 
 #[test]
