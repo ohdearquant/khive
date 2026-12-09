@@ -31,6 +31,9 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 A field's `value_type` is `text`, `date`, `amount`, `identifier`, `choice`, `boolean` or
 `list`. `forms.check` accepts JSON booleans for boolean fields and JSON arrays for list fields,
 including `false` and empty arrays. Choice values remain exclusive to choice fields.
+Nested arrays and objects in a list compare structurally and do not compare equal to text containing
+their JSON representation. On a line with `selects`, only text and number members of a list name
+subjects, and an empty list counts as an answer.
 
 An export containing a `boolean` or `list` field uses `khive.forms/3`. Replay accepts this
 format and refuses either field type under an earlier marker, so older readers cannot silently

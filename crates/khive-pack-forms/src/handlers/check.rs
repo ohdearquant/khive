@@ -983,7 +983,13 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             .map(|i| &lines[*i])
             .find(|l| !l.selects.is_empty())
         {
-            let outside: Vec<&String> = texts
+            let selected = match (&answer.value, value_type.as_deref()) {
+                (Value::Array(list), Some("list")) => {
+                    list.iter().filter_map(scalar).collect::<Vec<_>>()
+                }
+                _ => texts.clone(),
+            };
+            let outside: Vec<&String> = selected
                 .iter()
                 .filter(|t| !line.selects.contains(&normalize(t)))
                 .collect();

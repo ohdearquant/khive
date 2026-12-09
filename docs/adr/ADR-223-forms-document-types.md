@@ -634,6 +634,9 @@ Typed comparison applies only to answers on boolean and list fields. In a list, 
 the field's comparison and other items keep their type. Key comparisons compare the supplied keys
 while preserving the answer's type on these fields. Under `digits`, an answer with no digit
 anywhere is unchecked. An empty list is empty while a list containing the text `[]` is not.
+Nested arrays and objects compare structurally and do not compare equal to text containing their
+JSON representation. On a line with `selects`, only text and number members of a list name subjects,
+and an empty list counts as an answer.
 
 An export containing either new field type uses `khive.forms/3`. Replay accepts version 3
 alongside versions 1 and 2, and refuses either new field type under an earlier marker. Older

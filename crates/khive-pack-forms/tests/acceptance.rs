@@ -256,8 +256,12 @@ async fn list_constraints_compare_element_types_and_values() {
         assert!(missing.iter().all(|finding| finding["kind"] == "missing"));
 
         for (first, second, equal) in [
+            (json!([]), json!([[]]), false),
             (json!([]), json!(["[]"]), false),
+            (json!([[]]), json!(["[]"]), false),
+            (json!([true]), json!(["true"]), false),
             (json!([false]), json!(["false"]), false),
+            (json!([{"id": 1}]), json!(["{\"id\":1}"]), false),
             (json!([2]), json!(["2"]), false),
             (json!(""), json!("[]"), false),
             (json!(""), json!(""), true),
@@ -289,6 +293,69 @@ async fn list_constraints_compare_element_types_and_values() {
                 assert_eq!(findings[0]["must"], must, "{result}");
             }
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_answers_select_only_text_and_number_subjects() {
+    let store = Store::new();
+    store
+        .call(
+            "forms.load",
+            json!({"document": {
+                "form_id": "LIST-SELECTION", "revision": "1", "title": "Select subjects",
+                "source": {"url": "https://forms.example/selection.pdf", "sha256": "a".repeat(64)},
+                "terms": {"kinds": ["party"], "roles": ["customer", "recipient"]},
+                "subjects": [
+                    {"id": "customer", "kind": "party", "role": "customer"},
+                    {"id": "recipient", "kind": "party", "role": "recipient"}
+                ],
+                "fields": [{"name": "Selected recipients", "definition": "The recipients selected.", "value_type": "list"}],
+                "items": [{"label": "Recipients", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "about": "customer", "field": "Selected recipients", "selects": ["recipient"], "necessity": "required"}]
+            }}),
+        )
+        .await;
+
+    for value in [
+        json!([]),
+        json!(["recipient"]),
+        json!(["recipient", true, false, null, [], {"id": "other"}]),
+    ] {
+        let result = store
+            .call(
+                "forms.check",
+                json!({"forms": ["LIST-SELECTION"], "answers": [
+                    {"subject": "customer", "field": "Selected recipients", "value": value}
+                ]}),
+            )
+            .await;
+        assert_eq!(result["unresolved_answers"], json!([]), "{result}");
+        assert_eq!(result["unplaced_answers"], json!([]), "{result}");
+        assert_eq!(result["findings"], json!([]), "{result}");
+        assert_eq!(result["consistent"], true, "{result}");
+    }
+
+    for value in [json!(["unknown"]), json!([42])] {
+        let result = store
+            .call(
+                "forms.check",
+                json!({"forms": ["LIST-SELECTION"], "answers": [
+                    {"subject": "customer", "field": "Selected recipients", "value": value}
+                ]}),
+            )
+            .await;
+        let findings = result["findings"].as_array().expect("findings");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding["kind"] == "subject_outside_selection"),
+            "{result}"
+        );
+        assert!(
+            findings.iter().any(|finding| finding["kind"] == "missing"),
+            "{result}"
+        );
+        assert_eq!(result["consistent"], false, "{result}");
     }
 }
 
