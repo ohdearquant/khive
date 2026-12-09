@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **An untyped operation frontier returns a dependency graph.** `operation.frontier` now reads
+  an operation opened without a type, using its document records and any forms named in the call.
+  It follows missing document requirements through their types' current form revisions; at every
+  depth, named document forms are selected and an unnamed document or no document selects all
+  current forms of the type. The reply includes a top-level `graph` of at most 10,000 edges and
+  each item has an `id`, `depth` and `paths` containing its incoming edge IDs. Edge IDs are stable
+  only within one reply. One-of document members are grouped by Forms' normalized group name.
+  The read refuses `untyped_frontier_too_large` when a work limit is exceeded and
+  `untyped_frontier_field_unresolved` when it cannot safely resolve a field. `operation.check` on
+  an untyped operation reports `field_not_loaded` findings for field reads that find no node and
+  returns `type_checks: "not_assessed"` (#7236).
+
 - **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
   read of a bound namespace by an actor outside its `read` list, or a write by an actor outside
   its `write` list, is refused as `namespace_not_bound: <actor> may not read "N"`. Configuration
