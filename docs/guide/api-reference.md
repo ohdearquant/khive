@@ -3958,13 +3958,13 @@ false-small. Responses must fit the daemon's IPC frame cap. Concurrent `blob.get
 is bounded by the runtime's shared weighted raw-byte admission; range responses still
 hydrate and verify the complete object before slicing.
 
-| Param         | Type   | Required | Notes                                                                                                             |
-| ------------- | ------ | -------- | ----------------------------------------------------------------------------------------------------------------- |
-| `content_ref` | string | yes      | 64-char lowercase-hex BLAKE3 content reference returned by `blob.put` or `blob.commit`.                           |
-| `range`       | object | no       | Base64 reads only: `{offset, length}` in bytes.                                                                   |
-| `as`          | string | no       | Set to `text` for UTF-8 text.                                                                                     |
-| `line_range`  | object | no       | Text reads only: `{offset, length}` in lines, before character selection.                                         |
-| `char_range`  | object | no       | Text reads only: `{offset, length}` in Unicode scalar values, after line selection.                               |
+| Param         | Type   | Required | Notes                                                                                   |
+| ------------- | ------ | -------- | --------------------------------------------------------------------------------------- |
+| `content_ref` | string | yes      | 64-char lowercase-hex BLAKE3 content reference returned by `blob.put` or `blob.commit`. |
+| `range`       | object | no       | Base64 reads only: `{offset, length}` in bytes.                                         |
+| `as`          | string | no       | Set to `text` for UTF-8 text.                                                           |
+| `line_range`  | object | no       | Text reads only: `{offset, length}` in lines, before character selection.               |
+| `char_range`  | object | no       | Text reads only: `{offset, length}` in Unicode scalar values, after line selection.     |
 
 Range offsets and lengths are non-negative integers. An omitted offset defaults to zero;
 a null offset is invalid. An omitted or null length selects through the end. A range whose
