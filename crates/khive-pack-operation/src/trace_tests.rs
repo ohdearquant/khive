@@ -254,6 +254,50 @@ fn order_is_transitive_and_direct_names_the_nearest() {
 }
 
 #[test]
+fn dense_order_closure_matches_independent_matrix() {
+    const N: usize = 220;
+    let elements: Vec<TraceElement> = (0..N)
+        .map(|index| TraceElement {
+            element: (None, Some(format!("type-{index}")), None),
+            sequence: index as i64,
+            observed_us: index as i64,
+            fields_before: BTreeSet::new(),
+            fields_after: BTreeSet::new(),
+        })
+        .collect();
+    let mut needs = BTreeMap::new();
+    let mut expected = vec![vec![false; N]; N];
+    for later in 1..N {
+        let mut needed = BTreeSet::new();
+        for earlier in 0..later {
+            if earlier + 1 == later || (later + earlier) % 7 != 0 {
+                needed.insert(format!("type-{earlier}"));
+                expected[later][earlier] = true;
+            }
+        }
+        needs.insert(format!("type-{later}"), needed);
+    }
+    for via in 0..N {
+        for later in 0..N {
+            for earlier in 0..N {
+                let through = expected[later][via] && expected[via][earlier];
+                expected[later][earlier] |= through;
+            }
+        }
+    }
+    let expected: Vec<BTreeSet<usize>> = expected
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .filter_map(|(index, &reached)| reached.then_some(index))
+                .collect()
+        })
+        .collect();
+    assert_eq!(before(&elements, &needs), expected);
+}
+
+#[test]
 fn drop_leaves_out_what_an_observation_sent_back_and_keep_does_not() {
     let records = [
         record(1, 10, 100, "b", None, binding("s", "a", "applicant")),

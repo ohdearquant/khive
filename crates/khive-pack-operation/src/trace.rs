@@ -453,7 +453,7 @@ pub(crate) fn before(
     elements: &[TraceElement],
     needs: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<BTreeSet<usize>> {
-    let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); elements.len()];
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); elements.len()];
     for later in 0..elements.len() {
         let Some(needed) = elements[later]
             .element
@@ -472,13 +472,24 @@ pub(crate) fn before(
                     .as_ref()
                     .is_some_and(|document_type| needed.contains(document_type))
             {
-                let inherited = before[earlier].clone();
-                before[later].insert(earlier);
-                before[later].extend(inherited);
+                predecessors[later].push(earlier);
             }
         }
     }
-    before
+    (0..elements.len())
+        .map(|later| {
+            let mut reached = BTreeSet::new();
+            let mut pending = vec![later];
+            while let Some(current) = pending.pop() {
+                for &earlier in &predecessors[current] {
+                    if reached.insert(earlier) {
+                        pending.push(earlier);
+                    }
+                }
+            }
+            reached
+        })
+        .collect()
 }
 
 /// The elements directly before each element, which `trace` returns as `directly_before`:
