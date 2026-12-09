@@ -447,4 +447,3 @@ executable payload at all.
 
 Nothing in this amendment authorizes implementation, and none of ADR-026's original
 performance figures were re-measured for it.
-
