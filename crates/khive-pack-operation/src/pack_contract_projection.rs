@@ -28,18 +28,27 @@ impl OperationPack {
         )?;
         let type_id = params.str("type")?;
         let type_namespace = params.opt_str("type_namespace")?;
+        self.contract_view(&params, &type_id, version, type_namespace.as_deref(), token)
+            .await
+    }
+
+    /// The projection `project_contract` and `operation.contract` give, its refusals named by the
+    /// calling verb.
+    pub(super) async fn contract_view(
+        &self,
+        params: &Params,
+        type_id: &str,
+        version: i64,
+        type_namespace: Option<&str>,
+        token: &NamespaceToken,
+    ) -> Result<Value, RuntimeError> {
+        let type_id = type_id.to_owned();
         if version < 1 {
             return Err(params.invalid("version must be 1 or more"));
         }
-        check_type_namespace_readable(&params, token, type_namespace.as_deref())?;
+        check_type_namespace_readable(params, token, type_namespace)?;
         let row = self
-            .find_published_type(
-                &params,
-                token,
-                &type_id,
-                Some(version),
-                type_namespace.as_deref(),
-            )
+            .find_published_type(params, token, &type_id, Some(version), type_namespace)
             .await?;
         let namespace = col_text(&row, "namespace")?;
         let held_digest = col_text(&row, "digest")?;

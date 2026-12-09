@@ -4304,7 +4304,12 @@ tokens carry. Because an approval row counts for every later version whose part 
 the read checks the author again: a stored approval counts for a version only when its actor is not
 that version's author, so an actor that approved a part and then publishes a version keeping it
 does not approve its own version by that row. A type published before this amendment stores no
-author, and it declares no approvers (A21.1), so no actor may approve it. Whether a stored approval
+author, and it declares no approvers (A21.1), so no actor may approve it. A version published
+after this amendment and before `define` stored `published_by` declares approvers and stores no
+author: the author rule refuses no actor for it, `contract` gives its `author` as null, and its
+publisher, given an allowed role by the approver list (A25.1), may approve it. Publishing it again
+as a new version records the author, and the part digests, so the approvals that count, carry over.
+Whether a stored approval
 counts is read against the version being read: an approval row matching a part's digest counts
 only when that version allows the row's role for that part and the row's actor is not the version's
 author. A new version that changes only who may approve keeps every part digest, and of the
@@ -4497,46 +4502,62 @@ the candidate. After it is applied, the note is a record like any other, and an 
 `delete` of it changes that record and not the change set. `contract`, `conform` and `approve` read
 the change set, never the note record. `approve` computes the digest of the candidate document it
 reads there and refuses with `proposal_digest_mismatch`, writing nothing, when it differs from the
-digest `propose` returned.
+digest `propose` returned, which the proposal's row holds. No sequence of verbs reaches that
+refusal today, as kg keeps the change set as submitted: the check guards the stored candidate,
+and is tested at the function that compares the two digests.
 
-Only `operation.approve` publishes. The approval that completes the last part (A15.7) writes its
-approval row and publishes the candidate through `define`'s path, which writes the working graph
-from the published version as for every publish, in one transaction. The published version records
-the proposal's id. kg cannot yet review a proposal inside another pack's transaction, so the kg
-proposal is settled by a kg `review` that approves it, sent after that transaction commits. A crash
-between the two leaves the version published and the kg proposal open. `operation.approve` on that
-proposal then finds the version published from it, writes nothing of its own, sends the settling
-review and answers with the published version; `contract` and `conform` over the proposal read the
+Only `operation.approve` publishes. The approval that completes the last part (A15.7) writes, in one
+transaction, its approval row and the definitions of the candidate through `define`'s path; the
+published version records the proposal's id. As for every publish (A2.10), the working graph is
+then derived from the published version in a write of its own, after that transaction commits, and
+the publish stands whatever that write does. kg cannot yet review a proposal inside another pack's
+transaction, so the kg proposal is settled by a kg `review` that approves it, sent after that
+transaction commits. A crash between the two leaves the version published and the kg proposal open.
+`operation.approve` on that proposal then finds, inside its transaction, the version published from
+it, writes nothing of its own, derives the working graph again, sends the settling review and
+answers with the published version; `contract` and `conform` over the proposal read the
 published bytes. A kg `review` that approves the proposal before `operation.approve` publishes
 applies the note and publishes nothing; `operation.approve` still publishes from the change set.
 
-A proposal withdrawn or rejected in kg before `operation.approve` publishes from it publishes no
-version and writes nothing in the type's graph: `approve` refuses it with `proposal_closed`, and
-`contract` and `conform` over it still read the candidate, marked closed. A withdrawal or rejection
-that lands after the publishing transaction commits and before the settling review does not undo
-the publish. The version stands, `approve` on the proposal answers with that version, writes
-nothing and sends no review, and the version's sources are still read from the proposal's change
-set (A23.2), which the kg event log keeps whatever the proposal's state.
+kg cannot sit in `approve`'s transaction either, so `approve` reads the proposal's kg status at the
+call, as late as it can before that transaction. A proposal the status read gives as withdrawn or
+rejected publishes no version and writes nothing in the type's graph: `approve` refuses it with
+`proposal_closed`, and `contract` and `conform` over it still read the candidate, marked closed.
+For a proposal kg no longer lists, the status is the decision kg's event log holds for it, as in
+`propose`'s check below: one applied and then archived by kg's cleanup is not closed and still
+publishes, one withdrawn or rejected is closed, and one whose log holds no decision is closed. A
+withdrawal or rejection that commits after that read does not stop the publish, and one that lands
+after the publishing transaction commits and before the settling review does not undo it. The
+version stands, and `approve` on the proposal answers with that version, writes no row, derives the
+working graph again as after a crash, and sends no review; the version's sources are still read
+from the proposal's change set (A23.2), which the kg event log keeps whatever the proposal's state.
 
 `propose` accepts a second version 1 proposal for a type while an earlier one is open: two groups
 of one goal may each be proposed, and approval decides between them. Once one of them publishes,
 every `approve` through another version 1 proposal for that type refuses `type_published` inside
 its transaction and writes no approval row. The check and the approval row are in that one
 transaction, so of two approvals that would complete both proposals at once, one publishes and the
-other refuses.
+other refuses. Of two approvals that complete the same proposal at once, one publishes and the
+other finds, inside its transaction, the version published from that proposal, writes no row and
+answers with it.
 
 Section 12's "the same change against the same base" is, for a version 1, a proposal for the same
 type in the same namespace from the same goal, trace key and mode whose candidate document has the
 same digest; its evidence is the digest of the set counted. `propose` refuses `proposal_repeated`,
-naming the earlier proposal, when such a proposal is open, or was rejected and the set counted has
-the same digest. A withdrawal records no judgment, so a proposal withdrawn, by mistake or not, may be
-made again at once. A rejected one is made again once the set counted changes, or under another
-type id.
+naming the earlier proposal, for every such proposal except one withdrawn and one rejected over a
+set counted with another digest. So it refuses for one that is open, and for one kg approved or
+applied: the type is not yet published, as `type_published` is refused first, and
+`operation.approve` still publishes from it. A withdrawal records no judgment, so a proposal
+withdrawn, by mistake or not, may be made again at once. A rejected one is made again once the
+set counted changes, or under another type id.
 
 `propose` submits the kg proposal, then writes the row of `operation_proposals` that names it in a
 unit of its own: kg cannot write inside another pack's transaction. A proposal of this pack is a kg
-proposal with that row. When the row is not written, `propose` withdraws the kg proposal it
-submitted and fails with the row's error, so the same call can be made again at once. A crash
+proposal with that row: `contract` and `approve` refuse any other id as `proposal_unknown`, a kg
+proposal made by hand with the same note included, and read the type, the version and the candidate
+digest from the row. When the row is not written, `propose` withdraws the kg proposal it submitted
+and fails with the row's error, so the same call can be made again at once. When the withdrawal
+fails too, `propose` fails with both errors and names the kg proposal as still open. A crash
 between the submission and the withdrawal leaves an open kg proposal with no row: it is no proposal
 of this pack, the check above does not see it, and a kg `review` of it applies its note and
 publishes nothing. The check reads the rows and kg's status of each. kg's cleanup archives applied
@@ -4655,9 +4676,11 @@ qualifier. The measure of A15.6 and `conform` read untyped acts this way.
 - `proposal_repeated`, naming the earlier proposal (A23.1);
 - and the refusals of A15.6 and A21.1, and those `define` gives the candidate document.
 
-`approve` through a version 1 proposal (A15.12 step 5) refuses, writing nothing,
-`proposal_digest_mismatch`, `proposal_closed`, and `type_published` when another proposal for the
-type has published (A23.1).
+`approve` through a version 1 proposal (A15.12 step 5) refuses, writing nothing, `proposal_unknown`
+for an id with no row (A23.1), `proposal_not_in_write_namespace` when the proposal is kept in
+another namespace than the one the call writes, as an approval through a proposal is written where
+the proposal is kept, `proposal_digest_mismatch`, `proposal_closed`, and `type_published` when
+another proposal for the type has published (A23.1).
 
 ### A23.8 Tests
 
@@ -4698,11 +4721,18 @@ type has published (A23.1).
   form; `contract` over the proposal gives the parts of that document.
 - Step 5: a crash between the publishing transaction and the settling review, simulated by
   stopping before the review, leaves the version published and the kg proposal open; `approve` again
-  settles it and writes no second version. A kg `review` that approves first applies the note and
-  publishes nothing, and `approve` then publishes. A withdrawn proposal is refused as
-  `proposal_closed` and the type's graph is unchanged. A rejection that lands after the publishing
-  transaction and before the settling review leaves the version published; `approve` answers with
-  it, writes nothing, and its sources are read from the change set.
+  settles it, derives the working graph again and writes no second version. A kg `review` that
+  approves first applies the note and publishes nothing, and `approve` then publishes; after kg's
+  cleanup archives that applied proposal it is still not closed and `approve` publishes, while a
+  rejection the cleanup archives stays `proposal_closed`. A withdrawn
+  proposal is refused as `proposal_closed`, and the type's working graph holds no node of it. A
+  rejection that lands after the publishing transaction and before the settling review leaves the
+  version published; `approve` answers with it, writes no row and sends no review, and its sources
+  are still read from the change set. Two approvals completing one proposal at once publish it
+  once: the other answers with the version, writing no row, with `approved` true. A kg proposal
+  made by hand with the note `propose` writes, or with a malformed note, is refused
+  `proposal_unknown` by `contract` and `approve`. A contract through a proposal lists the approvals
+  of the namespace the proposal is kept in, before it publishes and after.
 
 ## Amendment 24 (2026-12-08): what `list` and `get` read
 
@@ -4798,3 +4828,133 @@ Nothing. The gate classifies both as reads.
   `opened_from` not earlier than `opened_to` and `voided` without `trace` are invalid input.
 - `trace` with a key from `traces` selects that group's operations, also one header a page past an
   operation of another key; the same key under the other mode selects none.
+
+## Amendment 25 (2026-12-08): who holds an approving role
+
+**Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
+
+Serves #7237 point 11:
+
+> **How an approval is written, and by whom for a version 1.** Section 11 defines the approval
+> record and no verb writes one. Proposed: `operation.approve(type, version, part, part_digest)`
+> writes one approval of one part. A type declares the roles that may approve each part; a version
+> 1 built from traces declares none, so `operation.propose` takes them for that version. The
+> approval record is built whole, as section 11 has it. The contract's vocabulary rendering and the
+> list of disagreeing sources come later. A version not yet published is approved through its
+> proposal: `approve` takes the id `propose` returned.
+
+Section 11 stores a role on every approval row, A15.7 refuses an actor whose role the version does
+not allow for the part, and A21.3 reads each row's role against the version's `approvers`. None of
+them says how the pack knows which role a caller holds. A call carries an actor and the namespaces
+it writes and reads, and no role, and the names in `approvers` are names a type chooses. This
+amendment says where a caller's role is read from. The question is on #7237, with this answer
+proposed. The issue does not ask for an approver list, so this amendment stays Proposed, and step 5
+does not merge, until that question is answered.
+
+### A25.1 The approver list
+
+`define` takes a third namespace list beside the goal list and the word list (A15.2), one per
+namespace and versioned as a source order is:
+
+- `approver_list: {version, approvers: [{actor, roles: [...]}]}`. `actor` is an actor id as a
+  call's token carries it. `roles` are the roles that actor holds in the namespace, each a name as
+  a role in `approvers` is. A list that names one actor twice is refused `invalid_document`. An empty
+  `approvers` is a list that gives no actor a role.
+
+The same version loaded again with the same content is reported as already published, and a
+different list under a held version is refused `version_conflict`, as for the other lists. The
+newest version is the list in force. An earlier version is kept and nothing in this amendment reads
+it.
+
+Whoever may call `define` in a namespace may load its approver list, and so may give any actor any
+role there, itself included. The pack adds no check of its own: who may call `define` is the gate's
+to decide. The author rule (A21.3) still keeps an actor from approving a version it wrote, so a
+namespace worked by one actor still needs a second actor to publish a version 1.
+
+The list is kept in a table of its own. The namespace list table checks its list name against the
+goal list and the word list, and a store that has created that table keeps its check.
+
+### A25.2 What `approve` reads
+
+`operation.approve` takes `role`, the role the caller approves in. `role` is required, and an
+`approve` without it is invalid input. At the call it reads the newest approver list of the
+namespace it writes, which is the namespace the approval row belongs to (A15.7), and refuses,
+writing nothing:
+
+- `no_approvers_listed` when that namespace publishes no approver list, or its newest list gives no
+  actor a role;
+- `role_not_held` when the newest list does not give the caller's actor that role;
+- `role_not_allowed` when the roles A21.1 and A21.3 read for the part, from the version or from the
+  proposal, do not include that role;
+- `approver_is_author` as A21.3 says.
+
+They are checked in that order, after the refusals of the proposal and of the part (A15.7, A23.7).
+The row keeps the role given, the one the list gave the caller at the call.
+
+### A25.3 A row after the list changes
+
+Whether a row counts is read as A21.3 says, from the row's role, the version's `approvers` and the
+version's author. The approver list is not read again. A row whose actor a later list no longer
+gives that role still counts wherever its digest matches, its role is allowed and its actor is not
+the author, and `contract` gives it under `approvals` as any other. Taking a role away stops that
+actor approving from then on and leaves its earlier approvals standing. Withdrawing an approval is
+outside A21.3 and outside this amendment.
+
+### A25.4 Tests
+
+- With no approver list in the namespace, and with a newest list whose `approvers` is empty, every
+  `approve` is refused `no_approvers_listed` and nothing is written; the control, with the caller
+  listed in an allowed role, is accepted.
+- A caller the newest list does not give the role is refused `role_not_held`, and a caller it gives
+  a role the part does not allow is refused `role_not_allowed`; nothing is written in either.
+- The row keeps the role given. A later list that drops the actor's role leaves that row counted:
+  `contract` gives it under `approvals` and the part reads approved. The same actor's next
+  `approve` in that role is refused `role_not_held`.
+- The same list version loaded again is reported already published, another list under that
+  version is refused `version_conflict`, and a newer version is the one `approve` reads.
+- The version's author, listed in an allowed role, is refused `approver_is_author`.
+- An `approve` without `role` is invalid input, and nothing is written.
+
+### A25.5 `contract` as a declared verb
+
+A15.8 has `contract`, `approve` and `propose` look types and proposals up as `conform` does, in the
+namespaces the call reads, and #7237 point 7 needs the namespace that approves to read a type
+published in another namespace and to list its own approvals of it. Declaring `approve` alone
+(A15.7) leaves the second half out: an undeclared `contract` called with a namespace named reads
+that namespace alone, so a caller naming an office finds no type of the types namespace and cannot
+list the office's approvals of it.
+
+`operation.contract` is a declared verb under ADR-007. Called with a namespace named, it looks the
+type or the proposal up in that namespace and the caller's default read set. For a published type it
+lists the approvals of the namespace named. For a proposal it lists the approvals of the namespace
+the proposal is kept in, where every approval through it is written (A23.7), whichever namespace
+the call names. `approvals_namespace` names the namespace listed. It writes nothing. The limit of
+#7237 point 10 holds: the declaration gives no caller a read it did not have, and a type in a
+namespace outside the default read set is refused as not found, as before.
+
+Tests:
+
+- A caller naming the office, whose default read set holds the types namespace, reads a type of
+  that namespace through `contract` and sees the office's approvals of it.
+- A caller naming the office reads a proposal kept in the types namespace through `contract` and sees
+  the types namespace's approvals of it; its `approve` through that proposal is refused
+  `proposal_not_in_write_namespace`, and nothing is written.
+- A caller naming the office whose default read set does not hold the types namespace is refused
+  `type_not_found`, as before, and the refusal names nothing of the types namespace.
+- ADR-007's arms (i), (iii) with no row written, (v), (viii) and (x) are run for `contract`. Arms
+  (vi) and (ix) have no subject, as `contract` appends to no operation and writes nothing, and (vii)
+  has none, as what it dispatches names its namespace. Arm (iv) waits as for the other declared
+  verbs.
+
+## Amendment 31 (2026-12-09): recovery of a published proposal keeps the approver checks
+
+**Status**: Accepted 2026-12-09 (#7595). It does not change the status of the base ADR.
+
+An `operation.approve` that finds a version already published from its proposal must pass the
+checks in A21.3 and A25.2 before it may return the published version, derive the working graph
+again, or send the settling review.
+
+Tests: on a proposal already published, an `approve` by its proposer, by an actor the newest list
+does not give the role, and in a role the part does not allow is refused as before publication,
+with no row written, no working graph write and no settling review; an `approve` by a listed actor
+in an allowed role still returns the published version.

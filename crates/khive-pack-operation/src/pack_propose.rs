@@ -804,7 +804,7 @@ impl OperationPack {
 
     /// The decision kg's event log holds for a proposal of the token's namespace: `withdrawn`,
     /// `rejected` or `applied`, or none when it holds none of them.
-    async fn logged_decision(
+    pub(super) async fn logged_decision(
         &self,
         token: &NamespaceToken,
         id: &str,

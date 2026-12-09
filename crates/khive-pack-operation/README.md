@@ -242,6 +242,8 @@ ids remain globally unique, and import never replaces a held operation.
 | `operation.list`           | nothing                                           |
 | `operation.get`            | nothing                                           |
 | `operation.propose`        | a kg proposal and one row of its proposal index   |
+| `operation.contract`       | nothing                                           |
+| `operation.approve`        | one approval; the last of a proposal publishes it |
 
 ## Rust history measure
 
@@ -288,5 +290,6 @@ operation-definition digest. That digest covers the stored definition, not the e
 
 The read verifies definition and step pins without an operation instance or a live Forms lookup.
 Later publications and working-graph edits do not change a pinned projection. It writes nothing.
-This is a Rust component with an internal JSON representation, not a registered `operation.contract`
-verb, a part-digest format or an approval interface. Candidate/proposal projection is not included.
+This is a Rust component with an internal JSON representation. The registered `operation.contract`
+verb reads a published version through it and adds each part's digest and approvals; a proposal's
+candidate is read from the kg change set instead.

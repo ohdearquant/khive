@@ -3,9 +3,9 @@
 use serde_json::json;
 
 use super::{
-    col_bytes, col_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text, GoalList,
-    KhiveRuntime, Prepared, Refusal, RuntimeError, SqlValue, SqlWriter, StorageResult, Stored,
-    Value, WordList,
+    col_bytes, col_i64, col_opt_text, col_text, corrupt, digest, refuse, stmt, text, ApproverList,
+    GoalList, KhiveRuntime, Prepared, Refusal, RuntimeError, SqlValue, SqlWriter, StorageResult,
+    Stored, Value, WordList,
 };
 
 pub(super) async fn insert_source_order(
@@ -174,11 +174,19 @@ pub(super) fn stored_summary(stored: &Stored) -> Value {
     json!({"id": stored.id, "version": stored.version, "digest": stored.digest})
 }
 
+/// Who published a definition and, when an approval published it, through which proposal
+/// (ADR-222 A21.3, A23.1).
+pub(super) struct Publisher<'a> {
+    pub by: &'a str,
+    pub proposal: Option<&'a str>,
+}
+
 pub(super) async fn insert_definition(
     writer: &mut dyn SqlWriter,
     namespace: &str,
     stored: &Stored,
     now: i64,
+    publisher: &Publisher<'_>,
 ) -> StorageResult<()> {
     writer
         .execute(stmt(
@@ -192,10 +200,96 @@ pub(super) async fn insert_definition(
                 SqlValue::Blob(stored.bytes.clone()),
                 text(&stored.source),
                 SqlValue::Integer(now),
+                text(publisher.by),
+                SqlValue::from_opt_text(publisher.proposal),
             ],
         ))
         .await?;
     Ok(())
+}
+
+pub(super) async fn insert_approver_list(
+    writer: &mut dyn SqlWriter,
+    namespace: &str,
+    stored: &Stored,
+    now: i64,
+) -> StorageResult<()> {
+    writer
+        .execute(stmt(
+            include_str!("../sql/approver-list-insert.sql"),
+            vec![
+                text(namespace),
+                SqlValue::Integer(stored.version),
+                text(&stored.digest),
+                SqlValue::Blob(stored.bytes.clone()),
+                text(&stored.source),
+                SqlValue::Integer(now),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+/// True when the namespace already holds this approver list version with the same digest; a
+/// different list under a held version is refused.
+pub(super) async fn held_approver_list(
+    writer: &mut dyn SqlWriter,
+    verb: &str,
+    namespace: &str,
+    stored: &Stored,
+) -> StorageResult<bool> {
+    let held = writer
+        .query_row(stmt(
+            include_str!("../sql/approver-list-get.sql"),
+            vec![text(namespace), SqlValue::Integer(stored.version)],
+        ))
+        .await?;
+    let Some(row) = held else {
+        return Ok(false);
+    };
+    let held_digest = col_text(&row, "digest")?;
+    if held_digest != stored.digest {
+        return Err(refuse(
+            verb,
+            Refusal::new(
+                "version_conflict",
+                format!(
+                    "approver_list v{} is published with a different list ({held_digest}); publish a new version",
+                    stored.version
+                ),
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+/// The newest approver list `namespace` publishes, read back against its digest, or none. A
+/// reader inside a write unit passes its writer, so the list read is the one the unit commits
+/// against.
+pub(super) async fn newest_approver_list(
+    writer: &mut dyn SqlWriter,
+    namespace: &str,
+) -> StorageResult<Option<ApproverList>> {
+    let Some(row) = writer
+        .query_row(stmt(
+            include_str!("../sql/approver-list-newest.sql"),
+            vec![text(namespace)],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let held = col_text(&row, "digest")?;
+    let bytes = col_bytes(&row, "list_bytes")?;
+    if digest(&bytes) != held {
+        return Err(corrupt(format!(
+            "approver_list v{} of {namespace} does not match its digest",
+            col_i64(&row, "version")?
+        )));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| corrupt(format!("approver_list of {namespace}: {e}")))
 }
 
 /// True when the definition is already stored with the same digest; a different digest under
