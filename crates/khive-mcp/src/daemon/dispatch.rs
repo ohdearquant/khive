@@ -50,6 +50,7 @@ impl daemon::DaemonDispatch for crate::server::KhiveMcpServer {
             format_per_op,
             from_wire,
             identity,
+            false,
         )
         .await
         .map_err(|error| error.message)
@@ -64,6 +65,7 @@ impl daemon::DaemonDispatch for crate::server::KhiveMcpServer {
         format_per_op: Option<Vec<Option<String>>>,
         from_wire: bool,
         identity: Option<khive_runtime::RequestIdentity>,
+        save_response: bool,
     ) -> Result<String, daemon::DaemonDispatchError> {
         if khive_request::parse_request(&ops)
             .is_ok_and(|parsed| parsed.ops.iter().any(|op| op.tool == "bridge.diagnostics"))
@@ -115,7 +117,11 @@ impl daemon::DaemonDispatch for crate::server::KhiveMcpServer {
             params,
             from_wire,
             identity,
-            crate::server::DispatchOrigin::Daemon,
+            if save_response {
+                crate::server::DispatchOrigin::DaemonSave
+            } else {
+                crate::server::DispatchOrigin::Daemon
+            },
         )
         .await
         .map_err(|error| daemon::DaemonDispatchError::new(error.message.to_string(), error.data))

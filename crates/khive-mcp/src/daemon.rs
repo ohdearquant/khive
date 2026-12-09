@@ -6,7 +6,7 @@
 //! return `None` so the caller can dispatch locally. `KHIVE_DAEMON_STRICT=1`
 //! (#947) is the exception: it turns a recordable fallback into a
 //! caller-visible per-op error instead, via `fallback_or_reject`.
-//! `KHIVE_NO_DAEMON` and `crate::server`'s `save_to` bypass remain
+//! `KHIVE_NO_DAEMON` and local fallback remain
 //! intentional, unconditional local paths — neither is affected by strict
 //! mode, since nothing is ever recorded or falls back for them.
 //!
@@ -39,6 +39,10 @@ mod liveness;
 mod recovery;
 mod self_heal;
 mod startup_pack;
+
+tokio::task_local! {
+    pub(crate) static SAVE_SINK: std::sync::Arc<std::sync::Mutex<Option<crate::save_sink::JsonlSaveSink>>>;
+}
 
 pub(crate) use startup_pack::ensure_stdio_pack_compatibility;
 

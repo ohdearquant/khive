@@ -45,6 +45,8 @@ pub struct JsonlSaveSink {
     rows: usize,
     null_counts: BTreeMap<String, u64>,
     seen_fields: BTreeSet<String>,
+    pending_row: Vec<u8>,
+    streamed_failures: Vec<Value>,
 }
 
 impl JsonlSaveSink {
@@ -69,19 +71,14 @@ impl JsonlSaveSink {
             rows: 0,
             null_counts: BTreeMap::new(),
             seen_fields: BTreeSet::new(),
+            pending_row: Vec::new(),
+            streamed_failures: Vec::new(),
         })
     }
 
     /// Append one ordered result envelope row.
     pub fn write_row(&mut self, row: &Value) -> anyhow::Result<()> {
-        if let Some(Value::Object(object)) = row.get("result") {
-            for (key, value) in object {
-                self.seen_fields.insert(key.clone());
-                if value.is_null() {
-                    *self.null_counts.entry(key.clone()).or_insert(0) += 1;
-                }
-            }
-        }
+        self.record_row(row)?;
 
         let mut writer = DigestingWriter {
             file: self.temp.as_file_mut(),
@@ -92,11 +89,64 @@ impl JsonlSaveSink {
         writer
             .write_all(b"\n")
             .map_err(|error| anyhow::anyhow!("write result row: {error}"))?;
+        Ok(())
+    }
+
+    fn record_row(&mut self, row: &Value) -> anyhow::Result<()> {
+        if let Some(Value::Object(object)) = row.get("result") {
+            for (key, value) in object {
+                self.seen_fields.insert(key.clone());
+                if value.is_null() {
+                    *self.null_counts.entry(key.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
         self.rows = self
             .rows
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("save sink row count overflow"))?;
         Ok(())
+    }
+
+    /// Append received JSONL bytes without publishing the destination.
+    pub(crate) fn write_part(&mut self, part: &str) -> anyhow::Result<()> {
+        let bytes = part.as_bytes();
+        self.temp.as_file_mut().write_all(bytes)?;
+        self.checksum.update(bytes);
+        for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
+            self.pending_row.extend_from_slice(segment);
+            if segment.last() == Some(&b'\n') {
+                let row: Value = serde_json::from_slice(&self.pending_row)?;
+                let failures = failure_projection(std::slice::from_ref(&row));
+                for mut failure in failures {
+                    if row.get("op_index").and_then(Value::as_u64).is_none() {
+                        failure["op_index"] = json!(self.rows);
+                    }
+                    self.streamed_failures.push(failure);
+                }
+                self.record_row(&row)?;
+                self.pending_row.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish a received JSONL stream after its completion marker.
+    pub(crate) fn finish_stream(self, metadata: Value) -> anyhow::Result<Value> {
+        anyhow::ensure!(self.pending_row.is_empty(), "incomplete JSONL row");
+        let summary = metadata
+            .get("summary")
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing response summary"))?;
+        let failures = summary
+            .get("failures")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| self.streamed_failures.clone());
+        let atomic = metadata.get("atomic").cloned();
+        self.finish_with_failures(summary, failures, atomic)
     }
 
     /// Write every result row from an ordinary request envelope, then publish
@@ -490,6 +540,37 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(siblings, vec![std::ffi::OsString::from("existing.jsonl")]);
+    }
+
+    #[test]
+    fn streamed_parts_preserve_bytes_and_manifest() {
+        let tmp = TempDir::new().unwrap();
+        let expected_path = tmp.path().join("expected.jsonl");
+        let actual_path = tmp.path().join("actual.jsonl");
+        let envelope = make_envelope(vec![
+            json!({"ok": true, "tool": "get", "result": {"name": "é", "value": null}}),
+            json!({"ok": false, "tool": "get", "error": "missing"}),
+        ]);
+        let expected = write_and_manifest(&envelope, &expected_path, false).unwrap();
+        let bytes = std::fs::read_to_string(&expected_path).unwrap();
+        let split = bytes.find('é').unwrap();
+        let mut sink = JsonlSaveSink::new(&actual_path, false).unwrap();
+        sink.write_part(&bytes[..split]).unwrap();
+        sink.write_part(&bytes[split..]).unwrap();
+        let actual = sink
+            .finish_stream(json!({"summary": envelope["summary"]}))
+            .unwrap();
+        assert_eq!(std::fs::read(actual_path).unwrap(), bytes.as_bytes());
+        for field in [
+            "rows",
+            "checksum",
+            "schema_fingerprint",
+            "per_column_null_counts",
+            "summary",
+            "failures",
+        ] {
+            assert_eq!(actual[field], expected[field], "{field}");
+        }
     }
 
     #[test]

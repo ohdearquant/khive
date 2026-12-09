@@ -165,8 +165,9 @@ over the forwarding default; no new CLI or environment setting is introduced.
 
 This is a startup policy based on forwarding eligibility, not a connection probe:
 the client still constructs its local stores and registry. They perform schema
-and pack initialization, serve `save_to`, and remain available for permitted local
-fallback. A client that later loses its daemon continues with the same one-reader
+and pack initialization and remain available for permitted local fallback, including
+`save_to` requests. The bridge writes saved results after dispatch, whether the
+operations ran locally or in the daemon. A client that later loses its daemon continues with the same one-reader
 pools. Reads queue under the existing admission and timeout rules; there is no
 pool rebuild, lazy store construction, or automatic growth. The ordinary daemon
 fallback and refusal rules are unchanged.

@@ -207,6 +207,9 @@ pub(super) async fn try_forward_before(
                 error = %e,
                 "daemon response unavailable after full request write"
             );
+            if frame.save_response {
+                return incomplete_saved_response(frame);
+            }
             return if matches!(
                 e.kind(),
                 std::io::ErrorKind::UnexpectedEof
@@ -235,7 +238,7 @@ pub(super) async fn try_forward_before(
         }
     };
     match serde_json::from_slice::<DaemonResponseFrame>(&resp) {
-        Ok(frame) => {
+        Ok(mut response) => {
             // A pre-versioning daemon (old-daemon scenario) returns a decodable
             // response whose `daemon_protocol_version` defaults to 0. The field
             // `version_mismatch` is also false because the old daemon never set
@@ -256,19 +259,34 @@ pub(super) async fn try_forward_before(
             // picks up the on-disk binary the daemon itself was spawned from.
             // Leaving that direction to `map_response` returned the hard error on
             // every request for the rest of the process's life and never re-exec'd.
-            if frame.daemon_protocol_version != PROTOCOL_VERSION {
+            if response.daemon_protocol_version != PROTOCOL_VERSION {
                 tracing::warn!(
                 target: "khive_mcp::daemon",
-                    daemon_version = frame.daemon_protocol_version,
+                    daemon_version = response.daemon_protocol_version,
                     expected = PROTOCOL_VERSION,
-                    explicit_mismatch = frame.version_mismatch,
+                    explicit_mismatch = response.version_mismatch,
                     "daemon protocol version mismatch after request write — rejecting without retry",
                 );
                 return ForwardOutcome::ProtocolMismatch {
-                    daemon_protocol_version: frame.daemon_protocol_version,
+                    daemon_protocol_version: response.daemon_protocol_version,
                 };
             }
-            ForwardOutcome::Response(Box::new(frame))
+            if frame.save_response
+                && response.ok
+                && response.result.is_none()
+                && !response.namespace_mismatch
+                && !response.config_mismatch
+                && !response.version_mismatch
+            {
+                match read_saved_response(&mut stream, deadline).await {
+                    Ok(metadata) => response.result = Some(metadata),
+                    Err(error) => {
+                        tracing::warn!(target: "khive_mcp::daemon", error = %error, "saved reply incomplete");
+                        return incomplete_saved_response(frame);
+                    }
+                }
+            }
+            ForwardOutcome::Response(Box::new(response))
         }
         Err(e) => {
             tracing::warn!(
@@ -279,6 +297,82 @@ pub(super) async fn try_forward_before(
                 sock.display()
             );
             ForwardOutcome::ParseFailure
+        }
+    }
+}
+
+fn incomplete_saved_response(request: &DaemonRequestFrame) -> ForwardOutcome {
+    let message = "saved reply was incomplete; outcome is unknown";
+    ForwardOutcome::Response(Box::new(DaemonResponseFrame {
+        ok: false,
+        result: None,
+        error: Some(message.into()),
+        error_detail: Some(serde_json::json!({
+            "kind": "transport", "message": message,
+            "domain_disposition": "unknown", "retryable": false,
+        })),
+        namespace_mismatch: false,
+        config_mismatch: false,
+        served_config_id: Some(request.config_id.clone()),
+        version_mismatch: false,
+        daemon_protocol_version: PROTOCOL_VERSION,
+        metrics: None,
+        request_id: request.request_id,
+    }))
+}
+
+async fn read_saved_response(
+    stream: &mut UnixStream,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<String> {
+    let mut metadata = String::new();
+    let mut reading_metadata = false;
+    loop {
+        let bytes = tokio::time::timeout_at(deadline, read_frame(stream)).await??;
+        let part: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let complete = part
+            .get("saved_response_complete")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| anyhow::anyhow!("missing completion marker"))?;
+        if complete {
+            anyhow::ensure!(
+                part.get("saved_response_part").is_none()
+                    && part.get("saved_response_metadata_part").is_none(),
+                "invalid completion frame"
+            );
+            let mut value: serde_json::Value = serde_json::from_str(&metadata)?;
+            let fields = value
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("invalid response metadata"))?;
+            fields.insert("__khive_save_stream".into(), serde_json::Value::Bool(true));
+            return Ok(value.to_string());
+        }
+        if let Some(chunk) = part
+            .get("saved_response_part")
+            .and_then(serde_json::Value::as_str)
+        {
+            anyhow::ensure!(
+                !reading_metadata && part.get("saved_response_metadata_part").is_none(),
+                "invalid response part"
+            );
+            super::SAVE_SINK
+                .try_with(|sink| {
+                    let mut sink = sink
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("save sink lock poisoned"))?;
+                    sink.as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("save sink unavailable"))?
+                        .write_part(chunk)
+                })
+                .map_err(|_| anyhow::anyhow!("save sink unavailable"))??;
+        } else if let Some(chunk) = part
+            .get("saved_response_metadata_part")
+            .and_then(serde_json::Value::as_str)
+        {
+            reading_metadata = true;
+            metadata.push_str(chunk);
+        } else {
+            anyhow::bail!("invalid response part");
         }
     }
 }

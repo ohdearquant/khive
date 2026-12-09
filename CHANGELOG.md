@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Daemon protocol version 9 requires matching bridge and daemon versions.**
+  Upgrade and restart both sides when deploying this change. Version mismatch
+  follows the existing refusal and recovery rules. Rust crates: `DaemonRequestFrame`
+  gains `save_response`; full struct literals must supply it. The
+  `DaemonDispatch::dispatch_with_error_detail` method gains a `save_response`
+  parameter, so callers and overrides must supply it. Its default implementation
+  refuses requests for complete saved replies (#7606).
 - **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
   read of a bound namespace by an actor outside its `read` list, or a write by an actor outside
   its `write` list, is refused as `namespace_not_bound: <actor> may not read "N"`. Configuration
@@ -43,6 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Server, configuration and CLI
 
+- **Saved requests follow the daemon path.** `request(save_to=...)` forwards its
+  operations when a daemon is configured and the bridge writes their JSONL reply.
+  Complete saved replies can span multiple frames, and the file is published
+  only after the complete reply arrives. The manifest's `served_by` says `daemon`
+  or `local`. Strict mode refuses an unavailable daemon rather than dispatching
+  locally. Destinations remain confined to `KHIVE_SAVE_TO_ROOT` (default
+  `~/.khive/exports`) (#7606).
 - **The MCP client no longer waits without a bound for a daemon that is booting.** After its
   five-second readiness window, a client that finds a boot in progress waits for the daemon's
   boot lock until the request's deadline, and never longer than 30 seconds. A lock still held

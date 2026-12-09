@@ -100,6 +100,7 @@ fn configurations() -> (RuntimeConfig, String, String) {
 
 fn frame(config_id: &str) -> DaemonRequestFrame {
     DaemonRequestFrame {
+        save_response: false,
         owned_namespaces: Vec::new(),
         plan: false,
         ops: "stats()".into(),

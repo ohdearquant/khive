@@ -66,6 +66,7 @@ async fn direct_daemon_dispatch_refuses_bridge_control_before_siblings() {
                 None,
                 true,
                 None,
+                false,
             )
             .await
             .expect_err("daemon frames cannot serve bridge control");

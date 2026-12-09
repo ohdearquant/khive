@@ -670,18 +670,8 @@ impl KhiveMcpServer {
         // `respawn_failed` error without local dispatch, per ADR-049
         // Amendment 2.
         //
-        // MCP-AUD-002: the daemon wire frame has no `save_to` field, so
-        // daemon-forwarded requests silently drop the sink and return the
-        // inline result instead. Bypass daemon forwarding whenever `save_to`
-        // is set so the local path's manifest/file behavior always applies,
-        // matching the existing `kkernel exec --save-file` precedent.
-        // A request cancelled before daemon admission must not start new
-        // work — this must hold regardless of whether the request would go
-        // through daemon forwarding or straight to local dispatch via the
-        // `save_to` bypass below, so the check runs before either branch is
-        // chosen. After admission, however, cancellation cannot safely drop
-        // the forward: the daemon may already have committed one or more
-        // operations, so the bridge must preserve its real response.
+        // Check cancellation before either forwarding or local dispatch. After
+        // forwarding is admitted, retain the outcome even if cancellation arrives.
         #[cfg(unix)]
         if khive_storage::request_read_is_cancelled() {
             return Err(McpError::internal_error(
@@ -700,7 +690,18 @@ impl KhiveMcpServer {
             .as_ref()
             .is_some_and(|runtime| !runtime.backend().is_file_backed());
         #[cfg(unix)]
-        if p.save_to.is_none() && !in_memory {
+        if !in_memory {
+            // Reserve the destination before any operation runs.
+            let save_sink = p
+                .save_to
+                .as_deref()
+                .map(|path| {
+                    crate::save_sink::JsonlSaveSink::new(std::path::Path::new(path), true)
+                        .map_err(|error| invalid_request_error(format!("save_to: {error}")))
+                })
+                .transpose()?;
+            let save_sink = std::sync::Arc::new(std::sync::Mutex::new(save_sink));
+            let forward_sink = save_sink.clone();
             let frame = self.wire_daemon_frame(&p);
             let request_id = frame.request_id;
             // Forward this server's own resolved pack list so a daemon this
@@ -730,14 +731,18 @@ impl KhiveMcpServer {
             let spawn_db = self.spawn_db.clone();
             let mut forward_task =
                 tokio::spawn(khive_storage::inherit_request_read_context(async move {
-                    let outcome = forward_fn(
-                        frame,
-                        spawn_config,
-                        spawn_db,
-                        Some(resolved_packs),
-                        replay_read_only,
-                    )
-                    .await;
+                    let outcome = crate::daemon::SAVE_SINK
+                        .scope(
+                            forward_sink,
+                            forward_fn(
+                                frame,
+                                spawn_config,
+                                spawn_db,
+                                Some(resolved_packs),
+                                replay_read_only,
+                            ),
+                        )
+                        .await;
                     tracing::debug!(
                         target: "khive_mcp::server",
                         request_id,
@@ -799,6 +804,7 @@ impl KhiveMcpServer {
                                  post-cancellation wait bound; reporting an unknown \
                                  outcome and leaving the forward to finish on its own"
                             );
+                            drop(save_sink.lock().expect("save sink lock poisoned").take());
                             return Err(cancelled_forward_error(request_id));
                         }
                     }
@@ -820,9 +826,55 @@ impl KhiveMcpServer {
                     })),
                 )
             })?;
+            let save_sink = save_sink.lock().expect("save sink lock poisoned").take();
             if let Some(res) = forwarded {
                 return match res {
-                    Ok(s) => Ok(s),
+                    Ok(s) => {
+                        if let Some(sink) = save_sink {
+                            let mut result: Value = serde_json::from_str(&s).map_err(|_| {
+                                super::request_internal_error(
+                                    "save_to: daemon returned an invalid response; outcome is unknown".into(),
+                                )
+                            })?;
+                            if result.get("__khive_save_stream") == Some(&Value::Bool(true)) {
+                                let mut manifest = sink.finish_stream(result).map_err(|error| {
+                                    super::request_internal_error(format!(
+                                        "save_to: {error}; outcome is unknown"
+                                    ))
+                                })?;
+                                manifest["served_by"] = json!("daemon");
+                                return serde_json::to_string(&manifest).map_err(|error| {
+                                    super::request_internal_error(format!(
+                                        "serialize manifest: {error}"
+                                    ))
+                                });
+                            }
+                            if result.get("__khive_save_response") != Some(&Value::Bool(true))
+                                || !result.get("results").is_some_and(Value::is_array)
+                                || !result.get("summary").is_some_and(Value::is_object)
+                            {
+                                return Err(super::save_to_write_error(
+                                    "save_to: daemon did not confirm a complete response".into(),
+                                    &result,
+                                ));
+                            }
+                            result
+                                .as_object_mut()
+                                .expect("response is an object")
+                                .remove("__khive_save_response");
+                            let mut manifest = sink.write_envelope(&result).map_err(|error| {
+                                super::save_to_write_error(format!("save_to: {error}"), &result)
+                            })?;
+                            manifest["served_by"] = json!("daemon");
+                            serde_json::to_string(&manifest).map_err(|error| {
+                                super::request_internal_error(format!(
+                                    "serialize manifest: {error}"
+                                ))
+                            })
+                        } else {
+                            Ok(s)
+                        }
+                    }
                     // #947/#898: a strict-mode pre-dispatch rejection is
                     // tagged with
                     // `daemon::STRICT_FALLBACK_MARKER` so it can be reshaped

@@ -1091,7 +1091,7 @@ async fn disposition_mcp_adapter_preserves_request_error_data() {
         .await
         .unwrap_err();
     let actual = server
-        .dispatch_with_error_detail("[".to_string(), None, None, None, None, false, None)
+        .dispatch_with_error_detail("[".to_string(), None, None, None, None, false, None, false)
         .await
         .unwrap_err();
     assert_eq!(actual.message, expected.message.to_string());

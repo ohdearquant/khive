@@ -22,6 +22,21 @@ defined in `crates/kkernel/docs/usage.md`. For `kkernel exec --strict
 manifest projection, canonical JSONL rows, and checksum all describe the same
 classified data.
 
+For an MCP request, the manifest's `served_by` is `daemon` when the daemon
+executed the operations and `local` when the bridge executed them. The bridge
+validates the destination before dispatch and writes the returned results.
+Daemon-bound requests use the normal forwarding and fallback policy: strict
+mode refuses an unavailable daemon rather than executing locally. A complete
+saved reply can span multiple frames, each within the 8 MiB daemon frame limit.
+The bridge writes received parts to a temporary file beside the destination and
+publishes it only after the complete reply. An incomplete reply or another
+failure removes the temporary file without publishing a partial result. The
+JSONL bytes and result order match a local save. Operations may already have had
+effects, so a caller must account for their retry contracts. The command-line
+`--save-file` manifest has its existing shape.
+The bridge requires confirmation of a complete reply before publication. The
+daemon protocol is version 9; upgrade and restart the bridge and daemon together.
+
 For an atomic ops-file envelope, `write_envelope` also copies the complete
 top-level `atomic` object into the stdout manifest. This unit-level commit and
 retry contract cannot be reconstructed from independent JSONL rows. In
@@ -65,12 +80,13 @@ symlink-following / predictable-path race the previous sibling-tmp approach
 was open to, and the temp file always lives in the same directory as the
 destination so the final rename is same-filesystem and atomic.
 
-Rows are serialized directly to that sibling while the SHA-256 checksum,
-schema field set, and null counts are accumulated. `finish` flushes and
-renames only after every row is present; dropping an unfinished sink removes
-the temp and leaves any prior destination intact. `write_and_manifest` uses
-this same incremental implementation, so large exports do not require a
-second complete JSONL buffer in memory.
+Local rows are serialized to that sibling, and forwarded JSONL parts are written
+as they arrive. The sink accumulates the SHA-256 checksum, schema field set,
+and null counts. It flushes and renames only after every row is present and the
+reply is complete; dropping an unfinished sink removes the temp and leaves any
+prior destination intact. `write_and_manifest` uses the same incremental
+implementation, so large exports do not require a second complete JSONL buffer
+in memory.
 
 For `kkernel exec --ops-file --save-file`, destination validation and temp-file
 creation happen before the first operation chunk is dispatched. Each validated

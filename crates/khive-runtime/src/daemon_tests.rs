@@ -11,6 +11,28 @@ mod connection_limit_tests;
 use super::*;
 use serial_test::serial;
 
+#[tokio::test]
+async fn saved_parts_keep_utf8_and_escaped_frames_within_the_limit() {
+    let value = "\u{0}é\\\"".repeat(MAX_FRAME_BYTES / 5);
+    let expected = value.clone();
+    let (mut reader, mut writer) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        write_saved_parts(&mut writer, "saved_response_part", &value)
+            .await
+            .expect("write parts");
+    });
+    let mut collected = String::new();
+    while collected.len() < expected.len() {
+        let raw = read_frame(&mut reader).await.expect("read part");
+        assert!(raw.len() <= MAX_FRAME_BYTES);
+        let part: serde_json::Value = serde_json::from_slice(&raw).expect("decode part");
+        assert_eq!(part["saved_response_complete"], false);
+        collected.push_str(part["saved_response_part"].as_str().expect("part text"));
+    }
+    task.await.expect("writer task");
+    assert_eq!(collected, expected);
+}
+
 #[test]
 fn lexical_timeout_detail_hides_marker_from_old_clients_without_changing_frame_fit() {
     let public = serde_json::json!({
@@ -815,6 +837,7 @@ impl DaemonDispatch for DetailedDispatch {
         _format_per_op: Option<Vec<Option<String>>>,
         _from_wire: bool,
         _identity: Option<RequestIdentity>,
+        _save_response: bool,
     ) -> Result<String, DaemonDispatchError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(DaemonDispatchError::new(
@@ -1177,6 +1200,30 @@ async fn protocol_v7_frame_is_rejected_before_compatible_superset_dispatch() {
         "version_mismatch"
     );
     assert_eq!(response.daemon_protocol_version, PROTOCOL_VERSION);
+    assert_eq!(dispatch_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A previous protocol request is refused before any operation runs.
+#[tokio::test]
+async fn protocol_v8_save_response_is_rejected_before_dispatch() {
+    let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dispatcher = MockDispatch {
+        namespace: "local".to_string(),
+        config_id: "save-config".to_string(),
+        dispatch_calls: Arc::clone(&dispatch_calls),
+        pool: None,
+        dispatch_err: None,
+    };
+    let mut request = base_request_frame("save-config");
+    request.protocol_version = 8;
+    request.save_response = true;
+
+    let response = round_trip(dispatcher, &request).await;
+    assert!(!response.ok);
+    assert_eq!(
+        response.error_detail.as_ref().unwrap()["code"],
+        "version_mismatch"
+    );
     assert_eq!(dispatch_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 

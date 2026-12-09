@@ -1819,6 +1819,7 @@ pub(super) async fn run_exec_inline_with_forward(
     #[cfg(unix)]
     if save_file.is_none() {
         let frame = DaemonRequestFrame {
+            save_response: false,
             ops: ops.clone(),
             presentation: presentation.clone(),
             presentation_per_op: None,
