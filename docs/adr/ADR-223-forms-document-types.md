@@ -695,7 +695,9 @@ they cannot preserve every item description written under this amendment.
 
 Fields also accept `value_type` of `boolean` and `list`, in addition to the five types in
 A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
-A false boolean and an empty array are answers. Choice values remain available only to `choice` fields. Field views retain
+A false boolean and an empty array are answers. A value of any other JSON type given for a
+boolean or list field is not an answer: it is listed under `unresolved_answers` with the reason,
+and the line reads as unanswered. Choice values remain available only to `choice` fields. Field views retain
 the declared type, and export and replay preserve it.
 Typed comparison applies only to answers on boolean and list fields. In a list, text items use
 the field's comparison and other items keep their type. Key comparisons compare the supplied keys
