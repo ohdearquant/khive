@@ -5104,9 +5104,9 @@ An observation recorded before a typing record keeps its `by`: reading the opera
 what the observation is about (A27.2). A release recorded while the operation was untyped with `by`
 asserting the owner therefore lifts a hold restricted to the owner's slot once the operation is typed.
 
-## Amendment 32: A frontier and check without a type
+## Amendment 32 (2026-12-09): a frontier and check without a type
 
-**Status: Proposed.** This amendment serves #7236. It defines a read of recorded work opened without a type. It changes no stored operation, Forms record, definition, digest or schema.
+**Status**: Accepted 2026-12-09 (#7623). It does not change the status of the base ADR. This amendment serves #7236. It defines a read of recorded work opened without a type. It changes no stored operation, Forms record, definition, digest or schema.
 
 ### A32.1 Accepted baseline
 
