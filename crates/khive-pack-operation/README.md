@@ -24,6 +24,15 @@ These fields describe the type published by `operation.define`.
 - A rule's `status` is `proposed`, `active` or `retired`, defaulting to `active`. Only active rules
   are evaluated. Its `owner` is an opaque reference to the person responsible. `hold` requires an
   owner and names it in the frontier's `held_by`. Other actions may omit it.
+- An observation term in a rule's `when` or `unless` may name a producer slot with `by`:
+  `{observation: {word, slot?, by?}}`. An observation item may carry `by: {kind, key}` naming
+  the identity that produced it, as asserted by the caller recording the observation. This is not
+  derived from the recording actor. The term holds only if that identity matches the identity bound
+  to the slot when the frontier is read, even if the binding was recorded later. An unbound slot
+  or an observation without `by` does not meet it. A repeating `by` slot must be the slot the step
+  or requirement is asked per; it then names that unit's identity. Without `by`, the term is
+  unrestricted by producer identity. `slot` still names the subject of the observation, and
+  `producer` remains free text. An undeclared `by` slot is refused as `unknown_slot`.
 - Type-level `requirements` contain `{name, level, resolved_by, per?, holds, max_age?}`.
   `level` is `hard`, `soft` or `advisory`. `resolved_by` names the resolving slot. `per` names a
   repeating slot and asks the requirement once per bound identity. `holds` is one conjunction.

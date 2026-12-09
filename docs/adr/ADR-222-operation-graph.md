@@ -5071,3 +5071,34 @@ step can require a boolean field as `boolean` and a list field as `list`. A decl
 those fields can take JSON types `boolean` and `array` respectively. As in A4.1, the declared
 JSON type is checked against the recorded value and is not checked against the form field type
 at definition time. The behavior of the five earlier field types is unchanged.
+
+## Amendment 28 (2026-12-09): the identity that produced a rule's observation
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+An observation item of `operation.record` may carry `by: {kind, key}` naming the identity that
+produced the observation, as asserted by the caller recording it. Both `kind` and `key` are
+required. This identity is stored on the observation and is not derived from the recording actor;
+its existing `identity` names the subject, and `producer` remains free text. `recorded_by`
+continues to identify the actor whose call wrote the record (A11.1).
+
+An observation term may name a producer slot: `{observation: {word, slot?, by?}}`. `slot`
+continues to name the subject; `by` names a declared slot of the operation type. A term with
+`by` holds only when the observation carries `by` and that identity's reference equals the
+identity bound to the slot when the frontier is read. An identity bound after the observation
+was recorded therefore satisfies the term. The producer is matched on `kind` and `key` as a pair.
+An observation without `by`, or an unbound slot,
+cannot meet it. A repeating `by` slot is permitted when it is the slot the step or requirement
+is asked per; it then names that unit's identity. An unknown `by` slot is refused by `define` as
+`unknown_slot`, naming the field.
+
+A term without `by` continues to accept a matching observation regardless of producer identity.
+Omitting `by` adds no member to a compiled term, so the bytes and digest of a previously stored
+type remain unchanged. A hold can use an `unless` term with `by` naming its owner's slot. An
+observation whose asserted `by` names another identity does not lift the hold; one whose `by`
+names the bound owner does. The same restriction applies in `when`, named conditions and other
+uses of an observation term.
+
+An observation recorded before a typing record keeps its `by`: reading the operation as typed drops only
+what the observation is about (A27.2). A release recorded while the operation was untyped with `by`
+asserting the owner therefore lifts a hold restricted to the owner's slot once the operation is typed.

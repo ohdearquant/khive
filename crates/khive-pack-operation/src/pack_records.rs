@@ -239,7 +239,9 @@ fn known_payload_keys(
             "document_type",
         ],
         Payload::Variant { .. } => &["variant"],
-        Payload::Observation { .. } => &["word", "producer", "identity", "check", "text", "about"],
+        Payload::Observation { .. } => &[
+            "word", "producer", "identity", "by", "check", "text", "about",
+        ],
         Payload::Document { .. } => &[
             "document_type",
             "reference",

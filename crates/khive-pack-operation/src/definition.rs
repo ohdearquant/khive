@@ -117,13 +117,15 @@ mod field_names;
 pub(crate) use field_names::{named_fields, write_canonical_field_names};
 
 /// Holds when an observation with `word`, about the subject, applies at the as-of time. The
-/// subject is found as for a fact term.
+/// subject is found as for a fact term; `by`, when given, names the producing identity's slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ObservationTerm {
     pub word: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// Holds when the latest result of check `name` about the subject is `result`, or one of
@@ -1706,6 +1708,7 @@ impl Scope<'_> {
                 match what {
                     "fact" => "a fact",
                     "observation" => "an observation",
+                    "observation.by" => "an observation's producer",
                     _ => "a check result",
                 }
             ),
@@ -1731,7 +1734,8 @@ impl Scope<'_> {
                         ),
                     ));
                 }
-                self.check_term_slot(governing, "observation", &observation.slot)
+                self.check_term_slot(governing, "observation", &observation.slot)?;
+                self.check_term_slot(governing, "observation.by", &observation.by)
             }
             Term::Check(check) => {
                 let tests =
