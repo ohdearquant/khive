@@ -301,6 +301,121 @@ async fn pinned_conformance_keeps_an_act_on_its_recorded_variant() {
     }
 }
 
+fn overlapping_variants() -> Value {
+    json!({"id": "overlapping-variants", "version": 1,
+        "slots": [{"name": "office", "kind": "person", "role": "clerk"}],
+        "steps": [{"name": "prepare-a", "by": "office"},
+            {"name": "prepare-b", "by": "office"},
+            {"name": "shared", "by": "office", "act": "review",
+                "after": ["prepare-a", "prepare-b"]},
+            {"name": "only-b", "by": "office", "act": "inspect", "after": ["prepare-b"]},
+            {"name": "other", "by": "office"},
+            {"name": "issue", "by": "office", "outcome": true}],
+        "variants": [
+            {"name": "a", "when": [{"fact": {"field": "approval", "equals": "a"}}],
+                "steps": ["prepare-a", "shared"]},
+            {"name": "b", "when": [{"fact": {"field": "approval", "equals": "b"}}],
+                "steps": ["prepare-b", "shared", "only-b"]},
+            {"name": "c", "when": [], "steps": ["other"]}]})
+}
+
+#[tokio::test]
+async fn shared_step_keeps_the_selected_variants_predecessors() {
+    let store = Store::new().await;
+    store.define(overlapping_variants()).await;
+    let mut order_departures = Vec::new();
+    for selected in ["a", "b"] {
+        let operation = store.typed("overlapping-variants").await;
+        store
+            .record(
+                &operation,
+                json!([{"kind": "fact", "key": "first", "field": "approval",
+            "value": selected, "observed_at": D0}]),
+            )
+            .await;
+        let placed = store
+            .call(
+                LOCAL,
+                "operation.record",
+                json!({"operation": operation,
+            "items": [{"kind": "act", "key": "review", "act_type": "review", "by": "office",
+                "observed_at": D1}]}),
+            )
+            .await;
+        assert_eq!(
+            placed["recorded"][0]["steps"],
+            json!(["shared"]),
+            "{placed}"
+        );
+        store
+            .record(
+                &operation,
+                json!([{"kind": "fact", "key": "second", "field": "approval",
+            "value": "c", "observed_at": D2}]),
+            )
+            .await;
+        let read = store
+            .conform(json!({"operation": operation}))
+            .await
+            .expect("conform");
+        let early = departures(&read, "before_precondition");
+        assert_eq!(early.len(), 1, "{read}");
+        assert_eq!(early[0]["step"], "shared", "{read}");
+        order_departures.push(early.into_iter().cloned().collect::<Vec<_>>());
+    }
+    assert_eq!(order_departures[0][0]["after"], json!(["prepare-a"]));
+    assert_eq!(order_departures[1][0]["after"], json!(["prepare-b"]));
+    assert_ne!(order_departures[0], order_departures[1]);
+}
+
+#[tokio::test]
+async fn a_pinned_variant_and_an_exclusive_step_keep_their_predecessors() {
+    let store = Store::new().await;
+    store.define(overlapping_variants()).await;
+    for (act_type, step) in [("review", "shared"), ("inspect", "only-b")] {
+        let operation = store.typed("overlapping-variants").await;
+        store
+            .record(
+                &operation,
+                json!([{"kind": "fact", "key": "first", "field": "approval",
+            "value": "a", "observed_at": D0}]),
+            )
+            .await;
+        store
+            .record(
+                &operation,
+                json!([{"kind": "variant", "key": "pin-b", "variant": "b",
+            "observed_at": D0}]),
+            )
+            .await;
+        let placed = store
+            .call(
+                LOCAL,
+                "operation.record",
+                json!({"operation": operation,
+            "items": [{"kind": "act", "key": "act", "act_type": act_type, "by": "office",
+                "observed_at": D1}]}),
+            )
+            .await;
+        assert_eq!(placed["recorded"][0]["steps"], json!([step]), "{placed}");
+        store
+            .record(
+                &operation,
+                json!([{"kind": "variant", "key": "pin-c", "variant": "c",
+            "observed_at": D2}]),
+            )
+            .await;
+        let read = store
+            .conform(json!({"operation": operation}))
+            .await
+            .expect("conform");
+        let early = departures(&read, "before_precondition");
+        assert_eq!(early.len(), 1, "{read}");
+        assert_eq!(early[0]["step"], step, "{read}");
+        assert_eq!(early[0]["after"], json!(["prepare-b"]), "{read}");
+    }
+}
+
 #[tokio::test]
 async fn proposal_cannot_be_combined_with_type_or_version() {
     let store = Store::new().await;

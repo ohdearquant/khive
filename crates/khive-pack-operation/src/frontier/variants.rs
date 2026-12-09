@@ -31,25 +31,6 @@ impl Selection {
         !self.excluded.contains(step)
     }
 
-    /// Read a recorded act on its original variant even if the current selection changed.
-    pub(super) fn for_recorded_steps(
-        &self,
-        definition: &OperationType,
-        steps: &[&str],
-    ) -> Result<Self, String> {
-        let Some(variant) = definition.variants.iter().find(|variant| {
-            variant
-                .steps
-                .iter()
-                .any(|step| steps.contains(&step.as_str()) && !self.asks(step))
-        }) else {
-            return Ok(self.clone());
-        };
-        let mut selection = Self::pending(definition);
-        selection.choose(definition, &variant.name)?;
-        Ok(selection)
-    }
-
     fn choose(&mut self, definition: &OperationType, name: &str) -> Result<(), String> {
         let variant = definition
             .variants

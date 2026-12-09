@@ -4972,9 +4972,11 @@ refuses it, naming nothing of it. It writes nothing.
 ### A26.2 The slot an act is read on
 
 Against the version its operation pins, an act is read on the steps it was recorded on, whether
-the version is named or not. Against any other version, A23.6 reads an act's `by` as the role and
-qualifier of its slot: the binding's on an operation opened with no type, the slot's own on a typed
-one. A version may hold two slots that carry one role and qualifier, since `define` refuses only
+the version is named or not. Its order is checked against the variant its recorded steps were placed
+under, the one the selection gave over the records before it, even where the selection has since
+changed. Against any other version, A23.6 reads an act's `by` as the role and qualifier of its slot:
+the binding's on an operation opened with no type, the slot's own on a typed one. A version may hold
+two slots that carry one role and qualifier, since `define` refuses only
 two that also share a kind. A3.6 as written then fits the act on the steps of both.
 
 That gives a wrong answer on a real shape. A version has slots `signer` (kind person, role

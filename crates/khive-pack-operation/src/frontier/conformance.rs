@@ -336,8 +336,9 @@ fn measure_with_placement(
             departures.push(evidence("unplaced_act", record, None, identity.as_ref()));
             continue;
         }
-        let historical = if preserve_placement {
-            selected.for_recorded_steps(definition, &names)?
+        // Use the same selection as placement over the records before this act.
+        let historical = if preserve_placement && !definition.variants.is_empty() {
+            placement::ActPlacement::new(definition, step_types, &projected[..position])?.selection
         } else {
             selected.clone()
         };

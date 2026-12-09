@@ -58,7 +58,8 @@ pub(super) fn measure_applied(
     step_types: &HashMap<String, StepType>,
     applied: &[Applied],
 ) -> Result<Value, RuntimeError> {
-    crate::frontier::check_work(definition, applied).map_err(|message| params.invalid(message))?;
+    crate::frontier::check_work(definition, applied, false)
+        .map_err(|message| params.invalid(message))?;
     crate::frontier::measure(definition, step_types, applied).map_err(RuntimeError::Internal)
 }
 
@@ -69,7 +70,8 @@ pub(super) fn measure_pinned_applied(
     step_types: &HashMap<String, StepType>,
     applied: &[Applied],
 ) -> Result<Value, RuntimeError> {
-    crate::frontier::check_work(definition, applied).map_err(|message| params.invalid(message))?;
+    crate::frontier::check_work(definition, applied, true)
+        .map_err(|message| params.invalid(message))?;
     crate::frontier::measure_pinned(definition, step_types, applied).map_err(RuntimeError::Internal)
 }
 
