@@ -5061,3 +5061,13 @@ The trace element bound is the one exception to A20.6's statement that an operat
 The bound is on the elements a trace would hold, counted before any is built. The records of the
 operation are still read to count them, so the bound limits the ordering work and the reply, not
 the read of a long history of facts.
+
+## Amendment 30 (2026-12-09): boolean and list fields
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+The requirement type equality in A2.2 includes the `boolean` and `list` form field types. A
+step can require a boolean field as `boolean` and a list field as `list`. A declared fact for
+those fields can take JSON types `boolean` and `array` respectively. As in A4.1, the declared
+JSON type is checked against the recorded value and is not checked against the form field type
+at definition time. The behavior of the five earlier field types is unchanged.

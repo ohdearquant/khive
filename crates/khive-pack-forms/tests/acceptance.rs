@@ -157,6 +157,411 @@ fn item(label: &str, page: u32, order: u32, item_kind: &str, field: &str) -> Val
     })
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn boolean_and_list_fields_survive_views_check_export_and_replay() {
+    let source = Store::new();
+    source
+        .call(
+            "forms.load",
+            json!({"document": {
+                "form_id": "VALUE-TYPES", "revision": "1", "title": "Value types",
+                "source": {"url": "https://forms.example/values.pdf", "sha256": "a".repeat(64)},
+                "fields": [
+                    {"name": "Confirmed", "definition": "Whether the details are confirmed.", "value_type": "boolean"},
+                    {"name": "Entries", "definition": "The entries provided.", "value_type": "list"}
+                ],
+                "items": [
+                    {"label": "Confirmed", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "field": "Confirmed", "necessity": "not_stated"},
+                    {"label": "Entries", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer", "field": "Entries", "necessity": "required"}
+                ]
+            }}),
+        )
+        .await;
+    for (name, value_type) in [("Confirmed", "boolean"), ("Entries", "list")] {
+        let view = source
+            .call("forms.neighbourhood", json!({"node": name}))
+            .await;
+        assert_eq!(view["field"]["value_type"], value_type, "{view}");
+    }
+    let exported = source.call("forms.export", json!({})).await;
+    assert_eq!(exported["format"], "khive.forms/3");
+    for marker in ["khive.forms/1", "khive.forms/2"] {
+        let target = Store::new();
+        let before = target.call("forms.export", json!({})).await;
+        let mut downgraded = exported.clone();
+        downgraded["format"] = json!(marker);
+        let error = target
+            .refused("forms.replay", json!({"document": downgraded}))
+            .await;
+        assert!(
+            error.contains("require") && error.contains("document format"),
+            "{error}"
+        );
+        assert_eq!(target.call("forms.export", json!({})).await, before);
+    }
+    let target = Store::new();
+    target
+        .call("forms.replay", json!({"document": exported.clone()}))
+        .await;
+    assert_eq!(target.call("forms.export", json!({})).await, exported);
+    for store in [&source, &target] {
+        for (boolean, list) in [
+            (json!(false), json!([])),
+            (json!(true), json!(["first", 2, false, {"name": "third"}])),
+        ] {
+            let result = store
+                .call(
+                    "forms.check",
+                    json!({"forms": ["VALUE-TYPES"], "answers": {
+                        "Confirmed": boolean, "Entries": list
+                    }}),
+                )
+                .await;
+            assert_eq!(result["unresolved_answers"], json!([]), "{result}");
+            assert_eq!(result["unplaced_answers"], json!([]), "{result}");
+            assert_eq!(result["findings"], json!([]), "{result}");
+            assert_eq!(result["consistent"], true, "{result}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_constraints_compare_element_types_and_values() {
+    for must in ["match", "differ"] {
+        let store = Store::new();
+        store
+            .call(
+                "forms.load",
+                json!({"document": {
+                    "form_id": "LIST-COMPARISON", "revision": "1", "title": "List comparison",
+                    "source": {"url": "https://forms.example/list.pdf", "sha256": "b".repeat(64)},
+                    "fields": [{"name": "Entries", "definition": "The entries provided.", "value_type": "list"}],
+                    "items": [
+                        {"label": "First", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "field": "Entries", "state": "first", "necessity": "required"},
+                        {"label": "Second", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer", "field": "Entries", "state": "second", "necessity": "required"}
+                    ],
+                    "constraints": [{"must": must, "lines": [
+                        {"field": "Entries", "state": "first"},
+                        {"field": "Entries", "state": "second"}
+                    ]}]
+                }}),
+            )
+            .await;
+
+        let absent = store
+            .call("forms.check", json!({"forms": ["LIST-COMPARISON"]}))
+            .await;
+        let missing = absent["findings"].as_array().expect("findings");
+        assert_eq!(missing.len(), 2, "{absent}");
+        assert!(missing.iter().all(|finding| finding["kind"] == "missing"));
+
+        for (first, second, equal) in [
+            (json!([]), json!([[]]), false),
+            (json!([]), json!(["[]"]), false),
+            (json!([[]]), json!(["[]"]), false),
+            (json!([true]), json!(["true"]), false),
+            (json!([false]), json!(["false"]), false),
+            (json!([{"id": 1}]), json!(["{\"id\":1}"]), false),
+            (json!([2]), json!(["2"]), false),
+            (json!(""), json!("[]"), false),
+            (json!(""), json!(""), true),
+            (json!("[]"), json!(["[]"]), false),
+            (json!([]), json!([]), true),
+            (
+                json!([false, 2, {"key": [1, true]}]),
+                json!([false, 2, {"key": [1, true]}]),
+                true,
+            ),
+        ] {
+            let result = store
+                .call(
+                    "forms.check",
+                    json!({"forms": ["LIST-COMPARISON"], "answers": [
+                        {"field": "Entries", "state": "first", "value": first},
+                        {"field": "Entries", "state": "second", "value": second}
+                    ]}),
+                )
+                .await;
+            assert_eq!(result["unresolved_answers"], json!([]), "{result}");
+            assert_eq!(result["unplaced_answers"], json!([]), "{result}");
+            assert_eq!(result["constraints_unchecked"], json!([]), "{result}");
+            let findings = result["findings"].as_array().expect("findings");
+            let violated = (must == "match") != equal;
+            assert_eq!(findings.len(), usize::from(violated), "{result}");
+            if violated {
+                assert_eq!(findings[0]["kind"], "constraint_unmet", "{result}");
+                assert_eq!(findings[0]["must"], must, "{result}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_answers_select_only_text_and_number_subjects() {
+    let store = Store::new();
+    store
+        .call(
+            "forms.load",
+            json!({"document": {
+                "form_id": "LIST-SELECTION", "revision": "1", "title": "Select subjects",
+                "source": {"url": "https://forms.example/selection.pdf", "sha256": "a".repeat(64)},
+                "terms": {"kinds": ["party"], "roles": ["customer", "recipient"]},
+                "subjects": [
+                    {"id": "customer", "kind": "party", "role": "customer"},
+                    {"id": "recipient", "kind": "party", "role": "recipient"}
+                ],
+                "fields": [{"name": "Selected recipients", "definition": "The recipients selected.", "value_type": "list"}],
+                "items": [{"label": "Recipients", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "about": "customer", "field": "Selected recipients", "selects": ["recipient"], "necessity": "required"}]
+            }}),
+        )
+        .await;
+
+    for value in [
+        json!([]),
+        json!(["recipient"]),
+        json!(["recipient", true, false, null, [], {"id": "other"}]),
+    ] {
+        let result = store
+            .call(
+                "forms.check",
+                json!({"forms": ["LIST-SELECTION"], "answers": [
+                    {"subject": "customer", "field": "Selected recipients", "value": value}
+                ]}),
+            )
+            .await;
+        assert_eq!(result["unresolved_answers"], json!([]), "{result}");
+        assert_eq!(result["unplaced_answers"], json!([]), "{result}");
+        assert_eq!(result["findings"], json!([]), "{result}");
+        assert_eq!(result["consistent"], true, "{result}");
+    }
+
+    for value in [json!(["unknown"]), json!([42])] {
+        let result = store
+            .call(
+                "forms.check",
+                json!({"forms": ["LIST-SELECTION"], "answers": [
+                    {"subject": "customer", "field": "Selected recipients", "value": value}
+                ]}),
+            )
+            .await;
+        let findings = result["findings"].as_array().expect("findings");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding["kind"] == "subject_outside_selection"),
+            "{result}"
+        );
+        assert!(
+            findings.iter().any(|finding| finding["kind"] == "missing"),
+            "{result}"
+        );
+        assert_eq!(result["consistent"], false, "{result}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_constraints_normalize_text_items_and_keep_types() {
+    for comparison in ["exact", "folded", "digits", "key"] {
+        for must in ["match", "differ"] {
+            let store = Store::new();
+            store
+                .call(
+                    "forms.load",
+                    json!({"document": {
+                        "form_id": "NORMALIZED-LISTS", "revision": "1", "title": "Normalized lists",
+                        "source": {"url": "https://forms.example/normalized.pdf", "sha256": "c".repeat(64)},
+                        "fields": [
+                            {"name": "Entries", "definition": "The entries provided.", "value_type": "list", "comparison": comparison},
+                            {"name": "Confirmed", "definition": "Whether the details are confirmed.", "value_type": "boolean", "comparison": comparison},
+                            {"name": "Reference", "definition": "The reference provided.", "value_type": "text", "comparison": comparison}
+                        ],
+                        "items": [
+                            {"label": "First entries", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "field": "Entries", "state": "first", "necessity": "not_stated"},
+                            {"label": "Second entries", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer", "field": "Entries", "state": "second", "necessity": "not_stated"},
+                            {"label": "First confirmation", "page": 1, "order": 3, "item_kind": "text", "filled_by": "customer", "field": "Confirmed", "state": "first", "necessity": "not_stated"},
+                            {"label": "Second confirmation", "page": 1, "order": 4, "item_kind": "text", "filled_by": "customer", "field": "Confirmed", "state": "second", "necessity": "not_stated"},
+                            {"label": "First reference", "page": 1, "order": 5, "item_kind": "text", "filled_by": "customer", "field": "Reference", "state": "first", "necessity": "not_stated"},
+                            {"label": "Second reference", "page": 1, "order": 6, "item_kind": "text", "filled_by": "customer", "field": "Reference", "state": "second", "necessity": "not_stated"}
+                        ],
+                        "constraints": [
+                            {"must": must, "lines": [{"field": "Entries", "state": "first"}, {"field": "Entries", "state": "second"}]},
+                            {"must": must, "lines": [{"field": "Confirmed", "state": "first"}, {"field": "Confirmed", "state": "second"}]},
+                            {"must": must, "lines": [{"field": "Reference", "state": "first"}, {"field": "Reference", "state": "second"}]}
+                        ]
+                    }}),
+                )
+                .await;
+
+            let mut cases = vec![
+                (
+                    "Entries",
+                    json!([]),
+                    json!("[]"),
+                    if comparison == "digits" {
+                        None
+                    } else {
+                        Some(false)
+                    },
+                ),
+                (
+                    "Confirmed",
+                    json!(false),
+                    json!("false"),
+                    if comparison == "digits" {
+                        None
+                    } else {
+                        Some(false)
+                    },
+                ),
+                ("Reference", json!(2), json!("2"), Some(true)),
+            ];
+            match comparison {
+                "exact" => cases.extend([
+                    ("Entries", json!([" Alice "]), json!(["Alice"]), Some(true)),
+                    ("Entries", json!([false]), json!(["false"]), Some(false)),
+                    ("Entries", json!([2]), json!(["2"]), Some(false)),
+                ]),
+                "folded" => cases.extend([
+                    (
+                        "Entries",
+                        json!([" Alice  SMITH "]),
+                        json!(["alice smith"]),
+                        Some(true),
+                    ),
+                    ("Entries", json!([false]), json!(["false"]), Some(false)),
+                    ("Entries", json!([2]), json!(["2"]), Some(false)),
+                ]),
+                "digits" => cases.extend([
+                    (
+                        "Entries",
+                        json!(["AB-12", " 34 "]),
+                        json!(["12", "34"]),
+                        Some(true),
+                    ),
+                    (
+                        "Entries",
+                        json!(["12", "n/a"]),
+                        json!(["12", "n/a"]),
+                        Some(true),
+                    ),
+                    (
+                        "Entries",
+                        json!(["12", "n/a"]),
+                        json!(["12", ""]),
+                        Some(true),
+                    ),
+                    (
+                        "Entries",
+                        json!(["12", "n/a"]),
+                        json!(["12", "34"]),
+                        Some(false),
+                    ),
+                    ("Reference", json!("n/a"), json!("34"), None),
+                    ("Entries", json!([2]), json!(["2"]), Some(false)),
+                    ("Entries", json!([false]), json!(["false"]), None),
+                    ("Entries", json!([]), json!([]), None),
+                    ("Entries", json!([]), json!("[1]"), None),
+                    ("Confirmed", json!(false), json!(false), None),
+                    ("Confirmed", json!(false), json!("0"), None),
+                ]),
+                "key" => cases.push(("Entries", json!(["first"]), json!(["second"]), Some(true))),
+                _ => unreachable!(),
+            }
+            if comparison != "key" {
+                cases.extend([
+                    ("Entries", json!([false, 2]), json!([false, 2]), Some(true)),
+                    ("Entries", json!([false, 2]), json!([true, 2]), Some(false)),
+                    ("Entries", json!([false, 2]), json!([false, 3]), Some(false)),
+                ]);
+            }
+            for (field, first, second, equal) in cases {
+                let result = store
+                    .call(
+                        "forms.check",
+                        json!({"forms": ["NORMALIZED-LISTS"], "answers": [
+                            {"field": field, "state": "first", "value": first, "key": "same"},
+                            {"field": field, "state": "second", "value": second, "key": "same"}
+                        ]}),
+                    )
+                    .await;
+                assert_eq!(
+                    result["unresolved_answers"],
+                    json!([]),
+                    "{comparison} {field}: {result}"
+                );
+                assert_eq!(
+                    result["unplaced_answers"],
+                    json!([]),
+                    "{comparison} {field}: {result}"
+                );
+                let findings = result["findings"].as_array().expect("findings");
+                let unchecked = result["constraints_unchecked"]
+                    .as_array()
+                    .expect("unchecked constraints");
+                if let Some(equal) = equal {
+                    assert!(unchecked.is_empty(), "{comparison} {field}: {result}");
+                    let violated = (must == "match") != equal;
+                    assert_eq!(
+                        findings.len(),
+                        usize::from(violated),
+                        "{comparison} {field}: {result}"
+                    );
+                    if violated {
+                        assert_eq!(findings[0]["kind"], "constraint_unmet", "{result}");
+                        assert_eq!(findings[0]["must"], must, "{result}");
+                    }
+                } else {
+                    assert!(findings.is_empty(), "{comparison} {field}: {result}");
+                    assert_eq!(unchecked.len(), 1, "{comparison} {field}: {result}");
+                    assert!(
+                        unchecked[0]["reason"].as_str().is_some_and(|reason| reason
+                            .contains("compare by digits, and an answer to them holds no digit")),
+                        "{result}"
+                    );
+                    assert_eq!(result["consistent"], false, "{result}");
+                }
+            }
+            if comparison == "key" {
+                let result = store
+                    .call(
+                        "forms.check",
+                        json!({"forms": ["NORMALIZED-LISTS"], "answers": [
+                            {"field": "Entries", "state": "first", "value": ["same"], "key": "first"},
+                            {"field": "Entries", "state": "second", "value": ["same"], "key": "second"}
+                        ]}),
+                    )
+                    .await;
+                assert_eq!(result["constraints_unchecked"], json!([]), "{result}");
+                assert_eq!(
+                    result["findings"].as_array().expect("findings").len(),
+                    usize::from(must == "match"),
+                    "{result}"
+                );
+                let missing_key = store
+                    .call(
+                        "forms.check",
+                        json!({"forms": ["NORMALIZED-LISTS"], "answers": [
+                            {"field": "Entries", "state": "first", "value": ["same"]},
+                            {"field": "Entries", "state": "second", "value": ["same"], "key": "second"}
+                        ]}),
+                    )
+                    .await;
+                assert_eq!(missing_key["findings"], json!([]), "{missing_key}");
+                let unchecked = missing_key["constraints_unchecked"]
+                    .as_array()
+                    .expect("unchecked constraints");
+                assert_eq!(unchecked.len(), 1, "{missing_key}");
+                assert!(
+                    unchecked[0]["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("compare by key")),
+                    "{missing_key}"
+                );
+            }
+        }
+    }
+}
+
 fn form_a() -> Value {
     json!({
         "form_id": A,

@@ -5,9 +5,26 @@ use serde_json::Value;
 
 use super::write::FORMAT;
 use crate::store::invalid;
-use crate::vocab::{FORM_ITEM, FORM_RULE};
+use crate::vocab::{FIELD, FORM_ITEM, FORM_RULE};
 
 pub(super) const SEMANTIC_FORMAT: &str = "khive.forms/2";
+pub(super) const VALUE_TYPES_FORMAT: &str = "khive.forms/3";
+
+fn v3_requirement(node: &Value) -> bool {
+    let kind = node.get("type").and_then(Value::as_str).map(str::trim);
+    let properties = node.get("properties").and_then(Value::as_object);
+    let value_type = match kind {
+        Some(FIELD) => properties.and_then(|p| p.get("value_type")),
+        Some(FORM_ITEM) => properties
+            .and_then(|p| p.get("proposed_field"))
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("value_type")),
+        _ => None,
+    };
+    value_type
+        .and_then(Value::as_str)
+        .is_some_and(|value| matches!(value, "boolean" | "list"))
+}
 
 /// Presence, including null or malformed values, cannot bypass the version marker.
 /// Shape and meaning are still checked by the owning replay validator.
@@ -44,7 +61,9 @@ fn v2_requirement(node: &Value) -> Option<&'static str> {
 }
 
 pub(super) fn export_format(nodes: &[Value]) -> &'static str {
-    if nodes.iter().any(|node| v2_requirement(node).is_some()) {
+    if nodes.iter().any(v3_requirement) {
+        VALUE_TYPES_FORMAT
+    } else if nodes.iter().any(|node| v2_requirement(node).is_some()) {
         SEMANTIC_FORMAT
     } else {
         FORMAT
@@ -52,7 +71,12 @@ pub(super) fn export_format(nodes: &[Value]) -> &'static str {
 }
 
 pub(super) fn check_node(format: &str, node: &Value) -> Result<(), RuntimeError> {
-    if format != SEMANTIC_FORMAT {
+    if format != VALUE_TYPES_FORMAT && v3_requirement(node) {
+        return Err(invalid(
+            "boolean and list fields and field proposals require document format khive.forms/3",
+        ));
+    }
+    if format == FORMAT {
         if let Some(reason) = v2_requirement(node) {
             return Err(invalid(reason));
         }

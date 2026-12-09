@@ -688,3 +688,28 @@ a description keeps its existing view shape. A line is an item on a form revisio
 The export format stays unchanged: descriptions already use a node field in both formats.
 Earlier replay implementations trim descriptions and refuse empty or whitespace-only text, so
 they cannot preserve every item description written under this amendment.
+
+## Amendment 8 (2026-12-09): boolean and list fields
+
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
+Fields also accept `value_type` of `boolean` and `list`, in addition to the five types in
+A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
+A false boolean and an empty array are answers. Choice values remain available only to `choice` fields. Field views retain
+the declared type, and export and replay preserve it.
+Typed comparison applies only to answers on boolean and list fields. In a list, text items use
+the field's comparison and other items keep their type. Key comparisons compare the supplied keys
+while preserving the answer's type on these fields. Under `digits`, an answer with no digit
+anywhere is unchecked. An empty list is empty while a list containing the text `[]` is not.
+Nested arrays and objects compare structurally and do not compare equal to text containing their
+JSON representation. On a line with `selects`, only text and number members of a list name subjects,
+and an empty list counts as an answer.
+
+An export containing either new field type uses `khive.forms/3`. Replay accepts version 3
+alongside versions 1 and 2, and refuses either new field type under an earlier marker. Older
+replay copies field properties without validating the value type, while older checking does not
+interpret these answers the same way. Version 3 therefore prevents an older reader from silently
+accepting the new semantics. Version 3 also carries the version 2 features described in A2.7;
+documents without these field types or proposals of them retain the existing version selection.
+An export with a proposed field of either new type also uses version 3. All readers of a
+shared store must support the new types before they are loaded.

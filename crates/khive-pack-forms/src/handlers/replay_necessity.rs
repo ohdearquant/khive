@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use khive_runtime::RuntimeError;
 use serde_json::Value;
 
-use super::super::document_format::{self, SEMANTIC_FORMAT};
+use super::super::document_format::{self, SEMANTIC_FORMAT, VALUE_TYPES_FORMAT};
 use super::{params, FORMAT};
 use crate::store::invalid;
 use crate::vocab::{self, FORM_ITEM, FORM_RULE, LINE_RELATIONS, NECESSITIES};
@@ -13,9 +13,9 @@ use crate::vocab::{self, FORM_ITEM, FORM_RULE, LINE_RELATIONS, NECESSITIES};
 /// All checks precede staging/committing nodes. Replay keeps a value, never supplies defaults.
 pub(super) fn check(doc: &params::Args) -> Result<(), RuntimeError> {
     let format = params::text(doc, "format")?;
-    if format != FORMAT && format != SEMANTIC_FORMAT {
+    if format != FORMAT && format != SEMANTIC_FORMAT && format != VALUE_TYPES_FORMAT {
         return Err(invalid(format!(
-            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\" or \"{SEMANTIC_FORMAT}\""
+            "document format is \"{format}\"; forms.replay reads \"{FORMAT}\", \"{SEMANTIC_FORMAT}\" or \"{VALUE_TYPES_FORMAT}\""
         )));
     }
     let nodes = params::list(doc, "nodes")?;

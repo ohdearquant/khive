@@ -393,8 +393,8 @@ struct Given {
     values: HashSet<Uuid>,
     rows: HashSet<(Slot, u64)>,
     choices: HashSet<(Slot, u64, Uuid)>,
-    /// What fills each row of a slot: the answer's texts and its key.
-    texts: HashMap<(Slot, u64), (Vec<String>, Option<String>)>,
+    /// What fills each row of a slot for comparison.
+    texts: HashMap<(Slot, u64), ComparedAnswer>,
 }
 
 impl Given {
@@ -621,7 +621,10 @@ struct Placed {
     values: Vec<Uuid>,
     texts: Vec<String>,
     key: Option<String>,
+    typed: Option<Value>,
 }
+
+type ComparedAnswer = (Vec<String>, Option<String>, Option<Value>);
 
 /// What the answers in play give.
 fn given_of(placed: &[Placed], in_play: &[bool]) -> Given {
@@ -632,7 +635,13 @@ fn given_of(placed: &[Placed], in_play: &[bool]) -> Given {
         given
             .texts
             .entry((answer.slot.clone(), answer.row))
-            .or_insert_with(|| (answer.texts.clone(), answer.key.clone()));
+            .or_insert_with(|| {
+                (
+                    answer.texts.clone(),
+                    answer.key.clone(),
+                    answer.typed.clone(),
+                )
+            });
         for value in &answer.values {
             given.values.insert(*value);
             given
@@ -744,30 +753,70 @@ fn unbound_line(form: &Entity, item: &Entity) -> Value {
 
 /// An answer as a constraint compares it under its field's comparison, or
 /// none when the field compares by key and the answer gives no key, or by
-/// digits and the answer holds no digit.
-fn compared_value(comparison: &str, given: &(Vec<String>, Option<String>)) -> Option<String> {
-    let (texts, key) = given;
-    let each = |fold: fn(&str) -> String| {
-        texts
-            .iter()
-            .map(|t| fold(t))
-            .collect::<Vec<_>>()
-            .join("\u{1f}")
-    };
-    match comparison {
-        "key" => key.clone(),
-        "folded" => Some(each(|t| {
-            t.split_whitespace()
-                .map(str::to_lowercase)
-                .collect::<Vec<_>>()
-                .join(" ")
-        })),
-        "digits" => {
-            let digits = each(|t| t.chars().filter(|c| c.is_ascii_digit()).collect());
-            digits.chars().any(|c| c.is_ascii_digit()).then_some(digits)
-        }
-        _ => Some(each(|t| t.trim().to_owned())),
+/// digits and the answer holds no digit. List items compare as text where
+/// they are text, and otherwise compare structurally.
+#[derive(PartialEq)]
+enum ComparisonValue {
+    Text(String),
+    Typed(Value),
+    Key(ComparisonType, String),
+}
+
+#[derive(PartialEq)]
+enum ComparisonType {
+    Text,
+    Boolean,
+    List,
+}
+
+fn compared_value(comparison: &str, given: &ComparedAnswer) -> Option<ComparisonValue> {
+    let (texts, key, typed) = given;
+    if comparison == "key" {
+        let kind = match typed {
+            Some(Value::Bool(_)) => ComparisonType::Boolean,
+            Some(Value::Array(_)) => ComparisonType::List,
+            _ => ComparisonType::Text,
+        };
+        return key.clone().map(|key| ComparisonValue::Key(kind, key));
     }
+    let normalize_text = |t: &str| match comparison {
+        "folded" => t
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" "),
+        "digits" => t.chars().filter(|c| c.is_ascii_digit()).collect(),
+        _ => t.trim().to_owned(),
+    };
+    if let Some(value) = typed {
+        if comparison == "digits"
+            && !texts
+                .iter()
+                .any(|text| text.chars().any(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let value = match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(text) => Value::String(normalize_text(text)),
+                        _ => item.clone(),
+                    })
+                    .collect(),
+            ),
+            _ => value.clone(),
+        };
+        return Some(ComparisonValue::Typed(value));
+    }
+    let text = texts
+        .iter()
+        .map(|text| normalize_text(text))
+        .collect::<Vec<_>>()
+        .join("\u{1f}");
+    (comparison != "digits" || text.chars().any(|c| c.is_ascii_digit()))
+        .then_some(ComparisonValue::Text(text))
 }
 
 /// The lines of a checked form that one end of a constraint names: its
@@ -899,14 +948,29 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 continue;
             }
         };
-        let texts: Vec<String> = match &answer.value {
-            Value::Array(list) => list.iter().filter_map(scalar).collect(),
-            other => scalar(other).into_iter().collect(),
+        let value_type = prop_text(field, "value_type");
+        let texts: Vec<String> = match (&answer.value, value_type.as_deref()) {
+            (Value::Bool(value), Some("boolean")) => vec![value.to_string()],
+            (Value::Array(list), Some("list")) => list
+                .iter()
+                .map(|value| scalar(value).unwrap_or_else(|| value.to_string()))
+                .collect(),
+            (Value::Array(list), _) => list.iter().filter_map(scalar).collect(),
+            (other, _) => scalar(other).into_iter().collect(),
         };
-        if texts.is_empty() {
-            unresolved.push(
-                json!({"answer": key, "reason": "an answer is text, a number or a list of them"}),
-            );
+        let typed = match (&answer.value, value_type.as_deref()) {
+            (Value::Bool(_), Some("boolean")) | (Value::Array(_), Some("list")) => {
+                Some(answer.value.clone())
+            }
+            _ => None,
+        };
+        if texts.is_empty() && typed.is_none() {
+            let reason = if matches!(value_type.as_deref(), Some("boolean" | "list")) {
+                "an answer is text, a number, a boolean for a boolean field, or a list of values"
+            } else {
+                "an answer is text, a number or a list of them"
+            };
+            unresolved.push(json!({"answer": key, "reason": reason}));
             continue;
         }
         let (slot, row, printed) = match place(&graph, &set, &lines, answer, field) {
@@ -925,7 +989,13 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             .map(|i| &lines[*i])
             .find(|l| !l.selects.is_empty())
         {
-            let outside: Vec<&String> = texts
+            let selected = match (&answer.value, value_type.as_deref()) {
+                (Value::Array(list), Some("list")) => {
+                    list.iter().filter_map(scalar).collect::<Vec<_>>()
+                }
+                _ => texts.clone(),
+            };
+            let outside: Vec<&String> = selected
                 .iter()
                 .filter(|t| !line.selects.contains(&normalize(t)))
                 .collect();
@@ -957,8 +1027,9 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             values: Vec::new(),
             texts: texts.clone(),
             key: answer.key.clone(),
+            typed,
         };
-        if prop_text(field, "value_type").as_deref() != Some("choice") {
+        if value_type.as_deref() != Some("choice") {
             placed.push(entry);
             continue;
         }
@@ -1385,7 +1456,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
                 ));
                 continue;
             }
-            let answered = |line: &Line<'_>| -> BTreeMap<u64, &(Vec<String>, Option<String>)> {
+            let answered = |line: &Line<'_>| -> BTreeMap<u64, &ComparedAnswer> {
                 given
                     .texts
                     .iter()
