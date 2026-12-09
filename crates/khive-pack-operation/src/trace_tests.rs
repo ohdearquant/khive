@@ -256,6 +256,7 @@ fn order_is_transitive_and_direct_names_the_nearest() {
 }
 
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn dense_order_closure_matches_independent_matrix() {
     const N: usize = 220;
     let elements: Vec<TraceElement> = (0..N)
