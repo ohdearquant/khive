@@ -233,23 +233,15 @@ fn document_types(records: &[TraceRecord]) -> HashMap<&str, &str> {
         .collect()
 }
 
-/// The elements of an operation's records (A15.4, Amendment 20). `records` may come in any
-/// order. The first record in section 9's order that `trace` refuses is the refusal.
-pub(crate) fn read(
-    operation: &str,
-    records: &[TraceRecord],
-    typed: Option<&TypedSteps<'_>>,
-    voided: Voided,
-) -> Result<Read, Refusal> {
-    // Change groups, read in sequence (A20.1): a record with a change key joins the record
-    // written just before it when that one carries the same key and the same recorded time.
+/// The change group of each record, by its index in `records`, and how many groups there are
+/// (A20.1). Read in sequence, a record with a change key joins the record written just before it
+/// when that one carries the same key and the same recorded time.
+pub(crate) fn change_groups(records: &[TraceRecord]) -> (Vec<usize>, usize) {
     let mut by_sequence: Vec<usize> = (0..records.len()).collect();
     by_sequence.sort_by_key(|&index| records[index].sequence);
     let mut group = vec![0usize; records.len()];
     let mut groups = 0usize;
     let mut previous: Option<&TraceRecord> = None;
-    let mut latest_observed: Option<i64> = None;
-    let mut reordered = false;
     for &index in &by_sequence {
         let record = &records[index];
         let joins = previous.is_some_and(|held| {
@@ -262,6 +254,25 @@ pub(crate) fn read(
         }
         group[index] = groups - 1;
         previous = Some(record);
+    }
+    (group, groups)
+}
+
+/// The elements of an operation's records (A15.4, Amendment 20). `records` may come in any
+/// order. The first record in section 9's order that `trace` refuses is the refusal.
+pub(crate) fn read(
+    operation: &str,
+    records: &[TraceRecord],
+    typed: Option<&TypedSteps<'_>>,
+    voided: Voided,
+) -> Result<Read, Refusal> {
+    let (group, groups) = change_groups(records);
+    let mut by_sequence: Vec<usize> = (0..records.len()).collect();
+    by_sequence.sort_by_key(|&index| records[index].sequence);
+    let mut latest_observed: Option<i64> = None;
+    let mut reordered = false;
+    for &index in &by_sequence {
+        let record = &records[index];
         if latest_observed.is_some_and(|latest| record.observed_us < latest) {
             reordered = true;
         }

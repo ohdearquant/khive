@@ -4123,7 +4123,7 @@ Acceptance arms:
 
 ## Amendment 21 (2026-12-05): what a contract part covers
 
-**Status**: Proposed. It does not change the status of the base ADR.
+**Status**: Accepted 2026-12-08. It does not change the status of the base ADR.
 
 Section 11 makes the requirements, the steps each slot performs and the outcome the parts of a
 contract, and matches approvals by part digest, so that a new version keeps the approvals of every
@@ -4460,6 +4460,227 @@ measure or change them.
   a field, a value type mismatch, an unknown place, a place naming a form revision and an unknown
   document type keep their codes and messages; a document with two of these faults is refused with
   the same one as before.
+
+## Amendment 23 (2026-12-08): what a version 1 proposal holds, and how it is read from a group
+
+**Status**: Proposed. It does not change the status of the base ADR.
+
+Serves #7237 and A15.12 step 4. A15.6 builds a version 1 from a trace group and section 12 submits
+it as a kg change set over the working type graph. Four things stand between that text and code.
+kg `propose` refuses a change set with more than one step, the containment #423 put in place until
+multi-step proposals apply in one unit (#6592), and a type's graph write is many creates and links.
+`define` derives the working graph from published versions after it publishes (A2.10), so a version
+1 has no graph to change before it is approved. The definition grammar has no member for sources,
+which are item 6's and come later (A15.12), while A15.6 gives every line of a version 1 a source.
+And A15.6 does not say how a step's lines are told apart, what a product's class is, or what the
+slots and steps are called. This amendment says each.
+
+### A23.1 The proposal record
+
+For a version 1 this departs from section 12 and A15.6, which have `propose` submit "a kg change
+set over the working type graph" that approval applies: kg takes a change set of one step until
+#6592 is built, and a version 1 has no working graph before it is published. Once #6592 is built, a
+version 1 proposal is a change set over the working graph as section 12 says, and this section is
+replaced. A later version is not proposed under this amendment (A23.7).
+
+`propose` submits a kg proposal whose change set is one `add_note` step. The note it would add holds
+the candidate document in `define`'s grammar with `approvers`, the digest of that document, the
+sources of A23.2, the measure, and what was counted: the goal, the trace key and its mode, n and N,
+the digest of the set counted and the digest of the traces reply. The proposal's id is the kg
+proposal's id, as A15.6 to A15.8 use it. A reader of the kg proposal sees that note: the candidate
+document with its sources and measure, not a graph delta. Its title names the type and version 1,
+and its description the goal, the trace key and n of N.
+
+The candidate is read from the proposal's change set, which the kg event log keeps as submitted.
+Before the proposal is applied in kg no note record exists, so no kg `update` or `delete` reaches
+the candidate. After it is applied, the note is a record like any other, and an `update` or
+`delete` of it changes that record and not the change set. `contract`, `conform` and `approve` read
+the change set, never the note record. `approve` computes the digest of the candidate document it
+reads there and refuses with `proposal_digest_mismatch`, writing nothing, when it differs from the
+digest `propose` returned.
+
+Only `operation.approve` publishes. The approval that completes the last part (A15.7) writes its
+approval row and publishes the candidate through `define`'s path, which writes the working graph
+from the published version as for every publish, in one transaction. The published version records
+the proposal's id. kg cannot yet review a proposal inside another pack's transaction, so the kg
+proposal is settled by a kg `review` that approves it, sent after that transaction commits. A crash
+between the two leaves the version published and the kg proposal open. `operation.approve` on that
+proposal then finds the version published from it, writes nothing of its own, sends the settling
+review and answers with the published version; `contract` and `conform` over the proposal read the
+published bytes. A kg `review` that approves the proposal before `operation.approve` publishes
+applies the note and publishes nothing; `operation.approve` still publishes from the change set.
+
+A proposal withdrawn or rejected in kg before `operation.approve` publishes from it publishes no
+version and writes nothing in the type's graph: `approve` refuses it with `proposal_closed`, and
+`contract` and `conform` over it still read the candidate, marked closed. A withdrawal or rejection
+that lands after the publishing transaction commits and before the settling review does not undo
+the publish. The version stands, `approve` on the proposal answers with that version, writes
+nothing and sends no review, and the version's sources are still read from the proposal's change
+set (A23.2), which the kg event log keeps whatever the proposal's state.
+
+`propose` accepts a second version 1 proposal for a type while an earlier one is open: two groups
+of one goal may each be proposed, and approval decides between them. Once one of them publishes,
+every `approve` through another version 1 proposal for that type refuses `type_published` inside
+its transaction and writes no approval row. The check and the approval row are in that one
+transaction, so of two approvals that would complete both proposals at once, one publishes and the
+other refuses.
+
+Section 12's "the same change against the same base" is, for a version 1, a proposal for the same
+type in the same namespace from the same goal, trace key and mode whose candidate document has the
+same digest; its evidence is the digest of the set counted. `propose` refuses `proposal_repeated`,
+naming the earlier proposal, when such a proposal is open, or was rejected and the set counted has
+the same digest. A withdrawal records no judgment, so a proposal withdrawn, by mistake or not, may be
+made again at once. A rejected one is made again once the set counted changes, or under another
+type id.
+
+### A23.2 Sources of a version 1
+
+A version 1's sources are held in the proposal's change set, one entry per line, outside the
+definition bytes: a slot by name, a step by name, a step's `after` entry, a step's requirement or
+product by field, and the outcome. A21.2 keeps sources out of every part digest, so where they are
+held changes no digest, and `define`'s accepted shape does not change. Each entry is the `observed`
+source of A15.6, and where the forms graph states the line (a requiring line of the step's document
+type, or a field that document type states or asks) a `declared` source as well: the document
+type, the form and revision, the item's page and label, and the form's source digest. Once the
+version is published, its sources are read from the change set of the proposal its version records
+(A23.1) until item 6 builds sources, so publishing loses none.
+
+### A23.3 Names
+
+A slot is named by its role, followed by `:` and the qualifier when it has one. A step is named by
+its act type. Where two steps would share a name, each of them takes `@` and its document type, and
+where they still share one, `@` and its role. A step whose element appears more than once in the
+trace takes `#` and its place among those elements, after the rest.
+
+The place is counted from 1, the element with fewer elements before it first. Of two such elements
+the trace orders, the later has more, since every element before the earlier is before it too. Two
+with as many are taken in order of the canonical form of their sorted lists of elements before, the
+form the trace key digests (A15.4); the key fixes those lists for the whole group, so each operation
+numbers these elements the same way. Two with the same elements before them are taken in order of
+the canonical form of the elements after them, directly or not, in each operation. Where those are
+the same too, the two steps differ only in their numbers, and either numbering gives the same lines. Where
+operations of the group number them differently, a line one operation gives under its numbering and
+another does not is a line seen in part of the group (A23.5). Names are read from the group alone,
+so the same group gives the same names.
+
+`define` accepts the three characters. `check_name` in `definition.rs` refuses a name that is
+empty, has surrounding space or holds `/`, and nothing else, and it is the check `define` runs on
+every slot name and every step name. A role, qualifier, act type or document type holding `/` gives
+a name `define` refuses, and `propose` refuses that group with `define`'s `invalid_name` (A23.7).
+
+### A23.4 Requires and produces, from a change
+
+A15.6 reads a step's lines "from the facts and documents that share a `change` key with its act".
+This section narrows that sentence: the facts in the change group of an act (A15.4, A20.1) give its
+step's lines, and a document record in the change gives none. A document sets a product's class and
+gives a line its `declared` source (A23.2). Its type is the element's own, or that of a document the
+act issued, which its document type's requiring lines already say.
+
+A fact whose field an asking line of the step's document type's current form asks is a requirement
+of the step: the document asked for the value to be filled in. Every other fact of the change is a
+product, with class `read` when a document record in the same change is of a type whose current
+form states the field, and `stated` otherwise. `computed` is never read from a trace; a person
+states it in a later proposal. A step with no document type has no asking lines, so each fact of
+its change is a product.
+
+Section 3's other members of a line are read this way. A requirement's value type is the field's
+own, read from the `field` part of `forms.neighbourhood` as `define` reads it (A2.2), so a proposal
+gives no `value_type_mismatch`. Its places are not part of the published bytes: A1.4 derives them
+from `states` at each read, so the candidate carries none.
+
+A fact about the operation gives a line about the operation, with no slot. A fact about an identity
+gives a line about the slot of that identity's binding in the operation, matched by role and
+qualifier as A15.6 matches slots, one line per slot where the identity is bound under more than
+one. A fact about an identity with no binding in the operation, or bound only under a role no
+element of the group carries, has no slot in version 1. It would be a line about neither the
+operation nor a slot, which A2.10 refuses for a `produces` edge, so it gives no line. It is listed
+in the reply and in the proposal's change set beside the lines of A23.5, with its field, the
+identity's kind and its count, for a person.
+
+A requirement read this way is met at its act's time. Its fact is in the act's own change, and a
+change group is read as one unit (A15.4), so `conform` of the candidate counts it held when the act
+was done and reports no unmet requirement for it.
+
+Version 1 takes its order from the trace (A15.6), and A2.3 would add an edge from every step that
+produces (field, slot) to every step that requires it. Where a product of step X and a requirement
+of step Y would give an edge from X to Y and the trace does not place X's element before Y's,
+directly or not, the group did not show that order. When the trace leaves the two unordered, the
+edge would order them, against A15.6's sentence that steps the trace leaves unordered are unordered
+in version 1. When the trace has Y before X, the edge would close a cycle that `define` refuses as
+`derived_cycle` although the group happened. In both cases `propose` leaves that product out of the
+candidate and lists it beside the lines of A23.5, with the step that requires it and the reason
+`order_not_observed`. The requirement stays, and its value is found at the places A1.4 derives. A
+product whose derived edges all follow the trace stays. This narrows A15.6's sentence that A2.3's
+derived edges are read as for any type: in a version 1 they are read where the trace gives the same
+order. A later version's derived edges are A2.3's as written.
+
+### A23.5 Lines seen in part of the group
+
+A line goes into version 1 when every operation of the group gives it. A line that only some give
+would make version 1 a fork, which A15.6 rules out. Such a line is listed in the reply and in the
+proposal's change set with its count, k of n, for a person to add in a later proposal, and it is not
+in the candidate document.
+
+### A23.6 An untyped act read against a type
+
+When an act on an operation opened with no type is placed on the steps of a version (A3.6, A15.8),
+the act's `by` names a slot of that operation, the caller's name. It is read as the role and
+qualifier of that operation's binding of the slot, and fits a step whose slot carries that role and
+qualifier. An act that gives `role` alone fits a step whose slot carries that role with no
+qualifier. The measure of A15.6 and `conform` read untyped acts this way.
+
+### A23.7 Refusals
+
+`propose` refuses, writing nothing:
+
+- `trace_unknown` when no group of `traces` under the goal and the mode carries the key;
+- `type_published` when the type has a published version in the namespace: a later version is
+  proposed against the current one, by replay (section 12);
+- `approver_part_missing`, naming every part, when `approvers` is absent: A21.1 requires a proposal
+  to carry it and A15.6 gives no default;
+- `proposal_repeated`, naming the earlier proposal (A23.1);
+- and the refusals of A15.6 and A21.1, and those `define` gives the candidate document.
+
+`approve` through a version 1 proposal (A15.12 step 5) refuses, writing nothing,
+`proposal_digest_mismatch`, `proposal_closed`, and `type_published` when another proposal for the
+type has published (A23.1).
+
+### A23.8 Tests
+
+- A group of operations whose acts share a change with their facts gives a version 1 whose steps
+  require the asked fields and produce the others, a produced field stated by a document of the same
+  change being `read`. Each requirement carries the field's value type and no places. `conform` of
+  the candidate over the group's own operations counts no departure for those requirements.
+- A fact about the operation gives a line with no slot. A fact about an identity the operation does
+  not bind is in no line and is listed with its field, kind and count.
+- Step X produces f as `stated` and step Y's form asks f, in a group whose trace leaves X and Y
+  unordered: the candidate leaves X's product of f out, lists it as `order_not_observed`, keeps Y's
+  requirement, and `define` publishes the two steps unordered. The same with the trace placing Y
+  before X: the same product is left out and `define` refuses no cycle. The control, where a requiring
+  line of Y's document type names X's so the trace places X before Y, keeps the product.
+- A line that one operation of the group lacks is not in the candidate and is listed with its count.
+- Two acts of one act type on two document types are named by act type and document type; the
+  control with one document type keeps the bare name.
+- An element that appears twice is numbered by the elements before each, and two copies with the
+  same elements before them by the elements after them. A slot named with `:` and steps named with
+  `@` and `#` publish through `define` and its working graph write.
+- A second version 1 proposal for a type is accepted while the first is open. After the first
+  publishes, an approval of the second refuses `type_published` and writes no approval row.
+- A proposal made again with the same type, goal, trace key, mode, candidate digest and set counted
+  is refused `proposal_repeated` while the first is open and after it is rejected; after a
+  withdrawal it is accepted.
+- An act whose `by` names the caller's slot is placed on the step whose slot carries that binding's
+  role and qualifier; the measure over all N counts no departure for the group's operations.
+- Each refusal of A23.7 is given, and nothing is written.
+- The proposal's change set holds the candidate document, its digest and the sources, and `contract`
+  over the proposal gives the parts of that document.
+- Step 5: a crash between the publishing transaction and the settling review, simulated by
+  stopping before the review, leaves the version published and the kg proposal open; `approve` again
+  settles it and writes no second version. A kg `review` that approves first applies the note and
+  publishes nothing, and `approve` then publishes. A withdrawn proposal is refused as
+  `proposal_closed` and the type's graph is unchanged. A rejection that lands after the publishing
+  transaction and before the settling review leaves the version published; `approve` answers with
+  it, writes nothing, and its sources are read from the change set.
 
 ## Amendment 24 (2026-12-08): what `list` and `get` read
 

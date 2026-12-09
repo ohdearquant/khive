@@ -10,6 +10,7 @@ mod frontier;
 mod graph;
 mod graph_write;
 mod pack;
+mod propose;
 mod resolve;
 mod schema;
 mod trace;

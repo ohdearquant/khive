@@ -17,9 +17,9 @@ pub(super) const MAX_TRACED_OPERATIONS: usize = 10_000;
 /// An operation's trace: its elements, every element before each one, the pairs its key is
 /// taken over, and the key.
 pub(super) struct Traced {
-    read: Read,
-    before: Vec<BTreeSet<usize>>,
-    pairs: Vec<(Element, Vec<Element>, usize)>,
+    pub(super) read: Read,
+    pub(super) before: Vec<BTreeSet<usize>>,
+    pub(super) pairs: Vec<(Element, Vec<Element>, usize)>,
     pub(super) key: String,
 }
 
@@ -35,7 +35,7 @@ fn typed_steps(target: &Target) -> Option<TypedSteps<'_>> {
 
 /// Where an operation's document types are read: the namespace that publishes its type, or its
 /// own for an operation opened with no type.
-fn forms_namespace(target: &Target) -> &str {
+pub(super) fn forms_namespace(target: &Target) -> &str {
     match target {
         Target::Typed(loaded) => &loaded.type_namespace,
         Target::Untyped { namespace, .. } => namespace,
@@ -46,20 +46,47 @@ pub(super) fn read_voided(params: &Params) -> Result<Voided, RuntimeError> {
     Voided::parse(params.opt_str("voided")?.as_deref()).map_err(|message| params.invalid(message))
 }
 
+/// A form's current revision (A15.11) as a trace reads it: the revision, the fields its asking
+/// lines name, its printed items by id, and the digest of its source.
+#[derive(Clone)]
+pub(super) struct FormRead {
+    pub(super) revision: Option<Value>,
+    pub(super) asked: Vec<String>,
+    pub(super) items: HashMap<String, Value>,
+    pub(super) sha256: Option<String>,
+}
+
+/// The forms each document type of an operation is read through (A15.3), from the document
+/// records it holds.
+pub(super) fn named_forms(records: &[TraceRecord]) -> BTreeMap<String, BTreeSet<String>> {
+    let applied: Vec<Applied> = records
+        .iter()
+        .filter(|record| matches!(record.payload, Payload::Document { .. }))
+        .map(|record| Applied {
+            sequence: record.sequence,
+            observed_us: record.observed_us,
+            key: record.key.clone(),
+            recorded_by: None,
+            payload: record.payload.clone(),
+        })
+        .collect();
+    forms_named(&applied)
+}
+
 /// The lines of the forms pack a trace reads, kept across the operations of one call. Each is
 /// read as the caller, in the namespace that holds the document types.
 #[derive(Default)]
 pub(super) struct Lines {
     /// A document type's node, or none when the forms pack holds no document type by the id.
     nodes: HashMap<(String, String), Option<Value>>,
-    /// A form's current revision (A15.11) and the fields its asking lines name.
-    forms: HashMap<(String, String), (Option<Value>, Vec<String>)>,
+    /// A form's current revision (A15.11), the fields its asking lines name and its items.
+    forms: HashMap<(String, String), FormRead>,
     /// The lines that state a field.
     stating: HashMap<(String, String), Vec<Value>>,
 }
 
 impl Lines {
-    async fn node(
+    pub(super) async fn node(
         &mut self,
         registry: &VerbRegistry,
         token: &NamespaceToken,
@@ -75,15 +102,15 @@ impl Lines {
         Ok(read)
     }
 
-    /// A form's current revision, the one `forms.subjects` returns with none named, and the
-    /// fields the asking lines of that revision name.
-    async fn form(
+    /// A form's current revision, the one `forms.subjects` returns with none named, the fields
+    /// the asking lines of that revision name, its items and its source digest.
+    pub(super) async fn form(
         &mut self,
         registry: &VerbRegistry,
         token: &NamespaceToken,
         namespace: &str,
         form: &str,
-    ) -> Result<(Option<Value>, Vec<String>), RuntimeError> {
+    ) -> Result<FormRead, RuntimeError> {
         let key = (namespace.to_owned(), form.to_owned());
         if let Some(held) = self.forms.get(&key) {
             return Ok(held.clone());
@@ -124,7 +151,14 @@ impl Lines {
             .filter(|item| item["relation"].as_str().unwrap_or("asks") == "asks")
             .filter_map(|item| item["field"].as_str().map(str::to_owned))
             .collect();
-        let read = (revision, fields.into_iter().collect());
+        let read = FormRead {
+            revision,
+            asked: fields.into_iter().collect(),
+            items,
+            sha256: reply["node"]["source"]["sha256"]
+                .as_str()
+                .map(str::to_owned),
+        };
         self.forms.insert(key, read.clone());
         Ok(read)
     }
@@ -139,6 +173,24 @@ impl Lines {
         field: &str,
         named: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<Vec<String>, RuntimeError> {
+        Ok(self
+            .stating_forms(registry, token, namespace, field, named)
+            .await?
+            .into_iter()
+            .map(|(document_type, _)| document_type)
+            .collect())
+    }
+
+    /// Each document type whose forms state `field` in their current revision, with the form
+    /// that states it, through the forms the operation reads each type by.
+    pub(super) async fn stating_forms(
+        &mut self,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        namespace: &str,
+        field: &str,
+        named: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<Vec<(String, String)>, RuntimeError> {
         let key = (namespace.to_owned(), field.to_owned());
         let rows = match self.stating.get(&key) {
             Some(rows) => rows.clone(),
@@ -158,9 +210,9 @@ impl Lines {
             if !reads_form(named, document_type, form) {
                 continue;
             }
-            let (revision, _) = self.form(registry, token, namespace, form).await?;
-            if row.get("revision") == revision.as_ref() {
-                types.push(document_type.to_owned());
+            let read = self.form(registry, token, namespace, form).await?;
+            if row.get("revision") == read.revision.as_ref() {
+                types.push((document_type.to_owned(), form.to_owned()));
             }
         }
         Ok(types)
@@ -204,8 +256,8 @@ impl Lines {
                 .filter(|form| reads_form(named, &at, form))
                 .collect();
             for form in forms {
-                let (_, fields) = self.form(registry, token, namespace, &form).await?;
-                for field in fields {
+                let read = self.form(registry, token, namespace, &form).await?;
+                for field in read.asked {
                     met.extend(
                         self.stating(registry, token, namespace, &field, named)
                             .await?,
@@ -221,6 +273,29 @@ impl Lines {
         }
         Ok(needs)
     }
+}
+
+/// What a `traces` read selects: the mode, and the goal, filter and typed that narrow it.
+pub(super) struct Selection {
+    pub(super) voided: Voided,
+    pub(super) goal: Option<String>,
+    pub(super) filter: Filter,
+    pub(super) typed: Option<bool>,
+}
+
+/// An operation of the group a `traces` read keeps: how it is read, its records and its trace.
+pub(super) struct Kept {
+    pub(super) target: Target,
+    pub(super) records: Vec<TraceRecord>,
+    pub(super) traced: Traced,
+}
+
+/// What a `traces` read gives: the reply, the operations the filter matched in order of opened
+/// time and then id, and the operations of the kept group in that order.
+pub(super) struct TracesRead {
+    pub(super) reply: Value,
+    pub(super) matched: Vec<String>,
+    pub(super) kept: Vec<Kept>,
 }
 
 /// One group of `traces`: the operations of one trace key.
@@ -316,20 +391,7 @@ impl OperationPack {
             Ok(read) => read,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        // The forms each document type is read through (A15.3), from the document records
-        // the operation holds.
-        let applied: Vec<Applied> = records
-            .iter()
-            .filter(|record| matches!(record.payload, Payload::Document { .. }))
-            .map(|record| Applied {
-                sequence: record.sequence,
-                observed_us: record.observed_us,
-                key: record.key.clone(),
-                recorded_by: None,
-                payload: record.payload.clone(),
-            })
-            .collect();
-        let named = forms_named(&applied);
+        let named = named_forms(records);
         let namespace = forms_namespace(target);
         let document_types: BTreeSet<String> = read
             .elements
@@ -407,17 +469,44 @@ impl OperationPack {
         registry: &VerbRegistry,
         token: &NamespaceToken,
     ) -> Result<Value, RuntimeError> {
-        let voided = read_voided(&params)?;
-        let goal = params.opt_str("goal")?;
-        let filter = Filter {
-            document_type: params.opt_str("document_type")?,
-            act_type: params.opt_str("act_type")?,
+        let selection = Selection {
+            voided: read_voided(&params)?,
+            goal: params.opt_str("goal")?,
+            filter: Filter {
+                document_type: params.opt_str("document_type")?,
+                act_type: params.opt_str("act_type")?,
+            },
+            typed: match params.opt_value("typed") {
+                None => None,
+                Some(Value::Bool(typed)) => Some(*typed),
+                Some(_) => return Err(params.invalid("typed must be a boolean")),
+            },
         };
-        let typed = match params.opt_value("typed") {
-            None => None,
-            Some(Value::Bool(typed)) => Some(*typed),
-            Some(_) => return Err(params.invalid("typed must be a boolean")),
-        };
+        let mut lines = Lines::default();
+        Ok(self
+            .traces_read(&params, &selection, registry, token, &mut lines, None)
+            .await?
+            .reply)
+    }
+
+    /// What `traces` reads under `selection`, with the operations of the group whose key is
+    /// `keep` kept beside the reply.
+    pub(super) async fn traces_read(
+        &self,
+        params: &Params,
+        selection: &Selection,
+        registry: &VerbRegistry,
+        token: &NamespaceToken,
+        lines: &mut Lines,
+        keep: Option<&str>,
+    ) -> Result<TracesRead, RuntimeError> {
+        let Selection {
+            voided,
+            goal,
+            filter,
+            typed,
+        } = selection;
+        let voided = *voided;
         // typed and goal narrow the operations in the query, so the cap counts what is left;
         // document_type and act_type are read from the records, through the pinned step types
         // on a typed operation, after the operations are read (A20.6).
@@ -453,28 +542,38 @@ impl OperationPack {
         drop(reader);
         operations.sort();
 
-        let mut lines = Lines::default();
-        let mut matched = 0usize;
+        let mut matched_ids: Vec<String> = Vec::new();
+        let mut kept: Vec<Kept> = Vec::new();
         let mut groups: BTreeMap<String, Group> = BTreeMap::new();
         let mut refused: Vec<(String, &'static str)> = Vec::new();
         for (_, operation) in operations {
             let target = self.load_target(&operation, token).await?;
             let records = self.trace_records(&operation).await?;
-            if !trace::matches(&filter, &records, typed_steps(&target).as_ref(), voided) {
+            if !trace::matches(filter, &records, typed_steps(&target).as_ref(), voided) {
                 continue;
             }
-            matched += 1;
+            matched_ids.push(operation.clone());
             match self
-                .traced(&target, &records, voided, registry, token, &mut lines)
+                .traced(&target, &records, voided, registry, token, lines)
                 .await?
             {
-                Ok(traced) => groups
-                    .entry(traced.key.clone())
-                    .or_insert_with(|| Group::new(&traced))
-                    .add(&traced),
+                Ok(traced) => {
+                    groups
+                        .entry(traced.key.clone())
+                        .or_insert_with(|| Group::new(&traced))
+                        .add(&traced);
+                    if keep == Some(traced.key.as_str()) {
+                        kept.push(Kept {
+                            target,
+                            records,
+                            traced,
+                        });
+                    }
+                }
                 Err(refusal) => refused.push((operation, refusal.code)),
             }
         }
+        let matched = matched_ids.len();
         refused.sort();
 
         let mut groups: Vec<(String, Group)> = groups.into_iter().collect();
@@ -513,7 +612,7 @@ impl OperationPack {
                 view
             })
             .collect();
-        Ok(json!({
+        let reply = json!({
             "voided": voided.as_str(),
             "matched": matched,
             "groups": groups,
@@ -521,6 +620,11 @@ impl OperationPack {
                 .into_iter()
                 .map(|(operation, code)| json!({ "operation": operation, "code": code }))
                 .collect::<Vec<_>>(),
-        }))
+        });
+        Ok(TracesRead {
+            reply,
+            matched: matched_ids,
+            kept,
+        })
     }
 }
