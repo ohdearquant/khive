@@ -921,22 +921,24 @@ pub(super) fn value_items(
                 }
                 continue;
             }
-            let necessity = if group.is_some() {
-                "one_of"
-            } else if ids
-                .iter()
-                .filter_map(|id| check.items.get(*id))
-                .any(|view| view["necessity"] == "required")
-            {
-                "required"
-            } else {
-                "at_least_one_row"
-            };
+            let necessity = finding["necessity"].as_str().unwrap_or_else(|| {
+                if group.is_some() {
+                    "one_of"
+                } else if ids
+                    .iter()
+                    .filter_map(|id| check.items.get(*id))
+                    .any(|view| view["necessity"] == "required")
+                {
+                    "required"
+                } else {
+                    "at_least_one_row"
+                }
+            });
             let row = finding["row"].as_u64();
             let identity: Option<&Identity> = match placed {
                 None => None,
                 Some((slot, bound)) => {
-                    if group.is_some() {
+                    if necessity == "one_of" {
                         (!slot.repeats).then(|| bound.first()).flatten()
                     } else if necessity == "at_least_one_row" {
                         None

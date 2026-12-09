@@ -537,6 +537,11 @@ enum Need {
 
 fn missing(graph: &Graph, lines: &[Line<'_>], members: &[usize], need: Need) -> Value {
     let first = &lines[members[0]];
+    let necessity = match &need {
+        Need::Row(_) => "required",
+        Need::AnyRow => "at_least_one_row",
+        Need::Group => "one_of",
+    };
     let printed: Vec<Value> = members
         .iter()
         .map(|i| {
@@ -561,6 +566,7 @@ fn missing(graph: &Graph, lines: &[Line<'_>], members: &[usize], need: Need) -> 
             return json!({
                 "kind": "missing",
                 "form": cite(first.form),
+                "necessity": necessity,
                 "group": group,
                 "lines": printed,
                 "message": format!("{form} asks for one line of the group \"{group}\" ({labels}); no answer gives any of them"),
@@ -591,6 +597,7 @@ fn missing(graph: &Graph, lines: &[Line<'_>], members: &[usize], need: Need) -> 
     json!({
         "kind": "missing",
         "form": cite(first.form),
+        "necessity": necessity,
         "subject": first.subject,
         "field": field,
         "state": state,

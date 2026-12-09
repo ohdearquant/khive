@@ -821,6 +821,38 @@ async fn a_rule_can_require_a_line_only_when_its_premise_holds() {
 }
 
 #[tokio::test]
+async fn missing_findings_report_effective_necessity() {
+    for (stored, effective, count) in [
+        ("optional", "required", 2),
+        ("required", "at_least_one_row", 1),
+        ("one_of", "one_of", 1),
+    ] {
+        let store = Store::new();
+        let mut doc = document(false);
+        doc["items"][3]["necessity"] = json!(stored);
+        doc["items"][3]["repeats"] = json!(2);
+        if stored == "one_of" {
+            doc["items"][3]["group"] = json!("detail");
+        }
+        doc["rules"] = json!([{"text":"Give the detail when yes","page":1,
+            "depends_on":[{"field":"A","value":"yes"}],
+            "enables":[{"item":"Detail"}],"necessity":effective}]);
+        store.load(doc).await;
+        let check = store.check(json!(["F"]), json!({"A":"yes"})).await;
+        let missing: Vec<&Value> = check["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["kind"] == "missing")
+            .collect();
+        assert_eq!(missing.len(), count, "{check}");
+        for finding in missing {
+            assert_eq!(finding["necessity"], effective, "{check}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn rule_necessity_overrides_the_line_and_active_rules_choose_the_strongest() {
     for reverse in [false, true] {
         let store = Store::new();

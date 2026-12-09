@@ -638,8 +638,9 @@ Learned rules remain advisory.
 
 A line with enabling rules but no holding rule is not asked and gives no missing finding.
 An unconditional line keeps its own necessity. A requiring line's effective necessity is
-reported in `forms.check` when it is asked. Export and replay preserve the rule property;
-a document carrying it uses `khive.forms/2`, and replay refuses it under version 1.
+reported in `forms.check` when it is asked. Each asking line `missing` finding reports the
+effective necessity of the obligation in its `necessity` field. Export and replay preserve the
+rule property; a document carrying it uses `khive.forms/2`, and replay refuses it under version 1.
 
 Acceptance: a line required by its case is missing when the case holds and gives no missing
 finding when it does not; an unconditional line keeps its existing behavior; when two holding
