@@ -794,7 +794,11 @@ async fn untyped_check_reads_fields_and_selected_history_in_the_operation_namesp
         ..Default::default()
     };
     let refused = store
-        .refused(outsider, "operation.check", json!({"operation":operation}))
+        .refused(
+            outsider,
+            "operation.check",
+            json!({"operation":operation,"namespace":"elsewhere"}),
+        )
         .await;
     assert!(refused.to_string().contains("not found"), "{refused}");
     assert!(!refused.to_string().contains("unknown"), "{refused}");

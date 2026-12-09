@@ -1902,6 +1902,7 @@ impl OperationPack {
     }
 
     /// The operation, read for a verb that reads an operation of a published type only.
+    #[cfg(test)]
     async fn load(
         &self,
         operation_id: &str,
