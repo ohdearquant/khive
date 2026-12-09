@@ -630,7 +630,10 @@ Fields also accept `value_type` of `boolean` and `list`, in addition to the five
 A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
 A false boolean and an empty array are answers. Choice values remain available only to `choice` fields. Field views retain
 the declared type, and export and replay preserve it.
-Value comparisons of lists preserve each element's type, normalize text items as the field compares text, and leave other values unchanged; key comparisons compare the supplied keys while preserving the answer's type. An empty list is empty while a list containing the text `[]` is not.
+Typed comparison applies only to answers on boolean and list fields. In a list, text items use
+the field's comparison and other items keep their type. Key comparisons compare the supplied keys
+while preserving the answer's type on these fields. Under `digits`, an answer with no digit
+anywhere is unchecked. An empty list is empty while a list containing the text `[]` is not.
 
 An export containing either new field type uses `khive.forms/3`. Replay accepts version 3
 alongside versions 1 and 2, and refuses either new field type under an earlier marker. Older

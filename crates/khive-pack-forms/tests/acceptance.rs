@@ -346,7 +346,7 @@ async fn list_constraints_normalize_text_items_and_keep_types() {
                         Some(false)
                     },
                 ),
-                ("Reference", json!(2), json!("2"), Some(false)),
+                ("Reference", json!(2), json!("2"), Some(true)),
             ];
             match comparison {
                 "exact" => cases.extend([
@@ -371,12 +371,31 @@ async fn list_constraints_normalize_text_items_and_keep_types() {
                         json!(["12", "34"]),
                         Some(true),
                     ),
-                    ("Entries", json!(["12", "n/a"]), json!(["12", "34"]), None),
+                    (
+                        "Entries",
+                        json!(["12", "n/a"]),
+                        json!(["12", "n/a"]),
+                        Some(true),
+                    ),
+                    (
+                        "Entries",
+                        json!(["12", "n/a"]),
+                        json!(["12", ""]),
+                        Some(true),
+                    ),
+                    (
+                        "Entries",
+                        json!(["12", "n/a"]),
+                        json!(["12", "34"]),
+                        Some(false),
+                    ),
                     ("Reference", json!("n/a"), json!("34"), None),
                     ("Entries", json!([2]), json!(["2"]), Some(false)),
                     ("Entries", json!([false]), json!(["false"]), None),
-                    ("Entries", json!([]), json!("[1]"), Some(false)),
-                    ("Confirmed", json!(false), json!("0"), Some(false)),
+                    ("Entries", json!([]), json!([]), None),
+                    ("Entries", json!([]), json!("[1]"), None),
+                    ("Confirmed", json!(false), json!(false), None),
+                    ("Confirmed", json!(false), json!("0"), None),
                 ]),
                 "key" => cases.push(("Entries", json!(["first"]), json!(["second"]), Some(true))),
                 _ => unreachable!(),

@@ -746,7 +746,7 @@ fn unbound_line(form: &Entity, item: &Entity) -> Value {
 
 /// An answer as a constraint compares it under its field's comparison, or
 /// none when the field compares by key and the answer gives no key, or by
-/// digits and a text answer holds no digit. List items compare as text where
+/// digits and the answer holds no digit. List items compare as text where
 /// they are text, and otherwise compare structurally.
 #[derive(PartialEq)]
 enum ComparisonValue {
@@ -758,7 +758,6 @@ enum ComparisonValue {
 #[derive(PartialEq)]
 enum ComparisonType {
     Text,
-    Number,
     Boolean,
     List,
 }
@@ -767,7 +766,6 @@ fn compared_value(comparison: &str, given: &ComparedAnswer) -> Option<Comparison
     let (texts, key, typed) = given;
     if comparison == "key" {
         let kind = match typed {
-            Some(Value::Number(_)) => ComparisonType::Number,
             Some(Value::Bool(_)) => ComparisonType::Boolean,
             Some(Value::Array(_)) => ComparisonType::List,
             _ => ComparisonType::Text,
@@ -784,22 +782,22 @@ fn compared_value(comparison: &str, given: &ComparedAnswer) -> Option<Comparison
         _ => t.trim().to_owned(),
     };
     if let Some(value) = typed {
+        if comparison == "digits"
+            && !texts
+                .iter()
+                .any(|text| text.chars().any(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
         let value = match value {
             Value::Array(items) => Value::Array(
                 items
                     .iter()
                     .map(|item| match item {
-                        Value::String(text) => {
-                            let text = normalize_text(text);
-                            if comparison == "digits" && text.is_empty() {
-                                None
-                            } else {
-                                Some(Value::String(text))
-                            }
-                        }
-                        _ => Some(item.clone()),
+                        Value::String(text) => Value::String(normalize_text(text)),
+                        _ => item.clone(),
                     })
-                    .collect::<Option<Vec<_>>>()?,
+                    .collect(),
             ),
             _ => value.clone(),
         };
@@ -958,7 +956,6 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             (Value::Bool(_), Some("boolean")) | (Value::Array(_), Some("list")) => {
                 Some(answer.value.clone())
             }
-            (Value::Number(_), _) => Some(answer.value.clone()),
             _ => None,
         };
         if texts.is_empty() && typed.is_none() {
