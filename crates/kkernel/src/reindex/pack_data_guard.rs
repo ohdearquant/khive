@@ -32,9 +32,7 @@ fn check_ann(path: &Path) -> Result<()> {
         let entry = entry.context("inspect reindex ANN entry")?;
         let name = entry.file_name();
         let Some(hex) = name.to_str() else {
-            anyhow::bail!(
-                "cannot classify ANN segment name; link pack-memory and pack-knowledge before reindex"
-            );
+            anyhow::bail!("cannot classify ANN segment name; link pack-memory and pack-knowledge before reindex");
         };
         let decoded = (hex.len() % 2 == 0)
             .then(|| {
@@ -46,9 +44,7 @@ fn check_ann(path: &Path) -> Result<()> {
             .flatten()
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let Some(key) = decoded else {
-            anyhow::bail!(
-                "cannot classify ANN segment {hex:?}; link pack-memory and pack-knowledge before reindex"
-            );
+            anyhow::bail!("cannot classify ANN segment {hex:?}; link pack-memory and pack-knowledge before reindex");
         };
         if key.contains("::memory_vamana::") && missing("memory") {
             return Err(unavailable("memory"));
@@ -60,9 +56,129 @@ fn check_ann(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn canonical_database_path(path: &Path) -> Result<Option<std::path::PathBuf>> {
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => anyhow::bail!("cannot resolve daemon claim database {}", path.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("inspect daemon claim database"),
+            }
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let parent = match std::fs::canonicalize(parent) {
+                Ok(parent) => parent,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error).context("resolve daemon claim directory"),
+            };
+            parent.join(path.file_name().context("database path has no filename")?)
+        }
+        Err(error) => return Err(error).context("resolve daemon claim database"),
+    };
+    Ok(Some(canonical))
+}
+
+/// Probe an existing daemon claim without creating or modifying its sidecar.
+/// This observes the claim at one instant; other writers must be stopped by the operator.
+#[cfg(unix)]
+fn refuse_daemon_claim(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let canonical = path;
+    match std::fs::metadata(canonical) {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file() && metadata.nlink() == 1,
+            "cannot safely inspect daemon claim for database {}; a hard link can name a different claim", canonical.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error).context("inspect canonical claim database"),
+    }
+    let filename = canonical
+        .file_name()
+        .context("database path has no filename")?;
+    let mut claim_name = std::ffi::OsString::from(".");
+    claim_name.push(filename);
+    claim_name.push(".khived.lock");
+    let claim = canonical.with_file_name(&claim_name);
+    struct RefuseLinks;
+    impl khive_fs::directory_walk::LinkPolicy for RefuseLinks {
+        fn before_follow(
+            &mut self,
+            _: &khive_fs::directory_walk::LinkContext<'_>,
+        ) -> std::io::Result<()> {
+            Err(std::io::Error::other("canonical claim parent changed"))
+        }
+    }
+    let parent = canonical.parent().context("database path has no parent")?;
+    let mut pinned = khive_fs::directory_walk::walk_to_directory(parent, &mut RefuseLinks, 0)
+        .context("open daemon claim parent")?;
+    let directory = pinned
+        .pop()
+        .context("daemon claim directory was not opened")?;
+    let ensure_parent = || -> Result<()> {
+        let held = directory
+            .metadata()
+            .context("inspect opened daemon claim directory")?;
+        let observed =
+            std::fs::symlink_metadata(parent).context("inspect daemon claim directory")?;
+        anyhow::ensure!(
+            observed.is_dir() && held.dev() == observed.dev() && held.ino() == observed.ino(),
+            "daemon claim directory changed while inspecting {}",
+            claim.display()
+        );
+        Ok(())
+    };
+    ensure_parent()?;
+    let file = match khive_fs::fd_relative::open_at(&directory, &claim_name, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure_parent()?;
+            return Ok(());
+        }
+        Err(error) => return Err(error).context("open daemon store claim read-only"),
+    };
+    let opened = file
+        .metadata()
+        .context("inspect opened daemon store claim")?;
+    let at_path = khive_fs::fd_relative::FileIdentity::at(&directory, &claim_name)
+        .context("recheck daemon store claim")?;
+    anyhow::ensure!(
+        opened.is_file()
+            && opened.nlink() == 1
+            && opened.len() <= 64
+            && opened.dev() == at_path.dev
+            && opened.ino() == at_path.ino,
+        "cannot safely inspect daemon store claim {}",
+        claim.display()
+    );
+    ensure_parent()?;
+    match file.try_lock_shared() {
+        Ok(()) => file.unlock().context("release daemon store claim probe")?,
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "reindex cannot inspect {} while its daemon store claim is held; stop the daemon and retry", canonical.display()),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error).context("probe daemon store claim"),
+    }
+    ensure_parent()?;
+    Ok(())
+}
+
+// Daemon store claims are unavailable on non-Unix hosts.
+#[cfg(not(unix))]
+fn refuse_daemon_claim(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 pub(crate) async fn preflight(path: Option<&Path>) -> Result<()> {
     let Some(path) = path else { return Ok(()) };
-    check_ann(path)?;
+    let Some(canonical) = canonical_database_path(path)? else {
+        return Ok(());
+    };
+    refuse_daemon_claim(&canonical)?;
+    // File-backed consumers may have been opened through either spelling.
+    check_ann(&canonical)?;
+    if canonical != path {
+        check_ann(path)?;
+    }
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => anyhow::bail!("reindex database {} is not a regular file", path.display()),

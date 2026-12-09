@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `KHIVE_PACKS`, and requires its carrier configuration. Operator builds use `full`.
   Reindex and `sync --embed` inspect the store before writing; if an unlinked pack's
   data is present, they refuse with `reindex found {pack} data; rebuild kkernel with
-  the pack-{pack} or full feature`. Run these commands with other writers stopped: the
-  inspection does not exclude writers that start before the command finishes.
+  the pack-{pack} or full feature`. Stop every process that writes the store before
+  running a scoped reindex.
 
 - **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
   read of a bound namespace by an actor outside its `read` list, or a write by an actor outside

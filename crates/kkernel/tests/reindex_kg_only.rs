@@ -198,3 +198,169 @@ fn live_wal_is_not_inspected_as_an_immutable_empty_store() {
     assert_eq!(epoch, 17);
     assert_eq!(vector, [1, 2, 3, 4]);
 }
+
+#[test]
+fn existing_kg_database_with_empty_memory_epoch_can_reindex() {
+    let scratch = tempfile::tempdir().unwrap();
+    let database = scratch.path().join("kg.db");
+    let config = scratch.path().join("khive.toml");
+    let claim = scratch.path().join(".kg.db.khived.lock");
+    fs::write(&config, "").unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_kkernel"))
+            .current_dir(scratch.path())
+            .env_remove("KHIVE_PACKS")
+            .env_remove("KHIVE_DB")
+            .env("HOME", scratch.path())
+            .args(["reindex", "--fts-only", "--config"])
+            .arg(&config)
+            .arg("--db")
+            .arg(&database)
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(!claim.exists(), "inspection must not create a claim");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch("CREATE TABLE memory_ann_epoch(id INTEGER PRIMARY KEY, epoch INTEGER);")
+        .unwrap();
+    drop(connection);
+    let second = run();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(!claim.exists(), "inspection must not create a claim");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM memory_ann_epoch", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn held_daemon_store_claim_refuses_symlink_target_without_changing_claim_or_database() {
+    use std::os::unix::fs::symlink;
+    let scratch = tempfile::tempdir().unwrap();
+    let database = scratch.path().join("kg.db");
+    let alias = scratch.path().join("alias.db");
+    let config = scratch.path().join("khive.toml");
+    fs::write(&config, "").unwrap();
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch("CREATE TABLE sentinel(value INTEGER); INSERT INTO sentinel VALUES (17);")
+        .unwrap();
+    drop(connection);
+    let canonical = database.canonicalize().unwrap();
+    let claims =
+        khive_runtime::daemon::claim_stores(std::slice::from_ref(&canonical), &[]).unwrap();
+    let claim = scratch.path().join(".kg.db.khived.lock");
+    let claim_before = fs::read(&claim).unwrap();
+    let db_before = fs::read(&database).unwrap();
+    symlink(&database, &alias).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_kkernel"))
+            .current_dir(scratch.path())
+            .env_remove("KHIVE_PACKS")
+            .env_remove("KHIVE_DB")
+            .env("HOME", scratch.path())
+            .args(["reindex", "--fts-only", "--config"])
+            .arg(&config)
+            .args(["--db", "alias.db"])
+            .output()
+            .unwrap()
+    };
+    let blocked = run();
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        !blocked.status.success(),
+        "daemon claim must refuse reindex"
+    );
+    assert!(stderr.contains("stop the daemon"), "{stderr}");
+    assert_eq!(fs::read(&claim).unwrap(), claim_before);
+    assert_eq!(fs::read(&database).unwrap(), db_before);
+    drop(claims);
+    let stale_claim = run();
+    let stderr = String::from_utf8_lossy(&stale_claim.stderr);
+    assert!(
+        !stderr.contains("stop the daemon"),
+        "unheld claim must not block: {stderr}"
+    );
+    assert_eq!(fs::read(&claim).unwrap(), claim_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn reindex_refuses_symlinked_daemon_claim_without_following_it() {
+    use std::os::unix::fs::symlink;
+    let scratch = tempfile::tempdir().unwrap();
+    let database = scratch.path().join("kg.db");
+    let target = scratch.path().join("claim-target");
+    let config = scratch.path().join("khive.toml");
+    fs::write(&config, "").unwrap();
+    fs::write(&target, "do not touch").unwrap();
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch("CREATE TABLE sentinel(value INTEGER); INSERT INTO sentinel VALUES (17);")
+        .unwrap();
+    drop(connection);
+    let before = fs::read(&database).unwrap();
+    symlink(&target, scratch.path().join(".kg.db.khived.lock")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kkernel"))
+        .current_dir(scratch.path())
+        .env_remove("KHIVE_PACKS")
+        .env_remove("KHIVE_DB")
+        .env("HOME", scratch.path())
+        .args(["reindex", "--fts-only", "--config"])
+        .arg(&config)
+        .arg("--db")
+        .arg(&database)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon store claim"));
+    assert_eq!(fs::read(&database).unwrap(), before);
+    assert_eq!(fs::read(&target).unwrap(), b"do not touch");
+}
+
+#[cfg(unix)]
+#[test]
+fn reindex_refuses_ann_at_canonical_target_of_database_alias() {
+    use std::os::unix::fs::symlink;
+    let scratch = tempfile::tempdir().unwrap();
+    let database = scratch.path().join("kg.db");
+    let alias = scratch.path().join("alias.db");
+    let config = scratch.path().join("khive.toml");
+    fs::write(&config, "").unwrap();
+    fs::write(&database, b"existing database, not opened").unwrap();
+    symlink(&database, &alias).unwrap();
+    let encoded: String = "global::memory_vamana::model"
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    fs::create_dir_all(scratch.path().join("kg.db.ann").join(encoded)).unwrap();
+    let before = fs::read(&database).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kkernel"))
+        .current_dir(scratch.path())
+        .env_remove("KHIVE_PACKS")
+        .env_remove("KHIVE_DB")
+        .env("HOME", scratch.path())
+        .args(["reindex", "--fts-only", "--config"])
+        .arg(&config)
+        .args(["--db", "alias.db"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pack-memory"));
+    assert_eq!(fs::read(&database).unwrap(), before);
+}
