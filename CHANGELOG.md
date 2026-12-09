@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-09
+
 ### Packaging
 
 - **Python wheels include `kkernel` on Linux and macOS.** The `khive` distribution
@@ -75,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ordinary dispatch, intercepted reads and registry search, and a daemon frame carrying one is
   refused for that call. Rust crates: `RequestIdentity` gains `scope: Option<CallScope>`, so a
   struct literal that names every field must set it (`scope: None`).
+- **An identity kind may not contain a colon.** `operation.define` refuses a slot whose
+  identity kind holds one, and a write that names an identity refuses it before writing. A
+  kind and a key are joined with a colon when they are compared, so a colon inside the kind
+  could read as another identity. Stored records are unchanged (#7619).
 
 ### Storage
 
@@ -261,6 +267,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path, such as `operation_types[0].steps: invalid type: map, expected a sequence` or
   `word_list.words[0].means: unknown variant`, and a term that does not parse names its path
   inside the term. The `document` help ends with one small complete example document (#7568).
+- **The unknown-choice refusal says how to repair it:** name one of the field's values, or
+  list the field under `document.fields` with the value among its values (#7621).
+- **`operation.trace` reads an operation's records in batches** (#7599).
 
 ### Fixed
 
