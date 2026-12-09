@@ -411,6 +411,13 @@ the JSON result on stdout unchanged.
 pass (namespace-scoped — run once per namespace your data spans). Progress prints
 to stderr; the JSON/`--human` report goes to stdout.
 
+After an entity and note pass, a running process can detect memory index changes
+during a subsequent vector recall. The check is best effort and runs at most once
+every five seconds per model. A process able to build indexes can rebuild in the
+background while the existing index serves; there is no guaranteed completion
+time. The command reports this on stderr after it records the completion signal.
+A failed completion signal is reported as a reindex failure.
+
 ```bash
 kkernel reindex --db ~/.khive/khive.db --namespace local   # entities + notes + knowledge
 kkernel reindex --db ~/.khive/khive.db --namespace khive

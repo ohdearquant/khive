@@ -27,13 +27,23 @@ const ANNOTATION_PAGE: u32 = 1000;
 
 /// A form as findings and replies cite it.
 pub(super) fn cite(form: &Entity) -> Value {
-    json!({
+    let mut view = json!({
         "id": form.id.to_string(),
         "form_id": prop_text(form, "form_id"),
         "revision": prop_text(form, "revision"),
         "title": form.name,
         "source_url": prop_text(form, "source_url"),
-    })
+    });
+    printed_identifiers(form, &mut view);
+    view
+}
+
+fn printed_identifiers(form: &Entity, view: &mut Value) {
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(value) = prop(form, key).filter(|value| value.is_string()) {
+            view[key] = value.clone();
+        }
+    }
 }
 
 pub(super) fn form_name(form: &Entity) -> String {
@@ -73,7 +83,13 @@ fn node_view(graph: &Graph, node: &Entity) -> Value {
         "key": graph.key(node.id),
         "source": source(node),
     });
+    if type_of(node) == FORM {
+        printed_identifiers(node, &mut view);
+    }
     if type_of(node) == FORM_ITEM {
+        if let Some(description) = &node.description {
+            view["description"] = json!(description);
+        }
         if let Some(proposal) = prop(node, "proposed_field") {
             view["proposed_field"] = proposal.clone();
         }
@@ -90,6 +106,9 @@ fn item_view(graph: &Graph, item: &Entity) -> Value {
         "item_kind": prop_text(item, "item_kind"),
         "form": prop_text(item, "form_key"),
     });
+    if let Some(description) = &item.description {
+        view["description"] = json!(description);
+    }
     if let Some(target) = graph
         .out(item.id, EdgeRelation::VariantOf)
         .first()
@@ -336,6 +355,9 @@ fn rules_of(graph: &Graph, form_key: &str) -> Result<Vec<Value>, RuntimeError> {
                 "premises": names(graph, &graph.out(rule.id, EdgeRelation::DependsOn)),
                 "conclusions": names(graph, &graph.out(rule.id, EdgeRelation::Enables)),
             });
+            if let Some(necessity) = prop_text(rule, "necessity") {
+                view["necessity"] = json!(necessity);
+            }
             if let Some(groups) = premises::of(rule)? {
                 view["when"] = premises::view(graph, &groups)?;
             }

@@ -231,6 +231,19 @@ the operations of one trace group and the forms pack's lines, then submits a kg
 proposal of an operation type and appends one row to the operation pack's
 proposal index, both in the namespace the call writes.
 
+Revision `domain-effects-v56` classifies `operation.contract` as `Read` and
+`operation.approve` as `Write`. `contract` reads a published operation type, or
+the candidate of a proposal in kg's event log, and the approval rows of one
+namespace, and writes nothing. `approve` appends one approval row in the
+namespace the call writes; the approval that completes a version 1 proposal
+also publishes the candidate, writes its working type graph and sends the kg
+review that approves the proposal.
+
+Revision `domain-effects-v57` classifies `operation.conform` as `Read`: it reads
+one operation's records and a version of a type, the one the operation pins, a
+published version or the candidate of a proposal in kg's event log, and writes
+nothing.
+
 | Exact name                        | Access | Surface    | Registration                                                                                        |
 | --------------------------------- | ------ | ---------- | --------------------------------------------------------------------------------------------------- |
 | `agent.kill`                      | Write  | Verb       | [khive-pack-agent/src/pack.rs](../../../khive-pack-agent/src/pack.rs)                               |
@@ -428,8 +441,11 @@ proposal index, both in the namespace the call writes.
 | `moodboard.serve`                 | Write  | Verb       | [khive-pack-moodboard/src/vocab.rs](../../../khive-pack-moodboard/src/vocab.rs)                     |
 | `moodboard.train_preference`      | Write  | Verb       | [khive-pack-moodboard/src/vocab.rs](../../../khive-pack-moodboard/src/vocab.rs)                     |
 | `neighbors`                       | Read   | Verb       | [khive-pack-kg/src/handler_defs.rs](../../../khive-pack-kg/src/handler_defs.rs)                     |
+| `operation.approve`               | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.bind`                  | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.check`                 | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.conform`               | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
+| `operation.contract`              | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.decide`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.define`                | Write  | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |
 | `operation.export_records`        | Read   | Verb       | [khive-pack-operation/src/pack.rs](../../../khive-pack-operation/src/pack.rs)                       |

@@ -66,6 +66,9 @@ use khive_pack_workspace::WorkspacePack as _;
 /// The declared verbs, sorted. A change here names the verb in its own pull request, with the
 /// ADR-007 arms run for it.
 const DECLARED: &[&str] = &[
+    "operation.approve",
+    "operation.conform",
+    "operation.contract",
     "operation.import_records",
     "operation.open",
     "operation.propose",

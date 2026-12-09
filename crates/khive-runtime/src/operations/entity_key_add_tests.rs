@@ -198,6 +198,67 @@ async fn a_key_taken_between_read_and_commit_rolls_the_unit_back() {
 }
 
 #[tokio::test]
+async fn key_absence_assertion_checks_all_kinds_in_only_the_selected_namespace() {
+    let rt = rt();
+    let other = tok("entity-key-absence-other");
+    let tok = tok("entity-key-absence");
+    let namespace = tok.namespace().as_str();
+    let key = "guarded";
+    let plan = || entity_key_absence_plan(namespace, key).unwrap();
+
+    keyed(&rt, &other, "concept", key).await;
+    assert!(matches!(
+        run_atomic_unit(rt.sql().as_ref(), vec![plan()])
+            .await
+            .unwrap(),
+        AtomicRunOutcome::Committed { .. }
+    ));
+
+    let holder = keyed(&rt, &tok, "document", key).await;
+    assert_eq!(
+        rolled_back_at(
+            run_atomic_unit(rt.sql().as_ref(), vec![plan()])
+                .await
+                .unwrap()
+        )
+        .as_deref(),
+        Some(ENTITY_KEY_ABSENCE_LABEL)
+    );
+
+    assert!(rt.delete_entity(&tok, holder.id, false).await.unwrap());
+    assert!(matches!(
+        run_atomic_unit(rt.sql().as_ref(), vec![plan()])
+            .await
+            .unwrap(),
+        AtomicRunOutcome::Committed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn key_absence_assertion_rolls_back_earlier_writes_in_the_unit() {
+    let rt = rt();
+    let tok = tok("entity-key-absence-rollback");
+    let entity = plain(&rt, &tok, "Target").await;
+    let namespace = tok.namespace().as_str();
+    let mut plans = entity_key_add_plans(
+        namespace,
+        entity.id,
+        "concept",
+        "new-key",
+        Utc::now().timestamp_micros(),
+    )
+    .unwrap();
+    plans.push(entity_key_absence_plan(namespace, "held-key").unwrap());
+    keyed(&rt, &tok, "concept", "held-key").await;
+
+    assert_eq!(
+        rolled_back_at(run_atomic_unit(rt.sql().as_ref(), plans).await.unwrap()).as_deref(),
+        Some(ENTITY_KEY_ABSENCE_LABEL)
+    );
+    assert_eq!(holder_id(&rt, &tok, "concept", "new-key").await, None);
+}
+
+#[tokio::test]
 async fn a_key_another_entity_released_is_free_and_that_entity_stays_deleted_on_restore() {
     let rt = rt();
     let tok = tok("entity-key-add-released");

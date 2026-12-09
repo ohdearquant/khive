@@ -514,6 +514,12 @@ pub fn disposition(table: &namespace_census::NamespaceTable) -> Option<TableDisp
         "note_streams" => RefusedBySchema,
 
         // Operation records and their namespace-owned vocabulary are immutable.
+        "operation_approvals" => PinnedPack {
+            reason: "operation approvals are immutable and reference operation contract parts",
+        },
+        "operation_approver_lists" => PinnedPack {
+            reason: "operation approver lists are immutable namespace policy",
+        },
         "operation_definitions" => PinnedPack {
             reason: "operation definitions are immutable and referenced across namespaces",
         },

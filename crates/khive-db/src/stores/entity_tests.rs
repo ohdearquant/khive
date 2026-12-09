@@ -56,6 +56,33 @@ fn entity_reads_end_with_the_published_aliases_column() {
     );
 }
 
+#[test]
+fn held_keys_for_entity_ids_seek_the_entity_index() {
+    let conn = crate::test_hooks::registered(rusqlite::Connection::open_in_memory().unwrap());
+    conn.execute_batch(&format!(
+        "{ENTITIES_DDL}\n{}",
+        crate::migrations::ENTITY_KEYS_DDL
+    ))
+    .unwrap();
+    let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    let sql = held_entity_keys_for_ids_sql(&ids);
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(
+            rusqlite::params!["local", ids[0].to_string(), ids[1].to_string()],
+            |row| row.get(3),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|detail| detail
+            .contains("SEARCH entity_keys USING INDEX idx_entity_keys_entity (entity_id=?")),
+        "held-key reads must seek each entity: {plan:?}"
+    );
+}
+
 fn id_filter_plan(
     conn: &rusqlite::Connection,
     sql: &str,

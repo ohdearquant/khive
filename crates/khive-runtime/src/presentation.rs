@@ -1239,6 +1239,8 @@ fn transform_field_agent(
     context: AgentFieldContext,
 ) -> Option<Value> {
     match &value {
+        // Printed identifiers are caller-supplied text, including empty strings.
+        Value::String(_) if matches!(key, "printed_number" | "printed_edition") => Some(value),
         // Preserve lifecycle and stable-envelope nulls; drop other nulls.
         Value::Null => {
             if config.preserved_nulls.contains(key)

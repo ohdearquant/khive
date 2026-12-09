@@ -124,7 +124,7 @@ static MEMORY_HANDLERS: [HandlerDef; 12] = [
     // Commissive: commits a memory to the namespace
     HandlerDef {
         name: "memory.remember",
-        description: "Create a memory note with salience and decay",
+        description: "Create a memory note with salience and decay. When an embedding is written, recall can include the new vector immediately through its fresh-tail scan; a process able to build indexes can update the index in the background. The scan can be disabled or unavailable, and without a serving index it covers only a bounded recent tail, so immediate vector visibility is not guaranteed.",
         visibility: Visibility::Verb,
         category: VerbCategory::Commissive,
         params: &[

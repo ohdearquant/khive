@@ -49,6 +49,7 @@ const ITEM_FIELDS_OBSERVATION: &[&str] = &[
     "word",
     "producer",
     "identity",
+    "by",
     "check",
     "text",
     "about",
@@ -284,7 +285,16 @@ pub(super) fn parse_item(
                     )))
                 }
             };
+            let by = match object.get("by") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(parse_identity(
+                    params,
+                    &format!("items[{index}].by"),
+                    value,
+                )?),
+            };
             Payload::Observation {
+                by,
                 word: name("word")?,
                 producer: name("producer")?,
                 identity,

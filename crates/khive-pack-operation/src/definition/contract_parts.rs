@@ -183,7 +183,7 @@ pub(crate) fn project(
             .chain(
                 definition
                     .condition_leaves(&requirement.holds)
-                    .filter_map(Term::subject_slot),
+                    .flat_map(|term| term.subject_slot().into_iter().chain(term.producer_slot())),
             )
             .collect();
         let slots: Vec<_> = named_slots

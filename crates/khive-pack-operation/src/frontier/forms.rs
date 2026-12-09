@@ -612,6 +612,7 @@ pub(super) fn asked_requiring(
 ) -> Requiring {
     let mut dropped: HashSet<(String, String, String)> = HashSet::new();
     let mut printed: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut necessities: HashMap<(String, String, String), Option<String>> = HashMap::new();
     for check in &requiring.checks {
         for (line, place) in &check.printed {
             printed.insert(
@@ -632,6 +633,10 @@ pub(super) fn asked_requiring(
                 Some(_) => continue,
             };
             let line = entry["line"].as_str().unwrap_or_default().to_owned();
+            necessities.insert(
+                (check.form.clone(), check.revision.clone(), line.clone()),
+                entry["necessity"].as_str().map(str::to_owned),
+            );
             let about = entry["about"].as_str();
             let reason = if entry["asked"].as_bool() == Some(false) {
                 Some(LeftOutBy::Rule)
@@ -705,7 +710,17 @@ pub(super) fn asked_requiring(
                         line.line.clone(),
                     ))
                 })
-                .cloned()
+                .map(|line| {
+                    let mut line = line.clone();
+                    if let Some(necessity) = necessities.get(&(
+                        line.form.clone(),
+                        line.revision.clone(),
+                        line.line.clone(),
+                    )) {
+                        line.necessity = necessity.clone();
+                    }
+                    line
+                })
                 .collect();
             (document_type.clone(), kept)
         })
@@ -906,22 +921,24 @@ pub(super) fn value_items(
                 }
                 continue;
             }
-            let necessity = if group.is_some() {
-                "one_of"
-            } else if ids
-                .iter()
-                .filter_map(|id| check.items.get(*id))
-                .any(|view| view["necessity"] == "required")
-            {
-                "required"
-            } else {
-                "at_least_one_row"
-            };
+            let necessity = finding["necessity"].as_str().unwrap_or_else(|| {
+                if group.is_some() {
+                    "one_of"
+                } else if ids
+                    .iter()
+                    .filter_map(|id| check.items.get(*id))
+                    .any(|view| view["necessity"] == "required")
+                {
+                    "required"
+                } else {
+                    "at_least_one_row"
+                }
+            });
             let row = finding["row"].as_u64();
             let identity: Option<&Identity> = match placed {
                 None => None,
                 Some((slot, bound)) => {
-                    if group.is_some() {
+                    if necessity == "one_of" {
                         (!slot.repeats).then(|| bound.first()).flatten()
                     } else if necessity == "at_least_one_row" {
                         None

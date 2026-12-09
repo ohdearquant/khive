@@ -15,15 +15,12 @@ use uuid::Uuid;
 
 use super::super::params::Args;
 use super::super::Ctx;
-use crate::store::{invalid, lost_on, property_map, props, Writes, FORMS_MAX_OPS};
+use crate::store::{invalid, lost_on, property_map, props, Writes, FORMS_MAX_OPS, REPLAY_KEY};
 use crate::vocab::FORMS_REPLAY;
 
 /// The operations the marker takes in one unit: its creation and its two key claims in the
 /// first, one update or its removal in each later one.
 pub(super) const MARKER_OPS: usize = 3;
-/// The key every marker claims beside its own: one per namespace, so of two replays that start
-/// at once only one first unit commits.
-const REPLAY_KEY: &str = "forms/replay";
 /// What a document with a row larger than one unit is refused with.
 const ROW_TOO_LARGE: &str = "forms_replay_row_too_large";
 /// The marker's state while the units are written.
@@ -38,6 +35,11 @@ const MARKER_PAGE: u32 = 100;
 /// What `forms.replay` with `abandon: true` is refused with when the namespace holds no replay
 /// in progress.
 const NOT_IN_PROGRESS: &str = "forms_replay_not_in_progress";
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static REMOVAL_KEY_ROWS: std::cell::RefCell<Vec<usize>>;
+}
 
 /// How a replay cuts its units, and after how many written units a test stops it.
 /// `forms.replay` uses the default: units as large as one forms write, and no stop.
@@ -605,7 +607,7 @@ pub(super) async fn write_units(
         }
         writes.append(rows_of_unit);
         let committed = writes
-            .commit(ctx.runtime, ctx.registry, ctx.token)
+            .commit_replay(ctx.runtime, ctx.registry, ctx.token)
             .await
             .map_err(|error| lost_unit(ctx, error, written))?;
         if let Some(warning) = committed.index_warning {
@@ -667,7 +669,7 @@ pub(super) async fn abandon(
         }
         stage_removal(ctx, &staged.rows[units[unit].clone()], &mut writes).await?;
         let committed = writes
-            .commit(ctx.runtime, ctx.registry, ctx.token)
+            .commit_replay(ctx.runtime, ctx.registry, ctx.token)
             .await
             .map_err(|error| lost_unit(ctx, error, unit))?;
         if let Some(warning) = committed.index_warning {
@@ -717,13 +719,14 @@ async fn stage_removal(
         }
     }
     let mut keys: HashMap<Uuid, Vec<String>> = HashMap::new();
-    if !nodes.is_empty() {
-        let wanted: HashSet<Uuid> = nodes.iter().copied().collect();
-        for held in ctx.runtime.held_entity_keys(ctx.token).await? {
-            if wanted.contains(&held.entity_id) {
-                keys.entry(held.entity_id).or_default().push(held.key);
-            }
-        }
+    let held_keys = ctx
+        .runtime
+        .held_entity_keys_for_ids(ctx.token, &nodes)
+        .await?;
+    #[cfg(test)]
+    let _ = REMOVAL_KEY_ROWS.try_with(|counts| counts.borrow_mut().push(held_keys.len()));
+    for held in held_keys {
+        keys.entry(held.entity_id).or_default().push(held.key);
     }
     for edge in ctx
         .runtime

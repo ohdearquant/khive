@@ -6,7 +6,7 @@ use serde_json::json;
 use super::traces::{read_voided, Lines, MAX_TRACED_OPERATIONS};
 use super::{
     col_bytes, col_i64, col_opt_i64, col_opt_text, col_text, format_time, newest_word_list,
-    parse_identity, stmt, text, HashMap, NamespaceToken, OperationPack, Params, Payload,
+    parse_read_identity, stmt, text, HashMap, NamespaceToken, OperationPack, Params, Payload,
     RuntimeError, SqlRow, SqlValue, Value, VerbRegistry, WordList,
 };
 
@@ -113,7 +113,7 @@ impl OperationPack {
         let mut goals: Vec<String> = Vec::new();
         // The latest observation no record supersedes, in section 9's order: observed time,
         // then sequence.
-        let mut latest: Option<((i64, i64), String)> = None;
+        let mut latest: Option<((i64, i64), String, Option<crate::frontier::Identity>)> = None;
         for record in &records {
             let payload: Payload = serde_json::from_slice(&col_bytes(record, "payload_bytes")?)
                 .map_err(|error| {
@@ -123,17 +123,17 @@ impl OperationPack {
                 })?;
             match payload {
                 Payload::Goal { goal } if !goals.contains(&goal) => goals.push(goal),
-                Payload::Observation { word, .. } => {
+                Payload::Observation { word, by, .. } => {
                     let at = (
                         col_i64(record, "observed_at_us")?,
                         col_i64(record, "sequence")?,
                     );
                     let later = match &latest {
-                        Some((held, _)) => at > *held,
+                        Some((held, _, _)) => at > *held,
                         None => true,
                     };
                     if later {
-                        latest = Some((at, word));
+                        latest = Some((at, word, by));
                     }
                 }
                 _ => {}
@@ -141,7 +141,7 @@ impl OperationPack {
         }
         let latest = match latest {
             None => Value::Null,
-            Some(((observed_us, _), word)) => {
+            Some(((observed_us, _), word, by)) => {
                 // A type's status words carry no meaning (section 6); an untyped operation's
                 // word means what the newest word list of its namespace says it means now.
                 let means = if type_view.is_some() {
@@ -164,7 +164,12 @@ impl OperationPack {
                             .map(|held| held.means)
                     })
                 };
-                json!({"word": word, "means": means, "observed_at": format_time(observed_us)})
+                let mut latest =
+                    json!({"word": word, "means": means, "observed_at": format_time(observed_us)});
+                if let Some(by) = by {
+                    latest["by"] = json!(by);
+                }
+                latest
             }
         };
         Ok(json!({
@@ -227,7 +232,7 @@ impl OperationPack {
         };
         let identity = params
             .opt_value("identity")
-            .map(|identity| parse_identity(&params, "identity", identity))
+            .map(|identity| parse_read_identity(&params, "identity", identity))
             .transpose()?;
         let trace = params.opt_str("trace")?;
         if trace.is_none() && params.opt_value("voided").is_some() {

@@ -88,6 +88,49 @@ async fn the_help_example_publishes_as_given() {
 }
 
 #[tokio::test]
+async fn the_documented_status_checks_and_variants_publish() {
+    let define_help = <OperationPack as Pack>::HANDLERS
+        .iter()
+        .find(|handler| handler.name == "operation.define")
+        .expect("operation.define is a handler");
+    let help = define_help
+        .params
+        .iter()
+        .find(|param| param.name == "document")
+        .expect("operation.define takes document")
+        .description;
+    for phrase in [
+        "Exactly one step of each type must set outcome: true",
+        "status_words?: [word, ...]",
+        "checks?: [{name, results: [word, ...]}]",
+        "variants?: [{name, when, steps: [step, ...]}]",
+        "For operations opened without a type, word_list",
+    ] {
+        assert!(help.contains(phrase), "missing {phrase} in {help}");
+    }
+
+    let registry = registry();
+    let mut document = help_example();
+    let operation = &mut document["operation_types"][0];
+    operation["status_words"] = json!(["valid", "invalid"]);
+    operation["checks"] = json!([{"name": "eligibility", "results": ["valid", "invalid"]}]);
+    operation["variants"] = json!([{
+        "name": "eligible",
+        "when": [{"step": {"name": "apply", "done": true}}],
+        "steps": ["approve"]
+    }]);
+    document["word_list"] = json!({"version": 1, "words": [
+        {"word": "granted", "means": "reached"},
+        {"word": "withdrawn", "means": "abandoned"},
+        {"word": "returned", "means": "sent_back"},
+        {"word": "pending", "means": "none"}
+    ]});
+    define(&registry, document)
+        .await
+        .expect("the documented declarations publish");
+}
+
+#[tokio::test]
 async fn a_malformed_member_is_refused_by_its_path() {
     let registry = registry();
     let mut document = help_example();

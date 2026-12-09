@@ -213,6 +213,41 @@ fn names(value: &Value) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn trace_reads_the_element_bound_and_refuses_one_more() {
+    const LIMIT: usize = 1024;
+    let store = Store::new().await;
+    store.load(site_plan()).await;
+    let operation = store.open(json!({})).await;
+
+    for start in [0, 1000] {
+        let end = (start + 1000).min(LIMIT);
+        let items: Vec<Value> = (start..end)
+            .map(|index| {
+                json!({"kind": "act", "key": format!("a{index}"), "act_type": "submit",
+                    "role": "applicant", "observed_at": D1})
+            })
+            .collect();
+        store.record(&operation, json!(items)).await;
+    }
+    let trace = store.trace(&operation).await.expect("at the bound");
+    assert_eq!(trace["elements"].as_array().expect("elements").len(), LIMIT);
+
+    store
+        .record(
+            &operation,
+            json!([{"kind": "act", "key": "extra", "act_type": "submit",
+                "role": "applicant", "observed_at": D1}]),
+        )
+        .await;
+    let refused = store.trace(&operation).await.expect_err("above the bound");
+    assert!(refused.contains("trace_too_many_elements"), "{refused}");
+    assert!(
+        refused.contains("1025") && refused.contains("1024"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
 async fn a_type_whose_form_asks_a_field_an_earlier_type_states_comes_after_it() {
     let store = Store::new().await;
     store.load(site_plan()).await;

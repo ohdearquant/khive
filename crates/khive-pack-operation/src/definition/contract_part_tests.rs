@@ -633,6 +633,82 @@ fn requirement_slots_include_per_and_nested_fact_observation_check_subjects_once
 }
 
 #[test]
+fn requirement_slots_include_direct_and_nested_observation_producers() {
+    for nested in [false, true] {
+        let (mut definition, step_types) = fixture();
+        let observation = json!({"observation":{"word":"received","by":"observer"}});
+        if nested {
+            definition.requirements[0].holds =
+                serde_json::from_value(json!([{"condition":{"name":"outer"}}])).unwrap();
+            definition.conditions.push(
+                serde_json::from_value(json!({
+                    "name":"outer","holds":[{"condition":{"name":"inner"}}]
+                }))
+                .unwrap(),
+            );
+            definition.conditions.push(
+                serde_json::from_value(json!({"name":"inner","holds":[observation]})).unwrap(),
+            );
+        } else {
+            definition.requirements[0].holds =
+                serde_json::from_value(json!([observation])).unwrap();
+        }
+        let before = parts(&definition, &step_types);
+        assert_eq!(
+            before["requirement:review"]["content"]["slots"][0]["name"],
+            "observer"
+        );
+        for member in ["role", "kind", "defined_by"] {
+            let mut changed = definition.clone();
+            let slot = changed
+                .slots
+                .iter_mut()
+                .find(|slot| slot.name == "observer")
+                .unwrap();
+            match member {
+                "role" => slot.role = Some("inspector".into()),
+                "kind" => slot.kind = Some("party".into()),
+                "defined_by" => {
+                    slot.defined_by = Some(
+                        serde_json::from_value(json!({"relation":"owns","slot":"office"})).unwrap(),
+                    )
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                changed_parts(&before, &parts(&changed, &step_types)),
+                ["requirement:review"],
+                "nested={nested}, {member}"
+            );
+        }
+    }
+}
+
+#[test]
+fn observation_without_producer_keeps_its_requirement_preimage_and_digest() {
+    let (mut definition, step_types) = fixture();
+    definition.requirements[0].holds =
+        serde_json::from_value(json!([{"observation":{"word":"received"}}])).unwrap();
+    let projected = parts(&definition, &step_types);
+    let content = json!({
+        "requirement": {
+            "level":"hard", "resolved_by":"office",
+            "holds":[{"observation":{"word":"received"}}]
+        },
+        "slots":[], "facts":[], "conditions":{}
+    });
+    let bytes = canonical_json(&json!({"part":"requirement:review", "content":content})).unwrap();
+    assert_eq!(projected["requirement:review"]["content"], content);
+    assert_eq!(
+        projected["requirement:review"]["digest"],
+        digest(bytes.as_bytes())
+    );
+
+    definition.slots[1].role = Some("inspector".into());
+    assert!(changed_parts(&projected, &parts(&definition, &step_types)).is_empty());
+}
+
+#[test]
 fn every_unordered_carried_array_has_a_stable_complete_preimage() {
     let (mut definition, step_types) = dependency_fixture();
     definition.variants[0].steps.push("D".into());

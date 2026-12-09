@@ -19,6 +19,8 @@ The handler creates a `kind = "memory"` note and stores tags in properties. When
 
 After persistence, every affected embedding model's generation is bumped before a background warm is requested. The order ensures a rebuild cannot install as current against the pre-write floor. Since issue #791, remember does not clear the existing graph or snapshot; stale serving and atomic replacement are described in `crates/khive-pack-memory/docs/api/ann-lifecycle.md`.
 
+When an embedding is written, recall can include the new vector immediately through its fresh-tail exact scan; a process able to build indexes can update the index in the background. Immediate vector visibility is not guaranteed: the scan may be disabled or unavailable, and when no serving index is available it covers only a bounded recent tail. Search ranking and result limits still determine whether a visible candidate is returned.
+
 ## `memory.feedback`
 
 Feedback validates its signal before routing. Accepted legacy signals are `useful`, `not_useful`, and `wrong`; semantic signals include explicit/implicit positive and negative plus correction.

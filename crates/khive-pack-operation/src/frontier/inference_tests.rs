@@ -456,3 +456,99 @@ fn a_common_later_act_can_infer_the_common_step_a_selector_reads() {
     assert_eq!(evaluated.evals["common"].units[0].act, Some(4));
     assert_eq!(evaluated.selection.view()["records"], json!([4]));
 }
+
+#[test]
+fn an_observation_needs_its_producer_identity_bound_to_by() {
+    let source = json!({"id": "review", "version": 1,
+        "slots": [{"name": "office"}, {"name": "owner", "required": false}],
+        "steps": [{"name": "issue", "by": "office", "outcome": true}],
+        "status_words": ["released"],
+        "rules": [{"step": "issue", "action": "hold", "owner": "owner",
+            "when": [[{"fact": {"field": "paused", "present": true}}]],
+            "unless": [[{"observation": {"word": "released", "by": "owner"}}]]}]
+    });
+    let (definition, steps) = compile(source);
+    let mut records = vec![
+        record(
+            1,
+            json!({"kind": "binding", "slot": "office", "identity": {"kind": "person", "key": "clerk"}}),
+        ),
+        record(2, json!({"kind": "fact", "field": "paused", "value": true})),
+    ];
+    records.push(record(
+        3,
+        json!({"kind": "observation", "word": "released", "producer": "person:b",
+            "by": {"kind": "person", "key": "b"}}),
+    ));
+    let view = frontier(&definition, &steps, &records);
+    assert_eq!(view["steps"][0]["status"], "blocked", "{view}");
+    assert_eq!(view["items"][0]["kind"], "act_blocked", "{view}");
+    assert_eq!(view["items"][0]["held_by"]["owner"], "owner", "{view}");
+
+    // A later binding is considered when the frontier is read.
+    records.push(record(
+        4,
+        json!({"kind": "binding", "slot": "owner", "identity": {"kind": "person", "key": "b"}}),
+    ));
+    let view = frontier(&definition, &steps, &records);
+    assert_eq!(view["steps"][0]["status"], "owed", "{view}");
+    assert_eq!(view["items"][0]["kind"], "act_owed", "{view}");
+
+    // Neither the audit actor nor free-text producer substitutes for the identity.
+    records[2] = record(
+        3,
+        json!({"kind": "observation", "word": "released", "producer": "person:b"}),
+    );
+    records[2].recorded_by = Some("person:b".to_owned());
+    let view = frontier(&definition, &steps, &records);
+    assert_eq!(view["steps"][0]["status"], "blocked", "{view}");
+    assert_eq!(view["items"][0]["kind"], "act_blocked", "{view}");
+    assert_eq!(view["items"][0]["held_by"]["owner"], "owner", "{view}");
+}
+
+#[test]
+fn a_condition_uses_the_asked_identity_for_a_repeating_by_slot() {
+    let source = json!({"id": "review", "version": 1,
+        "slots": [{"name": "owner", "repeats": true}],
+        "steps": [{"name": "issue", "by": "owner", "outcome": true}],
+        "status_words": ["released"],
+        "conditions": [{"name": "released-by-owner", "holds": [
+            {"observation": {"word": "released", "by": "owner"}}
+        ]}],
+        "rules": [{"step": "issue", "action": "hold", "owner": "owner",
+            "when": [[{"fact": {"field": "paused", "present": true}}]],
+            "unless": [[{"condition": {"name": "released-by-owner"}}]]}]
+    });
+    let (definition, steps) = compile(source);
+    let observation = record(
+        4,
+        json!({"kind": "observation", "word": "released", "producer": "owner",
+            "by": {"kind": "person", "key": "b"}}),
+    );
+    let records = vec![
+        record(
+            1,
+            json!({"kind": "binding", "slot": "owner", "identity": {"kind": "person", "key": "a"}}),
+        ),
+        record(
+            2,
+            json!({"kind": "binding", "slot": "owner", "identity": {"kind": "person", "key": "b"}}),
+        ),
+        record(3, json!({"kind": "fact", "field": "paused", "value": true})),
+        observation,
+    ];
+    let view = frontier(&definition, &steps, &records);
+    let items = view["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["kind"] == "act_blocked" && item["identity"]["key"] == "a"),
+        "{view}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["kind"] == "act_owed" && item["identity"]["key"] == "b"),
+        "{view}"
+    );
+}

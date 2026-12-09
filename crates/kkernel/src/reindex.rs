@@ -1236,6 +1236,9 @@ async fn run_reindex_with_setup(
     };
 
     print_report(&report, args.human);
+    if do_graph && !epoch_bump_failed {
+        eprintln!("A running process can detect memory index changes during vector recall with a best-effort check, at most once every five seconds per model. A process able to build indexes can rebuild in the background; there is no guaranteed completion time.");
+    }
     finish(&report, args.best_effort)
 }
 

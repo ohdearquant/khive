@@ -619,6 +619,12 @@ vectors match the currently configured engine set, `reindex.rs:543-556`); and to
 Vamana ANN snapshot rebuild, since reindex explicitly invalidates ANN snapshots so the next
 warm-load rebuilds against the freshly re-embedded vectors (`reindex.rs:699-703`).
 
+After an entity and note pass, a running process can detect the memory index change during a
+subsequent vector recall. The check is best effort and runs at most once every five seconds per
+model. A process able to build indexes can rebuild in the background while the existing index
+serves; there is no guaranteed completion time. The command reports this on stderr after recording
+the completion signal.
+
 ### `kkernel engine`: inspection, and retiring dropped engines
 
 `engine list [--human] [--db <path>]` and `engine status <name> [--human] [--db <path>]` are the

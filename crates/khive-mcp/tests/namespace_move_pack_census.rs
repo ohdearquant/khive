@@ -70,6 +70,8 @@ async fn every_full_build_pack_table_has_a_move_disposition_or_an_exclusion() {
         "charter_subjects",
         "charter_vocabularies",
         "charter_waiting_changes",
+        "operation_approvals",
+        "operation_approver_lists",
         "operation_definitions",
         "operation_namespace_lists",
         "operation_proposals",
@@ -264,6 +266,45 @@ async fn an_operation_definition_without_instances_refuses_the_move() {
     result(&server, &format!("operation.define(document={document})")).await;
     // The operation type and its inline step type each have a definition row.
     assert_pinned(&runtime, &server, "operation_definitions", 2).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn an_approver_list_without_operations_refuses_the_move() {
+    let (runtime, server) = full_server();
+    let document = serde_json::json!({"approver_list": {"version": 1, "approvers": []}});
+    result(&server, &format!("operation.define(document={document})")).await;
+    assert_pinned(&runtime, &server, "operation_approver_lists", 1).await;
+    let rows: i64 = runtime.backend().pool().writer().unwrap().autocommit(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM operation_approver_lists WHERE namespace = ?1 AND version = 1", ["local"], |row| row.get(0)).map_err(Into::into)
+    }).unwrap();
+    assert_eq!(
+        rows, 1,
+        "the immutable approver list remains in its source namespace"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(config_ledger)]
+async fn an_approval_without_other_operation_rows_refuses_the_move() {
+    let (runtime, server) = full_server();
+    // The approvals table has no foreign keys. Insert a schema-valid approval in isolation
+    // so no earlier pinned operation table can mask this table's own move guard.
+    runtime.backend().pool().writer().unwrap().autocommit(|conn| {
+        conn.execute(
+            "INSERT INTO operation_approvals (namespace, definition_id, version, part, part_digest, actor, role, proposal_id, approved_at_us) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params!["local", "permit", 1, "outcome", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "actor:reviewer", "reviewer", Option::<String>::None, 1_i64],
+        ).map_err(Into::into)?;
+        Ok(())
+    }).unwrap();
+    assert_pinned(&runtime, &server, "operation_approvals", 1).await;
+    let rows: i64 = runtime.backend().pool().writer().unwrap().autocommit(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM operation_approvals WHERE namespace = ?1 AND definition_id = ?2", ["local", "permit"], |row| row.get(0)).map_err(Into::into)
+    }).unwrap();
+    assert_eq!(
+        rows, 1,
+        "the immutable approval remains in its source namespace"
+    );
 }
 
 #[tokio::test]

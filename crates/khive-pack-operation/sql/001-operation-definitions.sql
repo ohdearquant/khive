@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS operation_definitions (
     definition_bytes BLOB NOT NULL CHECK (typeof(definition_bytes) = 'blob'),
     source_bytes TEXT NOT NULL CHECK (typeof(source_bytes) = 'text'),
     created_at_us INTEGER NOT NULL CHECK (created_at_us >= 0),
+    published_by TEXT,
+    proposal_id TEXT,
     PRIMARY KEY (namespace, definition_id, version)
 );
 

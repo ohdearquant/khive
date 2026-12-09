@@ -1,5 +1,5 @@
-//! `operation.open`, `operation.record`, `operation.import_records` and `operation.propose` as
-//! declared verbs (ADR-007, declared verbs): called with a namespace named, each writes that
+//! `operation.open`, `operation.record`, `operation.import_records`, `operation.propose`,
+//! `operation.approve`, `operation.contract` and `operation.conform` as declared verbs (ADR-007, declared verbs): called with a namespace named, each writes that
 //! namespace alone and reads the caller's default read set beside it. Run against an in-memory store with the joint filing of the
 //! acceptance cases.
 
@@ -68,7 +68,10 @@ impl Gate for Seen {
                     && request.actor.binding_id() != Some(OFFICE_OWNER)
                     && matches!(
                         request.verb.as_str(),
-                        "operation.open" | "operation.record" | "operation.import_records"
+                        "operation.open"
+                            | "operation.record"
+                            | "operation.import_records"
+                            | "operation.approve"
                     ) =>
             {
                 Ok(GateDecision::deny(OFFICE_DENIAL))
@@ -287,6 +290,10 @@ impl Store {
             (
                 "proposals",
                 "SELECT namespace, COUNT(*) AS count FROM operation_proposals GROUP BY namespace",
+            ),
+            (
+                "approvals",
+                "SELECT namespace, COUNT(*) AS count FROM operation_approvals GROUP BY namespace",
             ),
         ] {
             let rows = reader
@@ -1027,4 +1034,491 @@ async fn a_gate_refusing_the_type_namespace_refuses_propose_but_allows_the_autho
         changed(&before, &store.rows().await),
         vec![("proposals".to_owned(), TYPES.to_owned())]
     );
+}
+
+// Approve reads a published version in the default read set and writes one approval in the
+// namespace the call writes, checked against that namespace's newest approver list. Arm (vi) has
+// no subject here, as approve appends to no operation. Arm (iv) waits as above.
+
+const SIGN_OFF: &str = "sign-off";
+
+fn sign_off() -> Value {
+    json!({"operation_types": [{"id": SIGN_OFF, "version": 1, "slots": [{"name": "clerk"}],
+        "steps": [{"name": "sign", "by": "clerk", "outcome": true}],
+        "approvers": {"slot:clerk": ["auditor"], "outcome": ["auditor"]}}]})
+}
+
+/// A store publishing the type in the type namespace, with an approver list giving the preparer
+/// and the office owner the auditor role in the office and in local.
+async fn sign_off_store() -> Store {
+    let store = Store::new();
+    store
+        .call(
+            &author(TYPES),
+            "operation.define",
+            json!({"document": sign_off()}),
+        )
+        .await;
+    let list = json!({"document": {"approver_list": {"version": 1, "approvers": [
+        {"actor": PREPARER, "roles": ["auditor"]},
+        {"actor": OFFICE_OWNER, "roles": ["auditor"]}]}}});
+    let local = Caller {
+        actor: "type-author",
+        named: None,
+        visible: &[],
+    };
+    for lister in [author(OFFICE), local] {
+        store.call(&lister, "operation.define", list.clone()).await;
+    }
+    store.seen.take();
+    store
+}
+
+fn outcome(contract: &Value) -> &Value {
+    contract["parts"]
+        .as_array()
+        .and_then(|parts| parts.iter().find(|part| part["part"] == "outcome"))
+        .unwrap_or_else(|| panic!("outcome in {contract}"))
+}
+
+async fn sign_off_contract(store: &Store, caller: &Caller) -> Value {
+    store
+        .call(
+            caller,
+            "operation.contract",
+            json!({"type": SIGN_OFF, "version": 1}),
+        )
+        .await
+}
+
+/// An approval of the outcome part at its digest, read with no namespace named.
+async fn approving(store: &Store) -> Value {
+    let contract = sign_off_contract(store, &office_unnamed()).await;
+    store.seen.take();
+    json!({"type": SIGN_OFF, "version": 1, "part": "outcome",
+        "part_digest": outcome(&contract)["digest"], "role": "auditor"})
+}
+
+// Arm (i) for approve: a caller whose default read set does not hold the type namespace finds no
+// published version, is told to approve through a proposal, names nothing of that namespace, and
+// writes nothing.
+#[tokio::test]
+async fn a_named_approve_reads_no_version_outside_the_default_read_set() {
+    let store = sign_off_store().await;
+    let params = approving(&store).await;
+    let before = store.rows().await;
+    let refused = store
+        .refused(&outsider(), "operation.approve", params)
+        .await;
+    assert!(refused.contains("proposal_required"), "{refused}");
+    assert!(!refused.contains(TYPES), "{refused}");
+    assert_eq!(store.rows().await, before);
+}
+
+// Arms (iii) and (vii) for approve: the approval lands in the named namespace alone, the Gate is
+// told the call is declared, and approve dispatches nothing of its own. The approval does not count
+// in local.
+#[tokio::test]
+async fn a_named_approve_writes_the_named_namespace_alone() {
+    let store = sign_off_store().await;
+    let params = approving(&store).await;
+    let before = store.rows().await;
+    let approved = store.call(&office(), "operation.approve", params).await;
+    assert_eq!(approved["written"], true, "{approved}");
+    assert_eq!(approved["type_namespace"], TYPES, "{approved}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("approvals".to_owned(), OFFICE.to_owned())]
+    );
+    assert_eq!(
+        store.seen.take(),
+        vec![("operation.approve".to_owned(), OFFICE.to_owned(), true)]
+    );
+    let local_view = sign_off_contract(&store, &office_unnamed()).await;
+    assert_eq!(outcome(&local_view)["approvals"], json!([]), "{local_view}");
+}
+
+// Arm (v) for approve: with no namespace named it writes local, checked against local's approver
+// list, and the Gate is told the call is not declared.
+#[tokio::test]
+async fn an_unnamed_approve_writes_local_as_before() {
+    let store = sign_off_store().await;
+    let params = approving(&store).await;
+    let before = store.rows().await;
+    let approved = store
+        .call(&office_unnamed(), "operation.approve", params)
+        .await;
+    assert_eq!(approved["written"], true, "{approved}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("approvals".to_owned(), "local".to_owned())]
+    );
+    let seen = store.seen.take();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, "operation.approve");
+    assert!(!seen[0].2, "{seen:?}");
+}
+
+// Arm (viii) for approve: a Gate refusing declared requests refuses the named call, with nothing
+// written. Control: the same call with no namespace named passes that Gate.
+#[tokio::test]
+async fn declared_gate_refuses_approve_but_allows_the_same_unnamed_call() {
+    let store = sign_off_store().await;
+    let params = approving(&store).await;
+    set_policy(&store, Policy::RefuseDeclared);
+    assert_policy_refusal(&store, "operation.approve", &params, DECLARED_DENIAL).await;
+    let before = store.rows().await;
+    let approved = store
+        .call(&office_unnamed(), "operation.approve", params)
+        .await;
+    assert_eq!(approved["written"], true, "{approved}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("approvals".to_owned(), "local".to_owned())]
+    );
+}
+
+// Arm (ix) for approve: a Gate refusing this actor's writes to the office refuses the named call,
+// with nothing written, although the office's approver list gives the actor the role. Control: the
+// actor the Gate admits approves there.
+#[tokio::test]
+async fn a_gate_refusing_the_office_refuses_approve_but_allows_the_authorized_actor() {
+    let store = sign_off_store().await;
+    let params = approving(&store).await;
+    set_policy(&store, Policy::OfficeOwner);
+    assert_policy_refusal(&store, "operation.approve", &params, OFFICE_DENIAL).await;
+    let admitted = Caller {
+        actor: OFFICE_OWNER,
+        named: Some(OFFICE),
+        visible: &[TYPES],
+    };
+    let before = store.rows().await;
+    let approved = store.call(&admitted, "operation.approve", params).await;
+    assert_eq!(approved["written"], true, "{approved}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("approvals".to_owned(), OFFICE.to_owned())]
+    );
+}
+
+// Arm (x) for approve: a version published under one id in two namespaces of the read set is
+// refused as ambiguous, naming both, with nothing written. Control: naming one as type_namespace
+// approves it.
+#[tokio::test]
+async fn an_approve_of_a_type_in_two_namespaces_of_the_read_set_is_ambiguous() {
+    let store = sign_off_store().await;
+    store
+        .call(
+            &author(OTHER_TYPES),
+            "operation.define",
+            json!({"document": sign_off()}),
+        )
+        .await;
+    let params = approving(&store).await;
+    let before = store.rows().await;
+    let refused = store
+        .refused(&reader_of_both(), "operation.approve", params.clone())
+        .await;
+    assert!(refused.contains("ambiguous_type"), "{refused}");
+    assert!(refused.contains(TYPES), "{refused}");
+    assert!(refused.contains(OTHER_TYPES), "{refused}");
+    assert_eq!(store.rows().await, before);
+
+    let mut named = params;
+    named["type_namespace"] = json!(OTHER_TYPES);
+    let approved = store
+        .call(&reader_of_both(), "operation.approve", named)
+        .await;
+    assert_eq!(approved["type_namespace"], OTHER_TYPES, "{approved}");
+    assert_eq!(
+        changed(&before, &store.rows().await),
+        vec![("approvals".to_owned(), OFFICE.to_owned())]
+    );
+}
+
+// Contract reads a type in the default read set and lists the approvals of the namespace named
+// (A25.5). It writes nothing, so arm (iii) counts no row; arms (vi) and (ix) have no subject, as it
+// appends to no operation and writes nothing, and (vii) has none, as what it dispatches names its
+// namespace. Arm (iv) waits as above.
+
+// A25.5 with arms (iii) and (v) for contract: a caller naming the office reads a type of the types
+// namespace and sees the office's approvals of it, writing nothing, and the Gate is told the call
+// is declared. Control: with no namespace named it lists the approvals of local, which has none.
+#[tokio::test]
+async fn a_named_contract_lists_the_named_namespace_approvals_of_a_type_it_reads() {
+    let store = sign_off_store().await;
+    let params = approving(&store).await;
+    store.call(&office(), "operation.approve", params).await;
+    store.seen.take();
+    let before = store.rows().await;
+
+    let office_view = sign_off_contract(&store, &office()).await;
+    assert_eq!(office_view["namespace"], TYPES, "{office_view}");
+    assert_eq!(office_view["approvals_namespace"], OFFICE, "{office_view}");
+    assert_eq!(
+        outcome(&office_view)["approvals"][0]["actor"],
+        PREPARER,
+        "{office_view}"
+    );
+    assert_eq!(store.rows().await, before);
+    assert_eq!(
+        store.seen.take(),
+        vec![("operation.contract".to_owned(), OFFICE.to_owned(), true)]
+    );
+
+    let local_view = sign_off_contract(&store, &office_unnamed()).await;
+    assert_eq!(local_view["approvals_namespace"], "local", "{local_view}");
+    assert_eq!(outcome(&local_view)["approvals"], json!([]), "{local_view}");
+    let seen = store.seen.take();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(!seen[0].2, "{seen:?}");
+}
+
+// A25.5 with arm (i) for contract: a caller naming the office whose default read set does not hold
+// the types namespace is refused as not found, as before, naming nothing of it.
+#[tokio::test]
+async fn a_named_contract_reads_no_type_outside_the_default_read_set() {
+    let store = sign_off_store().await;
+    let before = store.rows().await;
+    let refused = store
+        .refused(
+            &outsider(),
+            "operation.contract",
+            json!({"type": SIGN_OFF, "version": 1}),
+        )
+        .await;
+    assert!(refused.contains("type_not_found"), "{refused}");
+    assert!(!refused.contains(TYPES), "{refused}");
+    assert_eq!(store.rows().await, before);
+}
+
+// Arm (viii) for contract: a Gate refusing declared requests refuses the named call. Control: the
+// same call with no namespace named passes that Gate.
+#[tokio::test]
+async fn declared_gate_refuses_contract_but_allows_the_same_unnamed_call() {
+    let store = sign_off_store().await;
+    set_policy(&store, Policy::RefuseDeclared);
+    assert_policy_refusal(
+        &store,
+        "operation.contract",
+        &json!({"type": SIGN_OFF, "version": 1}),
+        DECLARED_DENIAL,
+    )
+    .await;
+    let view = sign_off_contract(&store, &office_unnamed()).await;
+    assert_eq!(view["namespace"], TYPES, "{view}");
+}
+
+// Arm (x) for contract: a type published under one id in two namespaces of the read set is refused
+// as ambiguous, naming both. Control: naming one as type_namespace reads it.
+#[tokio::test]
+async fn a_contract_of_a_type_in_two_namespaces_of_the_read_set_is_ambiguous() {
+    let store = sign_off_store().await;
+    store
+        .call(
+            &author(OTHER_TYPES),
+            "operation.define",
+            json!({"document": sign_off()}),
+        )
+        .await;
+    let refused = store
+        .refused(
+            &reader_of_both(),
+            "operation.contract",
+            json!({"type": SIGN_OFF, "version": 1}),
+        )
+        .await;
+    assert!(refused.contains("ambiguous_type"), "{refused}");
+    assert!(refused.contains(TYPES), "{refused}");
+    assert!(refused.contains(OTHER_TYPES), "{refused}");
+    let view = store
+        .call(
+            &reader_of_both(),
+            "operation.contract",
+            json!({"type": SIGN_OFF, "version": 1, "type_namespace": OTHER_TYPES}),
+        )
+        .await;
+    assert_eq!(view["namespace"], OTHER_TYPES, "{view}");
+    assert_eq!(view["approvals_namespace"], OFFICE, "{view}");
+}
+
+// Conform reads one operation against a version of a type: the version the operation pins, one
+// looked up by type and version, or a proposal's (A15.8, A26.1). It writes nothing, so arm (iii)
+// counts no row; arms (vi) and (ix) have no subject, as it appends to no operation and writes
+// nothing, and (vii) has none, as it dispatches no verb. Arm (iv) waits as above.
+
+/// The office's operation of the sign-off type, opened naming the office.
+async fn sign_off_operation(store: &Store) -> String {
+    let opened = store
+        .call(
+            &office(),
+            "operation.open",
+            json!({"type": SIGN_OFF, "bindings": {"clerk": {"kind": "person", "key": PREPARER}}}),
+        )
+        .await;
+    let operation = opened["operation_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("operation id in {opened}"))
+        .to_owned();
+    store.seen.take();
+    operation
+}
+
+/// Names no namespace and reads the office and the types by default.
+fn office_reader() -> Caller {
+    Caller {
+        actor: PREPARER,
+        named: None,
+        visible: &[OFFICE, TYPES],
+    }
+}
+
+// A26.1 with arms (iii) and (v) for conform: a caller naming the office reads its operation against
+// the version it pins, and against that version named, a type of the types namespace, writing
+// nothing, and the Gate is told the call is declared. Control: with no namespace named the same
+// caller's default read set does not hold the office, so the operation is not found, as before.
+#[tokio::test]
+async fn a_named_conform_reads_the_office_operation_against_a_type_it_reads() {
+    let store = sign_off_store().await;
+    let operation = sign_off_operation(&store).await;
+    let before = store.rows().await;
+    for params in [
+        json!({"operation": operation}),
+        json!({"operation": operation, "type": SIGN_OFF, "version": 1}),
+    ] {
+        let read = store.call(&office(), "operation.conform", params).await;
+        assert_eq!(read["type"]["namespace"], TYPES, "{read}");
+        assert_eq!(read["pinned"], true, "{read}");
+        assert_eq!(
+            store.seen.take(),
+            vec![("operation.conform".to_owned(), OFFICE.to_owned(), true)]
+        );
+    }
+    assert_eq!(store.rows().await, before);
+
+    let refused = store
+        .refused(
+            &office_unnamed(),
+            "operation.conform",
+            json!({"operation": operation}),
+        )
+        .await;
+    assert!(refused.contains("not found"), "{refused}");
+    let seen = store.seen.take();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(!seen[0].2, "{seen:?}");
+}
+
+// A26.1 with arm (i) for conform: a caller naming the office whose default read set does not hold
+// the types namespace is refused a version and a proposal kept there as not found, and neither
+// refusal shows anything of that namespace or of the type. Nothing is written. Control: the office,
+// which reads the types namespace, reads the operation against the proposal.
+#[tokio::test]
+async fn a_named_conform_reads_no_type_outside_the_default_read_set() {
+    let store = sign_off_store().await;
+    let operation = sign_off_operation(&store).await;
+    let trace = office_trace(&store).await;
+    let proposed = store
+        .call(&proposer(), "operation.propose", proposing(&trace))
+        .await;
+    let proposal = proposed["proposal"]
+        .as_str()
+        .unwrap_or_else(|| panic!("proposal id in {proposed}"))
+        .to_owned();
+    let before = store.rows().await;
+
+    let refused = store
+        .refused(
+            &outsider(),
+            "operation.conform",
+            json!({"operation": operation, "type": SIGN_OFF, "version": 1}),
+        )
+        .await;
+    assert!(refused.contains("type_not_found"), "{refused}");
+    for hidden in [TYPES, "clerk", "outcome"] {
+        assert!(!refused.contains(hidden), "{refused}");
+    }
+    let refused = store
+        .refused(
+            &outsider(),
+            "operation.conform",
+            json!({"operation": operation, "proposal": proposal}),
+        )
+        .await;
+    assert!(refused.contains("proposal_unknown"), "{refused}");
+    for hidden in [TYPES, "permit-filing", "applicant"] {
+        assert!(!refused.contains(hidden), "{refused}");
+    }
+    assert_eq!(store.rows().await, before);
+
+    let read = store
+        .call(
+            &office(),
+            "operation.conform",
+            json!({"operation": operation, "proposal": proposal}),
+        )
+        .await;
+    assert_eq!(read["type"]["id"], "permit-filing", "{read}");
+    assert_eq!(read["type"]["published_from_proposal"], false, "{read}");
+    assert_eq!(store.rows().await, before);
+}
+
+// Arm (viii) for conform: a Gate refusing declared requests refuses the named call. Control: the
+// same read with no namespace named, by a caller whose default read set holds the office and the
+// types, passes that Gate.
+#[tokio::test]
+async fn declared_gate_refuses_conform_but_allows_the_same_unnamed_call() {
+    let store = sign_off_store().await;
+    let operation = sign_off_operation(&store).await;
+    set_policy(&store, Policy::RefuseDeclared);
+    assert_policy_refusal(
+        &store,
+        "operation.conform",
+        &json!({"operation": operation}),
+        DECLARED_DENIAL,
+    )
+    .await;
+    let read = store
+        .call(
+            &office_reader(),
+            "operation.conform",
+            json!({"operation": operation}),
+        )
+        .await;
+    assert_eq!(read["pinned"], true, "{read}");
+}
+
+// Arm (x) for conform: a type published under one id in two namespaces of the read set is refused
+// as ambiguous, naming both. Control: naming one as type_namespace reads the operation against it.
+#[tokio::test]
+async fn a_conform_against_a_type_in_two_namespaces_of_the_read_set_is_ambiguous() {
+    let store = sign_off_store().await;
+    let operation = sign_off_operation(&store).await;
+    store
+        .call(
+            &author(OTHER_TYPES),
+            "operation.define",
+            json!({"document": sign_off()}),
+        )
+        .await;
+    let refused = store
+        .refused(
+            &reader_of_both(),
+            "operation.conform",
+            json!({"operation": operation, "type": SIGN_OFF, "version": 1}),
+        )
+        .await;
+    assert!(refused.contains("ambiguous_type"), "{refused}");
+    assert!(refused.contains(TYPES), "{refused}");
+    assert!(refused.contains(OTHER_TYPES), "{refused}");
+    let read = store
+        .call(
+            &reader_of_both(),
+            "operation.conform",
+            json!({"operation": operation, "type": SIGN_OFF, "version": 1,
+                "type_namespace": OTHER_TYPES}),
+        )
+        .await;
+    assert_eq!(read["type"]["namespace"], OTHER_TYPES, "{read}");
+    assert_eq!(read["pinned"], false, "{read}");
 }

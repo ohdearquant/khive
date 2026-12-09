@@ -21,6 +21,7 @@ struct Scenario {
     owner_required: bool,
     owner_bound: bool,
     rule: bool,
+    rule_necessity: Option<Value>,
     learned: bool,
 }
 
@@ -32,6 +33,7 @@ impl Default for Scenario {
             owner_required: true,
             owner_bound: true,
             rule: false,
+            rule_necessity: None,
             learned: false,
         }
     }
@@ -116,6 +118,10 @@ fn application(scenario: &Scenario) -> Value {
             "depends_on": [{"field": "Needs support", "value": "yes"}],
             "enables": [{"section": "Supporting evidence"}]
         }]);
+        if let Some(necessity) = &scenario.rule_necessity {
+            form["rules"][0]["enables"] = json!([{"item": "Supporting copy"}]);
+            form["rules"][0]["necessity"] = necessity.clone();
+        }
         if scenario.learned {
             form["rules"][0].as_object_mut().unwrap().remove("page");
             form["rules"][0]["origin"] = json!("learned");
@@ -437,4 +443,38 @@ async fn omitted_and_null_necessity_on_subject_forms_still_require_the_document(
             json!({"optional": 1, "no_necessity": 0})
         );
     }
+}
+
+#[tokio::test]
+async fn a_rule_can_require_an_otherwise_optional_document() {
+    let store = Store::new(Scenario {
+        necessity: Some(json!("optional")),
+        rule: true,
+        rule_necessity: Some(json!("required")),
+        ..Default::default()
+    })
+    .await;
+    let before = store.frontier().await;
+    no_document_hold(&before);
+    assert_eq!(before["lines_not_asked"]["rule"], 1, "{before}");
+
+    store
+        .call(
+            "local",
+            "operation.record",
+            json!({"operation": store.operation, "items": [{
+                "kind": "fact", "key": "support-is-needed", "field": "Needs support",
+                "value": "yes", "identity": party("applicant-1")
+            }]}),
+        )
+        .await;
+    let frontier = store.frontier().await;
+    let missing = frontier["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "document_missing")
+        .expect("the supporting document is required");
+    assert_eq!(missing["document_type"], SUPPORT, "{frontier}");
+    assert_eq!(frontier["lines_not_asked"]["rule"], 0, "{frontier}");
 }

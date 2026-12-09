@@ -12,7 +12,7 @@ pub(crate) struct ActPlacement<'a> {
     step_types: &'a HashMap<String, StepType>,
     order: Vec<String>,
     rules_by_step: HashMap<&'a str, Vec<(usize, &'a Rule)>>,
-    selection: variants::Selection,
+    pub(super) selection: variants::Selection,
 }
 
 impl<'a> ActPlacement<'a> {
