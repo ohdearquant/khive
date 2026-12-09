@@ -12,6 +12,7 @@
 //!
 //! Also provides the [`khive_runtime::daemon::DaemonDispatch`] impl for [`crate::server::KhiveMcpServer`].
 
+use crate::tools::request::RequestParams;
 use async_trait::async_trait;
 use khive_runtime::daemon::{
     self, acquire_recovery_lock, env_truthy, pid_path, DaemonRequestFrame,
@@ -24,11 +25,6 @@ use khive_runtime::daemon::{
 use khive_runtime::process_retry::{spawn_retrying_executable_busy, EXECUTABLE_BUSY_BACKOFF_MS};
 use rmcp::ErrorData as McpError;
 use sha2::{Digest, Sha256};
-#[cfg(test)]
-use tokio::net::UnixStream;
-
-use crate::tools::request::RequestParams;
-
 mod dispatch;
 pub(crate) mod executable;
 mod fallback;
