@@ -2540,7 +2540,8 @@ impl OperationPack {
                 for record in &applied {
                     if let Payload::Fact { field, .. } = &record.payload {
                         let reply =
-                            forms_reads::field_lines(registry, token, &namespace, field).await?;
+                            forms_reads::untyped_field_lines(registry, token, &namespace, field)
+                                .await?;
                         validate_check_field(&reply, field, &namespace)?;
                         if reply.is_null() {
                             findings.push(json!({

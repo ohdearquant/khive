@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use khive_pack_forms as _;
 use khive_pack_kg as _;
 
-use super::forms_reads::field_lines;
+use super::forms_reads::{field_lines, untyped_field_lines};
 use super::{document_type_node, parse_item, OperationPack, Params};
 
 const TYPES: &str = "permit-types";
@@ -168,6 +168,30 @@ async fn a_field_nobody_loaded_is_null() {
         .await
         .expect("the read is made");
     assert_eq!(elsewhere, Value::Null);
+}
+
+/// An id the forms pack holds no node with stays a refusal for trace and the typed reads
+/// (ADR-222 A32.7); only the check of an untyped operation reads it as a field the pack does not
+/// hold (A32.6).
+#[tokio::test]
+async fn an_absent_id_is_refused_except_by_the_untyped_check() {
+    let store = Store::new().await;
+    let absent = "11111111-1111-4111-8111-111111111111";
+    let error = store
+        .field(TYPES, absent)
+        .await
+        .expect_err("an absent id is not read as a field no line states");
+    let RuntimeError::Internal(message) = &error else {
+        panic!("the refusal is returned as an error naming it: {error:?}");
+    };
+    assert!(
+        message.contains(&format!("no forms node has id {absent}")),
+        "{message}"
+    );
+    let unheld = untyped_field_lines(&store.registry, &store.token(), TYPES, absent)
+        .await
+        .expect("the read is made");
+    assert_eq!(unheld, Value::Null);
 }
 
 #[tokio::test]

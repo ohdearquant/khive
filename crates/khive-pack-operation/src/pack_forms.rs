@@ -249,17 +249,39 @@ pub(super) fn outline_items(
 }
 
 /// A field's `forms.neighbourhood` reply, read in `namespace`, or null when the forms pack holds
-/// no form, field or term by that name there, or no node with that id. Only the forms pack's own
-/// answer for a name or id it holds no node of means null, so a field it cannot read is never
-/// taken as one no line states;
+/// no form, field or term by that name there. Only the forms pack's own answer for a name it
+/// holds no node of means null, so a field it cannot read is never taken as one no line states;
 /// a reply that is not a field node is an error, and any other refusal of the read (a malformed
 /// namespace, a namespace the caller may not read) is returned as an error naming the field and
-/// the namespace.
+/// the namespace. An id the forms pack holds no node with is such a refusal: trace and the typed
+/// reads keep it (ADR-222 A32.7).
 pub(super) async fn field_lines(
     registry: &VerbRegistry,
     token: &NamespaceToken,
     namespace: &str,
     field: &str,
+) -> Result<Value, RuntimeError> {
+    read_field(registry, token, namespace, field, false).await
+}
+
+/// [`field_lines`] for the check of an operation opened with no type (ADR-222 A32.6): an id the
+/// forms pack holds no node with is also a field it does not hold, and reads as null, as an
+/// absent name does.
+pub(super) async fn untyped_field_lines(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    field: &str,
+) -> Result<Value, RuntimeError> {
+    read_field(registry, token, namespace, field, true).await
+}
+
+async fn read_field(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    field: &str,
+    absent_id_is_unheld: bool,
 ) -> Result<Value, RuntimeError> {
     match forms_read(
         registry,
@@ -275,7 +297,8 @@ pub(super) async fn field_lines(
             reply["node"]["type"]
         ))),
         Err(RuntimeError::InvalidInput(message))
-            if message == not_named(field.trim()) || message == no_node_with_id(field.trim()) =>
+            if message == not_named(field.trim())
+                || (absent_id_is_unheld && message == no_node_with_id(field.trim())) =>
         {
             Ok(Value::Null)
         }
