@@ -136,6 +136,7 @@ impl PackRuntime for ToolPack {
             "tool.ingest" => handlers::ingest(rt, registry, token, params).await,
             "tool.suggest" => handlers::suggest(rt, token, params).await,
             "tool.describe" => handlers::describe(rt, token, params).await,
+            "tool.read" => handlers::read(rt, token, params).await,
             "tool.list" => handlers::list(rt, token, params).await,
             "tool.check" => handlers::check(rt, token, params).await,
             "tool.call" => handlers::call(rt, registry, token, params).await,

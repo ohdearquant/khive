@@ -260,6 +260,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
     ("tool.policies", OperationAccess::Read),
     ("tool.policy", OperationAccess::Write),
     ("tool.policy_delete", OperationAccess::Write),
+    ("tool.read", OperationAccess::Read),
     ("tool.register", OperationAccess::Write),
     ("tool.request", OperationAccess::Write),
     ("tool.requests", OperationAccess::Read),
@@ -281,7 +282,7 @@ const EXPECTED: &[(&str, OperationAccess)] = &[
 
 #[test]
 fn proposal_cleanup_revision_preserves_every_existing_classification() {
-    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v55");
+    assert_eq!(OPERATION_CLASSIFIER_VERSION, "domain-effects-v56");
     assert_eq!(CLASSIFIED_OPERATIONS, EXPECTED);
     for &(name, access) in EXPECTED {
         assert_eq!(classify_operation(name), Some(access), "{name}");

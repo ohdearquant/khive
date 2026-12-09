@@ -752,6 +752,7 @@ impl VerbRegistry {
         // hybrid search as the kg search and context verbs above)
         ("tool", "tool.suggest"),
         ("tool", "tool.describe"),
+        ("tool", "tool.read"),
         ("tool", "tool.list"),
         ("tool", "tool.requests"),
         ("tool", "tool.policies"),
