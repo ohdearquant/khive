@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-09
+
 ### Upgrade notes
 
 - **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
