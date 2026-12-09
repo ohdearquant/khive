@@ -39,6 +39,11 @@ const MARKER_PAGE: u32 = 100;
 /// in progress.
 const NOT_IN_PROGRESS: &str = "forms_replay_not_in_progress";
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static REMOVAL_KEY_ROWS: std::cell::RefCell<Vec<usize>>;
+}
+
 /// How a replay cuts its units, and after how many written units a test stops it.
 /// `forms.replay` uses the default: units as large as one forms write, and no stop.
 #[derive(Clone, Copy, Debug)]
@@ -717,13 +722,14 @@ async fn stage_removal(
         }
     }
     let mut keys: HashMap<Uuid, Vec<String>> = HashMap::new();
-    if !nodes.is_empty() {
-        let wanted: HashSet<Uuid> = nodes.iter().copied().collect();
-        for held in ctx.runtime.held_entity_keys(ctx.token).await? {
-            if wanted.contains(&held.entity_id) {
-                keys.entry(held.entity_id).or_default().push(held.key);
-            }
-        }
+    let held_keys = ctx
+        .runtime
+        .held_entity_keys_for_ids(ctx.token, &nodes)
+        .await?;
+    #[cfg(test)]
+    let _ = REMOVAL_KEY_ROWS.try_with(|counts| counts.borrow_mut().push(held_keys.len()));
+    for held in held_keys {
+        keys.entry(held.entity_id).or_default().push(held.key);
     }
     for edge in ctx
         .runtime

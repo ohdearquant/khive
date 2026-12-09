@@ -26,6 +26,10 @@ The pack is linked into the server and selected by name (`--pack forms`, beside 
 | `forms.export`        | Export the forms graph keyed by content.                                                                                                                                                                                     |
 | `forms.replay`        | Write an export into another namespace.                                                                                                                                                                                      |
 
+For a replay written in units, `forms.replay` with `abandon: true` removes the written units in
+reverse order. Each unit's node deletion reads the keys currently held by its nodes, including
+keys changed since the replay wrote them; keys held by other nodes do not add to that read.
+
 ## Types and edges
 
 When `forms.add_item` receives `field`, the reply and item detail keep the complete validated
