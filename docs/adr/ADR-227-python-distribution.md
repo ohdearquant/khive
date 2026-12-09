@@ -39,7 +39,8 @@ the daemon's own refusal text. The cloud transport remains separate and unchange
 
 PyPI publication uses the repository's PyPI token from the wheel workflow. A published release
 uploads only when the repository variable `PYPI_PUBLISH` is `true`. A manual run of the workflow
-builds and checks the ref it is given and never uploads.
+builds and checks the ref it is given and never uploads. A release builds wheels only when its
+commit is already on main; otherwise the workflow fails before any build.
 
 ## Consequences
 

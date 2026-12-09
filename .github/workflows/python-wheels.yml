@@ -31,6 +31,17 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+          # A release needs main's history for the check below; a manual run does not.
+          fetch-depth: ${{ github.event_name == 'release' && '0' || '1' }}
+      # Every later job needs this one, so a release whose commit is not on main builds
+      # nothing and uploads nothing.
+      - name: Require the release commit to be on main
+        if: ${{ github.event_name == 'release' }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "release commit $GITHUB_SHA is not on main; refusing to build wheels from it" >&2
+            exit 1
+          fi
 
   build-binary:
     name: Build kkernel (${{ matrix.target }})
@@ -211,6 +222,7 @@ jobs:
   # A published release always builds and checks the wheels. It uploads them only when the
   # repository variable PYPI_PUBLISH is 'true', and authenticates with the repository secret PYPI_API_KEY.
   # A manual run builds and checks the ref it is given and never uploads.
+  # A release whose commit is not on main fails in resolve-revision, before any build.
   publish:
     name: Publish Python wheels
     needs: [build-wheels, check-wheels]

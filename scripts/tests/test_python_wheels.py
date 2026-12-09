@@ -298,5 +298,42 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("dry_run", self.workflow)
         self.assertEqual(self.workflow.count("uses: pypa/gh-action-pypi-publish@"), 1)
 
+    def job(self, name: str) -> str:
+        """The text of one top-level job, up to the next job at the same indent."""
+        start = self.workflow.index(f"  {name}:\n")
+        following = re.search(r"^  [a-z-]+:\n", self.workflow[start + 1 :], re.M)
+        return self.workflow[start : start + 1 + following.start()] if following else self.workflow[start:]
+
+    def test_a_release_builds_only_from_a_commit_on_main(self):
+        resolve = self.job("resolve-revision")
+        steps = re.split(r"^      - ", resolve, flags=re.M)[1:]
+        guards = [step for step in steps if "git merge-base --is-ancestor" in step]
+        self.assertEqual(len(guards), 1, "exactly one step checks the release commit against main")
+        guard = guards[0]
+        condition = re.search(r"^        if: \$\{\{(.+?)\}\}\s*$", guard, re.M)
+        self.assertIsNotNone(condition, "the check carries a condition")
+        self.assertEqual(
+            re.sub(r"\s+", "", condition.group(1)).replace('"', "'"),
+            "github.event_name=='release'",
+        )
+        self.assertRegex(guard, r'git merge-base --is-ancestor "\$GITHUB_SHA" origin/main')
+        self.assertRegex(guard, r"exit 1")
+        self.assertNotIn("continue-on-error", resolve)
+        # The check needs main's history on a release.
+        self.assertRegex(resolve, r"fetch-depth: \$\{\{ github\.event_name == 'release' && '0' \|\| '1' \}\}")
+        # The upload cannot run unless the check ran: publish reaches resolve-revision through needs.
+        needs = {
+            name: set(re.findall(r"[a-z][a-z-]+", re.search(r"^    needs: (.+)$", self.job(name), re.M).group(1)))
+            for name in ("build-binary", "build-wheels", "check-wheels", "publish")
+        }
+        reached, frontier = set(), {"publish"}
+        while frontier:
+            current = frontier.pop()
+            reached.add(current)
+            frontier |= needs.get(current, set()) - reached
+        self.assertIn("resolve-revision", reached)
+        for name in needs:
+            self.assertNotIn("always()", self.job(name), f"{name} must not run past a failed need")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
