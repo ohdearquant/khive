@@ -357,6 +357,9 @@ fn parse_record(
     if let Some(identity) = identity {
         validate_identity_kind(params, &format!("{what}.payload.{member}"), identity)?;
     }
+    if let Payload::Observation { by: Some(by), .. } = &parsed {
+        validate_identity_kind(params, &format!("{what}.payload.by"), by)?;
+    }
     let encode_error = |e: serde_json::Error| params.invalid(format!("{what}: {e}"));
     let bytes = canonical_json(payload).map_err(encode_error)?.into_bytes();
     // Counted before the digest, so a document over the payload bound costs no further digest.
