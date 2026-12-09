@@ -624,11 +624,13 @@ Acceptance:
 
 ## Amendment 8 (2026-12-09): boolean and list fields
 
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
 Fields also accept `value_type` of `boolean` and `list`, in addition to the five types in
 A2.2. `forms.check` accepts JSON booleans and arrays respectively as answers for these fields.
 A false boolean and an empty array are answers. Choice values remain available only to `choice` fields. Field views retain
 the declared type, and export and replay preserve it.
-Comparisons of list values preserve each element's type and value, and an empty list is empty while a list containing the text `[]` is not.
+Value comparisons of lists preserve each element's type, normalize text items as the field compares text, and leave other values unchanged; key comparisons compare the supplied keys while preserving the answer's type. An empty list is empty while a list containing the text `[]` is not.
 
 An export containing either new field type uses `khive.forms/3`. Replay accepts version 3
 alongside versions 1 and 2, and refuses either new field type under an earlier marker. Older

@@ -746,42 +746,72 @@ fn unbound_line(form: &Entity, item: &Entity) -> Value {
 
 /// An answer as a constraint compares it under its field's comparison, or
 /// none when the field compares by key and the answer gives no key, or by
-/// digits and a text answer holds no digit. Typed values compare structurally.
+/// digits and a text answer holds no digit. List items compare as text where
+/// they are text, and otherwise compare structurally.
 #[derive(PartialEq)]
 enum ComparisonValue {
     Text(String),
     Typed(Value),
+    Key(ComparisonType, String),
+}
+
+#[derive(PartialEq)]
+enum ComparisonType {
+    Text,
+    Number,
+    Boolean,
+    List,
 }
 
 fn compared_value(comparison: &str, given: &ComparedAnswer) -> Option<ComparisonValue> {
     let (texts, key, typed) = given;
     if comparison == "key" {
-        return key.clone().map(ComparisonValue::Text);
+        let kind = match typed {
+            Some(Value::Number(_)) => ComparisonType::Number,
+            Some(Value::Bool(_)) => ComparisonType::Boolean,
+            Some(Value::Array(_)) => ComparisonType::List,
+            _ => ComparisonType::Text,
+        };
+        return key.clone().map(|key| ComparisonValue::Key(kind, key));
     }
-    if let Some(value) = typed {
-        return Some(ComparisonValue::Typed(value.clone()));
-    }
-    let each = |fold: fn(&str) -> String| {
-        texts
-            .iter()
-            .map(|t| fold(t))
+    let normalize_text = |t: &str| match comparison {
+        "folded" => t
+            .split_whitespace()
+            .map(str::to_lowercase)
             .collect::<Vec<_>>()
-            .join("\u{1f}")
+            .join(" "),
+        "digits" => t.chars().filter(|c| c.is_ascii_digit()).collect(),
+        _ => t.trim().to_owned(),
     };
-    match comparison {
-        "folded" => Some(each(|t| {
-            t.split_whitespace()
-                .map(str::to_lowercase)
-                .collect::<Vec<_>>()
-                .join(" ")
-        })),
-        "digits" => {
-            let digits = each(|t| t.chars().filter(|c| c.is_ascii_digit()).collect());
-            digits.chars().any(|c| c.is_ascii_digit()).then_some(digits)
-        }
-        _ => Some(each(|t| t.trim().to_owned())),
+    if let Some(value) = typed {
+        let value = match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::String(text) => {
+                            let text = normalize_text(text);
+                            if comparison == "digits" && text.is_empty() {
+                                None
+                            } else {
+                                Some(Value::String(text))
+                            }
+                        }
+                        _ => Some(item.clone()),
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            _ => value.clone(),
+        };
+        return Some(ComparisonValue::Typed(value));
     }
-    .map(ComparisonValue::Text)
+    let text = texts
+        .iter()
+        .map(|text| normalize_text(text))
+        .collect::<Vec<_>>()
+        .join("\u{1f}");
+    (comparison != "digits" || text.chars().any(|c| c.is_ascii_digit()))
+        .then_some(ComparisonValue::Text(text))
 }
 
 /// The lines of a checked form that one end of a constraint names: its
@@ -928,6 +958,7 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
             (Value::Bool(_), Some("boolean")) | (Value::Array(_), Some("list")) => {
                 Some(answer.value.clone())
             }
+            (Value::Number(_), _) => Some(answer.value.clone()),
             _ => None,
         };
         if texts.is_empty() && typed.is_none() {

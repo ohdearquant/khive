@@ -4801,6 +4801,8 @@ Nothing. The gate classifies both as reads.
 
 ## Amendment 30 (2026-12-09): boolean and list fields
 
+**Status**: Proposed 2026-12-09. It does not change the status of the base ADR.
+
 The requirement type equality in A2.2 includes the `boolean` and `list` form field types. A
 step can require a boolean field as `boolean` and a list field as `list`. A declared fact for
 those fields can take JSON types `boolean` and `array` respectively. As in A4.1, the declared
