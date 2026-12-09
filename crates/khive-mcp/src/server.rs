@@ -47,6 +47,7 @@ pub(crate) fn bridge_instance_id() -> uuid::Uuid {
 mod disk_policy;
 mod pack_setup;
 mod search_diagnostics;
+#[cfg(feature = "pack-workspace")]
 mod workspace_mirror;
 
 use disk_policy::disk_guard_policy_fingerprint;
@@ -449,6 +450,7 @@ impl KhiveMcpServer {
         self
     }
 
+    #[cfg(feature = "pack-blob")]
     pub(crate) fn blob_upload_manager(
         &self,
     ) -> Option<Arc<khive_pack_blob::uploads::UploadManager>> {

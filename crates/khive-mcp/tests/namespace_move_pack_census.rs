@@ -7,23 +7,30 @@
 //! and names every table the census finds that the move neither classifies nor
 //! excludes.
 //!
-//! It lives in `khive-mcp` because that crate links every built-in pack and boots
-//! them together, which no lower crate can. A pack that is not in
-//! `RuntimeConfig::built_in_packs()` is selected explicitly at run time and is
-//! outside this population.
+//! It lives in `khive-mcp` because its full build links the packs and boots
+//! them together, which no lower crate can.
+
+#![cfg(feature = "full")]
 
 use khive_db::namespace_census::{census, TABLES_EXCLUDED_FROM_MOVE};
 use khive_db::namespace_move::disposition;
 use khive_mcp::server::KhiveMcpServer;
-use khive_runtime::{KhiveRuntime, RuntimeConfig};
+use khive_runtime::{KhiveRuntime, PackRegistry, RuntimeConfig, TelemetryCarrier, TelemetryConfig};
 
 #[tokio::test]
 #[serial_test::serial(config_ledger)]
-async fn every_built_in_pack_table_has_a_move_disposition_or_an_exclusion() {
+async fn every_full_build_pack_table_has_a_move_disposition_or_an_exclusion() {
     let runtime = KhiveRuntime::new(RuntimeConfig {
         db_path: None,
-        packs: RuntimeConfig::built_in_packs(),
+        packs: PackRegistry::discovered_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         brain_profile: None,
+        telemetry: TelemetryConfig {
+            default_carrier: Some(TelemetryCarrier::Ephemeral),
+            ..Default::default()
+        },
         ..RuntimeConfig::no_embeddings()
     })
     .expect("in-memory runtime");

@@ -384,6 +384,7 @@ pub(super) fn start_host_background_tasks(
     // Its own dispatch/runtime policy remains authoritative; only host lifetime
     // determines whether this supervisor starts.
     if prepared.persistent {
+        #[cfg(feature = "pack-workspace")]
         server.start_workspace_mirror();
         crate::components::start_resident_components(
             &prepared.residents,
@@ -687,6 +688,6 @@ pub(super) fn writable_schedule_runtime(runtime: Option<KhiveRuntime>) -> Option
     runtime.filter(|runtime| !runtime.is_read_only())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "pack-workspace"))]
 #[path = "workspace_mirror_tests.rs"]
 mod workspace_mirror_tests;
