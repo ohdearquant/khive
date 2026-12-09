@@ -847,6 +847,11 @@ mod forms_reads;
 mod untyped_frontier;
 #[path = "pack_untyped_places.rs"]
 mod untyped_places;
+// Statements the two files above read. They import this module's names with a glob, under which
+// the static SQL census cannot tell `include_str!` from a shadowing import, so the statements
+// are loaded here.
+const OPERATION_GET_SQL: &str = include_str!("../sql/operation-get.sql");
+const SOURCE_ORDER_NEWEST_SQL: &str = include_str!("../sql/source-order-newest.sql");
 use forms_reads::{
     check_document_types, check_places, check_terms, check_value_types, document_type_node,
     outline_items, read_fields, read_requiring, summary,

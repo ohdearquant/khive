@@ -805,7 +805,7 @@ async fn untyped_check_reads_fields_and_selected_history_in_the_operation_namesp
 }
 
 #[tokio::test]
-async fn untyped_check_preserves_uuid_and_non_field_read_refusals() {
+async fn untyped_check_reads_an_absent_id_as_not_loaded_and_refuses_non_field_nodes() {
     let store = Store::new().await;
     store.call(site(), "forms.load", json!({"document": {
         "form_id":"only-form", "revision":"1", "title":"Only form",
@@ -833,11 +833,35 @@ async fn untyped_check_preserves_uuid_and_non_field_read_refusals() {
             .any(|hit| hit["name"] == "only-form"),
         "{field}"
     );
+    // An id no forms node has is a field the forms pack does not hold, as an absent name is.
+    let absent = "11111111-1111-4111-8111-111111111111";
+    let opened = store.call(site(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().unwrap();
+    store
+        .record(
+            operation,
+            json!([{"kind":"fact", "key":"fact", "field":absent, "value":1, "observed_at":day(1)}]),
+        )
+        .await;
+    let checked = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":day(2)}),
+        )
+        .await;
+    assert_eq!(
+        checked["findings"].as_array().map(Vec::len),
+        Some(1),
+        "{checked}"
+    );
+    assert_eq!(
+        checked["findings"][0]["kind"], "field_not_loaded",
+        "{checked}"
+    );
+    assert_eq!(checked["findings"][0]["field"], absent, "{checked}");
+    // A node the forms pack holds that is not a field stays an error.
     for (field, expected) in [
-        (
-            "11111111-1111-4111-8111-111111111111",
-            "no forms node has id",
-        ),
         ("only-form", "answered a node of type"),
         ("...", "answered a node of type"),
         ("document_type:foo", "answered a node of type"),

@@ -61,10 +61,7 @@ impl OperationPack {
         }
         let mut reader = self.runtime.sql().reader().await?;
         let rows = reader
-            .query_all(stmt(
-                include_str!("../sql/source-order-newest.sql"),
-                vec![text(namespace)],
-            ))
+            .query_all(stmt(SOURCE_ORDER_NEWEST_SQL, vec![text(namespace)]))
             .await?;
         drop(reader);
         let (order, order_view) = match rows.first() {

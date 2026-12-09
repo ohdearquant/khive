@@ -552,10 +552,7 @@ impl OperationPack {
         let named = explicit_forms(params)?;
         let mut reader = self.runtime.sql().reader().await?;
         let row = reader
-            .query_row(stmt(
-                include_str!("../sql/operation-get.sql"),
-                vec![text(operation)],
-            ))
+            .query_row(stmt(OPERATION_GET_SQL, vec![text(operation)]))
             .await?
             .ok_or_else(|| RuntimeError::NotFound(format!("operation {operation}")))?;
         drop(reader);

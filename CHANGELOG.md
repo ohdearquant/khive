@@ -19,7 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The read refuses `untyped_frontier_too_large` when a work limit is exceeded and
   `untyped_frontier_field_unresolved` when it cannot safely resolve a field. `operation.check` on
   an untyped operation reports `field_not_loaded` findings for field reads that find no node and
-  returns `type_checks: "not_assessed"` (#7236).
+  returns `type_checks: "not_assessed"` (#7236). A fact field given as an id that no forms node
+  has now reads as a field the forms pack does not hold, as an absent name already did: the check
+  reports it as `field_not_loaded`, and the trace, resolve and untyped frontier reads take it as
+  stated by no line, where each returned an error before.
 
 - **`[gate]` namespace bindings can enforce.** With `namespace_binding_mode = "enforce"` a
   read of a bound namespace by an actor outside its `read` list, or a write by an actor outside

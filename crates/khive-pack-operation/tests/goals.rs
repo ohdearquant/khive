@@ -1106,7 +1106,120 @@ async fn untyped_frontier_reads_named_forms_and_the_selected_history() {
     let refused = read(json!({"forms": ["first@r1"]}))
         .await
         .expect_err("revision selector refused");
-    assert!(refused.contains("forms[0]"), "{refused}");
+    assert!(
+        refused.contains("forms[0] must be a non-empty form ID without a revision"),
+        "{refused}"
+    );
+}
+
+/// `forms` names the roots of a frontier read without a type; a typed operation refuses it.
+#[tokio::test]
+async fn a_typed_frontier_refuses_forms() {
+    let store = Store::new().await;
+    let opened = store
+        .open(json!({
+            "type": "joint-filing",
+            "bindings": {
+                "applicant": [person("a1"), person("a2")],
+                "office": {"kind": "office", "key": "registry"},
+                "preparer": person("preparer-1"),
+            },
+        }))
+        .await
+        .expect("a typed operation opens");
+    let refused = store
+        .call(
+            clerk(),
+            "operation.frontier",
+            json!({"operation": id(&opened), "as_of": AS_OF, "forms": ["first"]}),
+        )
+        .await
+        .expect_err("forms on a typed frontier");
+    assert!(
+        refused.contains("forms is only accepted for an operation opened with no type"),
+        "{refused}"
+    );
+}
+
+/// The whole-read limits of a frontier read without a type, through the verb, at and over each
+/// boundary (A32.7): over a limit the read is refused `untyped_frontier_too_large`, naming the
+/// count and the limit, and gives no reply; at the limit the read answers.
+#[tokio::test]
+async fn untyped_frontier_limits_answer_at_the_boundary_and_refuse_over_it() {
+    let store = Store::new().await;
+    for index in 0..=1_000usize {
+        let document = json!({
+            "form_id": format!("limit-{index:04}"), "revision": "1", "title": format!("Limit {index}"),
+            "source": {"url": format!("https://forms.example/limit-{index:04}.pdf"), "sha256": format!("{index:064x}")},
+            "document_type": {"id": format!("limit-type-{index:04}"), "name": format!("Limit type {index}"), "origin": "applicant"},
+            "items": []
+        });
+        store
+            .call(clerk(), "forms.load", json!({"document": document}))
+            .await
+            .expect("load form");
+    }
+    let frontier = |args: Value| store.call(clerk(), "operation.frontier", args);
+
+    // Explicit form ids: 1,000 are read; 1,001 are refused before any form is read.
+    let named = id(&store.open(json!({})).await.expect("open untyped"));
+    let at =
+        frontier(json!({"operation": named, "as_of": AS_OF, "forms": vec!["limit-0000"; 1_000]}))
+            .await
+            .expect("1,000 form ids are within the limit");
+    assert_eq!(
+        at["form_revisions"],
+        json!([{"form": "limit-0000", "revision": "1"}]),
+        "{at}"
+    );
+    let over =
+        frontier(json!({"operation": named, "as_of": AS_OF, "forms": vec!["limit-0000"; 1_001]}))
+            .await
+            .expect_err("1,001 form ids are over the limit");
+    assert!(over.contains("untyped_frontier_too_large"), "{over}");
+    assert!(
+        over.contains("forms has 1001 entries; the limit is 1000"),
+        "{over}"
+    );
+
+    // Document types visited: 1,000 are read; the 1,001st is refused.
+    let visited = id(&store.open(json!({})).await.expect("open untyped"));
+    let documents: Vec<Value> = (0..1_000usize)
+        .map(|index| document(&format!("d{index:04}"), &format!("limit-type-{index:04}")))
+        .collect();
+    store
+        .call(
+            clerk(),
+            "operation.record",
+            json!({"operation": visited, "items": documents}),
+        )
+        .await
+        .expect("record 1,000 documents");
+    let at = frontier(json!({"operation": visited, "as_of": AS_OF}))
+        .await
+        .expect("1,000 document types are within the limit");
+    assert_eq!(
+        at["form_revisions"].as_array().map(Vec::len),
+        Some(1_000),
+        "{}",
+        at["form_revisions"]
+    );
+    store
+        .call(
+            clerk(),
+            "operation.record",
+            json!({"operation": visited, "items": [document("d1000", "limit-type-1000")]}),
+        )
+        .await
+        .expect("record the 1,001st document");
+    let over = frontier(json!({"operation": visited, "as_of": AS_OF}))
+        .await
+        .expect_err("1,001 document types are over the limit");
+    assert!(over.contains("untyped_frontier_too_large"), "{over}");
+    assert!(
+        over.contains("1001 document types visited; the limit is 1000"),
+        "{over}"
+    );
 }
 
 /// A current form checks facts for each identity in applying-binding order.
