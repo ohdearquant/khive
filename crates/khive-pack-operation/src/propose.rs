@@ -349,7 +349,7 @@ fn given(
                     lines.insert(
                         Line::Requires {
                             step: name.clone(),
-                            field: field.clone(),
+                            field: folded.clone(),
                             slot,
                         },
                         Some(declared.clone()),
@@ -370,7 +370,7 @@ fn given(
                 lines.insert(
                     Line::Produces {
                         step: name.clone(),
-                        field: field.clone(),
+                        field: folded.clone(),
                         slot,
                         class,
                     },

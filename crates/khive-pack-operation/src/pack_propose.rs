@@ -2,7 +2,11 @@
 //! group and submitted as a kg proposal. It writes the kg proposal and one row of
 //! `operation_proposals`, and nothing of the type: only an approval publishes (A23.1).
 
+use khive_storage::types::PageRequest;
+use khive_storage::EventFilter;
+use khive_types::{EventKind, ProposalDecision, ProposalReviewedPayload};
 use serde_json::json;
+use uuid::Uuid;
 
 use super::conformance::{measure_applied, measured_type};
 use super::traces::{forms_namespace, named_forms, read_voided, FormRead, Kept, Lines, Selection};
@@ -19,15 +23,18 @@ use crate::trace::{change_groups, Filter, TraceRecord, Voided};
 /// The most proposals one page of kg `list` gives.
 const PROPOSAL_PAGE: usize = 500;
 
+/// The most events of one proposal one page of kg's event log gives.
+const EVENT_PAGE: u32 = 500;
+
 /// The digest of a value's canonical form.
-fn digest_of(value: &Value) -> Result<String, RuntimeError> {
+pub(super) fn digest_of(value: &Value) -> Result<String, RuntimeError> {
     let canonical = canonical_json(value)
         .map_err(|error| RuntimeError::Internal(format!("canonical form: {error}")))?;
     Ok(digest(canonical.as_bytes()))
 }
 
 /// A verb of another pack, dispatched as the caller.
-async fn as_caller(
+pub(super) async fn as_caller(
     registry: &VerbRegistry,
     token: &NamespaceToken,
     verb: &str,
@@ -35,6 +42,42 @@ async fn as_caller(
 ) -> Result<Value, RuntimeError> {
     Box::pin(registry.dispatch_with_identity(verb, args, Some(RequestIdentity::from_token(token))))
         .await
+}
+
+/// The kg status of each wanted proposal of `namespace`, paging kg `list` until each is found or
+/// the list ends. A proposal kg no longer lists has no entry.
+pub(super) async fn proposal_statuses(
+    registry: &VerbRegistry,
+    token: &NamespaceToken,
+    namespace: &str,
+    wanted: &BTreeSet<&str>,
+) -> Result<HashMap<String, String>, RuntimeError> {
+    let mut statuses: HashMap<String, String> = HashMap::new();
+    let mut offset = 0usize;
+    loop {
+        let page = as_caller(
+            registry,
+            token,
+            "list",
+            // Named, so the list reads the namespace the proposals are written in.
+            json!({ "kind": "proposal", "actor": "*", "limit": PROPOSAL_PAGE, "offset": offset,
+                "namespace": namespace }),
+        )
+        .await?;
+        let items = page["items"].as_array().cloned().unwrap_or_default();
+        for item in &items {
+            if let (Some(id), Some(status)) = (item["id"].as_str(), item["status"].as_str()) {
+                if wanted.contains(id) {
+                    statuses.insert(id.to_owned(), status.to_owned());
+                }
+            }
+        }
+        if items.len() < PROPOSAL_PAGE || statuses.len() == wanted.len() {
+            break;
+        }
+        offset += items.len();
+    }
+    Ok(statuses)
 }
 
 fn with_slot(mut view: Value, slot: &Option<String>) -> Value {
@@ -647,8 +690,34 @@ impl OperationPack {
                 Ok(boxed(Value::Null))
             })
         });
-        let out = self.runtime.sql().atomic_unit(op).await?;
-        unit_value(out, &verb)?;
+        let written: Result<(), RuntimeError> = async {
+            let out = self.runtime.sql().atomic_unit(op).await?;
+            unit_value(out, &verb)?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = written {
+            // A kg proposal with no row is none of this pack's, and the sameness check, which
+            // reads the rows, does not see it. It is withdrawn, so kg lists it closed, and the
+            // call fails with the row's error (A23.1).
+            let withdrawn = as_caller(
+                registry,
+                token,
+                "withdraw",
+                json!({
+                    "namespace": namespace,
+                    "id": proposal_id,
+                    "rationale": "operation.propose could not record this proposal",
+                }),
+            )
+            .await;
+            return Err(match withdrawn {
+                Ok(_) => error,
+                Err(left) => RuntimeError::Internal(format!(
+                    "{error}; the kg proposal {proposal_id} has no row and is still open: {left}"
+                )),
+            });
+        }
 
         let mut reply = proposal;
         reply["proposal"] = json!(proposal_id);
@@ -674,8 +743,9 @@ impl OperationPack {
 
     /// Refuse `proposal_repeated` (A23.1) when a proposal for the same type in the same
     /// namespace, from the same goal, trace and mode, with the same candidate digest, is open, or
-    /// was rejected over the same set counted. A withdrawn one does not refuse. A proposal kg no
-    /// longer lists is taken as rejected: kg's cleanup removes only closed proposals.
+    /// was rejected over the same set counted. A withdrawn one does not refuse. For a proposal kg
+    /// no longer lists, the decision is read from kg's event log, which keeps it after cleanup;
+    /// one whose log holds no decision refuses as an open one would.
     async fn check_repeated(
         &self,
         params: &Params,
@@ -700,49 +770,93 @@ impl OperationPack {
             earlier.push((col_text(row, "proposal_id")?, col_text(row, "set_digest")?));
         }
         let wanted: BTreeSet<&str> = earlier.iter().map(|(id, _)| id.as_str()).collect();
-        let mut statuses: HashMap<String, String> = HashMap::new();
-        let mut offset = 0usize;
-        loop {
-            let page = as_caller(
-                registry,
-                token,
-                "list",
-                // Named, so the list reads the namespace the proposals are written in.
-                json!({ "kind": "proposal", "actor": "*", "limit": PROPOSAL_PAGE, "offset": offset,
-                    "namespace": token.namespace().as_str() }),
-            )
-            .await?;
-            let items = page["items"].as_array().cloned().unwrap_or_default();
-            for item in &items {
-                if let (Some(id), Some(status)) = (item["id"].as_str(), item["status"].as_str()) {
-                    if wanted.contains(id) {
-                        statuses.insert(id.to_owned(), status.to_owned());
-                    }
-                }
+        let mut statuses =
+            proposal_statuses(registry, token, token.namespace().as_str(), &wanted).await?;
+        for id in &wanted {
+            if statuses.contains_key(*id) {
+                continue;
             }
-            if items.len() < PROPOSAL_PAGE || statuses.len() == wanted.len() {
-                break;
+            if let Some(decision) = self.logged_decision(token, id).await? {
+                statuses.insert((*id).to_owned(), decision.to_owned());
             }
-            offset += items.len();
         }
         for (id, held_set) in &earlier {
             let status = statuses.get(id).map(String::as_str);
             let repeated = match status {
                 Some("withdrawn") => false,
-                None | Some("rejected") => held_set == set_digest,
-                Some(_) => true,
+                Some("rejected") => held_set == set_digest,
+                // Open, under review, approved or applied; or listed nowhere with no decision
+                // logged.
+                _ => true,
             };
             if repeated {
                 return Err(params.refused(Refusal::new(
                     "proposal_repeated",
                     format!(
                         "proposal {id} ({}) is the same change from the same goal, trace and mode; it is made again once it is withdrawn, or after a rejection once the set counted changes",
-                        status.unwrap_or("rejected")
+                        status.unwrap_or("no decision logged")
                     ),
                 )));
             }
         }
         Ok(())
+    }
+
+    /// The decision kg's event log holds for a proposal of the token's namespace: `withdrawn`,
+    /// `rejected` or `applied`, or none when it holds none of them.
+    async fn logged_decision(
+        &self,
+        token: &NamespaceToken,
+        id: &str,
+    ) -> Result<Option<&'static str>, RuntimeError> {
+        let uuid = Uuid::parse_str(id)
+            .map_err(|error| RuntimeError::Internal(format!("proposal id {id}: {error}")))?;
+        let events = self.runtime.events(token)?;
+        let mut decision = None;
+        let mut offset = 0u64;
+        loop {
+            let page = events
+                .query_events(
+                    EventFilter {
+                        kinds: vec![
+                            EventKind::ProposalWithdrawn,
+                            EventKind::ProposalReviewed,
+                            EventKind::ProposalApplied,
+                        ],
+                        payload_proposal_id: Some(uuid),
+                        ..Default::default()
+                    },
+                    PageRequest {
+                        offset,
+                        limit: EVENT_PAGE,
+                    },
+                )
+                .await
+                .map_err(RuntimeError::Storage)?;
+            let count = page.items.len();
+            for event in page.items {
+                match event.kind {
+                    EventKind::ProposalWithdrawn => return Ok(Some("withdrawn")),
+                    EventKind::ProposalReviewed => {
+                        let reviewed: ProposalReviewedPayload =
+                            serde_json::from_value(event.payload).map_err(|error| {
+                                RuntimeError::Internal(format!(
+                                    "a review of proposal {id} in kg's event log: {error}"
+                                ))
+                            })?;
+                        if reviewed.decision == ProposalDecision::Reject {
+                            return Ok(Some("rejected"));
+                        }
+                    }
+                    EventKind::ProposalApplied => decision = Some("applied"),
+                    _ => {}
+                }
+            }
+            if count < EVENT_PAGE as usize {
+                return Ok(decision);
+            }
+            offset += count as u64;
+        }
     }
 
     /// The first observation of an operation whose word means reached in the newest word list of

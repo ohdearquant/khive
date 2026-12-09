@@ -4533,6 +4533,18 @@ the same digest. A withdrawal records no judgment, so a proposal withdrawn, by m
 made again at once. A rejected one is made again once the set counted changes, or under another
 type id.
 
+`propose` submits the kg proposal, then writes the row of `operation_proposals` that names it in a
+unit of its own: kg cannot write inside another pack's transaction. A proposal of this pack is a kg
+proposal with that row. When the row is not written, `propose` withdraws the kg proposal it
+submitted and fails with the row's error, so the same call can be made again at once. A crash
+between the submission and the withdrawal leaves an open kg proposal with no row: it is no proposal
+of this pack, the check above does not see it, and a kg `review` of it applies its note and
+publishes nothing. The check reads the rows and kg's status of each. kg's cleanup archives applied
+and rejected proposals, so for a proposal kg no longer lists the check reads the decision kg's event
+log holds for it, which outlives the cleanup; one whose log holds no decision refuses as an open one
+does. The check, the submission and the row are not one transaction, so two identical calls at
+once can both pass the check and both propose.
+
 ### A23.2 Sources of a version 1
 
 A version 1's sources are held in the proposal's change set, one entry per line, outside the
@@ -4540,8 +4552,10 @@ definition bytes: a slot by name, a step by name, a step's `after` entry, a step
 product by field, and the outcome. A21.2 keeps sources out of every part digest, so where they are
 held changes no digest, and `define`'s accepted shape does not change. Each entry is the `observed`
 source of A15.6, and where the forms graph states the line (a requiring line of the step's document
-type, or a field that document type states or asks) a `declared` source as well: the document
-type, the form and revision, the item's page and label, and the form's source digest. Once the
+type, a field that document type states or asks, or for a product of class `read` the field the
+document in the change states, A23.4) a `declared` source as well: the document type, the form and
+revision, the item's page and label, and the form's source digest. The declared source of a `read`
+product is that document's type and form, not the step's. Once the
 version is published, its sources are read from the change set of the proposal its version records
 (A23.1) until item 6 builds sources, so publishing loses none.
 
@@ -4655,9 +4669,10 @@ type has published (A23.1).
   not bind is in no line and is listed with its field, kind and count.
 - Step X produces f as `stated` and step Y's form asks f, in a group whose trace leaves X and Y
   unordered: the candidate leaves X's product of f out, lists it as `order_not_observed`, keeps Y's
-  requirement, and `define` publishes the two steps unordered. The same with the trace placing Y
-  before X: the same product is left out and `define` refuses no cycle. The control, where a requiring
-  line of Y's document type names X's so the trace places X before Y, keeps the product.
+  requirement, and `define`'s compile takes the two steps unordered. The same with the trace placing
+  Y before X: the same product is left out and `define`'s compile refuses no cycle, where with the
+  product kept it refuses `derived_cycle`. The control, where a requiring line of Y's document type
+  names X's so the trace places X before Y, keeps the product.
 - A line that one operation of the group lacks is not in the candidate and is listed with its count.
 - Two acts of one act type on two document types are named by act type and document type; the
   control with one document type keeps the bare name.
@@ -4671,9 +4686,16 @@ type has published (A23.1).
   withdrawal it is accepted.
 - An act whose `by` names the caller's slot is placed on the step whose slot carries that binding's
   role and qualifier; the measure over all N counts no departure for the group's operations.
-- Each refusal of A23.7 is given, and nothing is written.
-- The proposal's change set holds the candidate document, its digest and the sources, and `contract`
-  over the proposal gives the parts of that document.
+- Each refusal of A23.7 is given, and nothing is written: no kg proposal, no row, no ProposalCreated
+  event and no definition.
+- A field two operations spell in two cases gives one line, under its folded name.
+- A kg proposal whose row is not written is withdrawn and the call fails; the same call then
+  proposes. A rejection kg's cleanup archives still refuses the same set counted; a withdrawal is
+  still listed after a cleanup and is made again; a withdrawal kg lists nowhere is read as a
+  withdrawal from kg's event log and is made again.
+- The proposal's change set, read back from kg, holds the candidate document and the sources the
+  reply gave, and a digest equal to one computed apart from the pack over the candidate's canonical
+  form; `contract` over the proposal gives the parts of that document.
 - Step 5: a crash between the publishing transaction and the settling review, simulated by
   stopping before the review, leaves the version published and the kg proposal open; `approve` again
   settles it and writes no second version. A kg `review` that approves first applies the note and
@@ -4742,7 +4764,9 @@ waits for a measured need.
 `opened_at`, then `operation_id`. The reply is `{headers, next}`. `next` is null when no operation
 past the page is left to read; otherwise it names the place the page ended, and `after` takes it to
 read the next page. `next` names a place and not the filters: the same `after` under other filters
-continues from the same place under those. An `after` that `list` did not return is invalid input.
+continues from the same place under those. `after` is read by its form, the opened time in
+microseconds, `:` and an operation id: an `after` not of that form is invalid input, and one of that
+form that `list` did not return reads from the place it names.
 
 With `trace`, one page traces at most 10,000 operations, the cap `traces` reads under (A20.6). A
 page that reaches that many before it holds `size` headers ends there with a `next`, so a page may
@@ -4770,7 +4794,7 @@ Nothing. The gate classifies both as reads.
   control imported the same way in which that record supersedes nothing.
 - Pages of 2 over 5 operations, two of them opened at one time and split by the first page's end,
   give 2, 2 and 1 headers and then a null `next`, together the one-page list in its order; a
-  `size` of 0 or 201, an `after` that `list` did not return, an unknown `page` member, an
+  `size` of 0 or 201, an `after` not of `next`'s form, an unknown `page` member, an
   `opened_from` not earlier than `opened_to` and `voided` without `trace` are invalid input.
 - `trace` with a key from `traces` selects that group's operations, also one header a page past an
   operation of another key; the same key under the other mode selects none.
