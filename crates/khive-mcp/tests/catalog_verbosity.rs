@@ -995,7 +995,16 @@ fn index_catalog_stays_within_bound_with_every_linked_pack() {
                 .map(|name| format!("{name:?}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            std::fs::write(&config, format!("[runtime]\npacks = [{packs}]\n")).unwrap();
+            let telemetry = if linked.contains(&"telemetry") {
+                "\n[telemetry]\ndefault_carrier = \"ephemeral\"\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                &config,
+                format!("[runtime]\npacks = [{packs}]\n{telemetry}"),
+            )
+            .unwrap();
             let args = Args::try_parse_from([
                 "mcp",
                 "--config",
