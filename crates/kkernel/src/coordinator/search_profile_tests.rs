@@ -263,6 +263,7 @@ fn memory_runtime() -> Arc<KhiveRuntime> {
     ))
 }
 
+#[cfg(feature = "pack-memory")]
 use crate::receipt_credentials as config_lock_runtime_receipt_credentials;
 
 #[tokio::test(flavor = "current_thread")]

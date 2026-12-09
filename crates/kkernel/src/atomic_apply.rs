@@ -16,9 +16,11 @@ use uuid::Uuid;
 use khive_pack_gtd::handlers::{ensure_audit_schema, write_audit_record_with_status};
 #[cfg(feature = "pack-gtd")]
 use khive_pack_gtd::schema::{is_terminal, normalize_status};
-use khive_runtime::atomic_plan::{AffectedRowGuard, PlanStatement};
+use khive_runtime::atomic_plan::PostCommitEffect;
 #[cfg(feature = "pack-gtd")]
-use khive_runtime::atomic_plan::{GtdCompletePlan, GtdTransitionPlan, PostCommitEffect};
+use khive_runtime::atomic_plan::{
+    AffectedRowGuard, GtdCompletePlan, GtdTransitionPlan, PlanStatement,
+};
 use khive_runtime::atomic_runner::{AtomicOpFailure, AtomicOpPlan, AtomicRunOutcome};
 use khive_runtime::pack::{PackRegistry, VerbRegistry, VerbRegistryBuilder};
 use khive_runtime::{
