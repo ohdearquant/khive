@@ -7,6 +7,13 @@ revision and source URL and digest. It does not read a PDF or visit an entry scr
 be described with the same items, sections and optional widget metadata; the caller supplies its
 revision and source evidence just as for a printed document.
 
+The document may also give `printed_number` and `printed_edition`, each as text, for the number
+and edition printed on that form revision. These are kept exactly as supplied, including leading
+zeroes, punctuation, whitespace and empty strings; they do not replace the `form_id` or
+`revision`. Form views show them when present, and export and replay preserve them. Either may
+be omitted or null; non-string values are refused. An export with these properties alone keeps
+the `khive.forms/1` format.
+
 The pack is linked into the server and selected by name (`--pack forms`, beside `kg`).
 
 ## Verbs

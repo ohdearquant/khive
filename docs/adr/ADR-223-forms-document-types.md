@@ -625,6 +625,21 @@ Acceptance:
    the replay or ends refused as a lost write, with the namespace equal to the document after the
    one that finishes.
 
+## Amendment 4 (2026-12-09): printed number and edition
+
+Status: Accepted 2026-12-09. Refs #7587.
+
+The form's printed number and edition identify the paper form and can differ from the `form_id`
+and `revision` used to identify its loaded revision. A `forms.load` document may give either as
+`printed_number` and `printed_edition`. Each is text, retained exactly as supplied, including
+whitespace and empty strings. An omitted or null member is absent; a non-string value is refused.
+
+The properties belong to the form revision and appear in its views when present. Export keeps
+them as form properties and replay restores them unchanged. Replay refuses a non-null, non-text
+value for either property. These optional properties alone do not change the export format from
+`khive.forms/1`. A revision loaded without them reads as before; the existing rule for loading an
+already loaded revision is unchanged.
+
 ## Amendment 5 (2026-12-09): an option added to a loaded form names its value
 
 Status: Accepted 2026-12-09. Refs #7586.

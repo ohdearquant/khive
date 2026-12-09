@@ -249,6 +249,134 @@ fn form_c() -> Value {
     })
 }
 
+fn assert_printed_identifiers(view: &Value) {
+    assert_eq!(view["printed_number"], "  00-42  ", "{view}");
+    assert_eq!(view["printed_edition"], " Rév. 03 / 2026 ", "{view}");
+}
+
+fn assert_no_printed_identifiers(view: &Value) {
+    assert!(view.get("printed_number").is_none(), "{view}");
+    assert!(view.get("printed_edition").is_none(), "{view}");
+}
+
+async fn assert_form_views(store: &Store) {
+    let subjects = store.call("forms.subjects", json!({"form": A})).await;
+    assert_printed_identifiers(&subjects["form"]);
+    assert_eq!(subjects["form"]["form_id"], A);
+    assert_eq!(subjects["form"]["revision"], "2026-01");
+
+    let neighbourhood = store.call("forms.neighbourhood", json!({"node": A})).await;
+    assert_printed_identifiers(&neighbourhood["node"]);
+    let field = store
+        .call(
+            "forms.neighbourhood",
+            json!({"node": "recipient account number", "depth": 2}),
+        )
+        .await;
+    let related_form = field["nodes"]
+        .as_array()
+        .expect("related nodes")
+        .iter()
+        .find(|node| node["key"] == A_KEY)
+        .expect("the form is related to its field");
+    assert_printed_identifiers(related_form);
+
+    let checked = store.call("forms.check", json!({"forms": [A]})).await;
+    assert_printed_identifiers(&checked["forms"][0]);
+    let resolved = store
+        .call(
+            "forms.resolve",
+            json!({"text": A, "types": ["form"], "form": A}),
+        )
+        .await;
+    assert_printed_identifiers(&resolved["form"]);
+    assert_printed_identifiers(&resolved["hits"][0]);
+
+    let subjects = store.call("forms.subjects", json!({"form": B})).await;
+    assert_no_printed_identifiers(&subjects["form"]);
+    let neighbourhood = store.call("forms.neighbourhood", json!({"node": B})).await;
+    assert_no_printed_identifiers(&neighbourhood["node"]);
+    let checked = store.call("forms.check", json!({"forms": [B]})).await;
+    assert_no_printed_identifiers(&checked["forms"][0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn printed_number_and_edition_survive_views_export_and_replay() {
+    let source = Store::new();
+    let mut document = form_a();
+    document["printed_number"] = json!("  00-42  ");
+    document["printed_edition"] = json!(" Rév. 03 / 2026 ");
+    source
+        .call("forms.load", json!({"document": document}))
+        .await;
+    source
+        .call("forms.load", json!({"document": form_b()}))
+        .await;
+    assert_form_views(&source).await;
+
+    let exported = source.call("forms.export", json!({})).await;
+    let nodes = exported["nodes"].as_array().expect("export nodes");
+    let printed = nodes
+        .iter()
+        .find(|node| node["key"] == A_KEY)
+        .expect("form A");
+    assert_printed_identifiers(&printed["properties"]);
+    let plain = nodes
+        .iter()
+        .find(|node| node["key"] == B_KEY)
+        .expect("form B");
+    assert_no_printed_identifiers(&plain["properties"]);
+
+    let target = Store::new();
+    let replayed = target
+        .call("forms.replay", json!({"document": exported.clone()}))
+        .await;
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    assert_eq!(target.call("forms.export", json!({})).await, exported);
+    assert_form_views(&target).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn printed_identifiers_must_be_text() {
+    let store = Store::new();
+    let before = store.call("forms.export", json!({})).await;
+    for key in ["printed_number", "printed_edition"] {
+        for value in [
+            json!(42),
+            json!(false),
+            json!(["42"]),
+            json!({"text": "42"}),
+        ] {
+            let mut document = form_a();
+            document[key] = value;
+            let message = store
+                .refused("forms.load", json!({"document": document}))
+                .await;
+            assert!(message.contains(key), "{message}");
+        }
+    }
+    assert_eq!(store.call("forms.export", json!({})).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn printed_identifiers_are_independently_optional() {
+    for (present, absent) in [
+        ("printed_number", "printed_edition"),
+        ("printed_edition", "printed_number"),
+    ] {
+        let store = Store::new();
+        let mut document = form_a();
+        document[present] = json!("");
+        document[absent] = Value::Null;
+        store
+            .call("forms.load", json!({"document": document}))
+            .await;
+        let subjects = store.call("forms.subjects", json!({"form": A})).await;
+        assert_eq!(subjects["form"][present], "", "{subjects}");
+        assert!(subjects["form"].get(absent).is_none(), "{subjects}");
+    }
+}
+
 fn field_hits(reply: &Value) -> Vec<&Value> {
     reply["hits"]
         .as_array()

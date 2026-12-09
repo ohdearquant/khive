@@ -1079,6 +1079,13 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
     let form_id = params::text(doc, "form_id")?;
     let revision = params::text(doc, "revision")?;
     let title = params::text(doc, "title")?;
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(value) = doc.get(key) {
+            if !value.is_null() && !value.is_string() {
+                return Err(invalid(format!("{key} must be a string")));
+            }
+        }
+    }
     let source = params::object(doc, "source")?
         .ok_or_else(|| invalid("source is required: {url, sha256}"))?;
     let source_url = params::text(source, "url")?;
@@ -1137,6 +1144,11 @@ async fn load_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Value, 
         ("source_url", json!(source_url)),
         ("source_sha256", json!(source_sha256)),
     ]);
+    for key in ["printed_number", "printed_edition"] {
+        if let Some(value) = doc.get(key).filter(|value| value.is_string()) {
+            form_properties.insert(key.to_owned(), value.clone());
+        }
+    }
     if !purposes.is_empty() {
         form_properties.insert("purposes".to_owned(), json!(purposes));
     }

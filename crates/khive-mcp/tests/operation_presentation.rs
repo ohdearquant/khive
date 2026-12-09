@@ -153,3 +153,77 @@ async fn empty_propose_arrays_survive_every_presentation() {
         }
     }
 }
+
+#[tokio::test]
+async fn printed_form_identifiers_keep_their_text_in_default_presentation() {
+    let source = server();
+    let form = json!({
+        "form_id": "PRINT-1",
+        "revision": "1",
+        "title": "Printed form",
+        "printed_number": "2026-01-02T03:04:05-05:00",
+        "printed_edition": "",
+        "source": {"url": "https://forms.example/print-1.pdf", "sha256": "6".repeat(64)}
+    });
+    result(&source, &format!("forms.load(document={form})"), "verbose").await;
+
+    for (ops, member) in [
+        (r#"forms.subjects(form="PRINT-1")"#, "form"),
+        (r#"forms.neighbourhood(node="PRINT-1")"#, "node"),
+    ] {
+        let response = source
+            .dispatch_request_local(RequestParams {
+                ops: ops.to_owned(),
+                format: Some("json".into()),
+                ..RequestParams::default()
+            })
+            .await
+            .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["results"][0]["ok"], true, "{response}");
+        let view = &response["results"][0]["result"][member];
+        assert_eq!(
+            view["printed_number"], "2026-01-02T03:04:05-05:00",
+            "{view}"
+        );
+        assert_eq!(view["printed_edition"], "", "{view}");
+    }
+
+    let response = source
+        .dispatch_request_local(RequestParams {
+            ops: "forms.export()".to_owned(),
+            format: Some("json".into()),
+            ..RequestParams::default()
+        })
+        .await
+        .unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["results"][0]["ok"], true, "{response}");
+    let exported = &response["results"][0]["result"];
+    let form = exported["nodes"]
+        .as_array()
+        .expect("export nodes")
+        .iter()
+        .find(|node| node["type"] == "form")
+        .expect("exported form");
+    assert_eq!(
+        form["properties"]["printed_number"],
+        "2026-01-02T03:04:05-05:00"
+    );
+    assert_eq!(form["properties"]["printed_edition"], "");
+
+    let target = server();
+    let replayed = result(
+        &target,
+        &format!("forms.replay(document={exported})"),
+        "verbose",
+    )
+    .await;
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    let subjects = result(&target, r#"forms.subjects(form="PRINT-1")"#, "verbose").await;
+    assert_eq!(
+        subjects["form"]["printed_number"],
+        "2026-01-02T03:04:05-05:00"
+    );
+    assert_eq!(subjects["form"]["printed_edition"], "");
+}
