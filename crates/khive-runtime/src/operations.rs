@@ -385,7 +385,8 @@ mod entity_bulk;
 mod entity_create;
 mod entity_key_add;
 pub use entity_key_add::{
-    entity_key_add_plans, EntityKeyAdd, ENTITY_KEY_ADD_HELD_LABEL, ENTITY_KEY_ADD_LIVE_LABEL,
+    entity_key_absence_plan, entity_key_add_plans, EntityKeyAdd, ENTITY_KEY_ABSENCE_LABEL,
+    ENTITY_KEY_ADD_HELD_LABEL, ENTITY_KEY_ADD_LIVE_LABEL,
 };
 mod entity_keys;
 pub(crate) use entity_keys::validate_entity_key;

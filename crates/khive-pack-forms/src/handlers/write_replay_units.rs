@@ -15,15 +15,12 @@ use uuid::Uuid;
 
 use super::super::params::Args;
 use super::super::Ctx;
-use crate::store::{invalid, lost_on, property_map, props, Writes, FORMS_MAX_OPS};
+use crate::store::{invalid, lost_on, property_map, props, Writes, FORMS_MAX_OPS, REPLAY_KEY};
 use crate::vocab::FORMS_REPLAY;
 
 /// The operations the marker takes in one unit: its creation and its two key claims in the
 /// first, one update or its removal in each later one.
 pub(super) const MARKER_OPS: usize = 3;
-/// The key every marker claims beside its own: one per namespace, so of two replays that start
-/// at once only one first unit commits.
-const REPLAY_KEY: &str = "forms/replay";
 /// What a document with a row larger than one unit is refused with.
 const ROW_TOO_LARGE: &str = "forms_replay_row_too_large";
 /// The marker's state while the units are written.
@@ -605,7 +602,7 @@ pub(super) async fn write_units(
         }
         writes.append(rows_of_unit);
         let committed = writes
-            .commit(ctx.runtime, ctx.registry, ctx.token)
+            .commit_replay(ctx.runtime, ctx.registry, ctx.token)
             .await
             .map_err(|error| lost_unit(ctx, error, written))?;
         if let Some(warning) = committed.index_warning {
@@ -667,7 +664,7 @@ pub(super) async fn abandon(
         }
         stage_removal(ctx, &staged.rows[units[unit].clone()], &mut writes).await?;
         let committed = writes
-            .commit(ctx.runtime, ctx.registry, ctx.token)
+            .commit_replay(ctx.runtime, ctx.registry, ctx.token)
             .await
             .map_err(|error| lost_unit(ctx, error, unit))?;
         if let Some(warning) = committed.index_warning {

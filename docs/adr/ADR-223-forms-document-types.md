@@ -545,13 +545,16 @@ not drawn.
    (an edge's ends, a `means`, a premise target, a log link) names the id of the node it points to,
    made the same way, so a later unit names a node an earlier unit wrote without reading it.
 5. **What a reader sees between units.** While a marker is present, every forms verb on the
-   namespace except `forms.replay` refuses with `forms_replay_in_progress`, naming the digest, the
-   state and how many of how many units are written, and writes nothing. That covers the read verbs
-   (`forms.neighbourhood`, `forms.lint`, `forms.export`, `forms.terms`, `forms.subjects`,
+   namespace except `forms.replay` refuses with `forms_replay_in_progress` and writes nothing. The
+   check at dispatch names the digest, the state and how many of how many units are written. That
+   covers the read verbs (`forms.neighbourhood`, `forms.lint`, `forms.export`, `forms.terms`, `forms.subjects`,
    `forms.check`, `forms.resolve`), every write verb, and the operation pack's reads of forms,
    which go through those verbs. A reader therefore never answers from a half-written namespace
    through the forms pack. The kg pack's own verbs still read the rows written so far; they carry
-   no forms meaning.
+   no forms meaning. Each non-replay forms write also checks for the namespace's `forms/replay`
+   key in its write transaction: a write that passed the earlier check cannot commit while the
+   marker is present. A refusal at this later check reports `forms_replay_in_progress` without
+   marker details, since the marker may change after the transaction rolls back.
 6. **A second run.** `forms.replay` of a document whose digest equals the marker's, with the marker
    in state `replaying`, resumes it: it validates the whole document again, reads the replay id
    from the marker, makes the ids of Decision 4, and refuses with `forms_replay_diverged`, writing
