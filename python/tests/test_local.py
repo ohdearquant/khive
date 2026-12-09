@@ -183,6 +183,13 @@ def test_log_rotates_at_size_limit(monkeypatch):
             assert rotated.read() == b"old!"
 
 
+def test_blank_home_opens_no_log(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert local._daemon_log("") is None
+    assert local._daemon_log("  ") is None
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_windows_reports_unsupported(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     with pytest.raises(LocalDaemonUnsupported, match="Windows"):

@@ -72,7 +72,7 @@ def _answers(socket_path: Path, timeout: float) -> bool:
 
 
 def _daemon_log(home: str | None) -> BinaryIO | None:
-    if home is None:
+    if home is None or not home.strip():
         return None
     path = Path(home) / ".khive" / "logs" / "khived.log"
     try:
