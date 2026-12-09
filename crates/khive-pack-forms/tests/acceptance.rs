@@ -225,6 +225,79 @@ async fn boolean_and_list_fields_survive_views_check_export_and_replay() {
     }
 }
 
+/// A value of another JSON type on a boolean or list field is not an answer: it is listed under
+/// unresolved_answers with the reason and the required line still reads missing. true and ["a"]
+/// are the controls.
+#[tokio::test(flavor = "multi_thread")]
+async fn mistyped_boolean_and_list_answers_leave_the_line_missing() {
+    let store = Store::new();
+    store
+        .call(
+            "forms.load",
+            json!({"document": {
+                "form_id": "VALUE-TYPES-REQUIRED", "revision": "1", "title": "Value types required",
+                "source": {"url": "https://forms.example/values-required.pdf", "sha256": "c".repeat(64)},
+                "fields": [
+                    {"name": "Confirmed", "definition": "Whether the details are confirmed.", "value_type": "boolean"},
+                    {"name": "Entries", "definition": "The entries provided.", "value_type": "list"}
+                ],
+                "items": [
+                    {"label": "Confirmed", "page": 1, "order": 1, "item_kind": "text", "filled_by": "customer", "field": "Confirmed", "necessity": "required"},
+                    {"label": "Entries", "page": 1, "order": 2, "item_kind": "text", "filled_by": "customer", "field": "Entries", "necessity": "required"}
+                ]
+            }}),
+        )
+        .await;
+    let check = |confirmed: Value, entries: Value| {
+        let store = &store;
+        async move {
+            store
+                .call(
+                    "forms.check",
+                    json!({"forms": ["VALUE-TYPES-REQUIRED"], "answers": {
+                        "Confirmed": confirmed, "Entries": entries
+                    }}),
+                )
+                .await
+        }
+    };
+    let missing = |result: &Value| {
+        result["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .filter(|finding| finding["kind"] == "missing")
+            .count()
+    };
+
+    let control = check(json!(true), json!(["a"])).await;
+    assert_eq!(control["unresolved_answers"], json!([]), "{control}");
+    assert_eq!(missing(&control), 0, "{control}");
+
+    for (confirmed, entries, field, reason) in [
+        (
+            json!("yes"),
+            json!(["a"]),
+            "Confirmed",
+            "a boolean field takes true or false",
+        ),
+        (
+            json!(true),
+            json!("a"),
+            "Entries",
+            "a list field takes a list of values",
+        ),
+    ] {
+        let result = check(confirmed, entries).await;
+        assert_eq!(
+            result["unresolved_answers"],
+            json!([{"answer": field, "reason": reason}]),
+            "{result}"
+        );
+        assert_eq!(missing(&result), 1, "{result}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn list_constraints_compare_element_types_and_values() {
     for must in ["match", "differ"] {
@@ -277,11 +350,32 @@ async fn list_constraints_compare_element_types_and_values() {
                 .call(
                     "forms.check",
                     json!({"forms": ["LIST-COMPARISON"], "answers": [
-                        {"field": "Entries", "state": "first", "value": first},
-                        {"field": "Entries", "state": "second", "value": second}
+                        {"field": "Entries", "state": "first", "value": first.clone()},
+                        {"field": "Entries", "state": "second", "value": second.clone()}
                     ]}),
                 )
                 .await;
+            // A value that is not a list is not an answer for the list field, so it is listed
+            // as unresolved and never compared.
+            let mistyped = [&first, &second]
+                .iter()
+                .filter(|value| !value.is_array())
+                .count();
+            if mistyped > 0 {
+                let unresolved = result["unresolved_answers"]
+                    .as_array()
+                    .expect("unresolved answers");
+                assert_eq!(unresolved.len(), mistyped, "{result}");
+                assert!(
+                    result["findings"]
+                        .as_array()
+                        .expect("findings")
+                        .iter()
+                        .all(|finding| finding["kind"] != "constraint_unmet"),
+                    "{result}"
+                );
+                continue;
+            }
             assert_eq!(result["unresolved_answers"], json!([]), "{result}");
             assert_eq!(result["unplaced_answers"], json!([]), "{result}");
             assert_eq!(result["constraints_unchecked"], json!([]), "{result}");
@@ -479,11 +573,36 @@ async fn list_constraints_normalize_text_items_and_keep_types() {
                     .call(
                         "forms.check",
                         json!({"forms": ["NORMALIZED-LISTS"], "answers": [
-                            {"field": field, "state": "first", "value": first, "key": "same"},
-                            {"field": field, "state": "second", "value": second, "key": "same"}
+                            {"field": field, "state": "first", "value": first.clone(), "key": "same"},
+                            {"field": field, "state": "second", "value": second.clone(), "key": "same"}
                         ]}),
                     )
                     .await;
+                // A value of another JSON type on a list or boolean field is not an answer: it
+                // is listed as unresolved and never compared.
+                let mistyped = [&first, &second]
+                    .iter()
+                    .filter(|value| match field {
+                        "Entries" => !value.is_array(),
+                        "Confirmed" => !value.is_boolean(),
+                        _ => false,
+                    })
+                    .count();
+                if mistyped > 0 {
+                    let unresolved = result["unresolved_answers"]
+                        .as_array()
+                        .expect("unresolved answers");
+                    assert_eq!(unresolved.len(), mistyped, "{comparison} {field}: {result}");
+                    assert!(
+                        result["findings"]
+                            .as_array()
+                            .expect("findings")
+                            .iter()
+                            .all(|finding| finding["kind"] != "constraint_unmet"),
+                        "{comparison} {field}: {result}"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     result["unresolved_answers"],
                     json!([]),

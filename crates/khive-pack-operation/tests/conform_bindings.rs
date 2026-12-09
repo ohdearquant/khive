@@ -237,7 +237,7 @@ async fn a_colon_in_the_kind_cannot_hide_a_missing_conformance_precondition() {
     let store = Store::new().await;
     store
         .define(json!({"id": "identity-preconditions", "version": 1,
-            "slots": [{"name": "office", "role": "clerk", "repeats": true}],
+            "slots": [{"name": "office", "kind": "person", "role": "clerk", "repeats": true}],
             "steps": [{"name": "prepare", "by": "office"},
                 {"name": "issue", "by": "office", "after": ["prepare"], "outcome": true}]}))
         .await;

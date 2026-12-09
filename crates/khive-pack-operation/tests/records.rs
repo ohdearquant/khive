@@ -476,6 +476,39 @@ async fn import_refuses_a_colon_in_an_identity_kind_before_writing() {
     assert_eq!(destination.held().await, original);
 }
 
+/// An imported observation whose producing identity has a colon in its kind is refused naming
+/// `payload.by`, and nothing is written. The same document with a plain kind imports.
+#[tokio::test]
+async fn import_refuses_a_colon_in_an_observation_by_kind_before_writing() {
+    let document_with = |by_kind: &str| {
+        let mut payload = json!({"kind": "observation", "word": "returned", "producer": "office", "by": {"kind": by_kind, "key": "clerk-1"}});
+        payload["change"] = json!("change-1");
+        let record = json!({"sequence": 1, "kind": "observation", "caller_key": "observed-1", "payload_digest": digest_of(&payload, json!(1)), "payload": payload, "observed_at_us": 1, "recorded_at_us": 1, "supersedes_sequence": null, "recorded_by": null});
+        json!({"format": "khive.operation.records.v1", "operations": [{"operation_id": "observation-by-kind", "definition": null, "parent_operation_id": null, "opened_by": "original-clerk", "opened_at_us": 0, "recorded_at_us": null, "records": [record]}]})
+    };
+
+    let store = Store::new();
+    let message = store
+        .import(&document_with("party:office"))
+        .await
+        .expect_err("invalid by kind")
+        .to_string();
+    assert!(message.contains("payload.by"), "{message}");
+    assert!(
+        message.contains("identity kind must not contain ':'"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("record_integrity"),
+        "valid digest must not be the reason: {message}"
+    );
+    assert_eq!(store.held().await["operations"], json!([]));
+
+    let control = document_with("party");
+    store.import(&control).await.expect("plain kind imports");
+    assert_eq!(store.held().await, control);
+}
+
 /// Each refusal names its code and writes nothing.
 #[tokio::test]
 async fn an_import_refused_writes_nothing() {

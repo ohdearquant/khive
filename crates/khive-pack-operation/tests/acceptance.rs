@@ -816,14 +816,26 @@ async fn an_observation_producer_matches_the_bound_kind_and_key_separately() {
     store
         .record(
             &operation,
-            json!([
-                {"kind": "fact", "key": "pause", "field": "paused", "value": true},
+            json!([{"kind": "fact", "key": "pause", "field": "paused", "value": true}]),
+        )
+        .await;
+    // A producer whose kind and key join to the bound identity's text is refused at record,
+    // so it cannot release the hold.
+    let error = store
+        .refused(
+            office(),
+            "operation.record",
+            json!({"operation": operation, "items": [
                 {"kind": "observation", "key": "other-release", "word": "released",
                     "producer": "registry", "by": {"kind": "person:dept", "key": "boss"},
                     "observed_at": "2030-01-01T00:00:00Z"}
-            ]),
+            ]}),
         )
         .await;
+    assert!(
+        error.contains("identity kind must not contain ':'"),
+        "{error}"
+    );
     let frontier = store
         .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
         .await;
