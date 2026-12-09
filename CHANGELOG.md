@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Namespace moves refuse pinned pack data.** A move now refuses before writing when the
+  source namespace holds operation or charter rows, naming the pack, table and row count.
+  Earlier builds could leave those rows behind. Move a namespace only after resolving its
+  operation and charter data; namespaces without such rows continue to move.
+
 - **Pack selection follows the build.** The default build links kg; the `operations` feature
   adds forms and operation, and `full` links all packs. Without an explicit pack selection,
   all linked packs except telemetry load. Telemetry loads when named by `--pack` or
