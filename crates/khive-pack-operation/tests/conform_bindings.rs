@@ -14,6 +14,7 @@ const LOCAL: &str = "local";
 const TYPES: &str = "conform-binding-types";
 const D0: &str = "2001-01-01T00:00:00Z";
 const D1: &str = "2001-01-02T00:00:00Z";
+const D2: &str = "2001-01-03T00:00:00Z";
 
 struct Store {
     _runtime: KhiveRuntime,
@@ -229,4 +230,84 @@ async fn mixed_kinds_in_one_slot_bind_and_act_on_their_own_slots() {
     ])).await;
     let read = store.conform(&ambiguous, "signing").await;
     assert_eq!(departures(&read, "unplaced_act").len(), 1, "{read}");
+}
+
+#[tokio::test]
+async fn a_colon_in_the_kind_cannot_hide_a_missing_conformance_precondition() {
+    let store = Store::new().await;
+    store
+        .define(json!({"id": "identity-preconditions", "version": 1,
+            "slots": [{"name": "office", "role": "clerk", "repeats": true}],
+            "steps": [{"name": "prepare", "by": "office"},
+                {"name": "issue", "by": "office", "after": ["prepare"], "outcome": true}]}))
+        .await;
+    let operation = store
+        .call(
+            LOCAL,
+            "operation.open",
+            json!({"type": "identity-preconditions", "type_namespace": TYPES, "observed_at": D0,
+            "bindings": {"office": [
+                {"kind": "person", "key": "dept:boss"},
+                {"kind": "person", "key": "dept:other"}
+            ]}}),
+        )
+        .await["operation_id"]
+        .as_str()
+        .expect("operation id")
+        .to_owned();
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "act", "key": "other-prepare", "step": "prepare",
+                    "identity": {"kind": "person", "key": "dept:other"}, "observed_at": D1},
+                {"kind": "act", "key": "boss-issue", "step": "issue",
+                    "identity": {"kind": "person", "key": "dept:boss"}, "observed_at": D2}
+            ]),
+        )
+        .await;
+    let before = store.conform(&operation, "identity-preconditions").await;
+    let early = departures(&before, "before_precondition");
+    assert_eq!(early.len(), 1, "{before}");
+    assert_eq!(early[0]["step"], "issue", "{before}");
+    assert_eq!(early[0]["after"], json!(["prepare"]), "{before}");
+    assert_eq!(early[0]["identity"]["key"], "dept:boss", "{before}");
+
+    let export = || json!({"ids": [operation]});
+    let original = store
+        .call(LOCAL, "operation.export_records", export())
+        .await;
+    let records = original["operations"][0]["records"]
+        .as_array()
+        .expect("exported records");
+    assert_eq!(records.len(), 4, "{original}");
+    // Without the kind guard, the colliding act is admitted against the held binding.
+    let collision = store
+        .registry
+        .dispatch_with_identity(
+            "operation.record",
+            json!({"operation": operation, "items": [{"kind": "act", "key": "collision",
+                "step": "prepare", "identity": {"kind": "person:dept", "key": "boss"},
+                "observed_at": D1}]}),
+            Some(RequestIdentity {
+                namespace: LOCAL.into(),
+                actor_id: Some("reader".into()),
+                visible_namespaces: vec![TYPES.into()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("a colon in the identity kind must be refused");
+    assert!(
+        collision
+            .to_string()
+            .contains("identity kind must not contain ':'"),
+        "{collision}"
+    );
+    let after = store
+        .call(LOCAL, "operation.export_records", export())
+        .await;
+    assert_eq!(after, original, "a refused act must write no record");
+    let read = store.conform(&operation, "identity-preconditions").await;
+    assert_eq!(departures(&read, "before_precondition"), early, "{read}");
 }

@@ -432,6 +432,50 @@ async fn each_record_is_the_item_record_took_and_a_changed_byte_fails_the_import
     assert_eq!(d.held().await, document);
 }
 
+/// A historical export with a colon in an identity kind cannot be imported under the new rule.
+/// Removing the import guard must make this test fail: the document has a valid payload digest.
+#[tokio::test]
+async fn import_refuses_a_colon_in_an_identity_kind_before_writing() {
+    let (source, parent, _) = office_store().await;
+    let original = source.held().await;
+    let mut document = original.clone();
+    let operation = document["operations"]
+        .as_array_mut()
+        .expect("operations")
+        .iter_mut()
+        .find(|entry| entry["operation_id"] == parent)
+        .expect("parent operation");
+    let record = operation["records"]
+        .as_array_mut()
+        .expect("records")
+        .iter_mut()
+        .find(|record| record["caller_key"] == "open:office:0")
+        .expect("office binding");
+    let observed = if stated(record) {
+        record["observed_at_us"].clone()
+    } else {
+        Value::Null
+    };
+    record["payload"]["identity"]["kind"] = json!("party:office");
+    record["payload_digest"] = json!(digest_of(&record["payload"], observed));
+
+    let destination = Store::new();
+    destination.define().await;
+    let refusal = destination
+        .import(&document)
+        .await
+        .expect_err("invalid kind");
+    let message = refusal.to_string();
+    assert!(
+        message.contains("identity kind must not contain ':'"),
+        "{message}"
+    );
+    assert!(message.contains("record"), "{message}");
+    assert_eq!(destination.held().await["operations"], json!([]));
+    destination.import(&original).await.expect("valid control");
+    assert_eq!(destination.held().await, original);
+}
+
 /// Each refusal names its code and writes nothing.
 #[tokio::test]
 async fn an_import_refused_writes_nothing() {

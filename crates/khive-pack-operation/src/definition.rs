@@ -1945,6 +1945,15 @@ fn check_slot_shape(
             check_name(what, term)?;
         }
     }
+    if slot.kind.as_deref().is_some_and(|kind| kind.contains(':')) {
+        return Err(Refusal::new(
+            "invalid_name",
+            format!(
+                "{type_id}: slot {}: identity kind must not contain ':'",
+                slot.name
+            ),
+        ));
+    }
     let shape = |message: String| Err(Refusal::new("slot_shape", message));
     if slot.role.is_some() != slot.kind.is_some() {
         return shape(format!(
