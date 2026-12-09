@@ -674,6 +674,7 @@ async fn check_by_a_caller_who_cannot_see_the_operation_is_refused() {
         )
         .await;
     let findings = reply["findings"].as_array().expect("findings");
+    assert!(reply.get("type_checks").is_none(), "{reply}");
     assert_eq!(findings.len(), 1, "{reply}");
     assert_eq!(findings[0]["fact"]["observed_at"], shown(10), "{reply}");
 }
@@ -706,5 +707,330 @@ async fn a_type_without_after_keeps_its_bytes_and_one_with_after_does_not_share_
     assert_ne!(
         ordered["published"][0]["digest"], plain["published"][0]["digest"],
         "after is in the bytes"
+    );
+}
+
+/// Untyped checks retain every selected missing fact in the selected history order.
+#[tokio::test]
+async fn untyped_check_reads_fields_and_selected_history_in_the_operation_namespace() {
+    let store = Store::new().await;
+    store.call(site(), "forms.load", json!({"document": {
+        "form_id": "parcel-form", "revision": "1", "title": "Parcel",
+        "source": {"url": "https://forms.example/parcel.pdf", "sha256": "a".repeat(64)},
+        "fields": [{"name": "parcel", "definition": "The parcel", "value_type": "text", "aliases": ["lot"]}],
+        "items": [{"label": "Parcel", "page": 1, "order": 1, "item_kind": "text", "relation": "states", "field": "parcel"}]
+    }})).await;
+    let opened = store.call(site(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().unwrap();
+    store
+        .record(
+            operation,
+            json!([
+                {"kind":"fact", "key":"late", "field":"unknown", "value":1, "observed_at":day(3)},
+                {"kind":"fact", "key":"early", "field":"unknown", "value":2, "observed_at":day(1)},
+                {"kind":"fact", "key":"known", "field":"parcel", "value":"A", "observed_at":day(2)},
+                {"kind":"fact", "key":"alias", "field":"lot", "value":"B", "observed_at":day(2)}
+            ]),
+        )
+        .await;
+    let observed = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":day(2)}),
+        )
+        .await;
+    assert_eq!(observed["type"], Value::Null, "{observed}");
+    assert_eq!(observed["namespace"], "local", "{observed}");
+    assert_eq!(observed["type_checks"], "not_assessed", "{observed}");
+    assert_eq!(observed["basis"], "observed", "{observed}");
+    assert_eq!(observed["records_applied"], 3, "{observed}");
+    assert_eq!(
+        observed["findings"].as_array().unwrap().len(),
+        1,
+        "{observed}"
+    );
+    let finding = &observed["findings"][0];
+    assert_eq!(finding["kind"], "field_not_loaded");
+    assert_eq!(finding["field"], "unknown");
+    assert_eq!(finding["fact"]["key"], "early");
+    assert_eq!(finding["fact"]["sequence"], 2);
+    assert_eq!(finding["fact"]["observed_at"], shown(1));
+    assert_eq!(finding["fact"]["recorded_by"], SITE);
+    let all = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":day(4)}),
+        )
+        .await;
+    assert_eq!(all["findings"][0]["fact"]["key"], "early", "{all}");
+    assert_eq!(all["findings"][1]["fact"]["key"], "late", "{all}");
+    let recorded = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":day(4), "basis":"recorded"}),
+        )
+        .await;
+    assert_eq!(recorded["records_applied"], 4, "{recorded}");
+    assert_eq!(recorded["findings"][0]["fact"]["key"], "late", "{recorded}");
+    assert_eq!(
+        recorded["findings"][1]["fact"]["key"], "early",
+        "{recorded}"
+    );
+    let before = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":"2020-01-01T00:00:00Z", "basis":"recorded"}),
+        )
+        .await;
+    assert_eq!(before["records_applied"], 0, "{before}");
+    assert_eq!(before["findings"], json!([]), "{before}");
+    let outsider = RequestIdentity {
+        namespace: "elsewhere".to_owned(),
+        actor_id: Some("outsider".to_owned()),
+        ..Default::default()
+    };
+    let refused = store
+        .refused(
+            outsider,
+            "operation.check",
+            json!({"operation":operation,"namespace":"elsewhere"}),
+        )
+        .await;
+    assert!(refused.to_string().contains("not found"), "{refused}");
+    assert!(!refused.to_string().contains("unknown"), "{refused}");
+}
+
+#[tokio::test]
+async fn untyped_check_reads_an_absent_id_as_not_loaded_and_refuses_non_field_nodes() {
+    let store = Store::new().await;
+    store.call(site(), "forms.load", json!({"document": {
+        "form_id":"only-form", "revision":"1", "title":"Only form",
+        "source":{"url":"https://forms.example/only.pdf", "sha256":"b".repeat(64)},
+        "document_type":{"id":"foo", "name":"Foo", "system":true},
+        "fields":[{"name":"document_type:foo", "definition":"A field", "value_type":"text"}, {"name":"only-form", "definition":"Same name as a form", "value_type":"text"}],
+        "items":[{"label":"Field", "page":1, "order":1, "item_kind":"text", "relation":"states", "field":"document_type:foo"}, {"label":"Same name", "page":1, "order":2, "item_kind":"text", "relation":"states", "field":"only-form"}]
+    }})).await;
+    store.call(site(), "forms.load", json!({"document": {
+        "form_id":"...", "revision":"1", "title":"Punctuation form",
+        "source":{"url":"https://forms.example/symbol.pdf", "sha256":"c".repeat(64)}, "items":[]
+    }})).await;
+    let field = store
+        .call(
+            site(),
+            "forms.resolve",
+            json!({"text":"only-form", "types":["field"], "min_rung":"exact"}),
+        )
+        .await;
+    assert!(
+        field["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["name"] == "only-form"),
+        "{field}"
+    );
+    // An id no forms node has is a field the forms pack does not hold, as an absent name is.
+    let absent = "11111111-1111-4111-8111-111111111111";
+    let opened = store.call(site(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().unwrap();
+    store
+        .record(
+            operation,
+            json!([{"kind":"fact", "key":"fact", "field":absent, "value":1, "observed_at":day(1)}]),
+        )
+        .await;
+    let checked = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":day(2)}),
+        )
+        .await;
+    assert_eq!(
+        checked["findings"].as_array().map(Vec::len),
+        Some(1),
+        "{checked}"
+    );
+    assert_eq!(
+        checked["findings"][0]["kind"], "field_not_loaded",
+        "{checked}"
+    );
+    assert_eq!(checked["findings"][0]["field"], absent, "{checked}");
+    // A node the forms pack holds that is not a field stays an error.
+    for (field, expected) in [
+        ("only-form", "answered a node of type"),
+        ("...", "answered a node of type"),
+        ("document_type:foo", "answered a node of type"),
+    ] {
+        let opened = store.call(site(), "operation.open", json!({})).await;
+        let operation = opened["operation_id"].as_str().unwrap();
+        store.record(operation, json!([{"kind":"fact", "key":"fact", "field":field, "value":1, "observed_at":day(1)}])).await;
+        let refused = store
+            .refused(
+                site(),
+                "operation.check",
+                json!({"operation":operation, "as_of":day(2)}),
+            )
+            .await;
+        assert!(refused.to_string().contains(expected), "{refused}");
+        assert!(refused.to_string().contains(field), "{refused}");
+        assert!(
+            !refused.to_string().contains("field_not_loaded"),
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn untyped_check_missing_punctuation_is_not_a_resolver_error() {
+    let store = Store::new().await;
+    let opened = store.call(site(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().unwrap();
+    store.record(operation, json!([{"kind":"fact", "key":"symbol", "field":" ... ", "value":1, "observed_at":day(1)}])).await;
+    let checked = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":day(2)}),
+        )
+        .await;
+    assert_eq!(
+        checked["findings"][0]["kind"], "field_not_loaded",
+        "{checked}"
+    );
+    assert_eq!(checked["findings"][0]["field"], " ... ", "{checked}");
+}
+
+#[tokio::test]
+async fn untyped_check_propagates_forms_lookup_denial() {
+    use khive_runtime::{AllowAllGate, Gate, GateDecision, GateError, GateRequest};
+    use std::sync::Arc;
+    #[derive(Debug)]
+    struct DenyNeighbourhood;
+    impl Gate for DenyNeighbourhood {
+        fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+            if request.verb == "forms.neighbourhood" {
+                return Ok(GateDecision::Deny {
+                    reason: "neighbourhood deliberately denied".into(),
+                });
+            }
+            AllowAllGate.check(request)
+        }
+    }
+    let packs = vec![
+        "kg".to_owned(),
+        "forms".to_owned(),
+        OperationPack::NAME.to_owned(),
+    ];
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        packs: packs.clone(),
+        actor_id: Some(SITE.into()),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_actor_id(Some(SITE.into()));
+    builder.with_gate(Arc::new(DenyNeighbourhood));
+    PackRegistry::register_packs(&packs, runtime.clone(), &mut builder).unwrap();
+    let registry = builder.build().unwrap();
+    registry
+        .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+        .unwrap();
+    runtime.install_edge_rules(registry.all_edge_rules());
+    let store = Store {
+        registry,
+        _runtime: runtime,
+    };
+    let opened = store.call(site(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().unwrap();
+    store
+        .record(
+            operation,
+            json!([{"kind":"fact", "key":"f", "field":"missing", "value":1, "observed_at":day(1)}]),
+        )
+        .await;
+    let refused = store
+        .refused(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":day(2)}),
+        )
+        .await;
+    assert!(
+        refused
+            .to_string()
+            .contains("neighbourhood deliberately denied"),
+        "{refused}"
+    );
+    assert!(
+        !refused.to_string().contains("field_not_loaded"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn untyped_check_does_not_require_resolve_for_an_ordinary_field_read() {
+    use khive_runtime::{AllowAllGate, Gate, GateDecision, GateError, GateRequest};
+    use std::sync::Arc;
+    #[derive(Debug)]
+    struct DenyResolve;
+    impl Gate for DenyResolve {
+        fn check(&self, request: &GateRequest) -> Result<GateDecision, GateError> {
+            if request.verb == "forms.resolve" {
+                return Ok(GateDecision::Deny {
+                    reason: "resolve deliberately denied".into(),
+                });
+            }
+            AllowAllGate.check(request)
+        }
+    }
+    let packs = vec![
+        "kg".to_owned(),
+        "forms".to_owned(),
+        OperationPack::NAME.to_owned(),
+    ];
+    let runtime = KhiveRuntime::new(RuntimeConfig {
+        db_path: None,
+        packs: packs.clone(),
+        actor_id: Some(SITE.into()),
+        ..RuntimeConfig::no_embeddings()
+    })
+    .unwrap();
+    let mut builder = VerbRegistryBuilder::new();
+    builder.with_actor_id(Some(SITE.into()));
+    builder.with_gate(Arc::new(DenyResolve));
+    PackRegistry::register_packs(&packs, runtime.clone(), &mut builder).unwrap();
+    let registry = builder.build().unwrap();
+    registry
+        .apply_schema_plans_with_map(&Default::default(), runtime.backend())
+        .unwrap();
+    runtime.install_edge_rules(registry.all_edge_rules());
+    let store = Store {
+        registry,
+        _runtime: runtime,
+    };
+    let opened = store.call(site(), "operation.open", json!({})).await;
+    let operation = opened["operation_id"].as_str().unwrap();
+    store
+        .record(
+            operation,
+            json!([{"kind":"fact", "key":"f", "field":"missing", "value":1, "observed_at":day(1)}]),
+        )
+        .await;
+    let checked = store
+        .call(
+            site(),
+            "operation.check",
+            json!({"operation":operation, "as_of":day(2)}),
+        )
+        .await;
+    assert_eq!(
+        checked["findings"][0]["kind"], "field_not_loaded",
+        "{checked}"
     );
 }
