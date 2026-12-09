@@ -11,6 +11,28 @@ mod connection_limit_tests;
 use super::*;
 use serial_test::serial;
 
+#[tokio::test]
+async fn saved_parts_keep_utf8_and_escaped_frames_within_the_limit() {
+    let value = "\u{0}é\\\"".repeat(MAX_FRAME_BYTES / 5);
+    let expected = value.clone();
+    let (mut reader, mut writer) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move {
+        write_saved_parts(&mut writer, "saved_response_part", &value)
+            .await
+            .expect("write parts");
+    });
+    let mut collected = String::new();
+    while collected.len() < expected.len() {
+        let raw = read_frame(&mut reader).await.expect("read part");
+        assert!(raw.len() <= MAX_FRAME_BYTES);
+        let part: serde_json::Value = serde_json::from_slice(&raw).expect("decode part");
+        assert_eq!(part["saved_response_complete"], false);
+        collected.push_str(part["saved_response_part"].as_str().expect("part text"));
+    }
+    task.await.expect("writer task");
+    assert_eq!(collected, expected);
+}
+
 #[test]
 fn lexical_timeout_detail_hides_marker_from_old_clients_without_changing_frame_fit() {
     let public = serde_json::json!({

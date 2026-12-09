@@ -2629,7 +2629,7 @@ calling that verb. Help for an admitted verb keeps its existing description.
 
 ## Amendment 18 (2026-12-09): save forwarded results
 
-**Status**: Accepted. Addresses #7606.
+**Status**: Proposed. Addresses #7606.
 
 An MCP `request` carrying `save_to` follows the same forwarding and fallback
 policy as a request without it. The bridge validates and reserves the
@@ -2645,12 +2645,17 @@ absolute paths must resolve within it. Traversal and a symlinked destination are
 refused before operations run. This amendment does not change the unrestricted
 operator `kkernel exec --save-file` destination policy.
 
-The daemon response has an 8 MiB frame limit. If the serialized response exceeds
-it, the call fails after execution and the bridge does not publish a partial
-file. Operations may already have had effects, so callers must account for
-their individual retry contracts. This amendment changes the `save_to` route
-described in Amendment 14 and the local-request assumptions in Amendments 15
-and 16; their other decisions remain unchanged.
+Complete saved replies can span multiple frames, each within the existing
+8 MiB frame limit, and end with a completion frame. A reply that fits in one
+frame may use the single-frame form. The bridge writes received parts to a
+temporary file beside the destination, preserves result order and produces the
+same JSONL bytes as a local save. It publishes the file by rename only after a
+complete reply; an incomplete reply or another failure removes the temporary
+file without changing an existing destination. Operations may already have had
+effects, so callers must account for their individual retry contracts. Requests
+without a saved response retain their existing wire format. This amendment
+changes the `save_to` route described in Amendment 14 and the local-request
+assumptions in Amendments 15 and 16; their other decisions remain unchanged.
 
 The bridge requires confirmation of a complete reply before publication. The
 daemon protocol advances to version 9, with version mismatch handled by the

@@ -61,8 +61,8 @@ pub struct RequestParams {
     /// `served_by` is `daemon` when the daemon executes the operations and
     /// `local` when they execute in the bridge. The bridge writes the file.
     /// Strict daemon mode refuses an unavailable daemon instead of dispatching
-    /// locally. Daemon replies are limited to 8 MiB; a response that exceeds
-    /// the limit fails after execution and no result file is published.
+    /// locally. Complete daemon replies can span multiple frames. The file is
+    /// published only after the complete reply has arrived.
     /// The daemon protocol requires matching bridge and daemon versions.
     /// Parent directories are created if absent.
     ///
@@ -75,7 +75,7 @@ pub struct RequestParams {
     /// When omitted, results are returned inline (default behaviour).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Save JSONL under KHIVE_SAVE_TO_ROOT and return a manifest with served_by (daemon or local). Daemon replies are limited to 8 MiB and may fail after execution."
+        description = "Save JSONL under KHIVE_SAVE_TO_ROOT and return a manifest with served_by (daemon or local). Complete daemon replies can span multiple frames; the file is published only after the complete reply arrives."
     )]
     pub save_to: Option<String>,
 

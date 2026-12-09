@@ -700,6 +700,8 @@ impl KhiveMcpServer {
                         .map_err(|error| invalid_request_error(format!("save_to: {error}")))
                 })
                 .transpose()?;
+            let save_sink = std::sync::Arc::new(std::sync::Mutex::new(save_sink));
+            let forward_sink = save_sink.clone();
             let frame = self.wire_daemon_frame(&p);
             let request_id = frame.request_id;
             // Forward this server's own resolved pack list so a daemon this
@@ -729,14 +731,18 @@ impl KhiveMcpServer {
             let spawn_db = self.spawn_db.clone();
             let mut forward_task =
                 tokio::spawn(khive_storage::inherit_request_read_context(async move {
-                    let outcome = forward_fn(
-                        frame,
-                        spawn_config,
-                        spawn_db,
-                        Some(resolved_packs),
-                        replay_read_only,
-                    )
-                    .await;
+                    let outcome = crate::daemon::SAVE_SINK
+                        .scope(
+                            forward_sink,
+                            forward_fn(
+                                frame,
+                                spawn_config,
+                                spawn_db,
+                                Some(resolved_packs),
+                                replay_read_only,
+                            ),
+                        )
+                        .await;
                     tracing::debug!(
                         target: "khive_mcp::server",
                         request_id,
@@ -798,6 +804,7 @@ impl KhiveMcpServer {
                                  post-cancellation wait bound; reporting an unknown \
                                  outcome and leaving the forward to finish on its own"
                             );
+                            drop(save_sink.lock().expect("save sink lock poisoned").take());
                             return Err(cancelled_forward_error(request_id));
                         }
                     }
@@ -819,6 +826,7 @@ impl KhiveMcpServer {
                     })),
                 )
             })?;
+            let save_sink = save_sink.lock().expect("save sink lock poisoned").take();
             if let Some(res) = forwarded {
                 return match res {
                     Ok(s) => {
@@ -828,6 +836,19 @@ impl KhiveMcpServer {
                                     "save_to: daemon returned an invalid response; outcome is unknown".into(),
                                 )
                             })?;
+                            if result.get("__khive_save_stream") == Some(&Value::Bool(true)) {
+                                let mut manifest = sink.finish_stream(result).map_err(|error| {
+                                    super::request_internal_error(format!(
+                                        "save_to: {error}; outcome is unknown"
+                                    ))
+                                })?;
+                                manifest["served_by"] = json!("daemon");
+                                return serde_json::to_string(&manifest).map_err(|error| {
+                                    super::request_internal_error(format!(
+                                        "serialize manifest: {error}"
+                                    ))
+                                });
+                            }
                             if result.get("__khive_save_response") != Some(&Value::Bool(true))
                                 || !result.get("results").is_some_and(Value::is_array)
                                 || !result.get("summary").is_some_and(Value::is_object)

@@ -6558,31 +6558,128 @@ async fn request_save_to_preserves_large_daemon_results() {
         }
     }
 
-    let path = dir.path().join("oversized.jsonl");
-    std::fs::write(&path, b"existing\n").unwrap();
-    let error = server
+    let ops = format!(
+        "[memory.large_result(bytes={}), memory.large_result(bytes=17)]",
+        khive_runtime::daemon::MAX_FRAME_BYTES + 1024
+    );
+    let local_path = dir.path().join("local.jsonl");
+    std::env::set_var("KHIVE_NO_DAEMON", "1");
+    let local_response = server
         .request(
             Parameters(RequestParams {
-                ops: format!(
-                    "memory.large_write(bytes={}) | memory.record_write(marker=\"after\")",
-                    khive_runtime::daemon::MAX_FRAME_BYTES
-                ),
+                ops: ops.clone(),
+                save_to: Some(local_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("save local result");
+    let local_manifest: Value = serde_json::from_str(&local_response).unwrap();
+    assert_eq!(local_manifest["served_by"], "local");
+    std::env::remove_var("KHIVE_NO_DAEMON");
+
+    let path = dir.path().join("oversized.jsonl");
+    std::fs::write(&path, b"existing\n").unwrap();
+    let response = server
+        .request(
+            Parameters(RequestParams {
+                ops,
                 save_to: Some(path.to_string_lossy().into_owned()),
                 ..Default::default()
             }),
             tokio_util::sync::CancellationToken::new(),
         )
         .await
-        .expect_err("a response exceeding the daemon frame limit must fail");
-    let detail = error.data.expect("the operation outcomes are retained");
-    assert_eq!(detail["domain_disposition"], "unknown");
-    assert_eq!(detail["results"][0]["ok"], true);
-    assert_eq!(detail["results"][0]["result_omitted"], true);
-    assert_eq!(detail["results"][1]["result"]["marker"], "after");
-    assert_eq!(std::fs::read(&path).unwrap(), b"existing\n");
+        .expect("save result larger than a daemon frame");
+    let manifest: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(manifest["served_by"], "daemon");
+    assert_eq!(manifest["rows"], 2);
+    assert_eq!(manifest["summary"]["succeeded"], 2);
+    let contents = std::fs::read(&path).unwrap();
+    assert!(contents.len() > khive_runtime::daemon::MAX_FRAME_BYTES);
+    assert_eq!(contents, std::fs::read(&local_path).unwrap());
+    assert_eq!(manifest["checksum"], local_manifest["checksum"]);
 
     handle.abort();
     let _ = handle.await;
+    clear_daemon_env();
+    std::env::remove_var("KHIVE_SAVE_TO_ROOT");
+}
+
+/// An interrupted saved reply never publishes a partial file.
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+#[serial_test::serial(config_ledger)]
+async fn request_save_to_discards_interrupted_daemon_reply() {
+    if crate::test_isolation::rerun_with_private_home() {
+        return;
+    }
+
+    clear_daemon_env();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("khived.sock");
+    let exports = dir.path().join("exports");
+    std::fs::create_dir(&exports).unwrap();
+    std::env::set_var("KHIVE_SOCKET", &sock);
+    std::env::set_var("KHIVE_PID", dir.path().join("khived.pid"));
+    std::env::set_var("KHIVE_SAVE_TO_ROOT", &exports);
+    let path = exports.join("result.jsonl");
+    std::fs::write(&path, b"existing\n").unwrap();
+
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let fake = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let payload = khive_runtime::daemon::read_frame(&mut stream)
+            .await
+            .unwrap();
+        let frame: khive_runtime::DaemonRequestFrame = serde_json::from_slice(&payload).unwrap();
+        assert!(frame.save_response);
+        let header = json!({
+            "ok": true,
+            "result": null,
+            "error": null,
+            "namespace_mismatch": false,
+            "config_mismatch": false,
+            "served_config_id": frame.config_id,
+            "version_mismatch": false,
+            "daemon_protocol_version": khive_runtime::daemon::PROTOCOL_VERSION,
+            "request_id": frame.request_id,
+        });
+        khive_runtime::daemon::write_frame(&mut stream, &serde_json::to_vec(&header).unwrap())
+            .await
+            .unwrap();
+        let part = json!({
+            "saved_response_part": "{\"ok\":true,\"result\":1}\n",
+            "saved_response_complete": false,
+        });
+        khive_runtime::daemon::write_frame(&mut stream, &serde_json::to_vec(&part).unwrap())
+            .await
+            .unwrap();
+    });
+
+    let server = large_result_test_server();
+    let error = server
+        .request(
+            Parameters(RequestParams {
+                ops: "memory.large_result(bytes=1)".to_string(),
+                save_to: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect_err("an incomplete saved reply must fail");
+    assert!(error.message.contains("incomplete"), "{error:?}");
+    fake.await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing\n");
+    let names: Vec<_> = std::fs::read_dir(&exports)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("result.jsonl")]);
+
     clear_daemon_env();
     std::env::remove_var("KHIVE_SAVE_TO_ROOT");
 }

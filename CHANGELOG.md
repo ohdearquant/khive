@@ -52,9 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Saved requests follow the daemon path.** `request(save_to=...)` forwards its
   operations when a daemon is configured and the bridge writes their JSONL reply.
-  The manifest's `served_by` says `daemon` or `local`. Strict mode refuses an
-  unavailable daemon rather than dispatching locally. Destinations remain confined
-  to `KHIVE_SAVE_TO_ROOT` (default `~/.khive/exports`) (#7606).
+  Complete saved replies can span multiple frames, and the file is published
+  only after the complete reply arrives. The manifest's `served_by` says `daemon`
+  or `local`. Strict mode refuses an unavailable daemon rather than dispatching
+  locally. Destinations remain confined to `KHIVE_SAVE_TO_ROOT` (default
+  `~/.khive/exports`) (#7606).
 - **The MCP client no longer waits without a bound for a daemon that is booting.** After its
   five-second readiness window, a client that finds a boot in progress waits for the daemon's
   boot lock until the request's deadline, and never longer than 30 seconds. A lock still held

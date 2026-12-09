@@ -492,15 +492,8 @@ impl KhiveMcpServer {
         }
         if daemon_save {
             result["__khive_save_response"] = serde_json::json!(true);
-            let payload = serde_json::to_string(&result)
-                .map_err(|e| request_internal_error(format!("serialize response: {e}")))?;
-            if !super::rendering::rendered_response_fits_daemon_frame(&payload, &self.config_id) {
-                return Err(save_to_write_error(
-                    "save_to: response exceeds the daemon frame limit".into(),
-                    &result,
-                ));
-            }
-            return Ok(payload);
+            return serde_json::to_string(&result)
+                .map_err(|e| request_internal_error(format!("serialize response: {e}")));
         }
 
         // Apply per-op format rendering (ADR-078 §8.4 and §9).

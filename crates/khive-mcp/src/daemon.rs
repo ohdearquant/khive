@@ -40,6 +40,10 @@ mod recovery;
 mod self_heal;
 mod startup_pack;
 
+tokio::task_local! {
+    pub(crate) static SAVE_SINK: std::sync::Arc<std::sync::Mutex<Option<crate::save_sink::JsonlSaveSink>>>;
+}
+
 pub(crate) use startup_pack::ensure_stdio_pack_compatibility;
 
 use recovery::*;

@@ -112,6 +112,41 @@ fn result_of(response: &DaemonResponseFrame) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn ordinary_request_returns_one_response_frame() {
+    let request = frame(&["frame-shared"]);
+    assert!(!request.save_response);
+    let (mut client, server) = UnixStream::pair().expect("unix stream pair");
+    let handle = tokio::spawn(handle_conn(server, dispatcher()));
+    write_frame(&mut client, &serde_json::to_vec(&request).unwrap())
+        .await
+        .unwrap();
+    let bytes = read_frame(&mut client).await.expect("read response frame");
+    let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        response,
+        serde_json::json!({
+            "ok": true,
+            "result": serde_json::json!({
+                "read": ["frame-actor", "frame-shared", "local"],
+                "scoped": false,
+            }).to_string(),
+            "error": null,
+            "namespace_mismatch": false,
+            "config_mismatch": false,
+            "served_config_id": CONFIG,
+            "version_mismatch": false,
+            "daemon_protocol_version": PROTOCOL_VERSION,
+            "request_id": null,
+        })
+    );
+    handle.await.expect("connection task");
+    let error = read_frame(&mut client)
+        .await
+        .expect_err("no further frames");
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
 async fn a_frame_with_an_unparseable_visible_namespace_is_refused_and_the_next_frame_passes() {
     let dispatcher = dispatcher();
     let refused = round_trip(dispatcher.clone(), &frame(&["frame-shared", "not valid"])).await;
