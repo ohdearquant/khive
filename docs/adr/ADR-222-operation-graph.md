@@ -4814,7 +4814,8 @@ An observation term may name a producer slot: `{observation: {word, slot?, by?}}
 continues to name the subject; `by` names a declared slot of the operation type. A term with
 `by` holds only when the observation carries `by` and that identity's reference equals the
 identity bound to the slot when the frontier is read. An identity bound after the observation
-was recorded therefore satisfies the term. An observation without `by`, or an unbound slot,
+was recorded therefore satisfies the term. The producer is matched on `kind` and `key` as a pair.
+An observation without `by`, or an unbound slot,
 cannot meet it. A repeating `by` slot is permitted when it is the slot the step or requirement
 is asked per; it then names that unit's identity. An unknown `by` slot is refused by `define` as
 `unknown_slot`, naming the field.

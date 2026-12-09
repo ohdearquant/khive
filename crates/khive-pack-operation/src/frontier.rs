@@ -779,10 +779,11 @@ impl Context<'_> {
                     held.word == observation.word
                         && subject.matches(held.identity.as_deref())
                         && producer.as_ref().is_none_or(|producer| match producer {
-                            Subject::Identity { identity, .. } => held
-                                .by
-                                .as_ref()
-                                .is_some_and(|by| by.reference() == identity.reference()),
+                            Subject::Identity { identity, .. } => {
+                                held.by.as_ref().is_some_and(|by| {
+                                    by.kind == identity.kind && by.key == identity.key
+                                })
+                            }
                             Subject::Operation | Subject::Unbound { .. } => false,
                         })
                 }) else {

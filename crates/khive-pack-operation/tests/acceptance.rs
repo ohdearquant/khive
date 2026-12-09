@@ -797,6 +797,57 @@ async fn a_hold_is_lifted_only_by_an_observation_produced_by_its_owner() {
 }
 
 #[tokio::test]
+async fn an_observation_producer_matches_the_bound_kind_and_key_separately() {
+    let store = Store::new();
+    let operation = open_rule_case(
+        &store,
+        json!({
+            "id": "owner-hold-collision", "version": 1,
+            "slots": [{"name": "clerk"}, {"name": "owner"}],
+            "status_words": ["released"],
+            "steps": [{"name": "issue", "by": "clerk", "outcome": true}],
+            "rules": [{"step": "issue", "action": "hold", "owner": "owner",
+                "when": [[{"fact": {"field": "paused", "present": true}}]],
+                "unless": [[{"observation": {"word": "released", "by": "owner"}}]]}]
+        }),
+        json!({"clerk": person(PREPARER), "owner": person("dept:boss")}),
+    )
+    .await;
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "fact", "key": "pause", "field": "paused", "value": true},
+                {"kind": "observation", "key": "other-release", "word": "released",
+                    "producer": "registry", "by": {"kind": "person:dept", "key": "boss"},
+                    "observed_at": "2030-01-01T00:00:00Z"}
+            ]),
+        )
+        .await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "blocked", "{frontier}");
+    assert_eq!(items_of(&frontier, "act_blocked").len(), 1, "{frontier}");
+
+    store
+        .record(
+            &operation,
+            json!([
+                {"kind": "observation", "key": "owner-release", "word": "released",
+                    "producer": "registry", "by": {"kind": "person", "key": "dept:boss", "label": "Owner"},
+                    "observed_at": "2030-01-02T00:00:00Z"}
+            ]),
+        )
+        .await;
+    let frontier = store
+        .frontier(&operation, json!({"as_of": "2030-01-03T00:00:00Z"}))
+        .await;
+    assert_eq!(status(&frontier, "issue"), "owed", "{frontier}");
+    assert_eq!(items_of(&frontier, "act_owed").len(), 1, "{frontier}");
+}
+
+#[tokio::test]
 async fn an_observation_producer_identity_needs_a_kind_and_key() {
     let store = Store::new();
     let operation = open_rule_case(
