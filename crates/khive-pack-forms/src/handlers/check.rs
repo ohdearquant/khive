@@ -952,8 +952,9 @@ pub(crate) async fn check(ctx: &Ctx<'_>, params: Value) -> Result<Value, Runtime
         // A boolean field takes a JSON boolean and a list field a JSON array. Anything else is
         // not an answer, so it cannot count the line as filled.
         let mistyped = match value_type.as_deref() {
-            Some("boolean") => (!answer.value.is_boolean())
-                .then_some("a boolean field takes true or false"),
+            Some("boolean") => {
+                (!answer.value.is_boolean()).then_some("a boolean field takes true or false")
+            }
             Some("list") => {
                 (!answer.value.is_array()).then_some("a list field takes a list of values")
             }
