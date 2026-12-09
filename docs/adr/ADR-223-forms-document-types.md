@@ -624,3 +624,15 @@ Acceptance:
 8. Two runs of the same document at once: no unit is written twice, and each run either finishes
    the replay or ends refused as a lost write, with the namespace equal to the document after the
    one that finishes.
+
+## Amendment 5 (2026-12-09): an option added to a loaded form names its value
+
+Status: Accepted 2026-12-09. Refs #7586.
+
+`forms.add_item` accepts `value: {field, value}` to bind an option item to an existing
+choice value. The named field must be bound to an item on that form revision, and the value
+must belong to that field. A request with an unknown field or value, or a value belonging to
+another field, is refused without writing. `value` is given without `field` or `same_as`. The item
+view and export carry the binding as they do for a loaded option. A non-choice item bound to a value is
+kept with a warning, and the field's role restriction applies as it does at load. The existing
+omitted-value behavior is unchanged.

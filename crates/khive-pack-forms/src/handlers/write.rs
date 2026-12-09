@@ -2275,11 +2275,19 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     let item_obj = params::object(&args, "item")?.ok_or_else(|| invalid("item is required"))?;
     let spec = item_spec(item_obj)?;
     let field = params::object(&args, "field")?;
+    let value_binding = params::object(&args, "value")?;
     let same_as = params::opt_text(&args, "same_as")?;
+    if value_binding.is_some() && (field.is_some() || same_as.is_some()) {
+        return Err(invalid("pass value with its field, not field or same_as"));
+    }
     if field.is_some() && same_as.is_some() {
         return Err(invalid("pass field or same_as, not both"));
     }
-    if field.is_none() && same_as.is_none() && vocab::item_needs_field(&spec.item_kind) {
+    if field.is_none()
+        && same_as.is_none()
+        && value_binding.is_none()
+        && vocab::item_needs_field(&spec.item_kind)
+    {
         return Err(invalid(format!(
             "a {} item means a field: pass field with the proposed field, or same_as",
             spec.item_kind
@@ -2314,6 +2322,40 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
             })
             .map(|s| s.id)
             .ok_or_else(|| invalid(format!("{key} has no section \"{section}\"")))?,
+    };
+
+    let value_target = if let Some(binding) = value_binding {
+        let field_name = params::text(binding, "field")?;
+        let value_name = params::text(binding, "value")?;
+        let field = graph.find_field(&field_name)?;
+        refuse_general(&graph, field)?;
+        let on_form = graph.of_type(FORM_ITEM).into_iter().any(|item| {
+            prop_text(item, "form_key").as_deref() == Some(key.as_str())
+                && graph
+                    .out(item.id, EdgeRelation::VariantOf)
+                    .into_iter()
+                    .any(|target| {
+                        target == field.id
+                            || (graph.is(target, FIELD_VALUE)
+                                && graph.parent_field(target) == Some(field.id))
+                    })
+        });
+        if !on_form {
+            return Err(invalid(format!("field \"{field_name}\" is not on {key}")));
+        }
+        let value = graph
+            .values_of_field(field.id)
+            .into_iter()
+            .filter_map(|id| graph.get(id))
+            .find(|v| normalize(&v.name) == normalize(&value_name))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "value \"{value_name}\" does not belong to field \"{field_name}\""
+                ))
+            })?;
+        Some((field, value))
+    } else {
+        None
     };
 
     let own_type = graph
@@ -2361,7 +2403,28 @@ async fn add_item_from(ctx: &Ctx<'_>, params: Value, graph: Graph) -> Result<Val
     let mut reply = json!({
         "item": {"id": item.to_string(), "label": spec.label, "form": key},
     });
-    if let Some(target) = same_as {
+    if let Some((field, value)) = value_target {
+        refuse_role(
+            &declared,
+            &spec.label,
+            about.as_deref(),
+            &field.name,
+            &roles_of(field),
+        )?;
+        if spec.item_kind != "choice" {
+            warnings.push(format!(
+                "item \"{}\" has kind \"{}\" but binds a choice value of field \"{}\" with value_type \"{}\"",
+                spec.label,
+                spec.item_kind,
+                field.name,
+                prop_text(field, "value_type").as_deref().unwrap_or("unknown")
+            ));
+        }
+        writes.link(item, EdgeRelation::VariantOf, value.id);
+        reply["field"] = json!({"id": field.id.to_string(), "name": field.name});
+        reply["value"] = json!({"id": value.id.to_string(), "name": value.name});
+        reply["status"] = json!("bound");
+    } else if let Some(target) = same_as {
         let field = graph.find_field(&target)?;
         refuse_general(&graph, field)?;
         refuse_role(
